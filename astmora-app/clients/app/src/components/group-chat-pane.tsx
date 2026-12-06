@@ -1,0 +1,3453 @@
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  AlertCircle,
+  ArrowDown,
+  ArrowLeft,
+  ArrowUp,
+  AtSign,
+  Bot,
+  Check,
+  Cloud,
+  Copy,
+  CornerUpLeft,
+  Download,
+  Eye,
+  FileText,
+  FolderOpen,
+  GitBranch,
+  KeyRound,
+  LayoutGrid,
+  List as ListIcon,
+  Lock,
+  LockOpen,
+  PanelLeft,
+  Paperclip,
+  Plus,
+  QrCode,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Settings2,
+  Square,
+  Trash2,
+  Upload,
+  UserCheck,
+  UserMinus,
+  UserPlus,
+  Users,
+  X,
+} from 'lucide-react'
+import { ThemeProvider as BlocksThemeProvider, theme as blocksTheme } from 'reablocks'
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ClipboardEvent as ReactClipboardEvent,
+  type DragEvent as ReactDragEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from 'react'
+
+import {
+  addGroupAgent,
+  createGroup,
+  deleteGroupFile,
+  getGroupEvents,
+  getGroupInvite,
+  groupFileContentUrl,
+  importGroupKey,
+  joinGroupByInvite,
+  listAgents,
+  listGroupAgents,
+  listGroupFiles,
+  listGroupJoinRequests,
+  listGroupMembers,
+  listGroups,
+  markGroupRead,
+  postGroupMessage,
+  removeGroupAgent,
+  removeGroupMember,
+  retryGroupEvent,
+  reviewGroupJoinRequest,
+  stopGroupAgent,
+  uploadGroupFile,
+  type GroupAgentView,
+  type GroupEventView,
+  type GroupFailedTurn,
+  type GroupFileView,
+  type GroupMentionInput,
+  type GroupSignalEvent,
+  type GroupView,
+  type GroupVisibility,
+} from '@/api'
+import { ChatMarkdownBody } from '@/components/chat-markdown-body'
+import {
+  formatGroupFileBytes,
+  getGroupFileVisualMeta,
+  GroupFilePreviewDialog,
+  GroupFileTypeIcon,
+} from '@/components/group-file-preview-dialog'
+import { GroupSettingsPanel } from '@/components/group-settings-panel'
+import { copyTextToClipboard } from '@/components/markdown-code'
+import { PhoneBar } from '@/components/phone-bar'
+import { AiLoadingState } from '@/components/ui/ai-primitives'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
+import { Separator } from '@/components/ui/separator'
+import { Face, GroupAvatar, type GroupAvatarMember } from '@/face'
+
+function formatClock(iso: string): string {
+  if (!iso) return ''
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return ''
+  return d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
+}
+
+function formatDividerTime(iso: string): string {
+  if (!iso) return ''
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return ''
+  const now = new Date()
+  const hm = formatClock(iso)
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate()
+  if (sameDay) return `今天 ${hm}`
+  const yesterday = new Date(now)
+  yesterday.setDate(now.getDate() - 1)
+  const isYesterday =
+    d.getFullYear() === yesterday.getFullYear() &&
+    d.getMonth() === yesterday.getMonth() &&
+    d.getDate() === yesterday.getDate()
+  if (isYesterday) return `昨天 ${hm}`
+  if (d.getFullYear() === now.getFullYear()) {
+    return `${d.getMonth() + 1}月${d.getDate()}日 ${hm}`
+  }
+  return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 ${hm}`
+}
+
+function parseTs(iso: string): number {
+  const ms = Date.parse(iso)
+  return Number.isFinite(ms) ? ms : 0
+}
+
+function shortNode(nodeId: string): string {
+  const s = (nodeId || '').trim()
+  if (s.length <= 12) return s
+  return `${s.slice(0, 6)}…${s.slice(-4)}`
+}
+
+function roleLabel(role: string): string {
+  if (role === 'owner') return '群主'
+  if (role === 'admin') return '管理员'
+  return '成员'
+}
+
+function isSystemEvent(ev: GroupEventView): boolean {
+  return ev.kind !== 'message'
+}
+
+function systemEventText(ev: GroupEventView): string {
+  const who = ev.sender_name || shortNode(ev.sender_node_id)
+  if (ev.kind === 'member.joined') return `${who} 加入了群聊`
+  if (ev.kind === 'member.removed') return ev.body || `${who} 离开了群聊`
+  if (ev.body) return ev.body
+  return `${who} · ${ev.kind}`
+}
+
+function singleLineExcerpt(text: string, maxLen = 72): string {
+  const clean = text
+    .replace(/```[\s\S]*?```/g, '[代码块]')
+    .replace(/[#*_`>|]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (clean.length <= maxLen) return clean
+  return `${clean.slice(0, maxLen)}…`
+}
+
+function isFailedAgentEvent(ev: GroupEventView): boolean {
+  return ev.payload?.sender_type === 'agent' && ev.payload?.turn_status === 'failed'
+}
+
+function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B'
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
+}
+
+function isImageMime(mime?: string | null): boolean {
+  return typeof mime === 'string' && mime.toLowerCase().startsWith('image/')
+}
+
+function extractEventFiles(ev: GroupEventView): GroupFileView[] {
+  const raw = ev.payload?.files
+  if (!Array.isArray(raw)) return []
+  return raw.filter(
+    (item): item is GroupFileView =>
+      Boolean(item && typeof item === 'object' && typeof (item as GroupFileView).id === 'string'),
+  )
+}
+
+function GroupMessageFiles({
+  groupId,
+  files,
+  mine,
+  onPreviewFile,
+  onReuseFile,
+}: {
+  groupId: string
+  files: GroupFileView[]
+  mine?: boolean
+  onPreviewFile: (file: GroupFileView) => void
+  onReuseFile: (file: GroupFileView) => void
+}) {
+  if (files.length === 0) return null
+  const images = files.filter((f) => (f.is_image || isImageMime(f.mime_type)) && !f.locked)
+  const docs = files.filter((f) => (!f.is_image && !isImageMime(f.mime_type)) || f.locked)
+  return (
+    <div className="mt-2.5 space-y-2">
+      {images.length > 0 && (
+        <div
+          className={`grid gap-2 ${
+            images.length === 1 ? 'grid-cols-1' : 'grid-cols-2'
+          }`}
+        >
+          {images.map((f) => {
+            const url = groupFileContentUrl(groupId, f.id, false)
+            return (
+              <div
+                key={f.id}
+                className="group/img relative overflow-hidden rounded-xl border border-border/70 bg-muted/30 shadow-xs"
+              >
+                <button
+                  type="button"
+                  onClick={() => onPreviewFile(f)}
+                  className="block w-full cursor-zoom-in text-left"
+                >
+                  <img
+                    src={url}
+                    alt={f.file_name}
+                    loading="lazy"
+                    className="max-h-60 w-full max-w-[300px] object-cover transition-transform duration-200 group-hover/img:scale-[1.015]"
+                  />
+                </button>
+                <div className="absolute inset-x-0 bottom-0 flex items-center justify-between gap-1.5 bg-gradient-to-t from-black/75 via-black/40 to-transparent px-2.5 py-1.5 text-[10.5px] text-white opacity-0 transition-opacity group-hover/img:opacity-100">
+                  <span className="truncate font-medium">{f.file_name}</span>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      title="在线预览"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        onPreviewFile(f)
+                      }}
+                      className="rounded bg-white/20 px-1.5 py-0.5 text-[10px] hover:bg-white/30"
+                    >
+                      预览
+                    </button>
+                    <button
+                      type="button"
+                      title="引用到对话（可 @智能体 分析）"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        onReuseFile(f)
+                      }}
+                      className="rounded bg-white/20 px-1.5 py-0.5 text-[10px] hover:bg-white/30"
+                    >
+                      引用
+                    </button>
+                    <a
+                      href={groupFileContentUrl(groupId, f.id, true)}
+                      download={f.file_name}
+                      onClick={(e) => e.stopPropagation()}
+                      title="下载原图"
+                      className="inline-flex size-5 items-center justify-center rounded bg-white/20 hover:bg-white/30"
+                    >
+                      <Download size={11} />
+                    </a>
+                  </div>
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      )}
+      {docs.length > 0 && (
+        <div className="space-y-1.5">
+          {docs.map((f) => {
+            const visual = getGroupFileVisualMeta(f.file_name, f.mime_type)
+            return (
+              <div
+                key={f.id}
+                role="button"
+                tabIndex={0}
+                onClick={() => onPreviewFile(f)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault()
+                    onPreviewFile(f)
+                  }
+                }}
+                className={`group/doc flex max-w-md cursor-pointer items-center gap-3 rounded-xl border px-3 py-2.5 text-xs transition-all ${
+                  mine
+                    ? 'border-foreground/15 bg-background/80 hover:border-foreground/30 hover:bg-background'
+                    : 'border-border/80 bg-card/85 shadow-[0_1px_2px_rgb(0_0_0/0.03)] hover:border-foreground/25 hover:bg-card'
+                }`}
+              >
+                <div
+                  className={`inline-flex size-9 shrink-0 items-center justify-center rounded-lg ${visual.tileClass}`}
+                >
+                  <GroupFileTypeIcon kind={visual.kind} size={17} />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-[12.5px] font-medium text-foreground">
+                    {f.file_name}
+                  </div>
+                  <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10.5px] text-muted-foreground">
+                    <span
+                      className={`rounded px-1 py-px text-[9.5px] font-semibold leading-tight ${visual.badgeClass}`}
+                    >
+                      {visual.badge}
+                    </span>
+                    <span className="tabular-nums">{formatGroupFileBytes(f.size_bytes)}</span>
+                    {f.encrypted && (
+                      <span className="inline-flex items-center gap-0.5 text-emerald-600 dark:text-emerald-400">
+                        <Lock size={9.5} />
+                        E2EE
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <div
+                  className="flex shrink-0 items-center gap-1"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <button
+                    type="button"
+                    title="在线预览文件内容"
+                    onClick={() => onPreviewFile(f)}
+                    className="inline-flex h-7 items-center gap-1 rounded-md border border-border/80 bg-background px-2 text-[11px] font-medium text-foreground transition-colors hover:bg-muted"
+                  >
+                    <Eye size={11.5} />
+                    <span>预览</span>
+                  </button>
+                  <button
+                    type="button"
+                    title="引用到对话（可直接 @智能体 分析）"
+                    onClick={() => onReuseFile(f)}
+                    className="inline-flex size-7 items-center justify-center rounded-md border border-border/80 bg-background text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                  >
+                    <Paperclip size={12} />
+                  </button>
+                  <a
+                    href={groupFileContentUrl(groupId, f.id, true)}
+                    download={f.file_name}
+                    title="下载原文件"
+                    className="inline-flex size-7 items-center justify-center rounded-md border border-border/80 bg-background text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                  >
+                    <Download size={12} />
+                  </a>
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function FailedTurnRetryChips({
+  turns,
+  alignEnd,
+  isPending,
+  retryingKey,
+  onRetry,
+}: {
+  turns: GroupFailedTurn[]
+  alignEnd?: boolean
+  isPending: boolean
+  retryingKey: string | null
+  onRetry: (seq: number, agentId: string) => void
+}) {
+  if (turns.length === 0) return null
+  return (
+    <div
+      className={`mt-1.5 flex flex-wrap items-center gap-1.5 ${alignEnd ? 'justify-end' : ''}`}
+    >
+      {turns.map((ft) => (
+        <div
+          key={`${ft.agent_id}:${ft.trigger_seq}`}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-destructive/30 bg-destructive/5 px-2.5 py-1 text-[11.5px] text-destructive"
+        >
+          <AlertCircle size={12} className="shrink-0" />
+          <span className="max-w-[16rem] truncate">
+            {ft.agent_name || ft.agent_id} 回复失败：{ft.error}
+          </span>
+          <button
+            type="button"
+            disabled={isPending}
+            onClick={() => onRetry(ft.trigger_seq, ft.agent_id)}
+            className="inline-flex items-center gap-1 rounded-md bg-background/90 px-2 py-0.5 text-[11px] font-medium text-foreground shadow-xs hover:bg-background disabled:opacity-40"
+          >
+            <RotateCcw
+              size={11}
+              className={
+                retryingKey === `${ft.trigger_seq}:${ft.agent_id}` ? 'animate-spin' : ''
+              }
+            />
+            重试
+          </button>
+        </div>
+      ))}
+    </div>
+  )
+}
+
+function senderMetaOf(ev: GroupEventView) {
+  const isAgent = ev.payload?.sender_type === 'agent'
+  const hostLabel = ev.sender_name || shortNode(ev.sender_node_id)
+  const agentId =
+    typeof ev.payload?.sender_agent_id === 'string' ? ev.payload.sender_agent_id.trim() : ''
+  const agentName =
+    typeof ev.payload?.sender_agent_name === 'string' && ev.payload.sender_agent_name.trim()
+      ? ev.payload.sender_agent_name.trim()
+      : agentId || '智能体'
+  return {
+    isAgent,
+    hostLabel,
+    agentId,
+    label: isAgent ? agentName : hostLabel,
+    identityKey: isAgent ? `agent:${ev.sender_node_id}:${agentId}` : `node:${ev.sender_node_id}`,
+  }
+}
+
+export function CreateGroupDialog({
+  open,
+  onOpenChange,
+  hostLabel,
+  onCreated,
+}: {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  hostLabel?: string
+  onCreated: (group: GroupView) => void
+}) {
+  const queryClient = useQueryClient()
+  const [name, setName] = useState('')
+  const [description, setDescription] = useState('')
+  const [visibility, setVisibility] = useState<GroupVisibility>('invite_only')
+  const [requireApproval, setRequireApproval] = useState(true)
+  const [err, setErr] = useState('')
+
+  const mutation = useMutation({
+    mutationFn: () =>
+      createGroup({
+        name,
+        description,
+        visibility,
+        requireApproval: visibility === 'invite_only' ? true : requireApproval,
+      }),
+    onSuccess: (grp) => {
+      setErr('')
+      setName('')
+      setDescription('')
+      void queryClient.invalidateQueries({ queryKey: ['groups'] })
+      onOpenChange(false)
+      onCreated(grp)
+    },
+    onError: (e) => {
+      setErr(e instanceof Error ? e.message : String(e))
+    },
+  })
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2">
+            <Lock size={16} className="text-emerald-600 dark:text-emerald-400" />
+            新建端到端群聊
+          </DialogTitle>
+          <DialogDescription>
+            {hostLabel
+              ? `将以「${hostLabel}」作为群主创建，并自动生成本地 AES-256-GCM 端到端群密钥（Hub 无法查看明文）。`
+              : '创建后自动生成本地 AES-256-GCM 端到端群密钥，中继 Hub 仅转发密文。'}
+          </DialogDescription>
+        </DialogHeader>
+        <div className="space-y-3 py-1">
+          <div className="space-y-1">
+            <label className="text-xs font-medium text-foreground">群名称</label>
+            <input
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="例如：家庭设备群 / 项目讨论组"
+              maxLength={80}
+              className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm text-foreground outline-none focus:border-ring"
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && name.trim() && !mutation.isPending) {
+                  mutation.mutate()
+                }
+              }}
+            />
+          </div>
+          <div className="space-y-1">
+            <label className="text-xs font-medium text-foreground">群简介（可选）</label>
+            <input
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              placeholder="简短说明群用途"
+              maxLength={200}
+              className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm text-foreground outline-none focus:border-ring"
+            />
+          </div>
+          <div className="space-y-1.5">
+            <label className="text-xs font-medium text-foreground">可见范围</label>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setVisibility('invite_only')
+                  setRequireApproval(true)
+                }}
+                className={`rounded-md border px-3 py-2 text-left text-xs transition-colors ${
+                  visibility === 'invite_only'
+                    ? 'border-foreground bg-muted text-foreground'
+                    : 'border-border text-muted-foreground hover:bg-muted/50'
+                }`}
+              >
+                <div className="font-medium">私密邀请制（推荐）</div>
+                <div className="mt-0.5 text-[11px] opacity-80">凭邀请链接申请，群主审批入群</div>
+              </button>
+              <button
+                type="button"
+                onClick={() => setVisibility('public')}
+                className={`rounded-md border px-3 py-2 text-left text-xs transition-colors ${
+                  visibility === 'public'
+                    ? 'border-foreground bg-muted text-foreground'
+                    : 'border-border text-muted-foreground hover:bg-muted/50'
+                }`}
+              >
+                <div className="font-medium">Hub 公开可见</div>
+                <div className="mt-0.5 text-[11px] opacity-80">同 Hub 设备可在列表发现</div>
+              </button>
+            </div>
+          </div>
+          {visibility === 'public' && (
+            <label className="flex items-center gap-2 text-xs text-muted-foreground">
+              <input
+                type="checkbox"
+                checked={requireApproval}
+                onChange={(e) => setRequireApproval(e.target.checked)}
+                className="rounded border-border"
+              />
+              新成员加入前需要群主/管理员审批
+            </label>
+          )}
+          {err && <p className="text-xs text-destructive">{err}</p>}
+        </div>
+        <DialogFooter>
+          <button
+            type="button"
+            onClick={() => onOpenChange(false)}
+            className="rounded-md border border-border px-3 py-1.5 text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            disabled={!name.trim() || mutation.isPending}
+            onClick={() => mutation.mutate()}
+            className="rounded-md bg-foreground px-3.5 py-1.5 text-xs font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-40"
+          >
+            {mutation.isPending ? '创建中…' : '创建群聊'}
+          </button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+export function JoinGroupDialog({
+  open,
+  onOpenChange,
+  onJoined,
+}: {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  onJoined: (groupId: string) => void
+}) {
+  const queryClient = useQueryClient()
+  const [uri, setUri] = useState('')
+  const [message, setMessage] = useState('')
+  const [statusMsg, setStatusMsg] = useState('')
+  const [err, setErr] = useState('')
+
+  const publicGroups = useQuery({
+    queryKey: ['groups', 'public'],
+    queryFn: () => listGroups('public'),
+    enabled: open,
+    staleTime: 15_000,
+    retry: false,
+  })
+
+  const mutation = useMutation({
+    mutationFn: (targetUri: string) => joinGroupByInvite(targetUri, message),
+    onSuccess: (outcome) => {
+      setErr('')
+      void queryClient.invalidateQueries({ queryKey: ['groups'] })
+      if (outcome.alreadyMember || outcome.joinRequest?.status === 'approved') {
+        setUri('')
+        setMessage('')
+        setStatusMsg('')
+        onOpenChange(false)
+        if (outcome.groupId) onJoined(outcome.groupId)
+      } else {
+        setStatusMsg(
+          outcome.keyImported
+            ? `已导入端到端群密钥并提交入群申请（${outcome.groupId}），待群主批准后即可进入聊天。`
+            : `已提交入群申请（${outcome.groupId}），等待群主审核通过（批准时会自动加密下发群密钥）。`,
+        )
+      }
+    },
+    onError: (e) => {
+      setStatusMsg('')
+      setErr(e instanceof Error ? e.message : String(e))
+    },
+  })
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2">
+            <UserPlus size={16} />
+            加入端到端群聊
+          </DialogTitle>
+          <DialogDescription>
+            粘贴群聊邀请链接（含端到端群密钥）或群 ID；如已在群内，粘贴邀请链接也可直接导入群密钥解锁历史消息。
+          </DialogDescription>
+        </DialogHeader>
+        <div className="space-y-3 py-1">
+          <div className="space-y-1">
+            <label className="text-xs font-medium text-foreground">邀请链接或群 ID</label>
+            <textarea
+              rows={2}
+              value={uri}
+              onChange={(e) => setUri(e.target.value)}
+              placeholder="astmora://group-invite?group=grp_...&key=... 或 grp_..."
+              className="w-full resize-none rounded-md border border-border bg-background px-3 py-2 font-mono text-xs text-foreground outline-none focus:border-ring"
+            />
+          </div>
+          <div className="space-y-1">
+            <label className="text-xs font-medium text-foreground">申请附言（可选）</label>
+            <input
+              value={message}
+              onChange={(e) => setMessage(e.target.value)}
+              placeholder="例如：我是手机端 / 我的笔记本"
+              maxLength={120}
+              className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm text-foreground outline-none focus:border-ring"
+            />
+          </div>
+
+          {(publicGroups.data?.groups.length ?? 0) > 0 && (
+            <div className="space-y-1.5 border-t border-border pt-2.5">
+              <div className="text-[11px] font-medium text-muted-foreground">当前 Hub 公开群</div>
+              <div className="max-h-36 space-y-1 overflow-y-auto">
+                {publicGroups.data!.groups.map((g) => (
+                  <div
+                    key={g.id}
+                    className="flex items-center justify-between gap-2 rounded-md border border-border/70 px-2.5 py-1.5 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <div className="truncate font-medium text-foreground">{g.name}</div>
+                      <div className="truncate text-[11px] text-muted-foreground">
+                        {g.member_count} 成员 · {g.id}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={mutation.isPending}
+                      onClick={() => mutation.mutate(g.id)}
+                      className="shrink-0 rounded border border-border px-2 py-1 text-[11px] text-foreground hover:bg-muted"
+                    >
+                      申请加入
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {statusMsg && (
+            <div className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
+              {statusMsg}
+            </div>
+          )}
+          {err && <p className="text-xs text-destructive">{err}</p>}
+        </div>
+        <DialogFooter>
+          <button
+            type="button"
+            onClick={() => onOpenChange(false)}
+            className="rounded-md border border-border px-3 py-1.5 text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
+          >
+            关闭
+          </button>
+          <button
+            type="button"
+            disabled={!uri.trim() || mutation.isPending}
+            onClick={() => mutation.mutate(uri)}
+            className="rounded-md bg-foreground px-3.5 py-1.5 text-xs font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-40"
+          >
+            {mutation.isPending ? '提交中…' : '加入群聊'}
+          </button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+type MentionTarget = {
+  key: string
+  label: string
+  hostName: string
+  role?: string
+  nodeId: string
+  agentId?: string
+  isAgent: boolean
+  online: boolean
+}
+
+type ReplyTarget = {
+  seq: number
+  senderLabel: string
+  excerpt: string
+  isAgent: boolean
+  nodeId: string
+  agentId?: string
+}
+
+type InspectorTab = 'files' | 'agents' | 'members' | 'settings'
+
+type PendingGroupAttachment =
+  | {
+      kind: 'local'
+      key: string
+      file: File
+      previewUrl?: string
+    }
+  | {
+      kind: 'space'
+      key: string
+      file: GroupFileView
+    }
+
+type InlineMentionState = {
+  start: number
+  end: number
+  query: string
+}
+
+function detectInlineMention(text: string, caret: number): InlineMentionState | null {
+  const before = text.slice(0, caret)
+  const atIdx = before.lastIndexOf('@')
+  if (atIdx < 0) return null
+  if (atIdx > 0) {
+    const prev = before[atIdx - 1]
+    if (!/[\s,，。！？；：()（）【】\n]/.test(prev)) return null
+  }
+  const query = before.slice(atIdx + 1)
+  if (query.length > 28 || /[\s\n]/.test(query)) return null
+  return { start: atIdx, end: caret, query }
+}
+
+export function GroupChatPane({
+  groupId,
+  group,
+  selfNodeId,
+  selfDeviceName,
+  rosterOpen,
+  onOpenRoster,
+  onBackMobile,
+  onGroupRemoved,
+}: {
+  groupId: string
+  group?: GroupView | null
+  selfNodeId?: string
+  selfDeviceName?: string
+  rosterOpen: boolean
+  onOpenRoster: () => void
+  onBackMobile: () => void
+  onGroupRemoved?: () => void
+}) {
+  const queryClient = useQueryClient()
+  const [draft, setDraft] = useState('')
+  const [mentions, setMentions] = useState<MentionTarget[]>([])
+  const [replyTo, setReplyTo] = useState<ReplyTarget | null>(null)
+  const [typingAgents, setTypingAgents] = useState<Record<string, string>>({})
+  const [inlineMention, setInlineMention] = useState<InlineMentionState | null>(null)
+  const [mentionActiveIdx, setMentionActiveIdx] = useState(0)
+  const [inviteOpen, setInviteOpen] = useState(false)
+  const [inspectorOpen, setInspectorOpen] = useState(false)
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('agents')
+  const [keyImportOpen, setKeyImportOpen] = useState(false)
+  const [keyInput, setKeyInput] = useState('')
+  const [keyErr, setKeyErr] = useState('')
+  const [copiedInvite, setCopiedInvite] = useState(false)
+  const [copiedSeq, setCopiedSeq] = useState<number | null>(null)
+  const [highlightedSeq, setHighlightedSeq] = useState<number | null>(null)
+  const [retryingKey, setRetryingKey] = useState<string | null>(null)
+  const [sendErr, setSendErr] = useState('')
+  const [isNearBottom, setIsNearBottom] = useState(true)
+  const [unseenCount, setUnseenCount] = useState(0)
+  const [pendingAttachments, setPendingAttachments] = useState<PendingGroupAttachment[]>([])
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false)
+  const [fileSearch, setFileSearch] = useState('')
+  const [fileFilter, setFileFilter] = useState<'all' | 'image' | 'doc'>('all')
+  const [fileViewMode, setFileViewMode] = useState<'list' | 'grid'>('list')
+  const [previewFile, setPreviewFile] = useState<GroupFileView | null>(null)
+  const [spaceUploadErr, setSpaceUploadErr] = useState('')
+
+  const scrollBoxRef = useRef<HTMLDivElement | null>(null)
+  const scrollEndRef = useRef<HTMLDivElement | null>(null)
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null)
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const spaceUploadInputRef = useRef<HTMLInputElement | null>(null)
+  const msgNodeMapRef = useRef<Map<number, HTMLDivElement>>(new Map())
+  const lastMarkedSeqRef = useRef<number>(0)
+  const prevLatestSeqRef = useRef<number>(0)
+  const forceScrollNextRef = useRef<boolean>(true)
+
+  const eventsQuery = useQuery({
+    queryKey: ['group-events', groupId],
+    queryFn: () => getGroupEvents(groupId, 0, 200),
+    enabled: Boolean(groupId),
+    staleTime: 5_000,
+    refetchInterval: 30_000,
+  })
+
+  const membersQuery = useQuery({
+    queryKey: ['group-members', groupId],
+    queryFn: () => listGroupMembers(groupId),
+    enabled: Boolean(groupId),
+    staleTime: 15_000,
+  })
+
+  const groupAgentsQuery = useQuery({
+    queryKey: ['group-agents', groupId],
+    queryFn: () => listGroupAgents(groupId),
+    enabled: Boolean(groupId),
+    staleTime: 15_000,
+  })
+
+  const localAgentsQuery = useQuery({
+    queryKey: ['agents'],
+    queryFn: listAgents,
+    enabled: inspectorOpen,
+    staleTime: 15_000,
+  })
+
+  const requestsQuery = useQuery({
+    queryKey: ['group-join-requests', groupId],
+    queryFn: () => listGroupJoinRequests(groupId),
+    enabled: Boolean(groupId),
+    staleTime: 15_000,
+    retry: false,
+  })
+
+  const inviteQuery = useQuery({
+    queryKey: ['group-invite', groupId],
+    queryFn: () => getGroupInvite(groupId),
+    enabled: inviteOpen && Boolean(groupId),
+    staleTime: 60_000,
+  })
+
+  const filesQuery = useQuery({
+    queryKey: ['group-files', groupId],
+    queryFn: () => listGroupFiles(groupId, 200),
+    enabled: Boolean(groupId),
+    staleTime: 15_000,
+  })
+
+  const groupFiles = filesQuery.data?.files ?? []
+  const storageBackend = filesQuery.data?.storageBackend ?? 'local'
+  const totalGroupBytes = useMemo(
+    () => groupFiles.reduce((acc, f) => acc + (Number(f.size_bytes) || 0), 0),
+    [groupFiles],
+  )
+  const groupFileCounts = useMemo(() => {
+    let images = 0
+    for (const f of groupFiles) {
+      if (f.is_image || isImageMime(f.mime_type)) images += 1
+    }
+    return { all: groupFiles.length, image: images, doc: groupFiles.length - images }
+  }, [groupFiles])
+  const filteredGroupFiles = useMemo(() => {
+    const q = fileSearch.trim().toLowerCase()
+    return groupFiles.filter((f) => {
+      if (fileFilter === 'image' && !f.is_image && !isImageMime(f.mime_type)) return false
+      if (fileFilter === 'doc' && (f.is_image || isImageMime(f.mime_type))) return false
+      if (!q) return true
+      return (
+        f.file_name.toLowerCase().includes(q) ||
+        f.uploader_name.toLowerCase().includes(q)
+      )
+    })
+  }, [groupFiles, fileSearch, fileFilter])
+
+  const effectiveSelfNodeId = eventsQuery.data?.selfNodeId || selfNodeId || ''
+  const effectiveSelfName = eventsQuery.data?.selfDeviceName || selfDeviceName || ''
+  const members = membersQuery.data ?? []
+  const groupAgents = groupAgentsQuery.data ?? []
+  const localAgents = localAgentsQuery.data ?? []
+  const groupAvatarMembers = useMemo<GroupAvatarMember[]>(() => {
+    if (groupAgents.length > 0) {
+      return groupAgents.map((ga) => ({
+        id: ga.agent_id,
+        name: ga.agent_name || ga.agent_id,
+      }))
+    }
+    return members.map((m) => ({
+      id: m.node_id,
+      name: m.device_name || m.node_id,
+    }))
+  }, [groupAgents, members])
+
+  const addableLocalAgents = useMemo(() => {
+    const existing = new Set(
+      groupAgents.filter((a) => a.node_id === effectiveSelfNodeId).map((a) => a.agent_id),
+    )
+    return localAgents.filter((a) => !existing.has(a.id))
+  }, [groupAgents, localAgents, effectiveSelfNodeId])
+
+  const sortedMembers = useMemo(
+    () =>
+      [...members].sort((a, b) => {
+        if (a.role === 'owner' && b.role !== 'owner') return -1
+        if (b.role === 'owner' && a.role !== 'owner') return 1
+        if (a.online !== b.online) return a.online ? -1 : 1
+        return (a.device_name || a.node_id).localeCompare(b.device_name || b.node_id)
+      }),
+    [members],
+  )
+
+  const myMember = useMemo(
+    () => members.find((m) => m.node_id === effectiveSelfNodeId) ?? null,
+    [members, effectiveSelfNodeId],
+  )
+  const canManage = myMember?.role === 'owner' || myMember?.role === 'admin'
+  const pendingRequests = useMemo(
+    () => (requestsQuery.data ?? []).filter((r) => r.status === 'pending'),
+    [requestsQuery.data],
+  )
+  const events = eventsQuery.data?.events ?? []
+  const failedTurns = eventsQuery.data?.failedTurns ?? []
+  const pendingTurns = eventsQuery.data?.pendingTurns ?? []
+  const backgroundTasks = eventsQuery.data?.backgroundTasks ?? []
+  const hasKey = eventsQuery.data?.hasKey ?? true
+  const latestSeq = eventsQuery.data?.latestSeq ?? group?.latest_seq ?? 0
+
+  const eventsBySeq = useMemo(() => {
+    const map = new Map<number, GroupEventView>()
+    for (const ev of events) map.set(ev.seq, ev)
+    return map
+  }, [events])
+
+  const activeTypingAgents = useMemo(() => {
+    const map: Record<string, string> = {}
+    for (const p of pendingTurns) {
+      map[p.agent_id] = p.agent_name || p.agent_id
+    }
+    return { ...map, ...typingAgents }
+  }, [pendingTurns, typingAgents])
+
+  const resolvedReplyKeys = useMemo(() => {
+    const set = new Set<string>()
+    for (const ev of events) {
+      if (ev.payload?.sender_type !== 'agent' || isFailedAgentEvent(ev)) continue
+      const aid = typeof ev.payload?.sender_agent_id === 'string' ? ev.payload.sender_agent_id.trim() : ''
+      const rseq = typeof ev.payload?.reply_to_seq === 'number' ? ev.payload.reply_to_seq : 0
+      if (aid && rseq > 0) set.add(`${aid}:${rseq}`)
+    }
+    return set
+  }, [events])
+
+  const failedNoticeKeys = useMemo(() => {
+    const set = new Set<string>()
+    for (const ev of events) {
+      if (!isFailedAgentEvent(ev)) continue
+      const aid = typeof ev.payload?.sender_agent_id === 'string' ? ev.payload.sender_agent_id.trim() : ''
+      const rseq = typeof ev.payload?.reply_to_seq === 'number' ? ev.payload.reply_to_seq : 0
+      if (aid && rseq > 0) set.add(`${aid}:${rseq}`)
+    }
+    return set
+  }, [events])
+
+  const failedTurnsBySeq = useMemo(() => {
+    const map = new Map<number, GroupFailedTurn[]>()
+    for (const ft of failedTurns) {
+      const k = `${ft.agent_id}:${ft.trigger_seq}`
+      if (resolvedReplyKeys.has(k) || failedNoticeKeys.has(k)) continue
+      const list = map.get(ft.trigger_seq) ?? []
+      list.push(ft)
+      map.set(ft.trigger_seq, list)
+    }
+    return map
+  }, [failedTurns, resolvedReplyKeys, failedNoticeKeys])
+
+  useEffect(() => {
+    lastMarkedSeqRef.current = 0
+    prevLatestSeqRef.current = 0
+    forceScrollNextRef.current = true
+    setTypingAgents({})
+    setReplyTo(null)
+    setMentions([])
+    setInlineMention(null)
+    setUnseenCount(0)
+    setIsNearBottom(true)
+    setPendingAttachments((curr) => {
+      for (const item of curr) {
+        if (item.kind === 'local' && item.previewUrl) URL.revokeObjectURL(item.previewUrl)
+      }
+      return []
+    })
+    setFileSearch('')
+    setFileFilter('all')
+    setSpaceUploadErr('')
+  }, [groupId])
+
+  useEffect(() => {
+    const onTyping = (event: Event) => {
+      const detail = (event as CustomEvent<GroupSignalEvent>).detail
+      if (!detail || detail.groupId !== groupId || !detail.agentId) return
+      const aid = detail.agentId
+      setTypingAgents((curr) => {
+        if (detail.typing) {
+          return { ...curr, [aid]: detail.agentName || aid }
+        }
+        const next = { ...curr }
+        delete next[aid]
+        return next
+      })
+    }
+    window.addEventListener('astmora:group-typing', onTyping)
+    return () => window.removeEventListener('astmora:group-typing', onTyping)
+  }, [groupId])
+
+  useEffect(() => {
+    if (!groupId || latestSeq <= 0) return
+    const currentRead = eventsQuery.data?.readSeq ?? 0
+    if (latestSeq > currentRead && latestSeq > lastMarkedSeqRef.current) {
+      lastMarkedSeqRef.current = latestSeq
+      void markGroupRead(groupId, latestSeq).then(() => {
+        void queryClient.invalidateQueries({ queryKey: ['groups'] })
+      })
+    }
+  }, [groupId, latestSeq, eventsQuery.data?.readSeq, queryClient])
+
+  const scrollToBottom = useCallback((behavior: ScrollBehavior = 'smooth') => {
+    scrollEndRef.current?.scrollIntoView({ behavior, block: 'end' })
+    setUnseenCount(0)
+    setIsNearBottom(true)
+  }, [])
+
+  const lastEventSeq = events.length > 0 ? events[events.length - 1].seq : 0
+  const typingCount = Object.keys(activeTypingAgents).length
+  useEffect(() => {
+    if (forceScrollNextRef.current) {
+      if (events.length > 0) {
+        forceScrollNextRef.current = false
+        prevLatestSeqRef.current = lastEventSeq
+        requestAnimationFrame(() => scrollToBottom('auto'))
+      }
+      return
+    }
+    if (lastEventSeq > prevLatestSeqRef.current) {
+      const delta = events.filter((e) => e.seq > prevLatestSeqRef.current).length
+      prevLatestSeqRef.current = lastEventSeq
+      if (isNearBottom) {
+        requestAnimationFrame(() => scrollToBottom('smooth'))
+      } else if (delta > 0) {
+        setUnseenCount((c) => c + delta)
+      }
+    }
+  }, [events, lastEventSeq, isNearBottom, scrollToBottom])
+
+  useEffect(() => {
+    if (typingCount > 0 && isNearBottom) {
+      requestAnimationFrame(() => scrollToBottom('smooth'))
+    }
+  }, [typingCount, isNearBottom, scrollToBottom])
+
+  useEffect(() => {
+    const el = textareaRef.current
+    if (!el) return
+    el.style.height = 'auto'
+    el.style.height = `${Math.min(el.scrollHeight, 160)}px`
+  }, [draft])
+
+  const handleScroll = useCallback(() => {
+    const el = scrollBoxRef.current
+    if (!el) return
+    const dist = el.scrollHeight - el.scrollTop - el.clientHeight
+    const near = dist < 96
+    setIsNearBottom(near)
+    if (near) setUnseenCount(0)
+  }, [])
+
+  const jumpToSeq = useCallback((seq: number) => {
+    const el = msgNodeMapRef.current.get(seq)
+    if (!el) return
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    setHighlightedSeq(seq)
+    window.setTimeout(() => {
+      setHighlightedSeq((curr) => (curr === seq ? null : curr))
+    }, 1600)
+  }, [])
+
+  const addLocalFilesToComposer = useCallback((fileList: FileList | File[]) => {
+    const incoming = Array.from(fileList).filter((f) => f && f.size > 0)
+    if (incoming.length === 0) return
+    setPendingAttachments((curr) => {
+      const next = [...curr]
+      for (const file of incoming) {
+        if (next.length >= 6) break
+        const key = `local:${file.name}:${file.size}:${file.lastModified}:${Math.random().toString(36).slice(2, 6)}`
+        const previewUrl = isImageMime(file.type) ? URL.createObjectURL(file) : undefined
+        next.push({ kind: 'local', key, file, previewUrl })
+      }
+      return next
+    })
+    requestAnimationFrame(() => textareaRef.current?.focus())
+  }, [])
+
+  const attachSpaceFileToComposer = useCallback((file: GroupFileView) => {
+    setPendingAttachments((curr) => {
+      if (curr.some((x) => x.kind === 'space' && x.file.id === file.id)) return curr
+      if (curr.length >= 6) return curr
+      return [...curr, { kind: 'space', key: `space:${file.id}`, file }]
+    })
+    requestAnimationFrame(() => textareaRef.current?.focus())
+  }, [])
+
+  const removePendingAttachment = useCallback((key: string) => {
+    setPendingAttachments((curr) => {
+      const target = curr.find((x) => x.key === key)
+      if (target?.kind === 'local' && target.previewUrl) {
+        URL.revokeObjectURL(target.previewUrl)
+      }
+      return curr.filter((x) => x.key !== key)
+    })
+  }, [])
+
+  const spaceUploadMutation = useMutation({
+    mutationFn: async (files: File[]) => {
+      for (const f of files) {
+        await uploadGroupFile(groupId, f)
+      }
+    },
+    onSuccess: () => {
+      setSpaceUploadErr('')
+      void queryClient.invalidateQueries({ queryKey: ['group-files', groupId] })
+    },
+    onError: (e) => {
+      setSpaceUploadErr(e instanceof Error ? e.message : String(e))
+    },
+  })
+
+  const deleteFileMutation = useMutation({
+    mutationFn: (fileId: string) => deleteGroupFile(groupId, fileId),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['group-files', groupId] })
+      void queryClient.invalidateQueries({ queryKey: ['group-events', groupId] })
+    },
+  })
+
+  const sendMutation = useMutation({
+    mutationFn: async () => {
+      const text = draft.trim()
+      if (!text && pendingAttachments.length === 0) return
+      const fileIds: string[] = []
+      for (const item of pendingAttachments) {
+        if (item.kind === 'local') {
+          const uploaded = await uploadGroupFile(groupId, item.file)
+          fileIds.push(uploaded.id)
+        } else {
+          fileIds.push(item.file.id)
+        }
+      }
+      const uniqueFileIds = Array.from(new Set(fileIds))
+      const mentionPayload: GroupMentionInput[] = mentions.map((m) => ({
+        node_id: m.nodeId,
+        ...(m.agentId ? { agent_id: m.agentId } : {}),
+      }))
+      const extraPayload: Record<string, unknown> = {
+        ...(replyTo ? { reply_to_seq: replyTo.seq } : {}),
+        ...(uniqueFileIds.length > 0 ? { file_ids: uniqueFileIds } : {}),
+      }
+      const finalBody =
+        text ||
+        (uniqueFileIds.length === 1
+          ? '发送了 1 个文件'
+          : `发送了 ${uniqueFileIds.length} 个文件`)
+      await postGroupMessage(groupId, finalBody, mentionPayload, extraPayload)
+    },
+    onSuccess: () => {
+      setDraft('')
+      setMentions([])
+      setReplyTo(null)
+      setInlineMention(null)
+      setSendErr('')
+      setPendingAttachments((curr) => {
+        for (const item of curr) {
+          if (item.kind === 'local' && item.previewUrl) URL.revokeObjectURL(item.previewUrl)
+        }
+        return []
+      })
+      forceScrollNextRef.current = true
+      void queryClient.invalidateQueries({ queryKey: ['group-events', groupId] })
+      void queryClient.invalidateQueries({ queryKey: ['group-files', groupId] })
+      void queryClient.invalidateQueries({ queryKey: ['groups'] })
+    },
+    onError: (e) => {
+      setSendErr(e instanceof Error ? e.message : String(e))
+    },
+  })
+
+  const retryMutation = useMutation({
+    mutationFn: async ({ seq, agentId }: { seq: number; agentId?: string }) => {
+      const key = `${seq}:${agentId ?? ''}`
+      setRetryingKey(key)
+      return retryGroupEvent(groupId, seq, agentId)
+    },
+    onSuccess: (res, vars) => {
+      setSendErr('')
+      setRetryingKey(null)
+      if (vars.agentId) {
+        const matched = groupAgents.find(
+          (a) => a.node_id === effectiveSelfNodeId && a.agent_id === vars.agentId,
+        )
+        setTypingAgents((curr) => ({
+          ...curr,
+          [vars.agentId!]: matched?.agent_name || vars.agentId!,
+        }))
+      } else if (res.retriedAgents.length > 0) {
+        setTypingAgents((curr) => {
+          const next = { ...curr }
+          for (const aid of res.retriedAgents) {
+            const matched = groupAgents.find(
+              (a) => a.node_id === effectiveSelfNodeId && a.agent_id === aid,
+            )
+            next[aid] = matched?.agent_name || aid
+          }
+          return next
+        })
+      }
+      void queryClient.invalidateQueries({ queryKey: ['group-events', groupId] })
+    },
+    onError: (e) => {
+      setRetryingKey(null)
+      setSendErr(e instanceof Error ? e.message : String(e))
+    },
+  })
+
+  const stopAgentMutation = useMutation({
+    mutationFn: ({ agentId, sessionId }: { agentId: string; sessionId?: string }) =>
+      stopGroupAgent(groupId, agentId, sessionId),
+    onSuccess: (_, vars) => {
+      if (!vars.sessionId) {
+        setTypingAgents((curr) => {
+          const next = { ...curr }
+          delete next[vars.agentId]
+          return next
+        })
+      }
+      void queryClient.invalidateQueries({ queryKey: ['group-events', groupId] })
+    },
+    onError: (e) => {
+      setSendErr(e instanceof Error ? e.message : String(e))
+    },
+  })
+
+  const addAgentMutation = useMutation({
+    mutationFn: (a: { id: string; name?: string; role?: string }) =>
+      addGroupAgent(groupId, { agentId: a.id, agentName: a.name || a.id, role: a.role }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['group-agents', groupId] })
+    },
+  })
+
+  const removeAgentMutation = useMutation({
+    mutationFn: (ga: GroupAgentView) => removeGroupAgent(groupId, ga.node_id, ga.agent_id),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['group-agents', groupId] })
+    },
+  })
+
+  const reviewMutation = useMutation({
+    mutationFn: ({ reqId, approve }: { reqId: string; approve: boolean }) =>
+      reviewGroupJoinRequest(groupId, reqId, approve, 'member'),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['group-join-requests', groupId] })
+      void queryClient.invalidateQueries({ queryKey: ['group-members', groupId] })
+      void queryClient.invalidateQueries({ queryKey: ['group-events', groupId] })
+      void queryClient.invalidateQueries({ queryKey: ['groups'] })
+    },
+  })
+
+  const kickMutation = useMutation({
+    mutationFn: (nodeId: string) => removeGroupMember(groupId, nodeId),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['group-members', groupId] })
+      void queryClient.invalidateQueries({ queryKey: ['group-agents', groupId] })
+      void queryClient.invalidateQueries({ queryKey: ['groups'] })
+    },
+  })
+
+  const importKeyMutation = useMutation({
+    mutationFn: async () => {
+      const trimmed = keyInput.trim()
+      if (!trimmed) throw new Error('请输入群邀请链接或群密钥')
+      if (trimmed.startsWith('astmora://')) {
+        await joinGroupByInvite(trimmed, '')
+      } else {
+        await importGroupKey(groupId, trimmed)
+      }
+    },
+    onSuccess: () => {
+      setKeyErr('')
+      setKeyInput('')
+      setKeyImportOpen(false)
+      void queryClient.invalidateQueries({ queryKey: ['group-events', groupId] })
+      void queryClient.invalidateQueries({ queryKey: ['groups'] })
+    },
+    onError: (e) => {
+      setKeyErr(e instanceof Error ? e.message : String(e))
+    },
+  })
+
+  const groupTitle = group?.name || `群聊 ${shortNode(groupId)}`
+  const onlineCount = members.filter((m) => m.online).length
+
+  const mentionCandidates = useMemo<MentionTarget[]>(() => {
+    const agentTargets: MentionTarget[] = groupAgents.map((a) => ({
+      key: `agent:${a.node_id}:${a.agent_id}`,
+      label: a.agent_name || a.agent_id,
+      hostName: a.device_name || shortNode(a.node_id),
+      role: a.role,
+      nodeId: a.node_id,
+      agentId: a.agent_id,
+      isAgent: true,
+      online: a.online,
+    }))
+    const peerTargets: MentionTarget[] = sortedMembers
+      .filter((m) => m.node_id !== effectiveSelfNodeId)
+      .map((m) => ({
+        key: `node:${m.node_id}`,
+        label: m.device_name || shortNode(m.node_id),
+        hostName: '',
+        nodeId: m.node_id,
+        isAgent: false,
+        online: m.online,
+      }))
+    return [...agentTargets, ...peerTargets]
+  }, [groupAgents, sortedMembers, effectiveSelfNodeId])
+
+  const mentionMenuOpen = inlineMention !== null
+  const filteredMentions = useMemo(() => {
+    const q = (inlineMention?.query ?? '').trim().toLowerCase()
+    if (!q) return mentionCandidates
+    return mentionCandidates.filter(
+      (c) =>
+        c.label.toLowerCase().includes(q) ||
+        c.hostName.toLowerCase().includes(q) ||
+        (c.agentId && c.agentId.toLowerCase().includes(q)),
+    )
+  }, [mentionCandidates, inlineMention])
+
+  useEffect(() => {
+    setMentionActiveIdx(0)
+  }, [inlineMention?.query, mentionMenuOpen])
+
+  const insertMentionTarget = useCallback(
+    (target: MentionTarget, mode: 'replace-inline' | 'append' = 'append') => {
+      setMentions((curr) =>
+        curr.some((m) => m.key === target.key) ? curr : [...curr, target],
+      )
+      const token = `@${target.label} `
+      if (mode === 'replace-inline' && inlineMention) {
+        const before = draft.slice(0, inlineMention.start)
+        const after = draft.slice(inlineMention.end)
+        const next = `${before}${token}${after}`
+        setDraft(next)
+        const nextCaret = before.length + token.length
+        requestAnimationFrame(() => {
+          textareaRef.current?.focus()
+          textareaRef.current?.setSelectionRange(nextCaret, nextCaret)
+        })
+      } else {
+        setDraft((curr) => {
+          if (curr.includes(`@${target.label}`)) return curr
+          const sep = curr.length > 0 && !/\s$/.test(curr) ? ' ' : ''
+          return `${curr}${sep}${token}`
+        })
+        requestAnimationFrame(() => textareaRef.current?.focus())
+      }
+      setInlineMention(null)
+    },
+    [draft, inlineMention],
+  )
+
+  const handleQuoteMessage = useCallback(
+    (ev: GroupEventView) => {
+      const meta = senderMetaOf(ev)
+      setReplyTo({
+        seq: ev.seq,
+        senderLabel: meta.label,
+        excerpt: singleLineExcerpt(ev.body, 80),
+        isAgent: meta.isAgent,
+        nodeId: ev.sender_node_id,
+        agentId: meta.agentId || undefined,
+      })
+      if (meta.isAgent && meta.agentId) {
+        const target = mentionCandidates.find(
+          (c) => c.isAgent && c.nodeId === ev.sender_node_id && c.agentId === meta.agentId,
+        )
+        if (target) {
+          setMentions((curr) => (curr.some((m) => m.key === target.key) ? curr : [...curr, target]))
+        }
+      }
+      requestAnimationFrame(() => textareaRef.current?.focus())
+    },
+    [mentionCandidates],
+  )
+
+  const handleMentionSender = useCallback(
+    (ev: GroupEventView) => {
+      const meta = senderMetaOf(ev)
+      const matched = mentionCandidates.find((c) => c.key === meta.identityKey)
+      if (matched) {
+        insertMentionTarget(matched, 'append')
+        return
+      }
+      if (meta.isAgent && meta.agentId) {
+        insertMentionTarget(
+          {
+            key: meta.identityKey,
+            label: meta.label,
+            hostName: meta.hostLabel,
+            nodeId: ev.sender_node_id,
+            agentId: meta.agentId,
+            isAgent: true,
+            online: true,
+          },
+          'append',
+        )
+      } else if (ev.sender_node_id !== effectiveSelfNodeId) {
+        insertMentionTarget(
+          {
+            key: meta.identityKey,
+            label: meta.label,
+            hostName: '',
+            nodeId: ev.sender_node_id,
+            isAgent: false,
+            online: true,
+          },
+          'append',
+        )
+      }
+    },
+    [effectiveSelfNodeId, insertMentionTarget, mentionCandidates],
+  )
+
+  const handleDraftChange = (value: string, caret: number) => {
+    setDraft(value)
+    setInlineMention(detectInlineMention(value, caret))
+    // Keep structured mentions clean if user deletes @Label from text (except active replyTo agent)
+    setMentions((curr) =>
+      curr.filter(
+        (m) =>
+          value.includes(`@${m.label}`) ||
+          (replyTo?.isAgent && replyTo.nodeId === m.nodeId && replyTo.agentId === m.agentId),
+      ),
+    )
+  }
+
+  const handleComposerKeyDown = (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+    if (mentionMenuOpen && filteredMentions.length > 0 && !e.nativeEvent.isComposing) {
+      if (e.key === 'ArrowDown' || (e.ctrlKey && e.key.toLowerCase() === 'n')) {
+        e.preventDefault()
+        setMentionActiveIdx((i) => (i + 1) % filteredMentions.length)
+        return
+      }
+      if (e.key === 'ArrowUp' || (e.ctrlKey && e.key.toLowerCase() === 'p')) {
+        e.preventDefault()
+        setMentionActiveIdx((i) => (i - 1 + filteredMentions.length) % filteredMentions.length)
+        return
+      }
+      if (e.key === 'Enter' || e.key === 'Tab') {
+        e.preventDefault()
+        const picked = filteredMentions[mentionActiveIdx] ?? filteredMentions[0]
+        if (picked) insertMentionTarget(picked, 'replace-inline')
+        return
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        setInlineMention(null)
+        return
+      }
+    }
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+      e.preventDefault()
+      if ((draft.trim() || pendingAttachments.length > 0) && !sendMutation.isPending) {
+        sendMutation.mutate()
+      }
+    }
+  }
+
+  const handleComposerPaste = (e: ReactClipboardEvent<HTMLTextAreaElement>) => {
+    const files = e.clipboardData?.files
+    if (files && files.length > 0) {
+      e.preventDefault()
+      addLocalFilesToComposer(files)
+    }
+  }
+
+  const handlePaneDragOver = (e: ReactDragEvent<HTMLDivElement>) => {
+    if (Array.from(e.dataTransfer.types).includes('Files')) {
+      e.preventDefault()
+      if (!isDraggingFiles) setIsDraggingFiles(true)
+    }
+  }
+
+  const handlePaneDragLeave = (e: ReactDragEvent<HTMLDivElement>) => {
+    if (e.currentTarget === e.target) {
+      setIsDraggingFiles(false)
+    }
+  }
+
+  const handlePaneDrop = (e: ReactDragEvent<HTMLDivElement>) => {
+    e.preventDefault()
+    setIsDraggingFiles(false)
+    if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+      addLocalFilesToComposer(e.dataTransfer.files)
+    }
+  }
+
+  const openInspectorTab = (tab: InspectorTab) => {
+    if (inspectorOpen && inspectorTab === tab) {
+      setInspectorOpen(false)
+    } else {
+      setInspectorTab(tab)
+      setInspectorOpen(true)
+    }
+  }
+
+  const canSend = Boolean(draft.trim() || pendingAttachments.length > 0) && !sendMutation.isPending
+
+  return (
+    <BlocksThemeProvider theme={blocksTheme}>
+      <section className="flex min-h-0 min-w-0 flex-1 flex-col bg-background">
+        {/* Mobile Header */}
+        <PhoneBar
+          navigation={
+            <button
+              type="button"
+              className="inline-flex size-8 items-center justify-center rounded-md hover:bg-accent"
+              aria-label="返回消息列表"
+              onClick={onBackMobile}
+            >
+              <ArrowLeft size={18} strokeWidth={1.5} />
+            </button>
+          }
+          title={groupTitle}
+          subtitle={`${members.length || group?.member_count || 0} 人${groupAgents.length > 0 ? ` · ${groupAgents.length} 智能体` : ''}`}
+          actions={
+            <div className="flex items-center gap-0.5">
+              <button
+                type="button"
+                aria-label="群空间文件"
+                className="relative inline-flex size-8 items-center justify-center rounded-md hover:bg-accent"
+                onClick={() => openInspectorTab('files')}
+              >
+                <FolderOpen size={17} strokeWidth={1.5} />
+              </button>
+              <button
+                type="button"
+                aria-label="邀请入群"
+                className="inline-flex size-8 items-center justify-center rounded-md hover:bg-accent"
+                onClick={() => setInviteOpen(true)}
+              >
+                <QrCode size={17} strokeWidth={1.5} />
+              </button>
+              <button
+                type="button"
+                aria-label="群信息"
+                className="relative inline-flex size-8 items-center justify-center rounded-md hover:bg-accent"
+                onClick={() => openInspectorTab(pendingRequests.length > 0 ? 'members' : 'agents')}
+              >
+                <Users size={17} strokeWidth={1.5} />
+                {pendingRequests.length > 0 && (
+                  <span className="absolute end-1.5 top-1.5 size-2 rounded-full bg-destructive" />
+                )}
+              </button>
+            </div>
+          }
+        />
+
+        {/* Desktop Header: 100% aligned with Astmora 1v1 h-11 calm ghost toolbar */}
+        <header className="hidden h-11 shrink-0 items-center justify-between gap-2 border-b border-border bg-background px-3 md:flex">
+          <div className="flex min-w-0 items-center gap-2">
+            {!rosterOpen && (
+              <>
+                <button
+                  type="button"
+                  aria-label="展开消息列表"
+                  title="展开消息列表"
+                  className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                  onClick={onOpenRoster}
+                >
+                  <PanelLeft size={15} strokeWidth={1.5} />
+                </button>
+                <Separator orientation="vertical" className="h-4" />
+              </>
+            )}
+            <GroupAvatar
+              members={groupAvatarMembers}
+              fallbackName={groupTitle}
+              fallbackSeed={groupId}
+              size={26}
+            />
+            <span className="truncate text-[13.5px] font-medium text-foreground">{groupTitle}</span>
+            <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
+              ({members.length || group?.member_count || 0})
+            </span>
+            <span
+              title={
+                hasKey
+                  ? 'AES-256-GCM 端到端加密已启用，Hub 仅转发密文'
+                  : '当前主机缺少群密钥，点击下方导入解锁'
+              }
+              className={`inline-flex shrink-0 items-center ${
+                hasKey ? 'text-muted-foreground/70 hover:text-emerald-500' : 'text-amber-500'
+              }`}
+            >
+              {hasKey ? <Lock size={12} strokeWidth={1.6} /> : <LockOpen size={12} strokeWidth={1.6} />}
+            </span>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-0.5">
+            <button
+              type="button"
+              onClick={() => openInspectorTab('files')}
+              title="群空间文件"
+              className={`inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12.5px] font-normal transition-colors ${
+                inspectorOpen && inspectorTab === 'files'
+                  ? 'bg-muted text-foreground'
+                  : 'text-muted-foreground hover:bg-muted hover:text-foreground'
+              }`}
+            >
+              <FolderOpen size={14} strokeWidth={1.5} />
+              <span>文件</span>
+              {groupFiles.length > 0 && (
+                <span className="text-[11px] tabular-nums opacity-75">{groupFiles.length}</span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => openInspectorTab('agents')}
+              className={`inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12.5px] font-normal transition-colors ${
+                inspectorOpen && inspectorTab === 'agents'
+                  ? 'bg-muted text-foreground'
+                  : 'text-muted-foreground hover:bg-muted hover:text-foreground'
+              }`}
+            >
+              <Bot size={14} strokeWidth={1.5} />
+              <span>智能体</span>
+              {groupAgents.length > 0 && (
+                <span className="text-[11px] tabular-nums opacity-75">{groupAgents.length}</span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => openInspectorTab('members')}
+              className={`relative inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12.5px] font-normal transition-colors ${
+                inspectorOpen && inspectorTab === 'members'
+                  ? 'bg-muted text-foreground'
+                  : 'text-muted-foreground hover:bg-muted hover:text-foreground'
+              }`}
+            >
+              <Users size={14} strokeWidth={1.5} />
+              <span>成员</span>
+              {pendingRequests.length > 0 && (
+                <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-destructive px-1 text-[10px] font-medium text-white">
+                  {pendingRequests.length}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => openInspectorTab('settings')}
+              title="群设置"
+              className={`inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12.5px] font-normal transition-colors ${
+                inspectorOpen && inspectorTab === 'settings'
+                  ? 'bg-muted text-foreground'
+                  : 'text-muted-foreground hover:bg-muted hover:text-foreground'
+              }`}
+            >
+              <Settings2 size={14} strokeWidth={1.5} />
+              <span>设置</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setInviteOpen(true)}
+              title="邀请二维码与链接"
+              className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12.5px] font-normal text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            >
+              <QrCode size={14} strokeWidth={1.5} />
+              <span className="hidden lg:inline">邀请</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                void eventsQuery.refetch()
+                void membersQuery.refetch()
+                void groupAgentsQuery.refetch()
+                void requestsQuery.refetch()
+                void filesQuery.refetch()
+              }}
+              title="刷新"
+              className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            >
+              <RefreshCw size={13.5} strokeWidth={1.5} className={eventsQuery.isFetching ? 'animate-spin' : ''} />
+            </button>
+          </div>
+        </header>
+
+        {/* E2EE Missing Key Warning */}
+        {!hasKey && (
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-800 dark:text-amber-200">
+            <span className="min-w-0">
+              本主机尚未持有该群的端到端解密密钥。导入群邀请链接或等待群主审批自动下发密钥后即可解密历史消息。
+            </span>
+            <button
+              type="button"
+              onClick={() => setKeyImportOpen(true)}
+              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-500/40 bg-background/80 px-2.5 py-1 text-[11px] font-medium text-foreground hover:bg-background"
+            >
+              <KeyRound size={12} />
+              导入密钥
+            </button>
+          </div>
+        )}
+
+        {/* Pending Join Requests Banner */}
+        {pendingRequests.length > 0 && !inspectorOpen && (
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-muted/35 px-4 py-1.5 text-xs">
+            <span className="text-foreground">
+              有 <strong>{pendingRequests.length}</strong> 条入群申请待审批
+            </span>
+            <button
+              type="button"
+              onClick={() => openInspectorTab('members')}
+              className="rounded-md bg-foreground px-2.5 py-1 text-[11px] font-medium text-background hover:opacity-90"
+            >
+              去处理
+            </button>
+          </div>
+        )}
+
+        <div className="flex min-h-0 flex-1 overflow-hidden">
+          {/* Main Thread Column */}
+          <div
+            onDragOver={handlePaneDragOver}
+            onDragLeave={handlePaneDragLeave}
+            onDrop={handlePaneDrop}
+            className="relative flex min-h-0 min-w-0 flex-1 flex-col"
+          >
+            {isDraggingFiles && (
+              <div className="pointer-events-none absolute inset-3 z-30 flex flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed border-foreground/40 bg-background/85 backdrop-blur-xs">
+                <Upload size={24} className="text-foreground" />
+                <p className="text-sm font-medium text-foreground">松开添加到群聊附件</p>
+                <p className="text-xs text-muted-foreground">文件将端到端加密存入群空间，可直接 @智能体 分析</p>
+              </div>
+            )}
+            <div
+              ref={scrollBoxRef}
+              onScroll={handleScroll}
+              className="min-h-0 flex-1 overflow-y-auto px-4 py-6 sm:px-6"
+            >
+              {eventsQuery.isLoading ? (
+                <div className="mx-auto max-w-3xl space-y-5 py-6">
+                  {[0, 1, 2].map((idx) => (
+                    <div key={idx} className="flex items-start gap-3 animate-pulse">
+                      <div className="size-7 rounded-full bg-muted" />
+                      <div className="flex-1 space-y-2">
+                        <div className="h-3 w-24 rounded bg-muted" />
+                        <div className="h-12 w-2/3 rounded-xl bg-muted/60" />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : eventsQuery.isError ? (
+                <div className="mx-auto max-w-md rounded-xl border border-destructive/30 bg-destructive/5 p-4 text-center text-xs text-destructive">
+                  {eventsQuery.error instanceof Error ? eventsQuery.error.message : '群消息读取失败'}
+                </div>
+              ) : events.length === 0 ? (
+                <div className="mx-auto flex max-w-sm flex-col items-center py-16 text-center">
+                  <GroupAvatar
+                    members={groupAvatarMembers}
+                    fallbackName={groupTitle}
+                    fallbackSeed={groupId}
+                    size={48}
+                    className="mb-3"
+                  />
+                  <p className="text-[15px] font-medium text-foreground">{groupTitle}</p>
+                  <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
+                    端到端加密群聊已就绪。输入 <kbd className="rounded border border-border bg-muted px-1 font-mono text-[11px]">@</kbd> 即可召唤群内智能体协作。
+                  </p>
+                  <div className="mt-5 flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => openInspectorTab('agents')}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-foreground px-3 text-xs font-medium text-background transition-opacity hover:opacity-90"
+                    >
+                      <Bot size={13.5} />
+                      添加智能体
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setInviteOpen(true)}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border-accent px-3 text-xs text-foreground transition-colors hover:bg-muted"
+                    >
+                      <QrCode size={13.5} />
+                      邀请入群
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="mx-auto flex max-w-3xl flex-col">
+                  {events.map((ev, index) => {
+                    const prev = index > 0 ? events[index - 1] : null
+                    const curTs = parseTs(ev.created_at)
+                    const prevTs = prev ? parseTs(prev.created_at) : 0
+                    const showTimeDivider =
+                      !prev || (curTs > 0 && prevTs > 0 && curTs - prevTs > 5 * 60 * 1000)
+
+                    if (isSystemEvent(ev)) {
+                      return (
+                        <div key={ev.seq} className="my-3 flex flex-col items-center gap-2">
+                          {showTimeDivider && (
+                            <span className="text-[11px] tabular-nums text-muted-foreground/75">
+                              {formatDividerTime(ev.created_at)}
+                            </span>
+                          )}
+                          <span className="text-[11.5px] text-muted-foreground/80">
+                            {systemEventText(ev)}
+                          </span>
+                        </div>
+                      )
+                    }
+
+                    const meta = senderMetaOf(ev)
+                    const mine =
+                      !meta.isAgent &&
+                      Boolean(effectiveSelfNodeId && ev.sender_node_id === effectiveSelfNodeId)
+                    const replySeqRaw = ev.payload?.reply_to_seq
+                    const replySeq =
+                      typeof replySeqRaw === 'number' && replySeqRaw > 0 ? replySeqRaw : null
+                    const quotedEvent = replySeq ? eventsBySeq.get(replySeq) ?? null : null
+                    const quotedMeta = quotedEvent ? senderMetaOf(quotedEvent) : null
+
+                    const prevMeta = prev && !isSystemEvent(prev) ? senderMetaOf(prev) : null
+                    const groupedWithPrev =
+                      !showTimeDivider &&
+                      !replySeq &&
+                      prevMeta !== null &&
+                      prevMeta.identityKey === meta.identityKey &&
+                      curTs - prevTs <= 3 * 60 * 1000
+
+                    const e2eeStatus =
+                      typeof ev.payload?.e2ee_status === 'string' ? ev.payload.e2ee_status : ''
+                    const isLocked = e2eeStatus === 'locked' || e2eeStatus === 'decrypt_failed'
+                    const isHighlighted = highlightedSeq === ev.seq
+                    const isFailedAgent = meta.isAgent && isFailedAgentEvent(ev)
+                    const isFailedResolved =
+                      isFailedAgent &&
+                      Boolean(meta.agentId && replySeq && resolvedReplyKeys.has(`${meta.agentId}:${replySeq}`))
+                    const hasLocalAgentMention =
+                      !meta.isAgent &&
+                      Boolean(effectiveSelfNodeId) &&
+                      ev.mentions.some(
+                        (m) => m.node_id === effectiveSelfNodeId && Boolean(m.agent_id),
+                      )
+                    const unmatchedFailedTurns = !meta.isAgent
+                      ? failedTurnsBySeq.get(ev.seq) ?? []
+                      : []
+                    const attachedFiles = extractEventFiles(ev)
+
+                    return (
+                      <div
+                        key={ev.seq}
+                        ref={(node) => {
+                          if (node) msgNodeMapRef.current.set(ev.seq, node)
+                          else msgNodeMapRef.current.delete(ev.seq)
+                        }}
+                        className={groupedWithPrev ? 'mt-1.5' : index === 0 ? '' : 'mt-6'}
+                      >
+                        {showTimeDivider && (
+                          <div className="mb-5 flex items-center gap-3">
+                            <div className="h-px flex-1 bg-gradient-to-r from-transparent via-border/70 to-border/70" />
+                            <span className="shrink-0 rounded-full border border-border/60 bg-muted/35 px-2.5 py-0.5 text-[10.5px] font-medium tabular-nums text-muted-foreground/85">
+                              {formatDividerTime(ev.created_at)}
+                            </span>
+                            <div className="h-px flex-1 bg-gradient-to-l from-transparent via-border/70 to-border/70" />
+                          </div>
+                        )}
+
+                        {mine ? (
+                          /* My Message: Exact Astmora 1v1 MineBubble */
+                          <div className="flex w-full justify-end">
+                            <div className="group/mine relative flex min-w-0 max-w-[min(86%,40rem)] flex-col items-end">
+                              <div
+                                className={`w-fit max-w-full rounded-[14px] border px-3.5 py-2.5 text-[14.5px] leading-[1.55] transition-shadow ${
+                                  isHighlighted ? 'ring-2 ring-brand/60' : ''
+                                } ${
+                                  isLocked
+                                    ? 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+                                    : 'border-user-bubble-border bg-user-bubble text-foreground shadow-[0_1px_2px_rgb(0_0_0/0.02)] dark:shadow-none'
+                                }`}
+                              >
+                                {replySeq && (
+                                  <button
+                                    type="button"
+                                    onClick={() => jumpToSeq(replySeq)}
+                                    className="mb-2 flex w-full items-center gap-1.5 rounded-md border-s-2 border-foreground/35 bg-black/[0.04] px-2 py-1 text-left text-[11.5px] text-muted-foreground transition-colors hover:bg-black/[0.07] dark:bg-white/[0.05] dark:hover:bg-white/[0.09]"
+                                  >
+                                    <span className="shrink-0 font-medium text-foreground/80">
+                                      {quotedMeta ? quotedMeta.label : `#${replySeq}`}
+                                    </span>
+                                    <span className="truncate">
+                                      {quotedEvent
+                                        ? singleLineExcerpt(quotedEvent.body, 52)
+                                        : '查看原消息'}
+                                    </span>
+                                  </button>
+                                )}
+                                {isLocked ? (
+                                  <p className="whitespace-pre-wrap break-words text-xs">{ev.body}</p>
+                                ) : (
+                                  <ChatMarkdownBody
+                                    text={ev.body}
+                                    mine
+                                    linkifyWorkspacePaths={false}
+                                    highlightMentions
+                                  />
+                                )}
+                                <GroupMessageFiles
+                                  groupId={groupId}
+                                  files={attachedFiles}
+                                  mine
+                                  onPreviewFile={setPreviewFile}
+                                  onReuseFile={attachSpaceFileToComposer}
+                                />
+                              </div>
+                              {/* Subtle 1v1-style hover actions tucked to the left */}
+                              <div
+                                className={`mt-1 flex items-center gap-0.5 text-muted-foreground opacity-0 transition-opacity group-hover/mine:opacity-100 focus-within:opacity-100 ${
+                                  hasLocalAgentMention ? 'md:-start-20' : 'md:-start-14'
+                                } md:absolute md:bottom-0.5 md:mt-0`}
+                              >
+                                {hasLocalAgentMention && (
+                                  <button
+                                    type="button"
+                                    aria-label="重新触发智能体回复"
+                                    title="重新触发智能体回复"
+                                    disabled={retryMutation.isPending}
+                                    onClick={() => retryMutation.mutate({ seq: ev.seq })}
+                                    className="inline-flex size-6 items-center justify-center rounded-md hover:bg-accent hover:text-foreground disabled:opacity-40"
+                                  >
+                                    <RotateCcw
+                                      size={12.5}
+                                      strokeWidth={1.6}
+                                      className={
+                                        retryingKey === `${ev.seq}:` ? 'animate-spin' : ''
+                                      }
+                                    />
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  aria-label="引用回复"
+                                  title="引用回复"
+                                  onClick={() => handleQuoteMessage(ev)}
+                                  className="inline-flex size-6 items-center justify-center rounded-md hover:bg-accent hover:text-foreground"
+                                >
+                                  <CornerUpLeft size={13} strokeWidth={1.5} />
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={copiedSeq === ev.seq ? '已复制' : '复制消息'}
+                                  title="复制"
+                                  onClick={() => {
+                                    void copyTextToClipboard(ev.body)
+                                    setCopiedSeq(ev.seq)
+                                    window.setTimeout(() => setCopiedSeq(null), 1200)
+                                  }}
+                                  className="inline-flex size-6 items-center justify-center rounded-md hover:bg-accent hover:text-foreground"
+                                >
+                                  {copiedSeq === ev.seq ? (
+                                    <Check size={13} strokeWidth={1.5} />
+                                  ) : (
+                                    <Copy size={13} strokeWidth={1.5} />
+                                  )}
+                                </button>
+                              </div>
+                              <FailedTurnRetryChips
+                                turns={unmatchedFailedTurns}
+                                alignEnd
+                                isPending={retryMutation.isPending}
+                                retryingKey={retryingKey}
+                                onRetry={(seq, agentId) => retryMutation.mutate({ seq, agentId })}
+                              />
+                            </div>
+                          </div>
+                        ) : meta.isAgent ? (
+                          /* Agent Reply: Editorial Borderless Astmora 1v1 Flow — lets GFM tables & code shine */
+                          <div
+                            className={`group/msg flex w-full items-start gap-3 rounded-xl transition-shadow ${
+                              isHighlighted ? 'ring-2 ring-brand/60 ring-offset-4 ring-offset-background' : ''
+                            }`}
+                          >
+                            {groupedWithPrev ? (
+                              <div className="w-7 shrink-0" />
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => handleMentionSender(ev)}
+                                title={`@ ${meta.label}`}
+                                className="mt-0.5 shrink-0 transition-opacity hover:opacity-80"
+                              >
+                                <Face name={meta.label} seed={meta.agentId || meta.label} className="size-7 text-[11px]" />
+                              </button>
+                            )}
+
+                            <div className="min-w-0 flex-1">
+                              {!groupedWithPrev && (
+                                <div className="mb-1.5 flex flex-wrap items-center gap-1.5 text-xs">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleMentionSender(ev)}
+                                    className="font-semibold text-foreground hover:underline"
+                                  >
+                                    {meta.label}
+                                  </button>
+                                  <span className="rounded-md bg-muted/70 px-1.5 py-0.5 text-[10.5px] text-muted-foreground">
+                                    {meta.hostLabel}
+                                  </span>
+                                  {ev.payload?.from_background_fork === true && (
+                                    <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
+                                      <GitBranch size={10} />
+                                      子窗口交付
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+
+                              {replySeq && (
+                                <button
+                                  type="button"
+                                  onClick={() => jumpToSeq(replySeq)}
+                                  className="mb-2 inline-flex max-w-full items-center gap-1.5 rounded-md border-s-2 border-border-accent bg-muted/45 px-2.5 py-1 text-left text-[11.5px] text-muted-foreground transition-colors hover:bg-muted/80"
+                                >
+                                  <CornerUpLeft size={11} className="shrink-0 opacity-70" />
+                                  <span className="shrink-0 font-medium text-foreground/80">
+                                    {quotedMeta ? quotedMeta.label : `#${replySeq}`}
+                                  </span>
+                                  <span className="truncate">
+                                    {quotedEvent
+                                      ? singleLineExcerpt(quotedEvent.body, 72)
+                                      : '定位原问题'}
+                                  </span>
+                                </button>
+                              )}
+
+                              <div className="w-full max-w-full py-0.5 text-[15px] leading-[1.65] text-foreground">
+                                {isLocked ? (
+                                  <p className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+                                    {ev.body}
+                                  </p>
+                                ) : isFailedAgent ? (
+                                  <div className="rounded-xl border border-destructive/30 bg-destructive/5 px-3.5 py-2.5 text-xs">
+                                    <div className="flex items-start gap-2">
+                                      <AlertCircle
+                                        size={15}
+                                        className="mt-0.5 shrink-0 text-destructive"
+                                      />
+                                      <div className="min-w-0 flex-1 space-y-2">
+                                        <p className="whitespace-pre-wrap break-words leading-relaxed text-destructive dark:text-red-300">
+                                          {ev.body}
+                                        </p>
+                                        <div className="flex flex-wrap items-center gap-2">
+                                          <button
+                                            type="button"
+                                            disabled={retryMutation.isPending}
+                                            onClick={() =>
+                                              retryMutation.mutate({
+                                                seq: replySeq ?? ev.seq,
+                                                agentId: meta.agentId || undefined,
+                                              })
+                                            }
+                                            className="inline-flex items-center gap-1 rounded-md border border-destructive/35 bg-background px-2.5 py-1 text-[11.5px] font-medium text-foreground transition-colors hover:bg-muted disabled:opacity-40"
+                                          >
+                                            <RotateCcw
+                                              size={12}
+                                              className={
+                                                retryingKey ===
+                                                `${replySeq ?? ev.seq}:${meta.agentId || ''}`
+                                                  ? 'animate-spin'
+                                                  : ''
+                                              }
+                                            />
+                                            <span>重试</span>
+                                          </button>
+                                          {isFailedResolved && (
+                                            <span className="text-[11px] text-emerald-600 dark:text-emerald-400">
+                                              已重试解决
+                                            </span>
+                                          )}
+                                        </div>
+                                      </div>
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <ChatMarkdownBody
+                                    text={ev.body}
+                                    mine={false}
+                                    linkifyWorkspacePaths={false}
+                                    highlightMentions
+                                  />
+                                )}
+                                <GroupMessageFiles
+                                  groupId={groupId}
+                                  files={attachedFiles}
+                                  onPreviewFile={setPreviewFile}
+                                  onReuseFile={attachSpaceFileToComposer}
+                                />
+                              </div>
+
+                              {/* Quiet 1v1 TurnFooter-style action bar */}
+                              <div className="mt-1.5 flex items-center gap-0.5 text-muted-foreground">
+                                <button
+                                  type="button"
+                                  aria-label={copiedSeq === ev.seq ? '已复制' : '复制消息'}
+                                  title="复制"
+                                  onClick={() => {
+                                    void copyTextToClipboard(ev.body)
+                                    setCopiedSeq(ev.seq)
+                                    window.setTimeout(() => setCopiedSeq(null), 1200)
+                                  }}
+                                  className="inline-flex size-7 items-center justify-center rounded-md hover:bg-accent hover:text-foreground"
+                                >
+                                  {copiedSeq === ev.seq ? (
+                                    <Check size={14} strokeWidth={1.5} />
+                                  ) : (
+                                    <Copy size={14} strokeWidth={1.5} />
+                                  )}
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label="追问 / 引用回复"
+                                  title="追问（引用并自动 @ 该智能体）"
+                                  onClick={() => handleQuoteMessage(ev)}
+                                  className="inline-flex size-7 items-center justify-center rounded-md hover:bg-accent hover:text-foreground"
+                                >
+                                  <CornerUpLeft size={14} strokeWidth={1.5} />
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={`@ ${meta.label}`}
+                                  title={`@ ${meta.label}`}
+                                  onClick={() => handleMentionSender(ev)}
+                                  className="inline-flex size-7 items-center justify-center rounded-md hover:bg-accent hover:text-foreground"
+                                >
+                                  <AtSign size={13.5} strokeWidth={1.5} />
+                                </button>
+                                <span className="px-1.5 text-xs tabular-nums text-muted-foreground/80">
+                                  {formatClock(ev.created_at)}
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+                        ) : (
+                          /* Other Human Peer Message: Clean peer message layout */
+                          <div className="group/msg flex items-start gap-3">
+                            {groupedWithPrev ? (
+                              <div className="w-7 shrink-0" />
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => handleMentionSender(ev)}
+                                title={`@ ${meta.label}`}
+                                className="mt-0.5 shrink-0 transition-opacity hover:opacity-80"
+                              >
+                                <Face name={meta.label} seed={ev.sender_node_id} className="size-7 text-[11px]" />
+                              </button>
+                            )}
+
+                            <div className="min-w-0 max-w-[min(82%,38rem)]">
+                              {!groupedWithPrev && (
+                                <div className="mb-1 flex items-center gap-2 text-xs">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleMentionSender(ev)}
+                                    className="font-medium text-foreground/90 hover:underline"
+                                  >
+                                    {meta.label}
+                                  </button>
+                                  <span className="text-[11px] tabular-nums text-muted-foreground/80">
+                                    {formatClock(ev.created_at)}
+                                  </span>
+                                </div>
+                              )}
+                              <div className="flex items-end gap-1.5">
+                                <div
+                                  className={`min-w-0 rounded-[14px] border px-3.5 py-2.5 text-[14.5px] leading-[1.55] transition-shadow ${
+                                    isHighlighted ? 'ring-2 ring-brand/60' : ''
+                                  } ${
+                                    isLocked
+                                      ? 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+                                      : 'border-border bg-card/70 text-foreground'
+                                  }`}
+                                >
+                                  {replySeq && (
+                                    <button
+                                      type="button"
+                                      onClick={() => jumpToSeq(replySeq)}
+                                      className="mb-2 flex w-full items-center gap-1.5 rounded-md border-s-2 border-foreground/30 bg-muted/60 px-2 py-1 text-left text-[11.5px] text-muted-foreground transition-colors hover:bg-muted"
+                                    >
+                                      <span className="shrink-0 font-medium text-foreground/80">
+                                        {quotedMeta ? quotedMeta.label : `#${replySeq}`}
+                                      </span>
+                                      <span className="truncate">
+                                        {quotedEvent
+                                          ? singleLineExcerpt(quotedEvent.body, 52)
+                                          : '查看原消息'}
+                                      </span>
+                                    </button>
+                                  )}
+                                  {isLocked ? (
+                                    <p className="whitespace-pre-wrap break-words text-xs">
+                                      {ev.body}
+                                    </p>
+                                  ) : (
+                                    <ChatMarkdownBody
+                                      text={ev.body}
+                                      mine={false}
+                                      compact
+                                      linkifyWorkspacePaths={false}
+                                      highlightMentions
+                                    />
+                                  )}
+                                  <GroupMessageFiles
+                                    groupId={groupId}
+                                    files={attachedFiles}
+                                    onPreviewFile={setPreviewFile}
+                                    onReuseFile={attachSpaceFileToComposer}
+                                  />
+                                </div>
+                                <div className="flex shrink-0 items-center gap-0.5 text-muted-foreground opacity-0 transition-opacity group-hover/msg:opacity-100 focus-within:opacity-100">
+                                  {hasLocalAgentMention && (
+                                    <button
+                                      type="button"
+                                      title="重新触发智能体回复"
+                                      disabled={retryMutation.isPending}
+                                      onClick={() => retryMutation.mutate({ seq: ev.seq })}
+                                      className="inline-flex size-6 items-center justify-center rounded-md hover:bg-accent hover:text-foreground disabled:opacity-40"
+                                    >
+                                      <RotateCcw
+                                        size={12.5}
+                                        strokeWidth={1.6}
+                                        className={
+                                          retryingKey === `${ev.seq}:` ? 'animate-spin' : ''
+                                        }
+                                      />
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    title="引用回复"
+                                    onClick={() => handleQuoteMessage(ev)}
+                                    className="inline-flex size-6 items-center justify-center rounded-md hover:bg-accent hover:text-foreground"
+                                  >
+                                    <CornerUpLeft size={13} strokeWidth={1.5} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    title={copiedSeq === ev.seq ? '已复制' : '复制'}
+                                    onClick={() => {
+                                      void copyTextToClipboard(ev.body)
+                                      setCopiedSeq(ev.seq)
+                                      window.setTimeout(() => setCopiedSeq(null), 1200)
+                                    }}
+                                    className="inline-flex size-6 items-center justify-center rounded-md hover:bg-accent hover:text-foreground"
+                                  >
+                                    {copiedSeq === ev.seq ? (
+                                      <Check size={13} strokeWidth={1.5} />
+                                    ) : (
+                                      <Copy size={13} strokeWidth={1.5} />
+                                    )}
+                                  </button>
+                                </div>
+                              </div>
+                              <FailedTurnRetryChips
+                                turns={unmatchedFailedTurns}
+                                isPending={retryMutation.isPending}
+                                retryingKey={retryingKey}
+                                onRetry={(seq, agentId) => retryMutation.mutate({ seq, agentId })}
+                              />
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )
+                  })}
+
+                  {/* In-Stream Calm Thinking Row */}
+                  {Object.entries(activeTypingAgents).map(([aid, aname]) => (
+                    <div key={`typing-${aid}`} className="mt-5 flex items-start gap-3">
+                      <Face
+                        name={aname}
+                        seed={aid}
+                        motion="running"
+                        activity="thinking"
+                        interactive
+                        className="mt-0.5 size-8 shrink-0"
+                      />
+                      <div className="min-w-0 pt-0.5">
+                        <div className="text-xs font-medium text-foreground">{aname}</div>
+                        <div className="mt-1 flex items-center gap-2">
+                          <AiLoadingState label="正在思考" />
+                          <button
+                            type="button"
+                            disabled={stopAgentMutation.isPending}
+                            onClick={() => stopAgentMutation.mutate({ agentId: aid })}
+                            title="停止当前回复回合，释放主窗口"
+                            className="inline-flex items-center gap-1 rounded-md border border-border/80 bg-background px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:border-destructive/40 hover:text-destructive disabled:opacity-40"
+                          >
+                            <Square size={9.5} className="fill-current" />
+                            <span>停止</span>
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+
+                  {/* Background Child Window Tasks */}
+                  {backgroundTasks.map((task) => (
+                    <div key={`bgtask-${task.session_id}`} className="mt-4 flex items-start gap-3">
+                      <Face
+                        name={task.agent_name}
+                        seed={task.agent_id}
+                        motion="running"
+                        activity="working"
+                        interactive
+                        className="mt-0.5 size-8 shrink-0"
+                      />
+                      <div className="min-w-0 flex-1 rounded-xl border border-border/80 bg-muted/35 px-3 py-2 text-xs">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <GitBranch size={12.5} className="shrink-0 text-emerald-500" />
+                            <span className="font-medium text-foreground">{task.agent_name}</span>
+                            <span className="text-[11px] text-muted-foreground">· 子窗口后台处理中</span>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={stopAgentMutation.isPending}
+                            onClick={() =>
+                              stopAgentMutation.mutate({
+                                agentId: task.agent_id,
+                                sessionId: task.session_id,
+                              })
+                            }
+                            title="停止该后台子窗口"
+                            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-border/80 bg-background px-1.5 py-0.5 text-[10.5px] text-muted-foreground transition-colors hover:border-destructive/40 hover:text-destructive disabled:opacity-40"
+                          >
+                            <Square size={9} className="fill-current" />
+                            <span>停止</span>
+                          </button>
+                        </div>
+                        {task.goal && (
+                          <p className="mt-1 truncate text-[11.5px] text-muted-foreground">
+                            {task.goal}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+
+                  <div ref={scrollEndRef} className="h-3" />
+                </div>
+              )}
+            </div>
+
+            {/* Floating Scroll-to-Bottom Pill */}
+            {!isNearBottom && events.length > 0 && (
+              <div className="pointer-events-none absolute inset-x-0 bottom-32 z-20 flex justify-center">
+                <button
+                  type="button"
+                  onClick={() => scrollToBottom('smooth')}
+                  className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-border-accent bg-popover/95 px-3 py-1.5 text-xs font-medium text-foreground shadow-md backdrop-blur transition-colors hover:bg-accent"
+                >
+                  <ArrowDown size={13} />
+                  <span>{unseenCount > 0 ? `${unseenCount} 条新消息` : '回到底部'}</span>
+                </button>
+              </div>
+            )}
+
+            {/* Composer: Exact Astmora 1v1 composer-shell (NO clunky standalone @ button!) */}
+            <div className="shrink-0 bg-background px-4 pb-[calc(env(safe-area-inset-bottom)+0.75rem)] pt-1 sm:px-6">
+              <div className="mx-auto max-w-3xl">
+                <div className="composer-shell relative rounded-xl border border-border-accent bg-card px-3.5 pt-3 pb-2 transition-colors focus-within:border-muted-foreground/45">
+                  {/* Inline @ Autocomplete Popup — exact match to 1v1 slashPopupOpen */}
+                  {mentionMenuOpen && (
+                    <div
+                      role="listbox"
+                      aria-label="提及群智能体或成员"
+                      className="absolute inset-x-0 bottom-full z-30 mb-1.5 overflow-hidden rounded-xl border border-border-accent bg-popover text-popover-foreground shadow-xl shadow-black/35"
+                    >
+                      <div className="flex items-center justify-between border-b border-border/70 px-3 py-1.5 text-[11px] text-muted-foreground">
+                        <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+                          <AtSign size={11.5} strokeWidth={1.7} />
+                          <span>提及智能体或成员</span>
+                        </span>
+                        <span className="hidden sm:inline">↑↓ 选择 · Enter 确认 · Esc 关闭</span>
+                      </div>
+                      <div className="max-h-60 space-y-0.5 overflow-y-auto p-1">
+                        {filteredMentions.length === 0 ? (
+                          <div className="flex items-center justify-between gap-2 px-2.5 py-2 text-xs text-muted-foreground">
+                            <span>
+                              {inlineMention?.query
+                                ? `未找到「${inlineMention.query}」`
+                                : '群里暂无可提及对象'}
+                            </span>
+                            <button
+                              type="button"
+                              onMouseDown={(e) => {
+                                e.preventDefault()
+                                setInlineMention(null)
+                                openInspectorTab('agents')
+                              }}
+                              className="rounded-md px-2 py-0.5 text-[11px] text-foreground hover:bg-muted"
+                            >
+                              + 添加智能体
+                            </button>
+                          </div>
+                        ) : (
+                          filteredMentions.map((target, idx) => {
+                            const active = idx === mentionActiveIdx
+                            return (
+                              <button
+                                key={target.key}
+                                type="button"
+                                role="option"
+                                aria-selected={active}
+                                onMouseEnter={() => setMentionActiveIdx(idx)}
+                                onMouseDown={(e) => {
+                                  e.preventDefault()
+                                  insertMentionTarget(target, 'replace-inline')
+                                }}
+                                className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left transition-colors ${
+                                  active
+                                    ? 'bg-muted text-foreground'
+                                    : 'text-foreground/90 hover:bg-muted/60'
+                                }`}
+                              >
+                                <Face
+                                  name={target.label}
+                                  seed={target.agentId || target.nodeId}
+                                  className="size-6 shrink-0 text-[10px]"
+                                />
+                                <span className="min-w-0 flex-1">
+                                  <span className="flex items-center gap-1.5">
+                                    <span className="truncate text-xs font-medium">
+                                      {target.label}
+                                    </span>
+                                    {target.isAgent && (
+                                      <span className="rounded bg-muted-foreground/15 px-1 text-[10px] text-muted-foreground">
+                                        智能体
+                                      </span>
+                                    )}
+                                  </span>
+                                  {target.hostName && (
+                                    <span className="block truncate text-[11px] text-muted-foreground">
+                                      {target.hostName}
+                                      {target.role ? ` · ${target.role}` : ''}
+                                    </span>
+                                  )}
+                                </span>
+                                <span
+                                  className={`size-1.5 shrink-0 rounded-full ${
+                                    target.online ? 'bg-emerald-500' : 'bg-muted-foreground/35'
+                                  }`}
+                                />
+                              </button>
+                            )
+                          })
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Quote Reply Context Bar */}
+                  {replyTo && (
+                    <div className="mb-2 flex items-center justify-between gap-2 rounded-lg bg-muted/55 px-2.5 py-1.5 text-xs">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <CornerUpLeft size={12} className="shrink-0 text-muted-foreground" />
+                        <span className="shrink-0 font-medium text-foreground">
+                          回复 {replyTo.senderLabel}
+                        </span>
+                        <span className="truncate text-muted-foreground">{replyTo.excerpt}</span>
+                      </div>
+                      <button
+                        type="button"
+                        aria-label="取消引用"
+                        onClick={() => setReplyTo(null)}
+                        className="inline-flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+                      >
+                        <X size={12} />
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Pending Attachments Bar */}
+                  {pendingAttachments.length > 0 && (
+                    <div className="mb-2 flex flex-wrap items-center gap-1.5">
+                      {pendingAttachments.map((item) => {
+                        const name = item.kind === 'local' ? item.file.name : item.file.file_name
+                        const size = item.kind === 'local' ? item.file.size : item.file.size_bytes
+                        const thumbUrl =
+                          item.kind === 'local'
+                            ? item.previewUrl
+                            : item.file.is_image && !item.file.locked
+                              ? groupFileContentUrl(groupId, item.file.id, false)
+                              : undefined
+                        return (
+                          <div
+                            key={item.key}
+                            className="inline-flex max-w-[15rem] items-center gap-1.5 rounded-lg border border-border/80 bg-muted/50 py-1 pe-1.5 ps-1.5 text-xs"
+                          >
+                            {thumbUrl ? (
+                              <img
+                                src={thumbUrl}
+                                alt={name}
+                                className="size-6 shrink-0 rounded object-cover"
+                              />
+                            ) : (
+                              <div className="inline-flex size-6 shrink-0 items-center justify-center rounded bg-background/80 text-muted-foreground">
+                                <FileText size={13} />
+                              </div>
+                            )}
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate text-[11.5px] font-medium text-foreground">
+                                {name}
+                              </div>
+                              <div className="flex items-center gap-1 text-[10px] text-muted-foreground">
+                                <span>{formatFileSize(size)}</span>
+                                <span>·</span>
+                                <span>{item.kind === 'space' ? '群空间复用' : '待上传'}</span>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              aria-label="移除附件"
+                              onClick={() => removePendingAttachment(item.key)}
+                              className="inline-flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+                            >
+                              <X size={11.5} />
+                            </button>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
+
+                  {/* Clean Full-Width Textarea (matching 1v1 messages.tsx) */}
+                  <div>
+                    <textarea
+                      ref={textareaRef}
+                      rows={2}
+                      value={draft}
+                      onChange={(e) =>
+                        handleDraftChange(
+                          e.target.value,
+                          e.target.selectionStart ?? e.target.value.length,
+                        )
+                      }
+                      onClick={(e) => {
+                        const target = e.currentTarget
+                        setInlineMention(
+                          detectInlineMention(
+                            target.value,
+                            target.selectionStart ?? target.value.length,
+                          ),
+                        )
+                      }}
+                      onPaste={handleComposerPaste}
+                      onKeyDown={handleComposerKeyDown}
+                      placeholder={
+                        groupAgents.length > 0
+                          ? `给「${groupTitle}」发消息，输入 @ 提及成员或智能体`
+                          : `给「${groupTitle}」发消息`
+                      }
+                      className="max-h-40 min-h-11 w-full resize-none bg-transparent text-[15px] leading-6 text-foreground outline-none placeholder:text-muted-foreground"
+                    />
+                  </div>
+
+                  {/* Quiet Footer Row (matching 1v1 composer footer) */}
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      multiple
+                      className="hidden"
+                      onChange={(e) => {
+                        if (e.target.files) addLocalFilesToComposer(e.target.files)
+                        e.target.value = ''
+                      }}
+                    />
+                    <button
+                      type="button"
+                      title="添加文件或图片（自动存入群空间，支持 @智能体 分析）"
+                      aria-label="添加文件或图片"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                    >
+                      <Paperclip size={15} strokeWidth={1.6} />
+                    </button>
+                    {mentions.length > 0 ? (
+                      mentions.map((m) => (
+                        <span
+                          key={m.key}
+                          className="inline-flex items-center gap-1 rounded-md bg-muted px-2 py-0.5 text-[11.5px] text-foreground"
+                        >
+                          <span>@{m.label}</span>
+                          {m.hostName && (
+                            <span className="text-[10.5px] text-muted-foreground">
+                              · {m.hostName}
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setMentions((curr) => curr.filter((x) => x.key !== m.key))
+                            }
+                            className="text-muted-foreground hover:text-foreground"
+                          >
+                            <X size={11} />
+                          </button>
+                        </span>
+                      ))
+                    ) : (
+                      <span className="text-[11.5px] text-muted-foreground/70">
+                        {pendingAttachments.length > 0
+                          ? '已附带文件 · 输入 @智能体 即可直接传给智能体分析'
+                          : groupAgents.length > 0
+                            ? '输入 @ 召唤群智能体 · 粘贴/拖入文件 · Enter 发送'
+                            : '端到端加密 · 拖入文件 · Enter 发送'}
+                      </span>
+                    )}
+
+                    <div className="ms-auto">
+                      <button
+                        type="button"
+                        disabled={!canSend}
+                        onClick={() => sendMutation.mutate()}
+                        aria-label="发送"
+                        className={`inline-flex size-7 items-center justify-center rounded-full transition-opacity ${
+                          canSend
+                            ? 'bg-foreground text-background hover:opacity-90'
+                            : 'bg-muted text-muted-foreground opacity-40'
+                        }`}
+                      >
+                        <ArrowUp size={15} strokeWidth={2} />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                {sendErr && <p className="mt-1.5 px-1 text-xs text-destructive">{sendErr}</p>}
+              </div>
+            </div>
+          </div>
+
+          {/* Right Tabbed Inspector Drawer */}
+          {inspectorOpen && (
+            <aside className="flex w-[332px] shrink-0 flex-col border-l border-border bg-background/95">
+              <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border px-3">
+                <div className="flex flex-1 items-center gap-0.5 rounded-lg bg-muted/60 p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setInspectorTab('files')}
+                    className={`inline-flex h-6 flex-1 items-center justify-center gap-1 rounded-md px-2 text-[11.5px] transition-all ${
+                      inspectorTab === 'files'
+                        ? 'bg-background font-medium text-foreground shadow-xs'
+                        : 'text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    <span>文件</span>
+                    <span className="text-[10px] tabular-nums opacity-70">{groupFiles.length}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setInspectorTab('agents')}
+                    className={`inline-flex h-6 flex-1 items-center justify-center gap-1 rounded-md px-2 text-[11.5px] transition-all ${
+                      inspectorTab === 'agents'
+                        ? 'bg-background font-medium text-foreground shadow-xs'
+                        : 'text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    <span>智能体</span>
+                    <span className="text-[10px] tabular-nums opacity-70">{groupAgents.length}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setInspectorTab('members')}
+                    className={`relative inline-flex h-6 flex-1 items-center justify-center gap-1 rounded-md px-2 text-[11.5px] transition-all ${
+                      inspectorTab === 'members'
+                        ? 'bg-background font-medium text-foreground shadow-xs'
+                        : 'text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    <span>成员</span>
+                    <span className="text-[10px] tabular-nums opacity-70">{members.length}</span>
+                    {pendingRequests.length > 0 && (
+                      <span className="size-1.5 rounded-full bg-destructive" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setInspectorTab('settings')}
+                    title="群设置"
+                    className={`inline-flex size-6 shrink-0 items-center justify-center rounded-md transition-all ${
+                      inspectorTab === 'settings'
+                        ? 'bg-background text-foreground shadow-xs'
+                        : 'text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    <Settings2 size={12.5} strokeWidth={1.6} />
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setInspectorOpen(false)}
+                  className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+                >
+                  <X size={14} />
+                </button>
+              </div>
+
+              <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-3.5">
+                {inspectorTab === 'files' && (
+                  <div className="space-y-3">
+                    <input
+                      ref={spaceUploadInputRef}
+                      type="file"
+                      multiple
+                      className="hidden"
+                      onChange={(e) => {
+                        const list = e.target.files ? Array.from(e.target.files) : []
+                        if (list.length > 0) spaceUploadMutation.mutate(list)
+                        e.target.value = ''
+                      }}
+                    />
+                    {/* Storage Summary Strip */}
+                    <div className="flex items-center justify-between gap-2 rounded-xl border border-border/80 bg-muted/30 px-3 py-2.5">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-foreground">
+                          <Cloud
+                            size={13}
+                            className={storageBackend === 's3' ? 'text-emerald-500' : 'text-muted-foreground'}
+                          />
+                          <span>{storageBackend === 's3' ? 'S3 加密云盘' : 'Hub 本地加密'}</span>
+                        </div>
+                        <div className="mt-0.5 text-[10.5px] tabular-nums text-muted-foreground">
+                          {groupFiles.length} 个文件 · {formatGroupFileBytes(totalGroupBytes)} · E2EE
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={spaceUploadMutation.isPending}
+                        onClick={() => spaceUploadInputRef.current?.click()}
+                        className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg bg-foreground px-2.5 text-[11px] font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-40"
+                      >
+                        <Upload size={11.5} />
+                        <span>{spaceUploadMutation.isPending ? '上传中…' : '上传'}</span>
+                      </button>
+                    </div>
+
+                    {/* Search + Filter + View Mode */}
+                    <div className="space-y-2">
+                      <div className="flex items-center gap-1.5">
+                        <div className="relative flex-1">
+                          <Search
+                            size={12.5}
+                            className="pointer-events-none absolute start-2.5 top-1/2 -translate-y-1/2 text-muted-foreground"
+                          />
+                          <input
+                            value={fileSearch}
+                            onChange={(e) => setFileSearch(e.target.value)}
+                            placeholder="搜索文件名或上传者…"
+                            className="h-7 w-full rounded-lg border border-border bg-background pe-2.5 ps-7 text-xs text-foreground outline-none focus:border-ring"
+                          />
+                        </div>
+                        <div className="flex shrink-0 items-center rounded-lg border border-border bg-muted/35 p-0.5">
+                          <button
+                            type="button"
+                            title="列表视图"
+                            onClick={() => setFileViewMode('list')}
+                            className={`inline-flex size-6 items-center justify-center rounded-md transition-colors ${
+                              fileViewMode === 'list'
+                                ? 'bg-background text-foreground shadow-xs'
+                                : 'text-muted-foreground hover:text-foreground'
+                            }`}
+                          >
+                            <ListIcon size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            title="网格视图"
+                            onClick={() => setFileViewMode('grid')}
+                            className={`inline-flex size-6 items-center justify-center rounded-md transition-colors ${
+                              fileViewMode === 'grid'
+                                ? 'bg-background text-foreground shadow-xs'
+                                : 'text-muted-foreground hover:text-foreground'
+                            }`}
+                          >
+                            <LayoutGrid size={12} />
+                          </button>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1 text-[11px]">
+                        {(
+                          [
+                            ['all', `全部 ${groupFileCounts.all}`],
+                            ['doc', `表格·文档 ${groupFileCounts.doc}`],
+                            ['image', `图片 ${groupFileCounts.image}`],
+                          ] as const
+                        ).map(([key, label]) => (
+                          <button
+                            key={key}
+                            type="button"
+                            onClick={() => setFileFilter(key)}
+                            className={`rounded-md px-2 py-0.5 tabular-nums transition-colors ${
+                              fileFilter === key
+                                ? 'bg-muted font-medium text-foreground'
+                                : 'text-muted-foreground hover:bg-muted/50 hover:text-foreground'
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {spaceUploadErr && (
+                      <p className="text-[11px] text-destructive">{spaceUploadErr}</p>
+                    )}
+
+                    {filesQuery.isLoading ? (
+                      <p className="py-6 text-center text-xs text-muted-foreground">正在加载群空间…</p>
+                    ) : filteredGroupFiles.length === 0 ? (
+                      <div className="rounded-xl border border-dashed border-border p-5 text-center text-xs text-muted-foreground">
+                        <FolderOpen size={20} className="mx-auto mb-2 opacity-60" />
+                        <p className="font-medium text-foreground/80">
+                          {groupFiles.length === 0 ? '群空间暂无文件' : '没有匹配的文件'}
+                        </p>
+                        <p className="mt-1 text-[11px] leading-relaxed">
+                          群聊附件与智能体导出的报表都会加密保留在此，支持点击预览、下载或一键引用给智能体
+                        </p>
+                      </div>
+                    ) : fileViewMode === 'grid' ? (
+                      <div className="grid grid-cols-2 gap-2">
+                        {filteredGroupFiles.map((f) => {
+                          const visual = getGroupFileVisualMeta(f.file_name, f.mime_type)
+                          const imgOk = (f.is_image || isImageMime(f.mime_type)) && !f.locked
+                          return (
+                            <div
+                              key={f.id}
+                              role="button"
+                              tabIndex={0}
+                              onClick={() => setPreviewFile(f)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                  e.preventDefault()
+                                  setPreviewFile(f)
+                                }
+                              }}
+                              className="group/fg flex cursor-pointer flex-col overflow-hidden rounded-xl border border-border/80 bg-card/60 transition-all hover:border-foreground/25 hover:bg-card"
+                            >
+                              <div className="relative flex h-24 items-center justify-center overflow-hidden bg-muted/35">
+                                {imgOk ? (
+                                  <img
+                                    src={groupFileContentUrl(groupId, f.id, false)}
+                                    alt={f.file_name}
+                                    loading="lazy"
+                                    className="size-full object-cover transition-transform duration-200 group-hover/fg:scale-[1.03]"
+                                  />
+                                ) : (
+                                  <div
+                                    className={`inline-flex size-11 items-center justify-center rounded-xl ${visual.tileClass}`}
+                                  >
+                                    <GroupFileTypeIcon kind={visual.kind} size={22} />
+                                  </div>
+                                )}
+                                <span
+                                  className={`absolute end-1.5 top-1.5 rounded px-1.5 py-0.5 text-[9.5px] font-semibold backdrop-blur-xs ${visual.badgeClass}`}
+                                >
+                                  {visual.badge}
+                                </span>
+                              </div>
+                              <div className="p-2">
+                                <div
+                                  className="truncate text-[11.5px] font-medium text-foreground"
+                                  title={f.file_name}
+                                >
+                                  {f.file_name}
+                                </div>
+                                <div className="mt-1 flex items-center justify-between text-[10px] text-muted-foreground">
+                                  <span className="tabular-nums">{formatGroupFileBytes(f.size_bytes)}</span>
+                                  <button
+                                    type="button"
+                                    title="引用给智能体"
+                                    onClick={(e) => {
+                                      e.stopPropagation()
+                                      attachSpaceFileToComposer(f)
+                                    }}
+                                    className="rounded px-1.5 py-0.5 text-foreground hover:bg-muted"
+                                  >
+                                    引用
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {filteredGroupFiles.map((f) => {
+                          const canDelete = canManage || f.uploader_node_id === effectiveSelfNodeId
+                          const imgOk = (f.is_image || isImageMime(f.mime_type)) && !f.locked
+                          const visual = getGroupFileVisualMeta(f.file_name, f.mime_type)
+                          return (
+                            <div
+                              key={f.id}
+                              role="button"
+                              tabIndex={0}
+                              onClick={() => setPreviewFile(f)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                  e.preventDefault()
+                                  setPreviewFile(f)
+                                }
+                              }}
+                              className="group/f cursor-pointer rounded-xl border border-border/80 bg-card/55 p-2.5 text-xs transition-all hover:border-foreground/25 hover:bg-card"
+                            >
+                              <div className="flex items-start gap-2.5">
+                                {imgOk ? (
+                                  <div className="size-10 shrink-0 overflow-hidden rounded-lg border border-border/60 bg-muted">
+                                    <img
+                                      src={groupFileContentUrl(groupId, f.id, false)}
+                                      alt={f.file_name}
+                                      loading="lazy"
+                                      className="size-full object-cover"
+                                    />
+                                  </div>
+                                ) : (
+                                  <div
+                                    className={`inline-flex size-10 shrink-0 items-center justify-center rounded-lg ${visual.tileClass}`}
+                                  >
+                                    <GroupFileTypeIcon kind={visual.kind} size={18} />
+                                  </div>
+                                )}
+                                <div className="min-w-0 flex-1">
+                                  <div
+                                    className="truncate text-[12.5px] font-medium text-foreground"
+                                    title={f.file_name}
+                                  >
+                                    {f.file_name}
+                                  </div>
+                                  <div className="mt-1 flex flex-wrap items-center gap-x-1.5 text-[10.5px] text-muted-foreground">
+                                    <span
+                                      className={`rounded px-1 py-px text-[9.5px] font-semibold ${visual.badgeClass}`}
+                                    >
+                                      {visual.badge}
+                                    </span>
+                                    <span className="tabular-nums">
+                                      {formatGroupFileBytes(f.size_bytes)}
+                                    </span>
+                                    <span>·</span>
+                                    <span className="truncate">
+                                      {f.uploader_name || shortNode(f.uploader_node_id)}
+                                    </span>
+                                    {f.encrypted && <Lock size={9.5} className="text-emerald-500" />}
+                                  </div>
+                                </div>
+                              </div>
+                              <div
+                                className="mt-2 flex items-center justify-between gap-1 border-t border-border/50 pt-1.5"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <div className="flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    title="在线预览文件内容"
+                                    onClick={() => setPreviewFile(f)}
+                                    className="inline-flex h-6 items-center gap-1 rounded-md border border-border-accent bg-background px-2 text-[10.5px] font-medium text-foreground hover:bg-muted"
+                                  >
+                                    <Eye size={10.5} />
+                                    <span>预览</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    title="引用到输入框（可直接 @智能体 分析）"
+                                    onClick={() => attachSpaceFileToComposer(f)}
+                                    className="inline-flex h-6 items-center gap-1 rounded-md border border-border/80 bg-background px-2 text-[10.5px] text-muted-foreground hover:bg-muted hover:text-foreground"
+                                  >
+                                    <Paperclip size={10.5} />
+                                    <span>引用</span>
+                                  </button>
+                                </div>
+                                <div className="flex items-center gap-0.5">
+                                  <a
+                                    href={groupFileContentUrl(groupId, f.id, true)}
+                                    download={f.file_name}
+                                    title="下载"
+                                    className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+                                  >
+                                    <Download size={12} />
+                                  </a>
+                                  {canDelete && (
+                                    <button
+                                      type="button"
+                                      title="从群空间删除"
+                                      disabled={deleteFileMutation.isPending}
+                                      onClick={() => deleteFileMutation.mutate(f.id)}
+                                      className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-destructive/10 hover:text-destructive disabled:opacity-40"
+                                    >
+                                      <Trash2 size={12} />
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {inspectorTab === 'agents' && (
+                  <>
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between text-[11px] font-medium text-muted-foreground">
+                        <span>群内智能体 ({groupAgents.length})</span>
+                        <span>输入 @ 触发</span>
+                      </div>
+                      {groupAgents.length === 0 ? (
+                        <div className="rounded-lg border border-dashed border-border p-4 text-center text-xs text-muted-foreground">
+                          <p>暂未添加智能体</p>
+                          <p className="mt-1 text-[11px]">从下方添加当前主机的智能体</p>
+                        </div>
+                      ) : (
+                        <div className="space-y-1.5">
+                          {groupAgents.map((ga) => {
+                            const canRemove = canManage || ga.node_id === effectiveSelfNodeId
+                            const target: MentionTarget = {
+                              key: `agent:${ga.node_id}:${ga.agent_id}`,
+                              label: ga.agent_name || ga.agent_id,
+                              hostName: ga.device_name || shortNode(ga.node_id),
+                              role: ga.role,
+                              nodeId: ga.node_id,
+                              agentId: ga.agent_id,
+                              isAgent: true,
+                              online: ga.online,
+                            }
+                            return (
+                              <div
+                                key={target.key}
+                                className="flex items-center justify-between gap-2 rounded-lg border border-border/80 bg-card/50 px-2.5 py-2 text-xs"
+                              >
+                                <div className="flex min-w-0 items-center gap-2.5">
+                                  <div className="relative shrink-0">
+                                    <Face name={target.label} seed={ga.agent_id} className="size-7 text-[11px]" />
+                                    <span
+                                      className={`absolute -bottom-0.5 -end-0.5 size-2 rounded-full ring-2 ring-background ${
+                                        ga.online ? 'bg-emerald-500' : 'bg-muted-foreground/40'
+                                      }`}
+                                    />
+                                  </div>
+                                  <div className="min-w-0">
+                                    <div className="truncate font-medium text-foreground">
+                                      {target.label}
+                                    </div>
+                                    <div className="truncate text-[10.5px] text-muted-foreground">
+                                      {target.hostName} · {ga.agent_id}
+                                    </div>
+                                  </div>
+                                </div>
+                                <div className="flex shrink-0 items-center gap-0.5">
+                                  <button
+                                    type="button"
+                                    title={`@ ${target.label}`}
+                                    onClick={() => insertMentionTarget(target, 'append')}
+                                    className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+                                  >
+                                    <AtSign size={12.5} />
+                                  </button>
+                                  {canRemove && (
+                                    <button
+                                      type="button"
+                                      title="移出群聊"
+                                      disabled={removeAgentMutation.isPending}
+                                      onClick={() => removeAgentMutation.mutate(ga)}
+                                      className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                                    >
+                                      <X size={12} />
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            )
+                          })}
+                        </div>
+                      )}
+                    </div>
+
+                    <Separator />
+
+                    <div className="space-y-2">
+                      <div className="text-[11px] font-medium text-muted-foreground">
+                        添加本主机（{effectiveSelfName || '当前主机'}）智能体
+                      </div>
+                      {addableLocalAgents.length === 0 ? (
+                        <p className="text-[11px] text-muted-foreground">
+                          本主机所有智能体均已加入本群。
+                        </p>
+                      ) : (
+                        <div className="space-y-1.5">
+                          {addableLocalAgents.map((a) => (
+                            <div
+                              key={a.id}
+                              className="flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-xs hover:bg-muted/50"
+                            >
+                              <div className="flex min-w-0 items-center gap-2">
+                                <Face name={a.name || a.id} seed={a.id} className="size-6 shrink-0 text-[10px]" />
+                                <div className="min-w-0">
+                                  <div className="truncate font-medium text-foreground">
+                                    {a.name || a.id}
+                                  </div>
+                                  <div className="truncate text-[10.5px] text-muted-foreground">
+                                    {a.id}
+                                  </div>
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={addAgentMutation.isPending}
+                                onClick={() =>
+                                  addAgentMutation.mutate({
+                                    id: a.id,
+                                    name: a.name || a.id,
+                                  })
+                                }
+                                className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-border-accent px-2 text-[11px] text-foreground hover:bg-muted disabled:opacity-40"
+                              >
+                                <Plus size={11} />
+                                添加
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </>
+                )}
+
+                {inspectorTab === 'members' && (
+                  <>
+                    {pendingRequests.length > 0 && (
+                      <div className="space-y-2">
+                        <div className="flex items-center gap-1.5 text-[11px] font-medium text-foreground">
+                          <UserCheck size={13} />
+                          <span>待审批入群 ({pendingRequests.length})</span>
+                        </div>
+                        <div className="space-y-2">
+                          {pendingRequests.map((req) => (
+                            <div
+                              key={req.id}
+                              className="space-y-2 rounded-lg border border-border bg-card/60 p-2.5 text-xs"
+                            >
+                              <div>
+                                <div className="font-medium text-foreground">
+                                  {req.device_name || shortNode(req.node_id)}
+                                </div>
+                                <div className="font-mono text-[10px] text-muted-foreground">
+                                  {shortNode(req.node_id)}
+                                </div>
+                              </div>
+                              {req.message && (
+                                <div className="text-[11px] text-muted-foreground">
+                                  “{req.message}”
+                                </div>
+                              )}
+                              <div className="flex gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={reviewMutation.isPending}
+                                  onClick={() =>
+                                    reviewMutation.mutate({ reqId: req.id, approve: true })
+                                  }
+                                  className="flex-1 rounded-md bg-foreground px-2 py-1 text-[11px] font-medium text-background hover:opacity-90"
+                                >
+                                  批准
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={reviewMutation.isPending}
+                                  onClick={() =>
+                                    reviewMutation.mutate({ reqId: req.id, approve: false })
+                                  }
+                                  className="rounded-md border border-border px-2.5 py-1 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground"
+                                >
+                                  拒绝
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                        <Separator />
+                      </div>
+                    )}
+
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between text-[11px] font-medium text-muted-foreground">
+                        <span>群成员 ({sortedMembers.length})</span>
+                        <span>{onlineCount} 在线</span>
+                      </div>
+                      <div className="space-y-0.5">
+                        {sortedMembers.map((m) => {
+                          const isSelf = m.node_id === effectiveSelfNodeId
+                          const label = m.device_name || shortNode(m.node_id)
+                          return (
+                            <div
+                              key={m.node_id}
+                              className="flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-xs hover:bg-muted/50"
+                            >
+                              <div className="flex min-w-0 items-center gap-2.5">
+                                <div className="relative shrink-0">
+                                  <Face name={label} seed={m.node_id} className="size-7 text-[11px]" />
+                                  <span
+                                    className={`absolute -bottom-0.5 -end-0.5 size-2 rounded-full ring-2 ring-background ${
+                                      m.online ? 'bg-emerald-500' : 'bg-muted-foreground/40'
+                                    }`}
+                                  />
+                                </div>
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="truncate font-medium text-foreground">
+                                      {label}
+                                    </span>
+                                    {m.role === 'owner' && (
+                                      <span className="rounded bg-muted px-1 text-[10px] text-muted-foreground">
+                                        群主
+                                      </span>
+                                    )}
+                                    {isSelf && (
+                                      <span className="rounded bg-muted px-1 text-[10px] text-muted-foreground">
+                                        本机
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="truncate font-mono text-[10px] text-muted-foreground">
+                                    {roleLabel(m.role)} · {shortNode(m.node_id)}
+                                  </div>
+                                </div>
+                              </div>
+
+                              <div className="flex shrink-0 items-center gap-0.5">
+                                {!isSelf && (
+                                  <button
+                                    type="button"
+                                    title={`@ ${label}`}
+                                    onClick={() =>
+                                      insertMentionTarget(
+                                        {
+                                          key: `node:${m.node_id}`,
+                                          label,
+                                          hostName: '',
+                                          nodeId: m.node_id,
+                                          isAgent: false,
+                                          online: m.online,
+                                        },
+                                        'append',
+                                      )
+                                    }
+                                    className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+                                  >
+                                    <AtSign size={12} />
+                                  </button>
+                                )}
+                                {canManage && !isSelf && m.role !== 'owner' && (
+                                  <button
+                                    type="button"
+                                    title="移除成员"
+                                    disabled={kickMutation.isPending}
+                                    onClick={() => kickMutation.mutate(m.node_id)}
+                                    className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                                  >
+                                    <UserMinus size={12} />
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    </div>
+                  </>
+                )}
+
+                {inspectorTab === 'settings' && (
+                  <GroupSettingsPanel
+                    groupId={groupId}
+                    group={group ?? null}
+                    hasKey={hasKey}
+                    selfName={effectiveSelfName}
+                    selfNodeId={effectiveSelfNodeId}
+                    onOpenInvite={() => setInviteOpen(true)}
+                    onOpenImportKey={() => setKeyImportOpen(true)}
+                    onGroupRemoved={onGroupRemoved}
+                  />
+                )}
+              </div>
+            </aside>
+          )}
+        </div>
+
+        {/* Invite Modal */}
+        <Dialog open={inviteOpen} onOpenChange={setInviteOpen}>
+          <DialogContent className="sm:max-w-md">
+            <DialogHeader>
+              <DialogTitle className="flex items-center gap-2">
+                <QrCode size={16} />
+                邀请加入「{groupTitle}」
+              </DialogTitle>
+              <DialogDescription>
+                对方手机扫码或在「消息 → 加入群聊」中粘贴下方邀请链接（已内置端到端加密密钥，不经 Hub 明文传输）。
+              </DialogDescription>
+            </DialogHeader>
+            {inviteQuery.isLoading ? (
+              <p className="py-6 text-center text-xs text-muted-foreground">正在生成邀请链接…</p>
+            ) : inviteQuery.data ? (
+              <div className="space-y-3 py-1">
+                {inviteQuery.data.qrSvg && (
+                  <div
+                    className="mx-auto flex size-52 items-center justify-center overflow-hidden rounded-2xl border border-border bg-white p-3 [&>svg]:size-full"
+                    dangerouslySetInnerHTML={{ __html: inviteQuery.data.qrSvg }}
+                  />
+                )}
+                <div className="rounded-lg border border-border bg-muted/40 p-2.5 font-mono text-[11px] break-all text-foreground">
+                  {inviteQuery.data.inviteUri}
+                </div>
+                <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+                  <span>
+                    {inviteQuery.data.hasKey
+                      ? '已包含 AES-256-GCM 群密钥'
+                      : '当前主机无群密钥，仅包含群 ID'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void copyTextToClipboard(inviteQuery.data!.inviteUri)
+                      setCopiedInvite(true)
+                      window.setTimeout(() => setCopiedInvite(false), 1800)
+                    }}
+                    className="inline-flex items-center gap-1 rounded-md bg-foreground px-3 py-1.5 text-xs font-medium text-background hover:opacity-90"
+                  >
+                    {copiedInvite ? <Check size={12} /> : <Copy size={12} />}
+                    {copiedInvite ? '已复制' : '复制邀请链接'}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <p className="py-4 text-xs text-destructive">生成邀请链接失败</p>
+            )}
+          </DialogContent>
+        </Dialog>
+
+        {/* Import E2EE Key Modal */}
+        <Dialog open={keyImportOpen} onOpenChange={setKeyImportOpen}>
+          <DialogContent className="sm:max-w-md">
+            <DialogHeader>
+              <DialogTitle className="flex items-center gap-2">
+                <KeyRound size={16} />
+                导入端到端群密钥
+              </DialogTitle>
+              <DialogDescription>
+                粘贴完整的群邀请链接（`astmora://group-invite?...`）或 32 字节 Base64URL 群密钥，立即解密历史消息。
+              </DialogDescription>
+            </DialogHeader>
+            <div className="space-y-2 py-1">
+              <textarea
+                rows={3}
+                value={keyInput}
+                onChange={(e) => setKeyInput(e.target.value)}
+                placeholder="astmora://group-invite?... 或 Base64URL 群密钥"
+                className="w-full resize-none rounded-md border border-border bg-background px-3 py-2 font-mono text-xs text-foreground outline-none focus:border-ring"
+              />
+              {keyErr && <p className="text-xs text-destructive">{keyErr}</p>}
+            </div>
+            <DialogFooter>
+              <button
+                type="button"
+                onClick={() => setKeyImportOpen(false)}
+                className="rounded-md border border-border px-3 py-1.5 text-xs text-muted-foreground hover:bg-muted"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={!keyInput.trim() || importKeyMutation.isPending}
+                onClick={() => importKeyMutation.mutate()}
+                className="rounded-md bg-foreground px-3.5 py-1.5 text-xs font-medium text-background hover:opacity-90 disabled:opacity-40"
+              >
+                {importKeyMutation.isPending ? '导入中…' : '导入并解密'}
+              </button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+
+        {/* Universal Studio File Preview Modal (Excel / CSV / Word / PPT / PDF / Markdown / Code / Image / Archive) */}
+        <GroupFilePreviewDialog
+          groupId={groupId}
+          file={previewFile}
+          onClose={() => setPreviewFile(null)}
+          onReuseFile={attachSpaceFileToComposer}
+        />
+      </section>
+    </BlocksThemeProvider>
+  )
+}

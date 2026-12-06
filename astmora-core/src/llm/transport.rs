@@ -1,0 +1,536 @@
+use std::time::{Duration, Instant};
+
+use tokio::sync::watch;
+
+use super::error::{transport_message, LlmError};
+
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Quiet gap allowed before response headers and between stream chunks (legacy default).
+pub const STALL_TIMEOUT: Duration = Duration::from_secs(60);
+pub const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_STREAM_STALL_SECS: u64 = 35;
+pub const MAX_HEADER_STALL_RETRIES: usize = 2;
+pub const DEFAULT_LLM_TIMEOUT_SECS: u64 = 600;
+pub const DEFAULT_LLM_MAX_RETRIES: usize = 6;
+pub const DEFAULT_LLM_STREAM_RETRIES: usize = 2;
+const MAX_RETRY_BACKOFF_SECS: u64 = 32;
+
+/// Build a streaming HTTP client with TCP keepalive and idle-pool pruning,
+/// without a fixed whole-request timeout that would sever active long streams.
+pub fn streaming_http_client() -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .tcp_keepalive(Duration::from_secs(15))
+        .pool_idle_timeout(Duration::from_secs(20))
+        .build()
+}
+
+pub fn llm_max_retries() -> usize {
+    std::env::var("ASTMORA_LLM_MAX_RETRIES")
+        .or_else(|_| std::env::var("ASTMORA_NEXT_LLM_MAX_RETRIES"))
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.min(10))
+        .unwrap_or(DEFAULT_LLM_MAX_RETRIES)
+}
+
+pub fn llm_stream_retries() -> usize {
+    std::env::var("ASTMORA_LLM_STREAM_RETRIES")
+        .or_else(|_| std::env::var("ASTMORA_NEXT_LLM_STREAM_RETRIES"))
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.min(5))
+        .unwrap_or(DEFAULT_LLM_STREAM_RETRIES)
+}
+
+pub fn stream_stall_timeout() -> Duration {
+    let raw = std::env::var("ASTMORA_LLM_STALL_TIMEOUT_SECS")
+        .or_else(|_| std::env::var("ASTMORA_NEXT_LLM_STALL_TIMEOUT_SECS"))
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|s| s.clamp(10, 300))
+        .unwrap_or(DEFAULT_STREAM_STALL_SECS);
+    Duration::from_secs(raw)
+}
+
+pub fn transport_retryable(error: &reqwest::Error) -> bool {
+    error.is_connect() || error.is_timeout() || error.is_request() || error.is_body()
+}
+
+pub fn is_retryable_http_status(code: u16) -> bool {
+    matches!(code, 408 | 429 | 500 | 502 | 503 | 504 | 529)
+}
+
+/// Classify whether a non-2xx HTTP response (including transient burst-concurrency /
+/// quota / overload messages wrapped inside HTTP 400) should be retried with backoff.
+pub fn is_retryable_http_body(code: u16, body: &str) -> bool {
+    if is_retryable_http_status(code) {
+        return true;
+    }
+    if code != 400 {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    if [
+        "invalid_request",
+        "context_length_exceeded",
+        "maximum context length",
+        "invalid_api_key",
+        "authentication_error",
+        "model_not_found",
+        "unsupported_parameter",
+        "invalid_type",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        return false;
+    }
+    lower.contains("instant inference")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("too many requests")
+        || lower.contains("temporarily overloaded")
+        || lower.contains("server overloaded")
+        || lower.contains("service unavailable")
+        || lower.contains("high demand")
+        || lower.contains("try again later")
+        || (lower.contains("capacity")
+            && (lower.contains("exceeded")
+                || lower.contains("temporarily")
+                || lower.contains("limit")))
+        || (lower.contains("concurrent")
+            && (lower.contains("limit") || lower.contains("quota") || lower.contains("requests")))
+}
+
+pub fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+pub fn retry_backoff_delay(
+    attempt: usize,
+    base: Duration,
+    retry_after_secs: Option<u64>,
+) -> Duration {
+    if let Some(secs) = retry_after_secs {
+        return Duration::from_secs(secs.min(30));
+    }
+    let mult = 1u32.checked_shl(attempt.min(5) as u32).unwrap_or(32);
+    let max_delay = Duration::from_secs(MAX_RETRY_BACKOFF_SECS);
+    base.saturating_mul(mult).min(max_delay)
+}
+
+/// Compute exponential backoff delay with optional bounded per-window jitter so
+/// parallel sibling sessions desynchronize retries on burst quota errors.
+pub fn retry_backoff_delay_with_jitter(
+    attempt: usize,
+    base: Duration,
+    retry_after_secs: Option<u64>,
+    jitter_ms: u64,
+) -> Duration {
+    if retry_after_secs.is_some() {
+        return retry_backoff_delay(attempt, base, retry_after_secs);
+    }
+    let base_delay = retry_backoff_delay(attempt, base, None);
+    let max_delay = Duration::from_secs(MAX_RETRY_BACKOFF_SECS);
+    base_delay
+        .saturating_add(Duration::from_millis(jitter_ms.min(1000)))
+        .min(max_delay)
+}
+
+pub async fn sleep_with_cancel(
+    delay: Duration,
+    cancel: Option<&mut watch::Receiver<bool>>,
+) -> Result<(), LlmError> {
+    if delay.is_zero() {
+        return if is_cancelled(cancel.as_deref()) {
+            Err(LlmError::Cancelled)
+        } else {
+            Ok(())
+        };
+    }
+    match cancel {
+        Some(rx) => {
+            tokio::select! {
+                biased;
+                () = wait_cancel(rx) => Err(LlmError::Cancelled),
+                () = tokio::time::sleep(delay) => Ok(()),
+            }
+        }
+        None => {
+            tokio::time::sleep(delay).await;
+            Ok(())
+        }
+    }
+}
+
+/// Send once, retrying once on a fresh connection when a pooled keepalive socket
+/// fails in transit.
+pub async fn send_retrying(
+    builder: reqwest::RequestBuilder,
+) -> Result<reqwest::Response, reqwest::Error> {
+    let retry = builder.try_clone();
+    match builder.send().await {
+        Ok(response) => Ok(response),
+        Err(error) if transport_retryable(&error) => match retry {
+            Some(retry) => retry.send().await,
+            None => Err(error),
+        },
+        Err(error) => Err(error),
+    }
+}
+
+/// Wait for HTTP response headers with cancellable exponential backoff retries across
+/// transient transport failures (`connect` / `timeout` / stalled headers) and retryable
+/// upstream HTTP statuses (`408`/`429`/`5xx`/`529`).
+pub async fn send_for_stream(
+    builder: reqwest::RequestBuilder,
+    cancel: Option<&mut watch::Receiver<bool>>,
+) -> Result<reqwest::Response, LlmError> {
+    let header_timeout = stream_stall_timeout().min(HEADER_TIMEOUT);
+    send_for_stream_with_timeouts(
+        builder,
+        cancel,
+        llm_max_retries(),
+        Duration::from_secs(1),
+        header_timeout,
+        MAX_HEADER_STALL_RETRIES,
+    )
+    .await
+}
+
+pub async fn send_for_stream_with_retry(
+    builder: reqwest::RequestBuilder,
+    cancel: Option<&mut watch::Receiver<bool>>,
+    max_retries: usize,
+    base_backoff: Duration,
+) -> Result<reqwest::Response, LlmError> {
+    send_for_stream_with_timeouts(
+        builder,
+        cancel,
+        max_retries,
+        base_backoff,
+        STALL_TIMEOUT,
+        max_retries,
+    )
+    .await
+}
+
+pub async fn send_for_stream_with_timeouts(
+    mut builder: reqwest::RequestBuilder,
+    mut cancel: Option<&mut watch::Receiver<bool>>,
+    max_retries: usize,
+    base_backoff: Duration,
+    header_timeout: Duration,
+    max_header_stall_retries: usize,
+) -> Result<reqwest::Response, LlmError> {
+    let mut header_stalls = 0usize;
+    for attempt in 0..=max_retries {
+        if is_cancelled(cancel.as_deref()) {
+            return Err(LlmError::Cancelled);
+        }
+        let next_builder = if attempt < max_retries {
+            builder.try_clone()
+        } else {
+            None
+        };
+
+        let fut = tokio::time::timeout(header_timeout, builder.send());
+        let result = match cancel.as_deref_mut() {
+            Some(rx) => {
+                tokio::select! {
+                    biased;
+                    () = wait_cancel(rx) => return Err(LlmError::Cancelled),
+                    res = fut => res,
+                }
+            }
+            None => fut.await,
+        };
+
+        match result {
+            Ok(Ok(response)) => {
+                let code = response.status().as_u16();
+                if is_retryable_http_status(code) {
+                    if let Some(retry_req) = next_builder {
+                        let retry_after = parse_retry_after_secs(response.headers());
+                        let delay = retry_backoff_delay(attempt, base_backoff, retry_after);
+                        tracing::warn!(
+                            http_status = code,
+                            attempt = attempt + 1,
+                            max_retries,
+                            backoff_ms = delay.as_millis() as u64,
+                            "LLM upstream returned retryable HTTP status; backing off before retry"
+                        );
+                        drop(response);
+                        sleep_with_cancel(delay, cancel.as_deref_mut()).await?;
+                        builder = retry_req;
+                        continue;
+                    }
+                }
+                return Ok(response);
+            }
+            Ok(Err(error)) => {
+                if transport_retryable(&error) {
+                    if let Some(retry_req) = next_builder {
+                        let delay = retry_backoff_delay(attempt, base_backoff, None);
+                        tracing::warn!(
+                            error = %transport_message(&error),
+                            attempt = attempt + 1,
+                            max_retries,
+                            backoff_ms = delay.as_millis() as u64,
+                            "LLM transport error before stream; backing off before retry"
+                        );
+                        sleep_with_cancel(delay, cancel.as_deref_mut()).await?;
+                        builder = retry_req;
+                        continue;
+                    }
+                }
+                return Err(LlmError::StreamError(transport_message(&error)));
+            }
+            Err(_) => {
+                if header_stalls < max_header_stall_retries {
+                    if let Some(retry_req) = next_builder {
+                        header_stalls += 1;
+                        let delay = retry_backoff_delay(attempt, base_backoff, None);
+                        tracing::warn!(
+                            attempt = attempt + 1,
+                            header_stalls,
+                            max_header_stall_retries,
+                            max_retries,
+                            backoff_ms = delay.as_millis() as u64,
+                            "LLM response headers stalled; backing off before retry"
+                        );
+                        sleep_with_cancel(delay, cancel.as_deref_mut()).await?;
+                        builder = retry_req;
+                        continue;
+                    }
+                }
+                return Err(LlmError::StreamError("response headers stalled".into()));
+            }
+        }
+    }
+
+    Err(LlmError::StreamError("exhausted LLM transport retries".into()))
+}
+
+/// Total model-stream budget from `ASTMORA_NEXT_LLM_TIMEOUT_SECONDS` (fallback `ASTMORA_LLM_TIMEOUT_SECONDS`).
+pub fn llm_timeout() -> Duration {
+    let raw = std::env::var("ASTMORA_NEXT_LLM_TIMEOUT_SECONDS")
+        .or_else(|_| std::env::var("ASTMORA_LLM_TIMEOUT_SECONDS"))
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok());
+    clamp_llm_timeout(raw)
+}
+
+pub fn clamp_llm_timeout(raw: Option<u64>) -> Duration {
+    Duration::from_secs(raw.unwrap_or(DEFAULT_LLM_TIMEOUT_SECS).clamp(30, 3600))
+}
+
+pub fn chunk_wait(started: Instant, budget: Duration) -> Result<Duration, LlmError> {
+    chunk_wait_with_stall(started, budget, STALL_TIMEOUT)
+}
+
+pub fn chunk_wait_with_stall(
+    started: Instant,
+    budget: Duration,
+    stall: Duration,
+) -> Result<Duration, LlmError> {
+    chunk_wait_at_with_stall(started.elapsed(), budget, stall)
+}
+
+pub fn chunk_wait_at(elapsed: Duration, budget: Duration) -> Result<Duration, LlmError> {
+    chunk_wait_at_with_stall(elapsed, budget, STALL_TIMEOUT)
+}
+
+pub fn chunk_wait_at_with_stall(
+    elapsed: Duration,
+    budget: Duration,
+    stall: Duration,
+) -> Result<Duration, LlmError> {
+    if elapsed >= budget {
+        return Err(LlmError::StreamError(format!(
+            "model stream exceeded {}s",
+            budget.as_secs()
+        )));
+    }
+    Ok(budget.saturating_sub(elapsed).min(stall))
+}
+
+pub fn stream_timeout_message(wait: Duration, elapsed: Duration, budget: Duration) -> String {
+    stream_timeout_message_with_stall(wait, elapsed, budget, STALL_TIMEOUT)
+}
+
+pub fn stream_timeout_message_with_stall(
+    wait: Duration,
+    elapsed: Duration,
+    budget: Duration,
+    stall: Duration,
+) -> String {
+    if wait < stall || elapsed >= budget {
+        format!("model stream exceeded {}s", budget.as_secs())
+    } else {
+        "stream stalled".to_owned()
+    }
+}
+
+pub fn is_cancelled(cancel: Option<&watch::Receiver<bool>>) -> bool {
+    cancel.is_some_and(|rx| *rx.borrow())
+}
+
+pub async fn wait_cancel(cancel: &mut watch::Receiver<bool>) {
+    loop {
+        if *cancel.borrow() {
+            return;
+        }
+        if cancel.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_budget_clamps_and_reports_timeout_reason() {
+        assert_eq!(clamp_llm_timeout(None), Duration::from_secs(600));
+        assert_eq!(clamp_llm_timeout(Some(1)), Duration::from_secs(30));
+        assert_eq!(clamp_llm_timeout(Some(99_999)), Duration::from_secs(3600));
+        assert_eq!(
+            chunk_wait_at(Duration::from_secs(10), Duration::from_secs(600)).unwrap(),
+            STALL_TIMEOUT
+        );
+        assert_eq!(
+            chunk_wait_at(Duration::from_secs(590), Duration::from_secs(600)).unwrap(),
+            Duration::from_secs(10)
+        );
+        assert!(chunk_wait_at(Duration::from_secs(600), Duration::from_secs(600)).is_err());
+        assert_eq!(
+            stream_timeout_message(
+                Duration::from_secs(10),
+                Duration::from_secs(590),
+                Duration::from_secs(600)
+            ),
+            "model stream exceeded 600s"
+        );
+        assert_eq!(
+            stream_timeout_message(
+                STALL_TIMEOUT,
+                Duration::from_secs(10),
+                Duration::from_secs(600)
+            ),
+            "stream stalled"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_for_stream_honors_pre_cancelled_signal() {
+        let client = streaming_http_client().unwrap();
+        let req = client.get("http://127.0.0.1:1/");
+        let (_tx, mut rx) = watch::channel(true);
+        let err = send_for_stream(req, Some(&mut rx)).await.unwrap_err();
+        assert!(matches!(err, LlmError::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn send_for_stream_retries_transient_503_and_429_and_cancels_during_backoff() {
+        use axum::{http::StatusCode, response::Response, routing::post, Router};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let app = Router::new().route(
+            "/flaky",
+            post(move || {
+                let h = hits_clone.clone();
+                async move {
+                    match h.fetch_add(1, Ordering::SeqCst) {
+                        0 => Response::builder()
+                            .status(StatusCode::SERVICE_UNAVAILABLE)
+                            .body(axum::body::Body::from("busy"))
+                            .unwrap(),
+                        1 => Response::builder()
+                            .status(StatusCode::TOO_MANY_REQUESTS)
+                            .header("retry-after", "0")
+                            .body(axum::body::Body::from("rate limited"))
+                            .unwrap(),
+                        _ => Response::builder()
+                            .status(StatusCode::OK)
+                            .body(axum::body::Body::from("recovered"))
+                            .unwrap(),
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = streaming_http_client().unwrap();
+        let resp = send_for_stream_with_retry(
+            client.post(format!("http://{addr}/flaky")).body("{}"),
+            None,
+            3,
+            Duration::from_millis(15),
+        )
+        .await
+        .expect("should recover on 3rd attempt");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.text().await.unwrap(), "recovered");
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+        // Verify cancellation aborts immediately during retry backoff sleep.
+        let (tx, mut rx) = watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _ = tx.send(true);
+        });
+        let started = Instant::now();
+        let err = sleep_with_cancel(Duration::from_secs(10), Some(&mut rx))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, LlmError::Cancelled));
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        server.abort();
+    }
+
+    #[test]
+    fn is_retryable_http_body_classifies_transient_quota_400_without_retrying_bad_requests() {
+        assert!(is_retryable_http_body(429, ""));
+        assert!(is_retryable_http_body(503, "unavailable"));
+        assert!(is_retryable_http_body(
+            400,
+            r#"{"error":{"message":"Provider API error: Insufficient quota available for instant inference."}}"#
+        ));
+        assert!(is_retryable_http_body(
+            400,
+            "Too many requests, rate limit reached, try again later"
+        ));
+        assert!(is_retryable_http_body(
+            400,
+            "concurrent requests limit exceeded"
+        ));
+
+        // Deterministic client/auth/billing errors must NOT be retried.
+        assert!(!is_retryable_http_body(
+            400,
+            r#"{"error":{"type":"invalid_request_error","message":"context_length_exceeded"}}"#
+        ));
+        assert!(!is_retryable_http_body(
+            400,
+            "You exceeded your current quota, please check your plan and billing details."
+        ));
+        assert!(!is_retryable_http_body(401, "invalid_api_key"));
+    }
+}

@@ -1,0 +1,131 @@
+pub mod board_ops;
+pub mod checkpoint;
+pub mod compact;
+pub mod context;
+pub mod credential_ops;
+pub mod distill;
+pub mod engine;
+pub mod events;
+pub mod extensions;
+mod fork;
+pub mod git;
+pub mod harness_eval;
+pub mod hooks;
+pub mod hub_ops;
+pub mod kernel_bench;
+pub mod lifecycle;
+pub mod loop_guard;
+pub mod lsp;
+pub mod mcp;
+pub mod mcp_bridge;
+pub mod memory_bench;
+mod meta_tools;
+pub mod patch;
+pub mod plugin_hooks;
+pub mod policy_file;
+pub mod prompt;
+pub mod prune;
+pub mod pty;
+pub mod related_tests;
+pub mod sandbox;
+pub mod scheduler;
+pub mod security;
+pub mod steering;
+pub mod symbols;
+mod tool_defs;
+pub mod tool_pipeline;
+pub mod tools;
+pub mod trace;
+pub mod web;
+pub mod worktree;
+
+#[cfg(test)]
+mod tests;
+
+pub use board_ops::{BoardContextMode, BoardCounts, BoardSnapshot, WindowAttentionView};
+pub use checkpoint::{
+    CheckpointStore, CheckpointSummary, FileSnapshot, RewindReport, TurnCheckpoint,
+};
+pub use compact::{CompactPolicy, SessionHealthReport, SESSION_COMPACT_PACK_ID};
+pub use context::{
+    AssembleOptions, AssembledContext, ContextBudget, ContextManager, ContextPolicy,
+    EmergencyPrefixAnchor,
+};
+pub use credential_ops::{
+    CredentialFieldSpec, CredentialPromptBroker, CredentialPromptRequest,
+    CredentialPromptResolution,
+};
+pub use distill::{DistillReport, DistillSkipReason, MemoryDistillConfig};
+pub use engine::{
+    EnduranceMaintenanceReport, EnduranceSweepReport, Runtime, RuntimeMode, TurnOutcome,
+    TurnRequest,
+};
+pub use events::{BroadcastEvent, RuntimeEvent};
+pub use extensions::{
+    EpisodeIngestPayload, EpisodeToolObservation, ExtensionRegistry, KnowledgeCapabilities,
+    KnowledgeHit, KnowledgeProvider, KnowledgeSearchRequest, KnowledgeSectionContent,
+    KnowledgeSectionRequest, MemoryCapabilities, MemoryProvider, MemoryRecallRequest,
+    MemoryScopeContext, MemoryWriteRequest, MemoryWriteResult, PreTurnRecallRequest,
+    RecalledMemoryItem, RemoteAcpExecutor, RemoteDeviceContext, RemoteWorkspaceExecutor,
+    RuntimeHook, ToolApprovalPrompt, ToolContext, ToolHookDecision, ToolProvider,
+};
+pub use fork::{ForkRunRecord, ForkRunStatus};
+pub use git::{
+    DiffFile, DiffHunk, DiffLine, DiffLineKind, GitCommitSummary, GitFileKind, GitFileStatus,
+    GitRepoStatus, GitWorktreeListEntry,
+};
+pub use hooks::{ProjectHookRunner, PROJECT_HOOKS_EXTENSION_ID};
+pub use harness_eval::{
+    run_harness_eval, run_tier2_golden_eval, EvalSuiteScope, GoldenCaseSpec, GoldenManifest,
+    HarnessEvalOptions, HarnessEvalReport, Tier2CaseOutcome, Tier2EvalReport,
+};
+pub use kernel_bench::{
+    run_sealed_kernel_bench, KernelBenchReport, KernelBenchScenarioOutcome,
+};
+pub use related_tests::find_related_tests_hint;
+pub use steering::{
+    classify_turn_intent, evaluate_focus_nudge, is_discovery_bash_command,
+    is_readonly_bash_command, TurnFrictionTracker, TurnIntent,
+};
+pub use loop_guard::{DoomLoopDetector, LoopGuardAction};
+pub use lifecycle::{
+    process_panic_count, read_soul_snapshot, record_process_panic, soul_snapshot_path,
+    write_soul_snapshot, PendingTaskCarryover, RuntimeStatus, SoulSnapshot,
+};
+pub use lsp::{EditDiagnostic, LspLanguage, LspManager};
+pub use mcp_bridge::{McpBridgeContext, McpBridgeResponse, McpHandsMode, MCP_PROTOCOL_VERSION};
+pub use memory_bench::{
+    run_live_memory_cognitive_bench, run_memory_endurance_bench, LiveCaseOutcome,
+    LiveMemoryBenchReport, MemoryBenchConfig, MemoryBenchReport, MemoryBenchScenarioOutcome,
+};
+pub use policy_file::{
+    glob_match, load_layered_project_policy, persist_project_approval_key,
+    persist_project_policy_snapshot, resolve_policy_file_path, scaffold_project_policy_template,
+    HookEvent, HookRule, LoadedProjectPolicy, PolicyFileConfig,
+};
+pub use pty::PtyManager;
+pub use sandbox::{probe_sandbox_status, SandboxConfig, SandboxLevel, SandboxStatus};
+pub use scheduler::SchedulerConfig;
+pub use security::{
+    ApprovalBroker, ApprovalDecision, ApprovalRequest, GuardVerdict, PermissionMode,
+    ReviewStageSpec, RiskLevel, SecurityPolicy,
+};
+pub use symbols::{DiagnosticEntry, SourceLang, SymbolEntry};
+pub use tool_defs::{bridge_hands_tool_definitions, bridge_tool_definitions, ToolSurfaceMode};
+pub use tool_pipeline::{
+    classify_tool_error_code, enrich_tool_error_output, finalize_and_record_tool_output,
+    recovery_hint_for_error, ToolErrorCode,
+};
+pub use tools::{ToolExecutionOutput, ToolSafetyClass};
+pub use trace::{
+    classify_raw_tool_error_code, summarize_tool_args_json, summarize_tool_output_json,
+    TraceCollector,
+};
+pub use web::{
+    execute_web_fetch, execute_web_search, inspect_web_providers, WebFetchOutcome,
+    WebRuntimeContext, WebSearchHit, WebSearchOutcome,
+};
+pub use worktree::{
+    WorktreeFinalizeOutcome, WorktreeManager, WorktreeMergeResult, WorktreeRecord,
+    WorktreeRemoveResult, WorktreeStatus,
+};

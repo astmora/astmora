@@ -1,0 +1,1091 @@
+use super::*;
+
+/// RAII guard that releases the kernel-managed lean auto-focus on EVERY exit path of
+/// `run_session_loop` (normal return, `?` early return, upstream LLM error, cancellation, or the
+/// future being aborted/dropped). It only clears the focus when it is still exactly the
+/// auto-created item and no manual `deferred_stack` was pushed in the meantime.
+struct LeanAutoFocusGuard<'a> {
+    runtime: &'a Runtime,
+    agent_id: String,
+    session_id: String,
+    auto_focus_id: String,
+    events: Option<mpsc::UnboundedSender<RuntimeEvent>>,
+}
+
+impl Drop for LeanAutoFocusGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(att) = self
+            .runtime
+            .board
+            .get_attention(&self.agent_id, &self.session_id)
+        {
+            if !att.deferred_stack.is_empty() {
+                return;
+            }
+            if att.current_focus.as_ref().map(|f| f.id.as_str())
+                != Some(self.auto_focus_id.as_str())
+            {
+                return;
+            }
+            let _ = self.runtime.complete_window_focus(
+                &self.agent_id,
+                &self.session_id,
+                None,
+                self.events.as_ref(),
+            );
+        }
+    }
+}
+
+impl Runtime {
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime) fn run_session_loop<'a>(
+        &'a self,
+        agent: &'a AgentConfig,
+        mut session: HotSession,
+        user_message: &'a str,
+        user_images: Vec<ImageAttachment>,
+        model_override: Option<&'a str>,
+        events: Option<mpsc::UnboundedSender<RuntimeEvent>>,
+        cancel_rx: &'a mut watch::Receiver<bool>,
+        fork_depth: usize,
+        collab_trace: CollabTrace,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<TurnOutcome, DomainError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            // If this session previously ran on an ACP engine, cleanly release the old ACP
+            // subprocess and reset `acp_session_id`/`acp_usage` so:
+            // 1) `session.engine` accurately reflects `Api` for telemetry & compaction;
+            // 2) switching back to ACP later will cold-rehydrate with every intermediate API turn.
+            if session.engine != crate::domain::SessionEngine::Api
+                || session.acp_session_id.is_some()
+                || session.acp_usage.is_some()
+            {
+                self.acp.close_window(&agent.id, &session.id).await;
+                session = self
+                    .sessions
+                    .set_acp_state(
+                        &agent.id,
+                        &session.id,
+                        Some(crate::domain::SessionEngine::Api),
+                        None,
+                        Some(None),
+                    )
+                    .await?;
+            }
+
+            let now = Utc::now();
+            let user_seq = self.archive.append(&NewHistoryEntry {
+                agent_id: &agent.id,
+                session_id: &session.id,
+                session_kind: session.kind,
+                role: MessageRole::User,
+                content: user_message,
+                thinking: None,
+                tool_calls: &[],
+                tool_call_id: None,
+                tool_name: None,
+                tool_path: None,
+                created_at: now,
+            })?;
+
+            let user_entry = SessionEntry {
+                seq: user_seq,
+                role: MessageRole::User,
+                content: user_message.to_owned(),
+                thinking: None,
+                images: user_images,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                tool_name: None,
+                tool_path: None,
+                tool_paths: Vec::new(),
+                responses_output: Vec::new(),
+                created_at: now,
+            };
+            session = self
+                .sessions
+                .append_entries(&agent.id, &session.id, vec![user_entry])
+                .await?;
+
+            self.publish_event(
+                &agent.id,
+                &events,
+                RuntimeEvent::TurnStart {
+                    agent_id: agent.id.clone(),
+                    session_id: session.id.clone(),
+                    user_seq,
+                },
+            );
+
+            // Lean task windows (`chat-*` / worktree) behave like `Fork` sub-windows with
+            // silent kernel-managed focus so coding turns avoid manual `window_attention` ceremony.
+            let is_lean_task =
+                crate::runtime::context::is_lean_surface_window(agent, &session, self.tool_surface())
+                    && session.kind == SessionKind::Main;
+            let mut auto_focus_id: Option<String> = None;
+            if is_lean_task {
+                let needs_focus = self
+                    .board
+                    .get_attention(&agent.id, &session.id)
+                    .map(|a| a.current_focus.is_none())
+                    .unwrap_or(true);
+                if needs_focus {
+                    let focus_src = session
+                        .goal
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(user_message);
+                    let focus_title = crate::runtime::board_ops::compact_one_line(focus_src, 80);
+                    if let Ok(mutation) = self.set_window_focus(
+                        &agent.id,
+                        &session.id,
+                        if focus_title.is_empty() {
+                            "Task execution"
+                        } else {
+                            &focus_title
+                        },
+                        None,
+                        None,
+                        None,
+                        events.as_ref(),
+                    ) {
+                        auto_focus_id = mutation.state.current_focus.map(|f| f.id);
+                    }
+                }
+            }
+            let _lean_focus_guard = auto_focus_id.map(|focus_id| LeanAutoFocusGuard {
+                runtime: self,
+                agent_id: agent.id.clone(),
+                session_id: session.id.clone(),
+                auto_focus_id: focus_id,
+                events: events.clone(),
+            });
+
+            let effective_model = model_override
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    (session.kind == SessionKind::Review)
+                        .then(|| agent.model_for_triad_session(&session.id))
+                        .flatten()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .or_else(|| {
+                    (agent.engine == crate::domain::SessionEngine::Api
+                        || session.kind == SessionKind::Review)
+                        .then_some(agent.model.as_deref())
+                        .flatten()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or(&self.default_model)
+                .to_owned();
+
+            let base_cwd = self.resolve_session_cwd(agent, &session);
+            let has_remote_device = crate::domain::agent::normalize_device_id(
+                agent
+                    .device_id
+                    .as_deref()
+                    .or(session.target_device.as_deref()),
+            )
+            .is_some();
+            if !has_remote_device {
+                let (lsp_ws, lsp_env) = self.resolve_lsp_workspace_and_env(&session.id);
+                self.lsp.prewarm_workspace(lsp_ws, lsp_env);
+            }
+            let available_acp = self.available_acp_agent_ids_for_session(agent, &session);
+            let model_context_tokens = self
+                .resolve_effective_context_tokens(agent, Some(&effective_model))
+                .await;
+            // Session-pin Hot Memory into `messages[0]` so `memory_write` never breaks KV prefix cache;
+            // surface any cross-turn hot-memory diffs, `<board-state>`, archived `<memory-recall>`,
+            // and `<kb-hints>` on `user_seq` AND persist them in `session_board_digests` so prior turns
+            // replay 100% byte-identically across turns.
+            let scope_ctx = Self::build_memory_scope_context(agent, &session.id);
+            let kb_provider_id = self
+                .extensions
+                .knowledge_provider()
+                .map(|kb| kb.id().to_owned());
+            let has_kb_provider = kb_provider_id.is_some();
+            let (turn_hot_memory, hot_memory_delta) = {
+                let live_hot = self.load_turn_core_memory(agent, &scope_ctx).await?;
+                self.resolve_session_hot_memory(
+                    &agent.id,
+                    &session.id,
+                    session.watermark_seq,
+                    kb_provider_id,
+                    live_hot,
+                )
+            };
+            // Only inject `<board-state>` & pre-turn recall into orchestrating Main / Background
+            // windows; lean task windows (`chat-*`) skip them unless orchestration/memory/KB is active.
+            let has_orchestration_activated = session
+                .activated_tool_groups
+                .iter()
+                .any(|g| g.eq_ignore_ascii_case("orchestration"));
+            let has_memory_activated = session
+                .activated_tool_groups
+                .iter()
+                .any(|g| g.eq_ignore_ascii_case("memory"));
+            let mut turn_board_notes =
+                if matches!(session.kind, SessionKind::Main | SessionKind::Background)
+                    && (!is_lean_task || has_orchestration_activated)
+                {
+                    self.record_turn_board_note(agent, &session.id, session.watermark_seq, user_seq)
+                } else {
+                    self.snapshot_session_board_notes(&agent.id, &session.id, session.watermark_seq)
+                };
+            if let Some(delta) = hot_memory_delta {
+                turn_board_notes = self.append_session_turn_note(
+                    &agent.id,
+                    &session.id,
+                    session.watermark_seq,
+                    user_seq,
+                    &delta,
+                );
+            }
+            let mut mind_recall_ms: u64 = 0;
+            let mut mind_hits: usize = 0;
+            if (matches!(session.kind, SessionKind::Main | SessionKind::Background)
+                || (session.kind == SessionKind::Fork && has_kb_provider))
+                && (!is_lean_task
+                    || has_memory_activated
+                    || !turn_hot_memory.trim().is_empty()
+                    || has_kb_provider)
+                && !user_message.trim().is_empty()
+            {
+                let (recall_opt, elapsed_ms, hits) = self
+                    .load_pre_turn_recall_with_stats(agent, &scope_ctx, user_message)
+                    .await;
+                mind_recall_ms = elapsed_ms;
+                mind_hits = hits;
+                if let Some(recall_tail) = recall_opt {
+                    turn_board_notes = self.append_session_turn_note(
+                        &agent.id,
+                        &session.id,
+                        session.watermark_seq,
+                        user_seq,
+                        &recall_tail,
+                    );
+                }
+            }
+
+            let mut final_content = String::new();
+            let mut last_assistant_seq = None;
+            let mut empty_thinking_retries: u8 = 0;
+            let mut attention_nudges: u8 = 0;
+            let mut overflow_retries: u8 = 0;
+            let mut force_trim_ratio: Option<f32> = None;
+            let mut loop_guard = DoomLoopDetector::from_env();
+            let mut turn_total_tokens: u64 = 0;
+            let mut turn_prompt_tokens: u64 = 0;
+            let mut turn_completion_tokens: u64 = 0;
+            let mut turn_cached_tokens: u64 = 0;
+            let mut turn_tool_calls: usize = 0;
+            let mut turn_tool_errors: usize = 0;
+            let mut turn_edit_mismatches: usize = 0;
+            let mut turn_doom_loop_hits: usize = 0;
+            let mut doom_loop_broken = false;
+            let mut turn_retries: usize = 0;
+            let mut output_ceiling_retries: u8 = 0;
+            let mut turn_friction = crate::runtime::steering::TurnFrictionTracker::new(
+                crate::runtime::steering::classify_turn_intent(user_message),
+            );
+            // 0-token KV prefix probes: previous round's (system, tools) fingerprints, how many
+            // rounds broke prefix stability, and how many rounds had a vendor-reported cached_tokens.
+            let mut prev_prefix_hashes: Option<(String, String)> = None;
+            let mut turn_prefix_breaks: usize = 0;
+            let mut turn_cached_reported_rounds: usize = 0;
+            let mut max_output_tokens = resolve_max_output_tokens_for_model(&effective_model, agent.reasoning_effort.as_deref());
+            let max_tool_rounds = resolve_max_tool_rounds(session.kind, agent.is_hub);
+            let override_turn_tokens = self.max_turn_tokens_override.load(Ordering::Relaxed);
+            let max_turn_tokens = if override_turn_tokens > 0 {
+                Some(override_turn_tokens)
+            } else {
+                resolve_max_turn_tokens(session.kind)
+            };
+            let mut token_budget_exceeded = false;
+            let mut finished_cleanly = false;
+            let canonical_model = CanonicalModelTarget::from_api_model_id(&effective_model);
+            let mut last_resolved_skills: Vec<crate::capability::SkillResolutionTrace> = Vec::new();
+            let turn_started_at = std::time::Instant::now();
+            let turn_started_ms = TraceCollector::now_ms();
+            let trace_id = format!("tr_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+            let turn_span_id = TraceCollector::new_span_id();
+            let trace_collector = TraceCollector::new(
+                self.archive.clone(),
+                self.events_tx.clone(),
+                agent.id.clone(),
+                session.id.clone(),
+                trace_id,
+            );
+            let mut rounds_executed: usize = 0;
+
+            for round in 0..max_tool_rounds {
+                if *cancel_rx.borrow() {
+                    let turn_elapsed_ms = turn_started_at.elapsed().as_millis() as u64;
+                    let cache_ratio = if turn_prompt_tokens > 0 {
+                        ((turn_cached_tokens as f64) / (turn_prompt_tokens as f64)).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    trace_collector.record_span(
+                        events.as_ref(),
+                        Some(&turn_span_id),
+                        None,
+                        round,
+                        TraceSpanKind::Turn,
+                        &effective_model,
+                        TraceSpanStatus::Cancelled,
+                        turn_started_ms,
+                        turn_elapsed_ms,
+                        "cancelled",
+                        json!({ "model": effective_model }),
+                        json!({ "outcome": "cancelled" }),
+                        json!({
+                            "prompt_tokens": turn_prompt_tokens,
+                            "completion_tokens": turn_completion_tokens,
+                            "cached_tokens": turn_cached_tokens,
+                            "cache_hit_ratio": cache_ratio,
+                            "tool_calls": turn_tool_calls,
+                            "tool_errors": turn_tool_errors,
+                            "edit_mismatches": turn_edit_mismatches,
+                            "rounds": rounds_executed,
+                            "cached_tokens_reported_rounds": turn_cached_reported_rounds,
+                            "prefix_breaks": turn_prefix_breaks,
+                        }),
+                    );
+                    let _ = self.archive.record_kernel_metric(&NewKernelMetric {
+                        agent_id: &agent.id,
+                        session_id: &session.id,
+                        session_kind: session.kind,
+                        engine: "api",
+                        model: &effective_model,
+                        prompt_tokens: turn_prompt_tokens,
+                        completion_tokens: turn_completion_tokens,
+                        cached_tokens: turn_cached_tokens,
+                        total_ms: turn_elapsed_ms,
+                        tool_calls: turn_tool_calls,
+                        tool_errors: turn_tool_errors,
+                        edit_mismatches: turn_edit_mismatches,
+                        doom_loop_hits: turn_doom_loop_hits,
+                        retries: turn_retries,
+                        mind_recall_ms,
+                        mind_hits,
+                        outcome: "cancelled",
+                        error_summary: "turn cancelled",
+                    });
+                    return Err(DomainError::Storage("turn cancelled".into()));
+                }
+                rounds_executed = round + 1;
+
+                if round > 0 {
+                    if let Some(cap) = max_turn_tokens {
+                        if turn_total_tokens >= cap {
+                            token_budget_exceeded = true;
+                            tracing::warn!(
+                                agent_id = %agent.id,
+                                session_id = %session.id,
+                                round,
+                                turn_total_tokens,
+                                max_turn_tokens = cap,
+                                "session loop stopped by max_turn_tokens budget fuse"
+                            );
+                            if final_content.trim().is_empty() {
+                                final_content = format!(
+                                    "[System] Session reached max_turn_tokens budget ({turn_total_tokens} >= {cap} tokens) after {round} rounds; inspect workspace state before continuing."
+                                );
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                // Refresh hot session snapshot at round boundary so any concurrent completed
+                // hub compaction hot-patch takes effect immediately.
+                session = self.sessions.get(&agent.id, &session.id).await?;
+                if round > 0 {
+                    if self
+                        .drain_and_persist_steering(agent, &mut session, &events)
+                        .await?
+                    {
+                        trace_collector.record_span(
+                            events.as_ref(),
+                            None,
+                            Some(&turn_span_id),
+                            round,
+                            TraceSpanKind::Steer,
+                            "steer_applied",
+                            TraceSpanStatus::Ok,
+                            TraceCollector::now_ms(),
+                            0,
+                            "",
+                            json!({ "phase": "round_start" }),
+                            json!({ "applied": true }),
+                            json!({}),
+                        );
+                    }
+                }
+                let current_anchor =
+                    self.load_prefix_anchor(&agent.id, &session.id, session.watermark_seq);
+                let snap_key = self.pack_snapshot_model_key(agent, &session, &canonical_model);
+                let pinned_pack = self.load_pack_snapshot(
+                    &agent.id,
+                    &session.id,
+                    session.watermark_seq,
+                    &snap_key,
+                );
+                let ctx_started_ms = TraceCollector::now_ms();
+                let ctx_started = std::time::Instant::now();
+                let assembled = self.context.assemble(
+                    agent,
+                    &session,
+                    AssembleOptions {
+                        available_acp_agents: &available_acp,
+                        allow_fork: fork_depth == 0,
+                        explicit_pack_prompt: None,
+                        context_tokens_override: model_context_tokens,
+                        pinned_hot_memory: Some(turn_hot_memory.as_str()),
+                        emergency_anchor: current_anchor,
+                        user_turn_notes: (!turn_board_notes.is_empty())
+                            .then_some(&turn_board_notes),
+                        model_target: Some(&canonical_model),
+                        pinned_pack_snapshot: pinned_pack.as_ref(),
+                        max_output_tokens_reserve: Some(max_output_tokens as usize),
+                        force_emergency_trim_ratio: force_trim_ratio,
+                        tool_surface_override: None,
+                    },
+                )?;
+                trace_collector.record_span(
+                    events.as_ref(),
+                    None,
+                    Some(&turn_span_id),
+                    round,
+                    TraceSpanKind::ContextAssemble,
+                    "assemble",
+                    TraceSpanStatus::Ok,
+                    ctx_started_ms,
+                    TraceCollector::elapsed_ms(ctx_started),
+                    "",
+                    json!({ "round": round, "pinned_pack": pinned_pack.is_some() }),
+                    json!({ "mounted_packs": assembled.budget.mounted_packs }),
+                    json!({
+                        "system_tokens": assembled.budget.system_static_tokens,
+                        "capability_tokens": assembled.budget.capability_tokens,
+                        "tools_tokens": assembled.budget.tools_tokens,
+                        "tool_count": assembled.tools.len(),
+                        "history_tokens": assembled.budget.entries_tokens,
+                        "total_tokens": assembled.budget.total_tokens,
+                    }),
+                );
+                if assembled.pack_snapshot.as_ref() != pinned_pack.as_ref() {
+                    self.store_pack_snapshot(&agent.id, &session.id, assembled.pack_snapshot.clone());
+                }
+                if last_resolved_skills.is_empty() && !assembled.budget.resolved_skills.is_empty() {
+                    last_resolved_skills = assembled.budget.resolved_skills.clone();
+                }
+                if assembled.emergency_anchor != current_anchor {
+                    self.store_prefix_anchor(&agent.id, &session.id, assembled.emergency_anchor);
+                    if assembled.budget.emergency_trimmed {
+                        tracing::warn!(
+                            agent_id = %agent.id,
+                            session_id = %session.id,
+                            dropped = assembled.budget.emergency_dropped_messages,
+                            total_tokens = assembled.budget.total_tokens,
+                            context_tokens = assembled.budget.context_tokens,
+                            "ContextManager installed hysteresis hard-watermark prefix anchor"
+                        );
+                    }
+                }
+
+                let req = CompletionRequest {
+                    model: effective_model.clone(),
+                    agent_id: Some(agent.id.clone()),
+                    window_id: Some(session.id.clone()),
+                    messages: assembled.messages,
+                    tools: assembled.tools,
+                    tool_choice: None,
+                    reasoning_effort: agent.reasoning_effort.clone(),
+                    max_output_tokens: Some(max_output_tokens),
+                    temperature: None,
+                };
+                let (system_prefix_sha, tools_prefix_sha) =
+                    compute_llm_prefix_hashes(&req.messages, &req.tools);
+
+                let (llm_tx, mut llm_rx) = mpsc::unbounded_channel::<LlmStreamEvent>();
+                let fwd_events = events.clone();
+                let fwd_bus = self.events_tx.clone();
+                let fwd_agent_id = agent.id.clone();
+                let fwd_sid = session.id.clone();
+                let speculative_map: Arc<Mutex<HashMap<String, SpeculativeHandle>>> =
+                    Arc::new(Mutex::new(HashMap::new()));
+                let spec_map_fwd = speculative_map.clone();
+                let spec_runtime = self.clone();
+                let spec_agent = agent.clone();
+                let spec_session = session.clone();
+                let spec_cwd = base_cwd.clone();
+                let spec_cancel = cancel_rx.clone();
+                let spec_trace = collab_trace.clone();
+                let fwd_handle = tokio::spawn(async move {
+                    let mut saw_non_readonly = false;
+                    while let Some(ev) = llm_rx.recv().await {
+                        match ev {
+                            LlmStreamEvent::ThinkingDelta(delta) => emit_with_bus(
+                                &fwd_bus,
+                                &fwd_agent_id,
+                                &fwd_events,
+                                RuntimeEvent::ThinkingDelta {
+                                    session_id: fwd_sid.clone(),
+                                    delta,
+                                },
+                            ),
+                            LlmStreamEvent::ContentDelta(delta) => emit_with_bus(
+                                &fwd_bus,
+                                &fwd_agent_id,
+                                &fwd_events,
+                                RuntimeEvent::ContentDelta {
+                                    session_id: fwd_sid.clone(),
+                                    delta,
+                                },
+                            ),
+                            LlmStreamEvent::Usage(usage) => emit_with_bus(
+                                &fwd_bus,
+                                &fwd_agent_id,
+                                &fwd_events,
+                                RuntimeEvent::Usage {
+                                    session_id: fwd_sid.clone(),
+                                    usage,
+                                },
+                            ),
+                            LlmStreamEvent::ToolCall(call) => {
+                                // Mid-stream speculative pre-execution: strictly for pure read-only
+                                // tools appearing BEFORE any mutating/fork call in the same turn.
+                                if !saw_non_readonly
+                                    && !call.id.is_empty()
+                                    && spec_runtime
+                                        .classify_call_safety(&call.name, &call.arguments)
+                                        == ToolSafetyClass::ReadOnlySpeculative
+                                {
+                                    let rt = spec_runtime.clone();
+                                    let ag = spec_agent.clone();
+                                    let sess = spec_session.clone();
+                                    let cwd = spec_cwd.clone();
+                                    let call_for_task = call.clone();
+                                    let mut c_rx = spec_cancel.clone();
+                                    let trace_for_task = spec_trace.clone();
+                                    let handle = tokio::spawn(async move {
+                                        rt.dispatch_tool(
+                                            &ag,
+                                            &sess,
+                                            &call_for_task,
+                                            &cwd,
+                                            None,
+                                            &mut c_rx,
+                                            fork_depth,
+                                            &trace_for_task,
+                                        )
+                                        .await
+                                    });
+                                    let mut guard =
+                                        spec_map_fwd.lock().expect("speculative map poisoned");
+                                    guard.insert(
+                                        call.id.clone(),
+                                        SpeculativeHandle { call, handle },
+                                    );
+                                } else {
+                                    saw_non_readonly = true;
+                                }
+                            }
+                            LlmStreamEvent::ResponsesOutput(_) => {}
+                        }
+                    }
+                });
+
+                let llm_started_ms = TraceCollector::now_ms();
+                let llm_started = std::time::Instant::now();
+                let resp = self
+                    .llm_client
+                    .complete(req, Some(llm_tx), Some(cancel_rx))
+                    .await
+                    .map_err(|e| DomainError::Storage(e.to_string()));
+                let _ = fwd_handle.await;
+                let llm_elapsed_ms = TraceCollector::elapsed_ms(llm_started);
+                let resp = match resp {
+                    Ok(r) => {
+                        force_trim_ratio = None;
+                        let mut round_prompt = 0u64;
+                        let mut round_comp = 0u64;
+                        let mut round_cached = 0u64;
+                        if let Some(ref u) = r.usage {
+                            round_prompt = u.prompt_tokens as u64;
+                            round_comp = u.completion_tokens as u64;
+                            round_cached = u.cached_tokens.unwrap_or(0) as u64;
+                            let round_tokens = u
+                                .total_tokens
+                                .max(u.prompt_tokens.saturating_add(u.completion_tokens))
+                                as u64;
+                            turn_total_tokens = turn_total_tokens.saturating_add(round_tokens);
+                            turn_prompt_tokens =
+                                turn_prompt_tokens.saturating_add(round_prompt);
+                            turn_completion_tokens =
+                                turn_completion_tokens.saturating_add(round_comp);
+                            turn_cached_tokens = turn_cached_tokens
+                                .saturating_add(round_cached);
+                        }
+                        let round_cache_ratio = if round_prompt > 0 {
+                            ((round_cached as f64) / (round_prompt as f64)).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        // Distinguish "vendor did not report cached_tokens" (None -> flattened to 0
+                        // above) from a genuine 0 hit on a stable prefix: record whether the field
+                        // was present at all and whether this round's prefix matched the previous.
+                        let cached_tokens_reported =
+                            r.usage.as_ref().is_some_and(|u| u.cached_tokens.is_some());
+                        if cached_tokens_reported {
+                            turn_cached_reported_rounds += 1;
+                        }
+                        let prefix_stable_vs_prev = prev_prefix_hashes
+                            .as_ref()
+                            .map(|(prev_sys, prev_tools)| {
+                                let stable = prev_sys == &system_prefix_sha
+                                    && prev_tools == &tools_prefix_sha;
+                                if !stable {
+                                    turn_prefix_breaks += 1;
+                                }
+                                stable
+                            });
+                        prev_prefix_hashes =
+                            Some((system_prefix_sha.clone(), tools_prefix_sha.clone()));
+                        trace_collector.record_span(
+                            events.as_ref(),
+                            None,
+                            Some(&turn_span_id),
+                            round,
+                            TraceSpanKind::LlmCall,
+                            &effective_model,
+                            TraceSpanStatus::Ok,
+                            llm_started_ms,
+                            llm_elapsed_ms,
+                            "",
+                            json!({ "model": effective_model, "round": round }),
+                            json!({ "tool_call_count": r.tool_calls.len(), "content_chars": r.content.len() }),
+                            json!({
+                                "model": effective_model,
+                                "prompt_tokens": round_prompt,
+                                "completion_tokens": round_comp,
+                                "cached_tokens": round_cached,
+                                "cache_hit_ratio": round_cache_ratio,
+                                "tool_call_count": r.tool_calls.len(),
+                                "cached_tokens_reported": cached_tokens_reported,
+                                "system_prefix_sha": system_prefix_sha,
+                                "tools_prefix_sha": tools_prefix_sha,
+                                "prefix_stable_vs_prev": prefix_stable_vs_prev,
+                            }),
+                        );
+                        r
+                    }
+                    Err(err) => {
+                        abort_speculative_handles(&speculative_map);
+                        if is_context_overflow_error(&err.to_string()) && overflow_retries < 2 {
+                            overflow_retries += 1;
+                            turn_retries += 1;
+                            let next_ratio = if overflow_retries == 1 { 0.65 } else { 0.45 };
+                            force_trim_ratio = Some(next_ratio);
+                            self.store_prefix_anchor(&agent.id, &session.id, None);
+                            trace_collector.record_span(
+                                events.as_ref(),
+                                None,
+                                Some(&turn_span_id),
+                                round,
+                                TraceSpanKind::LlmCall,
+                                &effective_model,
+                                TraceSpanStatus::Error,
+                                llm_started_ms,
+                                llm_elapsed_ms,
+                                "context_overflow_retry",
+                                json!({ "model": effective_model, "round": round }),
+                                json!({ "retry_attempt": overflow_retries, "target_ratio": next_ratio }),
+                                json!({ "model": effective_model }),
+                            );
+                            tracing::warn!(
+                                agent_id = %agent.id,
+                                session_id = %session.id,
+                                attempt = overflow_retries,
+                                target_ratio = next_ratio,
+                                error = %err,
+                                "upstream rejected request with context overflow; aggressively trimming and retrying"
+                            );
+                            continue;
+                        }
+                        if is_truncated_tool_call_error(&err.to_string()) && output_ceiling_retries < 2 {
+                            output_ceiling_retries += 1;
+                            turn_retries += 1;
+                            let prev_max_output_tokens = max_output_tokens;
+                            if let Some(next_cap) = escalate_output_ceiling_tokens(max_output_tokens) {
+                                max_output_tokens = next_cap;
+                            }
+                            trace_collector.record_span(
+                                events.as_ref(),
+                                None,
+                                Some(&turn_span_id),
+                                round,
+                                TraceSpanKind::LlmCall,
+                                &effective_model,
+                                TraceSpanStatus::Error,
+                                llm_started_ms,
+                                llm_elapsed_ms,
+                                "truncated_tool_json_retry",
+                                json!({ "model": effective_model, "round": round }),
+                                json!({
+                                    "retry_attempt": output_ceiling_retries,
+                                    "prev_max_output_tokens": prev_max_output_tokens,
+                                    "next_max_output_tokens": max_output_tokens,
+                                    "error": err.to_string(),
+                                }),
+                                json!({ "model": effective_model }),
+                            );
+                            tracing::warn!(
+                                agent_id = %agent.id,
+                                session_id = %session.id,
+                                attempt = output_ceiling_retries,
+                                prev_max_output = prev_max_output_tokens,
+                                next_max_output = max_output_tokens,
+                                error = %err,
+                                "upstream truncated tool call arguments JSON; escalating max_output_tokens and retrying round"
+                            );
+                            continue;
+                        }
+                        let err_msg = err.to_string();
+                        let outcome_err = classify_turn_error_outcome(&err_msg);
+                        let span_status = if outcome_err == "timeout" {
+                            TraceSpanStatus::Timeout
+                        } else if outcome_err == "cancelled" {
+                            TraceSpanStatus::Cancelled
+                        } else {
+                            TraceSpanStatus::Error
+                        };
+                        trace_collector.record_span(
+                            events.as_ref(),
+                            None,
+                            Some(&turn_span_id),
+                            round,
+                            TraceSpanKind::LlmCall,
+                            &effective_model,
+                            span_status,
+                            llm_started_ms,
+                            llm_elapsed_ms,
+                            outcome_err,
+                            json!({ "model": effective_model, "round": round }),
+                            json!({ "error": err_msg }),
+                            json!({ "model": effective_model }),
+                        );
+                        let turn_elapsed_ms = turn_started_at.elapsed().as_millis() as u64;
+                        let turn_cache_ratio = if turn_prompt_tokens > 0 {
+                            ((turn_cached_tokens as f64) / (turn_prompt_tokens as f64)).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        trace_collector.record_span(
+                            events.as_ref(),
+                            Some(&turn_span_id),
+                            None,
+                            round,
+                            TraceSpanKind::Turn,
+                            &effective_model,
+                            span_status,
+                            turn_started_ms,
+                            turn_elapsed_ms,
+                            outcome_err,
+                            json!({ "model": effective_model }),
+                            json!({ "error": err_msg, "outcome": outcome_err }),
+                            json!({
+                                "prompt_tokens": turn_prompt_tokens,
+                                "completion_tokens": turn_completion_tokens,
+                                "cached_tokens": turn_cached_tokens,
+                                "cache_hit_ratio": turn_cache_ratio,
+                                "tool_calls": turn_tool_calls,
+                                "tool_errors": turn_tool_errors,
+                                "edit_mismatches": turn_edit_mismatches,
+                                "rounds": rounds_executed,
+                                "cached_tokens_reported_rounds": turn_cached_reported_rounds,
+                                "prefix_breaks": turn_prefix_breaks,
+                            }),
+                        );
+                        let _ = self.archive.record_kernel_metric(&NewKernelMetric {
+                            agent_id: &agent.id,
+                            session_id: &session.id,
+                            session_kind: session.kind,
+                            engine: "api",
+                            model: &effective_model,
+                            prompt_tokens: turn_prompt_tokens,
+                            completion_tokens: turn_completion_tokens,
+                            cached_tokens: turn_cached_tokens,
+                            total_ms: turn_elapsed_ms,
+                            tool_calls: turn_tool_calls,
+                            tool_errors: turn_tool_errors,
+                            edit_mismatches: turn_edit_mismatches,
+                            doom_loop_hits: turn_doom_loop_hits,
+                            retries: turn_retries,
+                            mind_recall_ms,
+                            mind_hits,
+                            outcome: outcome_err,
+                            error_summary: &err_msg,
+                        });
+                        return Err(err);
+                    }
+                };
+
+                let assistant_time = Utc::now();
+                let thinking_opt = (!resp.thinking.is_empty()).then_some(resp.thinking.clone());
+                let assistant_seq = self.archive.append(&NewHistoryEntry {
+                    agent_id: &agent.id,
+                    session_id: &session.id,
+                    session_kind: session.kind,
+                    role: MessageRole::Assistant,
+                    content: &resp.content,
+                    thinking: thinking_opt.as_deref(),
+                    tool_calls: &resp.tool_calls,
+                    tool_call_id: None,
+                    tool_name: None,
+                    tool_path: None,
+                    created_at: assistant_time,
+                })?;
+                last_assistant_seq = Some(assistant_seq);
+                final_content = resp.content.clone();
+
+                let assistant_entry = SessionEntry {
+                    seq: assistant_seq,
+                    role: MessageRole::Assistant,
+                    content: resp.content.clone(),
+                    thinking: thinking_opt,
+                    images: Vec::new(),
+                    tool_calls: resp.tool_calls.clone(),
+                    tool_call_id: None,
+                    tool_name: None,
+                    tool_path: None,
+                    tool_paths: Vec::new(),
+                    responses_output: resp.responses_output.clone(),
+                    created_at: assistant_time,
+                };
+                session = self
+                    .sessions
+                    .append_entries(&agent.id, &session.id, vec![assistant_entry])
+                    .await?;
+
+                if resp.tool_calls.is_empty() {
+                    let mut state = super::round_batch::RoundLoopState {
+                        agent,
+                        session: &mut session,
+                        events: &events,
+                        cancel_rx,
+                        base_cwd: &base_cwd,
+                        fork_depth,
+                        collab_trace: &collab_trace,
+                        is_lean_task,
+                        has_remote_device,
+                        max_output_tokens: &mut max_output_tokens,
+                        round,
+                        max_tool_rounds,
+                        empty_thinking_retries: &mut empty_thinking_retries,
+                        attention_nudges: &mut attention_nudges,
+                        turn_retries: &mut turn_retries,
+                        turn_tool_calls: &mut turn_tool_calls,
+                        turn_tool_errors: &mut turn_tool_errors,
+                        turn_edit_mismatches: &mut turn_edit_mismatches,
+                        turn_doom_loop_hits: &mut turn_doom_loop_hits,
+                        doom_loop_broken: &mut doom_loop_broken,
+                        finished_cleanly: &mut finished_cleanly,
+                        final_content: &mut final_content,
+                        loop_guard: &mut loop_guard,
+                        friction: &mut turn_friction,
+                        trace_collector: &trace_collector,
+                        turn_span_id: &turn_span_id,
+                    };
+                    match self.handle_empty_tool_calls_round(&mut state, &resp, &speculative_map).await? {
+                        super::round_batch::RoundBatchAction::Continue => continue,
+                        super::round_batch::RoundBatchAction::BreakFinished => break,
+                        super::round_batch::RoundBatchAction::Proceed => {}
+                    }
+                }
+
+                {
+                    let mut state = super::round_batch::RoundLoopState {
+                        agent,
+                        session: &mut session,
+                        events: &events,
+                        cancel_rx,
+                        base_cwd: &base_cwd,
+                        fork_depth,
+                        collab_trace: &collab_trace,
+                        is_lean_task,
+                        has_remote_device,
+                        max_output_tokens: &mut max_output_tokens,
+                        round,
+                        max_tool_rounds,
+                        empty_thinking_retries: &mut empty_thinking_retries,
+                        attention_nudges: &mut attention_nudges,
+                        turn_retries: &mut turn_retries,
+                        turn_tool_calls: &mut turn_tool_calls,
+                        turn_tool_errors: &mut turn_tool_errors,
+                        turn_edit_mismatches: &mut turn_edit_mismatches,
+                        turn_doom_loop_hits: &mut turn_doom_loop_hits,
+                        doom_loop_broken: &mut doom_loop_broken,
+                        finished_cleanly: &mut finished_cleanly,
+                        final_content: &mut final_content,
+                        loop_guard: &mut loop_guard,
+                        friction: &mut turn_friction,
+                        trace_collector: &trace_collector,
+                        turn_span_id: &turn_span_id,
+                    };
+                    if let super::round_batch::RoundBatchAction::BreakFinished = self
+                        .execute_tool_calls_round(&mut state, &resp, &speculative_map)
+                        .await?
+                    {
+                        break;
+                    }
+                }
+            }
+
+            if !finished_cleanly && !token_budget_exceeded {
+                tracing::warn!(
+                    agent_id = %agent.id,
+                    session_id = %session.id,
+                    max_tool_rounds,
+                    "session loop reached max_tool_rounds without explicit completion"
+                );
+                if final_content.trim().is_empty() {
+                    final_content = format!(
+                        "[System] Session reached max_tool_rounds ({max_tool_rounds}) without calling session_done or emitting a final answer; inspect workspace state before continuing."
+                    );
+                }
+            }
+
+            let turn_latency_ms = turn_started_at.elapsed().as_millis() as u64;
+            let outcome_label = if doom_loop_broken {
+                "doom_loop"
+            } else if token_budget_exceeded {
+                "token_budget"
+            } else if finished_cleanly {
+                "ok"
+            } else {
+                "max_rounds"
+            };
+            let turn_cache_ratio = if turn_prompt_tokens > 0 {
+                ((turn_cached_tokens as f64) / (turn_prompt_tokens as f64)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            trace_collector.record_span(
+                events.as_ref(),
+                Some(&turn_span_id),
+                None,
+                rounds_executed,
+                TraceSpanKind::Turn,
+                &effective_model,
+                if outcome_label == "ok" {
+                    TraceSpanStatus::Ok
+                } else {
+                    TraceSpanStatus::Error
+                },
+                turn_started_ms,
+                turn_latency_ms,
+                if outcome_label == "ok" { "" } else { outcome_label },
+                json!({ "model": effective_model }),
+                json!({ "outcome": outcome_label, "assistant_seq": last_assistant_seq }),
+                json!({
+                    "prompt_tokens": turn_prompt_tokens,
+                    "completion_tokens": turn_completion_tokens,
+                    "cached_tokens": turn_cached_tokens,
+                    "cache_hit_ratio": turn_cache_ratio,
+                    "tool_calls": turn_tool_calls,
+                    "tool_errors": turn_tool_errors,
+                    "edit_mismatches": turn_edit_mismatches,
+                    "rounds": rounds_executed,
+                    "cached_tokens_reported_rounds": turn_cached_reported_rounds,
+                    "prefix_breaks": turn_prefix_breaks,
+                }),
+            );
+            let kernel_err_summary = if outcome_label == "ok" {
+                ""
+            } else {
+                final_content.as_str()
+            };
+            let _ = self.archive.record_kernel_metric(&NewKernelMetric {
+                agent_id: &agent.id,
+                session_id: &session.id,
+                session_kind: session.kind,
+                engine: "api",
+                model: &effective_model,
+                prompt_tokens: turn_prompt_tokens,
+                completion_tokens: turn_completion_tokens,
+                cached_tokens: turn_cached_tokens,
+                total_ms: turn_latency_ms,
+                tool_calls: turn_tool_calls,
+                tool_errors: turn_tool_errors,
+                edit_mismatches: turn_edit_mismatches,
+                doom_loop_hits: turn_doom_loop_hits,
+                retries: turn_retries,
+                mind_recall_ms,
+                mind_hits,
+                outcome: outcome_label,
+                error_summary: kernel_err_summary,
+            });
+            for trace in &last_resolved_skills {
+                let _ = self.archive.record_skill_telemetry(
+                    &agent.id,
+                    &session.id,
+                    &trace.pack_id,
+                    &trace.pack_version,
+                    &trace.skill_id,
+                    &trace.variant_kind,
+                    &trace.variant_key,
+                    &trace.variant_sha256,
+                    &canonical_model.display_key(),
+                    outcome_label,
+                    turn_total_tokens,
+                    turn_latency_ms,
+                );
+            }
+
+            if !matches!(session.kind, SessionKind::Review | SessionKind::Compact) {
+                for ev in turn_friction.build_events(
+                    &agent.id,
+                    &session.id,
+                    &turn_span_id,
+                    turn_tool_errors,
+                    turn_doom_loop_hits,
+                ) {
+                    let _ = self.archive.record_friction_event(&ev);
+                }
+            }
+
+            if matches!(
+                session.kind,
+                SessionKind::Main | SessionKind::Background | SessionKind::Review
+            ) {
+                self.publish_event(
+                    &agent.id,
+                    &events,
+                    RuntimeEvent::Done {
+                        agent_id: agent.id.clone(),
+                        session_id: session.id.clone(),
+                        assistant_seq: last_assistant_seq,
+                        content: final_content.clone(),
+                    },
+                );
+            }
+
+            Ok(TurnOutcome {
+                agent_id: agent.id.clone(),
+                session_id: session.id,
+                assistant_seq: last_assistant_seq,
+                content: final_content,
+            })
+        })
+    }
+}

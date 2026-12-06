@@ -1,0 +1,505 @@
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  AlertTriangle,
+  BookOpen,
+  ChevronLeft,
+  ExternalLink,
+  FileCode2,
+  RefreshCw,
+  ShieldCheck,
+  Trash2,
+  Wrench,
+} from 'lucide-react'
+import { useEffect, useState } from 'react'
+
+import {
+  fetchPluginDetail,
+  refreshExternalPlugin,
+  removePlugin,
+  updateUnifiedPluginConfig,
+  type PluginConfigField,
+  type PluginRecord,
+} from '@/components/plugins/api'
+import { MarkdownDocSection } from '@/components/markdown-doc'
+import {
+  DomainIconBadge,
+  originPillClass,
+  pluginOriginLabel,
+  statusDotClass,
+  ToggleSwitch,
+} from '@/components/plugins/plugin-visuals'
+import { categoryLabel } from '@/lib/categories'
+
+function buildFormDefaults(
+  schema: PluginConfigField[],
+  values: Record<string, unknown>,
+): Record<string, string | boolean> {
+  const out: Record<string, string | boolean> = {}
+  for (const field of schema) {
+    const raw = values[field.key] ?? field.default_value
+    if (field.secret) {
+      out[field.key] = ''
+    } else if (field.field_type === 'boolean') {
+      out[field.key] = Boolean(raw)
+    } else {
+      out[field.key] = raw === undefined || raw === null ? '' : String(raw)
+    }
+  }
+  return out
+}
+
+export function PluginDetailPane({
+  record,
+  onBack,
+  onSelectSop,
+  onDeleted,
+}: {
+  record: PluginRecord
+  onBack?: () => void
+  onSelectSop: (sopId: string) => void
+  onDeleted: () => void
+}) {
+  const queryClient = useQueryClient()
+  const { manifest, status } = record
+  const hasConfig = manifest.config_schema.length > 0
+  const unsupported = !status.enabled && !status.quick_enable_supported
+
+  const [configuring, setConfiguring] = useState(
+    () => !unsupported && !status.configured && manifest.config_schema.length > 0,
+  )
+  const [formState, setFormState] = useState<Record<string, string | boolean>>(() =>
+    buildFormDefaults(manifest.config_schema, status.config_values),
+  )
+  const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
+  const [confirmingRemove, setConfirmingRemove] = useState(false)
+
+  useEffect(() => {
+    setFormState(buildFormDefaults(manifest.config_schema, status.config_values))
+    setConfiguring(!unsupported && !status.configured && manifest.config_schema.length > 0)
+    setError('')
+    setNotice('')
+    setConfirmingRemove(false)
+  }, [manifest.id, unsupported, status.configured, manifest.config_schema, status.config_values])
+
+  const detailQuery = useQuery({
+    queryKey: ['plugin-detail', manifest.id],
+    queryFn: () => fetchPluginDetail(manifest.id),
+    enabled: Boolean(manifest.has_skill_doc),
+    staleTime: 30_000,
+  })
+
+  const invalidateAll = async () => {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['plugins'] }),
+      queryClient.invalidateQueries({ queryKey: ['plugin-detail', manifest.id] }),
+      queryClient.invalidateQueries({ queryKey: ['plugin-market'] }),
+      queryClient.invalidateQueries({ queryKey: ['capability-catalog'] }),
+      queryClient.invalidateQueries({ queryKey: ['agents'] }),
+      queryClient.invalidateQueries({ queryKey: ['moralink-status'] }),
+      queryClient.invalidateQueries({ queryKey: ['devices'] }),
+      queryClient.invalidateQueries({ queryKey: ['clients'] }),
+    ])
+  }
+
+  const toggleMutation = useMutation({
+    mutationFn: () =>
+      updateUnifiedPluginConfig(manifest.id, {
+        enabled: !status.enabled,
+        values: {},
+      }),
+    onSuccess: async (res) => {
+      setError('')
+      setNotice(
+        res.plugin.status.enabled
+          ? '插件已启用，已挂载该插件的智能体即可调用'
+          : '插件已停用，不会注入智能体上下文',
+      )
+      await invalidateAll()
+    },
+    onError: (err: Error) => {
+      setNotice('')
+      setError(err.message)
+    },
+  })
+
+  const saveConfigMutation = useMutation({
+    mutationFn: () => {
+      const values: Record<string, unknown> = {}
+      for (const field of manifest.config_schema) {
+        const val = formState[field.key]
+        if (field.secret) {
+          if (typeof val === 'string' && val.trim()) {
+            values[field.key] = val.trim()
+          }
+        } else if (field.field_type === 'boolean') {
+          values[field.key] = Boolean(val)
+        } else {
+          values[field.key] = typeof val === 'string' ? val.trim() : ''
+        }
+      }
+      return updateUnifiedPluginConfig(manifest.id, {
+        enabled: true,
+        values,
+      })
+    },
+    onSuccess: async () => {
+      setError('')
+      setNotice('参数已保存（敏感凭据已加密存入 Vault）')
+      setConfiguring(false)
+      await invalidateAll()
+    },
+    onError: (err: Error) => {
+      setNotice('')
+      setError(err.message)
+    },
+  })
+
+  const refreshMutation = useMutation({
+    mutationFn: () => refreshExternalPlugin(manifest.id),
+    onSuccess: async (res) => {
+      setError('')
+      setNotice(`清单已刷新至 v${res.plugin.manifest.version}`)
+      await invalidateAll()
+    },
+    onError: (err: Error) => {
+      setNotice('')
+      setError(err.message)
+    },
+  })
+
+  const removeMutation = useMutation({
+    mutationFn: () => removePlugin(manifest.id),
+    onSuccess: async () => {
+      setError('')
+      setConfirmingRemove(false)
+      await invalidateAll()
+      onDeleted()
+    },
+    onError: (err: Error) => {
+      setConfirmingRemove(false)
+      setError(err.message)
+    },
+  })
+
+  const busy =
+    toggleMutation.isPending ||
+    saveConfigMutation.isPending ||
+    refreshMutation.isPending ||
+    removeMutation.isPending
+
+  const sops = manifest.sops ?? []
+  const tools = manifest.tools ?? []
+  const scripts = manifest.scripts ?? []
+  const skillBody = detailQuery.data?.skill_body ?? record.skill_body
+
+  return (
+    <article className="flex min-h-0 flex-1 flex-col bg-background" aria-label={manifest.name}>
+      {/* Sub-header */}
+      <div className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-border px-4 md:px-6">
+        <div className="flex min-w-0 items-center gap-2.5">
+          {onBack && (
+            <button
+              type="button"
+              aria-label="返回插件列表"
+              onClick={onBack}
+              className="-ms-1 inline-flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground lg:hidden"
+            >
+              <ChevronLeft size={16} />
+            </button>
+          )}
+          <DomainIconBadge category={manifest.category} origin={manifest.origin} size="sm" />
+          <div className="flex min-w-0 items-center gap-2">
+            <h3 className="truncate text-sm font-medium text-foreground">{manifest.name}</h3>
+            {manifest.name !== manifest.id && (
+              <span className="hidden shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-[10.5px] text-muted-foreground sm:inline">
+                {manifest.id}
+              </span>
+            )}
+          </div>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-2">
+          {hasConfig && !unsupported && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                setError('')
+                setFormState(buildFormDefaults(manifest.config_schema, status.config_values))
+                setConfiguring((prev) => !prev)
+              }}
+              className="inline-flex h-7 items-center rounded-md border border-border px-2.5 text-xs text-foreground transition-colors hover:bg-muted disabled:opacity-50"
+            >
+              {configuring ? '收起配置' : '配置参数'}
+            </button>
+          )}
+          {manifest.has_remote_service && (
+            <button
+              type="button"
+              disabled={busy}
+              title="从远端重新拉取清单"
+              onClick={() => refreshMutation.mutate()}
+              className="inline-flex size-7 items-center justify-center rounded-md border border-border text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-50"
+            >
+              <RefreshCw size={12} className={refreshMutation.isPending ? 'animate-spin' : ''} />
+            </button>
+          )}
+          <div className="flex h-7 items-center gap-1.5 rounded-md border border-border/80 bg-card/60 px-2">
+            <ToggleSwitch
+              checked={status.enabled}
+              disabled={busy || unsupported}
+              onChange={() => toggleMutation.mutate()}
+              label={
+                unsupported ? '当前功能不支持' : status.enabled ? '停用插件' : '启用插件'
+              }
+            />
+            <span className="text-[11px] text-muted-foreground">
+              {unsupported ? '暂不支持' : status.enabled ? '已启用' : '已停用'}
+            </span>
+          </div>
+          {manifest.removable &&
+            (confirmingRemove ? (
+              <div className="inline-flex items-center gap-1">
+                <button
+                  type="button"
+                  disabled={removeMutation.isPending}
+                  onClick={() => removeMutation.mutate()}
+                  className="inline-flex h-7 items-center rounded-md bg-destructive px-2.5 text-xs text-white"
+                >
+                  确认卸载
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmingRemove(false)}
+                  className="inline-flex h-7 items-center rounded-md border border-border px-2 text-xs text-muted-foreground hover:bg-muted"
+                >
+                  取消
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                disabled={busy}
+                title="卸载此插件"
+                onClick={() => setConfirmingRemove(true)}
+                className="inline-flex size-7 items-center justify-center rounded-md border border-border text-muted-foreground transition-colors hover:border-destructive/50 hover:text-destructive disabled:opacity-50"
+              >
+                <Trash2 size={12} />
+              </button>
+            ))}
+        </div>
+      </div>
+
+      {/* Scrollable Inspector Canvas */}
+      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-5 md:px-6 md:py-6">
+        <div className="w-full max-w-5xl space-y-4">
+          {/* Overview Card */}
+          <div className="space-y-3.5 rounded-xl border border-border bg-card p-5">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+                <span className={`size-2 rounded-full ${statusDotClass(status.tone)}`} />
+                {status.summary}
+              </span>
+              <span className={`rounded-md px-1.5 py-0.5 text-[11px] ${originPillClass(manifest.origin)}`}>
+                {pluginOriginLabel(manifest.origin)}
+              </span>
+              <span className="rounded-md bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
+                {categoryLabel(manifest.category)}
+              </span>
+              <span className="rounded-md bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
+                v{manifest.version}
+              </span>
+            </div>
+
+            {manifest.description && (
+              <p className="text-[13px] leading-6 text-foreground/90">{manifest.description}</p>
+            )}
+
+            {status.error && (
+              <div
+                className="flex items-start gap-2 rounded-lg border border-status-warning/40 bg-status-warning/10 px-3 py-2 text-xs text-foreground"
+                role="status"
+              >
+                <AlertTriangle size={14} className="mt-0.5 shrink-0 text-status-warning" />
+                <span className="leading-5">{status.error}</span>
+              </div>
+            )}
+
+            {(status.external_links?.length ?? 0) > 0 && (
+              <div className="flex flex-wrap gap-2">
+                {(status.external_links ?? []).map((link) => (
+                  <a
+                    key={`${link.label}:${link.url}`}
+                    href={link.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-muted/40 px-2.5 py-1 text-xs text-foreground transition-colors hover:bg-muted"
+                  >
+                    <span>{link.label}</span>
+                    <ExternalLink size={11} className="text-muted-foreground" />
+                  </a>
+                ))}
+              </div>
+            )}
+
+            {status.credential_saved && (
+              <p className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-muted/40 px-2.5 py-1.5 text-[11.5px] text-muted-foreground">
+                <ShieldCheck size={13} className="text-status-online" />
+                <span>凭据已加密保存于 Vault（{manifest.credential_id}）</span>
+              </p>
+            )}
+
+            {(sops.length > 0 || tools.length > 0 || scripts.length > 0) && (
+              <div className="flex flex-wrap gap-3 border-t border-border/60 pt-3 text-[11px]">
+                {sops.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-muted-foreground">所属 SOP:</span>
+                    {sops.map((sopId) => (
+                      <button
+                        key={sopId}
+                        type="button"
+                        onClick={() => onSelectSop(sopId)}
+                        className="rounded-md border border-border bg-muted/40 px-2 py-0.5 font-mono text-[11px] text-foreground transition-colors hover:bg-muted"
+                      >
+                        {sopId}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {tools.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1">
+                    <Wrench size={11} className="text-muted-foreground" />
+                    {tools.map((t) => (
+                      <span
+                        key={t}
+                        className="rounded-md border border-border/80 bg-muted/40 px-1.5 py-0.5 font-mono text-[10.5px] text-muted-foreground"
+                      >
+                        {t}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {scripts.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1">
+                    <FileCode2 size={11} className="text-muted-foreground" />
+                    {scripts.map((s) => (
+                      <span
+                        key={s}
+                        className="rounded-md border border-border/80 bg-muted/40 px-1.5 py-0.5 font-mono text-[10.5px] text-foreground"
+                      >
+                        {s}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {notice && (
+            <div className="rounded-lg border border-border-accent bg-background px-3.5 py-2 text-xs text-foreground dark:bg-card">
+              {notice}
+            </div>
+          )}
+          {error && (
+            <div
+              className="rounded-lg border border-destructive/40 bg-destructive/10 px-3.5 py-2 text-xs text-destructive"
+              role="alert"
+            >
+              {error}
+            </div>
+          )}
+
+          {/* Optional Vault-backed Config Form */}
+          {configuring && !unsupported && hasConfig && (
+            <div className="space-y-3 rounded-xl border border-border bg-background p-5 shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:bg-card">
+              <div className="flex items-center justify-between">
+                <h4 className="text-xs font-medium text-foreground">参数与凭据配置</h4>
+                <span className="text-[11px] text-muted-foreground">敏感字段自动加密存入 Vault</span>
+              </div>
+              <div className="grid gap-3 sm:grid-cols-2">
+                {manifest.config_schema.map((field) => (
+                  <label key={field.key} className="space-y-1 text-xs text-muted-foreground">
+                    <span>
+                      {field.label}
+                      {field.required ? ' *' : ''}
+                    </span>
+                    {field.field_type === 'boolean' ? (
+                      <div className="pt-1">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(formState[field.key])}
+                          onChange={(e) =>
+                            setFormState((prev) => ({ ...prev, [field.key]: e.target.checked }))
+                          }
+                          className="size-4 accent-foreground"
+                        />
+                      </div>
+                    ) : field.field_type === 'select' && field.options?.length ? (
+                      <select
+                        value={String(formState[field.key] ?? '')}
+                        onChange={(e) =>
+                          setFormState((prev) => ({ ...prev, [field.key]: e.target.value }))
+                        }
+                        className="h-8 w-full rounded-lg border border-border-accent bg-background px-2.5 text-xs text-foreground outline-none"
+                      >
+                        {field.options.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        type={field.secret ? 'password' : 'text'}
+                        value={String(formState[field.key] ?? '')}
+                        onChange={(e) =>
+                          setFormState((prev) => ({ ...prev, [field.key]: e.target.value }))
+                        }
+                        placeholder={field.placeholder || (field.secret ? '留空保持不变' : '')}
+                        autoComplete="off"
+                        spellCheck={false}
+                        className="h-8 w-full rounded-lg border border-border-accent bg-background px-2.5 text-xs text-foreground outline-none focus:border-foreground/50"
+                      />
+                    )}
+                  </label>
+                ))}
+              </div>
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setConfiguring(false)}
+                  className="h-7 rounded-lg border border-border px-3 text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  disabled={saveConfigMutation.isPending}
+                  onClick={() => saveConfigMutation.mutate()}
+                  className="h-7 rounded-lg bg-foreground px-3 text-xs font-medium text-background hover:opacity-90 disabled:opacity-50"
+                >
+                  {saveConfigMutation.isPending ? '保存中…' : '保存并启用'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Full SKILL.md Viewer */}
+          {manifest.has_skill_doc && (
+            <MarkdownDocSection
+              title="SKILL.md 技能指导文档"
+              icon={<BookOpen size={13} />}
+              content={skillBody ?? ''}
+              emptyText="(暂无 SKILL.md 正文)"
+              loading={detailQuery.isLoading}
+              loadingText="正在加载 SKILL.md 详情…"
+              error={detailQuery.isError ? (detailQuery.error as Error).message : ''}
+            />
+          )}
+        </div>
+      </div>
+    </article>
+  )
+}

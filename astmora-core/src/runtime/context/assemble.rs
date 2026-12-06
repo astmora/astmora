@@ -1,0 +1,688 @@
+use super::*;
+use super::emergency::{
+    apply_emergency_anchor, detect_unseen_tail_prune_upto, plan_emergency_anchor_with_fallback,
+};
+use super::rehydrate::{
+    cap_markdown_to_budget, compute_emergency_conversation_budget,
+    compute_emergency_recovery_budget,
+};
+use super::repo_map::render_compact_repo_map;
+
+impl ContextManager {
+    /// Assemble the complete LLM context (`messages`, `tools`, and itemized `ContextBudget`)
+    /// for a session turn without mutating disk or SQLite history.
+    pub fn assemble(
+        &self,
+        agent: &AgentConfig,
+        session: &HotSession,
+        opts: AssembleOptions<'_>,
+    ) -> Result<AssembledContext, DomainError> {
+        let remote_device = self.resolve_remote_device_context(agent, session, false);
+        let include_host_paths = remote_device.is_none();
+        let session_mcp_servers =
+            crate::runtime::mcp::resolve_session_mcp_servers(self.memory.paths(), agent, session);
+        let in_worktree_session = session.cwd.as_deref().is_some_and(|c| {
+            c.contains("/.astmora/worktrees/") || c.contains("\\.astmora\\worktrees\\")
+        });
+        let effective_prompt_workspace = if in_worktree_session {
+            session
+                .cwd
+                .as_deref()
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir())
+                .unwrap_or_else(|| self.workspace_root.clone())
+        } else {
+            self.workspace_root.clone()
+        };
+        let is_lean_task = is_lean_task_window(agent, session);
+        let has_activated = |group: &str| {
+            session
+                .activated_tool_groups
+                .iter()
+                .any(|g| g.eq_ignore_ascii_case(group))
+        };
+        let has_saved_creds = self.credentials.as_ref().is_some_and(|creds| {
+            creds
+                .list_for_agent(agent, &CredentialFilter::default())
+                .map(|v| !v.is_empty())
+                .unwrap_or(false)
+        });
+        let mut pack_hints = agent.capability_packs.join(" ").to_ascii_lowercase();
+        if let Some(cap) = session.capability.as_deref() {
+            pack_hints.push(' ');
+            pack_hints.push_str(&cap.to_ascii_lowercase());
+        }
+        let is_ops_agent = agent.effective_category().eq_ignore_ascii_case("operations");
+        let pack_wants_browser = pack_hints.contains("browser")
+            || pack_hints.contains("webapp")
+            || pack_hints.contains("ui-craft")
+            || pack_hints.contains("frontend");
+        let pack_wants_web = pack_hints.contains("web")
+            || pack_hints.contains("search")
+            || pack_hints.contains("research");
+        let pack_wants_cred = is_ops_agent
+            || pack_hints.contains("ssh")
+            || pack_hints.contains("ops")
+            || pack_hints.contains("cred")
+            || pack_hints.contains("deploy")
+            || pack_hints.contains("database");
+        let pack_wants_pty = is_ops_agent
+            || pack_hints.contains("pty")
+            || pack_hints.contains("ssh")
+            || pack_hints.contains("ops")
+            || pack_hints.contains("repl")
+            || pack_hints.contains("terminal");
+
+        let disabled_plugins = self.current_disabled_plugins();
+        let allow_direct_exec = !agent.is_hub
+            && (self
+                .capabilities
+                .agent_requires_exec_tools(agent, &disabled_plugins)
+                || agent.category.eq_ignore_ascii_case("engineering")
+                || is_lean_task
+                || in_worktree_session);
+        let effective_surface = opts
+            .tool_surface_override
+            .unwrap_or_else(|| self.tool_surface());
+        let is_full_surface = effective_surface == ToolSurfaceMode::Full;
+        let mode = self.current_runtime_mode();
+        let capability_plugin_enabled = self.current_capability_plugin_enabled();
+        let network_disabled = self.is_network_disabled();
+        // Split each optional group into a Round-0 *baseline* fixture (derived only from static
+        // agent/pack/network/credential-store state) and the live `include_*` (baseline OR
+        // mid-session activation). The baseline drives the fixed prefix; activations are
+        // appended strictly at the tail so the tool array stays KV-cache prefix invariant.
+        let is_project_owner = agent.persona.eq_ignore_ascii_case("project_owner");
+        let base_orchestration = agent.is_hub || (is_full_surface && !is_lean_task);
+        let base_memory = agent.is_hub || (is_full_surface && !is_lean_task);
+        let base_web =
+            !network_disabled && (agent.is_hub || (is_full_surface && !is_lean_task) || pack_wants_web);
+        let base_browser = !network_disabled && pack_wants_browser;
+        let base_credential = has_saved_creds || pack_wants_cred;
+        let base_pty = (is_full_surface && !is_lean_task && allow_direct_exec) || pack_wants_pty;
+
+        let include_orchestration_tools = base_orchestration || has_activated("orchestration");
+        let include_memory_tools = base_memory || has_activated("memory");
+        let include_web_tools = base_web || (!network_disabled && has_activated("web"));
+        let include_browser_tools = base_browser || (!network_disabled && has_activated("browser"));
+        let include_credential_tool = base_credential || has_activated("credential");
+        let include_pty_tool = base_pty || has_activated("pty");
+
+        let include_activate_tools = !matches!(session.kind, SessionKind::Compact | SessionKind::Review)
+            && (is_project_owner
+                || (!network_disabled && (!include_web_tools || !include_browser_tools))
+                || !include_credential_tool
+                || !include_pty_tool
+                || !include_memory_tools
+                || !include_orchestration_tools
+                || !session.activated_tool_groups.is_empty());
+
+        // Round-0 baseline profile: every flag is a static fixture, so the resulting prefix is
+        // byte-identical regardless of how many groups get activated later in the session.
+        let baseline_profile = ToolAssemblyProfile {
+            kind: session.kind,
+            is_hub: agent.is_hub,
+            allow_fork: opts.allow_fork,
+            has_mcp_servers: !session_mcp_servers.is_empty(),
+            allow_direct_exec,
+            mode,
+            capability_plugin_enabled,
+            include_web_tools: base_web,
+            include_browser_tools: base_browser,
+            include_credential_tool: base_credential,
+            include_pty_tool: base_pty,
+            include_memory_tools: base_memory,
+            include_orchestration_tools: base_orchestration,
+            include_activate_tools,
+            activated_groups_order: Vec::new(),
+            bash_include_credentials: base_credential,
+        };
+        let mut tools = tool_definitions_for_profile(&baseline_profile);
+        if is_project_owner && matches!(session.kind, SessionKind::Main | SessionKind::Fork) {
+            let def = crate::runtime::tool_defs::def_context_trim();
+            if !tools.iter().any(|t| t.name == def.name) {
+                tools.push(def);
+            }
+        }
+        if !include_host_paths {
+            tools.retain(|t| t.name != "symbols" && t.name != "pty");
+        }
+        if session.kind != SessionKind::Compact {
+            let extra_tools = self.extensions.extra_tool_definitions_for_session(
+                agent,
+                session.kind,
+                &session.id,
+            );
+            let push_ext = |tools: &mut Vec<crate::llm::ToolDefinition>, def: crate::llm::ToolDefinition| {
+                if !tools.iter().any(|t| t.name == def.name) {
+                    tools.push(def);
+                }
+            };
+            // Baseline extension tools are placed once, here, and never move again.
+            if base_memory && session.kind != SessionKind::Review {
+                if let Some(kb_provider) = self.extensions.knowledge_provider() {
+                    let caps = kb_provider.capabilities();
+                    for def in pluggable_knowledge_tool_definitions(caps.supports_deep_research) {
+                        push_ext(&mut tools, def);
+                    }
+                }
+            }
+            let defer_project_extras = is_project_owner;
+            for ext_tool in &extra_tools {
+                if ext_tool.name == "browser_control" && !base_browser {
+                    continue;
+                }
+                if !base_memory
+                    && matches!(ext_tool.name.as_str(), "experience_write" | "experience_recall")
+                {
+                    continue;
+                }
+                if defer_project_extras
+                    && matches!(
+                        ext_tool.name.as_str(),
+                        "project_overview" | "project_board" | "project_workspace" | "project_equip"
+                    )
+                {
+                    continue;
+                }
+                if (!is_full_surface || is_lean_task)
+                    && !agent.is_hub
+                    && !base_orchestration
+                    && matches!(ext_tool.name.as_str(), "ask_choice" | "notify_user")
+                {
+                    continue;
+                }
+                push_ext(&mut tools, ext_tool.clone());
+            }
+
+            // Activated groups: append strictly at the tail in activation order (never re-sort).
+            if session.kind != SessionKind::Review {
+                let mut seen_groups: Vec<String> = Vec::new();
+                for raw in &session.activated_tool_groups {
+                    let g = raw.trim().to_ascii_lowercase();
+                    if g.is_empty() || seen_groups.iter().any(|x| x == &g) {
+                        continue;
+                    }
+                    seen_groups.push(g.clone());
+                    if g == "pty" && !include_host_paths {
+                        continue;
+                    }
+                    let active_profile = ToolAssemblyProfile {
+                        kind: session.kind,
+                        is_hub: agent.is_hub,
+                        allow_fork: opts.allow_fork,
+                        has_mcp_servers: false,
+                        allow_direct_exec,
+                        mode,
+                        capability_plugin_enabled,
+                        include_web_tools,
+                        include_browser_tools,
+                        include_credential_tool,
+                        include_pty_tool,
+                        include_memory_tools,
+                        include_orchestration_tools,
+                        include_activate_tools: false,
+                        activated_groups_order: Vec::new(),
+                        bash_include_credentials: base_credential,
+                    };
+                    append_optional_tool_group(&mut tools, &active_profile, &g);
+                    match g.as_str() {
+                        "memory" => {
+                            if let Some(kb_provider) = self.extensions.knowledge_provider() {
+                                let caps = kb_provider.capabilities();
+                                for def in pluggable_knowledge_tool_definitions(caps.supports_deep_research) {
+                                    push_ext(&mut tools, def);
+                                }
+                            }
+                            for ext_tool in &extra_tools {
+                                if matches!(ext_tool.name.as_str(), "experience_write" | "experience_recall") {
+                                    push_ext(&mut tools, ext_tool.clone());
+                                }
+                            }
+                        }
+                        "browser" if !network_disabled => {
+                            for ext_tool in &extra_tools {
+                                if ext_tool.name == "browser_control" {
+                                    push_ext(&mut tools, ext_tool.clone());
+                                }
+                            }
+                        }
+                        "orchestration" => {
+                            for ext_tool in &extra_tools {
+                                if matches!(ext_tool.name.as_str(), "ask_choice" | "notify_user") {
+                                    push_ext(&mut tools, ext_tool.clone());
+                                }
+                            }
+                        }
+                        "project" => {
+                            for ext_tool in &extra_tools {
+                                if matches!(
+                                    ext_tool.name.as_str(),
+                                    "project_overview"
+                                        | "project_board"
+                                        | "project_workspace"
+                                        | "project_equip"
+                                        | "project_task"
+                                ) {
+                                    push_ext(&mut tools, ext_tool.clone());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let tools_tokens = estimate_tool_defs_tokens(&tools);
+
+        // 1. Resolve mounted capabilities (1 capability per Fork/Compact window; light directory on Main)
+        //    with 5-level model-aware variant routing and KV-cache-preserving session snapshot pinning.
+        let mcp_section = if !matches!(session.kind, SessionKind::Compact | SessionKind::Review) {
+            crate::runtime::mcp::render_mcp_prompt_section(&session_mcp_servers)
+        } else {
+            String::new()
+        };
+        let model_key = self.pack_snapshot_model_key(agent, session, opts.model_target);
+        let (pack_prompt, mounted_packs, resolved_skills, fresh_pack_snapshot) =
+            if let Some(explicit) = opts.explicit_pack_prompt {
+                let trimmed = explicit.trim().to_owned();
+                let ids = session
+                    .capability
+                    .as_deref()
+                    .and_then(parse_capability_id)
+                    .map(|id| vec![id.to_owned()])
+                    .unwrap_or_default();
+                (trimmed, ids, Vec::new(), None)
+            } else if let Some(pinned) = opts.pinned_pack_snapshot.filter(|snap| {
+                snap.session_watermark_seq == session.watermark_seq && snap.model_key == model_key
+            }) {
+                (
+                    pinned.pack_prompt.clone(),
+                    pinned.mounted_packs.clone(),
+                    pinned.resolutions.clone(),
+                    Some(pinned.clone()),
+                )
+            } else {
+                let (mut rendered, ids, traces) = if session.kind == SessionKind::Main {
+                    self.capabilities.render_main_capabilities_for_model_with_paths(
+                        &agent.capability_packs,
+                        opts.model_target,
+                        include_host_paths,
+                    )?
+                } else if let Some(cap_spec) = session.capability.as_deref() {
+                    self.capabilities
+                        .render_window_capability_for_model_with_paths(
+                            cap_spec,
+                            session.kind,
+                            opts.model_target,
+                            include_host_paths,
+                        )?
+                } else if agent.capability_packs.len() == 1 {
+                    self.capabilities
+                        .render_window_capability_for_model_with_paths(
+                            &agent.capability_packs[0],
+                            session.kind,
+                            opts.model_target,
+                            include_host_paths,
+                        )?
+                } else if !agent.capability_packs.is_empty() {
+                    self.capabilities.render_main_capabilities_for_model_with_paths(
+                        &agent.capability_packs,
+                        opts.model_target,
+                        include_host_paths,
+                    )?
+                } else {
+                    (String::new(), Vec::new(), Vec::new())
+                };
+                // 1b. Include 3-tier scoped skills, MCP directory, credentials section, and
+                //     extension prompts inside `ResolvedPackSnapshot` so mid-session rounds stay
+                //     100% KV-cache invariant without re-reading disk on every tool iteration.
+                if session.kind != SessionKind::Compact {
+                    let scoped = self.capabilities.render_scoped_skills_with_options(
+                        self.memory.paths(),
+                        agent,
+                        session.kind,
+                        &disabled_plugins,
+                        include_host_paths,
+                    )?;
+                    if !scoped.trim().is_empty() {
+                        if !rendered.is_empty() {
+                            rendered.push_str("\n\n");
+                        }
+                        rendered.push_str(&scoped);
+                    }
+                    if !mcp_section.is_empty() {
+                        if !rendered.is_empty() {
+                            rendered.push_str("\n\n");
+                        }
+                        rendered.push_str(&mcp_section);
+                    }
+                    if include_credential_tool {
+                        if let Some(ref creds) = self.credentials {
+                            let cred_section =
+                                crate::runtime::credential_ops::render_credentials_prompt_section(creds, agent);
+                            if !cred_section.is_empty() {
+                                if !rendered.is_empty() {
+                                    rendered.push_str("\n\n");
+                                }
+                                rendered.push_str(&cred_section);
+                            }
+                        }
+                    }
+                    if (is_lean_task || (effective_surface == ToolSurfaceMode::Lean && allow_direct_exec))
+                        && include_host_paths
+                    {
+                        let map_ws = if effective_prompt_workspace.is_dir() {
+                            effective_prompt_workspace.clone()
+                        } else {
+                            self.resolve_local_cwd_for_context(agent, session)
+                        };
+                        let repo_map = render_compact_repo_map(&map_ws, 48);
+                        if !repo_map.is_empty() {
+                            if !rendered.is_empty() {
+                                rendered.push_str("\n\n");
+                            }
+                            rendered.push_str(&repo_map);
+                        }
+                    }
+                    for hook_prompt in self.extensions.extra_system_prompts(agent, session.kind) {
+                        if !rendered.is_empty() {
+                            rendered.push_str("\n\n");
+                        }
+                        rendered.push_str(&hook_prompt);
+                    }
+                }
+                let snap = ResolvedPackSnapshot {
+                    session_watermark_seq: session.watermark_seq,
+                    model_key,
+                    pack_prompt: rendered.clone(),
+                    mounted_packs: ids.clone(),
+                    resolutions: traces.clone(),
+                };
+                (rendered, ids, traces, Some(snap))
+            };
+        let capability_tokens = estimate_text_tokens(&pack_prompt);
+
+        let context_tokens = opts
+            .context_tokens_override
+            .filter(|&n| n >= 200)
+            .unwrap_or(self.policy.compact.context_tokens);
+        let soft_threshold = self.policy.soft_threshold_for(context_tokens);
+        let base_hard_threshold = self.policy.hard_threshold_for(context_tokens);
+        let reserve = opts.max_output_tokens_reserve.unwrap_or(0);
+        let hard_threshold = if reserve > 0 && context_tokens > reserve.saturating_mul(2) {
+            base_hard_threshold.min(context_tokens.saturating_sub(reserve))
+        } else {
+            base_hard_threshold
+        };
+        let hot_memory_budget = self.policy.hot_memory_budget_for(context_tokens);
+
+        // 2. Load & budget-cap Hot Memory (Compact window inspects target memory via tool instead).
+        let (hot_memory, hot_memory_truncated) = if session.kind == SessionKind::Compact {
+            (String::new(), false)
+        } else if let Some(pinned) = opts.pinned_hot_memory {
+            cap_markdown_to_budget(pinned, hot_memory_budget)
+        } else {
+            let raw_mem = self.memory.render_agent_hot_context(agent)?;
+            cap_markdown_to_budget(&raw_mem, hot_memory_budget)
+        };
+
+        // 3. Compile layered System prompt (stable static prefix -> dynamic summary -> hot memory).
+        let effective_acp_agents: &[String] = match remote_device.as_ref() {
+            Some(dev) => &dev.available_acp_agents,
+            None => opts.available_acp_agents,
+        };
+        let compiled = compile_system_prompt_with_surface(
+            agent,
+            session,
+            &hot_memory,
+            &effective_prompt_workspace,
+            effective_acp_agents,
+            (!pack_prompt.is_empty()).then_some(pack_prompt.as_str()),
+            mode,
+            capability_plugin_enabled,
+            remote_device.as_ref(),
+            effective_surface,
+        );
+        let system_static_tokens = estimate_text_tokens(&compiled.static_prefix);
+        let summary_tokens = estimate_text_tokens(&compiled.summary_section);
+        let hot_memory_tokens = estimate_text_tokens(&compiled.memory_section);
+
+        // 4. Assemble session entries (with optional per-turn ephemeral tail notes replayed on the
+        //    exact `user_seq` where they were injected, preserving 100% byte-identical KV prefix):
+        //    - Default normal turns are strictly append-only (`PruneOptions::append_only()`) so
+        //      upstream KV prefix caches hit 98-99% without mid-history mutations.
+        //    - If a sticky `EmergencyPrefixAnchor` is already active for this compaction watermark,
+        //      re-apply the exact frozen prefix cut so `seq <= prune_upto_seq` stays byte-identical
+        //      and all newer entries append verbatim.
+        let is_ephemeral_steering = |e: &crate::domain::SessionEntry| {
+            e.role == MessageRole::User
+                && (e.content.starts_with("[System continuation]")
+                    || e.content.starts_with("[System focus]")
+                    || e.content.starts_with("[Attention Gate]"))
+        };
+        let has_superseded_ephemeral = session.kind != SessionKind::Compact
+            && session.entries.len() > 1
+            && session.entries[..session.entries.len() - 1]
+                .iter()
+                .any(is_ephemeral_steering);
+        let has_turn_notes = match opts.user_turn_notes {
+            Some(notes)
+                if session.kind != SessionKind::Compact
+                    && !notes.is_empty()
+                    && session
+                        .entries
+                        .iter()
+                        .any(|e| e.role == MessageRole::User && notes.contains_key(&e.seq)) =>
+            {
+                true
+            }
+            _ => false,
+        };
+        let effective_entries: std::borrow::Cow<'_, [crate::domain::SessionEntry]> =
+            if has_superseded_ephemeral || has_turn_notes {
+                let last_idx = session.entries.len().saturating_sub(1);
+                let owned = session
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, e)| *idx == last_idx || !is_ephemeral_steering(e))
+                    .map(|(_, e)| {
+                        if let Some(notes) = opts.user_turn_notes {
+                            if e.role == MessageRole::User {
+                                if let Some(note) = notes.get(&e.seq) {
+                                    let mut cloned = e.clone();
+                                    if !cloned.content.is_empty() {
+                                        cloned.content.push_str("\n\n");
+                                    }
+                                    cloned.content.push_str(note);
+                                    return cloned;
+                                }
+                            }
+                        }
+                        e.clone()
+                    })
+                    .collect::<Vec<_>>();
+                std::borrow::Cow::Owned(owned)
+            } else {
+                std::borrow::Cow::Borrowed(&session.entries)
+            };
+        let entries_slice: &[crate::domain::SessionEntry] = effective_entries.as_ref();
+
+        let mut active_anchor = opts
+            .emergency_anchor
+            .filter(|a| a.session_watermark_seq == session.watermark_seq);
+        let mut emergency_trimmed = false;
+        let mut emergency_dropped_messages = 0usize;
+
+        let mut prune_res = if session.kind == SessionKind::Compact {
+            active_anchor = None;
+            prune_entries_with_stats(entries_slice, PruneOptions::append_only())
+        } else if let Some(anchor) = active_anchor {
+            let (res, dropped) = apply_emergency_anchor(entries_slice, anchor);
+            emergency_dropped_messages = dropped;
+            emergency_trimmed = dropped > 0
+                || res.stale_file_snapshots > 0
+                || res.folded_tool_outputs > 0
+                || res.folded_image_messages > 0;
+            res
+        } else {
+            prune_entries_with_stats(entries_slice, self.policy.normal_prune_options())
+        };
+
+        let fixed_and_dynamic = system_static_tokens + tools_tokens + summary_tokens + hot_memory_tokens;
+
+        // 5. Hard-watermark hysteresis emergency safety valve: prevent 400 context_length_exceeded
+        //    even if a single marathon turn surges past 90%, while trimming to ~68% recovery budget
+        //    and pinning an `EmergencyPrefixAnchor` so subsequent rounds return to 98%+ cache hit
+        //    instead of thrashing on every round.
+        if session.kind != SessionKind::Compact {
+            let hard_conv_budget = compute_emergency_conversation_budget(
+                context_tokens,
+                hard_threshold,
+                fixed_and_dynamic,
+            );
+            let effective_trim_threshold = if session.kind == SessionKind::Fork {
+                soft_threshold
+                    .min(hard_threshold)
+                    .min(fork_hysteresis_cap_tokens())
+            } else {
+                hard_threshold
+            };
+            let max_conv_budget = compute_emergency_conversation_budget(
+                context_tokens,
+                effective_trim_threshold,
+                fixed_and_dynamic,
+            );
+            let forced_budget = opts.force_emergency_trim_ratio.map(|ratio| {
+                ((max_conv_budget as f32) * ratio.clamp(0.25, 0.85)).max(128.0) as usize
+            });
+            let conv_tokens = prune_res.pruned_tokens + prune_res.images_tokens;
+            let trigger_budget = forced_budget.unwrap_or(max_conv_budget);
+            if conv_tokens > trigger_budget && entries_slice.len() > 2 {
+                let recovery_budget = forced_budget
+                    .unwrap_or_else(|| compute_emergency_recovery_budget(max_conv_budget));
+                let prev_drop_before_seq = active_anchor.and_then(|a| a.drop_before_seq);
+                let prev_preserve_first_user_seq =
+                    active_anchor.and_then(|a| a.preserve_first_user_seq);
+                let prev_prune_upto_seq = active_anchor.map(|a| a.prune_upto_seq).unwrap_or(0);
+                let unseen_tail_upto = if forced_budget.is_none() {
+                    detect_unseen_tail_prune_upto(entries_slice, hard_conv_budget)
+                } else {
+                    None
+                };
+                let candidate_prune_upto = unseen_tail_upto
+                    .unwrap_or_else(|| entries_slice.last().map(|e| e.seq).unwrap_or(0));
+                let prune_upto_seq = candidate_prune_upto.max(prev_prune_upto_seq);
+                let has_summary = session
+                    .summary
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+
+                let (new_anchor, anchored_res, dropped) = plan_emergency_anchor_with_fallback(
+                    entries_slice,
+                    session.watermark_seq,
+                    prune_upto_seq,
+                    recovery_budget,
+                    hard_conv_budget,
+                    has_summary,
+                    prev_drop_before_seq,
+                    prev_preserve_first_user_seq,
+                    forced_budget.is_none(),
+                );
+                if anchored_res.pruned_tokens + anchored_res.images_tokens < conv_tokens
+                    || dropped > 0
+                {
+                    prune_res = anchored_res;
+                    emergency_trimmed = true;
+                    emergency_dropped_messages = dropped;
+                    active_anchor = Some(new_anchor);
+                } else if forced_budget.is_some() {
+                    let aggressive = prune_entries_with_stats(
+                        entries_slice,
+                        PruneOptions {
+                            keep_recent_entries: 0,
+                            keep_recent_image_messages: 0,
+                            keep_recent_reads: 0,
+                            ..PruneOptions::emergency()
+                        },
+                    );
+                    if aggressive.pruned_tokens + aggressive.images_tokens < conv_tokens {
+                        prune_res = aggressive;
+                        emergency_trimmed = true;
+                    }
+                }
+            } else if forced_budget.is_some() && conv_tokens > trigger_budget {
+                let aggressive = prune_entries_with_stats(
+                    entries_slice,
+                    PruneOptions {
+                        keep_recent_entries: 0,
+                        keep_recent_image_messages: 0,
+                        keep_recent_reads: 0,
+                        ..PruneOptions::emergency()
+                    },
+                );
+                if aggressive.pruned_tokens + aggressive.images_tokens < conv_tokens {
+                    prune_res = aggressive;
+                    emergency_trimmed = true;
+                }
+            }
+        }
+
+        let total_tokens =
+            fixed_and_dynamic + prune_res.pruned_tokens + prune_res.images_tokens;
+        let pruned_saved_tokens = prune_res
+            .raw_tokens
+            .saturating_sub(prune_res.pruned_tokens + prune_res.images_tokens);
+
+        let mut messages = Vec::with_capacity(prune_res.messages.len() + 1);
+        messages.push(LlmMessage::system(compiled.full_text.clone()));
+        messages.extend(prune_res.messages);
+        sanitize_tool_call_pairs(&mut messages);
+
+        let mut budget = ContextBudget {
+            context_tokens,
+            soft_threshold_tokens: soft_threshold,
+            hard_threshold_tokens: hard_threshold,
+            system_static_tokens,
+            capability_tokens,
+            tools_tokens,
+            summary_tokens,
+            hot_memory_tokens,
+            entries_raw_tokens: prune_res.raw_tokens,
+            entries_tokens: prune_res.pruned_tokens,
+            images_tokens: prune_res.images_tokens,
+            pruned_saved_tokens,
+            total_tokens,
+            usage_ratio: 0.0,
+            soft_exceeded: false,
+            hard_exceeded: false,
+            stale_file_snapshots: prune_res.stale_file_snapshots,
+            folded_tool_outputs: prune_res.folded_tool_outputs,
+            folded_image_messages: prune_res.folded_image_messages,
+            hot_memory_truncated,
+            emergency_trimmed,
+            emergency_dropped_messages,
+            mounted_packs,
+            resolved_skills,
+        };
+
+        let effective = budget.effective_watermark_tokens();
+        budget.usage_ratio = if context_tokens == 0 {
+            0.0
+        } else {
+            (effective as f32) / (context_tokens as f32)
+        };
+        budget.soft_exceeded = effective >= soft_threshold;
+        budget.hard_exceeded = effective >= hard_threshold;
+
+        Ok(AssembledContext {
+            system_prompt: compiled.full_text,
+            messages,
+            tools,
+            budget,
+            emergency_anchor: active_anchor,
+            pack_snapshot: fresh_pack_snapshot,
+        })
+    }
+}

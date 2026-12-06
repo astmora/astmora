@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-desktop-panel-browser"
+description = "Enables the desktop_panel_browser command without any pre-configured scope."
+commands.allow = ["desktop_panel_browser"]
+
+[[permission]]
+identifier = "deny-desktop-panel-browser"
+description = "Denies the desktop_panel_browser command without any pre-configured scope."
+commands.deny = ["desktop_panel_browser"]

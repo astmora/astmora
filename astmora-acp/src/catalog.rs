@@ -1,0 +1,597 @@
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use serde::Deserialize;
+
+use super::types::{AcpAgentInfo, AcpAgentSpec, AcpOptionItem, AcpTransport};
+
+pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Deserialize)]
+struct CustomAcpConfigFile {
+    #[serde(default)]
+    agents: Vec<CustomAcpEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CustomAcpEntry {
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+    command: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    env: HashMap<String, String>,
+    #[serde(default)]
+    modes: Vec<AcpOptionItem>,
+    #[serde(default)]
+    handshake_timeout_secs: Option<u64>,
+    #[serde(default)]
+    transport: AcpTransport,
+}
+
+#[derive(Clone, Debug)]
+pub struct AcpCatalog {
+    specs: Vec<AcpAgentSpec>,
+}
+
+impl Default for AcpCatalog {
+    fn default() -> Self {
+        Self::from_env()
+    }
+}
+
+impl AcpCatalog {
+    pub fn new(specs: Vec<AcpAgentSpec>) -> Self {
+        Self { specs }
+    }
+
+    pub fn from_env() -> Self {
+        let mut codex_args = env_args("ASTMORA_ACP_CODEX_ARGS");
+        if !codex_args_sets(&codex_args, "model_auto_compact_token_limit")
+            && !codex_config_sets("model_auto_compact_token_limit")
+        {
+            codex_args.push("-c".to_owned());
+            codex_args.push("model_auto_compact_token_limit=160000".to_owned());
+        }
+
+        let codex_modes = vec![
+            opt("read-only", "只读"),
+            opt("auto", "默认"),
+            opt("full-access", "完全访问"),
+        ];
+        let claude_modes = vec![
+            opt("plan", "规划(只读)"),
+            opt("default", "默认"),
+            opt("acceptEdits", "自动接受编辑"),
+            opt("bypassPermissions", "完全访问"),
+        ];
+
+        let (claude_program, claude_transport) = match resolve_env_or_path(
+            "ASTMORA_ACP_CLAUDE_BIN",
+            &["claude-code-acp", "claude-agent-acp"],
+        ) {
+            Some(acp_bin) => (Some(acp_bin), AcpTransport::AcpStdio),
+            None => (
+                resolve_env_or_path("ASTMORA_CLAUDE_BIN", &["claude"]),
+                AcpTransport::ClaudeStreamJson,
+            ),
+        };
+
+        let (codex_program, codex_transport, codex_effective_args) = match resolve_codex_acp_bin() {
+            Some(acp_bin) => (Some(acp_bin), AcpTransport::AcpStdio, codex_args),
+            None => (
+                resolve_env_or_path("ASTMORA_CODEX_BIN", &["codex"]),
+                AcpTransport::CodexExecJson,
+                env_args("ASTMORA_ACP_CODEX_ARGS"),
+            ),
+        };
+
+        let mut specs = vec![
+            AcpAgentSpec {
+                id: "codex".into(),
+                name: "Codex".into(),
+                program: codex_program,
+                args: codex_effective_args,
+                env: HashMap::new(),
+                handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+                default_modes: codex_modes,
+                transport: codex_transport,
+            },
+            AcpAgentSpec {
+                id: "claude".into(),
+                name: "Claude".into(),
+                program: claude_program,
+                args: env_args("ASTMORA_ACP_CLAUDE_ARGS"),
+                env: HashMap::new(),
+                handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+                default_modes: claude_modes,
+                transport: claude_transport,
+            },
+            AcpAgentSpec {
+                id: "gemini".into(),
+                name: "Gemini".into(),
+                program: resolve_env_or_path("ASTMORA_ACP_GEMINI_BIN", &["gemini"]),
+                args: with_prefix(&["--acp"], env_args("ASTMORA_ACP_GEMINI_ARGS")),
+                env: HashMap::new(),
+                handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+                default_modes: Vec::new(),
+                transport: AcpTransport::AcpStdio,
+            },
+        ];
+
+        if let Some(config_path) = resolve_custom_acp_config_path() {
+            merge_custom_config(&mut specs, &config_path);
+        }
+
+        Self { specs }
+    }
+
+    pub fn list(&self) -> Vec<AcpAgentInfo> {
+        self.specs.iter().map(AcpAgentSpec::info).collect()
+    }
+
+    pub fn signature(&self) -> Vec<(String, bool)> {
+        self.specs
+            .iter()
+            .map(|spec| {
+                (
+                    spec.id.clone(),
+                    spec.program.as_ref().is_some_and(|path| path.is_file()),
+                )
+            })
+            .collect()
+    }
+
+    pub fn get(&self, id: &str) -> Option<&AcpAgentSpec> {
+        let lowered = id.trim().to_ascii_lowercase();
+        let needle = match lowered.as_str() {
+            "claude-code" | "claude_code" | "claudecode" => "claude",
+            "codex-acp" | "codex_acp" => "codex",
+            other => other,
+        };
+        self.specs
+            .iter()
+            .find(|spec| spec.id.eq_ignore_ascii_case(needle))
+    }
+
+    pub fn upsert(&mut self, spec: AcpAgentSpec) {
+        if let Some(existing) = self.specs.iter_mut().find(|s| s.id == spec.id) {
+            *existing = spec;
+        } else {
+            self.specs.push(spec);
+        }
+    }
+}
+
+fn opt(id: &str, name: &str) -> AcpOptionItem {
+    AcpOptionItem {
+        id: id.to_owned(),
+        name: name.to_owned(),
+    }
+}
+
+fn with_prefix(prefix: &[&str], extra: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = prefix.iter().map(|s| (*s).to_owned()).collect();
+    out.extend(extra);
+    out
+}
+
+fn resolve_custom_acp_config_path() -> Option<PathBuf> {
+    for var in ["ASTMORA_NEXT_ACP_CONFIG", "ASTMORA_ACP_CONFIG"] {
+        if let Ok(raw) = std::env::var(var) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let path = PathBuf::from(trimmed);
+                if path.is_file() {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    let home = home_dir()?;
+    for rel in [
+        ".config/astmora-next/acp-agents.json",
+        ".config/astmora/acp-agents.json",
+    ] {
+        let candidate = home.join(rel);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub(crate) fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+}
+
+fn merge_custom_config(specs: &mut Vec<AcpAgentSpec>, path: &Path) {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let entries: Vec<CustomAcpEntry> =
+        if let Ok(list) = serde_json::from_str::<Vec<CustomAcpEntry>>(&raw) {
+            list
+        } else if let Ok(wrapper) = serde_json::from_str::<CustomAcpConfigFile>(&raw) {
+            wrapper.agents
+        } else {
+            tracing::warn!(path = %path.display(), "invalid custom ACP config JSON");
+            return;
+        };
+
+    for entry in entries {
+        let id = entry.id.trim().to_ascii_lowercase();
+        if id.is_empty() {
+            continue;
+        }
+        let command = entry.command.trim();
+        let program = if command.is_empty() {
+            None
+        } else {
+            let as_path = PathBuf::from(command);
+            if as_path.is_file() {
+                Some(as_path)
+            } else {
+                find_on_path(command)
+            }
+        };
+        let spec = AcpAgentSpec {
+            name: entry
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&id)
+                .to_owned(),
+            id: id.clone(),
+            program,
+            args: entry.args,
+            env: entry.env,
+            handshake_timeout: Duration::from_secs(
+                entry
+                    .handshake_timeout_secs
+                    .unwrap_or(DEFAULT_HANDSHAKE_TIMEOUT.as_secs())
+                    .clamp(5, 300),
+            ),
+            default_modes: entry.modes,
+            transport: entry.transport,
+        };
+        if let Some(existing) = specs.iter_mut().find(|s| s.id == id) {
+            *existing = spec;
+        } else {
+            specs.push(spec);
+        }
+    }
+}
+
+fn env_args(var: &str) -> Vec<String> {
+    std::env::var(var)
+        .ok()
+        .map(|raw| raw.split_whitespace().map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
+fn codex_args_sets(args: &[String], key: &str) -> bool {
+    args.iter()
+        .any(|arg| arg.trim_start().starts_with(key) && arg.contains('='))
+}
+
+fn codex_config_sets(key: &str) -> bool {
+    let Some(home) = home_dir() else {
+        return false;
+    };
+    let Ok(raw) = std::fs::read_to_string(home.join(".codex/config.toml")) else {
+        return false;
+    };
+    raw.lines().any(|line| {
+        let trimmed = line.trim();
+        !trimmed.starts_with('#') && trimmed.starts_with(key) && trimmed.contains('=')
+    })
+}
+
+fn resolve_env_or_path(env_var: &str, binaries: &[&str]) -> Option<PathBuf> {
+    if let Ok(raw) = std::env::var(env_var) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let path = PathBuf::from(trimmed);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    for bin in binaries {
+        if let Some(path) = find_on_path(bin) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+pub fn resolve_codex_acp_bin() -> Option<PathBuf> {
+    if let Some(path) = resolve_env_or_path("ASTMORA_ACP_CODEX_BIN", &["codex-acp"]) {
+        return Some(path);
+    }
+    for dir in zed_registry_dirs("codex-acp") {
+        if let Some(bin) = latest_zed_registry_binary(&dir, "codex-acp") {
+            return Some(bin);
+        }
+    }
+    None
+}
+
+fn zed_registry_dirs(agent_name: &str) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = home_dir() {
+        dirs.push(
+            home.join(".local/share/zed/external_agents/registry")
+                .join(agent_name),
+        );
+    }
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        dirs.push(
+            PathBuf::from(local_app_data)
+                .join("Zed")
+                .join("external_agents")
+                .join("registry")
+                .join(agent_name),
+        );
+    }
+    dirs
+}
+
+fn candidate_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(path_var) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path_var));
+    }
+    if let Some(home) = home_dir() {
+        dirs.push(home.join(".local").join("bin"));
+        dirs.push(home.join(".cargo").join("bin"));
+        #[cfg(windows)]
+        {
+            dirs.push(home.join("scoop").join("shims"));
+            dirs.push(home.join(".volta").join("bin"));
+            dirs.push(home.join(".bun").join("bin"));
+            dirs.push(home.join(".claude").join("local"));
+            dirs.push(home.join(".kimi-code").join("bin"));
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            dirs.push(PathBuf::from(&appdata).join("npm"));
+        }
+        if let Some(local_app) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            dirs.push(PathBuf::from(&local_app).join("pnpm"));
+            dirs.push(PathBuf::from(&local_app).join("Microsoft").join("WinGet").join("Links"));
+        }
+        dirs.push(PathBuf::from(r"C:\Program Files\nodejs"));
+    }
+    dirs
+}
+
+fn find_in_dir(dir: &Path, binary: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        // Prefer native .exe before .cmd/.bat shims on Windows.
+        let has_ext = Path::new(binary).extension().is_some();
+        if has_ext {
+            let direct = dir.join(binary);
+            if direct.is_file() {
+                return Some(direct);
+            }
+        }
+        for ext in [".exe", ".cmd", ".bat", ".com"] {
+            let candidate = dir.join(format!("{binary}{ext}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        let bare = dir.join(binary);
+        if bare.is_file() {
+            return Some(bare);
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        let candidate = dir.join(binary);
+        candidate.is_file().then_some(candidate)
+    }
+}
+
+pub(crate) fn resolve_mcp_stdio_bridge_bin() -> Option<PathBuf> {
+    if let Ok(raw) = std::env::var("ASTMORA_BIN") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(name) = exe.file_name().and_then(|s| s.to_str()) {
+            let lower = name.to_ascii_lowercase();
+            if lower == "astmora" || lower == "astmora.exe" {
+                return Some(exe);
+            }
+        }
+        if let Some(parent) = exe.parent() {
+            if let Some(sibling) = find_in_dir(parent, "astmora") {
+                return Some(sibling);
+            }
+        }
+    }
+    find_on_path("astmora")
+}
+
+/// Unwrap an npm-generated `.cmd` wrapper (`"%dp0%\...\claude.exe"` or
+/// `"%dp0%\...\codex.js"`) into a direct `(program, prefix_args)` tuple so Windows spawns do not
+/// go through `cmd.exe /C`, avoiding JSON/`&` shell-quoting mangling.
+/// Unwrap an npm-generated `.cmd` wrapper (`"%dp0%\...\claude.exe"` or
+/// `"%dp0%\...\codex.js"`) into a direct `(program, prefix_args)` tuple so Windows spawns do not
+/// go through `cmd.exe /C`, avoiding JSON/`&` shell-quoting mangling.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn unwrap_windows_npm_cmd_shim(
+    shim_path: &Path,
+    content: &str,
+) -> Option<(PathBuf, Vec<String>)> {
+    let parent = shim_path.parent()?;
+    for quoted in content.split('"').skip(1).step_by(2) {
+        let token = quoted.trim();
+        let Some(rest) = strip_dp0_prefix(token) else {
+            continue;
+        };
+        if rest.eq_ignore_ascii_case("node.exe") {
+            continue;
+        }
+        let mut target = parent.to_path_buf();
+        let mut valid_rel = true;
+        for seg in rest.split(['\\', '/']) {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                valid_rel = false;
+                break;
+            }
+            target.push(seg);
+        }
+        if !valid_rel || !target.is_file() {
+            continue;
+        }
+        let ext = target
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if ext == "exe" {
+            return Some((target, Vec::new()));
+        }
+        if matches!(ext.as_str(), "js" | "mjs" | "cjs") {
+            let node_bin = [parent.join("node.exe"), parent.join("node")]
+                .into_iter()
+                .find(|p| p.is_file())
+                .or_else(|| find_on_path("node"))
+                .or_else(|| {
+                    let std_node = Path::new(r"C:\Program Files\nodejs\node.exe");
+                    std_node.is_file().then(|| std_node.to_path_buf())
+                })?;
+            return Some((node_bin, vec![target.to_string_lossy().into_owned()]));
+        }
+    }
+    None
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn strip_dp0_prefix(token: &str) -> Option<&str> {
+    let bytes = token.as_bytes();
+    for (prefix, len) in [
+        (b"%dp0%\\".as_slice(), 6usize),
+        (b"%dp0%/".as_slice(), 6usize),
+        (b"%~dp0\\".as_slice(), 7usize),
+        (b"%~dp0/".as_slice(), 7usize),
+    ] {
+        if bytes.len() > len && bytes[..len].eq_ignore_ascii_case(prefix) {
+            return Some(&token[len..]);
+        }
+    }
+    None
+}
+
+pub(crate) fn find_on_path(binary: &str) -> Option<PathBuf> {
+    for dir in candidate_search_dirs() {
+        if let Some(found) = find_in_dir(&dir, binary) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn latest_zed_registry_binary(dir: &Path, binary_name: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut candidates: Vec<((u64, u64, u64), String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let Some(bin) = find_in_dir(&path, binary_name) else {
+            continue;
+        };
+        let version = parse_zed_version(&name);
+        candidates.push((version, name, bin));
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    candidates.pop().map(|(_, _, path)| path)
+}
+
+fn parse_zed_version(dir_name: &str) -> (u64, u64, u64) {
+    let trimmed = dir_name
+        .strip_prefix("v_")
+        .or_else(|| dir_name.strip_prefix('v'))
+        .unwrap_or(dir_name);
+    let version_part = trimmed.split('_').next().unwrap_or(trimmed);
+    let mut parts = version_part
+        .split('.')
+        .map(|part| part.parse::<u64>().unwrap_or(0));
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unwraps_windows_npm_cmd_shims_for_exe_and_js_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let npm_dir = dir.path();
+
+        let claude_exe = npm_dir
+            .join("node_modules")
+            .join("@anthropic-ai")
+            .join("claude-code")
+            .join("bin")
+            .join("claude.exe");
+        std::fs::create_dir_all(claude_exe.parent().unwrap()).unwrap();
+        std::fs::write(&claude_exe, b"exe").unwrap();
+        let claude_cmd = npm_dir.join("claude.cmd");
+        let claude_shim = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe\"   %*\r\n";
+        let (prog, args) = unwrap_windows_npm_cmd_shim(&claude_cmd, claude_shim).unwrap();
+        assert_eq!(prog, claude_exe);
+        assert!(args.is_empty());
+
+        let codex_js = npm_dir
+            .join("node_modules")
+            .join("@openai")
+            .join("codex")
+            .join("bin")
+            .join("codex.js");
+        std::fs::create_dir_all(codex_js.parent().unwrap()).unwrap();
+        std::fs::write(&codex_js, b"#!/usr/bin/env node\n").unwrap();
+        let local_node = npm_dir.join("node.exe");
+        std::fs::write(&local_node, b"node").unwrap();
+        let codex_cmd = npm_dir.join("codex.cmd");
+        let codex_shim = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  SET \"_prog=node\"\r\n)\r\n\r\nendLocal & \"%_prog%\"  \"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n";
+        let (prog, args) = unwrap_windows_npm_cmd_shim(&codex_cmd, codex_shim).unwrap();
+        assert_eq!(prog, local_node);
+        assert_eq!(args, vec![codex_js.to_string_lossy().into_owned()]);
+    }
+}

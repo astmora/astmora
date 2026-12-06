@@ -1,0 +1,4273 @@
+pub mod board;
+pub mod browser;
+pub mod bus;
+pub mod triad;
+pub mod config;
+pub mod credentials;
+pub mod daemon;
+pub mod device_locks;
+pub mod devices;
+pub mod files;
+pub mod groups;
+pub mod install;
+pub mod issues;
+pub mod llm;
+pub mod mcp_bridge;
+pub mod mesh;
+pub mod moralink;
+pub mod openilink;
+pub mod plugins;
+pub mod security;
+pub mod system_updates;
+pub mod web_access;
+pub mod ws;
+
+use std::{collections::BTreeMap, convert::Infallible, path::PathBuf};
+
+use axum::{
+    extract::{DefaultBodyLimit, Path, Query, State},
+    http::StatusCode,
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse,
+    },
+    routing::{any, delete, get, patch, post, put},
+    Extension, Json, Router,
+};
+use chrono::Utc;
+use futures::Stream;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::sync::mpsc;
+use tokio_stream::{wrappers::UnboundedReceiverStream, StreamExt};
+use tower_http::cors::CorsLayer;
+
+use crate::{
+    browser::BrowserManager,
+    bus::AttentionBus,
+    capability::list_mcp_servers,
+    config::ConfigStore,
+    daemon::DaemonManager,
+    devices::DeviceHub,
+    domain::{
+        infer_agent_category, parse_run_at, validate_id, AgentConfig, CreateScheduleRequest,
+        DomainError, HubTaskKind, HubTaskStatus, ScheduleDelay, ScheduleTarget, SessionEngine,
+        TriggerMode, MAIN_SESSION_ID,
+    },
+    issues::WorkIssueStore,
+    library::LibraryEngine,
+    llm::{ImageAttachment, LlmError, LlmHub},
+    groups::GroupManager,
+    memory::{MemoryKind, MemoryScope, MemoryTier, MemoryWriteOptions},
+    mesh::{default_home_for_tests, MeshManager},
+    moralink::MoraLinkBridge,
+    plugins::PluginRegistry,
+    runtime::{Runtime, RuntimeEvent, TurnRequest},
+    web_access::ServerWebAccess,
+};
+
+#[derive(Clone)]
+pub struct AppState {
+    pub llm: LlmHub,
+    pub runtime: Runtime,
+    pub workspace_root: PathBuf,
+    pub bus: AttentionBus,
+    pub devices: DeviceHub,
+    pub issues: WorkIssueStore,
+    pub config: ConfigStore,
+}
+
+/// View-only projection: overlays the live runtime state onto persisted session rows so a
+/// page refresh mid-turn keeps `status: "running"`. Disk state is never modified.
+pub(crate) fn annotate_session_values_with_live_status(
+    runtime: &Runtime,
+    agent_id: Option<&str>,
+    sessions: Vec<Value>,
+) -> Vec<Value> {
+    sessions
+        .into_iter()
+        .map(|mut value| {
+            let agent = agent_id
+                .map(str::to_owned)
+                .or_else(|| {
+                    value
+                        .get("agent_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .unwrap_or_default();
+            let session = value
+                .get("id")
+                .or_else(|| value.get("session_id"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let closed = value.get("status").and_then(Value::as_str) == Some("closed");
+            if !closed && !agent.is_empty() && !session.is_empty() {
+                if runtime.is_session_active(&agent, &session) {
+                    if let Some(map) = value.as_object_mut() {
+                        map.insert("status".to_owned(), json!("running"));
+                    }
+                }
+            }
+            value
+        })
+        .collect()
+}
+
+pub(crate) fn annotate_sessions_with_live_status(
+    runtime: &Runtime,
+    agent_id: &str,
+    sessions: &[astmora_core::domain::SessionSummary],
+) -> Vec<Value> {
+    let values: Vec<Value> = sessions
+        .iter()
+        .map(|s| serde_json::to_value(s).unwrap_or_else(|_| json!({})))
+        .collect();
+    annotate_session_values_with_live_status(runtime, Some(agent_id), values)
+}
+
+pub fn router(state: AppState) -> Router {
+    let data_dir = state.runtime.agents().paths().data_dir().to_path_buf();
+    let browser_mgr = BrowserManager::new(data_dir);
+    browser_mgr.set_credentials(state.runtime.credentials().clone());
+    browser_mgr.spawn_runtime_observer(&state.runtime);
+    router_with_browser(state, browser_mgr)
+}
+
+pub fn router_with_browser(state: AppState, browser_mgr: BrowserManager) -> Router {
+    let web_access = ServerWebAccess::new(state.config.clone(), &state.workspace_root);
+    router_with_browser_and_web_access(state, browser_mgr, web_access)
+}
+
+pub fn router_with_browser_and_web_access(
+    state: AppState,
+    browser_mgr: BrowserManager,
+    web_access: ServerWebAccess,
+) -> Router {
+    let daemon = DaemonManager::new(
+        state.config.clone(),
+        state.workspace_root.clone(),
+        8000,
+        "127.0.0.1:8000".to_owned(),
+    );
+    router_with_daemon_and_web_access(state, browser_mgr, web_access, daemon)
+}
+
+pub fn router_with_daemon_and_web_access(
+    state: AppState,
+    browser_mgr: BrowserManager,
+    web_access: ServerWebAccess,
+    daemon: DaemonManager,
+) -> Router {
+    let moralink = MoraLinkBridge::new(
+        state.runtime.credentials().clone(),
+        state.config.clone(),
+    );
+    router_with_all_extensions_and_daemon(
+        state,
+        browser_mgr,
+        moralink,
+        web_access,
+        daemon,
+    )
+}
+
+pub fn router_with_extensions(
+    state: AppState,
+    browser_mgr: BrowserManager,
+    moralink: MoraLinkBridge,
+) -> Router {
+    let web_access = ServerWebAccess::new(state.config.clone(), &state.workspace_root);
+    let daemon = DaemonManager::new(
+        state.config.clone(),
+        state.workspace_root.clone(),
+        8000,
+        "127.0.0.1:8000".to_owned(),
+    );
+    router_with_all_extensions_and_daemon(
+        state,
+        browser_mgr,
+        moralink,
+        web_access,
+        daemon,
+    )
+}
+
+pub fn router_with_all_extensions(
+    state: AppState,
+    browser_mgr: BrowserManager,
+    moralink: MoraLinkBridge,
+) -> Router {
+    let web_access = ServerWebAccess::new(state.config.clone(), &state.workspace_root);
+    let daemon = DaemonManager::new(
+        state.config.clone(),
+        state.workspace_root.clone(),
+        8000,
+        "127.0.0.1:8000".to_owned(),
+    );
+    router_with_all_extensions_and_daemon(
+        state,
+        browser_mgr,
+        moralink,
+        web_access,
+        daemon,
+    )
+}
+
+pub fn router_with_all_extensions_and_web_access(
+    state: AppState,
+    browser_mgr: BrowserManager,
+    moralink: MoraLinkBridge,
+    web_access: ServerWebAccess,
+) -> Router {
+    let daemon = DaemonManager::new(
+        state.config.clone(),
+        state.workspace_root.clone(),
+        8000,
+        "127.0.0.1:8000".to_owned(),
+    );
+    router_with_all_extensions_and_daemon(
+        state,
+        browser_mgr,
+        moralink,
+        web_access,
+        daemon,
+    )
+}
+
+pub fn router_with_all_extensions_and_daemon(
+    state: AppState,
+    browser_mgr: BrowserManager,
+    moralink: MoraLinkBridge,
+    web_access: ServerWebAccess,
+    daemon: DaemonManager,
+) -> Router {
+    let home = default_home_for_tests(&state.workspace_root);
+    let mesh = MeshManager::new(state.config.clone(), home);
+    router_with_all_extensions_daemon_and_mesh(
+        state,
+        browser_mgr,
+        moralink,
+        web_access,
+        daemon,
+        mesh,
+    )
+}
+
+pub fn router_with_all_extensions_daemon_and_mesh(
+    state: AppState,
+    browser_mgr: BrowserManager,
+    moralink: MoraLinkBridge,
+    web_access: ServerWebAccess,
+    daemon: DaemonManager,
+    mesh: MeshManager,
+) -> Router {
+    let groups = GroupManager::new(state.config.clone(), mesh.clone(), state.bus.clone());
+    router_with_all_extensions_daemon_mesh_and_groups(
+        state,
+        browser_mgr,
+        moralink,
+        web_access,
+        daemon,
+        mesh,
+        groups,
+    )
+}
+
+pub fn router_with_all_extensions_daemon_mesh_and_groups(
+    state: AppState,
+    browser_mgr: BrowserManager,
+    moralink: MoraLinkBridge,
+    web_access: ServerWebAccess,
+    daemon: DaemonManager,
+    mesh: MeshManager,
+    groups: GroupManager,
+) -> Router {
+    let replay_hub = ws::RunReplayHub::new(state.runtime.clone());
+    state.runtime.set_capability_plugin_enabled(false);
+    state.devices.attach_to_runtime_with_bridges(
+        &state.runtime,
+        moralink.clone(),
+        mesh.clone(),
+    );
+    let library_data_dir = state.runtime.memory().paths().data_dir().to_path_buf();
+    let mut library_engine = LibraryEngine::open_with_llm(
+        library_data_dir.clone(),
+        state.workspace_root.clone(),
+        state.runtime.memory().clone(),
+        state.runtime.memory_embedder(),
+        false,
+        Some(state.llm.api().clone()),
+    )
+    .expect("initialize embedded astmora library engine");
+    let session_sync = library_engine.attach_session_sync(
+        state.runtime.agents().clone(),
+        state.runtime.sessions().clone(),
+        state.runtime.archive().clone(),
+    );
+    let endurance = library_engine.attach_endurance(
+        Some(state.runtime.archive().clone()),
+        state.llm.api().store().cloned(),
+    );
+    state.runtime.register_hook(session_sync.runtime_hook());
+    state.runtime.register_hook(library_engine.experience_hook());
+    state
+        .runtime
+        .register_tool_provider(library_engine.experience_tool_provider());
+    groups.attach_runtime(state.runtime.clone());
+    state.runtime.register_hook(groups.runtime_hook());
+    state.runtime.register_tool_provider(groups.tool_provider());
+    let boot_endurance = endurance.clone();
+    tokio::spawn(async move {
+        let _ = boot_endurance.reconcile_on_startup().await;
+    });
+    endurance.spawn_markdown_watcher();
+    endurance.spawn_periodic_daemon();
+    let boot_session_sync = session_sync.clone();
+    tokio::spawn(async move {
+        let report = boot_session_sync.sync_all_sessions(false).await;
+        tracing::info!(
+            synced = report.synced,
+            unchanged = report.unchanged,
+            skipped = report.skipped,
+            errors = report.errors.len(),
+            "startup agent-session markdown sync to knowledge base completed"
+        );
+    });
+    let library_state = library_engine.state().clone();
+    let project_engine = crate::projects::ProjectEngine::open(
+        library_data_dir.clone(),
+        state.workspace_root.clone(),
+        state.issues.clone(),
+    )
+    .expect("initialize project workbench store")
+    .with_runtime(state.runtime.clone())
+    .with_experiences(library_state.experiences.clone())
+    .with_library_store(library_state.store.clone());
+    state
+        .runtime
+        .register_tool_provider(project_engine.tool_provider());
+    let triad_service = crate::triad::TriadService::open(
+        state.issues.shared_db(),
+        state.runtime.clone(),
+        library_state.experiences.clone(),
+        state.issues.clone(),
+        state.workspace_root.clone(),
+        daemon.device_branch_slug(),
+    )
+    .expect("initialize triad self-optimization service");
+    state.runtime.register_hook(triad_service.runtime_hook());
+    state
+        .runtime
+        .register_tool_provider(triad_service.tool_provider());
+    let apps_engine = crate::apps::AppsEngine::open(library_data_dir.clone())
+        .expect("initialize apps launchpad store");
+    let file_workbench = crate::files_ext::FileWorkbench::open(
+        library_data_dir,
+        state.workspace_root.clone(),
+        library_state.vault_root.clone(),
+        state.config.clone(),
+    )
+    .expect("initialize file workbench store");
+    state
+        .runtime
+        .set_knowledge_provider(Some(library_engine.knowledge_provider()));
+    let plugin_registry = PluginRegistry::new(
+        state.runtime.credentials().clone(),
+        state.config.clone(),
+        state.runtime.clone(),
+        moralink.clone(),
+    );
+    Router::new()
+        .route("/health", get(health))
+        // Shared Chromium CDP Built-in Workbench Browser + Local/LAN Preview Serving
+        .route("/api/browser/state", get(browser::get_browser_state))
+        .route("/api/browser/open", post(browser::open_browser_url))
+        .route(
+            "/api/browser/tabs/{id}/activate",
+            post(browser::activate_browser_tab),
+        )
+        .route("/api/browser/tabs/{id}", delete(browser::close_browser_tab))
+        .route("/api/browser/navigate", post(browser::navigate_browser))
+        .route("/api/browser/resize", post(browser::resize_browser))
+        .route("/api/browser/inspect", post(browser::inspect_browser_element))
+        .route("/api/browser/logs", get(browser::get_browser_logs))
+        .route("/api/browser/control", post(browser::set_browser_control))
+        .route("/api/browser/backend", post(browser::set_browser_backend))
+        .route("/api/browser/policy", post(browser::set_browser_policy))
+        .route("/api/browser/stream", get(browser::browser_stream_ws))
+        .route(
+            "/api/browser/native-bridge",
+            get(browser::browser_native_bridge_ws),
+        )
+        .route("/api/preview/fs/{*path}", get(browser::serve_preview_fs))
+        .route(
+            "/api/preview/proxy/{port}",
+            any(browser::proxy_localhost_root),
+        )
+        .route(
+            "/api/preview/proxy/{port}/",
+            any(browser::proxy_localhost_root),
+        )
+        .route(
+            "/api/preview/proxy/{port}/{*rest}",
+            any(browser::proxy_localhost_path),
+        )
+        .route("/api/runtime/status", get(runtime_status))
+        .route("/api/runtime/drain", post(set_runtime_drain))
+        // Security Policy, OS Sandbox Status & Interactive Tool Approvals
+        .route(
+            "/api/security/policy",
+            get(security::get_security_policy).put(security::update_security_policy),
+        )
+        .route(
+            "/api/security/policy/reload",
+            post(security::reload_security_policy),
+        )
+        // Unified Config Center (SQLite persisted + startup/runtime env injection)
+        .route(
+            "/api/config",
+            get(config::list_config)
+                .put(config::upsert_config_item)
+                .post(config::upsert_config_item),
+        )
+        .route("/api/config/batch", post(config::batch_upsert_config))
+        .route("/api/config/export", get(config::export_config))
+        .route("/api/config/{key}", delete(config::delete_config_item))
+        // Opt-in Web Access gate (disabled by default; controlled only from loopback CLI/TUI/Desktop)
+        .route(
+            "/api/web-access",
+            get(web_access::get_web_access)
+                .put(web_access::update_web_access)
+                .post(web_access::update_web_access),
+        )
+        // Daemon Identity, Multi-Route Manifest, QR Pairing & Remote Auth
+        .route("/api/daemon/info", get(daemon::get_daemon_info))
+        .route(
+            "/api/daemon/auth",
+            put(daemon::update_daemon_auth).post(daemon::update_daemon_auth),
+        )
+        .route("/api/pair/create", post(daemon::create_pairing_ticket))
+        .route("/api/pair/exchange", post(daemon::exchange_pairing_code))
+        .route("/api/pair/devices", get(daemon::list_paired_devices))
+        .route("/api/pair/devices/{id}", delete(daemon::revoke_paired_device))
+        // Astmora Mesh (TUN-less QUIC P2P + Hub Directory & Relay)
+        .route("/api/mesh/status", get(mesh::get_mesh_status))
+        .route("/api/mesh/hub/connect", post(mesh::hub_connect))
+        .route("/api/mesh/hub/register", post(mesh::hub_register))
+        .route("/api/mesh/hub/login", post(mesh::hub_login))
+        .route("/api/mesh/hub/logout", post(mesh::hub_logout))
+        .route("/api/mesh/nodes", get(mesh::list_mesh_nodes))
+        .route("/api/mesh/ping/{node_id}", post(mesh::ping_mesh_node))
+        .route("/api/mesh/pair/create", post(mesh::create_mesh_pair_invite))
+        .route("/api/mesh/pair/redeem", post(mesh::redeem_mesh_pair_invite))
+        .route("/api/mesh/grants", get(mesh::list_mesh_grants))
+        .route("/api/mesh/grants/{grant_id}", delete(mesh::revoke_mesh_grant))
+        .route("/api/mesh/tunnels/open", post(mesh::open_mesh_tunnel))
+        .route("/api/mesh/tunnels/{node_id}", delete(mesh::close_mesh_tunnel))
+        // Authenticated Mesh-Peer-Only Remote Execution RPCs (Hands + Remote ACP)
+        .route("/api/mesh/rpc/info", get(mesh::rpc_info))
+        .route("/api/mesh/rpc/tool", post(mesh::rpc_exec_tool))
+        .route("/api/mesh/rpc/acp/agents", get(mesh::rpc_list_acp_agents))
+        .route(
+            "/api/mesh/rpc/acp/agents/{id}/probe",
+            post(mesh::rpc_probe_acp_agent),
+        )
+        .route("/api/mesh/rpc/acp/close", post(mesh::rpc_close_acp_window))
+        .route("/api/mesh/rpc/acp/turn/ws", get(mesh::rpc_acp_turn_ws))
+        // End-to-End Encrypted Group Chat & Collaboration Groups (local + same-owner/paired multi-device)
+        .route("/api/groups", get(groups::list_groups).post(groups::create_group))
+        .route("/api/groups/join-invite", post(groups::join_invite))
+        .route(
+            "/api/groups/{id}",
+            get(groups::get_group)
+                .patch(groups::update_group)
+                .delete(groups::delete_group),
+        )
+        .route("/api/groups/{id}/leave", post(groups::leave_group))
+        .route("/api/groups/{id}/settings", get(groups::get_settings))
+        .route("/api/groups/{id}/cache/clear", post(groups::clear_cache))
+        .route("/api/groups/{id}/invite", get(groups::get_invite))
+        .route("/api/groups/{id}/key", put(groups::set_group_key))
+        .route("/api/groups/{id}/read", post(groups::mark_read))
+        .route("/api/groups/{id}/members", get(groups::list_members))
+        .route(
+            "/api/groups/{id}/members/{node_id}",
+            patch(groups::update_member).delete(groups::remove_member),
+        )
+        .route(
+            "/api/groups/{id}/agents",
+            get(groups::list_agents).post(groups::add_agent),
+        )
+        .route(
+            "/api/groups/{id}/agents/{node_id}/{agent_id}",
+            delete(groups::remove_agent),
+        )
+        .route(
+            "/api/groups/{id}/agents/{agent_id}/stop",
+            post(groups::stop_agent),
+        )
+        .route(
+            "/api/groups/{id}/join-requests",
+            get(groups::list_join_requests).post(groups::request_join),
+        )
+        .route(
+            "/api/groups/{id}/join-requests/{request_id}/review",
+            post(groups::review_join_request),
+        )
+        .route(
+            "/api/groups/{id}/events",
+            get(groups::list_events).post(groups::post_event),
+        )
+        .route(
+            "/api/groups/{id}/events/{seq}/retry",
+            post(groups::retry_event),
+        )
+        .route("/api/groups/{id}/sync", post(groups::sync_group))
+        .route("/api/groups/{id}/summaries", post(groups::post_summary))
+        .route(
+            "/api/groups/{id}/tasks",
+            get(groups::list_tasks).post(groups::create_task),
+        )
+        .route("/api/groups/{id}/tasks/{task_id}/claim", post(groups::claim_task))
+        .route("/api/groups/{id}/tasks/{task_id}/submit", post(groups::submit_task))
+        .route("/api/groups/{id}/tasks/{task_id}/review", post(groups::review_task))
+        .route(
+            "/api/groups/{id}/policy",
+            get(groups::get_policy).put(groups::put_policy),
+        )
+        .route(
+            "/api/groups/{id}/files",
+            get(groups::list_files)
+                .post(groups::upload_file)
+                .layer(DefaultBodyLimit::max(104 * 1024 * 1024)),
+        )
+        .route("/api/groups/{id}/files/{file_id}", delete(groups::delete_file))
+        .route(
+            "/api/groups/{id}/files/{file_id}/content",
+            get(groups::get_file_content),
+        )
+        .route(
+            "/api/groups/{id}/files/{file_id}/preview",
+            get(groups::get_file_preview),
+        )
+        // Encrypted External-System Credential Vault, Interactive Fill Prompts & Audit Logs
+        .route(
+            "/api/credentials",
+            get(credentials::list_credentials).post(credentials::create_credential),
+        )
+        .route("/api/credentials/audit", get(credentials::list_all_audit_logs))
+        .route(
+            "/api/credentials/requests",
+            get(credentials::list_credential_requests),
+        )
+        .route(
+            "/api/credentials/requests/{id}/submit",
+            post(credentials::submit_credential_request),
+        )
+        .route(
+            "/api/credentials/requests/{id}/cancel",
+            post(credentials::cancel_credential_request),
+        )
+        .route(
+            "/api/credentials/{id}",
+            get(credentials::get_credential)
+                .put(credentials::update_credential)
+                .delete(credentials::delete_credential),
+        )
+        .route(
+            "/api/credentials/{id}/reveal",
+            post(credentials::reveal_credential),
+        )
+        .route(
+            "/api/credentials/{id}/test",
+            post(credentials::test_credential),
+        )
+        .route(
+            "/api/credentials/{id}/audit",
+            get(credentials::list_credential_audit_logs),
+        )
+        .route("/api/security/approvals", get(security::list_approvals))
+        .route(
+            "/api/security/approvals/{id}/resolve",
+            post(security::resolve_approval),
+        )
+        .route("/api/security/reviews", get(security::list_reviews))
+        .route("/api/security/reviews/{id}", get(security::get_review))
+        // Workbench L0-L3 Attention Bus & Interactive Choice Cards (`ask_choice`)
+        .route("/api/choices", get(bus::list_choices))
+        .route("/api/choices/{id}/answer", post(bus::answer_choice))
+        .route("/api/choices/{id}/cancel", post(bus::cancel_choice))
+        .route("/api/service-notices", get(bus::list_service_notices))
+        .route(
+            "/api/service-notices/read",
+            post(bus::mark_service_notices_read),
+        )
+        .route(
+            "/api/service-notices/clear",
+            post(bus::clear_service_notices),
+        )
+        .route(
+            "/api/service-notices/{id}",
+            delete(bus::delete_service_notice),
+        )
+        // Unified Plugin Control Plane & Marketplace (APP/1.0)
+        .route("/api/plugins", get(plugins::list_plugins))
+        .route("/api/plugins/skill", post(plugins::upsert_skill_plugin))
+        .route(
+            "/api/plugins/external",
+            post(plugins::register_external_plugin),
+        )
+        .route(
+            "/api/plugins/external/{id}/refresh",
+            post(plugins::refresh_external_plugin),
+        )
+        .route(
+            "/api/plugins/external/{id}",
+            delete(plugins::remove_external_plugin),
+        )
+        .route("/api/plugins/market", get(plugins::list_market))
+        .route("/api/plugins/market/sync", post(plugins::sync_market))
+        .route(
+            "/api/plugins/market/sources",
+            post(plugins::add_market_source),
+        )
+        .route(
+            "/api/plugins/market/sources/{id}",
+            delete(plugins::remove_market_source),
+        )
+        .route(
+            "/api/plugins/market/install/plugin",
+            post(plugins::install_market_plugin),
+        )
+        .route(
+            "/api/plugins/market/install/sop",
+            post(plugins::install_market_sop),
+        )
+        .route(
+            "/api/plugins/market/install/blueprint",
+            post(plugins::install_market_blueprint),
+        )
+        .route(
+            "/api/plugins/{id}",
+            get(plugins::get_plugin).delete(plugins::remove_plugin),
+        )
+        .route("/api/plugins/{id}/status", get(plugins::get_plugin_status))
+        .route(
+            "/api/plugins/{id}/config",
+            put(plugins::update_plugin_config).post(plugins::update_plugin_config),
+        )
+        // MoraLink (`astmora-link2`) cross-device management, files & hands infrastructure
+        .route("/api/moralink/status", get(moralink::get_status))
+        .route(
+            "/api/moralink/config",
+            put(moralink::update_config).post(moralink::update_config),
+        )
+        .route("/api/moralink/assets", get(moralink::list_assets))
+        .route("/api/moralink/assets/{id}/invoke", post(moralink::invoke_asset))
+        // WeChat OpeniLink configurable binding table (open_id <-> agent_id <-> device)
+        .route(
+            "/api/openilink/bindings",
+            get(openilink::list_bindings).post(openilink::upsert_binding),
+        )
+        .route(
+            "/api/openilink/bindings/{open_id}",
+            get(openilink::get_binding).delete(openilink::delete_binding),
+        )
+        // Unified Device & Work Client Registry (native /ws clients + enabled MoraLink plugin devices)
+        .route("/api/devices", get(devices::list_devices))
+        .route("/api/devices/{id}/lock", get(device_locks::get_device_lock).post(device_locks::acquire_device_lock).delete(device_locks::release_device_lock))
+        .route("/api/devices/{id}/status", get(devices::get_device_status))
+        .route(
+            "/api/devices/{id}",
+            post(devices::rename_device).delete(devices::forget_device),
+        )
+        .route("/api/clients", get(list_clients))
+        .route("/api/clients/{id}", delete(devices::forget_client))
+        .route("/api/clients/{id}/work", put(devices::set_work_client))
+        .route("/api/work-client", delete(devices::clear_work_client))
+        .route("/api/clients/{id}/files", get(files::list_client_files))
+        .route(
+            "/api/clients/{id}/files/preview",
+            get(files::preview_client_file),
+        )
+        .route(
+            "/api/clients/{id}/files/text",
+            post(files::save_client_text_file),
+        )
+        .route(
+            "/api/clients/{id}/files/download",
+            get(files::download_client_file),
+        )
+        .route(
+            "/api/clients/{id}/files/content",
+            get(files::download_client_file),
+        )
+        .route(
+            "/api/clients/{id}/files/upload",
+            post(files::upload_client_file),
+        )
+        .route(
+            "/api/clients/{id}/files/trash",
+            post(files::trash_client_file),
+        )
+        .route(
+            "/api/clients/{id}/files/mkdir",
+            post(files::mkdir_client_file),
+        )
+        .route(
+            "/api/clients/{id}/files/create",
+            post(files::create_client_file),
+        )
+        .route(
+            "/api/clients/{id}/files/rename",
+            post(files::rename_client_file),
+        )
+        .route(
+            "/api/clients/{id}/files/copy",
+            post(files::copy_client_file),
+        )
+        // CLI & Android OTA distribution
+        .route("/install.sh", get(install::install_sh))
+        .route("/install.ps1", get(install::install_ps1))
+        .route("/install/astmora", get(install::cli_linux_download))
+        .route("/install/astmora.sha256", get(install::cli_linux_sha256))
+        .route("/install/astmora.exe", get(install::cli_windows_download))
+        .route("/install/astmora.exe.sha256", get(install::cli_windows_sha256))
+        .route(
+            "/install/astmora.apk.json",
+            get(install::android_update_manifest),
+        )
+        .route("/install/astmora.apk", get(install::android_apk_download))
+        // Native SQLite Work Issues board (shared by Web & Android)
+        .route(
+            "/api/work-issues",
+            get(issues::list_issues).post(issues::create_issue),
+        )
+        .route(
+            "/api/work-issues/{id}",
+            get(issues::get_issue)
+                .patch(issues::patch_issue)
+                .post(issues::relate_issue),
+        )
+        // LLM API & ACP routes (mounted from http::llm)
+        .route("/api/llm/catalog", get(llm::catalog))
+        .route(
+            "/api/llm/providers",
+            get(llm::list_providers).post(llm::upsert_provider),
+        )
+        .route("/api/llm/providers/{id}", delete(llm::delete_provider))
+        .route("/api/llm/providers/scan", post(llm::scan_providers))
+        .route("/api/llm/providers/probe", post(llm::probe_provider))
+        .route("/api/llm/providers/test", post(llm::test_provider))
+        .route(
+            "/api/llm/models",
+            get(llm::list_models).post(llm::upsert_model),
+        )
+        .route("/api/llm/models/{id}", delete(llm::delete_model))
+        .route("/api/llm/complete", post(llm::complete))
+        .route("/api/llm/acp/agents", get(llm::list_acp_agents))
+        .route(
+            "/api/llm/acp/agents/{id}/probe",
+            get(llm::probe_acp_agent).post(llm::probe_acp_agent),
+        )
+        .route("/api/llm/acp/agents/{id}/turn", post(llm::acp_turn))
+        .route("/api/mcp/{agent_id}", post(mcp_bridge::handle_mcp_bridge))
+        .route("/api/llm/calls", get(llm::list_calls))
+        // Live runtime event bus SSE & WebSocket bridge (web, desktop, Android, CLI)
+        .route("/api/events", get(stream_events_sse))
+        .route("/ws", get(ws::ws_handler))
+        // Agent & Session routes (hot files)
+        .route("/api/agent", get(list_agents).post(create_agent))
+        .route("/api/agent/models", get(list_agent_models))
+        .route("/api/agent/{id}", get(get_agent).delete(retire_agent))
+        .route("/api/agent/{id}/model", post(update_agent_model))
+        .route(
+            "/api/agent/{id}/reasoning-effort",
+            post(update_agent_reasoning_effort),
+        )
+        .route("/api/agent/{id}/empowerment", post(update_agent_empowerment))
+        .route("/api/agent/{id}/trigger", put(update_agent_trigger))
+        .route("/api/agent/{id}/schedules", get(list_agent_schedules))
+        .route("/api/agent/{id}/chat", post(agent_chat_sse))
+        .route("/api/agent/{id}/steer", post(steer_agent))
+        .route("/api/agent/{id}/stop", post(stop_agent))
+        .route("/api/agent/{id}/review", get(triad::get_triad_overview))
+        .route(
+            "/api/agent/{id}/review/trigger",
+            post(triad::trigger_triad_cycle),
+        )
+        .route(
+            "/api/agent/{id}/review/proposals/{run_id}/rollback",
+            post(triad::rollback_triad_proposal),
+        )
+        .route(
+            "/api/agent/{id}/review/lessons/{role}/rollback",
+            post(triad::rollback_role_lessons),
+        )
+        .route(
+            "/api/agent/{id}/review/config",
+            patch(triad::update_triad_config),
+        )
+        // Legacy read/config aliases for backward compatibility
+        .route("/api/agent/{id}/coach", get(triad::get_triad_overview))
+        .route(
+            "/api/agent/{id}/coach/config",
+            patch(triad::update_triad_config),
+        )
+        .route("/api/agent/{id}/forks", get(list_agent_forks))
+        .route(
+            "/api/agent/{id}/sessions",
+            get(list_sessions).post(create_session),
+        )
+        .route(
+            "/api/agent/{id}/sessions/{session_id}",
+            get(get_session).delete(close_session),
+        )
+        .route(
+            "/api/agent/{id}/sessions/{session_id}/engine",
+            put(update_session_engine),
+        )
+        .route(
+            "/api/agent/{id}/sessions/{session_id}/target",
+            put(update_session_target),
+        )
+        .route(
+            "/api/agent/{id}/sessions/{session_id}/context",
+            get(get_session_context),
+        )
+        .route(
+            "/api/agent/{id}/sessions/{session_id}/trace",
+            get(get_session_trace),
+        )
+        .route(
+            "/api/agent/{id}/sessions/{session_id}/export-replay",
+            post(export_session_replay),
+        )
+        // Git Worktrees & Turn File Checkpoints (`/rewind`)
+        .route("/api/worktrees", get(list_worktrees))
+        .route("/api/worktrees/{id}/diff", get(get_worktree_diff))
+        .route("/api/worktrees/{id}/merge", post(merge_worktree))
+        .route("/api/worktrees/{id}/discard", post(discard_worktree))
+        .route("/api/agent/{id}/checkpoints", get(list_agent_checkpoints))
+        .route(
+            "/api/agent/{id}/checkpoints/{checkpoint_id}/diff",
+            get(get_agent_checkpoint_diff),
+        )
+        .route("/api/agent/{id}/rewind", post(rewind_agent_checkpoint))
+        // Sandboxed workspace file browser/editor/upload/trash/crud routes for the workbench UI
+        .route("/api/files", get(files::list_files))
+        .route("/api/files/preview", get(files::preview_file))
+        .route("/api/files/text", post(files::save_text_file))
+        .route(
+            "/api/files/upload",
+            post(files::upload_file).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route("/api/files/upload/init", post(files::init_chunked_upload))
+        .route(
+            "/api/files/upload/chunk",
+            put(files::put_upload_chunk).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
+        .route(
+            "/api/files/upload/complete",
+            post(files::complete_chunked_upload),
+        )
+        .route(
+            "/api/files/upload/{upload_id}",
+            delete(files::abort_chunked_upload),
+        )
+        .route("/api/files/fetch-url", post(files::fetch_url_to_workspace))
+        .route("/api/files/download", get(files::download_file))
+        .route("/api/files/content", get(files::download_file))
+        .route("/api/files/trash", get(files::list_trash).post(files::trash_file))
+        .route("/api/files/trash/restore", post(files::restore_trash))
+        .route("/api/files/trash/delete", post(files::delete_trash_item))
+        .route("/api/files/trash/empty", post(files::empty_trash))
+        .route("/api/files/mkdir", post(files::mkdir_file))
+        .route("/api/files/create", post(files::create_file))
+        .route("/api/files/rename", post(files::rename_file))
+        .route("/api/files/copy", post(files::copy_file))
+        .route("/api/files/batch", post(files::batch_file_ops))
+        .route("/api/files/search", get(files::search_files))
+        .route("/api/files/virtual", get(files::list_virtual_view))
+        .route(
+            "/api/files/meta",
+            get(files::get_file_meta).put(files::update_file_meta),
+        )
+        .route(
+            "/api/files/lock",
+            post(files::acquire_file_lock).delete(files::release_file_lock),
+        )
+        .route("/api/files/versions", get(files::list_file_versions))
+        .route(
+            "/api/files/versions/snapshot",
+            post(files::snapshot_file_version),
+        )
+        .route("/api/files/versions/read", get(files::read_file_version))
+        .route(
+            "/api/files/versions/restore",
+            post(files::restore_file_version),
+        )
+        .route("/api/files/hex", get(files::hex_preview_file))
+        .route("/api/files/archive/list", get(files::list_archive_file))
+        .route("/api/files/archive/read", get(files::read_archive_entry_file))
+        .route("/api/files/archive/extract", post(files::extract_archive_file))
+        .route("/api/files/office/preview", get(files::office_preview_file))
+        .route(
+            "/api/files/shares",
+            get(crate::files_ext::shares::list_shares)
+                .post(crate::files_ext::shares::create_share),
+        )
+        .route(
+            "/api/files/shares/{token}",
+            delete(crate::files_ext::shares::revoke_share),
+        )
+        .route(
+            "/api/files/webdav/config",
+            get(crate::files_ext::webdav::get_webdav_config)
+                .put(crate::files_ext::webdav::update_webdav_config),
+        )
+        // Public controllable share links & upload dropboxes
+        .route("/s/{token}", get(crate::files_ext::shares::public_share_page))
+        .route(
+            "/api/public/shares/{token}/meta",
+            get(crate::files_ext::shares::public_share_meta),
+        )
+        .route(
+            "/api/public/shares/{token}/verify",
+            post(crate::files_ext::shares::public_share_verify),
+        )
+        .route(
+            "/api/public/shares/{token}/list",
+            get(crate::files_ext::shares::public_share_list),
+        )
+        .route(
+            "/api/public/shares/{token}/preview",
+            get(crate::files_ext::shares::public_share_preview),
+        )
+        .route(
+            "/api/public/shares/{token}/download",
+            get(crate::files_ext::shares::public_share_download),
+        )
+        .route(
+            "/api/public/shares/{token}/upload",
+            post(crate::files_ext::shares::public_share_upload)
+                .layer(DefaultBodyLimit::max(128 * 1024 * 1024)),
+        )
+        // Optional RFC-4918 WebDAV mount endpoint
+        .route(
+            "/dav",
+            any(crate::files_ext::webdav::handle_webdav)
+                .layer(DefaultBodyLimit::max(256 * 1024 * 1024)),
+        )
+        .route(
+            "/dav/",
+            any(crate::files_ext::webdav::handle_webdav)
+                .layer(DefaultBodyLimit::max(256 * 1024 * 1024)),
+        )
+        .route(
+            "/dav/{*path}",
+            any(crate::files_ext::webdav::handle_webdav)
+                .layer(DefaultBodyLimit::max(256 * 1024 * 1024)),
+        )
+        // Host-managed autonomous wake-up schedules (SQLite persisted)
+        .route("/api/schedules", get(list_schedules).post(create_schedule))
+        .route("/api/schedules/{id}", delete(cancel_schedule))
+        // Hub System Core Management: sessions, tasks, patrol, capabilities
+        .route("/api/hub/sessions", get(hub_list_sessions))
+        .route("/api/hub/tasks", get(hub_list_tasks).post(hub_create_task))
+        .route("/api/hub/tasks/{task_id}", get(hub_get_task))
+        .route("/api/hub/patrol", post(hub_patrol))
+        .route("/api/hub/direct-links", get(hub_list_direct_links))
+        // Window Attention + Main-Session DAG + Schedule Timeline Board
+        .route("/api/board", get(board::get_board))
+        .route("/api/board/attention", post(board::mutate_attention))
+        .route("/api/board/dags", post(board::create_dag))
+        .route("/api/board/dags/{dag_id}", delete(board::delete_dag))
+        .route("/api/board/dags/{dag_id}/archive", post(board::archive_dag))
+        .route("/api/board/dags/{dag_id}/nodes", post(board::add_dag_node))
+        .route(
+            "/api/board/dags/{dag_id}/nodes/{node_id}/start",
+            post(board::start_dag_node),
+        )
+        .route(
+            "/api/board/dags/{dag_id}/nodes/{node_id}/complete",
+            post(board::complete_dag_node),
+        )
+        // Local Capabilities (SOP Packs, Blueprints & MCP)
+        .route(
+            "/api/capabilities/packs",
+            get(list_capability_packs).post(create_capability_pack),
+        )
+        .route(
+            "/api/capabilities/packs/{id}",
+            get(get_capability_pack)
+                .put(update_capability_pack)
+                .delete(delete_capability_pack),
+        )
+        .route("/api/capabilities/blueprints", get(list_capability_blueprints))
+        .route(
+            "/api/capabilities/blueprints/{id}",
+            get(get_capability_blueprint),
+        )
+        .route("/api/capabilities/mcp", get(list_capability_mcp))
+        .route(
+            "/api/capabilities/mcp/{id}/probe",
+            get(probe_capability_mcp).post(probe_capability_mcp),
+        )
+        // Cold SQLite history & memory recall routes
+        .route("/api/agent/{id}/history", get(list_agent_history))
+        .route("/api/history/search", get(search_history))
+        .route("/api/memories", post(create_or_supersede_memory))
+        .route("/api/memories/{id}", delete(forget_core_memory))
+        .route("/api/memories/recall", get(recall_memories))
+        .route("/api/memories/hot", get(get_hot_memory).put(put_hot_memory))
+        .route("/api/memories/stats", get(memory_stats))
+        .route("/api/memories/maintenance", post(run_memory_maintenance))
+        .route("/api/memories/distill", post(distill_memory_now))
+        // Autonomous Self-Update against astmora-releases
+        .route(
+            "/api/system/updates/check",
+            get(system_updates::check_system_updates),
+        )
+        .route(
+            "/api/system/updates/apply",
+            post(system_updates::apply_system_update),
+        )
+        .route(
+            "/api/system/updates/rollback",
+            post(system_updates::rollback_system_update),
+        )
+        .route("/api/system/trace-diagnose", get(get_trace_diagnose))
+        .with_state(state)
+        // Native Embedded Astmora Library (Knowledge Base + Visual Memory Vault + Media Vault)
+        .nest("/api/library", library_engine.router())
+        // Multi-View Project Management (/api/projects)
+        .nest("/api/projects", project_engine.router())
+        // Sun-Panel / KodCloud-inspired Apps Launchpad & Local App Launcher (/api/apps)
+        .nest("/api/apps", apps_engine.router())
+        .layer(axum::middleware::from_fn(daemon::remote_auth_middleware))
+        .layer(Extension(browser_mgr))
+        .layer(Extension(moralink))
+        .layer(Extension(replay_hub))
+        .layer(Extension(plugin_registry))
+        .layer(Extension(web_access))
+        .layer(Extension(daemon))
+        .layer(Extension(mesh))
+        .layer(Extension(groups))
+        .layer(Extension(file_workbench))
+        .layer(Extension(library_state))
+        .layer(Extension(triad_service))
+        .layer(CorsLayer::permissive())
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatBody {
+    message: String,
+    #[serde(default, alias = "session")]
+    session_id: Option<String>,
+    #[serde(default)]
+    images: Vec<ImageAttachment>,
+    #[serde(default)]
+    attachment_paths: Vec<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    interrupt: bool,
+    #[serde(default)]
+    steer: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CreateSessionBody {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    from_session_id: Option<String>,
+    #[serde(default)]
+    through_seq: Option<i64>,
+    #[serde(default)]
+    worktree: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WorktreesQuery {
+    #[serde(default)]
+    agent_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorktreeMergeBody {
+    #[serde(default)]
+    squash: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WorktreeDiscardBody {
+    #[serde(default)]
+    force: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SessionScopedQuery {
+    #[serde(default, alias = "session")]
+    session_id: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RewindBody {
+    #[serde(default, alias = "session")]
+    session_id: Option<String>,
+    #[serde(default)]
+    checkpoint_id: Option<String>,
+    #[serde(default, alias = "rewind_chat")]
+    rewind_conversation: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct UpdateSessionEngineBody {
+    #[serde(default)]
+    engine: Option<String>,
+    #[serde(default, alias = "agent")]
+    acp_agent: Option<String>,
+    #[serde(default, alias = "acp_device_id")]
+    acp_device: Option<String>,
+    #[serde(default, alias = "acp_mode")]
+    mode: Option<String>,
+    #[serde(default, alias = "acp_model")]
+    model: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StopBody {
+    #[serde(default, alias = "session")]
+    session_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SteerBody {
+    message: String,
+    #[serde(default, alias = "session")]
+    session_id: Option<String>,
+    #[serde(default)]
+    images: Vec<ImageAttachment>,
+    #[serde(default)]
+    attachment_paths: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateAgentBody {
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    category: Option<String>,
+    #[serde(default)]
+    persona: Option<String>,
+    #[serde(default)]
+    workflow: Option<String>,
+    #[serde(default)]
+    capability_packs: Vec<String>,
+    #[serde(default)]
+    extra_skills: Vec<String>,
+    #[serde(default)]
+    plugins: Vec<String>,
+    #[serde(default)]
+    owned_projects: Vec<String>,
+    #[serde(default)]
+    collab_peers: Vec<String>,
+    #[serde(default)]
+    trigger: Option<TriggerMode>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    engine: Option<String>,
+    #[serde(default)]
+    device_id: Option<String>,
+    #[serde(default, alias = "acp_device_id")]
+    acp_device: Option<String>,
+    #[serde(default, alias = "work_dir", alias = "workspace_dir")]
+    workspace: Option<String>,
+    #[serde(default)]
+    system_prompt: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateModelBody {
+    model: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateReasoningBody {
+    reasoning_effort: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateEmpowermentBody {
+    #[serde(default)]
+    category: Option<String>,
+    #[serde(default)]
+    persona: Option<String>,
+    #[serde(default)]
+    workflow: Option<String>,
+    #[serde(default, alias = "capability_packs")]
+    skill_packs: Option<Vec<String>>,
+    #[serde(default, alias = "extra_skills")]
+    tags: Option<Vec<String>>,
+    #[serde(default)]
+    plugins: Option<Vec<String>>,
+    #[serde(default)]
+    trigger: Option<TriggerMode>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    owned_projects: Option<Vec<String>>,
+    #[serde(default)]
+    collab_peers: Option<Vec<String>>,
+    #[serde(default)]
+    system_prompt: Option<String>,
+    #[serde(default)]
+    device_id: Option<String>,
+    #[serde(default, alias = "work_dir", alias = "workspace_dir")]
+    workspace: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentModelsQuery {
+    #[serde(default)]
+    probe: Option<String>,
+    #[serde(default)]
+    refresh: bool,
+}
+
+/// Normalize incoming session IDs so empty values or legacy `user:<agent_id>` aliases
+/// consistently map to `astmora-next`'s canonical `main` session.
+pub(super) fn normalize_session_id(raw: Option<&str>, agent_id: &str) -> String {
+    let trimmed = raw.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() || trimmed == MAIN_SESSION_ID || trimmed == format!("user:{agent_id}") {
+        MAIN_SESSION_ID.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct HubSessionsQuery {
+    agent_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HubTasksQuery {
+    status: Option<String>,
+    kind: Option<String>,
+    target_agent_id: Option<String>,
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateHubTaskBody {
+    target_agent_id: String,
+    #[serde(default)]
+    target_session_id: Option<String>,
+    #[serde(default)]
+    keep_recent_entries: Option<usize>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    created_by: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HistoryQuery {
+    #[serde(default, alias = "session")]
+    session_id: Option<String>,
+    before_seq: Option<i64>,
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct SearchHistoryQuery {
+    q: String,
+    agent_id: Option<String>,
+    session_id: Option<String>,
+    #[serde(default = "default_search_limit")]
+    limit: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct RecallMemoryQuery {
+    #[serde(default)]
+    q: String,
+    scope: Option<String>,
+    #[serde(default)]
+    include_historical: bool,
+    #[serde(default = "default_search_limit")]
+    limit: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct HotMemoryQuery {
+    scope: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PutHotMemoryBody {
+    scope: String,
+    content: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateCoreMemoryBody {
+    scope: String,
+    #[serde(default = "default_core_memory_kind")]
+    kind: String,
+    content: String,
+    #[serde(default = "default_core_memory_tier")]
+    tier: String,
+    pinned: Option<bool>,
+    supersede_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DistillMemoryBody {
+    agent_id: String,
+    session_id: Option<String>,
+    force: Option<bool>,
+}
+
+fn default_core_memory_kind() -> String {
+    "fact".to_owned()
+}
+
+fn default_core_memory_tier() -> String {
+    "hot".to_owned()
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateTriggerBody {
+    trigger: TriggerMode,
+}
+
+#[derive(Debug, Deserialize)]
+struct SchedulesQuery {
+    agent_id: Option<String>,
+    #[serde(default)]
+    include_inactive: bool,
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateScheduleBody {
+    agent_id: String,
+    content: String,
+    #[serde(default)]
+    delay: Option<ScheduleDelay>,
+    #[serde(default)]
+    run_at: Option<String>,
+    #[serde(default)]
+    cron: Option<String>,
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default)]
+    capability: Option<String>,
+    #[serde(default)]
+    created_by: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DirectLinksQuery {
+    agent_id: Option<String>,
+    task_id: Option<String>,
+    #[serde(default)]
+    include_closed: bool,
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
+
+fn default_limit() -> usize {
+    50
+}
+
+fn default_search_limit() -> usize {
+    20
+}
+
+pub struct ApiError {
+    pub status: StatusCode,
+    pub message: String,
+}
+
+impl ApiError {
+    pub fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> axum::response::Response {
+        (self.status, Json(json!({ "error": self.message }))).into_response()
+    }
+}
+
+impl From<LlmError> for ApiError {
+    fn from(err: LlmError) -> Self {
+        let status = match &err {
+            LlmError::InvalidConfig(_) => StatusCode::BAD_REQUEST,
+            LlmError::ModelNotFound(_) => StatusCode::NOT_FOUND,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        Self::new(status, err.to_string())
+    }
+}
+
+impl From<DomainError> for ApiError {
+    fn from(err: DomainError) -> Self {
+        let status = match &err {
+            DomainError::InvalidId(_)
+            | DomainError::InvalidInput(_)
+            | DomainError::ProtectedMainSession => StatusCode::BAD_REQUEST,
+            DomainError::AgentNotFound(_)
+            | DomainError::SessionNotFound { .. }
+            | DomainError::ScheduleNotFound(_)
+            | DomainError::CredentialNotFound(_) => StatusCode::NOT_FOUND,
+            DomainError::AgentAlreadyExists(_) | DomainError::ProtectedHub(_) => {
+                StatusCode::CONFLICT
+            }
+            DomainError::Io(_) | DomainError::Json(_) | DomainError::Storage(_) => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        };
+        Self::new(status, err.to_string())
+    }
+}
+
+async fn health(State(state): State<AppState>) -> Json<Value> {
+    let st = state.runtime.runtime_status();
+    Json(json!({
+        "ok": true,
+        "service": "astmora-next-server",
+        "env": crate::launcher::resolve_runtime_env(),
+        "version": st.version,
+        "git_sha": st.git_sha,
+        "pid": st.pid,
+    }))
+}
+
+async fn runtime_status(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "status": state.runtime.runtime_status(),
+    }))
+}
+
+fn default_drain_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+struct RuntimeDrainBody {
+    #[serde(default = "default_drain_true")]
+    draining: bool,
+}
+
+async fn set_runtime_drain(
+    State(state): State<AppState>,
+    body: Option<Json<RuntimeDrainBody>>,
+) -> Json<Value> {
+    let draining = body.map(|Json(b)| b.draining).unwrap_or(true);
+    let status = state.runtime.set_draining(draining);
+    tracing::info!(
+        draining,
+        idle_for_upgrade = status.idle_for_upgrade,
+        active_turns = status.active_turns,
+        "updated runtime drain state"
+    );
+    Json(json!({
+        "ok": true,
+        "status": status,
+    }))
+}
+
+pub(crate) fn resolve_agent_device_name(
+    state: &AppState,
+    device_id: Option<&str>,
+) -> Option<String> {
+    let dev_id = crate::domain::agent::normalize_device_id(device_id)?;
+    if let Some(ctx) = state
+        .runtime
+        .extensions()
+        .remote_workspace_executor()
+        .and_then(|exec| exec.device_context(&dev_id))
+    {
+        let trimmed = ctx.name.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    state
+        .devices
+        .device_name(&dev_id)
+        .filter(|s| !s.trim().is_empty())
+        .or(Some(dev_id))
+}
+
+fn agent_summary_json(state: &AppState, agent: &AgentConfig) -> Value {
+    let mut obj = serde_json::to_value(agent).unwrap_or_else(|_| json!({}));
+    if let Some(map) = obj.as_object_mut() {
+        map.insert("category".to_owned(), json!(agent.effective_category()));
+        if let Some(device_name) = resolve_agent_device_name(state, agent.device_id.as_deref()) {
+            map.insert("device_name".to_owned(), json!(device_name));
+        }
+        let status = if state.runtime.is_agent_active(&agent.id) {
+            "running"
+        } else {
+            "idle"
+        };
+        map.insert("status".to_owned(), json!(status));
+        let sessions = state
+            .runtime
+            .sessions()
+            .list(&agent.id)
+            .unwrap_or_default();
+        map.insert(
+            "sessions".to_owned(),
+            json!(annotate_sessions_with_live_status(
+                &state.runtime,
+                &agent.id,
+                &sessions,
+            )),
+        );
+    }
+    obj
+}
+
+async fn list_agents(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let agents = state.runtime.agents().list()?;
+    let enriched: Vec<Value> = agents
+        .iter()
+        .map(|agent| agent_summary_json(&state, agent))
+        .collect();
+    Ok(Json(json!({ "agents": enriched })))
+}
+
+async fn create_agent(
+    State(state): State<AppState>,
+    Json(body): Json<CreateAgentBody>,
+) -> Result<Json<Value>, ApiError> {
+    let id = body.id.trim().to_owned();
+    validate_id(&id)?;
+    let engine = match body.engine.as_deref() {
+        Some(raw) => SessionEngine::parse(raw)?,
+        None => SessionEngine::Api,
+    };
+    let category = body
+        .category
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| infer_agent_category(false, &id, &body.capability_packs));
+    let device_id = astmora_core::domain::normalize_device_id(body.device_id.as_deref());
+    let workspace = astmora_core::domain::normalize_workspace_dir(body.workspace.as_deref());
+    let plugins = normalize_plugin_ids(body.plugins);
+    let collab_peers = normalize_collab_peers(&id, body.collab_peers);
+    let now = Utc::now();
+    let cfg = AgentConfig {
+        id: id.clone(),
+        name: if body.name.trim().is_empty() {
+            id
+        } else {
+            body.name.trim().to_owned()
+        },
+        is_hub: false,
+        description: body.description.trim().to_owned(),
+        category,
+        blueprint_id: None,
+        blueprint_version: None,
+        permission_mode: None,
+        persona: body
+            .persona
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "pragmatic_owner".to_owned()),
+        workflow: body
+            .workflow
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "plan_implement_verify".to_owned()),
+        capability_packs: body.capability_packs,
+        extra_skills: body.extra_skills,
+        plugins,
+        trigger: body.trigger.unwrap_or(TriggerMode::EventOnly),
+        owned_projects: body.owned_projects,
+        collab_peers,
+        model: body.model.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
+        review_enabled: true,
+        reviewer_model: None,
+        guardian_model: None,
+        builder_model: None,
+        reasoning_effort: None,
+        engine,
+        device_id,
+        workspace,
+        system_prompt: body
+            .system_prompt
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+        created_at: now,
+        updated_at: now,
+    };
+    state.runtime.agents().create(cfg.clone())?;
+    let _ = state.runtime.sessions().load_or_create_main(&cfg.id).await;
+    let explicit_acp_device =
+        astmora_core::domain::normalize_acp_device_field(body.acp_device.as_deref());
+    let has_explicit_acp_device = explicit_acp_device.is_some();
+    let initial_acp_device = explicit_acp_device.or_else(|| cfg.device_id.clone());
+    if cfg.engine != SessionEngine::Api || cfg.device_id.is_some() || has_explicit_acp_device {
+        let _ = state
+            .runtime
+            .set_session_acp_config(
+                &cfg.id,
+                MAIN_SESSION_ID,
+                cfg.engine.clone(),
+                None,
+                None,
+                Some(initial_acp_device),
+            )
+            .await;
+    }
+    Ok(Json(json!({ "ok": true, "agent": agent_summary_json(&state, &cfg) })))
+}
+
+async fn list_agent_models(
+    State(state): State<AppState>,
+    Query(query): Query<AgentModelsQuery>,
+) -> Json<Value> {
+    let probe_target = query
+        .probe
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let force_api_refresh =
+        query.refresh || matches!(probe_target, Some("api") | Some("all"));
+
+    if query.refresh {
+        state.llm.acp().clear_probe_cooldown();
+    }
+
+    match probe_target {
+        Some("all") => {
+            let ids: Vec<String> = state
+                .llm
+                .acp()
+                .list_agents()
+                .into_iter()
+                .filter(|a| a.available && (query.refresh || a.models.is_empty()))
+                .map(|a| a.id)
+                .collect();
+            let futs = ids.into_iter().map(|id| {
+                let acp = state.llm.acp().clone();
+                let root = state.workspace_root.clone();
+                async move {
+                    let _ = acp.probe_agent(&id, &root).await;
+                }
+            });
+            futures::future::join_all(futs).await;
+        }
+        Some(target) if target != "api" => {
+            let _ = state
+                .llm
+                .acp()
+                .probe_agent(target, &state.workspace_root)
+                .await;
+        }
+        _ => {}
+    }
+
+    let snapshot = state.llm.catalog_snapshot(force_api_refresh).await;
+    let provider_vendors: BTreeMap<String, String> = state
+        .llm
+        .api()
+        .store()
+        .and_then(|s| s.list_providers().ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| (p.id, p.vendor))
+        .collect();
+
+    let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut flat_models: Vec<String> = Vec::new();
+    let mut api_models_view: Vec<Value> = Vec::new();
+    for m in &snapshot.api_models {
+        if !m.enabled {
+            continue;
+        }
+        grouped
+            .entry(m.provider_id.clone())
+            .or_default()
+            .push(m.id.clone());
+        if !flat_models.contains(&m.id) {
+            flat_models.push(m.id.clone());
+        }
+        api_models_view.push(json!({
+            "id": m.id,
+            "provider_id": m.provider_id,
+            "upstream_model": m.upstream_model,
+            "protocol": m.protocol,
+            "context_tokens": m.context_tokens,
+            "vendor": provider_vendors.get(&m.provider_id).cloned().unwrap_or_default(),
+        }));
+    }
+    if !snapshot.default_model.trim().is_empty() && !flat_models.contains(&snapshot.default_model) {
+        flat_models.insert(0, snapshot.default_model.clone());
+        grouped
+            .entry("default".to_owned())
+            .or_default()
+            .insert(0, snapshot.default_model.clone());
+    }
+    let api_providers: Vec<Value> = grouped
+        .into_iter()
+        .map(|(id, mut models)| {
+            models.sort_by_key(|m| m.to_ascii_lowercase());
+            let vendor = provider_vendors.get(&id).cloned().unwrap_or_default();
+            let name = if id == "default" {
+                "默认".to_owned()
+            } else if !vendor.is_empty() && !vendor.eq_ignore_ascii_case(&id) {
+                format!("{id} ({vendor})")
+            } else {
+                id.clone()
+            };
+            json!({ "id": id, "name": name, "vendor": vendor, "models": models })
+        })
+        .collect();
+    let acp_agents: Vec<Value> = snapshot
+        .acp_agents
+        .into_iter()
+        .map(|a| {
+            json!({
+                "id": a.id,
+                "name": a.name,
+                "available": a.available,
+                "modes": a.modes,
+                "models": a.models,
+                "current_mode": a.current_mode.unwrap_or_default(),
+                "current_model": a.current_model.unwrap_or_default(),
+            })
+        })
+        .collect();
+    Json(json!({
+        "default_model": snapshot.default_model,
+        "models": flat_models,
+        "api_models": api_models_view,
+        "api_providers": api_providers,
+        "acp_agents": acp_agents,
+    }))
+}
+
+async fn update_agent_model(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateModelBody>,
+) -> Result<Json<Value>, ApiError> {
+    let mut agent = state.runtime.agents().get(&id)?;
+    let trimmed = body.model.trim();
+    agent.model = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    agent.updated_at = Utc::now();
+    state.runtime.agents().save(&agent)?;
+    Ok(Json(json!({ "ok": true, "agent": agent_summary_json(&state, &agent) })))
+}
+
+async fn update_agent_reasoning_effort(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateReasoningBody>,
+) -> Result<Json<Value>, ApiError> {
+    let mut agent = state.runtime.agents().get(&id)?;
+    let trimmed = body.reasoning_effort.trim();
+    agent.reasoning_effort = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    agent.updated_at = Utc::now();
+    state.runtime.agents().save(&agent)?;
+    Ok(Json(json!({ "ok": true, "agent": agent_summary_json(&state, &agent) })))
+}
+
+fn normalize_plugin_ids(raw: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw {
+        let norm = item.trim().to_ascii_lowercase();
+        if !norm.is_empty() && !out.iter().any(|x| x == &norm) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+fn normalize_collab_peers(self_id: &str, raw: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw {
+        let norm = item.trim().to_owned();
+        if !norm.is_empty() && norm != self_id && !out.iter().any(|x| x == &norm) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+async fn update_agent_empowerment(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateEmpowermentBody>,
+) -> Result<Json<Value>, ApiError> {
+    let mut agent = state.runtime.agents().get(&id)?;
+    if let Some(cat) = body.category.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+        agent.category = cat;
+    }
+    if let Some(p) = body.persona.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+        agent.persona = p;
+    }
+    if let Some(w) = body.workflow.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+        agent.workflow = w;
+    }
+    if let Some(packs) = body.skill_packs {
+        agent.capability_packs = packs;
+    }
+    if let Some(tags) = body.tags {
+        agent.extra_skills = tags;
+    }
+    if let Some(plugins) = body.plugins {
+        agent.plugins = normalize_plugin_ids(plugins);
+    }
+    if let Some(t) = body.trigger {
+        agent.trigger = t;
+    }
+    if let Some(desc) = body.description {
+        agent.description = desc.trim().to_owned();
+    }
+    if let Some(projs) = body.owned_projects {
+        agent.owned_projects = projs;
+    }
+    if let Some(peers) = body.collab_peers {
+        agent.collab_peers = normalize_collab_peers(&agent.id, peers);
+    }
+    if let Some(raw_prompt) = body.system_prompt {
+        let trimmed = raw_prompt.trim().to_owned();
+        agent.system_prompt = (!trimmed.is_empty()).then_some(trimmed);
+    }
+    if let Some(raw_dev) = body.device_id.as_deref() {
+        if !agent.is_hub {
+            agent.device_id = astmora_core::domain::normalize_device_id(Some(raw_dev));
+        }
+    }
+    if let Some(raw_ws) = body.workspace.as_deref() {
+        agent.workspace = astmora_core::domain::normalize_workspace_dir(Some(raw_ws));
+    }
+    agent.updated_at = Utc::now();
+    state.runtime.agents().save(&agent)?;
+    Ok(Json(json!({ "ok": true, "agent": agent_summary_json(&state, &agent) })))
+}
+
+async fn get_agent(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let agent = state.runtime.agents().get(&id)?;
+    let sessions = state.runtime.sessions().list(&id)?;
+    let hot_memory = state
+        .runtime
+        .memory()
+        .read_hot(&MemoryScope::Agent(id.clone()))?;
+    let mut agent_json = serde_json::to_value(&agent).unwrap_or_else(|_| json!({}));
+    if let Some(map) = agent_json.as_object_mut() {
+        map.insert("category".to_owned(), json!(agent.effective_category()));
+        if let Some(device_name) = resolve_agent_device_name(&state, agent.device_id.as_deref()) {
+            map.insert("device_name".to_owned(), json!(device_name));
+        }
+        let status = if state.runtime.is_agent_active(&id) {
+            "running"
+        } else {
+            "idle"
+        };
+        map.insert("status".to_owned(), json!(status));
+    }
+    Ok(Json(json!({
+        "agent": agent_json,
+        "sessions": annotate_sessions_with_live_status(&state.runtime, &id, &sessions),
+        "hot_memory": hot_memory,
+    })))
+}
+
+async fn retire_agent(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let summary = state.runtime.retire_agent(&id, None).await?;
+    Ok(Json(summary))
+}
+
+async fn update_agent_trigger(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateTriggerBody>,
+) -> Result<Json<Value>, ApiError> {
+    let mut agent = state.runtime.agents().get(&id)?;
+    agent.trigger = body.trigger;
+    agent.updated_at = Utc::now();
+    state.runtime.agents().save(&agent)?;
+    Ok(Json(json!({
+        "ok": true,
+        "agent": agent_summary_json(&state, &agent),
+    })))
+}
+
+async fn list_schedules(
+    State(state): State<AppState>,
+    Query(query): Query<SchedulesQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let schedules = state.runtime.schedules().list(
+        query.agent_id.as_deref(),
+        query.include_inactive,
+        query.limit,
+    )?;
+    Ok(Json(json!({ "schedules": schedules })))
+}
+
+async fn list_agent_schedules(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<SchedulesQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let _ = state.runtime.agents().get(&id)?;
+    let schedules =
+        state
+            .runtime
+            .schedules()
+            .list(Some(&id), query.include_inactive, query.limit)?;
+    Ok(Json(json!({ "schedules": schedules })))
+}
+
+async fn create_schedule(
+    State(state): State<AppState>,
+    Json(body): Json<CreateScheduleBody>,
+) -> Result<Json<Value>, ApiError> {
+    let target = match body.target.as_deref() {
+        Some(raw) => ScheduleTarget::parse(raw)?,
+        None => ScheduleTarget::Main,
+    };
+    let run_at = match body.run_at.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => Some(parse_run_at(raw)?),
+        _ => None,
+    };
+    let created_by = body
+        .created_by
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("user")
+        .to_owned();
+    let schedule = state.runtime.create_schedule(
+        CreateScheduleRequest {
+            agent_id: body.agent_id,
+            target,
+            content: body.content,
+            capability: body.capability,
+            delay: body.delay,
+            run_at,
+            cron: body.cron,
+            created_by,
+        },
+        None,
+    )?;
+    Ok(Json(json!({
+        "ok": true,
+        "schedule": schedule,
+    })))
+}
+
+async fn cancel_schedule(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let schedule = state.runtime.cancel_schedule(&id, None, None)?;
+    Ok(Json(json!({
+        "ok": true,
+        "schedule": schedule,
+    })))
+}
+
+async fn list_clients(
+    State(state): State<AppState>,
+    Extension(mesh): Extension<MeshManager>,
+) -> Json<Value> {
+    let active_work = devices::active_work_client_id(&state.config);
+    let native_devices = state.devices.list().unwrap_or_default();
+    let mut clients: Vec<Value> = native_devices
+        .into_iter()
+        .filter(|d| {
+            d.hands
+                || !d.acp_agents.is_empty()
+                || matches!(d.kind.as_str(), "cli" | "desktop")
+                || matches!(d.client_type.as_str(), "cli" | "desktop")
+        })
+        .map(|d| {
+            let is_work = active_work.as_deref() == Some(d.id.as_str());
+            json!({
+                "id": d.id,
+                "kind": d.kind,
+                "role": if d.hands { "hands" } else { "acp" },
+                "name": d.name,
+                "workspace": d.workspace.unwrap_or_default(),
+                "address": d.device_address,
+                "os": d.os.unwrap_or_default(),
+                "online": d.online,
+                "connections": d.connections,
+                "hands": d.hands,
+                "acp_agents": d.acp_agents,
+                "mesh_node_id": d.mesh_node_id,
+                "last_seen": d.last_seen,
+                "created_at": d.created_at,
+                "work": is_work,
+                "source": "native",
+            })
+        })
+        .collect();
+
+    for node in mesh.cached_remote_workbench_nodes() {
+        let client_id = format!("{}{}", crate::mesh::MESH_DEVICE_PREFIX, node.node_id);
+        let is_work = active_work.as_deref() == Some(client_id.as_str());
+        let workspace = mesh.cached_workspace(&node.node_id).unwrap_or_default();
+        let acp_agents = mesh.cached_acp_agents(&node.node_id);
+        clients.push(json!({
+            "id": client_id,
+            "kind": "mesh",
+            "role": "hands",
+            "name": if node.name.trim().is_empty() { node.node_id.clone() } else { node.name.clone() },
+            "workspace": workspace,
+            "address": format!("mesh://{}", &node.node_id[..node.node_id.len().min(12)]),
+            "os": node.os,
+            "online": node.online,
+            "connections": if node.online { 1 } else { 0 },
+            "hands": true,
+            "fs_hands": true,
+            "shell_hands": true,
+            "acp_agents": acp_agents,
+            "mesh_node_id": node.node_id,
+            "last_seen": node.last_seen_at,
+            "created_at": node.last_seen_at,
+            "work": is_work,
+            "source": "mesh",
+        }));
+    }
+
+    Json(json!({ "clients": clients }))
+}
+
+/// Extract relative workspace paths referenced as `/api/files/download?path=...` inside a chat
+/// message so Android chat photos & overlay screenshots automatically hydrate into multimodal
+/// `ImageAttachment`s even when the client only embedded markdown/text attachment URLs.
+fn extract_download_attachment_paths(message: &str) -> Vec<String> {
+    let marker = "/api/files/download?path=";
+    let mut out = Vec::new();
+    let mut rest = message;
+    while let Some(pos) = rest.find(marker) {
+        let after = &rest[pos + marker.len()..];
+        let end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '"' | '\'' | '<' | '>' | '&'))
+            .unwrap_or(after.len());
+        let raw_encoded = &after[..end];
+        let decoded = percent_decode_utf8(raw_encoded);
+        let trimmed = decoded.trim();
+        if !trimmed.is_empty() && !out.iter().any(|p| p == trimmed) {
+            out.push(trimmed.to_owned());
+        }
+        rest = &after[end..];
+    }
+    out
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        if bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn collect_message_images(
+    workspace_root: &std::path::Path,
+    message: &str,
+    mut images: Vec<ImageAttachment>,
+    mut attachment_paths: Vec<String>,
+) -> Vec<ImageAttachment> {
+    for inferred in extract_download_attachment_paths(message) {
+        if !attachment_paths.iter().any(|p| p == &inferred) {
+            attachment_paths.push(inferred);
+        }
+    }
+    if !attachment_paths.is_empty() {
+        images.extend(files::load_workspace_images(workspace_root, &attachment_paths));
+    }
+    images
+}
+
+async fn agent_chat_sse(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<ChatBody>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let _ = state.runtime.agents().get(&id)?;
+    let images = collect_message_images(
+        &state.workspace_root,
+        &body.message,
+        body.images,
+        body.attachment_paths,
+    );
+    if body.message.trim().is_empty() && images.is_empty() {
+        return Err(ApiError {
+            status: StatusCode::BAD_REQUEST,
+            message: "message cannot be empty".into(),
+        });
+    }
+
+    let (tx, rx) = mpsc::unbounded_channel::<RuntimeEvent>();
+    let runtime = state.runtime.clone();
+    let session_id = normalize_session_id(body.session_id.as_deref(), &id);
+    if body.steer && !body.interrupt && runtime.is_session_running(&id, &session_id) {
+        let preview = body.message.trim().to_owned();
+        let queue_len = runtime.steer(&id, &session_id, body.message, images);
+        let _ = tx.send(RuntimeEvent::SteerQueued {
+            session_id,
+            message: preview,
+            pending_count: queue_len,
+        });
+        drop(tx);
+    } else {
+        if body.interrupt {
+            let _ = runtime.stop(&id, &session_id);
+        }
+        let req = TurnRequest {
+            agent_id: id,
+            session_id,
+            message: body.message,
+            images,
+            model_override: body.model,
+        };
+
+        tokio::spawn(async move {
+            let _ = runtime.run_turn(req, Some(tx)).await;
+        });
+    }
+
+    let stream = UnboundedReceiverStream::new(rx).map(|ev| {
+        let payload = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
+        Ok(Event::default().data(payload))
+    });
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+async fn steer_agent(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<SteerBody>,
+) -> Result<Json<Value>, ApiError> {
+    let _ = state.runtime.agents().get(&id)?;
+    let images = collect_message_images(
+        &state.workspace_root,
+        &body.message,
+        body.images,
+        body.attachment_paths,
+    );
+    if body.message.trim().is_empty() && images.is_empty() {
+        return Err(ApiError {
+            status: StatusCode::BAD_REQUEST,
+            message: "message cannot be empty".into(),
+        });
+    }
+    let session_id = normalize_session_id(body.session_id.as_deref(), &id);
+    let queue_len = state.runtime.steer(&id, &session_id, body.message, images);
+    Ok(Json(json!({
+        "ok": true,
+        "agent_id": id,
+        "session_id": session_id,
+        "queued": queue_len > 0,
+        "queue_len": queue_len,
+    })))
+}
+
+async fn stop_agent(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<StopBody>>,
+) -> Json<Value> {
+    let raw_sid = body.and_then(|Json(b)| b.session_id);
+    let session_id = normalize_session_id(raw_sid.as_deref(), &id);
+    let stopped = state.runtime.stop(&id, &session_id);
+    Json(json!({
+        "ok": true,
+        "agent_id": id,
+        "session_id": session_id,
+        "stopped": stopped,
+    }))
+}
+
+async fn list_sessions(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let _ = state.runtime.agents().get(&id)?;
+    let sessions = state.runtime.sessions().list(&id)?;
+    Ok(Json(json!({
+        "sessions": annotate_sessions_with_live_status(&state.runtime, &id, &sessions)
+    })))
+}
+
+async fn create_session(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<CreateSessionBody>>,
+) -> Result<Json<Value>, ApiError> {
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let title = req
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (session, worktree_rec) = match req
+        .from_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw_source) => {
+            let source_sid = normalize_session_id(Some(raw_source), &id);
+            let forked = state
+                .runtime
+                .fork_chat_session(&id, &source_sid, req.through_seq, title)
+                .await?;
+            (forked, None)
+        }
+        None => {
+            state
+                .runtime
+                .create_chat_session_with_options(&id, title, req.worktree)
+                .await?
+        }
+    };
+    let sessions = state.runtime.sessions().list(&id)?;
+    Ok(Json(json!({
+        "ok": true,
+        "session": session.summary_view(),
+        "sessions": sessions,
+        "worktree": worktree_rec,
+    })))
+}
+
+async fn update_session_engine(
+    State(state): State<AppState>,
+    Path((id, raw_session_id)): Path<(String, String)>,
+    Json(body): Json<UpdateSessionEngineBody>,
+) -> Result<Json<Value>, ApiError> {
+    let session_id = normalize_session_id(Some(&raw_session_id), &id);
+    let engine = if let Some(raw_engine) = body
+        .engine
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        SessionEngine::parse(raw_engine)?
+    } else if let Some(raw_acp) = body
+        .acp_agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let spec = if raw_acp.len() > 4 && raw_acp[..4].eq_ignore_ascii_case("acp:") {
+            raw_acp.to_owned()
+        } else {
+            format!("acp:{raw_acp}")
+        };
+        SessionEngine::parse(&spec)?
+    } else {
+        SessionEngine::Api
+    };
+    let acp_mode = body.mode.map(Some);
+    let acp_model = body.model.map(Some);
+    let acp_device = body
+        .acp_device
+        .as_deref()
+        .map(|raw| astmora_core::domain::normalize_acp_device_field(Some(raw)));
+    let updated = state
+        .runtime
+        .set_session_acp_config(&id, &session_id, engine, acp_mode, acp_model, acp_device)
+        .await?;
+    let sessions = state.runtime.sessions().list(&id)?;
+    Ok(Json(json!({
+        "ok": true,
+        "session": updated.summary_view(),
+        "sessions": sessions,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateSessionTargetBody {
+    #[serde(default)]
+    target_device: Option<String>,
+}
+
+async fn update_session_target(
+    State(state): State<AppState>,
+    Extension(moralink): Extension<MoraLinkBridge>,
+    Path((id, raw_session_id)): Path<(String, String)>,
+    Json(body): Json<UpdateSessionTargetBody>,
+) -> Result<Json<Value>, ApiError> {
+    let session_id = normalize_session_id(Some(&raw_session_id), &id);
+    let target = body
+        .target_device
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("server"))
+        .map(ToOwned::to_owned);
+    let updated = state
+        .runtime
+        .set_session_target_device(&id, &session_id, target.clone())
+        .await?;
+    let sessions = state.runtime.sessions().list(&id)?;
+    let acp_agents = if let Some(asset_id) = updated
+        .target_device
+        .as_deref()
+        .and_then(crate::moralink::parse_moralink_asset_id)
+    {
+        match moralink.list_acp_agents(asset_id, false).await {
+            Ok(list) => list,
+            Err(_) => state
+                .runtime
+                .list_acp_agents_for_device(updated.target_device.as_deref()),
+        }
+    } else {
+        state
+            .runtime
+            .list_acp_agents_for_device(updated.target_device.as_deref())
+    };
+    Ok(Json(json!({
+        "ok": true,
+        "session": updated.summary_view(),
+        "sessions": sessions,
+        "acp_agents": acp_agents,
+    })))
+}
+
+async fn get_session(
+    State(state): State<AppState>,
+    Path((id, session_id)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let session = if session_id == MAIN_SESSION_ID {
+        let _ = state.runtime.agents().get(&id)?;
+        state.runtime.sessions().load_or_create_main(&id).await?
+    } else if astmora_core::domain::is_triad_session_id(&session_id) {
+        let _ = state.runtime.agents().get(&id)?;
+        state
+            .runtime
+            .sessions()
+            .load_or_create_triad(&id, &session_id)
+            .await?
+    } else {
+        state.runtime.sessions().get(&id, &session_id).await?
+    };
+    Ok(Json(json!({ "session": session })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ContextInspectQuery {
+    #[serde(default)]
+    include_messages: bool,
+}
+
+async fn get_session_context(
+    State(state): State<AppState>,
+    Path((id, session_id)): Path<(String, String)>,
+    Query(query): Query<ContextInspectQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let assembled = state
+        .runtime
+        .inspect_session_context(&id, &session_id)
+        .await?;
+    let tool_names: Vec<&str> = assembled.tools.iter().map(|t| t.name.as_str()).collect();
+    let mut payload = json!({
+        "agent_id": id,
+        "session_id": session_id,
+        "budget": assembled.budget,
+        "tool_names": tool_names,
+        "message_count": assembled.messages.len(),
+    });
+    if query.include_messages {
+        payload["system_prompt"] = json!(assembled.system_prompt);
+        payload["messages"] = serde_json::to_value(&assembled.messages).unwrap_or(json!([]));
+    } else {
+        let preview: String = assembled.system_prompt.chars().take(400).collect();
+        payload["system_preview"] = json!(preview);
+    }
+    Ok(Json(payload))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TraceQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    trace_id: Option<String>,
+}
+
+async fn get_session_trace(
+    State(state): State<AppState>,
+    Path((id, raw_session_id)): Path<(String, String)>,
+    Query(query): Query<TraceQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let _ = state.runtime.agents().get(&id)?;
+    let session_id = normalize_session_id(Some(&raw_session_id), &id);
+    let lim = query.limit.unwrap_or(200).clamp(1, 2000);
+    let summary = state
+        .runtime
+        .archive()
+        .summarize_session_trace(&id, &session_id, lim)?;
+    let spans = if let Some(tid) = query.trace_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    {
+        state.runtime.archive().list_trace_spans_by_trace(tid)?
+    } else {
+        state
+            .runtime
+            .archive()
+            .list_trace_spans(&id, &session_id, lim)?
+    };
+    Ok(Json(json!({
+        "agent_id": id,
+        "session_id": session_id,
+        "summary": summary,
+        "spans": spans,
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ExportReplayBody {
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn export_session_replay(
+    State(state): State<AppState>,
+    Path((id, raw_session_id)): Path<(String, String)>,
+    body: Option<Json<ExportReplayBody>>,
+) -> Result<Json<Value>, ApiError> {
+    let agent = state.runtime.agents().get(&id)?;
+    let session_id = normalize_session_id(Some(&raw_session_id), &id);
+    let lim = body
+        .and_then(|Json(b)| b.limit)
+        .unwrap_or(400)
+        .clamp(1, 2000);
+    let bundle = state.runtime.archive().export_sanitized_replay(
+        &id,
+        &session_id,
+        agent.model.as_deref(),
+        lim,
+    )?;
+    Ok(Json(serde_json::to_value(bundle).unwrap_or_default()))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TraceDiagnoseQuery {
+    days: Option<i64>,
+    limit: Option<usize>,
+}
+
+async fn get_trace_diagnose(
+    State(state): State<AppState>,
+    Query(query): Query<TraceDiagnoseQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let days = query.days.unwrap_or(7).clamp(1, 90);
+    let limit = query.limit.unwrap_or(20).clamp(1, 50);
+    let report = state
+        .runtime
+        .archive()
+        .diagnose_trace_pain_points(days, limit)?;
+    Ok(Json(json!({
+        "ok": true,
+        "diagnose": report,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct EventsStreamQuery {
+    agent_id: Option<String>,
+    session_id: Option<String>,
+}
+
+async fn stream_events_sse(
+    State(state): State<AppState>,
+    Query(query): Query<EventsStreamQuery>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let rx = state.runtime.subscribe_events();
+    let agent_filter = query
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let session_filter = query
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let stream = futures::stream::unfold(rx, move |mut rx| {
+        let agent_filter = agent_filter.clone();
+        let session_filter = session_filter.clone();
+        async move {
+            loop {
+                match rx.recv().await {
+                    Ok(ev) => {
+                        if let Some(ref aid) = agent_filter {
+                            if ev.agent_id != *aid {
+                                continue;
+                            }
+                        }
+                        if let Some(ref sid) = session_filter {
+                            let matched = ev.event.session_id() == Some(sid.as_str())
+                                || ev.event.parent_session_id() == Some(sid.as_str());
+                            if !matched {
+                                continue;
+                            }
+                        }
+                        let payload =
+                            serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
+                        return Some((Ok::<Event, Infallible>(Event::default().data(payload)), rx));
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        }
+    });
+
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+async fn list_agent_forks(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let _ = state.runtime.agents().get(&id)?;
+    let forks = state.runtime.list_forks(Some(&id));
+    Ok(Json(json!({ "forks": forks })))
+}
+
+async fn close_session(
+    State(state): State<AppState>,
+    Path((id, session_id)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let cancelled_running = state.runtime.close_session(&id, &session_id).await?;
+    Ok(Json(json!({
+        "ok": true,
+        "agent_id": id,
+        "session_id": session_id,
+        "cancelled_running": cancelled_running,
+    })))
+}
+
+async fn hub_list_sessions(
+    State(state): State<AppState>,
+    Query(query): Query<HubSessionsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let sessions = state
+        .runtime
+        .inspect_sessions(query.agent_id.as_deref())
+        .await?;
+    let values: Vec<Value> = sessions
+        .into_iter()
+        .map(|s| serde_json::to_value(s).unwrap_or_else(|_| json!({})))
+        .collect();
+    Ok(Json(json!({
+        "sessions": annotate_session_values_with_live_status(&state.runtime, None, values)
+    })))
+}
+
+async fn hub_list_tasks(
+    State(state): State<AppState>,
+    Query(query): Query<HubTasksQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let status = query.status.as_deref().map(HubTaskStatus::parse);
+    let kind = query.kind.as_deref().map(HubTaskKind::parse);
+    let tasks = state.runtime.tasks().list(
+        status,
+        kind,
+        query.target_agent_id.as_deref(),
+        query.limit,
+    )?;
+    Ok(Json(json!({ "tasks": tasks })))
+}
+
+async fn hub_get_task(
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    match state.runtime.tasks().get(&task_id)? {
+        Some(task) => Ok(Json(json!({ "task": task }))),
+        None => Err(ApiError {
+            status: StatusCode::NOT_FOUND,
+            message: format!("task not found: {task_id}"),
+        }),
+    }
+}
+
+async fn hub_create_task(
+    State(state): State<AppState>,
+    Json(body): Json<CreateHubTaskBody>,
+) -> Result<Json<Value>, ApiError> {
+    let target_sid = body
+        .target_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(MAIN_SESSION_ID);
+    let created_by = body
+        .created_by
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("manual");
+    let (task, created) = state
+        .runtime
+        .schedule_compact_task(
+            &body.target_agent_id,
+            target_sid,
+            created_by,
+            body.keep_recent_entries,
+            body.reason.as_deref(),
+            None,
+        )
+        .await?;
+    Ok(Json(json!({
+        "ok": true,
+        "created": created,
+        "task": task,
+    })))
+}
+
+async fn hub_patrol(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let tasks = state
+        .runtime
+        .patrol_and_schedule_compacts("hub_patrol", None)
+        .await?;
+    Ok(Json(json!({
+        "ok": true,
+        "scheduled_count": tasks.len(),
+        "tasks": tasks,
+    })))
+}
+
+async fn hub_list_direct_links(
+    State(state): State<AppState>,
+    Query(query): Query<DirectLinksQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let links = state.runtime.collab().list_links(
+        query.agent_id.as_deref(),
+        query.task_id.as_deref(),
+        query.include_closed,
+        query.limit,
+    )?;
+    Ok(Json(json!({ "links": links })))
+}
+
+async fn list_capability_packs(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let packs = state.runtime.capabilities().list_packs()?;
+    Ok(Json(json!({ "packs": packs })))
+}
+
+async fn get_capability_pack(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    match state.runtime.capabilities().load_pack(&id)? {
+        Some(pack) => Ok(Json(json!({ "pack": pack }))),
+        None => Err(ApiError {
+            status: StatusCode::NOT_FOUND,
+            message: format!("capability pack not found: {id}"),
+        }),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct UpsertSopPackBody {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    category: Option<String>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default, alias = "main_plugins")]
+    main_skills: Option<Vec<String>>,
+    #[serde(default, alias = "fork_plugins")]
+    fork_skills: Option<Vec<String>>,
+    #[serde(default)]
+    required_tools: Option<Vec<String>>,
+    #[serde(default, alias = "sop_md")]
+    prompt_md: Option<String>,
+    #[serde(default)]
+    quality_bar_md: Option<String>,
+}
+
+fn clean_sop_list(items: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in items {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !out.iter().any(|x| x == trimmed) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
+}
+
+fn write_sop_pack(
+    state: &AppState,
+    id: &str,
+    body: UpsertSopPackBody,
+) -> Result<crate::capability::LoadedPack, ApiError> {
+    validate_id(id)?;
+    if id == "session-compact" {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            format!("保留内核能力包 `{id}` 不支持修改"),
+        ));
+    }
+
+    let caps = state.runtime.capabilities();
+    let pack_dir = caps.packs_dir().join(id);
+    let mut manifest = if let Some(existing) = caps.load_pack(id)? {
+        existing.manifest
+    } else {
+        crate::capability::PackManifest {
+            id: id.to_owned(),
+            name: body
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(id)
+                .to_owned(),
+            version: "1.0.0".to_owned(),
+            ..crate::capability::PackManifest::default()
+        }
+    };
+
+    manifest.id = id.to_owned();
+    if let Some(name) = body.name.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+        manifest.name = name;
+    }
+    if let Some(ver) = body.version.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+        manifest.version = ver;
+    }
+    if let Some(cat) = body
+        .category
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+    {
+        manifest.category = cat;
+    }
+    if let Some(tags) = body.tags {
+        manifest.tags = clean_sop_list(tags);
+    }
+    if let Some(desc) = body.description {
+        manifest.description = desc.trim().to_owned();
+    }
+    if let Some(main_skills) = body.main_skills {
+        let cleaned = clean_sop_list(main_skills);
+        for sid in &cleaned {
+            validate_id(sid)?;
+        }
+        manifest.main_skills = cleaned;
+    }
+    if let Some(fork_skills) = body.fork_skills {
+        let cleaned = clean_sop_list(fork_skills);
+        for sid in &cleaned {
+            validate_id(sid)?;
+        }
+        manifest.fork_skills = cleaned;
+    }
+    if let Some(tools) = body.required_tools {
+        manifest.required_tools = clean_sop_list(tools);
+    }
+
+    std::fs::create_dir_all(&pack_dir).map_err(|e| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("create SOP dir failed: {e}"),
+        )
+    })?;
+
+    let yaml_value = json!({
+        "schema_version": 2,
+        "id": manifest.id,
+        "name": manifest.name,
+        "version": manifest.version,
+        "category": manifest.category,
+        "tags": manifest.tags,
+        "description": manifest.description,
+        "main_plugins": manifest.main_skills,
+        "fork_plugins": manifest.fork_skills,
+        "requires_plugins": clean_sop_list(
+            manifest
+                .main_skills
+                .iter()
+                .chain(manifest.fork_skills.iter())
+                .cloned()
+                .collect(),
+        ),
+        "required_tools": manifest.required_tools,
+    });
+    let yaml = serde_yaml_ng::to_string(&yaml_value).map_err(|e| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("serialize SOP.yaml failed: {e}"),
+        )
+    })?;
+    crate::domain::atomic_write_bytes(&pack_dir.join("SOP.yaml"), yaml.as_bytes())?;
+
+    if let Some(prompt_md) = body.prompt_md {
+        crate::domain::atomic_write_bytes(&pack_dir.join("SOP.md"), prompt_md.as_bytes())?;
+    }
+    if let Some(quality_bar_md) = body.quality_bar_md {
+        crate::domain::atomic_write_bytes(
+            &pack_dir.join("QUALITY_BAR.md"),
+            quality_bar_md.as_bytes(),
+        )?;
+    }
+
+    caps.load_pack(id)?.ok_or_else(|| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("SOP pack `{id}` written but could not be reloaded"),
+        )
+    })
+}
+
+async fn create_capability_pack(
+    State(state): State<AppState>,
+    Json(body): Json<UpsertSopPackBody>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let pack_id = body.id.trim().to_owned();
+    let pack = write_sop_pack(&state, &pack_id, body)?;
+    Ok((StatusCode::CREATED, Json(json!({ "ok": true, "pack": pack }))))
+}
+
+async fn update_capability_pack(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<UpsertSopPackBody>,
+) -> Result<Json<Value>, ApiError> {
+    let pack = write_sop_pack(&state, &id, body)?;
+    Ok(Json(json!({ "ok": true, "pack": pack })))
+}
+
+async fn delete_capability_pack(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    validate_id(&id)?;
+    if id == "session-compact" {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            format!("保留内核能力包 `{id}` 不允许删除"),
+        ));
+    }
+    let dir = state.runtime.capabilities().packs_dir().join(&id);
+    if !dir.is_dir() {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("可删除的本地技能包不存在（核心内置包不可删除）: {id}"),
+        ));
+    }
+    std::fs::remove_dir_all(&dir).map_err(|e| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to remove capability pack '{id}': {e}"),
+        )
+    })?;
+    if let Ok(all_agents) = state.runtime.agents().list() {
+        let prefix = format!("{id}[");
+        for mut agent in all_agents {
+            let before = agent.capability_packs.len();
+            agent
+                .capability_packs
+                .retain(|spec| spec != &id && !spec.starts_with(&prefix));
+            if agent.capability_packs.len() != before {
+                agent.updated_at = Utc::now();
+                let _ = state.runtime.agents().save(&agent);
+            }
+        }
+    }
+    Ok(Json(json!({ "ok": true, "deleted_id": id })))
+}
+
+async fn list_capability_blueprints(
+    State(state): State<AppState>,
+) -> Result<Json<Value>, ApiError> {
+    let blueprints = state.runtime.capabilities().list_blueprints()?;
+    Ok(Json(json!({ "blueprints": blueprints })))
+}
+
+async fn get_capability_blueprint(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    match state.runtime.capabilities().load_blueprint(&id)? {
+        Some(blueprint) => Ok(Json(json!({ "blueprint": blueprint }))),
+        None => Err(ApiError {
+            status: StatusCode::NOT_FOUND,
+            message: format!("blueprint not found: {id}"),
+        }),
+    }
+}
+
+async fn list_capability_mcp(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let mcp_servers = list_mcp_servers(state.runtime.agents().paths())?;
+    Ok(Json(json!({ "mcp_servers": mcp_servers })))
+}
+
+async fn probe_capability_mcp(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let probe = state.runtime.probe_mcp_server(&id).await?;
+    Ok(Json(json!({
+        "ok": true,
+        "probe": probe,
+    })))
+}
+
+async fn list_agent_history(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<HistoryQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let norm_sid = query
+        .session_id
+        .as_deref()
+        .map(|s| normalize_session_id(Some(s), &id));
+    let rows = state.runtime.archive().list_session_history(
+        &id,
+        norm_sid.as_deref(),
+        query.limit,
+        query.before_seq,
+    )?;
+    Ok(Json(json!({ "history": rows })))
+}
+
+async fn search_history(
+    State(state): State<AppState>,
+    Query(query): Query<SearchHistoryQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let rows = state.runtime.archive().search_history(
+        &query.q,
+        query.agent_id.as_deref(),
+        query.session_id.as_deref(),
+        query.limit,
+    )?;
+    Ok(Json(json!({ "results": rows })))
+}
+
+async fn recall_memories(
+    State(state): State<AppState>,
+    Query(query): Query<RecallMemoryQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let scopes = match query
+        .scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(vec![MemoryScope::parse(raw)?.as_key()]),
+        None => None,
+    };
+    let embedder = state.runtime.memory_embedder();
+    let model_key = embedder.model_key().to_owned();
+    let qvec = if embedder.is_enabled() && !query.q.trim().is_empty() {
+        embedder
+            .embed_query_with_timeout(&query.q, std::time::Duration::from_millis(1_200))
+            .await
+    } else {
+        None
+    };
+    let qvec_ref = qvec.as_deref().map(|v| (model_key.as_str(), v));
+    let retrieval_mode = if qvec_ref.is_some() {
+        "hybrid_rrf"
+    } else {
+        "fts5"
+    };
+    let records = state.runtime.memory().recall_hybrid(
+        &query.q,
+        qvec_ref,
+        scopes.as_deref(),
+        query.include_historical,
+        query.limit,
+    )?;
+    Ok(Json(json!({
+        "records": records,
+        "retrieval_mode": retrieval_mode,
+    })))
+}
+
+async fn create_or_supersede_memory(
+    State(state): State<AppState>,
+    Json(body): Json<CreateCoreMemoryBody>,
+) -> Result<Json<Value>, ApiError> {
+    let scope = MemoryScope::parse(&body.scope)?;
+    let kind = MemoryKind::parse(&body.kind);
+    let tier = MemoryTier::parse(&body.tier);
+    let opts = MemoryWriteOptions {
+        pinned: body.pinned,
+        supersede_id: body
+            .supersede_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        origin: Some("manual".to_owned()),
+        ..Default::default()
+    };
+    let had_no_supersede = opts.supersede_id.is_none();
+    let (record, action, superseded_id) = state
+        .runtime
+        .memory()
+        .write_memory_with_options(&scope, kind, &body.content, tier, opts)?;
+
+    let mut similar_existing = Vec::new();
+    if action == "ADD" && had_no_supersede {
+        let embedder = state.runtime.memory_embedder();
+        let model_key = embedder.model_key().to_owned();
+        let qvec = if embedder.is_enabled() {
+            embedder
+                .embed_text_with_timeout(&record.content, std::time::Duration::from_millis(350))
+                .await
+        } else {
+            None
+        };
+        let qvec_ref = qvec.as_deref().map(|v| (model_key.as_str(), v));
+        similar_existing = state
+            .runtime
+            .memory()
+            .find_similar_active(&scope, &record.content, qvec_ref, Some(&record.id), 3)
+            .unwrap_or_default();
+        if let Some(vec) = qvec {
+            let _ = state.runtime.memory().upsert_vector(&record.id, &model_key, &vec);
+        } else {
+            state
+                .runtime
+                .embed_memory_record_async(record.id.clone(), record.content.clone());
+        }
+    } else if action == "ADD" || action == "SUPERSEDE" {
+        state
+            .runtime
+            .embed_memory_record_async(record.id.clone(), record.content.clone());
+    }
+
+    Ok(Json(json!({
+        "ok": true,
+        "action": action,
+        "record": record,
+        "superseded_id": superseded_id,
+        "similar_existing": similar_existing,
+    })))
+}
+
+async fn forget_core_memory(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let Some(record) = state.runtime.memory().forget_memory(&id, None)? else {
+        return Err(ApiError {
+            status: StatusCode::NOT_FOUND,
+            message: format!("memory record '{id}' not found"),
+        });
+    };
+    Ok(Json(json!({
+        "ok": true,
+        "action": "FORGET",
+        "record": record,
+    })))
+}
+
+async fn memory_stats(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let stats = state.runtime.memory().stats()?;
+    let embedder = state.runtime.memory_embedder();
+    let distill_cfg = state.runtime.memory_distill_config();
+    let last_maintenance = state.runtime.last_maintenance_report();
+    Ok(Json(json!({
+        "ok": true,
+        "stats": stats,
+        "embedder": {
+            "enabled": embedder.is_enabled(),
+            "model_key": embedder.model_key(),
+            "cache_size": embedder.cache_len(),
+        },
+        "distiller": distill_cfg,
+        "last_maintenance": last_maintenance,
+    })))
+}
+
+async fn run_memory_maintenance(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let report = state.runtime.run_endurance_maintenance().await?;
+    Ok(Json(json!({
+        "ok": true,
+        "report": report,
+    })))
+}
+
+async fn distill_memory_now(
+    State(state): State<AppState>,
+    Json(body): Json<DistillMemoryBody>,
+) -> Result<Json<Value>, ApiError> {
+    let session_id = body
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(MAIN_SESSION_ID);
+    let force = body.force.unwrap_or(true);
+    let report = state
+        .runtime
+        .distill_session_memory(&body.agent_id, session_id, force)
+        .await?;
+    Ok(Json(json!({
+        "ok": true,
+        "report": report,
+    })))
+}
+
+async fn get_hot_memory(
+    State(state): State<AppState>,
+    Query(query): Query<HotMemoryQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let scope = MemoryScope::parse(&query.scope)?;
+    let content = state.runtime.memory().read_hot(&scope)?;
+    let path = state.runtime.memory().hot_file_path(&scope)?;
+    Ok(Json(json!({
+        "scope": scope.as_key(),
+        "path": path.display().to_string(),
+        "content": content,
+    })))
+}
+
+async fn put_hot_memory(
+    State(state): State<AppState>,
+    Json(body): Json<PutHotMemoryBody>,
+) -> Result<Json<Value>, ApiError> {
+    let scope = MemoryScope::parse(&body.scope)?;
+    let path = state
+        .runtime
+        .memory()
+        .replace_hot_markdown(&scope, &body.content)?;
+    Ok(Json(json!({
+        "ok": true,
+        "scope": scope.as_key(),
+        "path": path.display().to_string(),
+    })))
+}
+
+fn map_git_op_error(message: String) -> ApiError {
+    let status = if message.starts_with("未找到") {
+        StatusCode::NOT_FOUND
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    ApiError { status, message }
+}
+
+async fn list_worktrees(
+    State(state): State<AppState>,
+    Query(query): Query<WorktreesQuery>,
+) -> Json<Value> {
+    let agent_filter = query
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut worktrees = state.runtime.worktrees().list();
+    if let Some(aid) = agent_filter {
+        worktrees.retain(|w| w.agent_id == aid);
+    }
+    Json(json!({ "worktrees": worktrees }))
+}
+
+async fn get_worktree_diff(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let (worktree, files) = state
+        .runtime
+        .worktrees()
+        .diff_worktree(&id)
+        .map_err(map_git_op_error)?;
+    Ok(Json(json!({
+        "worktree": worktree,
+        "files": files,
+    })))
+}
+
+async fn merge_worktree(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<WorktreeMergeBody>>,
+) -> Result<Json<Value>, ApiError> {
+    let squash = body.and_then(|Json(b)| b.squash).unwrap_or(true);
+    let result = state
+        .runtime
+        .worktrees()
+        .merge_into_main(&id, squash)
+        .map_err(map_git_op_error)?;
+    Ok(Json(json!({
+        "ok": true,
+        "result": result,
+    })))
+}
+
+async fn discard_worktree(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<WorktreeDiscardBody>>,
+) -> Result<Json<Value>, ApiError> {
+    let force = body.map(|Json(b)| b.force).unwrap_or(false);
+    let result = state
+        .runtime
+        .worktrees()
+        .discard(&id, force)
+        .map_err(map_git_op_error)?;
+    Ok(Json(json!({
+        "ok": true,
+        "result": result,
+    })))
+}
+
+async fn list_agent_checkpoints(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<SessionScopedQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let _ = state.runtime.agents().get(&id)?;
+    let session_id = normalize_session_id(query.session_id.as_deref(), &id);
+    let checkpoints = state.runtime.list_checkpoints(&id, &session_id);
+    Ok(Json(json!({
+        "agent_id": id,
+        "session_id": session_id,
+        "checkpoints": checkpoints,
+    })))
+}
+
+async fn get_agent_checkpoint_diff(
+    State(state): State<AppState>,
+    Path((id, checkpoint_id)): Path<(String, String)>,
+    Query(query): Query<SessionScopedQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let _ = state.runtime.agents().get(&id)?;
+    let session_id = normalize_session_id(query.session_id.as_deref(), &id);
+    let (checkpoint, files) = state
+        .runtime
+        .diff_checkpoint(&id, &session_id, Some(&checkpoint_id))
+        .map_err(map_git_op_error)?;
+    Ok(Json(json!({
+        "checkpoint": checkpoint,
+        "files": files,
+    })))
+}
+
+async fn rewind_agent_checkpoint(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<RewindBody>>,
+) -> Result<Json<Value>, ApiError> {
+    let _ = state.runtime.agents().get(&id)?;
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let session_id = normalize_session_id(req.session_id.as_deref(), &id);
+    let report = state
+        .runtime
+        .rewind_to_checkpoint(
+            &id,
+            &session_id,
+            req.checkpoint_id.as_deref(),
+            req.rewind_conversation,
+        )
+        .await?;
+    Ok(Json(json!({
+        "ok": true,
+        "report": report,
+    })))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tempfile::tempdir;
+    use tokio::sync::watch;
+    use tower::util::ServiceExt;
+
+    use crate::{
+        capability::CapabilityRegistry,
+        domain::{AgentStore, ArchiveStore, DataPaths, HubTaskStore, SessionStore, HUB_AGENT_ID},
+        llm::{
+            AcpRuntime, ApiLlmClient, CompletionRequest, CompletionResponse, EventSink, LlmClient,
+            LlmError, LlmHub, LlmStreamEvent,
+        },
+        memory::MemoryStore,
+        runtime::CompactPolicy,
+    };
+
+    use super::*;
+
+    struct EchoLlm;
+
+    #[async_trait]
+    impl LlmClient for EchoLlm {
+        async fn complete(
+            &self,
+            req: CompletionRequest,
+            events: Option<EventSink>,
+            _cancel: Option<&mut watch::Receiver<bool>>,
+        ) -> Result<CompletionResponse, LlmError> {
+            let reply = format!("Hub received {} messages", req.messages.len());
+            if let Some(tx) = events {
+                let _ = tx.send(LlmStreamEvent::ContentDelta(reply.clone()));
+            }
+            Ok(CompletionResponse {
+                id: "echo".into(),
+                model: req.model,
+                provider_id: "mock".into(),
+                content: reply,
+                ..Default::default()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn http_routes_bootstrap_hub_stream_sse_and_query_hot_and_cold_stores() {
+        let dir = tempdir().unwrap();
+        let paths = DataPaths::from_data_dir(dir.path().join(".data"));
+        let agents = AgentStore::new(paths.clone());
+        agents.ensure_hub_bootstrapped().unwrap();
+        let sessions = SessionStore::new(paths.clone());
+        let archive = ArchiveStore::open(paths.db_path()).unwrap();
+        let memory = MemoryStore::open(paths.clone()).unwrap();
+        let tasks = HubTaskStore::open(paths.clone()).unwrap();
+        let caps = CapabilityRegistry::discover(
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."),
+        );
+
+        let llm = LlmHub::new(
+            Arc::new(
+                ApiLlmClient::new(
+                    Some(crate::llm::LlmStore::open_in_memory().unwrap()),
+                    "mock",
+                )
+                .unwrap(),
+            ),
+            AcpRuntime::default(),
+        );
+        let runtime = Runtime::with_custom_client(
+            Arc::new(EchoLlm),
+            AcpRuntime::default(),
+            "mock",
+            agents,
+            sessions,
+            archive,
+            memory,
+            tasks,
+            caps,
+            CompactPolicy::default(),
+            dir.path(),
+        );
+        let app = router(AppState {
+            llm,
+            runtime: runtime.clone(),
+            workspace_root: dir.path().to_path_buf(),
+            bus: AttentionBus::in_memory().unwrap(),
+            devices: DeviceHub::in_memory().unwrap(),
+            issues: WorkIssueStore::in_memory().unwrap(),
+            config: ConfigStore::in_memory().unwrap(),
+        });
+
+        // 1. Cold start has ONLY intelligence-hub.
+        let resp = app
+            .clone()
+            .oneshot(Request::get("/api/agent").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["agents"].as_array().unwrap().len(), 1);
+        assert_eq!(v["agents"][0]["id"], HUB_AGENT_ID);
+
+        // 2. Chat via SSE.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/agent/intelligence-hub/chat")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"message":"你好智能中枢"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let sse_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let sse_text = String::from_utf8_lossy(&sse_bytes);
+        assert!(sse_text.contains("\"type\":\"turn_start\""));
+        assert!(sse_text.contains("\"type\":\"done\""));
+
+        // 3. Hub session health & capability packs endpoints work cleanly.
+        let resp = app
+            .clone()
+            .oneshot(Request::get("/api/hub/sessions").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let sess_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sess_json["sessions"].as_array().unwrap().len(), 1);
+        assert!(sess_json["sessions"][0]["budget"]["total_tokens"].as_u64().unwrap() > 0);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/capabilities/packs/session-compact")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 4. Hot memory PUT + FTS5 recall GET + live context budget inspection.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::put("/api/memories/hot")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "scope": "agent:intelligence-hub",
+                            "content": "## Facts & Decisions\n- 默认后端端口 8000\n"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/agent/intelligence-hub/sessions/main/context?include_messages=true")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let ctx_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(ctx_json["budget"]["hot_memory_tokens"].as_u64().unwrap() > 0);
+        assert!(ctx_json["budget"]["tools_tokens"].as_u64().unwrap() > 0);
+        assert!(ctx_json["system_prompt"]
+            .as_str()
+            .unwrap()
+            .contains("默认后端端口 8000"));
+        assert!(!ctx_json["messages"].as_array().unwrap().is_empty());
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/memories/recall?q=8000")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let rec_body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let rec_json: Value = serde_json::from_slice(&rec_body).unwrap();
+        assert_eq!(rec_json["records"].as_array().unwrap().len(), 1);
+
+        // 4b. Core Memory native HTTP CRUD (`POST /api/memories` add + supersede, `DELETE /api/memories/{id}`).
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/memories")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "scope": "agent:intelligence-hub",
+                            "kind": "fact",
+                            "tier": "hot",
+                            "pinned": true,
+                            "content": "API_CORE_MEM_V1"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v1_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v1_json["action"], "ADD");
+        let v1_id = v1_json["record"]["id"].as_str().unwrap().to_owned();
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/memories")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "scope": "agent:intelligence-hub",
+                            "kind": "fact",
+                            "tier": "hot",
+                            "supersede_id": v1_id,
+                            "content": "API_CORE_MEM_V2"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v2_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v2_json["action"], "SUPERSEDE");
+        let v2_id = v2_json["record"]["id"].as_str().unwrap().to_owned();
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/memories/recall?q=API_CORE_MEM&include_historical=true")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let hist_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(hist_json["records"].as_array().unwrap().len(), 2);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::delete(format!("/api/memories/{v2_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let del_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(del_json["action"], "FORGET");
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/memories/recall?q=API_CORE_MEM_V2")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let after_forget_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(after_forget_json["records"].as_array().unwrap().is_empty());
+
+        // 4c. Conflict/similarity hints on overlapping `POST /api/memories`, plus `/stats` and `/maintenance`.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/memories")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "scope": "agent:intelligence-hub",
+                            "kind": "fact",
+                            "tier": "hot",
+                            "content": "gateway HTTP service listens on port 3000 in staging"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/memories")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "scope": "agent:intelligence-hub",
+                            "kind": "fact",
+                            "tier": "hot",
+                            "content": "gateway HTTP service now listens on port 8080 in staging"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let conflict_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            !conflict_json["similar_existing"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "expected similar_existing hint: {conflict_json}"
+        );
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/memories/maintenance")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let maint_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(maint_json["ok"], true);
+        assert!(maint_json["report"]["memory"]["wal_checkpointed"].as_bool().unwrap());
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/memories/stats")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let stats_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stats_json["ok"], true);
+        assert!(stats_json["stats"]["active_hot"].as_u64().unwrap() >= 2);
+        assert!(stats_json["last_maintenance"]["ran_at"].is_string());
+
+        // 5. Cold chat_history FTS5 search.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/history/search?q=%E6%99%BA%E8%83%BD%E4%B8%AD%E6%9E%A2")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let hist_body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let hist_json: Value = serde_json::from_slice(&hist_body).unwrap();
+        assert_eq!(hist_json["results"].as_array().unwrap().len(), 1);
+
+        // 6. Mounted `http::llm` provider CRUD masks `api_key` on GET.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/llm/providers")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "id": "demo-p",
+                            "vendor": "openai",
+                            "base_url": "https://api.example.com/v1",
+                            "api_key": "sk-never-leak-this",
+                            "default_protocol": "openai_responses",
+                            "enabled": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/llm/providers")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let p_body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let p_text = String::from_utf8_lossy(&p_body);
+        assert!(!p_text.contains("sk-never-leak-this"));
+        assert!(p_text.contains("\"has_api_key\":true"));
+
+        // 7. `/api/agent/{id}/forks` and `/api/events` SSE bus endpoints are mounted and functional.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/agent/intelligence-hub/forks")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let forks_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(forks_json["forks"].is_array());
+
+        let ev_resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/events?agent_id=intelligence-hub&session_id=main")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ev_resp.status(), StatusCode::OK);
+        let ct = ev_resp
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ct.contains("text/event-stream"));
+
+        // Verify live SSE stream actually delivers a broadcast event frame when a new turn fires.
+        let mut ev_body = ev_resp.into_body().into_data_stream();
+        let chat_app = app.clone();
+        tokio::spawn(async move {
+            let _ = chat_app
+                .oneshot(
+                    Request::post("/api/agent/intelligence-hub/chat")
+                        .header("content-type", "application/json")
+                        .body(Body::from(r#"{"message":"ping sse bus"}"#))
+                        .unwrap(),
+                )
+                .await;
+        });
+        let first_chunk = tokio::time::timeout(std::time::Duration::from_secs(2), ev_body.next())
+            .await
+            .expect("should receive SSE frame on /api/events")
+            .expect("stream should yield a frame")
+            .expect("frame should be ok");
+        let first_text = String::from_utf8_lossy(&first_chunk);
+        assert!(first_text.contains("\"agent_id\":\"intelligence-hub\""));
+
+        // 8. TriggerMode update (`PUT /api/agent/{id}/trigger`) and Schedule CRUD routes.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::put("/api/agent/intelligence-hub/trigger")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"trigger":"proactive_pulse"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let trig_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(trig_json["agent"]["trigger"], "proactive_pulse");
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/schedules")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "agent_id": "intelligence-hub",
+                            "content": "十分钟后复查部署状态",
+                            "delay": { "amount": 10, "unit": "minute" },
+                            "target": "main"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let sched_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let sched_id = sched_json["schedule"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(sched_json["schedule"]["status"], "active");
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/agent/intelligence-hub/schedules")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let list_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(list_json["schedules"].as_array().unwrap().len(), 1);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::delete(format!("/api/schedules/{sched_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let del_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(del_json["schedule"]["status"], "cancelled");
+
+        // 9. Meta-capability inspection routes + workbench models/files + protected hub retirement guard.
+        for path in [
+            "/api/capabilities/blueprints",
+            "/api/capabilities/mcp",
+            "/api/hub/direct-links",
+            "/api/agent/models",
+            "/api/files?path=",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "GET {path} failed");
+        }
+
+        // Verify workspace file traversal is strictly blocked.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/files/preview?path=../../etc/passwd")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::delete("/api/agent/intelligence-hub")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+
+        // 10. HTTP MCP Bridge thin adapter (`POST /api/mcp/intelligence-hub`) delegates cleanly to core.
+        runtime.configure_mcp_bridge("http://127.0.0.1:8100", "http-bridge-secret");
+        let unauth_mcp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/mcp/intelligence-hub")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer wrong")
+                    .body(Body::from(
+                        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_mcp.status(), StatusCode::UNAUTHORIZED);
+
+        let ok_mcp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/mcp/intelligence-hub")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer http-bridge-secret")
+                    .body(Body::from(
+                        json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_mcp.status(), StatusCode::OK);
+        let mcp_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(ok_mcp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(mcp_json["result"]["tools"].as_array().unwrap().len(), 6);
+
+        // 11. Structured session Trace timeline & sanitized Replay bundle endpoints.
+        let trace_resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/agent/intelligence-hub/sessions/main/trace?limit=50")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(trace_resp.status(), StatusCode::OK);
+        let trace_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(trace_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(trace_json["summary"]["turn_count"].as_u64().unwrap_or(0) >= 1);
+        assert!(!trace_json["spans"].as_array().unwrap().is_empty());
+
+        let replay_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/agent/intelligence-hub/sessions/main/export-replay")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay_resp.status(), StatusCode::OK);
+        let replay_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(replay_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(replay_json["schema_version"], 1);
+        assert!(replay_json["suggested_grader"]["require_zero_leak"].as_bool().unwrap());
+
+        // 12. /health env field, /api/system/trace-diagnose, and create_agent system_prompt persistence.
+        let health_resp = app
+            .clone()
+            .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(health_resp.status(), StatusCode::OK);
+        let health_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(health_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(health_json["env"].as_str().is_some());
+
+        let diag_resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/system/trace-diagnose?days=7&limit=10")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(diag_resp.status(), StatusCode::OK);
+        let diag_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(diag_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(diag_json["ok"], true);
+        assert!(diag_json["diagnose"]["total_turns"].as_u64().unwrap_or(0) >= 1);
+
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/agent")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "id": "prompted-agent",
+                            "name": "Prompted",
+                            "collab_peers": ["intelligence-hub", "prompted-agent", " intelligence-hub "],
+                            "system_prompt": "Always verify before promote."
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::OK);
+        let created_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(create_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            created_json["agent"]["system_prompt"].as_str(),
+            Some("Always verify before promote.")
+        );
+        assert_eq!(
+            created_json["agent"]["collab_peers"],
+            json!(["intelligence-hub"])
+        );
+
+        let empow_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/agent/prompted-agent/empowerment")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "collab_peers": ["peer-a", "prompted-agent"],
+                            "system_prompt": "Updated mentor prompt"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empow_resp.status(), StatusCode::OK);
+        let empow_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(empow_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(empow_json["agent"]["collab_peers"], json!(["peer-a"]));
+        assert_eq!(
+            empow_json["agent"]["system_prompt"].as_str(),
+            Some("Updated mentor prompt")
+        );
+    }
+
+    async fn oneshot_json(app: &Router, req: Request<Body>) -> Value {
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn runtime_drain_endpoint_toggles_draining_and_reflects_in_status() {
+        let dir = tempdir().unwrap();
+        let paths = DataPaths::from_data_dir(dir.path().join(".data"));
+        let agents = AgentStore::new(paths.clone());
+        agents.ensure_hub_bootstrapped().unwrap();
+        let sessions = SessionStore::new(paths.clone());
+        let archive = ArchiveStore::open(paths.db_path()).unwrap();
+        let memory = MemoryStore::open(paths.clone()).unwrap();
+        let tasks = HubTaskStore::open(paths.clone()).unwrap();
+        let caps = CapabilityRegistry::discover(
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."),
+        );
+        let llm = LlmHub::new(
+            Arc::new(
+                ApiLlmClient::new(
+                    Some(crate::llm::LlmStore::open_in_memory().unwrap()),
+                    "mock",
+                )
+                .unwrap(),
+            ),
+            AcpRuntime::default(),
+        );
+        let runtime = Runtime::with_custom_client(
+            Arc::new(EchoLlm),
+            AcpRuntime::default(),
+            "mock",
+            agents,
+            sessions,
+            archive,
+            memory,
+            tasks,
+            caps,
+            CompactPolicy::default(),
+            dir.path(),
+        );
+        let app = router(AppState {
+            llm,
+            runtime,
+            workspace_root: dir.path().to_path_buf(),
+            bus: AttentionBus::in_memory().unwrap(),
+            devices: DeviceHub::in_memory().unwrap(),
+            issues: WorkIssueStore::in_memory().unwrap(),
+            config: ConfigStore::in_memory().unwrap(),
+        });
+
+        let initial = oneshot_json(
+            &app,
+            Request::get("/api/runtime/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(initial["ok"], true);
+        assert_eq!(initial["status"]["draining"], false);
+
+        let drained = oneshot_json(
+            &app,
+            Request::post("/api/runtime/drain")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"draining": true}).to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(drained["ok"], true);
+        assert_eq!(drained["status"]["draining"], true);
+
+        let status_after_drain = oneshot_json(
+            &app,
+            Request::get("/api/runtime/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status_after_drain["status"]["draining"], true);
+
+        let resumed = oneshot_json(
+            &app,
+            Request::post("/api/runtime/drain")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"draining": false}).to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resumed["ok"], true);
+        assert_eq!(resumed["status"]["draining"], false);
+
+        let status_after_resume = oneshot_json(
+            &app,
+            Request::get("/api/runtime/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status_after_resume["status"]["draining"], false);
+    }
+}

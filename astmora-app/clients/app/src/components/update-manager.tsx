@@ -1,0 +1,589 @@
+import { useNavigate } from '@tanstack/react-router'
+import {
+  AlertCircle,
+  ArrowUpCircle,
+  CheckCircle2,
+  Download,
+  ExternalLink,
+  Loader2,
+  RefreshCw,
+  X,
+} from 'lucide-react'
+import { useCallback, useEffect, useState } from 'react'
+
+import { apiUrl, isTauriDesktop } from '@/server-base'
+
+export const OPEN_UPDATE_DIALOG_EVENT = 'astmora:check-for-updates'
+export const UPDATE_AVAILABLE_EVENT = 'astmora:update-available'
+const DEFAULT_RELEASE_PAGE_URL = ''
+
+export type DesktopAppVersion = {
+  version_name: string
+  version_code: number
+  platform: string
+  channel: string
+  releases_url: string
+  release_page_url: string
+  tray_installed: boolean
+}
+
+export type DesktopUpdateCheck = {
+  current_version: string
+  current_version_code: number
+  latest_version: string
+  latest_version_code: number
+  available: boolean
+  force_update: boolean
+  notes: string
+  filename: string
+  size_bytes: number
+  download_url: string
+  platform: string
+  channel: string
+  release_page_url: string
+  published_at?: number | null
+}
+
+type UpdateProgressPayload = {
+  stage: 'checking' | 'downloading' | 'verifying' | 'installing' | 'done' | 'error'
+  downloaded: number
+  total: number
+  percent: number
+  message: string
+}
+
+type TauriGlobal = {
+  __TAURI__?: {
+    core?: { invoke?: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T> }
+    event?: {
+      listen?: <T = unknown>(
+        event: string,
+        handler: (event: { payload: T }) => void,
+      ) => Promise<() => void>
+    }
+  }
+  __TAURI_INTERNALS__?: {
+    invoke?: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>
+  }
+}
+
+function tauriInvoke<T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  const win = window as unknown as TauriGlobal
+  const fn = win.__TAURI__?.core?.invoke ?? win.__TAURI_INTERNALS__?.invoke
+  if (typeof fn !== 'function') {
+    return Promise.reject(new Error('当前不在桌面端环境中'))
+  }
+  return fn<T>(cmd, args)
+}
+
+function listenTauriEvent<T = unknown>(
+  eventName: string,
+  handler: (payload: T) => void,
+): () => void {
+  const win = window as unknown as TauriGlobal
+  const listen = win.__TAURI__?.event?.listen
+  if (typeof listen !== 'function') return () => {}
+  let cancelled = false
+  let unlisten: (() => void) | null = null
+  void listen<T>(eventName, (event) => {
+    if (!cancelled) handler(event.payload)
+  })
+    .then((fn) => {
+      if (cancelled) {
+        fn()
+      } else {
+        unlisten = fn
+      }
+    })
+    .catch(() => {})
+  return () => {
+    cancelled = true
+    if (unlisten) unlisten()
+  }
+}
+
+export function triggerUpdateCheckDialog() {
+  window.dispatchEvent(new CustomEvent(OPEN_UPDATE_DIALOG_EVENT))
+}
+
+export function invokeDesktopQuit(): Promise<void> {
+  return tauriInvoke<void>('desktop_quit_app').catch(() => {})
+}
+
+export function openReleasePage(url = DEFAULT_RELEASE_PAGE_URL) {
+  const target = url.trim()
+  if (!target) return
+  if (isTauriDesktop()) {
+    void tauriInvoke('open_external_url', { url: target }).catch(() => {
+      window.open(target, '_blank', 'noopener,noreferrer')
+    })
+    return
+  }
+  window.open(target, '_blank', 'noopener,noreferrer')
+}
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return ''
+  const units = ['B', 'KB', 'MB', 'GB']
+  let value = bytes
+  let idx = 0
+  while (value >= 1024 && idx < units.length - 1) {
+    value /= 1024
+    idx += 1
+  }
+  return `${value >= 100 || idx === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[idx]}`
+}
+
+async function checkUpdatesUnified(): Promise<DesktopUpdateCheck> {
+  if (isTauriDesktop()) {
+    return tauriInvoke<DesktopUpdateCheck>('check_for_update')
+  }
+  const resp = await fetch(apiUrl('/api/system/updates/check'))
+  const data = (await resp.json().catch(() => ({}))) as {
+    ok?: boolean
+    error?: string
+    update?: {
+      releases_url?: string
+      app_slug?: string
+      current_version_name?: string
+      current_version_code?: number
+      version_name?: string
+      version_code?: number
+      has_update?: boolean
+      force_update?: boolean
+      notes?: string
+      filename?: string
+      size_bytes?: number
+      download_url?: string
+      platform?: string
+      channel?: string
+      published_at?: number
+    }
+  }
+  if (!resp.ok || !data.ok || !data.update) {
+    throw new Error(data.error || `检查更新失败（HTTP ${resp.status}）`)
+  }
+  const u = data.update
+  return {
+    current_version: u.current_version_name || '当前服务端',
+    current_version_code: u.current_version_code ?? 0,
+    latest_version: u.version_name || u.current_version_name || '',
+    latest_version_code: u.version_code ?? 0,
+    available: Boolean(u.has_update),
+    force_update: Boolean(u.force_update),
+    notes: u.notes || '',
+    filename: u.filename || '',
+    size_bytes: u.size_bytes ?? 0,
+    download_url: u.download_url || '',
+    platform: u.platform || 'web',
+    channel: u.channel || 'stable',
+    release_page_url: u.releases_url
+      ? `${u.releases_url.replace(/\/+$/, '')}/apps/${u.app_slug || 'astmora'}`
+      : DEFAULT_RELEASE_PAGE_URL,
+    published_at: u.published_at ?? null,
+  }
+}
+
+export function DesktopUpdateController() {
+  const navigate = useNavigate()
+  const isDesktop = isTauriDesktop()
+  const [open, setOpen] = useState(false)
+  const [checking, setChecking] = useState(false)
+  const [installing, setInstalling] = useState(false)
+  const [result, setResult] = useState<DesktopUpdateCheck | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [progress, setProgress] = useState<UpdateProgressPayload | null>(null)
+
+  const runCheck = useCallback(async (silent = false) => {
+    if (!silent) {
+      setChecking(true)
+      setError(null)
+    }
+    try {
+      const check = await checkUpdatesUnified()
+      setResult(check)
+      if (check.available) {
+        window.dispatchEvent(
+          new CustomEvent(UPDATE_AVAILABLE_EVENT, { detail: check }),
+        )
+      }
+    } catch (err) {
+      if (!silent) {
+        setError(err instanceof Error ? err.message : String(err))
+      }
+    } finally {
+      if (!silent) {
+        setChecking(false)
+      }
+    }
+  }, [])
+
+  // Silent startup check in Tauri desktop mode
+  useEffect(() => {
+    if (!isDesktop) return
+    const timer = window.setTimeout(() => {
+      void runCheck(true)
+    }, 4500)
+    return () => window.clearTimeout(timer)
+  }, [isDesktop, runCheck])
+
+  // Listen to custom UI trigger & native tray events
+  useEffect(() => {
+    const onOpen = () => {
+      setOpen(true)
+      setProgress(null)
+      void runCheck(false)
+    }
+    window.addEventListener(OPEN_UPDATE_DIALOG_EVENT, onOpen)
+    const unlistenTrayCheck = listenTauriEvent('desktop://check-update-requested', onOpen)
+    const unlistenTraySettings = listenTauriEvent('desktop://open-settings-requested', () => {
+      void navigate({ to: '/settings' as never, search: {} as never })
+    })
+    const unlistenProgress = listenTauriEvent<UpdateProgressPayload>(
+      'desktop://update-progress',
+      (payload) => {
+        setProgress(payload)
+        if (payload.stage === 'error') {
+          setInstalling(false)
+          setError(payload.message)
+        }
+      },
+    )
+    return () => {
+      window.removeEventListener(OPEN_UPDATE_DIALOG_EVENT, onOpen)
+      unlistenTrayCheck()
+      unlistenTraySettings()
+      unlistenProgress()
+    }
+  }, [navigate, runCheck])
+
+  useEffect(() => {
+    if (!open) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !installing) {
+        setOpen(false)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [open, installing])
+
+  const handleInstall = async () => {
+    if (!isDesktop) {
+      openReleasePage(result?.release_page_url || DEFAULT_RELEASE_PAGE_URL)
+      return
+    }
+    setInstalling(true)
+    setError(null)
+    setProgress({
+      stage: 'checking',
+      downloaded: 0,
+      total: result?.size_bytes ?? 0,
+      percent: 0,
+      message: '正在准备下载更新...',
+    })
+    try {
+      await tauriInvoke<void>('install_update')
+    } catch (err) {
+      setInstalling(false)
+      setError(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  if (!open) return null
+
+  const releasePage = result?.release_page_url || DEFAULT_RELEASE_PAGE_URL
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px]"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget && !installing) setOpen(false)
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="检查更新"
+        className="w-full max-w-md overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-2xl"
+      >
+        <div className="flex items-center justify-between border-b border-border px-4 py-3">
+          <div className="flex items-center gap-2">
+            <ArrowUpCircle size={16} className="text-foreground" />
+            <h2 className="text-sm font-medium text-foreground">检查更新</h2>
+          </div>
+          <button
+            type="button"
+            disabled={installing}
+            onClick={() => setOpen(false)}
+            className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-40"
+            aria-label="关闭"
+          >
+            <X size={14} />
+          </button>
+        </div>
+
+        <div className="space-y-4 px-4 py-4">
+          {checking && (
+            <div className="flex items-center gap-2.5 rounded-lg border border-border bg-muted/35 px-3 py-3 text-xs text-muted-foreground">
+              <Loader2 size={15} className="animate-spin text-foreground" />
+              <span>正在连接 Astmora 发布中心检查最新版本...</span>
+            </div>
+          )}
+
+          {!checking && error && (
+            <div className="flex items-start gap-2.5 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-3 text-xs text-destructive">
+              <AlertCircle size={15} className="mt-0.5 shrink-0" />
+              <div className="min-w-0 flex-1 space-y-1">
+                <p className="font-medium">检查或下载更新失败</p>
+                <p className="break-all opacity-90">{error}</p>
+              </div>
+            </div>
+          )}
+
+          {!checking && result && !result.available && (
+            <div className="space-y-3">
+              <div className="flex items-start gap-2.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-3 text-xs">
+                <CheckCircle2 size={15} className="mt-0.5 shrink-0 text-emerald-500" />
+                <div className="space-y-0.5">
+                  <p className="font-medium text-foreground">当前已是最新版本</p>
+                  <p className="text-muted-foreground">
+                    版本 v{result.current_version}
+                    {result.platform ? ` · ${result.platform}` : ''}
+                    {result.channel ? ` · ${result.channel}` : ''}
+                  </p>
+                </div>
+              </div>
+              {result.notes && (
+                <div className="max-h-40 overflow-y-auto whitespace-pre-wrap rounded-lg border border-border bg-muted/30 p-3 text-xs leading-relaxed text-muted-foreground">
+                  {result.notes}
+                </div>
+              )}
+            </div>
+          )}
+
+          {!checking && result && result.available && (
+            <div className="space-y-3">
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2.5">
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex items-center gap-2">
+                    <span className="text-sm font-semibold text-foreground">
+                      发现新版本 v{result.latest_version}
+                    </span>
+                    {result.force_update && (
+                      <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-500">
+                        建议立即更新
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-muted-foreground">
+                    当前 v{result.current_version}
+                    {result.size_bytes > 0 ? ` · ${formatBytes(result.size_bytes)}` : ''}
+                    {result.platform ? ` · ${result.platform}` : ''}
+                  </p>
+                </div>
+              </div>
+
+              {result.notes && (
+                <div className="max-h-48 overflow-y-auto whitespace-pre-wrap rounded-lg border border-border bg-background p-3 text-xs leading-relaxed text-foreground/90">
+                  {result.notes}
+                </div>
+              )}
+            </div>
+          )}
+
+          {progress && installing && (
+            <div className="space-y-1.5 rounded-lg border border-border bg-muted/30 p-3">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="text-foreground">{progress.message}</span>
+                <span className="tabular-nums text-muted-foreground">
+                  {progress.total > 0
+                    ? `${formatBytes(progress.downloaded)} / ${formatBytes(progress.total)} (${progress.percent}%)`
+                    : `${progress.percent}%`}
+                </span>
+              </div>
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                <div
+                  className="h-full rounded-full bg-foreground transition-all duration-150"
+                  style={{ width: `${Math.max(4, Math.min(100, progress.percent))}%` }}
+                />
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center justify-between gap-2 border-t border-border bg-muted/20 px-4 py-2.5">
+          <button
+            type="button"
+            onClick={() => openReleasePage(releasePage)}
+            className="inline-flex items-center gap-1.5 rounded-md px-2 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+          >
+            <ExternalLink size={12.5} />
+            <span>打开发布页</span>
+          </button>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={checking || installing}
+              onClick={() => void runCheck(false)}
+              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border bg-background px-3 text-xs text-foreground transition-colors hover:bg-muted disabled:opacity-50"
+            >
+              <RefreshCw size={12.5} className={checking ? 'animate-spin' : ''} />
+              <span>重新检查</span>
+            </button>
+
+            {result?.available && (
+              <button
+                type="button"
+                disabled={installing}
+                onClick={() => void handleInstall()}
+                className="inline-flex h-8 items-center gap-1.5 rounded-md bg-foreground px-3 text-xs font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-50"
+              >
+                {installing ? (
+                  <Loader2 size={12.5} className="animate-spin" />
+                ) : (
+                  <Download size={12.5} />
+                )}
+                <span>{isDesktop ? '立即下载并更新' : '前往下载'}</span>
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+export function AppUpdateCard() {
+  const isDesktop = isTauriDesktop()
+  const [appVersion, setAppVersion] = useState<DesktopAppVersion | null>(null)
+  const [checking, setChecking] = useState(false)
+  const [checkResult, setCheckResult] = useState<DesktopUpdateCheck | null>(null)
+  const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!isDesktop) return
+    void tauriInvoke<DesktopAppVersion>('get_desktop_app_version')
+      .then((info) => setAppVersion(info))
+      .catch(() => {})
+  }, [isDesktop])
+
+  const handleQuickCheck = async () => {
+    setChecking(true)
+    setError(null)
+    try {
+      const res = await checkUpdatesUnified()
+      setCheckResult(res)
+      if (res.available) {
+        window.dispatchEvent(new CustomEvent(UPDATE_AVAILABLE_EVENT, { detail: res }))
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setChecking(false)
+    }
+  }
+
+  return (
+    <section className="space-y-3" aria-label="软件更新与桌面托盘">
+      <div className="flex flex-col gap-1">
+        <h2 className="text-sm font-medium text-foreground">软件更新与桌面托盘</h2>
+        <p className="text-xs text-muted-foreground">
+          直连 Astmora 发布中心检测新版本，桌面端支持系统托盘常驻与一键增量升级。
+        </p>
+      </div>
+
+      <div className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-card">
+        <div className="flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
+          <div className="min-w-0 space-y-0.5">
+            <div className="flex items-center gap-2">
+              <p className="text-sm font-medium text-foreground">
+                {isDesktop
+                  ? `Astmora 桌面端 v${appVersion?.version_name || checkResult?.current_version || '—'}`
+                  : 'Astmora Web 工作台'}
+              </p>
+              {checkResult && !checkResult.available && (
+                <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[11px] font-medium text-emerald-500">
+                  已是最新
+                </span>
+              )}
+              {checkResult?.available && (
+                <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-500">
+                  可更新至 v{checkResult.latest_version}
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-muted-foreground">
+              {isDesktop
+                ? `平台 ${appVersion?.platform || 'desktop'} · 通道 ${appVersion?.channel || 'stable'}`
+                : '可检查服务端发行版本，或前往发布中心下载桌面端 / Android 客户端。'}
+            </p>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-2">
+            {(appVersion?.release_page_url || DEFAULT_RELEASE_PAGE_URL) && (
+              <button
+                type="button"
+                onClick={() => openReleasePage(appVersion?.release_page_url || DEFAULT_RELEASE_PAGE_URL)}
+                className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border bg-background px-2.5 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+              >
+                <ExternalLink size={12.5} />
+                <span>发布中心</span>
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={checking}
+              onClick={() => {
+                if (checkResult?.available) {
+                  triggerUpdateCheckDialog()
+                } else {
+                  void handleQuickCheck()
+                }
+              }}
+              className="inline-flex h-8 items-center gap-1.5 rounded-md bg-foreground px-3 text-xs font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-50"
+            >
+              {checking ? (
+                <Loader2 size={12.5} className="animate-spin" />
+              ) : checkResult?.available ? (
+                <Download size={12.5} />
+              ) : (
+                <RefreshCw size={12.5} />
+              )}
+              <span>{checkResult?.available ? '查看并更新' : '检查更新'}</span>
+            </button>
+          </div>
+        </div>
+
+        {error && (
+          <div className="px-4 py-2.5 text-xs text-destructive">
+            检查更新失败：{error}
+          </div>
+        )}
+
+        {isDesktop && (
+          <div className="flex items-center justify-between gap-3 px-4 py-3 text-xs">
+            <div className="space-y-0.5">
+              <p className="font-normal text-foreground">系统托盘常驻</p>
+              <p className="text-muted-foreground">
+                {appVersion?.tray_installed === false
+                  ? '当前桌面环境未启用系统托盘，关闭窗口将直接退出。'
+                  : '点击窗口右上角关闭按钮将最小化到系统托盘；单击托盘图标可快速唤起，右键托盘或主菜单可彻底退出。'}
+              </p>
+            </div>
+            <span
+              className={`shrink-0 rounded px-2 py-0.5 text-[11px] font-medium ${
+                appVersion?.tray_installed === false
+                  ? 'bg-muted text-muted-foreground'
+                  : 'bg-emerald-500/15 text-emerald-500'
+              }`}
+            >
+              {appVersion?.tray_installed === false ? '未启用' : '已启用'}
+            </span>
+          </div>
+        )}
+      </div>
+    </section>
+  )
+}

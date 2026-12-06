@@ -1,0 +1,18 @@
+{
+  "name": "astmora-desktop-tauri",
+  "private": true,
+  "version": "0.3.24",
+  "type": "module",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build:web": "npm --prefix ../app run build",
+    "build": "npm run build:web && tauri build --features custom-protocol",
+    "build:linux": "npm run build:web && NO_STRIP=1 tauri build --bundles appimage --features custom-protocol",
+    "build:win": "npm run build:web && tauri build --bundles nsis --features custom-protocol",
+    "check": "cargo check --manifest-path src-tauri/Cargo.toml"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.0.0"
+  }
+}

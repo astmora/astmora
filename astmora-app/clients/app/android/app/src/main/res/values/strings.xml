@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Astmora</string>
+    <string name="title_activity_main">Astmora</string>
+    <string name="accessibility_label">Astmora 手机操作（微信兼容）</string>
+    <string name="accessibility_compat_label">Astmora 无障碍兼容通道</string>
+    <string name="accessibility_description">允许 Astmora 根据你在会话里给出的指令，在微信中查找联系人并发送你确认过的文本消息。</string>
+    <string name="notification_listener_label">Astmora 灵动通知胶囊</string>
+</resources>

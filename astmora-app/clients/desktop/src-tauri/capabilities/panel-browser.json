@@ -1,0 +1,8 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "desktop-panel-browser",
+  "description": "Only the hosted workbench may place a site view inside the navigation panel",
+  "local": true,
+  "windows": ["main"],
+  "permissions": ["allow-desktop-panel-browser"]
+}

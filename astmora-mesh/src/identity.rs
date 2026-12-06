@@ -1,0 +1,501 @@
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+};
+
+use base64::{engine::general_purpose::STANDARD as B64_STD, Engine as _};
+use iroh_base::{EndpointId, SecretKey};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use uuid::Uuid;
+
+const KEY_FILE_VERSION: u8 = 1;
+
+#[derive(Debug, Error)]
+pub enum IdentityError {
+    #[error("failed to access identity storage at {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("failed to parse identity file at {path}: {message}")]
+    Parse { path: PathBuf, message: String },
+    #[error("invalid secret key material in {path}")]
+    InvalidKey { path: PathBuf },
+}
+
+#[derive(Clone, Debug)]
+pub struct DeviceKeypair {
+    pub secret_key: SecretKey,
+    pub name: String,
+    pub legacy_device_id: Option<String>,
+}
+
+impl DeviceKeypair {
+    pub fn node_id(&self) -> EndpointId {
+        self.secret_key.public()
+    }
+
+    pub fn node_id_str(&self) -> String {
+        self.secret_key.public().to_string()
+    }
+
+    pub fn stable_device_id(&self) -> String {
+        self.legacy_device_id
+            .clone()
+            .unwrap_or_else(|| self.node_id_str())
+    }
+
+    pub fn generate(name: impl Into<String>) -> Self {
+        let name = normalize_name(&name.into());
+        Self {
+            secret_key: SecretKey::generate(),
+            name,
+            legacy_device_id: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedDeviceKey {
+    #[serde(default = "default_version")]
+    version: u8,
+    secret_key_b64: String,
+    node_id: String,
+    name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    legacy_device_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct LegacyDeviceJson {
+    id: String,
+    #[serde(default)]
+    name: String,
+}
+
+fn default_version() -> u8 {
+    KEY_FILE_VERSION
+}
+
+pub fn resolve_astmora_home(explicit: Option<&Path>) -> PathBuf {
+    if let Some(p) = explicit {
+        return p.to_path_buf();
+    }
+    if let Ok(env_home) = env::var("ASTMORA_HOME") {
+        let trimmed = env_home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) {
+        return PathBuf::from(home).join(".astmora");
+    }
+    PathBuf::from(".astmora")
+}
+
+pub fn device_key_path(home: &Path) -> PathBuf {
+    home.join("device.key")
+}
+
+pub fn legacy_device_json_path(home: &Path) -> PathBuf {
+    home.join("device.json")
+}
+
+fn non_empty_env_path(key: &str) -> Option<PathBuf> {
+    env::var_os(key)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+pub fn xdg_legacy_device_json_path() -> Option<PathBuf> {
+    if let Some(dir) = non_empty_env_path("XDG_CONFIG_HOME") {
+        return Some(dir.join("astmora").join("device.json"));
+    }
+    if let Some(dir) = non_empty_env_path("APPDATA") {
+        return Some(dir.join("astmora").join("device.json"));
+    }
+    let home = non_empty_env_path("HOME").or_else(|| non_empty_env_path("USERPROFILE"))?;
+    Some(home.join(".config").join("astmora").join("device.json"))
+}
+
+pub fn default_host_label() -> String {
+    env::var("HOSTNAME")
+        .or_else(|_| env::var("COMPUTERNAME"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Astmora".to_owned())
+}
+
+fn normalize_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        default_host_label()
+    } else {
+        trimmed.chars().take(64).collect()
+    }
+}
+
+fn valid_legacy_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 80
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn read_legacy_device_json(path: &Path) -> Option<LegacyDeviceJson> {
+    let raw = fs::read_to_string(path).ok()?;
+    let parsed: LegacyDeviceJson = serde_json::from_str(&raw).ok()?;
+    if !valid_legacy_id(&parsed.id) {
+        return None;
+    }
+    Some(LegacyDeviceJson {
+        id: parsed.id.trim().to_owned(),
+        name: normalize_name(&parsed.name),
+    })
+}
+
+fn read_device_key_file(path: &Path) -> Result<Option<DeviceKeypair>, IdentityError> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(path).map_err(|source| IdentityError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let parsed: PersistedDeviceKey =
+        serde_json::from_str(&raw).map_err(|err| IdentityError::Parse {
+            path: path.to_path_buf(),
+            message: err.to_string(),
+        })?;
+    let bytes = B64_STD
+        .decode(parsed.secret_key_b64.trim())
+        .map_err(|_| IdentityError::InvalidKey {
+            path: path.to_path_buf(),
+        })?;
+    let key_arr: [u8; 32] = bytes.try_into().map_err(|_| IdentityError::InvalidKey {
+        path: path.to_path_buf(),
+    })?;
+    let secret_key = SecretKey::from_bytes(&key_arr);
+    let derived_id = secret_key.public().to_string();
+    if !parsed.node_id.trim().is_empty() && parsed.node_id.trim() != derived_id {
+        return Err(IdentityError::InvalidKey {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(Some(DeviceKeypair {
+        secret_key,
+        name: normalize_name(&parsed.name),
+        legacy_device_id: parsed
+            .legacy_device_id
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+    }))
+}
+
+#[cfg(unix)]
+fn restrict_file_permissions(path: &Path) -> Result<(), std::io::Error> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn restrict_file_permissions(_path: &Path) -> Result<(), std::io::Error> {
+    Ok(())
+}
+
+pub fn save_device_keypair(path: &Path, kp: &DeviceKeypair) -> Result<(), IdentityError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|source| IdentityError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    let payload = PersistedDeviceKey {
+        version: KEY_FILE_VERSION,
+        secret_key_b64: B64_STD.encode(kp.secret_key.to_bytes()),
+        node_id: kp.node_id_str(),
+        name: normalize_name(&kp.name),
+        legacy_device_id: kp.legacy_device_id.clone(),
+    };
+    let body = serde_json::to_string_pretty(&payload).map_err(|err| IdentityError::Parse {
+        path: path.to_path_buf(),
+        message: err.to_string(),
+    })?;
+
+    let tmp = path.with_extension(format!("key.tmp.{}", Uuid::new_v4().simple()));
+    fs::write(&tmp, &body).map_err(|source| IdentityError::Io {
+        path: tmp.clone(),
+        source,
+    })?;
+    restrict_file_permissions(&tmp).map_err(|source| IdentityError::Io {
+        path: tmp.clone(),
+        source,
+    })?;
+    if fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(&tmp);
+        fs::write(path, body).map_err(|source| IdentityError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    }
+    restrict_file_permissions(path).map_err(|source| IdentityError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(())
+}
+
+/// Load `<home>/device.key`, migrating metadata from `<home>/device.json` or an optional
+/// XDG/APPDATA fallback `device.json` if present, or generating a fresh Ed25519 keypair.
+pub fn load_or_create_with_legacy(
+    home: &Path,
+    xdg_fallback: Option<&Path>,
+) -> Result<DeviceKeypair, IdentityError> {
+    let key_path = device_key_path(home);
+    if let Some(existing) = read_device_key_file(&key_path)? {
+        return Ok(existing);
+    }
+
+    let legacy_path = legacy_device_json_path(home);
+    let legacy = read_legacy_device_json(&legacy_path).or_else(|| {
+        xdg_fallback
+            .filter(|fallback| *fallback != legacy_path)
+            .and_then(read_legacy_device_json)
+    });
+    let kp = if let Some(legacy) = legacy {
+        DeviceKeypair {
+            secret_key: SecretKey::generate(),
+            name: legacy.name,
+            legacy_device_id: Some(legacy.id),
+        }
+    } else {
+        DeviceKeypair::generate(default_host_label())
+    };
+    save_device_keypair(&key_path, &kp)?;
+    Ok(kp)
+}
+
+/// Load `~/.astmora/device.key`, migrating metadata from legacy `<home>/device.json` if present,
+/// or generating a fresh Ed25519 keypair.
+pub fn load_or_create_at(home: &Path) -> Result<DeviceKeypair, IdentityError> {
+    load_or_create_with_legacy(home, None)
+}
+
+pub fn load_or_create(explicit_home: Option<&Path>) -> Result<DeviceKeypair, IdentityError> {
+    let home = resolve_astmora_home(explicit_home);
+    let xdg_fallback = if explicit_home.is_none() {
+        xdg_legacy_device_json_path()
+    } else {
+        None
+    };
+    load_or_create_with_legacy(&home, xdg_fallback.as_deref())
+}
+
+fn hex_prefix_16(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(32);
+    for b in bytes.iter().take(16) {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn normalize_home_scope(home: &Path) -> String {
+    let s = home.to_string_lossy().trim().to_owned();
+    let trimmed = s.trim_end_matches(['/', '\\']);
+    if cfg!(windows) {
+        trimmed.replace('/', "\\").to_ascii_lowercase()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn read_os_raw_machine_id() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        for path in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
+            if let Ok(raw) = fs::read_to_string(path) {
+                let clean = raw.trim();
+                if !clean.is_empty() {
+                    return Some(clean.to_owned());
+                }
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if let Ok(out) = Command::new("reg.exe")
+            .args([
+                "query",
+                r"HKLM\SOFTWARE\Microsoft\Cryptography",
+                "/v",
+                "MachineGuid",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    if line.contains("MachineGuid") && line.contains("REG_SZ") {
+                        if let Some(val) = line.split("REG_SZ").nth(1) {
+                            let clean = val.trim();
+                            if !clean.is_empty() {
+                                return Some(clean.to_ascii_lowercase());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let host = env::var("COMPUTERNAME").unwrap_or_default();
+        let cpu = env::var("PROCESSOR_IDENTIFIER").unwrap_or_default();
+        let combined = format!("{}:{}", host.trim(), cpu.trim());
+        if combined.len() > 2 {
+            return Some(combined);
+        }
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::Command;
+        if let Ok(out) = Command::new("ioreg")
+            .args(["-rd1", "-c", "IOPlatformExpertDevice"])
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    if line.contains("IOPlatformUUID") {
+                        if let Some(val) = line.split('"').nth(3) {
+                            let clean = val.trim();
+                            if !clean.is_empty() {
+                                return Some(clean.to_ascii_lowercase());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+/// Compute a privacy-preserving, deterministic machine fingerprint (`mid_<32-hex>`) scoped
+/// to `(OS machine ID, Astmora home path)` so uninstalling & reinstalling on the same physical
+/// machine yields the same `machine_id`, while isolated multi-home profiles on one host stay distinct.
+pub fn compute_machine_id(home: &Path) -> Option<String> {
+    if let Ok(override_raw) = env::var("ASTMORA_MACHINE_ID") {
+        let trimmed = override_raw.trim();
+        if !trimmed.is_empty() {
+            if trimmed.starts_with("mid_")
+                && trimmed.len() <= 64
+                && trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            {
+                return Some(trimmed.to_owned());
+            }
+            let digest = Sha256::digest(format!("astmora-machine-override-v1:{trimmed}").as_bytes());
+            return Some(format!("mid_{}", hex_prefix_16(&digest)));
+        }
+    }
+    let raw_os = read_os_raw_machine_id()?;
+    let scope = normalize_home_scope(home);
+    let material = format!(
+        "astmora-machine-v1:{}:{}:{}",
+        env::consts::OS,
+        raw_os,
+        scope
+    );
+    let digest = Sha256::digest(material.as_bytes());
+    Some(format!("mid_{}", hex_prefix_16(&digest)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn creates_reloads_and_sets_restrictive_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let kp1 = load_or_create_at(dir.path()).unwrap();
+        let kp2 = load_or_create_at(dir.path()).unwrap();
+
+        assert_eq!(kp1.node_id(), kp2.node_id());
+        assert_eq!(kp1.legacy_device_id, None);
+        assert!(device_key_path(dir.path()).is_file());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(device_key_path(dir.path()))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn migrates_legacy_device_json_preserving_id_and_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_path = legacy_device_json_path(dir.path());
+        fs::write(
+            &legacy_path,
+            r#"{"id":"dev-legacy123456","name":"My Work Laptop"}"#,
+        )
+        .unwrap();
+
+        let kp = load_or_create_at(dir.path()).unwrap();
+        assert_eq!(kp.legacy_device_id.as_deref(), Some("dev-legacy123456"));
+        assert_eq!(kp.name, "My Work Laptop");
+
+        let reloaded = load_or_create_at(dir.path()).unwrap();
+        assert_eq!(reloaded.node_id(), kp.node_id());
+        assert_eq!(reloaded.legacy_device_id, kp.legacy_device_id);
+        assert_eq!(reloaded.name, "My Work Laptop");
+    }
+
+    #[test]
+    fn stable_device_id_and_xdg_fallback_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh_home = dir.path().join("fresh");
+        let fresh = load_or_create_at(&fresh_home).unwrap();
+        let stable_fresh = fresh.stable_device_id();
+        assert_eq!(stable_fresh, fresh.node_id_str());
+        assert_eq!(stable_fresh.len(), 64);
+        assert!(stable_fresh
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+
+        let migrated_home = dir.path().join("migrated");
+        let xdg_legacy = dir.path().join("xdg").join("astmora").join("device.json");
+        fs::create_dir_all(xdg_legacy.parent().unwrap()).unwrap();
+        fs::write(
+            &xdg_legacy,
+            r#"{"id":"dev-xdg987654","name":"XDG Legacy Host"}"#,
+        )
+        .unwrap();
+
+        let kp = load_or_create_with_legacy(&migrated_home, Some(&xdg_legacy)).unwrap();
+        assert_eq!(kp.stable_device_id(), "dev-xdg987654");
+        assert_eq!(kp.name, "XDG Legacy Host");
+        assert!(device_key_path(&migrated_home).is_file());
+    }
+}

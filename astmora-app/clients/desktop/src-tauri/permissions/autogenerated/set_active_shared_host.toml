@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-active-shared-host"
+description = "Enables the set_active_shared_host command without any pre-configured scope."
+commands.allow = ["set_active_shared_host"]
+
+[[permission]]
+identifier = "deny-set-active-shared-host"
+description = "Denies the set_active_shared_host command without any pre-configured scope."
+commands.deny = ["set_active_shared_host"]

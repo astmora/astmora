@@ -1,0 +1,611 @@
+use std::{collections::HashSet, sync::Arc, time::Duration};
+
+use async_trait::async_trait;
+
+use astmora_core::runtime::{
+    KnowledgeCapabilities, KnowledgeHit, KnowledgeProvider, KnowledgeSearchRequest,
+    KnowledgeSectionContent, KnowledgeSectionRequest, MemoryScopeContext, PreTurnRecallRequest,
+};
+
+use super::{
+    agents::MindAgentTeam,
+    experiences::{
+        resolve_project_from_scope, ExperienceRecallQuery, ExperienceService,
+        EXPERIENCES_COLLECTION_ID,
+    },
+    store::MindStore,
+};
+
+/// Zero-overhead in-process `KnowledgeProvider` directly backed by Astmora's native Library engine
+/// (Knowledge Docs + Multi-Dimensional Experience Recall + Session Markdown Archive).
+pub struct EmbeddedLibraryProvider {
+    store: MindStore,
+    team: Arc<MindAgentTeam>,
+    experiences: ExperienceService,
+}
+
+impl EmbeddedLibraryProvider {
+    pub fn new(
+        store: MindStore,
+        team: Arc<MindAgentTeam>,
+        experiences: ExperienceService,
+    ) -> Self {
+        Self {
+            store,
+            team,
+            experiences,
+        }
+    }
+}
+
+#[async_trait]
+impl KnowledgeProvider for EmbeddedLibraryProvider {
+    fn id(&self) -> &str {
+        "astmora-library"
+    }
+
+    fn capabilities(&self) -> KnowledgeCapabilities {
+        KnowledgeCapabilities {
+            supports_vector: true,
+            supports_toc: true,
+            supports_deep_research: true,
+            supports_sync_dir: true,
+            supports_memory_loop: true,
+        }
+    }
+
+    async fn mounted_collections_summary(
+        &self,
+        scope: &MemoryScopeContext,
+    ) -> Result<String, String> {
+        self.store.mounted_collections_summary(scope)
+    }
+
+    /// Channel 3 (Pre-Turn Precision Recall):
+    /// Concurrently runs problem-side Experience Recall (specificity-boosted & abstention-gated)
+    /// alongside Knowledge Base section search, returning concise L0/L1 hints without mutating System Prompt.
+    async fn pre_turn_hints(
+        &self,
+        req: &PreTurnRecallRequest,
+    ) -> Result<Vec<KnowledgeHit>, String> {
+        if req.kb_limit == 0 || req.query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let max_total = req.kb_limit.clamp(1, 5);
+        let project =
+            resolve_project_from_scope(&req.scope.owned_projects, req.scope.workspace.as_deref());
+        let agent_id_opt = if req.scope.agent_id.trim().is_empty() {
+            None
+        } else {
+            Some(req.scope.agent_id.clone())
+        };
+        let exp_req = ExperienceRecallQuery {
+            query: req.query.clone(),
+            project: project.clone(),
+            skills: req.scope.skills.clone(),
+            agent_id: agent_id_opt.clone(),
+            device_id: req.scope.device_id.clone(),
+            limit: max_total,
+            record_hits: true,
+            embed_timeout_ms: Some(180),
+            ..Default::default()
+        };
+        let kb_req = KnowledgeSearchRequest {
+            scope: req.scope.clone(),
+            query: req.query.clone(),
+            collection_id: None,
+            limit: max_total,
+        };
+
+        // Deterministic Project-Entry SOP Guardrails (<1ms SQLite, zero embedder latency):
+        // Automatically surface up to 2 project-bound `load: always` SOPs/playbooks for the
+        // active project without mutating System Prompt (KV-cache invariant) and with zero
+        // cross-project leakage.
+        let always_fut = async {
+            if project.is_none() {
+                return Vec::new();
+            }
+            let always_req = ExperienceRecallQuery {
+                query: String::new(),
+                project: project.clone(),
+                skills: req.scope.skills.clone(),
+                agent_id: agent_id_opt.clone(),
+                device_id: req.scope.device_id.clone(),
+                load_mode: Some("always".to_owned()),
+                limit: 2,
+                record_hits: true,
+                embed_timeout_ms: None,
+                ..Default::default()
+            };
+            self.experiences
+                .recall(&always_req)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|eh| !eh.card.projects.is_empty())
+                .collect::<Vec<_>>()
+        };
+
+        let (always_res, exp_res, kb_res) = tokio::join!(
+            always_fut,
+            self.experiences.recall(&exp_req),
+            self.store
+                .search_kb_with_embed_timeout(&kb_req, Some(Duration::from_millis(180))),
+        );
+
+        let to_knowledge_hit = |eh: super::experiences::ExperienceHit| KnowledgeHit {
+            doc_id: eh.card.id.clone(),
+            collection_id: EXPERIENCES_COLLECTION_ID.to_owned(),
+            collection_name: format!("实战经验 · {}", eh.specificity_label),
+            title: eh.card.title.clone(),
+            authority: eh.card.status.clone(),
+            section_id: eh.card.id.clone(),
+            heading_path: format!(
+                "[{} · {}] {} ({})",
+                eh.specificity_label, eh.card.kind, eh.card.title, eh.card.rel_path
+            ),
+            line_start: 1,
+            line_end: 1,
+            l0_summary: eh.card.solution_brief.clone(),
+            snippet: eh.card.solution_brief.clone(),
+            score: eh.score,
+            memory_caveats: Vec::new(),
+        };
+
+        let mut seen_exp_ids: HashSet<String> = HashSet::new();
+        let always_items: Vec<KnowledgeHit> = always_res
+            .into_iter()
+            .filter(|eh| seen_exp_ids.insert(eh.card.id.clone()))
+            .map(to_knowledge_hit)
+            .collect();
+        let exp_items: Vec<KnowledgeHit> = exp_res
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|eh| seen_exp_ids.insert(eh.card.id.clone()))
+            .map(to_knowledge_hit)
+            .collect();
+
+        let exp_titles: HashSet<String> = always_items
+            .iter()
+            .chain(exp_items.iter())
+            .map(|item| item.title.trim().to_lowercase())
+            .collect();
+        let kb_items: Vec<KnowledgeHit> = kb_res
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|hit| {
+                !(hit.collection_id == EXPERIENCES_COLLECTION_ID
+                    && exp_titles.contains(&hit.title.trim().to_lowercase()))
+            })
+            .collect();
+
+        let effective_cap = max_total.max(always_items.len() + 1).min(5);
+        let mut out: Vec<KnowledgeHit> = Vec::with_capacity(effective_cap);
+        for ah in always_items {
+            if out.len() >= effective_cap {
+                break;
+            }
+            out.push(ah);
+        }
+        if !exp_items.is_empty() && !kb_items.is_empty() && effective_cap.saturating_sub(out.len()) >= 2 {
+            let rem = effective_cap.saturating_sub(out.len());
+            let exp_cap = if rem >= 3 { 2 } else { 1 };
+            let mut exp_iter = exp_items.into_iter();
+            for eh in exp_iter.by_ref().take(exp_cap) {
+                out.push(eh);
+            }
+            for kh in kb_items {
+                if out.len() >= effective_cap {
+                    break;
+                }
+                out.push(kh);
+            }
+            for eh in exp_iter {
+                if out.len() >= effective_cap {
+                    break;
+                }
+                out.push(eh);
+            }
+        } else {
+            for eh in exp_items {
+                if out.len() >= effective_cap {
+                    break;
+                }
+                out.push(eh);
+            }
+            for kh in kb_items {
+                if out.len() >= effective_cap {
+                    break;
+                }
+                out.push(kh);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn search(&self, req: &KnowledgeSearchRequest) -> Result<Vec<KnowledgeHit>, String> {
+        self.store.search_kb(req).await
+    }
+
+    async fn read_section(
+        &self,
+        req: &KnowledgeSectionRequest,
+    ) -> Result<KnowledgeSectionContent, String> {
+        let resolve_experience = |doc_id: &str| -> Option<KnowledgeSectionContent> {
+            self.experiences.get(doc_id).ok().flatten().map(|card| {
+                let line_end = card.body_markdown.lines().count().max(1);
+                KnowledgeSectionContent {
+                    doc_id: card.id,
+                    title: card.title,
+                    authority: format!("experience:{}", card.kind),
+                    section_id: "full".to_owned(),
+                    heading_path: format!("{} · {}", card.kind, card.status),
+                    line_start: 1,
+                    line_end,
+                    content: card.body_markdown,
+                    toc: Vec::new(),
+                    memory_caveats: Vec::new(),
+                }
+            })
+        };
+
+        if req.doc_id.starts_with("exp_")
+            || req.doc_id.starts_with("sop-")
+            || req.doc_id.starts_with("sop_")
+        {
+            if let Some(sec) = resolve_experience(&req.doc_id) {
+                return Ok(sec);
+            }
+        }
+        match self.store.read_kb_section(req) {
+            Ok(sec) => Ok(sec),
+            Err(err) => resolve_experience(&req.doc_id).ok_or(err),
+        }
+    }
+
+    async fn deep_research(&self, req: &KnowledgeSearchRequest) -> Result<String, String> {
+        self.team.kb_deep_research(req, true).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use astmora_core::{
+        domain::{AgentConfig, DataPaths, SessionKind},
+        memory::{MemoryEmbedder, MemoryStore},
+        runtime::ToolContext,
+    };
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn project_sop_write_immediately_indexed_and_deterministically_recalled_with_scope_isolation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join(".data");
+        let ws_root = tmp.path().join("workspace");
+        std::fs::create_dir_all(&ws_root).unwrap();
+
+        let paths = DataPaths::new(&data_dir, data_dir.join("astmora-test.db"));
+        let core_mem = MemoryStore::open(paths).unwrap();
+        let core_emb = MemoryEmbedder::disabled();
+        let lib = crate::library::LibraryEngine::open(
+            data_dir.clone(),
+            ws_root.clone(),
+            core_mem,
+            core_emb,
+            false,
+        )
+        .unwrap();
+
+        let issues = crate::issues::WorkIssueStore::in_memory().unwrap();
+        let proj_engine = crate::projects::ProjectEngine::open(
+            data_dir.clone(),
+            ws_root.clone(),
+            issues,
+        )
+        .unwrap()
+        .with_experiences(lib.state().experiences.clone());
+
+        let created = proj_engine
+            .store
+            .create_project(crate::projects::CreateProjectInput {
+                name: "Acme Demo".to_owned(),
+                workspace_id: String::new(),
+                description: "Acme build test".to_owned(),
+                group_id: String::new(),
+                workspace_dir: "projects/acme-demo".to_owned(),
+                owner_agent_id: "proj-acme-demo".to_owned(),
+                skip_template_tasks: true,
+                cover: String::new(),
+                from_template_id: String::new(),
+                is_template: false,
+                template_category: String::new(),
+                meta: None,
+            })
+            .unwrap();
+
+        let mut agent = AgentConfig::default_hub();
+        agent.id = "proj-acme-demo".to_owned();
+        agent.owned_projects = vec!["acme-demo".to_owned()];
+        agent.workspace = Some("projects/acme-demo".to_owned());
+
+        let ctx = ToolContext {
+            agent,
+            session_id: "chat-test01".to_owned(),
+            session_kind: SessionKind::Main,
+            base_cwd: ws_root.join("projects/acme-demo"),
+            workspace_root: ws_root.clone(),
+        };
+
+        let tool_provider = proj_engine.tool_provider();
+        let out = tool_provider
+            .execute(
+                &ctx,
+                "project_equip",
+                &json!({
+                    "action": "write_sop",
+                    "project_id": created.id,
+                    "sop_id": "acme-build-rules",
+                    "title": "Acme Maven 构建与测试铁律",
+                    "trigger": "在 Acme 后端执行 mvn 编译、单测或 Mockito 测试时",
+                    "content": "1. 必须设置 `JAVA_HOME=/usr/lib/jvm/java-17-openjdk`（JDK 21 会导致 Mockito inline mock 失败）。\n2. 离线测试必须带 `-o -pl yudao-module-system,<target-module> -Dsurefire.failIfNoSpecifiedTests=false`。"
+                }),
+            )
+            .await
+            .expect("project_equip handled");
+        assert!(out.ok, "write_sop failed: {}", out.content);
+        let parsed: serde_json::Value = serde_json::from_str(&out.content).unwrap();
+        assert_eq!(parsed["indexed"], json!(true));
+        assert_eq!(parsed["load"], json!("always"));
+        let sop_id = parsed["sop_id"].as_str().unwrap().to_owned();
+
+        // 1) Immediately present in ExperienceService without watcher or restart!
+        let card = lib
+            .state()
+            .experiences
+            .get(&sop_id)
+            .unwrap()
+            .expect("SOP must be indexed synchronously on write_sop");
+        assert_eq!(card.kind, "playbook");
+        assert_eq!(card.load, "always");
+        assert!(!card.trigger_text.is_empty(), "trigger_text must be populated");
+        assert!(
+            card.solution_brief.contains("JAVA_HOME=/usr/lib/jvm/java-17-openjdk"),
+            "solution_brief should retain exact build command: {}",
+            card.solution_brief
+        );
+
+        // 2) Deterministic Round-0 pre_turn_hints surfaces it EVEN for a query with zero keyword overlap!
+        let kb = lib.knowledge_provider();
+        let hits = kb
+            .pre_turn_hints(&PreTurnRecallRequest {
+                scope: MemoryScopeContext {
+                    agent_id: "proj-acme-demo".to_owned(),
+                    is_hub: false,
+                    workspace: Some("projects/acme-demo".to_owned()),
+                    owned_projects: vec!["acme-demo".to_owned()],
+                    skills: Vec::new(),
+                    device_id: None,
+                    session_id: "chat-new-session".to_owned(),
+                },
+                query: "请排查会员钱包扣款逻辑并提交修复".to_owned(),
+                memory_limit: 0,
+                kb_limit: 3,
+            })
+            .await
+            .unwrap();
+        assert!(
+            hits.iter().any(|h| h.doc_id == sop_id
+                && h.l0_summary.contains("JAVA_HOME=/usr/lib/jvm/java-17-openjdk")
+                && h.heading_path.contains("_ai/experiences/projects/acme-demo/")),
+            "expected deterministic project SOP in Round-0 hints, got: {hits:#?}"
+        );
+
+        // 3) Hard scope isolation: another project must NOT receive acme-demo's SOP!
+        let other_hits = kb
+            .pre_turn_hints(&PreTurnRecallRequest {
+                scope: MemoryScopeContext {
+                    agent_id: "proj-other".to_owned(),
+                    is_hub: false,
+                    workspace: Some("projects/other-proj".to_owned()),
+                    owned_projects: vec!["other-proj".to_owned()],
+                    skills: Vec::new(),
+                    device_id: None,
+                    session_id: "chat-other".to_owned(),
+                },
+                query: "请排查构建与测试问题".to_owned(),
+                memory_limit: 0,
+                kb_limit: 3,
+            })
+            .await
+            .unwrap();
+        assert!(
+            !other_hits.iter().any(|h| h.doc_id == sop_id),
+            "project SOP leaked into unrelated project: {other_hits:#?}"
+        );
+
+        // 4) kb_read_section resolves sop-* directly!
+        let sec = kb
+            .read_section(&KnowledgeSectionRequest {
+                doc_id: sop_id.clone(),
+                section_id: None,
+                heading_query: None,
+            })
+            .await
+            .unwrap();
+        assert!(sec.content.contains("-Dsurefire.failIfNoSpecifiedTests=false"));
+    }
+
+    #[tokio::test]
+    async fn closed_loop_seams_shared_llm_overview_context_and_project_delete_cleanup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join(".data");
+        let ws_root = tmp.path().join("workspace");
+        std::fs::create_dir_all(&ws_root).unwrap();
+
+        let paths = DataPaths::new(&data_dir, data_dir.join("astmora-seams.db"));
+        let core_mem = MemoryStore::open(paths).unwrap();
+        let core_emb = MemoryEmbedder::disabled();
+
+        // Seam 1: Shared ApiLlmClient with UI-persisted provider (independent of env vars)
+        let llm_store = astmora_core::llm::LlmStore::open_in_memory().unwrap();
+        llm_store
+            .upsert_provider(&astmora_core::llm::ProviderConfig {
+                id: "ui-provider".to_owned(),
+                vendor: "openai".to_owned(),
+                base_url: "http://127.0.0.1:19999/v1".to_owned(),
+                api_key: "sk-ui-test".to_owned(),
+                default_protocol: astmora_core::llm::Protocol::OpenAiResponses,
+                extra_headers: json!({}),
+                enabled: true,
+            })
+            .unwrap();
+        let llm_hub = astmora_core::llm::LlmHub::from_env(Some(llm_store)).unwrap();
+        llm_hub.api().set_default_model("ui-custom-model");
+
+        let lib = crate::library::LibraryEngine::open_with_llm(
+            data_dir.clone(),
+            ws_root.clone(),
+            core_mem.clone(),
+            core_emb,
+            false,
+            Some(llm_hub.api().clone()),
+        )
+        .unwrap();
+        assert!(lib.state().team.llm_configured(), "shared UI LLM provider must mark team configured");
+        let (_, model) = lib
+            .state()
+            .team
+            .llm_client()
+            .expect("shared LLM client must be active");
+        assert_eq!(model, "ui-custom-model");
+
+        // Seam 2 & 3: Unified project_overview snapshot + cascade delete cleanup
+        let issues = crate::issues::WorkIssueStore::in_memory().unwrap();
+        let proj_engine = crate::projects::ProjectEngine::open(
+            data_dir.clone(),
+            ws_root.clone(),
+            issues,
+        )
+        .unwrap()
+        .with_experiences(lib.state().experiences.clone())
+        .with_library_store(lib.state().store.clone());
+
+        let created = proj_engine
+            .store
+            .create_project(crate::projects::CreateProjectInput {
+                name: "Closed Loop Demo".to_owned(),
+                workspace_id: String::new(),
+                description: "Verify 4 seams".to_owned(),
+                group_id: String::new(),
+                workspace_dir: "projects/closed-loop-demo".to_owned(),
+                owner_agent_id: "proj-closed-loop-demo".to_owned(),
+                skip_template_tasks: true,
+                cover: String::new(),
+                from_template_id: String::new(),
+                is_template: false,
+                template_category: String::new(),
+                meta: None,
+            })
+            .unwrap();
+
+        // Mount a KB doc under project:closed-loop-demo + write a project SOP + write domain memory
+        let col_id = "project:closed-loop-demo";
+        lib.state()
+            .store
+            .ensure_collection(col_id, "Closed Loop Docs", "", "project", "", false)
+            .unwrap();
+        lib.state()
+            .store
+            .ingest_document(
+                col_id,
+                "Architecture",
+                "# Architecture\nCore design doc.\n",
+                "projects/closed-loop-demo/ARCH.md",
+                "imported",
+                &[],
+            )
+            .await
+            .unwrap();
+
+        let _ = lib
+            .state()
+            .experiences
+            .upsert(crate::library::experiences::UpsertExperienceReq {
+                id: Some("sop-closed-loop".to_owned()),
+                title: "Closed Loop Build SOP".to_owned(),
+                kind: Some("playbook".to_owned()),
+                status: Some("verified".to_owned()),
+                load: Some("always".to_owned()),
+                projects: vec!["closed-loop-demo".to_owned()],
+                body_markdown: "## 解决做法\nRun cargo test.\n".to_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        core_mem
+            .write_memory(
+                &astmora_core::memory::MemoryScope::Domain("closed-loop-demo".to_owned()),
+                astmora_core::memory::MemoryKind::Fact,
+                "Always run closed-loop checks",
+                astmora_core::memory::MemoryTier::Hot,
+            )
+            .unwrap();
+        core_mem
+            .write_memory(
+                &astmora_core::memory::MemoryScope::User,
+                astmora_core::memory::MemoryKind::Fact,
+                "Keep user scope untouched",
+                astmora_core::memory::MemoryTier::Hot,
+            )
+            .unwrap();
+
+        let mut agent = AgentConfig::default_hub();
+        agent.id = "proj-closed-loop-demo".to_owned();
+        agent.owned_projects = vec!["closed-loop-demo".to_owned()];
+        let ctx = ToolContext {
+            agent,
+            session_id: "chat-seams".to_owned(),
+            session_kind: SessionKind::Main,
+            base_cwd: ws_root.join("projects/closed-loop-demo"),
+            workspace_root: ws_root.clone(),
+        };
+
+        let overview_out = proj_engine
+            .tool_provider()
+            .execute(
+                &ctx,
+                "project_overview",
+                &json!({ "action": "snapshot", "project_id": created.id }),
+            )
+            .await
+            .unwrap();
+        assert!(overview_out.ok, "project_overview failed: {}", overview_out.content);
+        let snap_val: serde_json::Value = serde_json::from_str(&overview_out.content).unwrap();
+        assert_eq!(snap_val["knowledge_context"]["kb_docs_count"], json!(1));
+        assert_eq!(snap_val["knowledge_context"]["sops_count"], json!(1));
+
+        // Verify cascade delete removes project KB collection & domain memory without touching user scope
+        let removed_docs = lib.state().store.delete_collection_cascade(col_id).unwrap();
+        assert_eq!(removed_docs, 1);
+        assert!(lib
+            .state()
+            .store
+            .list_documents(Some(col_id), true)
+            .unwrap()
+            .is_empty());
+
+        let purged = core_mem.purge_scope_records("domain:closed-loop-demo").unwrap();
+        assert_eq!(purged, 1);
+        assert!(core_mem
+            .list_records(Some("domain:closed-loop-demo"), true, 10)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            core_mem.list_records(Some("user"), false, 10).unwrap().len(),
+            1,
+            "user scope must remain untouched"
+        );
+    }
+}

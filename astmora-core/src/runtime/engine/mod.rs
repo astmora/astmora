@@ -1,0 +1,930 @@
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, RwLock,
+    },
+    time::Duration,
+};
+
+use chrono::{DateTime, Utc};
+use serde_json::{json, Value};
+use tokio::sync::{broadcast, mpsc, watch, Mutex as AsyncMutex, Notify};
+
+use crate::{
+    capability::{CanonicalModelTarget, CapabilityRegistry},
+    domain::{
+        AgentConfig, AgentStore, ArchiveStore, BoardStore, CollabStore, CredentialStore,
+        DomainError, HotSession, HubTaskKind, HubTaskStatus, HubTaskStore, NewHistoryEntry,
+        NewKernelMetric, ReviewTicketRecord, ScheduleStore, SessionEntry, SessionKind,
+        SessionStore, TelemetryPruneReport, TelemetryRetentionPolicy, TraceSpanKind,
+        TraceSpanStatus, HUB_AGENT_ID, MAIN_SESSION_ID,
+    },
+    llm::{
+        AcpRuntime, CompletionRequest, ImageAttachment, LlmClient, LlmHub, LlmStreamEvent,
+        MessageRole, ToolCall,
+    },
+    memory::{
+        MemoryEmbedder, MemoryHotBudget, MemoryMaintenanceReport, MemoryStore, MemoryWriteOptions,
+    },
+};
+
+use crate::runtime::{
+    checkpoint::{CheckpointStore, CheckpointSummary, RewindReport},
+    compact::CompactPolicy,
+    context::{
+        AssembleOptions, AssembledContext, ContextManager, EmergencyPrefixAnchor,
+        ResolvedPackSnapshot,
+    },
+    distill::{DistillState, MemoryDistillConfig},
+    events::{BroadcastEvent, RuntimeEvent},
+    extensions::{
+        ExtensionRegistry, KnowledgeProvider, KnowledgeSearchRequest, KnowledgeSectionRequest,
+        MemoryProvider, MemoryScopeContext, PreTurnRecallRequest, RemoteAcpExecutor,
+        RemoteWorkspaceExecutor, RuntimeHook, ToolApprovalPrompt, ToolContext, ToolHookDecision,
+        ToolProvider,
+    },
+    fork::ForkRegistry,
+    hooks::{ProjectHookRunner, PROJECT_HOOKS_EXTENSION_ID},
+    lifecycle::RuntimeLifecycle,
+    loop_guard::{DoomLoopDetector, LoopGuardAction},
+    mcp::McpClientManager,
+    mcp_bridge::{McpBridgeContext, McpHandsMode},
+    patch::{commit_apply_patch, prepare_apply_patch},
+    plugin_hooks::PluginBeforeOutcome,
+    policy_file::{
+        load_layered_project_policy, persist_project_approval_key, resolve_policy_file_path,
+        scaffold_project_policy_template, HookRule, LoadedProjectPolicy,
+    },
+    pty::PtyManager,
+    sandbox::{probe_sandbox_status, SandboxConfig, SandboxStatus},
+    scheduler::SchedulerState,
+    security::{
+        evaluate_tool_security, ApprovalBroker, ApprovalDecision, ApprovalRequest, GuardVerdict,
+        PermissionMode, ReviewStageSpec, RiskLevel, SecurityPolicy,
+    },
+    symbols::execute_symbols,
+    tools::{
+        allowed_memory_scopes, classify_tool_safety, execute_bash_streaming,
+        execute_edit, execute_glob, execute_grep, execute_read, execute_write,
+        parse_write_memory_args, resolve_path, tool_requires_window_focus, ToolExecutionOutput,
+        ToolSafetyClass,
+    },
+    trace::TraceCollector,
+};
+
+mod bridge_ops;
+mod helpers;
+mod maintenance;
+mod round_batch;
+mod session_ops;
+mod tool_dispatch;
+mod tool_exec_builtin;
+mod tool_security;
+mod turn_control;
+mod turn_loop;
+#[cfg(test)]
+mod tests;
+
+pub(in crate::runtime) use helpers::{
+    classify_turn_error_outcome, emit_with_bus, resolve_turn_engine, BackgroundJobGuard,
+    CollabTrace, MAX_COLLAB_HOPS,
+};
+#[cfg(test)]
+pub(in crate::runtime) use helpers::resolve_max_turn_tokens_from;
+use helpers::*;
+
+/// Deployment role of a `Runtime` instance separating production consumer apps from the
+/// standalone training & expert-incubation platform while keeping `Standalone` default-compatible.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeMode {
+    /// All-in-one local kernel (CLI / tests / backwards compatibility).
+    #[default]
+    Standalone,
+    /// Production `astmora-app` workbench: consumes verified packs & blueprints from Tap
+    /// repositories without local pack forging or training mutation.
+    ConsumerApp,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct EnduranceSweepReport {
+    pub prefix_anchors_removed: usize,
+    pub pack_snapshots_removed: usize,
+    pub board_digests_removed: usize,
+    pub hot_memory_snapshots_removed: usize,
+    pub steering_queues_removed: usize,
+    pub turn_locks_removed: usize,
+    pub session_store_locks_removed: usize,
+    pub scheduler_agents_removed: usize,
+    pub distill_attempts_removed: usize,
+}
+
+impl EnduranceSweepReport {
+    pub fn total_removed(&self) -> usize {
+        self.prefix_anchors_removed
+            + self.pack_snapshots_removed
+            + self.board_digests_removed
+            + self.hot_memory_snapshots_removed
+            + self.steering_queues_removed
+            + self.turn_locks_removed
+            + self.session_store_locks_removed
+            + self.scheduler_agents_removed
+            + self.distill_attempts_removed
+    }
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct EnduranceMaintenanceReport {
+    pub ran_at: DateTime<Utc>,
+    pub sweep: EnduranceSweepReport,
+    pub memory: MemoryMaintenanceReport,
+    pub backfilled_embeddings: usize,
+    pub telemetry: TelemetryPruneReport,
+}
+
+#[derive(Clone)]
+pub struct Runtime {
+    pub(in crate::runtime) llm_client: Arc<dyn LlmClient>,
+    pub(in crate::runtime) acp: AcpRuntime,
+    pub(in crate::runtime) default_model: String,
+    pub(in crate::runtime) agents: AgentStore,
+    pub(in crate::runtime) sessions: SessionStore,
+    pub(in crate::runtime) archive: ArchiveStore,
+    pub(in crate::runtime) memory: MemoryStore,
+    pub(in crate::runtime) tasks: HubTaskStore,
+    pub(in crate::runtime) board: BoardStore,
+    pub(in crate::runtime) schedules: ScheduleStore,
+    pub(in crate::runtime) collab: CollabStore,
+    pub(in crate::runtime) credentials: CredentialStore,
+    pub(in crate::runtime) capabilities: CapabilityRegistry,
+    pub(in crate::runtime) context: ContextManager,
+    pub(in crate::runtime) compact_policy: CompactPolicy,
+    pub(in crate::runtime) workspace_root: PathBuf,
+    pub(in crate::runtime) forks: ForkRegistry,
+    pub(in crate::runtime) scheduler_state: SchedulerState,
+    pub(in crate::runtime) mcp: McpClientManager,
+    pub(in crate::runtime) extensions: ExtensionRegistry,
+    checkpoints: CheckpointStore,
+    pub(in crate::runtime) worktrees: crate::runtime::worktree::WorktreeManager,
+    pub(in crate::runtime) lsp: crate::runtime::lsp::LspManager,
+    security_policy: Arc<RwLock<SecurityPolicy>>,
+    project_hooks: Arc<RwLock<Vec<HookRule>>>,
+    policy_loaded_files: Arc<RwLock<Vec<PathBuf>>>,
+    approvals: ApprovalBroker,
+    pub(in crate::runtime) credential_prompts: crate::runtime::credential_ops::CredentialPromptBroker,
+    ptys: PtyManager,
+    mcp_bridge: Arc<Mutex<Option<(String, String)>>>,
+    events_tx: broadcast::Sender<BroadcastEvent>,
+    next_turn_id: Arc<AtomicU64>,
+    cancel_state: SharedCancelState,
+    active_background_jobs: Arc<AtomicU64>,
+    idle_notify: Arc<Notify>,
+    session_turn_locks: SessionTurnLockMap,
+    prefix_anchors: Arc<Mutex<HashMap<SessionKey, EmergencyPrefixAnchor>>>,
+    session_pack_snapshots: Arc<Mutex<HashMap<SessionKey, ResolvedPackSnapshot>>>,
+    session_board_digests: Arc<Mutex<HashMap<SessionKey, SessionBoardDigestState>>>,
+    session_hot_memory_snapshots: Arc<Mutex<HashMap<SessionKey, SessionHotMemorySnapshot>>>,
+    steering_queues: Arc<Mutex<HashMap<SessionKey, VecDeque<SteeringMessage>>>>,
+    board_context_mode_override: Arc<RwLock<Option<crate::runtime::board_ops::BoardContextMode>>>,
+    runtime_mode: Arc<RwLock<RuntimeMode>>,
+    capability_plugin_enabled: Arc<AtomicBool>,
+    disabled_plugins: Arc<RwLock<HashSet<String>>>,
+    strict_attention_gate: Arc<AtomicBool>,
+    max_turn_tokens_override: Arc<AtomicU64>,
+    pub(in crate::runtime) memory_embedder: Arc<RwLock<MemoryEmbedder>>,
+    pub(in crate::runtime) memory_distill_config: Arc<RwLock<MemoryDistillConfig>>,
+    pub(in crate::runtime) distill_state: DistillState,
+    last_maintenance_report: Arc<Mutex<Option<EnduranceMaintenanceReport>>>,
+    pub(in crate::runtime) lifecycle: RuntimeLifecycle,
+}
+
+#[derive(Clone, Debug)]
+pub struct TurnRequest {
+    pub agent_id: String,
+    pub session_id: String,
+    pub message: String,
+    pub images: Vec<ImageAttachment>,
+    pub model_override: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TurnOutcome {
+    pub agent_id: String,
+    pub session_id: String,
+    pub assistant_seq: Option<i64>,
+    pub content: String,
+}
+
+
+impl Runtime {
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_llm_hub(
+        llm: &LlmHub,
+        agents: AgentStore,
+        sessions: SessionStore,
+        archive: ArchiveStore,
+        memory: MemoryStore,
+        tasks: HubTaskStore,
+        schedules: ScheduleStore,
+        collab: CollabStore,
+        capabilities: CapabilityRegistry,
+        compact_policy: CompactPolicy,
+        workspace_root: impl Into<PathBuf>,
+    ) -> Self {
+        let workspace_root = workspace_root.into();
+        let extensions = ExtensionRegistry::new();
+        let credentials = CredentialStore::open(agents.paths().data_dir(), agents.paths().db_path())
+            .unwrap_or_else(|_| CredentialStore::open_in_memory().expect("in-memory credentials"));
+        let runtime_mode = Arc::new(RwLock::new(RuntimeMode::Standalone));
+        let capability_plugin_enabled = Arc::new(AtomicBool::new(true));
+        let disabled_plugins = Arc::new(RwLock::new(HashSet::new()));
+        let context = ContextManager::new(
+            memory.clone(),
+            capabilities.clone(),
+            compact_policy,
+            &workspace_root,
+        )
+        .with_extensions(extensions.clone())
+        .with_credentials(credentials.clone())
+        .with_runtime_mode_handle(runtime_mode.clone())
+        .with_capability_plugin_handle(capability_plugin_enabled.clone())
+        .with_disabled_plugins_handle(disabled_plugins.clone());
+        let (events_tx, _) = broadcast::channel(BROADCAST_EVENT_CAPACITY);
+        let checkpoints = CheckpointStore::new(agents.paths().data_dir());
+        let worktrees = crate::runtime::worktree::WorktreeManager::new(agents.paths().data_dir());
+        let board = BoardStore::open(agents.paths().db_path())
+            .unwrap_or_else(|_| BoardStore::open_in_memory().expect("in-memory board"));
+        let strict_attention_default = std::env::var("ASTMORA_STRICT_ATTENTION")
+            .ok()
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+            .unwrap_or(true);
+        let loaded_policy = load_layered_project_policy(&workspace_root, true, true);
+        for warn in &loaded_policy.warnings {
+            tracing::warn!(error = %warn, "project security policy warning");
+        }
+        context.set_network_disabled(loaded_policy.policy.disable_network);
+        if !loaded_policy.hooks.is_empty() {
+            extensions.register_hook(Arc::new(ProjectHookRunner::new(
+                &workspace_root,
+                loaded_policy.hooks.clone(),
+            )));
+        }
+        Self {
+            llm_client: llm.api().clone(),
+            acp: llm.acp().clone(),
+            default_model: llm.api().default_model(),
+            agents,
+            sessions,
+            archive,
+            memory,
+            tasks,
+            board,
+            schedules,
+            collab,
+            credentials: credentials.clone(),
+            capabilities,
+            context,
+            compact_policy,
+            workspace_root,
+            forks: ForkRegistry::default(),
+            scheduler_state: SchedulerState::default(),
+            mcp: McpClientManager::new().with_credentials(credentials),
+            extensions,
+            checkpoints,
+            worktrees,
+            lsp: crate::runtime::lsp::LspManager::new(),
+            security_policy: Arc::new(RwLock::new(loaded_policy.policy)),
+            project_hooks: Arc::new(RwLock::new(loaded_policy.hooks)),
+            policy_loaded_files: Arc::new(RwLock::new(loaded_policy.loaded_files)),
+            approvals: ApprovalBroker::new(),
+            credential_prompts: crate::runtime::credential_ops::CredentialPromptBroker::new(),
+            ptys: PtyManager::new(),
+            mcp_bridge: Arc::new(Mutex::new(None)),
+            events_tx,
+            next_turn_id: Arc::new(AtomicU64::new(1)),
+            cancel_state: Arc::new(Mutex::new(CancelState::default())),
+            active_background_jobs: Arc::new(AtomicU64::new(0)),
+            idle_notify: Arc::new(Notify::new()),
+            session_turn_locks: Arc::new(Mutex::new(HashMap::new())),
+            prefix_anchors: Arc::new(Mutex::new(HashMap::new())),
+            session_pack_snapshots: Arc::new(Mutex::new(HashMap::new())),
+            session_board_digests: Arc::new(Mutex::new(HashMap::new())),
+            session_hot_memory_snapshots: Arc::new(Mutex::new(HashMap::new())),
+            steering_queues: Arc::new(Mutex::new(HashMap::new())),
+            board_context_mode_override: Arc::new(RwLock::new(None)),
+            runtime_mode,
+            capability_plugin_enabled,
+            disabled_plugins,
+            strict_attention_gate: Arc::new(AtomicBool::new(strict_attention_default)),
+            max_turn_tokens_override: Arc::new(AtomicU64::new(0)),
+            memory_embedder: Arc::new(RwLock::new(MemoryEmbedder::from_env())),
+            memory_distill_config: Arc::new(RwLock::new(MemoryDistillConfig::from_env())),
+            distill_state: DistillState::default(),
+            last_maintenance_report: Arc::new(Mutex::new(None)),
+            lifecycle: RuntimeLifecycle::from_env(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_custom_client(
+        llm_client: Arc<dyn LlmClient>,
+        acp: AcpRuntime,
+        default_model: impl Into<String>,
+        agents: AgentStore,
+        sessions: SessionStore,
+        archive: ArchiveStore,
+        memory: MemoryStore,
+        tasks: HubTaskStore,
+        capabilities: CapabilityRegistry,
+        compact_policy: CompactPolicy,
+        workspace_root: impl Into<PathBuf>,
+    ) -> Self {
+        let workspace_root = workspace_root.into();
+        let extensions = ExtensionRegistry::new();
+        let schedules = ScheduleStore::open(agents.paths().db_path())
+            .unwrap_or_else(|_| ScheduleStore::open_in_memory().expect("in-memory schedules"));
+        let collab = CollabStore::open(agents.paths().db_path())
+            .unwrap_or_else(|_| CollabStore::open_in_memory().expect("in-memory collab"));
+        let credentials = CredentialStore::open(agents.paths().data_dir(), agents.paths().db_path())
+            .unwrap_or_else(|_| CredentialStore::open_in_memory().expect("in-memory credentials"));
+        let runtime_mode = Arc::new(RwLock::new(RuntimeMode::Standalone));
+        let capability_plugin_enabled = Arc::new(AtomicBool::new(true));
+        let disabled_plugins = Arc::new(RwLock::new(HashSet::new()));
+        let context = ContextManager::new(
+            memory.clone(),
+            capabilities.clone(),
+            compact_policy,
+            &workspace_root,
+        )
+        .with_extensions(extensions.clone())
+        .with_credentials(credentials.clone())
+        .with_runtime_mode_handle(runtime_mode.clone())
+        .with_capability_plugin_handle(capability_plugin_enabled.clone())
+        .with_disabled_plugins_handle(disabled_plugins.clone());
+        let (events_tx, _) = broadcast::channel(BROADCAST_EVENT_CAPACITY);
+        let checkpoints = CheckpointStore::new(agents.paths().data_dir());
+        let worktrees = crate::runtime::worktree::WorktreeManager::new(agents.paths().data_dir());
+        let board = BoardStore::open(agents.paths().db_path())
+            .unwrap_or_else(|_| BoardStore::open_in_memory().expect("in-memory board"));
+        Self {
+            llm_client,
+            acp,
+            default_model: default_model.into(),
+            agents,
+            sessions,
+            archive,
+            memory,
+            tasks,
+            board,
+            schedules,
+            collab,
+            credentials: credentials.clone(),
+            capabilities,
+            context,
+            compact_policy,
+            workspace_root,
+            forks: ForkRegistry::default(),
+            scheduler_state: SchedulerState::default(),
+            mcp: McpClientManager::new().with_credentials(credentials),
+            extensions,
+            checkpoints,
+            worktrees,
+            lsp: crate::runtime::lsp::LspManager::new(),
+            security_policy: Arc::new(RwLock::new(SecurityPolicy::workspace_write())),
+            project_hooks: Arc::new(RwLock::new(Vec::new())),
+            policy_loaded_files: Arc::new(RwLock::new(Vec::new())),
+            approvals: ApprovalBroker::new(),
+            credential_prompts: crate::runtime::credential_ops::CredentialPromptBroker::new(),
+            ptys: PtyManager::new(),
+            mcp_bridge: Arc::new(Mutex::new(None)),
+            events_tx,
+            next_turn_id: Arc::new(AtomicU64::new(1)),
+            cancel_state: Arc::new(Mutex::new(CancelState::default())),
+            active_background_jobs: Arc::new(AtomicU64::new(0)),
+            idle_notify: Arc::new(Notify::new()),
+            session_turn_locks: Arc::new(Mutex::new(HashMap::new())),
+            prefix_anchors: Arc::new(Mutex::new(HashMap::new())),
+            session_pack_snapshots: Arc::new(Mutex::new(HashMap::new())),
+            session_board_digests: Arc::new(Mutex::new(HashMap::new())),
+            session_hot_memory_snapshots: Arc::new(Mutex::new(HashMap::new())),
+            steering_queues: Arc::new(Mutex::new(HashMap::new())),
+            board_context_mode_override: Arc::new(RwLock::new(None)),
+            runtime_mode,
+            capability_plugin_enabled,
+            disabled_plugins,
+            strict_attention_gate: Arc::new(AtomicBool::new(false)),
+            max_turn_tokens_override: Arc::new(AtomicU64::new(0)),
+            memory_embedder: Arc::new(RwLock::new(MemoryEmbedder::disabled())),
+            memory_distill_config: Arc::new(RwLock::new(MemoryDistillConfig::disabled())),
+            distill_state: DistillState::default(),
+            last_maintenance_report: Arc::new(Mutex::new(None)),
+            lifecycle: RuntimeLifecycle::for_test(),
+        }
+    }
+
+    pub fn runtime_mode(&self) -> RuntimeMode {
+        self.runtime_mode
+            .read()
+            .map(|g| *g)
+            .unwrap_or(RuntimeMode::Standalone)
+    }
+
+    pub fn set_runtime_mode(&self, mode: RuntimeMode) {
+        if let Ok(mut guard) = self.runtime_mode.write() {
+            *guard = mode;
+        }
+    }
+
+    pub fn with_runtime_mode(self, mode: RuntimeMode) -> Self {
+        self.set_runtime_mode(mode);
+        self
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime) fn set_max_turn_tokens_override(&self, cap: Option<u64>) {
+        self.max_turn_tokens_override
+            .store(cap.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    pub fn capability_plugin_enabled(&self) -> bool {
+        self.capability_plugin_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_capability_plugin_enabled(&self, enabled: bool) {
+        self.capability_plugin_enabled
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn with_capability_plugin_enabled(self, enabled: bool) -> Self {
+        self.set_capability_plugin_enabled(enabled);
+        self
+    }
+
+    pub fn disabled_plugins(&self) -> HashSet<String> {
+        self.disabled_plugins
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_disabled_plugins(&self, ids: HashSet<String>) {
+        if let Ok(mut guard) = self.disabled_plugins.write() {
+            *guard = ids
+                .into_iter()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+    }
+
+    pub fn board_context_mode(&self) -> crate::runtime::board_ops::BoardContextMode {
+        if let Ok(guard) = self.board_context_mode_override.read() {
+            if let Some(mode) = *guard {
+                return mode;
+            }
+        }
+        crate::runtime::board_ops::BoardContextMode::from_env()
+    }
+
+    pub fn set_board_context_mode(&self, mode: Option<crate::runtime::board_ops::BoardContextMode>) {
+        if let Ok(mut guard) = self.board_context_mode_override.write() {
+            *guard = mode;
+        }
+    }
+
+    pub fn tool_surface(&self) -> crate::runtime::tool_defs::ToolSurfaceMode {
+        self.context.tool_surface()
+    }
+
+    pub fn set_tool_surface(&self, mode: crate::runtime::tool_defs::ToolSurfaceMode) {
+        self.context.set_tool_surface(mode);
+    }
+
+    pub fn worktrees(&self) -> &crate::runtime::worktree::WorktreeManager {
+        &self.worktrees
+    }
+
+    pub fn lsp(&self) -> &crate::runtime::lsp::LspManager {
+        &self.lsp
+    }
+
+    pub fn credentials(&self) -> &CredentialStore {
+        &self.credentials
+    }
+
+    /// Replace the credential vault store (e.g. to bind to a caller-managed shared SQLite handle).
+    pub fn with_credentials(mut self, store: CredentialStore) -> Self {
+        self.credentials = store.clone();
+        self.context = self.context.with_credentials(store.clone());
+        self.mcp = self.mcp.with_credentials(store);
+        self
+    }
+
+    pub fn git_status(&self) -> Option<crate::runtime::git::GitRepoStatus> {
+        crate::runtime::git::inspect_repo_status(&self.workspace_root)
+    }
+
+    pub fn diff_checkpoint(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+        checkpoint_id: Option<&str>,
+    ) -> Result<(CheckpointSummary, Vec<crate::runtime::git::DiffFile>), String> {
+        self.checkpoints
+            .diff_checkpoint(agent_id, session_id, checkpoint_id)
+    }
+
+
+    pub fn agents(&self) -> &AgentStore {
+        &self.agents
+    }
+
+    pub fn sessions(&self) -> &SessionStore {
+        &self.sessions
+    }
+
+    pub fn archive(&self) -> &ArchiveStore {
+        &self.archive
+    }
+
+    pub fn memory(&self) -> &MemoryStore {
+        &self.memory
+    }
+
+    pub fn memory_embedder(&self) -> MemoryEmbedder {
+        self.memory_embedder
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| MemoryEmbedder::disabled())
+    }
+
+    pub fn set_memory_embedder(&self, embedder: MemoryEmbedder) {
+        if let Ok(mut guard) = self.memory_embedder.write() {
+            *guard = embedder;
+        }
+    }
+
+    pub fn last_maintenance_report(&self) -> Option<EnduranceMaintenanceReport> {
+        self.last_maintenance_report
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+
+    pub fn tasks(&self) -> &HubTaskStore {
+        &self.tasks
+    }
+
+    pub fn board(&self) -> &BoardStore {
+        &self.board
+    }
+
+    pub fn strict_attention_gate(&self) -> bool {
+        self.strict_attention_gate.load(Ordering::Acquire)
+    }
+
+    pub fn set_strict_attention_gate(&self, enabled: bool) {
+        self.strict_attention_gate.store(enabled, Ordering::Release);
+    }
+
+    pub fn schedules(&self) -> &ScheduleStore {
+        &self.schedules
+    }
+
+    pub fn collab(&self) -> &CollabStore {
+        &self.collab
+    }
+
+    pub fn mcp(&self) -> &McpClientManager {
+        &self.mcp
+    }
+
+    /// Access the extension registry (`ToolProvider` + `RuntimeHook` sockets).
+    pub fn extensions(&self) -> &ExtensionRegistry {
+        &self.extensions
+    }
+
+    /// Snapshot the active runtime security policy (`PermissionMode`, writable roots, sandbox & approval flags).
+    pub fn security_policy(&self) -> SecurityPolicy {
+        self.security_policy
+            .read()
+            .expect("security policy rwlock poisoned")
+            .clone()
+    }
+
+    /// Replace the active runtime security policy dynamically (used by CLI/TUI/RPC/Web hosts and tests).
+    pub fn set_security_policy(&self, policy: SecurityPolicy) {
+        self.context.set_network_disabled(policy.disable_network);
+        *self
+            .security_policy
+            .write()
+            .expect("security policy rwlock poisoned") = policy;
+    }
+
+    /// Return probed host OS sandbox status (`linux-landlock` vs graceful `policy-only` fallback).
+    pub fn sandbox_status(&self) -> SandboxStatus {
+        probe_sandbox_status()
+    }
+
+    /// Return the canonical project policy path (`<workspace>/.astmora/policy.yaml` or existing variant).
+    pub fn project_policy_path(&self) -> PathBuf {
+        resolve_policy_file_path(&self.workspace_root)
+    }
+
+    /// Return the list of policy files merged during the most recent load/reload.
+    pub fn policy_loaded_files(&self) -> Vec<PathBuf> {
+        self.policy_loaded_files
+            .read()
+            .expect("policy loaded files rwlock poisoned")
+            .clone()
+    }
+
+    /// Snapshot currently active declarative `.astmora/policy.yaml` hooks.
+    pub fn project_hooks(&self) -> Vec<HookRule> {
+        self.project_hooks
+            .read()
+            .expect("project hooks rwlock poisoned")
+            .clone()
+    }
+
+    /// Reload layered global + project `.astmora/policy.yaml` security policy & deterministic hooks.
+    /// Preserves the runtime's interactive-approval flag if the policy files didn't explicitly disable it.
+    pub fn reload_project_policy(&self) -> LoadedProjectPolicy {
+        self.load_project_policy_from_workspace(true, true)
+    }
+
+    /// Load layered policy & hooks with explicit control over global/env layering (ideal for tests).
+    pub fn load_project_policy_from_workspace(
+        &self,
+        include_global: bool,
+        apply_env_overrides: bool,
+    ) -> LoadedProjectPolicy {
+        let prev_interactive = self.security_policy().allow_interactive_approvals;
+        let mut loaded = load_layered_project_policy(
+            &self.workspace_root,
+            include_global,
+            apply_env_overrides,
+        );
+        if prev_interactive && !loaded.policy.allow_interactive_approvals {
+            loaded.policy.allow_interactive_approvals = true;
+        }
+        self.set_security_policy(loaded.policy.clone());
+        *self
+            .project_hooks
+            .write()
+            .expect("project hooks rwlock poisoned") = loaded.hooks.clone();
+        *self
+            .policy_loaded_files
+            .write()
+            .expect("policy loaded files rwlock poisoned") = loaded.loaded_files.clone();
+        if loaded.hooks.is_empty() {
+            self.extensions.unregister_hook(PROJECT_HOOKS_EXTENSION_ID);
+        } else {
+            self.extensions.register_hook(Arc::new(ProjectHookRunner::new(
+                &self.workspace_root,
+                loaded.hooks.clone(),
+            )));
+        }
+        loaded
+    }
+
+    /// Scaffold a commented `.astmora/policy.yaml` starter template in `workspace_root`.
+    pub fn scaffold_project_policy(&self) -> Result<(PathBuf, bool), String> {
+        scaffold_project_policy_template(&self.workspace_root)
+    }
+
+    /// Add `approval_key` to active in-memory `SecurityPolicy` and atomically persist it
+    /// into `<workspace>/.astmora/policy.yaml`.
+    pub fn grant_project_approval_key(&self, approval_key: &str) -> Result<PathBuf, String> {
+        {
+            let mut guard = self
+                .security_policy
+                .write()
+                .expect("security policy rwlock poisoned");
+            guard.add_allowed_approval_key(approval_key);
+        }
+        let path = persist_project_approval_key(&self.workspace_root, approval_key)?;
+        {
+            let mut loaded = self
+                .policy_loaded_files
+                .write()
+                .expect("policy loaded files rwlock poisoned");
+            if !loaded.iter().any(|p| p == &path) {
+                loaded.push(path.clone());
+            }
+        }
+        Ok(path)
+    }
+
+    /// List currently pending interactive security approval requests across all sessions.
+    pub fn list_pending_approvals(&self) -> Vec<ApprovalRequest> {
+        self.approvals.list_pending()
+    }
+
+    /// Deliver an approval decision (`AllowOnce` / `AllowSession` / `AllowProject` / `Downgrade` / `Deny`)
+    /// to a suspended tool call.
+    pub fn resolve_approval(&self, approval_id: &str, decision: ApprovalDecision) -> bool {
+        self.approvals.resolve(approval_id, decision)
+    }
+
+    /// Deliver an approval decision while enforcing `allowed_decisions` constraints.
+    pub fn resolve_approval_checked(
+        &self,
+        approval_id: &str,
+        decision: ApprovalDecision,
+    ) -> Result<bool, String> {
+        self.approvals.resolve_checked(approval_id, decision)
+    }
+
+    /// List persisted platform review tickets (`review_tickets` table, newest first).
+    pub fn list_review_tickets(
+        &self,
+        agent_id: Option<&str>,
+        status: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ReviewTicketRecord>, DomainError> {
+        self.archive.list_review_tickets(agent_id, status, limit)
+    }
+
+    /// Fetch a single persisted platform review ticket by ID.
+    pub fn get_review_ticket(&self, id: &str) -> Result<Option<ReviewTicketRecord>, DomainError> {
+        self.archive.get_review_ticket(id)
+    }
+
+    /// Clear cached per-session `AllowSession` grants for a specific `(agent_id, session_id)`.
+    pub fn clear_session_approvals(&self, agent_id: &str, session_id: &str) {
+        self.approvals.clear_session(agent_id, session_id);
+    }
+
+    /// Register a host-provided `ToolProvider` (replaces any existing provider with the same ID).
+    pub fn register_tool_provider(&self, provider: Arc<dyn ToolProvider>) {
+        self.extensions.register_tool_provider(provider);
+    }
+
+    /// Remove a previously registered `ToolProvider` by ID.
+    pub fn unregister_tool_provider(&self, id: &str) -> bool {
+        self.extensions.unregister_tool_provider(id)
+    }
+
+    /// Register a host-provided `RuntimeHook` (approval gates, sandbox checks, custom prompts, audit).
+    pub fn register_hook(&self, hook: Arc<dyn RuntimeHook>) {
+        self.extensions.register_hook(hook);
+    }
+
+    /// Remove a previously registered `RuntimeHook` by ID.
+    pub fn unregister_hook(&self, id: &str) -> bool {
+        self.extensions.unregister_hook(id)
+    }
+
+    /// Install or clear a host-provided executor for transparently routing built-in workspace
+    /// tools (`read`/`glob`/`grep`/`write`/`edit`/`bash`) to a session-bound remote device CLI.
+    pub fn set_remote_workspace_executor(
+        &self,
+        executor: Option<Arc<dyn RemoteWorkspaceExecutor>>,
+    ) {
+        self.extensions.set_remote_workspace_executor(executor);
+    }
+
+    /// Install or clear a host-provided Remote ACP executor for running ACP turns on registered
+    /// remote CLI / desktop nodes while keeping session history & context in the server kernel.
+
+    pub fn capabilities(&self) -> &CapabilityRegistry {
+        &self.capabilities
+    }
+
+    pub fn context(&self) -> &ContextManager {
+        &self.context
+    }
+
+    pub fn compact_policy(&self) -> CompactPolicy {
+        self.compact_policy
+    }
+
+    pub fn workspace_root(&self) -> &Path {
+        &self.workspace_root
+    }
+
+    pub fn checkpoints(&self) -> &CheckpointStore {
+        &self.checkpoints
+    }
+
+    /// List recorded file-modification checkpoints for `(agent_id, session_id)` (newest first).
+
+    /// Subscribe to the runtime-wide real-time event stream (foreground turns, background forks,
+    /// callback deliveries, and asynchronous compaction lifecycle).
+    pub fn subscribe_events(&self) -> broadcast::Receiver<BroadcastEvent> {
+        self.events_tx.subscribe()
+    }
+
+    pub(in crate::runtime) fn events_bus(&self) -> broadcast::Sender<BroadcastEvent> {
+        self.events_tx.clone()
+    }
+
+    pub(in crate::runtime) fn publish_event(
+        &self,
+        agent_id: &str,
+        tx: &Option<mpsc::UnboundedSender<RuntimeEvent>>,
+        ev: RuntimeEvent,
+    ) {
+        emit_with_bus(&self.events_tx, agent_id, tx, ev);
+    }
+
+
+    /// Signal immediate cancellation for an in-flight session turn or background fork.
+    pub fn stop(&self, agent_id: &str, session_id: &str) -> bool {
+        let state = self.cancel_state.lock().expect("cancel state poisoned");
+        if let Some((_, tx)) = state
+            .active
+            .get(&(agent_id.to_owned(), session_id.to_owned()))
+        {
+            let _ = tx.send(true);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Broadcast cancellation to every currently active turn, background fork, compact worker,
+    /// and scheduled background session (used during graceful server shutdown).
+    pub fn stop_all(&self) -> usize {
+        let state = self.cancel_state.lock().expect("cancel state poisoned");
+        let mut count = 0usize;
+        for (_, tx) in state.active.values() {
+            let _ = tx.send(true);
+            count += 1;
+        }
+        drop(state);
+        self.ptys.close_all();
+        count
+    }
+
+    pub fn is_session_active(&self, agent_id: &str, session_id: &str) -> bool {
+        let state = self.cancel_state.lock().expect("cancel state poisoned");
+        let key = (agent_id.to_owned(), session_id.to_owned());
+        state.active.contains_key(&key)
+            || state.waiting_user_turns.get(&key).copied().unwrap_or(0) > 0
+    }
+
+    pub fn is_agent_active(&self, agent_id: &str) -> bool {
+        let state = self.cancel_state.lock().expect("cancel state poisoned");
+        state.active.keys().any(|(a, _)| a == agent_id)
+            || state
+                .waiting_user_turns
+                .iter()
+                .any(|((a, _), count)| a == agent_id && *count > 0)
+    }
+
+    /// Deduplicated `(agent_id, session_id)` keys that currently hold a live in-flight turn
+    /// (`cancel_state.active`) or a waiting user turn (`waiting_user_turns` with `count > 0`).
+    /// A blank / `None` `agent_filter` matches every agent.
+    pub(in crate::runtime) fn active_session_keys(
+        &self,
+        agent_filter: Option<&str>,
+    ) -> Vec<(String, String)> {
+        let state = self.cancel_state.lock().expect("cancel state poisoned");
+        let filter = agent_filter.map(str::trim).filter(|s| !s.is_empty());
+        let mut keys: Vec<(String, String)> = Vec::new();
+        for key in state.active.keys() {
+            if filter.is_some_and(|f| key.0 != f) {
+                continue;
+            }
+            if !keys.contains(key) {
+                keys.push(key.clone());
+            }
+        }
+        for (key, count) in state.waiting_user_turns.iter() {
+            if *count == 0 || filter.is_some_and(|f| key.0 != f) {
+                continue;
+            }
+            if !keys.contains(key) {
+                keys.push(key.clone());
+            }
+        }
+        keys
+    }
+
+    pub(in crate::runtime) fn active_turn_count(&self) -> usize {
+        let state = self.cancel_state.lock().expect("cancel state poisoned");
+        state.active.len() + state.waiting_user_turns.values().sum::<usize>()
+    }
+
+    pub(in crate::runtime) fn begin_background_job(&self) -> BackgroundJobGuard {
+        self.active_background_jobs.fetch_add(1, Ordering::AcqRel);
+        BackgroundJobGuard {
+            counter: self.active_background_jobs.clone(),
+            idle_notify: self.idle_notify.clone(),
+        }
+    }
+
+    pub fn active_background_jobs(&self) -> usize {
+        self.active_background_jobs.load(Ordering::Acquire) as usize
+    }
+
+    pub(in crate::runtime) fn notify_idle_change(&self) {
+        self.idle_notify.notify_waiters();
+    }
+
+}

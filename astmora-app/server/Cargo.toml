@@ -1,0 +1,58 @@
+[package]
+name = "astmora-server"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/astmora/astmora"
+default-run = "astmora-server"
+description = "Astmora multi-client workbench server built on astmora-core"
+
+[lib]
+name = "astmora_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "astmora-server"
+path = "src/main.rs"
+
+[[bin]]
+name = "wechat-openilink-admin"
+path = "src/bin/wechat_openilink_admin.rs"
+
+[dependencies]
+aes-gcm = "0.10"
+astmora-core = { path = "../../astmora-core", default-features = false }
+astmora-mesh = { path = "../../astmora-mesh" }
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws", "macros", "multipart"] }
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+curve25519-dalek = "5"
+flate2 = "1"
+futures = "0.3"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+if-addrs = "0.15"
+mime_guess = "2"
+notify = "8"
+qrcode = "0.14"
+reqwest = { version = "0.12", default-features = false, features = ["gzip", "json", "rustls-tls", "multipart", "stream"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml_ng = "0.10"
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+tokio-tungstenite = "0.29"
+tokio-util = { version = "0.7", features = ["io"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.5", features = ["cors"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+astmora-hub = { path = "../../astmora-hub" }
+tower = { version = "0.5", features = ["util"] }

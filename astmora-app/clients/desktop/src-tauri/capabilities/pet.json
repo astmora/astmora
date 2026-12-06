@@ -1,0 +1,8 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "desktop-pet",
+  "description": "Only the hosted workbench and cow page may use the bounded pet controller",
+  "local": true,
+  "windows": ["main", "pet", "pet-chat"],
+  "permissions": ["allow-desktop-pet-control"]
+}

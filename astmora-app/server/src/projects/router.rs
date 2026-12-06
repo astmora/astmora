@@ -1,0 +1,1640 @@
+use std::{
+    path::{Path as FsPath, PathBuf},
+    time::UNIX_EPOCH,
+};
+
+use axum::{
+    body::Body,
+    extract::{Path, Query, State},
+    http::{header, StatusCode},
+    response::IntoResponse,
+    routing::{delete, get, post, put},
+    Json, Router,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::http::{
+    files::{file_revision, resolve_jailed_path},
+    ApiError,
+};
+
+use super::{models::*, ProjectEngine};
+
+fn bad_req(msg: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, msg)
+}
+
+fn is_external_abs_path(raw: &str) -> bool {
+    let t = raw.trim();
+    t.starts_with('/')
+        || t.starts_with('~')
+        || (t.len() >= 2 && t.as_bytes()[0].is_ascii_alphabetic() && t.as_bytes()[1] == b':')
+}
+
+fn expand_local_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home);
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+fn sanitize_project_slug(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.trim().chars() {
+        if ch.is_alphanumeric() || ch == '-' || ch == '_' || ('\u{4e00}'..='\u{9fff}').contains(&ch)
+        {
+            out.push(ch);
+        } else if ch.is_whitespace() && !out.ends_with('-') {
+            out.push('-');
+        }
+        if out.len() >= 48 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_owned();
+    if trimmed.is_empty() {
+        "project".to_owned()
+    } else {
+        trimmed
+    }
+}
+
+fn ensure_project_workspace_dir(
+    engine: &ProjectEngine,
+    raw_dir: &str,
+    fallback_name: &str,
+    init_dir: bool,
+) -> Result<String, ApiError> {
+    let trimmed = raw_dir.trim();
+    if trimmed.is_empty() {
+        if !init_dir {
+            return Ok(String::new());
+        }
+        let target_raw = format!("projects/{}", sanitize_project_slug(fallback_name));
+        let (abs_path, rel_path) = resolve_jailed_path(&engine.workspace_root, &target_raw)?;
+        if !abs_path.exists() {
+            std::fs::create_dir_all(&abs_path)
+                .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        }
+        return Ok(rel_path);
+    }
+
+    if is_external_abs_path(trimmed) {
+        let expanded = expand_local_path(trimmed);
+        if !expanded.exists() || !expanded.is_dir() {
+            return Err(bad_req(format!(
+                "本机目录不存在或不可访问：{}",
+                expanded.display()
+            )));
+        }
+        let canon = std::fs::canonicalize(&expanded).unwrap_or(expanded);
+        return Ok(canon.to_string_lossy().replace('\\', "/"));
+    }
+
+    let (abs_path, rel_path) = resolve_jailed_path(&engine.workspace_root, trimmed)?;
+    if init_dir || !abs_path.exists() {
+        std::fs::create_dir_all(&abs_path)
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    }
+    Ok(rel_path)
+}
+
+fn resolve_project_root(engine: &ProjectEngine, project_id: &str) -> Result<(PathBuf, bool), ApiError> {
+    let snap = engine
+        .store
+        .get_snapshot(project_id, true)
+        .map_err(|e| ApiError::new(StatusCode::NOT_FOUND, e))?;
+    let ws = snap.project.workspace_dir.trim();
+    if ws.is_empty() {
+        return Err(bad_req("该项目尚未绑定工作区目录"));
+    }
+    if is_external_abs_path(ws) {
+        let expanded = expand_local_path(ws);
+        if !expanded.exists() || !expanded.is_dir() {
+            return Err(bad_req(format!(
+                "项目绑定的本机目录不存在：{}",
+                expanded.display()
+            )));
+        }
+        let canon = std::fs::canonicalize(&expanded).unwrap_or(expanded);
+        Ok((canon, true))
+    } else {
+        let (abs, _) = resolve_jailed_path(&engine.workspace_root, ws)?;
+        if !abs.exists() || !abs.is_dir() {
+            return Err(bad_req(format!("项目工作区目录不存在：{}", ws)));
+        }
+        Ok((abs, false))
+    }
+}
+
+pub(crate) fn resolve_project_root_path(
+    engine: &ProjectEngine,
+    project_id: &str,
+) -> Result<(PathBuf, bool), String> {
+    resolve_project_root(engine, project_id).map_err(|e| e.message)
+}
+
+pub(crate) fn resolve_safe_subpath(
+    root: &FsPath,
+    rel: &str,
+) -> Result<(PathBuf, String), String> {
+    resolve_jailed_path(root, rel).map_err(|e| e.message)
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CreateProjectReq {
+    name: String,
+    #[serde(default)]
+    workspace_id: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    group_id: String,
+    #[serde(default)]
+    workspace_dir: String,
+    #[serde(default)]
+    init_workspace_dir: bool,
+    #[serde(default)]
+    cover: String,
+    #[serde(default)]
+    from_template_id: String,
+    #[serde(default)]
+    is_template: bool,
+    #[serde(default)]
+    template_category: String,
+    #[serde(default)]
+    owner_agent_id: String,
+    #[serde(default)]
+    auto_create_owner: bool,
+    #[serde(default)]
+    auto_init_owner: bool,
+    #[serde(default)]
+    owner_name: Option<String>,
+    #[serde(default)]
+    owner_model: Option<String>,
+    #[serde(default)]
+    owner_engine: Option<String>,
+    #[serde(default)]
+    skip_template_tasks: Option<bool>,
+    #[serde(default)]
+    meta: Option<ProjectMeta>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct UpdateProjectReq {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    workspace_id: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    group_id: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    starred: Option<bool>,
+    #[serde(default)]
+    is_template: Option<bool>,
+    #[serde(default)]
+    template_category: Option<String>,
+    #[serde(default)]
+    workspace_dir: Option<String>,
+    #[serde(default)]
+    init_workspace_dir: bool,
+    #[serde(default)]
+    cover: Option<String>,
+    #[serde(default)]
+    background: Option<String>,
+    #[serde(default)]
+    owner_agent_id: Option<String>,
+    #[serde(default)]
+    meta: Option<ProjectMeta>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct BootstrapOwnerReq {
+    #[serde(default)]
+    existing_owner_id: Option<String>,
+    #[serde(default)]
+    owner_name: Option<String>,
+    #[serde(default)]
+    owner_model: Option<String>,
+    #[serde(default)]
+    owner_engine: Option<String>,
+    #[serde(default)]
+    capability_packs: Vec<String>,
+    #[serde(default)]
+    auto_init: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OwnerWindowReq {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    worktree: bool,
+    #[serde(default)]
+    worktree_repo: Option<String>,
+    #[serde(default)]
+    initial_prompt: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct DeleteQuery {
+    #[serde(default)]
+    force: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SnapshotQuery {
+    #[serde(default)]
+    include_inactive: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WorkspaceQuery {
+    #[serde(default)]
+    workspace_id: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WorkspaceReq {
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    icon: String,
+    #[serde(default)]
+    color: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PatchWorkspaceReq {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    icon: Option<String>,
+    #[serde(default)]
+    color: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GroupReq {
+    name: String,
+    #[serde(default)]
+    workspace_id: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    parent_id: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PatchGroupReq {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    parent_id: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CopyProjectReq {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    workspace_id: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    group_id: Option<String>,
+    #[serde(default)]
+    workspace_dir: Option<String>,
+    #[serde(default)]
+    as_template: bool,
+    #[serde(default)]
+    template_category: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReorderIdsReq {
+    #[serde(default)]
+    list_ids: Vec<String>,
+    #[serde(default)]
+    target_list_id: String,
+    #[serde(default)]
+    task_ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ConvertTaskReq {
+    #[serde(default)]
+    parent_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LinkReq {
+    source_task_id: String,
+    target_task_id: String,
+    #[serde(default)]
+    link_type: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AttachmentReq {
+    file_path: String,
+    #[serde(default)]
+    file_name: String,
+    #[serde(default)]
+    file_size: i64,
+    #[serde(default)]
+    is_cover: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct PatchAttachmentReq {
+    is_cover: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct CommentReq {
+    content: String,
+    #[serde(default)]
+    author: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ActivitiesQuery {
+    #[serde(default = "default_act_limit")]
+    limit: usize,
+}
+
+fn default_act_limit() -> usize {
+    100
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ExportQuery {
+    #[serde(default = "default_export_fmt")]
+    format: String,
+}
+
+fn default_export_fmt() -> String {
+    "json".to_owned()
+}
+
+#[derive(Debug, Deserialize)]
+struct ImportReq {
+    #[serde(default = "default_export_fmt")]
+    format: String,
+    data: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProbeDirReq {
+    path: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ProjectFilesQuery {
+    #[serde(default)]
+    path: String,
+    #[serde(default = "default_sort")]
+    sort: String,
+    #[serde(default)]
+    descending: bool,
+}
+
+fn default_sort() -> String {
+    "name".to_owned()
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ProjectFilePathQuery {
+    path: String,
+    #[serde(default)]
+    download: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProjectFileWriteReq {
+    path: String,
+    content: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProjectFileMkdirReq {
+    path: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProjectFileRenameReq {
+    from: String,
+    to: String,
+}
+
+pub fn project_router(engine: ProjectEngine) -> Router {
+    Router::new()
+        .route("/", get(list_hub).post(create_project))
+        .route("/probe-dir", post(probe_dir))
+        .route("/workspaces", get(list_workspaces).post(create_workspace))
+        .route("/workspaces/{id}", put(update_workspace).delete(delete_workspace))
+        .route("/groups", get(list_groups).post(create_group))
+        .route("/groups/{id}", put(update_group).delete(delete_group))
+        .route("/my-tasks", get(my_tasks))
+        .route("/calendar", get(calendar_tasks))
+        .route(
+            "/{id}",
+            get(get_snapshot)
+                .put(update_project)
+                .delete(delete_project),
+        )
+        .route("/{id}/files", get(list_project_files))
+        .route("/{id}/files/content", get(read_project_file_content))
+        .route("/{id}/files/raw", get(serve_project_file_raw))
+        .route("/{id}/files/write", post(write_project_file))
+        .route("/{id}/files/mkdir", post(mkdir_project_file))
+        .route("/{id}/files/rename", post(rename_project_file))
+        .route("/{id}/copy", post(copy_project))
+        .route("/{id}/owner/bootstrap", post(bootstrap_project_owner))
+        .route("/{id}/owner/init", post(init_project_owner))
+        .route("/{id}/owner/window", post(create_owner_window))
+        .route("/{id}/analytics", get(get_analytics))
+        .route("/{id}/activities", get(list_activities))
+        .route("/{id}/export", get(export_project))
+        .route("/{id}/import", post(import_project))
+        .route("/{id}/lists", post(create_list))
+        .route("/{id}/lists/reorder", post(reorder_lists))
+        .route("/lists/{list_id}", put(update_list).delete(delete_list))
+        .route("/{id}/tasks", post(create_task))
+        .route("/{id}/tasks/{task_id}/dispatch", post(dispatch_project_task))
+        .route("/{id}/tasks/reorder", post(reorder_tasks))
+        .route("/{id}/tasks/batch", post(batch_tasks))
+        .route(
+            "/tasks/{task_id}",
+            get(get_task_detail)
+                .put(update_task)
+                .delete(delete_task),
+        )
+        .route("/tasks/{task_id}/convert", post(convert_task))
+        .route(
+            "/tasks/{task_id}/desc-versions/{ver_id}/restore",
+            post(restore_desc_version),
+        )
+        .route("/{id}/links", post(add_link))
+        .route("/links/{link_id}", delete(delete_link))
+        .route("/tasks/{task_id}/attachments", post(add_attachment))
+        .route(
+            "/attachments/{att_id}",
+            put(update_attachment).delete(delete_attachment),
+        )
+        .route("/tasks/{task_id}/comments", post(add_comment))
+        .route(
+            "/comments/{comment_id}",
+            put(update_comment).delete(delete_comment),
+        )
+        .with_state(engine)
+}
+
+async fn list_hub(
+    State(engine): State<ProjectEngine>,
+    Query(q): Query<WorkspaceQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let hub = engine
+        .store
+        .list_hub(q.workspace_id.as_deref())
+        .map_err(bad_req)?;
+    Ok(Json(serde_json::to_value(hub).unwrap_or_else(|_| json!({}))))
+}
+
+async fn list_workspaces(State(engine): State<ProjectEngine>) -> Result<Json<Value>, ApiError> {
+    let items = engine.store.list_workspaces().map_err(bad_req)?;
+    Ok(Json(json!({ "items": items })))
+}
+
+async fn create_workspace(
+    State(engine): State<ProjectEngine>,
+    Json(req): Json<WorkspaceReq>,
+) -> Result<Json<Value>, ApiError> {
+    let ws = engine
+        .store
+        .create_workspace(&req.name, &req.description, &req.icon, &req.color)
+        .map_err(bad_req)?;
+    Ok(Json(serde_json::to_value(ws).unwrap_or_else(|_| json!({}))))
+}
+
+async fn update_workspace(
+    State(engine): State<ProjectEngine>,
+    Path(id): Path<String>,
+    Json(req): Json<PatchWorkspaceReq>,
+) -> Result<Json<Value>, ApiError> {
+    let ws = engine
+        .store
+        .update_workspace(
+            &id,
+            req.name.as_deref(),
+            req.description.as_deref(),
+            req.icon.as_deref(),
+            req.color.as_deref(),
+        )
+        .map_err(bad_req)?;
+    Ok(Json(serde_json::to_value(ws).unwrap_or_else(|_| json!({}))))
+}
+
+async fn delete_workspace(
+    State(engine): State<ProjectEngine>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    engine.store.delete_workspace(&id).map_err(bad_req)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn create_project(
+    State(engine): State<ProjectEngine>,
+    Json(req): Json<CreateProjectReq>,
+) -> Result<Json<Value>, ApiError> {
+    let ws = if req.is_template {
+        String::new()
+    } else if !req.workspace_dir.trim().is_empty() || req.init_workspace_dir {
+        ensure_project_workspace_dir(&engine, &req.workspace_dir, &req.name, true)?
+    } else {
+        String::new()
+    };
+    let skip_template_tasks = req.skip_template_tasks.unwrap_or(req.auto_create_owner);
+    let mut created = engine
+        .store
+        .create_project(CreateProjectInput {
+            name: req.name,
+            workspace_id: req.workspace_id,
+            description: req.description,
+            group_id: req.group_id,
+            workspace_dir: ws,
+            cover: req.cover,
+            from_template_id: req.from_template_id,
+            is_template: req.is_template,
+            template_category: req.template_category,
+            owner_agent_id: req.owner_agent_id.clone(),
+            skip_template_tasks,
+            meta: req.meta,
+        })
+        .map_err(bad_req)?;
+
+    let mut owner_agent_val: Option<Value> = None;
+    let mut init_session_id: Option<String> = None;
+    if !req.is_template && (req.auto_create_owner || !req.owner_agent_id.trim().is_empty()) {
+        let outcome = super::owner::provision_project_owner(
+            &engine,
+            &created,
+            super::owner::ProvisionOwnerOptions {
+                existing_owner_id: if req.owner_agent_id.trim().is_empty() {
+                    None
+                } else {
+                    Some(req.owner_agent_id)
+                },
+                owner_name: req.owner_name,
+                owner_model: req.owner_model,
+                owner_engine: req.owner_engine,
+                capability_packs: Vec::new(),
+            },
+        )
+        .await
+        .map_err(bad_req)?;
+        created = outcome.project;
+        owner_agent_val = serde_json::to_value(&outcome.owner_agent).ok();
+        if req.auto_init_owner {
+            if let Ok(sid) = super::owner::trigger_project_initialization(&engine, &created).await {
+                init_session_id = Some(sid);
+            }
+        }
+    }
+
+    let mut out = serde_json::to_value(created).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = out.as_object_mut() {
+        if let Some(agent_v) = owner_agent_val {
+            obj.insert("owner_agent".to_owned(), agent_v);
+        }
+        if let Some(sid) = init_session_id {
+            obj.insert("init_session_id".to_owned(), Value::String(sid));
+        }
+    }
+    Ok(Json(out))
+}
+
+async fn update_project(
+    State(engine): State<ProjectEngine>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateProjectReq>,
+) -> Result<Json<Value>, ApiError> {
+    let snap = engine.store.get_snapshot(&id, true).map_err(bad_req)?;
+    let next_ws = if req.init_workspace_dir || req.workspace_dir.is_some() {
+        let raw = req
+            .workspace_dir
+            .as_deref()
+            .unwrap_or(&snap.project.workspace_dir);
+        let fallback_name = req.name.as_deref().unwrap_or(&snap.project.name);
+        if raw.trim().is_empty() && !req.init_workspace_dir {
+            Some(String::new())
+        } else {
+            Some(ensure_project_workspace_dir(
+                &engine,
+                raw,
+                fallback_name,
+                req.init_workspace_dir,
+            )?)
+        }
+    } else {
+        None
+    };
+
+    let updated = engine
+        .store
+        .update_project(
+            &id,
+            UpdateProjectInput {
+                name: req.name,
+                workspace_id: req.workspace_id,
+                description: req.description,
+                group_id: req.group_id,
+                status: req.status,
+                starred: req.starred,
+                is_template: req.is_template,
+                template_category: req.template_category,
+                workspace_dir: next_ws,
+                cover: req.cover,
+                background: req.background,
+                owner_agent_id: req.owner_agent_id,
+                meta: req.meta,
+            },
+        )
+        .map_err(bad_req)?;
+    super::owner::sync_bound_owner_metadata(&engine, &updated);
+    Ok(Json(serde_json::to_value(updated).unwrap_or_else(|_| json!({}))))
+}
+
+async fn bootstrap_project_owner(
+    State(engine): State<ProjectEngine>,
+    Path(id): Path<String>,
+    Json(req): Json<BootstrapOwnerReq>,
+) -> Result<Json<Value>, ApiError> {
+    let snap = engine
+        .store
+        .get_snapshot(&id, true)
+        .map_err(|e| ApiError::new(StatusCode::NOT_FOUND, e))?;
+    let outcome = super::owner::provision_project_owner(
+        &engine,
+        &snap.project,
+        super::owner::ProvisionOwnerOptions {
+            existing_owner_id: req.existing_owner_id,
+            owner_name: req.owner_name,
+            owner_model: req.owner_model,
+            owner_engine: req.owner_engine,
+            capability_packs: req.capability_packs,
+        },
+    )
+    .await
+    .map_err(bad_req)?;
+    let init_session_id = if req.auto_init {
+        Some(
+            super::owner::trigger_project_initialization(&engine, &outcome.project)
+                .await
+                .map_err(bad_req)?,
+        )
+    } else {
+        None
+    };
+    Ok(Json(json!({
+        "project": outcome.project,
+        "owner_agent": outcome.owner_agent,
+        "created_new": outcome.created_new,
+        "init_session_id": init_session_id,
+    })))
+}
+
+async fn init_project_owner(
+    State(engine): State<ProjectEngine>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let snap = engine
+        .store
+        .get_snapshot(&id, true)
+        .map_err(|e| ApiError::new(StatusCode::NOT_FOUND, e))?;
+    let session_id = super::owner::trigger_project_initialization(&engine, &snap.project)
+        .await
+        .map_err(bad_req)?;
+    Ok(Json(json!({
+        "ok": true,
+        "project_id": snap.project.id,
+        "owner_agent_id": snap.project.owner_agent_id,
+        "session_id": session_id,
+    })))
+}
+
+async fn create_owner_window(
+    State(engine): State<ProjectEngine>,
+    Path(id): Path<String>,
+    Json(req): Json<OwnerWindowReq>,
+) -> Result<Json<Value>, ApiError> {
+    let snap = engine
+        .store
+        .get_snapshot(&id, true)
+        .map_err(|e| ApiError::new(StatusCode::NOT_FOUND, e))?;
+    let (agent_id, session_id) = super::owner::create_owner_parallel_window(
+        &engine,
+        &snap.project,
+        req.title.as_deref(),
+        req.worktree,
+        req.worktree_repo.as_deref(),
+        req.initial_prompt.as_deref(),
+    )
+    .await
+    .map_err(bad_req)?;
+    Ok(Json(json!({
+        "ok": true,
+        "project_id": snap.project.id,
+        "agent_id": agent_id,
+        "session_id": session_id,
+    })))
+}
+
+async fn dispatch_project_task(
+    State(engine): State<ProjectEngine>,
+    Path((id, task_id)): Path<(String, String)>,
+    Json(req): Json<super::owner::DispatchTaskOptions>,
+) -> Result<Json<Value>, ApiError> {
+    let outcome = super::owner::dispatch_task_to_owner_window(&engine, &id, &task_id, req)
+        .await
+        .map_err(bad_req)?;
+    Ok(Json(serde_json::to_value(outcome).unwrap_or_else(|_| json!({}))))
+}
+
+async fn delete_project(
+    State(engine): State<ProjectEngine>,
+    Path(id): Path<String>,
+    Query(q): Query<DeleteQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let snap = engine.store.get_snapshot(&id, true).ok();
+    engine.store.delete_project(&id, q.force).map_err(bad_req)?;
+
+    let mut kb_docs_removed = 0usize;
+    let mut experiences_removed = 0usize;
+    let mut memories_purged = 0usize;
+
+    if let Some(snap) = snap {
+        let slug = super::owner::derive_project_slug(&snap.project);
+        let shared_by_other_active = engine
+            .store
+            .list_active_projects()
+            .unwrap_or_default()
+            .into_iter()
+            .any(|p| p.id != snap.project.id && super::owner::derive_project_slug(&p) == slug);
+
+        if !shared_by_other_active {
+            // Always evict stale `project:<slug>` KB index so recycled/deleted projects never
+            // pollute live KB search.
+            if let Some(ref lib_store) = engine.library_store {
+                let col_id = format!("project:{slug}");
+                kb_docs_removed = lib_store.delete_collection_cascade(&col_id).unwrap_or(0);
+            }
+            // On permanent delete (`force=true`), also clean up exclusively project-bound SOPs
+            // and `domain:<slug>` memory records.
+            if q.force {
+                if let Some(ref experiences) = engine.experiences {
+                    let filter = crate::library::experiences::ExperienceFilter {
+                        project: Some(slug.clone()),
+                        status: Some("all".to_owned()),
+                        ..Default::default()
+                    };
+                    if let Ok(cards) = experiences.list(&filter) {
+                        for card in cards {
+                            if card.projects.len() == 1
+                                && card.projects[0].eq_ignore_ascii_case(&slug)
+                                && experiences.delete(&card.id).unwrap_or(false)
+                            {
+                                experiences_removed += 1;
+                            }
+                        }
+                    }
+                    let sop_dir = experiences
+                        .exp_dir()
+                        .join("_ai")
+                        .join("experiences")
+                        .join("projects")
+                        .join(&slug);
+                    if sop_dir.is_dir()
+                        && std::fs::read_dir(&sop_dir)
+                            .map(|mut rd| rd.next().is_none())
+                            .unwrap_or(false)
+                    {
+                        let _ = std::fs::remove_dir(&sop_dir);
+                    }
+                }
+                if let Some(ref rt) = engine.runtime {
+                    let scope = format!("domain:{slug}");
+                    memories_purged = rt.memory().purge_scope_records(&scope).unwrap_or(0);
+                }
+            }
+        }
+    }
+
+    Ok(Json(json!({
+        "ok": true,
+        "cleanup": {
+            "kb_docs_removed": kb_docs_removed,
+            "experiences_removed": experiences_removed,
+            "memories_purged": memories_purged,
+        }
+    })))
+}
+
+async fn copy_project(
+    State(engine): State<ProjectEngine>,
+    Path(id): Path<String>,
+    Json(req): Json<CopyProjectReq>,
+) -> Result<Json<Value>, ApiError> {
+    let ws = if let Some(ref w) = req.workspace_dir {
+        if !w.trim().is_empty() && !req.as_template {
+            Some(ensure_project_workspace_dir(&engine, w, req.name.as_deref().unwrap_or("project"), true)?)
+        } else {
+            Some(String::new())
+        }
+    } else {
+        None
+    };
+    let copied = engine
+        .store
+        .copy_project(
+            &id,
+            req.name,
+            req.description,
+            req.group_id,
+            req.workspace_id,
+            ws,
+            req.as_template,
+            req.template_category,
+        )
+        .map_err(bad_req)?;
+    Ok(Json(serde_json::to_value(copied).unwrap_or_else(|_| json!({}))))
+}
+
+async fn get_snapshot(
+    State(engine): State<ProjectEngine>,
+    Path(id): Path<String>,
+    Query(q): Query<SnapshotQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let snap = engine
+        .store
+        .get_snapshot(&id, q.include_inactive)
+        .map_err(|e| ApiError::new(StatusCode::NOT_FOUND, e))?;
+    Ok(Json(serde_json::to_value(snap).unwrap_or_else(|_| json!({}))))
+}
+
+async fn list_groups(
+    State(engine): State<ProjectEngine>,
+    Query(q): Query<WorkspaceQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let groups = engine
+        .store
+        .list_groups(q.workspace_id.as_deref())
+        .map_err(bad_req)?;
+    Ok(Json(json!({ "items": groups })))
+}
+
+async fn create_group(
+    State(engine): State<ProjectEngine>,
+    Json(req): Json<GroupReq>,
+) -> Result<Json<Value>, ApiError> {
+    let group = engine
+        .store
+        .create_group(&req.name, &req.description, &req.parent_id, &req.workspace_id)
+        .map_err(bad_req)?;
+    Ok(Json(serde_json::to_value(group).unwrap_or_else(|_| json!({}))))
+}
+
+async fn update_group(
+    State(engine): State<ProjectEngine>,
+    Path(id): Path<String>,
+    Json(req): Json<PatchGroupReq>,
+) -> Result<Json<Value>, ApiError> {
+    let group = engine
+        .store
+        .update_group(
+            &id,
+            req.name.as_deref(),
+            req.description.as_deref(),
+            req.parent_id.as_deref(),
+        )
+        .map_err(bad_req)?;
+    Ok(Json(serde_json::to_value(group).unwrap_or_else(|_| json!({}))))
+}
+
+async fn delete_group(
+    State(engine): State<ProjectEngine>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    engine.store.delete_group(&id).map_err(bad_req)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn create_list(
+    State(engine): State<ProjectEngine>,
+    Path(id): Path<String>,
+    Json(req): Json<CreateListInput>,
+) -> Result<Json<Value>, ApiError> {
+    let list = engine.store.create_list(&id, req).map_err(bad_req)?;
+    Ok(Json(serde_json::to_value(list).unwrap_or_else(|_| json!({}))))
+}
+
+async fn reorder_lists(
+    State(engine): State<ProjectEngine>,
+    Path(id): Path<String>,
+    Json(req): Json<ReorderIdsReq>,
+) -> Result<Json<Value>, ApiError> {
+    engine
+        .store
+        .reorder_lists(&id, &req.list_ids)
+        .map_err(bad_req)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn update_list(
+    State(engine): State<ProjectEngine>,
+    Path(list_id): Path<String>,
+    Json(req): Json<UpdateListInput>,
+) -> Result<Json<Value>, ApiError> {
+    let list = engine.store.update_list(&list_id, req).map_err(bad_req)?;
+    Ok(Json(serde_json::to_value(list).unwrap_or_else(|_| json!({}))))
+}
+
+async fn delete_list(
+    State(engine): State<ProjectEngine>,
+    Path(list_id): Path<String>,
+    Query(q): Query<DeleteQuery>,
+) -> Result<Json<Value>, ApiError> {
+    engine
+        .store
+        .delete_list(&list_id, q.force)
+        .map_err(bad_req)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn create_task(
+    State(engine): State<ProjectEngine>,
+    Path(id): Path<String>,
+    Json(mut req): Json<CreateTaskInput>,
+) -> Result<Json<Value>, ApiError> {
+    if let Some(issue_id) = req.from_issue_id {
+        if let Ok(Some((issue, _))) = engine.issues.get(issue_id) {
+            if req.title.trim().is_empty() {
+                req.title = issue.title;
+            }
+            if req.description.trim().is_empty() {
+                req.description = issue.detail;
+            }
+            req.linked_issue_id = Some(issue.id);
+        }
+    }
+    let task = engine.store.create_task(&id, req).map_err(bad_req)?;
+    Ok(Json(serde_json::to_value(task).unwrap_or_else(|_| json!({}))))
+}
+
+async fn reorder_tasks(
+    State(engine): State<ProjectEngine>,
+    Path(id): Path<String>,
+    Json(req): Json<ReorderIdsReq>,
+) -> Result<Json<Value>, ApiError> {
+    engine
+        .store
+        .reorder_tasks(&id, &req.target_list_id, &req.task_ids)
+        .map_err(bad_req)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn batch_tasks(
+    State(engine): State<ProjectEngine>,
+    Path(id): Path<String>,
+    Json(req): Json<BatchTasksInput>,
+) -> Result<Json<Value>, ApiError> {
+    let updated = engine.store.batch_tasks(&id, req).map_err(bad_req)?;
+    Ok(Json(json!({ "ok": true, "updated": updated })))
+}
+
+async fn get_task_detail(
+    State(engine): State<ProjectEngine>,
+    Path(task_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let detail = engine
+        .store
+        .get_task_detail(&task_id)
+        .map_err(|e| ApiError::new(StatusCode::NOT_FOUND, e))?;
+    Ok(Json(serde_json::to_value(detail).unwrap_or_else(|_| json!({}))))
+}
+
+async fn update_task(
+    State(engine): State<ProjectEngine>,
+    Path(task_id): Path<String>,
+    Json(req): Json<UpdateTaskInput>,
+) -> Result<Json<Value>, ApiError> {
+    let prev_completed = engine
+        .store
+        .get_task_detail(&task_id)
+        .map(|d| d.task.completed)
+        .unwrap_or(false);
+    let task = engine.store.update_task(&task_id, req).map_err(bad_req)?;
+    if !prev_completed && task.completed {
+        let _ = super::spawn_task_completion_distill(&engine, &task, None, None);
+    }
+    Ok(Json(serde_json::to_value(task).unwrap_or_else(|_| json!({}))))
+}
+
+async fn delete_task(
+    State(engine): State<ProjectEngine>,
+    Path(task_id): Path<String>,
+    Query(q): Query<DeleteQuery>,
+) -> Result<Json<Value>, ApiError> {
+    engine
+        .store
+        .delete_task(&task_id, q.force)
+        .map_err(bad_req)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn convert_task(
+    State(engine): State<ProjectEngine>,
+    Path(task_id): Path<String>,
+    Json(req): Json<ConvertTaskReq>,
+) -> Result<Json<Value>, ApiError> {
+    let task = engine
+        .store
+        .convert_task(&task_id, req.parent_id.as_deref())
+        .map_err(bad_req)?;
+    Ok(Json(serde_json::to_value(task).unwrap_or_else(|_| json!({}))))
+}
+
+async fn restore_desc_version(
+    State(engine): State<ProjectEngine>,
+    Path((task_id, ver_id)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let task = engine
+        .store
+        .restore_desc_version(&task_id, &ver_id)
+        .map_err(bad_req)?;
+    Ok(Json(serde_json::to_value(task).unwrap_or_else(|_| json!({}))))
+}
+
+async fn add_link(
+    State(engine): State<ProjectEngine>,
+    Path(id): Path<String>,
+    Json(req): Json<LinkReq>,
+) -> Result<Json<Value>, ApiError> {
+    let link = engine
+        .store
+        .add_link(&id, &req.source_task_id, &req.target_task_id, &req.link_type)
+        .map_err(bad_req)?;
+    Ok(Json(serde_json::to_value(link).unwrap_or_else(|_| json!({}))))
+}
+
+async fn delete_link(
+    State(engine): State<ProjectEngine>,
+    Path(link_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    engine.store.delete_link(&link_id).map_err(bad_req)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn add_attachment(
+    State(engine): State<ProjectEngine>,
+    Path(task_id): Path<String>,
+    Json(req): Json<AttachmentReq>,
+) -> Result<Json<Value>, ApiError> {
+    let att = engine
+        .store
+        .add_attachment(
+            &task_id,
+            &req.file_path,
+            &req.file_name,
+            req.file_size,
+            req.is_cover,
+        )
+        .map_err(bad_req)?;
+    Ok(Json(serde_json::to_value(att).unwrap_or_else(|_| json!({}))))
+}
+
+async fn update_attachment(
+    State(engine): State<ProjectEngine>,
+    Path(att_id): Path<String>,
+    Json(req): Json<PatchAttachmentReq>,
+) -> Result<Json<Value>, ApiError> {
+    let att = engine
+        .store
+        .update_attachment(&att_id, req.is_cover)
+        .map_err(bad_req)?;
+    Ok(Json(serde_json::to_value(att).unwrap_or_else(|_| json!({}))))
+}
+
+async fn delete_attachment(
+    State(engine): State<ProjectEngine>,
+    Path(att_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    engine.store.delete_attachment(&att_id).map_err(bad_req)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn add_comment(
+    State(engine): State<ProjectEngine>,
+    Path(task_id): Path<String>,
+    Json(req): Json<CommentReq>,
+) -> Result<Json<Value>, ApiError> {
+    let cmt = engine
+        .store
+        .add_comment(&task_id, &req.author, &req.content)
+        .map_err(bad_req)?;
+    Ok(Json(serde_json::to_value(cmt).unwrap_or_else(|_| json!({}))))
+}
+
+async fn update_comment(
+    State(engine): State<ProjectEngine>,
+    Path(comment_id): Path<String>,
+    Json(req): Json<CommentReq>,
+) -> Result<Json<Value>, ApiError> {
+    let cmt = engine
+        .store
+        .update_comment(&comment_id, &req.content)
+        .map_err(bad_req)?;
+    Ok(Json(serde_json::to_value(cmt).unwrap_or_else(|_| json!({}))))
+}
+
+async fn delete_comment(
+    State(engine): State<ProjectEngine>,
+    Path(comment_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    engine.store.delete_comment(&comment_id).map_err(bad_req)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn my_tasks(
+    State(engine): State<ProjectEngine>,
+    Query(q): Query<WorkspaceQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let res = engine
+        .store
+        .my_tasks(q.workspace_id.as_deref())
+        .map_err(bad_req)?;
+    Ok(Json(serde_json::to_value(res).unwrap_or_else(|_| json!({}))))
+}
+
+async fn calendar_tasks(
+    State(engine): State<ProjectEngine>,
+    Query(q): Query<WorkspaceQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let items = engine
+        .store
+        .calendar_tasks(q.workspace_id.as_deref())
+        .map_err(bad_req)?;
+    Ok(Json(json!({ "items": items })))
+}
+
+async fn get_analytics(
+    State(engine): State<ProjectEngine>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let res = engine.store.analytics(&id).map_err(bad_req)?;
+    Ok(Json(serde_json::to_value(res).unwrap_or_else(|_| json!({}))))
+}
+
+async fn list_activities(
+    State(engine): State<ProjectEngine>,
+    Path(id): Path<String>,
+    Query(q): Query<ActivitiesQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let items = engine.store.list_activities(&id, q.limit).map_err(bad_req)?;
+    Ok(Json(json!({ "items": items })))
+}
+
+async fn export_project(
+    State(engine): State<ProjectEngine>,
+    Path(id): Path<String>,
+    Query(q): Query<ExportQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    if q.format.eq_ignore_ascii_case("csv") {
+        let (name, csv) = engine.store.export_csv(&id).map_err(bad_req)?;
+        let fname = format!("{}.csv", sanitize_project_slug(&name));
+        let mut res = (StatusCode::OK, csv).into_response();
+        res.headers_mut().insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("text/csv; charset=utf-8"),
+        );
+        if let Ok(val) = header::HeaderValue::from_str(&format!(
+            "attachment; filename=\"{fname}\""
+        )) {
+            res.headers_mut().insert(header::CONTENT_DISPOSITION, val);
+        }
+        Ok(res)
+    } else {
+        let snap = engine.store.get_snapshot(&id, false).map_err(bad_req)?;
+        let body = serde_json::to_string_pretty(&snap).unwrap_or_else(|_| "{}".into());
+        let fname = format!("{}.json", sanitize_project_slug(&snap.project.name));
+        let mut res = (StatusCode::OK, body).into_response();
+        res.headers_mut().insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("application/json; charset=utf-8"),
+        );
+        if let Ok(val) = header::HeaderValue::from_str(&format!(
+            "attachment; filename=\"{fname}\""
+        )) {
+            res.headers_mut().insert(header::CONTENT_DISPOSITION, val);
+        }
+        Ok(res)
+    }
+}
+
+async fn import_project(
+    State(engine): State<ProjectEngine>,
+    Path(id): Path<String>,
+    Json(req): Json<ImportReq>,
+) -> Result<Json<Value>, ApiError> {
+    let result = engine
+        .store
+        .import_tasks(&id, &req.format, &req.data)
+        .map_err(bad_req)?;
+    Ok(Json(serde_json::to_value(result).unwrap_or_else(|_| json!({}))))
+}
+
+fn is_doc_ext(p: &FsPath) -> bool {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "md" | "markdown" | "txt"))
+}
+
+fn read_git_branch(root: &FsPath) -> (bool, String) {
+    let git_dir = root.join(".git");
+    if !git_dir.exists() {
+        return (false, String::new());
+    }
+    let head_file = if git_dir.is_dir() {
+        git_dir.join("HEAD")
+    } else {
+        return (true, String::new());
+    };
+    let Ok(head) = std::fs::read_to_string(head_file) else {
+        return (true, String::new());
+    };
+    let trimmed = head.trim();
+    if let Some(branch) = trimmed.strip_prefix("ref: refs/heads/") {
+        (true, branch.trim().to_owned())
+    } else {
+        (true, trimmed.chars().take(8).collect())
+    }
+}
+
+async fn probe_dir(Json(req): Json<ProbeDirReq>) -> Result<Json<Value>, ApiError> {
+    let raw = req.path.trim();
+    if raw.is_empty() {
+        return Err(bad_req("请输入目录路径"));
+    }
+    let expanded = expand_local_path(raw);
+    if !expanded.exists() || !expanded.is_dir() {
+        return Err(bad_req(format!(
+            "目录不存在或不是有效文件夹：{}",
+            expanded.display()
+        )));
+    }
+    let canon = std::fs::canonicalize(&expanded).unwrap_or(expanded);
+    let suggested_name = canon
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("project")
+        .to_owned();
+    let (is_git, git_branch) = read_git_branch(&canon);
+
+    let mut subdirs: Vec<String> = Vec::new();
+    let mut doc_count = 0usize;
+    if let Ok(rd) = std::fs::read_dir(&canon) {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.')
+                || matches!(name.as_str(), "node_modules" | "target" | "__pycache__" | "dist")
+            {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                subdirs.push(name);
+            } else if meta.is_file() && is_doc_ext(&entry.path()) {
+                doc_count += 1;
+            }
+        }
+    }
+    subdirs.sort_by_key(|a| a.to_lowercase());
+    subdirs.truncate(16);
+
+    let docs_candidate = canon.join("docs");
+    let docs_dir = if docs_candidate.is_dir() {
+        if let Ok(rd) = std::fs::read_dir(&docs_candidate) {
+            for entry in rd.flatten().take(200) {
+                if entry.path().is_file() && is_doc_ext(&entry.path()) {
+                    doc_count += 1;
+                }
+            }
+        }
+        docs_candidate.to_string_lossy().replace('\\', "/")
+    } else {
+        canon.to_string_lossy().replace('\\', "/")
+    };
+
+    let mut desc_parts: Vec<String> = Vec::new();
+    if is_git {
+        desc_parts.push(if git_branch.is_empty() {
+            "本机 Git 仓库".to_owned()
+        } else {
+            format!("本机 Git 仓库 ({git_branch})")
+        });
+    } else {
+        desc_parts.push("本机目录项目".to_owned());
+    }
+    if !subdirs.is_empty() {
+        let preview: Vec<&str> = subdirs.iter().take(6).map(String::as_str).collect();
+        desc_parts.push(format!("模块：{}", preview.join(" / ")));
+    }
+    if doc_count > 0 {
+        desc_parts.push(format!("含 {doc_count} 篇文档"));
+    }
+
+    Ok(Json(json!({
+        "path": canon.to_string_lossy().replace('\\', "/"),
+        "suggested_name": suggested_name,
+        "is_git": is_git,
+        "git_branch": git_branch,
+        "subdirs": subdirs,
+        "docs_dir": docs_dir,
+        "doc_count": doc_count,
+        "suggested_description": desc_parts.join(" · "),
+    })))
+}
+
+async fn list_project_files(
+    State(engine): State<ProjectEngine>,
+    Path(id): Path<String>,
+    Query(q): Query<ProjectFilesQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let (root, is_external) = resolve_project_root(&engine, &id)?;
+    let (dir_path, rel_dir) = resolve_jailed_path(&root, &q.path)?;
+    if !dir_path.exists() {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "目录不存在"));
+    }
+    if !dir_path.is_dir() {
+        return Err(bad_req("目标不是目录"));
+    }
+
+    let mut rows: Vec<(String, String, bool, u64, String, u128, String)> = Vec::new();
+    let rd = std::fs::read_dir(&dir_path)
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if matches!(name.as_str(), ".git" | ".trash") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let is_dir = meta.is_dir();
+        let child_rel = if rel_dir.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel_dir}/{name}")
+        };
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let modified = meta
+            .modified()
+            .ok()
+            .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339())
+            .unwrap_or_default();
+        let size = if is_dir { 0 } else { meta.len() };
+        let rev = file_revision(&meta);
+        rows.push((name, child_rel, is_dir, size, modified, mtime_ns, rev));
+    }
+
+    let sort_key = q.sort.trim().to_ascii_lowercase();
+    let desc = q.descending;
+    rows.sort_by(|a, b| {
+        let dir_ord = b.2.cmp(&a.2);
+        if dir_ord != std::cmp::Ordering::Equal {
+            return dir_ord;
+        }
+        let cmp = match sort_key.as_str() {
+            "size" => a.3.cmp(&b.3),
+            "modified" | "mtime" => a.5.cmp(&b.5),
+            "kind" | "ext" => {
+                let ext_a = FsPath::new(&a.0).extension().and_then(|e| e.to_str()).unwrap_or("");
+                let ext_b = FsPath::new(&b.0).extension().and_then(|e| e.to_str()).unwrap_or("");
+                ext_a.to_lowercase().cmp(&ext_b.to_lowercase()).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+            }
+            _ => a.0.to_lowercase().cmp(&b.0.to_lowercase()),
+        };
+        if desc { cmp.reverse() } else { cmp }
+    });
+
+    let items: Vec<Value> = rows
+        .into_iter()
+        .map(|(name, rel, is_dir, size, modified_at, _, revision)| {
+            json!({
+                "name": name,
+                "path": rel,
+                "kind": if is_dir { "directory" } else { "file" },
+                "size": size,
+                "modified_at": modified_at,
+                "revision": revision,
+                "starred": false,
+                "tags": [],
+                "locked_by": null,
+            })
+        })
+        .collect();
+
+    Ok(Json(json!({
+        "root_path": root.to_string_lossy().replace('\\', "/"),
+        "path": rel_dir,
+        "is_external": is_external,
+        "items": items,
+    })))
+}
+
+async fn read_project_file_content(
+    State(engine): State<ProjectEngine>,
+    Path(id): Path<String>,
+    Query(q): Query<ProjectFilePathQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let (root, _) = resolve_project_root(&engine, &id)?;
+    let (file_path, rel_path) = resolve_jailed_path(&root, &q.path)?;
+    if !file_path.exists() || !file_path.is_file() {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "文件不存在"));
+    }
+    let meta = std::fs::metadata(&file_path)
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let name = file_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_owned();
+    let mime = mime_guess::from_path(&file_path)
+        .first_or_octet_stream()
+        .essence_str()
+        .to_owned();
+    let size = meta.len();
+    if size > 2 * 1024 * 1024 {
+        return Ok(Json(json!({
+            "path": rel_path,
+            "name": name,
+            "size": size,
+            "mime": mime,
+            "is_binary": false,
+            "too_large": true,
+            "content": "",
+        })));
+    }
+    let bytes = std::fs::read(&file_path)
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if bytes.contains(&0) {
+        return Ok(Json(json!({
+            "path": rel_path,
+            "name": name,
+            "size": size,
+            "mime": mime,
+            "is_binary": true,
+            "too_large": false,
+            "content": "",
+        })));
+    }
+    let content = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(_) => {
+            return Ok(Json(json!({
+                "path": rel_path,
+                "name": name,
+                "size": size,
+                "mime": mime,
+                "is_binary": true,
+                "too_large": false,
+                "content": "",
+            })));
+        }
+    };
+    Ok(Json(json!({
+        "path": rel_path,
+        "name": name,
+        "size": size,
+        "mime": mime,
+        "is_binary": false,
+        "too_large": false,
+        "content": content,
+    })))
+}
+
+async fn serve_project_file_raw(
+    State(engine): State<ProjectEngine>,
+    Path(id): Path<String>,
+    Query(q): Query<ProjectFilePathQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let (root, _) = resolve_project_root(&engine, &id)?;
+    let (file_path, _) = resolve_jailed_path(&root, &q.path)?;
+    if !file_path.exists() || !file_path.is_file() {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "文件不存在"));
+    }
+    let bytes = tokio::fs::read(&file_path)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mime = mime_guess::from_path(&file_path)
+        .first_or_octet_stream()
+        .essence_str()
+        .to_owned();
+    let filename = file_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file")
+        .replace('"', "_");
+    let disposition = if q.download {
+        format!("attachment; filename=\"{filename}\"")
+    } else {
+        format!("inline; filename=\"{filename}\"")
+    };
+    let mut res = (StatusCode::OK, Body::from(bytes)).into_response();
+    if let Ok(ct) = header::HeaderValue::from_str(&mime) {
+        res.headers_mut().insert(header::CONTENT_TYPE, ct);
+    }
+    if let Ok(cd) = header::HeaderValue::from_str(&disposition) {
+        res.headers_mut().insert(header::CONTENT_DISPOSITION, cd);
+    }
+    Ok(res)
+}
+
+async fn write_project_file(
+    State(engine): State<ProjectEngine>,
+    Path(id): Path<String>,
+    Json(req): Json<ProjectFileWriteReq>,
+) -> Result<Json<Value>, ApiError> {
+    let (root, _) = resolve_project_root(&engine, &id)?;
+    let (file_path, rel_path) = resolve_jailed_path(&root, &req.path)?;
+    if rel_path.is_empty() {
+        return Err(bad_req("文件名不能为空"));
+    }
+    if let Some(parent) = file_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    }
+    std::fs::write(&file_path, req.content.as_bytes())
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "ok": true, "path": rel_path })))
+}
+
+async fn mkdir_project_file(
+    State(engine): State<ProjectEngine>,
+    Path(id): Path<String>,
+    Json(req): Json<ProjectFileMkdirReq>,
+) -> Result<Json<Value>, ApiError> {
+    let (root, _) = resolve_project_root(&engine, &id)?;
+    let (dir_path, rel_path) = resolve_jailed_path(&root, &req.path)?;
+    if rel_path.is_empty() {
+        return Err(bad_req("文件夹名不能为空"));
+    }
+    std::fs::create_dir_all(&dir_path)
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "ok": true, "path": rel_path })))
+}
+
+async fn rename_project_file(
+    State(engine): State<ProjectEngine>,
+    Path(id): Path<String>,
+    Json(req): Json<ProjectFileRenameReq>,
+) -> Result<Json<Value>, ApiError> {
+    let (root, _) = resolve_project_root(&engine, &id)?;
+    let (src_path, src_rel) = resolve_jailed_path(&root, &req.from)?;
+    let (dst_path, dst_rel) = resolve_jailed_path(&root, &req.to)?;
+    if !src_path.exists() {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "源文件不存在"));
+    }
+    if let Some(parent) = dst_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    }
+    std::fs::rename(&src_path, &dst_path)
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "ok": true, "from": src_rel, "to": dst_rel })))
+}

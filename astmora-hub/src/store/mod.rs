@@ -1,0 +1,444 @@
+pub mod sqlite;
+mod sqlite_groups;
+
+use astmora_mesh::proto::{
+    AddGroupAgentRequest, CreateGroupRequest, CreateGroupTaskRequest, DeviceCapabilitiesDto,
+    GroupAgentView, GroupCatchupResponse, GroupEventView, GroupMemberView, GroupSummaryView,
+    GroupTaskView, GroupView, JoinRequestView, PairInviteMode, PostGroupEventRequest,
+    PostGroupSummaryRequest, ReviewGroupTaskRequest, ReviewJoinRequestBody,
+    SubmitGroupTaskResultRequest, UpdateGroupMemberBody, UpdateGroupRequest,
+};
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
+    #[error("forbidden: {0}")]
+    Forbidden(String),
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+    #[error("storage error: {0}")]
+    Storage(String),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AccountRecord {
+    pub id: String,
+    pub handle: String,
+    pub password_hash: String,
+    pub auth_kind: String,
+    pub created_at: DateTime<Utc>,
+    pub disabled_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DeviceRecord {
+    pub node_id: String,
+    pub account_id: String,
+    pub name: String,
+    pub legacy_device_id: Option<String>,
+    pub machine_id: Option<String>,
+    pub os: String,
+    pub arch: String,
+    pub app_version: String,
+    pub capabilities: DeviceCapabilitiesDto,
+    pub revoked_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub last_seen_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DeviceEndpointRecord {
+    pub node_id: String,
+    pub relay_url: String,
+    pub direct_addrs: Vec<std::net::SocketAddr>,
+    pub updated_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UpsertDeviceInput {
+    pub node_id: String,
+    pub account_id: String,
+    pub name: String,
+    pub legacy_device_id: Option<String>,
+    pub machine_id: Option<String>,
+    pub os: String,
+    pub arch: String,
+    pub app_version: String,
+    pub capabilities: DeviceCapabilitiesDto,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EnrollDeviceInput {
+    pub node_id: String,
+    pub name: String,
+    pub legacy_device_id: Option<String>,
+    pub machine_id: Option<String>,
+    pub os: String,
+    pub arch: String,
+    pub app_version: String,
+    pub capabilities: DeviceCapabilitiesDto,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PeerGrantRecord {
+    pub id: String,
+    pub owner_node_id: String,
+    pub owner_account_id: String,
+    pub peer_node_id: String,
+    pub peer_account_id: String,
+    pub scopes: Vec<String>,
+    pub mode: PairInviteMode,
+    pub created_at: DateTime<Utc>,
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NodeWithStatus {
+    pub device: DeviceRecord,
+    pub online: bool,
+}
+
+#[async_trait]
+pub trait HubStore: Send + Sync {
+    async fn create_account(
+        &self,
+        id: &str,
+        handle: &str,
+        password_hash: &str,
+    ) -> Result<AccountRecord, StoreError>;
+
+    async fn get_account_by_handle(&self, handle: &str) -> Result<Option<AccountRecord>, StoreError>;
+
+    async fn create_session(
+        &self,
+        token_hash: &str,
+        account_id: &str,
+        expires_at: DateTime<Utc>,
+    ) -> Result<(), StoreError>;
+
+    async fn get_account_by_session(
+        &self,
+        token_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<AccountRecord>, StoreError>;
+
+    async fn delete_session(&self, token_hash: &str) -> Result<(), StoreError>;
+
+    async fn upsert_device(&self, input: UpsertDeviceInput) -> Result<DeviceRecord, StoreError>;
+
+    async fn enroll_anonymous_device(
+        &self,
+        input: EnrollDeviceInput,
+    ) -> Result<DeviceRecord, StoreError>;
+
+    async fn get_device(&self, node_id: &str) -> Result<Option<DeviceRecord>, StoreError>;
+
+    async fn is_device_active(&self, node_id: &str) -> Result<bool, StoreError>;
+
+    async fn list_account_nodes(
+        &self,
+        account_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<NodeWithStatus>, StoreError>;
+
+    async fn update_device_metadata(
+        &self,
+        node_id: &str,
+        name: Option<String>,
+        capabilities: Option<DeviceCapabilitiesDto>,
+    ) -> Result<DeviceRecord, StoreError>;
+
+    async fn revoke_device(
+        &self,
+        node_id: &str,
+        actor_node_id: Option<&str>,
+    ) -> Result<DateTime<Utc>, StoreError>;
+
+    async fn upsert_device_endpoint(
+        &self,
+        node_id: &str,
+        relay_url: &str,
+        direct_addrs: &[std::net::SocketAddr],
+        capabilities: Option<&DeviceCapabilitiesDto>,
+        expires_at: DateTime<Utc>,
+    ) -> Result<DeviceEndpointRecord, StoreError>;
+
+    async fn get_device_endpoint(
+        &self,
+        node_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<DeviceEndpointRecord>, StoreError>;
+
+    async fn create_pair_invite(
+        &self,
+        code_hash: &str,
+        issuer_node_id: &str,
+        issuer_account_id: &str,
+        scopes: &[String],
+        mode: PairInviteMode,
+        expires_at: DateTime<Utc>,
+    ) -> Result<(), StoreError>;
+
+    async fn redeem_pair_invite(
+        &self,
+        code_hash: &str,
+        redeemer_node_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<PeerGrantRecord, StoreError>;
+
+    async fn list_grants_for_node(&self, node_id: &str) -> Result<Vec<PeerGrantRecord>, StoreError>;
+
+    async fn has_active_grant(
+        &self,
+        node_a: &str,
+        node_b: &str,
+    ) -> Result<bool, StoreError>;
+
+    async fn revoke_grant(
+        &self,
+        grant_id: &str,
+        actor_node_id: &str,
+        actor_account_id: &str,
+    ) -> Result<(), StoreError>;
+
+    async fn write_audit_log(
+        &self,
+        actor_node_id: Option<&str>,
+        action: &str,
+        target: &str,
+        detail: serde_json::Value,
+    ) -> Result<(), StoreError>;
+
+    // ------------------------------------------------------------------------
+    // Phase 2: Agent Collaboration Groups
+    // ------------------------------------------------------------------------
+
+    async fn shares_active_group(&self, node_a: &str, node_b: &str) -> Result<bool, StoreError>;
+
+    async fn list_group_peer_nodes(
+        &self,
+        node_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<NodeWithStatus>, StoreError>;
+
+    async fn list_active_group_member_ids(&self, group_id: &str) -> Result<Vec<String>, StoreError>;
+
+    async fn create_group(
+        &self,
+        owner: &DeviceRecord,
+        req: &CreateGroupRequest,
+    ) -> Result<GroupView, StoreError>;
+
+    async fn list_groups(
+        &self,
+        requester_node_id: &str,
+        public_only: bool,
+    ) -> Result<Vec<GroupView>, StoreError>;
+
+    async fn get_group(&self, group_id: &str) -> Result<Option<GroupView>, StoreError>;
+
+    async fn update_group(
+        &self,
+        group_id: &str,
+        actor_node_id: &str,
+        req: &UpdateGroupRequest,
+        now: DateTime<Utc>,
+    ) -> Result<GroupView, StoreError>;
+
+    /// Marks or unmarks a public no-approval group as a platform default group.
+    /// When enabled, all currently active non-opted-out devices are automatically enrolled.
+    async fn set_group_default(
+        &self,
+        group_id: &str,
+        is_default: bool,
+        now: DateTime<Utc>,
+    ) -> Result<GroupView, StoreError>;
+
+    /// Deletes the group and all associated records (owner only).
+    /// Returns `(deleted_blob_keys_with_backends, former_member_node_ids)`.
+    async fn delete_group(
+        &self,
+        group_id: &str,
+        actor_node_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(Vec<(String, String)>, Vec<String>), StoreError>;
+
+    async fn get_group_member(
+        &self,
+        group_id: &str,
+        node_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<GroupMemberView>, StoreError>;
+
+    async fn list_group_members(
+        &self,
+        group_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<GroupMemberView>, StoreError>;
+
+    async fn update_group_member(
+        &self,
+        group_id: &str,
+        target_node_id: &str,
+        actor_node_id: &str,
+        body: &UpdateGroupMemberBody,
+        now: DateTime<Utc>,
+    ) -> Result<GroupMemberView, StoreError>;
+
+    async fn remove_group_member(
+        &self,
+        group_id: &str,
+        target_node_id: &str,
+        actor_node_id: &str,
+    ) -> Result<(), StoreError>;
+
+    async fn list_group_agents(
+        &self,
+        group_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<GroupAgentView>, StoreError>;
+
+    async fn add_group_agent(
+        &self,
+        group_id: &str,
+        host: &DeviceRecord,
+        req: &AddGroupAgentRequest,
+        now: DateTime<Utc>,
+    ) -> Result<GroupAgentView, StoreError>;
+
+    async fn remove_group_agent(
+        &self,
+        group_id: &str,
+        target_node_id: &str,
+        agent_id: &str,
+        actor_node_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError>;
+
+    async fn insert_group_file(
+        &self,
+        group_id: &str,
+        uploader: &DeviceRecord,
+        file_id: &str,
+        file_name: &str,
+        mime_type: &str,
+        size_bytes: u64,
+        sha256: &str,
+        meta: &serde_json::Value,
+        storage_backend: &str,
+        storage_key: &str,
+        message_seq: Option<i64>,
+        now: DateTime<Utc>,
+    ) -> Result<astmora_mesh::proto::GroupFileView, StoreError>;
+
+    async fn list_group_files(
+        &self,
+        group_id: &str,
+        limit: u32,
+    ) -> Result<Vec<astmora_mesh::proto::GroupFileView>, StoreError>;
+
+    async fn get_group_file(
+        &self,
+        group_id: &str,
+        file_id: &str,
+    ) -> Result<Option<(astmora_mesh::proto::GroupFileView, String)>, StoreError>;
+
+    async fn delete_group_file(
+        &self,
+        group_id: &str,
+        file_id: &str,
+        actor_node_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(astmora_mesh::proto::GroupFileView, String), StoreError>;
+
+    async fn create_join_request(
+        &self,
+        group_id: &str,
+        requester: &DeviceRecord,
+        message: &str,
+    ) -> Result<JoinRequestView, StoreError>;
+
+    async fn list_join_requests(&self, group_id: &str) -> Result<Vec<JoinRequestView>, StoreError>;
+
+    async fn review_join_request(
+        &self,
+        group_id: &str,
+        request_id: &str,
+        reviewer_node_id: &str,
+        body: &ReviewJoinRequestBody,
+    ) -> Result<JoinRequestView, StoreError>;
+
+    async fn append_group_event(
+        &self,
+        group_id: &str,
+        sender: &DeviceRecord,
+        req: &PostGroupEventRequest,
+    ) -> Result<GroupEventView, StoreError>;
+
+    async fn pull_group_catchup(
+        &self,
+        group_id: &str,
+        requester_node_id: &str,
+        after_seq: i64,
+        limit: u32,
+        now: DateTime<Utc>,
+    ) -> Result<GroupCatchupResponse, StoreError>;
+
+    async fn write_group_summary(
+        &self,
+        group_id: &str,
+        author: &DeviceRecord,
+        req: &PostGroupSummaryRequest,
+    ) -> Result<GroupSummaryView, StoreError>;
+
+    async fn reclaim_expired_tasks(
+        &self,
+        group_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<GroupTaskView>, StoreError>;
+
+    async fn list_group_tasks(
+        &self,
+        group_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<GroupTaskView>, StoreError>;
+
+    async fn create_group_task(
+        &self,
+        group_id: &str,
+        creator: &DeviceRecord,
+        req: &CreateGroupTaskRequest,
+    ) -> Result<(GroupTaskView, GroupEventView), StoreError>;
+
+    async fn claim_group_task(
+        &self,
+        group_id: &str,
+        task_id: &str,
+        claimer: &DeviceRecord,
+        lease_secs: Option<i64>,
+    ) -> Result<(GroupTaskView, GroupEventView), StoreError>;
+
+    async fn submit_group_task(
+        &self,
+        group_id: &str,
+        task_id: &str,
+        submitter: &DeviceRecord,
+        req: &SubmitGroupTaskResultRequest,
+    ) -> Result<(GroupTaskView, GroupEventView), StoreError>;
+
+    async fn review_group_task(
+        &self,
+        group_id: &str,
+        task_id: &str,
+        reviewer: &DeviceRecord,
+        req: &ReviewGroupTaskRequest,
+    ) -> Result<(GroupTaskView, GroupEventView), StoreError>;
+}

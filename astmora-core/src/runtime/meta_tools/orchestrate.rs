@@ -1,0 +1,595 @@
+use chrono::Utc;
+use serde_json::{json, Value};
+use tokio::sync::{mpsc, watch};
+use uuid::Uuid;
+
+use crate::domain::{
+    AgentConfig, DagNodeStatus, DomainError, HotSession, SessionEngine, SessionKind, SessionStatus,
+    HUB_AGENT_ID, MAIN_SESSION_ID,
+};
+
+use super::str_arg;
+use crate::runtime::{
+    board_ops::compact_one_line,
+    engine::{CollabTrace, Runtime, MAX_COLLAB_HOPS},
+    events::RuntimeEvent,
+    fork::PendingForkCallback,
+    tools::ToolExecutionOutput,
+};
+
+impl Runtime {
+    /// Meta-Tool 4: `hub_orchestrate`
+    /// Star-routing delegation to derived specialist agents (sync or detached async with callback)
+    /// plus task-scoped temporary direct collaboration links between derived agents.
+    pub(in crate::runtime) async fn exec_hub_orchestrate(
+        &self,
+        hub: &AgentConfig,
+        args: &Value,
+        events: Option<&mpsc::UnboundedSender<RuntimeEvent>>,
+        cancel_rx: &mut watch::Receiver<bool>,
+        collab_trace: &CollabTrace,
+    ) -> ToolExecutionOutput {
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+
+        match action.as_str() {
+            "delegate" => {
+                let Some(target_id) =
+                    str_arg(args, "target_agent_id").or_else(|| str_arg(args, "agent_id"))
+                else {
+                    return ToolExecutionOutput::err("missing required parameter: target_agent_id");
+                };
+                if target_id == HUB_AGENT_ID {
+                    return ToolExecutionOutput::err(
+                        "cannot delegate to intelligence-hub itself; use `session_open` for self-forking",
+                    );
+                }
+                let target_agent = match self.agents.get(target_id) {
+                    Ok(a) => a,
+                    Err(e) => return ToolExecutionOutput::err(e.to_string()),
+                };
+                let Some(task_text) = str_arg(args, "task").or_else(|| str_arg(args, "message"))
+                else {
+                    return ToolExecutionOutput::err("missing required parameter: task");
+                };
+                let session_mode = str_arg(args, "session_mode")
+                    .unwrap_or("main")
+                    .to_ascii_lowercase();
+                if !matches!(session_mode.as_str(), "main" | "isolated") {
+                    return ToolExecutionOutput::err(format!(
+                        "invalid session_mode '{session_mode}' (expected 'main' or 'isolated')"
+                    ));
+                }
+                let background = args
+                    .get("background")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let task_id = str_arg(args, "task_id")
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| {
+                        format!("del_{}", &Uuid::new_v4().simple().to_string()[..10])
+                    });
+                let capability = str_arg(args, "capability").map(ToOwned::to_owned);
+                let model_override = str_arg(args, "model").map(ToOwned::to_owned);
+                let dag_id = str_arg(args, "dag_id").map(ToOwned::to_owned);
+                let dag_node_id = str_arg(args, "dag_node_id").map(ToOwned::to_owned);
+
+                if collab_trace.hops >= MAX_COLLAB_HOPS {
+                    return ToolExecutionOutput::err(format!(
+                        "cross-agent hop limit reached ({} >= max {} hops; chain: {} -> {}); conclude and return your result directly instead of delegating further",
+                        collab_trace.hops,
+                        MAX_COLLAB_HOPS,
+                        collab_trace.chain_display(),
+                        hub.id
+                    ));
+                }
+                if !background && collab_trace.contains(&target_agent.id) {
+                    return ToolExecutionOutput::err(format!(
+                        "sync cycle detected: '{}' is already waiting in the current collaboration chain ({} -> {}); reply directly to it instead of synchronously delegating back, or set `background: true` for an async follow-up",
+                        target_agent.id,
+                        collab_trace.chain_display(),
+                        hub.id
+                    ));
+                }
+                let next_trace = collab_trace.next_hop(&hub.id);
+
+                let delegated_prompt = format!(
+                    "[Delegated by {} · task_id={}]\n{}",
+                    hub.id, task_id, task_text
+                );
+
+                let _ = self.archive.record_event(
+                    &hub.id,
+                    MAIN_SESSION_ID,
+                    "hub_delegated",
+                    &json!({
+                        "task_id": task_id,
+                        "target_agent_id": target_agent.id,
+                        "session_mode": session_mode,
+                        "background": background,
+                        "task": task_text,
+                    }),
+                );
+                self.publish_event(
+                    &hub.id,
+                    &events.cloned(),
+                    RuntimeEvent::HubDelegated {
+                        task_id: task_id.clone(),
+                        target_agent_id: target_agent.id.clone(),
+                        session_mode: session_mode.clone(),
+                        background,
+                        task: task_text.to_owned(),
+                    },
+                );
+
+                // Bind linked DAG node to the specialist execution window if specified.
+                if let (Some(did), Some(nid)) = (dag_id.as_deref(), dag_node_id.as_deref()) {
+                    let initial_window = if session_mode == "main" {
+                        MAIN_SESSION_ID
+                    } else {
+                        "isolated"
+                    };
+                    let _ = self.start_dag_node(did, nid, &target_agent.id, initial_window, events);
+                }
+
+                if background {
+                    let runtime = self.clone();
+                    let hub_id = hub.id.clone();
+                    let target_id_owned = target_agent.id.clone();
+                    let task_id_owned = task_id.clone();
+                    let task_summary_goal = task_text.to_owned();
+                    let mode_owned = session_mode.clone();
+                    let capability_owned = capability.clone();
+                    let dag_id_owned = dag_id.clone();
+                    let dag_node_id_owned = dag_node_id.clone();
+
+                    let bg_guard = self.begin_background_job();
+                    tokio::spawn(async move {
+                        let _bg_guard = bg_guard;
+                        let res = runtime
+                            .run_delegated_turn(
+                                target_agent,
+                                &mode_owned,
+                                &delegated_prompt,
+                                capability_owned.as_deref(),
+                                model_override.as_deref(),
+                                None,
+                                next_trace,
+                                dag_id_owned.as_deref(),
+                                dag_node_id_owned.as_deref(),
+                            )
+                            .await;
+                        let (ok, deliverable) = match res {
+                            Ok((sid, content)) => (true, (sid, content)),
+                            Err(err) => (false, (mode_owned.clone(), err.to_string())),
+                        };
+                        if let (Some(did), Some(nid)) =
+                            (dag_id_owned.as_deref(), dag_node_id_owned.as_deref())
+                        {
+                            let _ = runtime.finish_dag_node(
+                                did,
+                                nid,
+                                if ok {
+                                    DagNodeStatus::Completed
+                                } else {
+                                    DagNodeStatus::Failed
+                                },
+                                Some(&compact_one_line(&deliverable.1, 240)),
+                                None,
+                            );
+                        }
+                        runtime.publish_event(
+                            &hub_id,
+                            &None,
+                            RuntimeEvent::HubDelegationFinished {
+                                task_id: task_id_owned.clone(),
+                                target_agent_id: target_id_owned.clone(),
+                                session_id: deliverable.0.clone(),
+                                ok,
+                                deliverable: deliverable.1.clone(),
+                            },
+                        );
+                        // Route completion through the shared coalescing callback queue so multiple
+                        // specialists finishing concurrently merge cleanly into one hub wakeup
+                        // without ever interrupting an active user chat turn.
+                        runtime.enqueue_parent_callback(
+                            &hub_id,
+                            MAIN_SESSION_ID,
+                            PendingForkCallback {
+                                session_id: task_id_owned,
+                                engine: mode_owned,
+                                capability: capability_owned,
+                                from_agent_id: Some(target_id_owned),
+                                goal: task_summary_goal,
+                                ok,
+                                summary: deliverable.1,
+                                finished_at: Utc::now(),
+                            },
+                        );
+                    });
+
+                    return ToolExecutionOutput::ok_json(json!({
+                        "ok": true,
+                        "status": "running",
+                        "task_id": task_id,
+                        "target_agent_id": target_id,
+                        "session_mode": session_mode,
+                        "dag_id": dag_id,
+                        "dag_node_id": dag_node_id,
+                        "background": true,
+                        "message": "Delegated asynchronously; the specialist's deliverable will flow back to intelligence-hub automatically upon completion.",
+                    }));
+                }
+
+                match self
+                    .run_delegated_turn(
+                        target_agent,
+                        &session_mode,
+                        &delegated_prompt,
+                        capability.as_deref(),
+                        model_override.as_deref(),
+                        Some(cancel_rx),
+                        next_trace,
+                        dag_id.as_deref(),
+                        dag_node_id.as_deref(),
+                    )
+                    .await
+                {
+                    Ok((session_id, deliverable)) => {
+                        if let (Some(did), Some(nid)) = (dag_id.as_deref(), dag_node_id.as_deref())
+                        {
+                            let _ = self.finish_dag_node(
+                                did,
+                                nid,
+                                DagNodeStatus::Completed,
+                                Some(&compact_one_line(&deliverable, 240)),
+                                events,
+                            );
+                        }
+                        self.publish_event(
+                            &hub.id,
+                            &events.cloned(),
+                            RuntimeEvent::HubDelegationFinished {
+                                task_id: task_id.clone(),
+                                target_agent_id: target_id.to_owned(),
+                                session_id: session_id.clone(),
+                                ok: true,
+                                deliverable: deliverable.clone(),
+                            },
+                        );
+                        ToolExecutionOutput::ok_json(json!({
+                            "ok": true,
+                            "task_id": task_id,
+                            "target_agent_id": target_id,
+                            "session_id": session_id,
+                            "dag_id": dag_id,
+                            "dag_node_id": dag_node_id,
+                            "background": false,
+                            "deliverable": deliverable,
+                        }))
+                    }
+                    Err(e) => {
+                        if let (Some(did), Some(nid)) = (dag_id.as_deref(), dag_node_id.as_deref())
+                        {
+                            let _ = self.finish_dag_node(
+                                did,
+                                nid,
+                                DagNodeStatus::Failed,
+                                Some(&compact_one_line(&e.to_string(), 240)),
+                                events,
+                            );
+                        }
+                        self.publish_event(
+                            &hub.id,
+                            &events.cloned(),
+                            RuntimeEvent::HubDelegationFinished {
+                                task_id: task_id.clone(),
+                                target_agent_id: target_id.to_owned(),
+                                session_id: session_mode,
+                                ok: false,
+                                deliverable: e.to_string(),
+                            },
+                        );
+                        ToolExecutionOutput::err(format!("delegation to {target_id} failed: {e}"))
+                    }
+                }
+            }
+            "open_direct_link" => {
+                let Some(agent_a) = str_arg(args, "agent_a") else {
+                    return ToolExecutionOutput::err("missing required parameter: agent_a");
+                };
+                let Some(agent_b) = str_arg(args, "agent_b") else {
+                    return ToolExecutionOutput::err("missing required parameter: agent_b");
+                };
+                if let Err(e) = self.agents.get(agent_a) {
+                    return ToolExecutionOutput::err(e.to_string());
+                }
+                if let Err(e) = self.agents.get(agent_b) {
+                    return ToolExecutionOutput::err(e.to_string());
+                }
+                let task_id = str_arg(args, "task_id")
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| {
+                        format!("task_{}", &Uuid::new_v4().simple().to_string()[..10])
+                    });
+                let reason = str_arg(args, "reason").unwrap_or("");
+                let ttl_minutes = args.get("ttl_minutes").and_then(Value::as_u64);
+
+                match self
+                    .collab
+                    .open_link(agent_a, agent_b, &task_id, reason, ttl_minutes, &hub.id)
+                {
+                    Ok((link, created)) => {
+                        let _ = self.archive.record_event(
+                            &hub.id,
+                            MAIN_SESSION_ID,
+                            "direct_link_opened",
+                            &json!({
+                                "link_id": link.id,
+                                "task_id": link.task_id,
+                                "agent_a": link.agent_a,
+                                "agent_b": link.agent_b,
+                                "created": created,
+                            }),
+                        );
+                        self.publish_event(
+                            &hub.id,
+                            &events.cloned(),
+                            RuntimeEvent::DirectLinkChanged {
+                                action: "opened".into(),
+                                link_id: link.id.clone(),
+                                task_id: link.task_id.clone(),
+                                agent_a: link.agent_a.clone(),
+                                agent_b: link.agent_b.clone(),
+                            },
+                        );
+                        ToolExecutionOutput::ok_json(json!({
+                            "ok": true,
+                            "created": created,
+                            "link": link,
+                        }))
+                    }
+                    Err(e) => ToolExecutionOutput::err(e.to_string()),
+                }
+            }
+            "close_direct_link" => {
+                let link_id = str_arg(args, "link_id").or_else(|| str_arg(args, "id"));
+                let task_id = str_arg(args, "task_id");
+                match self.collab.close_link(link_id, task_id) {
+                    Ok(closed) => {
+                        for link in &closed {
+                            let _ = self.archive.record_event(
+                                &hub.id,
+                                MAIN_SESSION_ID,
+                                "direct_link_closed",
+                                &json!({
+                                    "link_id": link.id,
+                                    "task_id": link.task_id,
+                                }),
+                            );
+                            self.publish_event(
+                                &hub.id,
+                                &events.cloned(),
+                                RuntimeEvent::DirectLinkChanged {
+                                    action: "closed".into(),
+                                    link_id: link.id.clone(),
+                                    task_id: link.task_id.clone(),
+                                    agent_a: link.agent_a.clone(),
+                                    agent_b: link.agent_b.clone(),
+                                },
+                            );
+                        }
+                        ToolExecutionOutput::ok_json(json!({
+                            "ok": true,
+                            "closed_count": closed.len(),
+                            "links": closed,
+                        }))
+                    }
+                    Err(e) => ToolExecutionOutput::err(e.to_string()),
+                }
+            }
+            "list_direct_links" => {
+                let agent_filter = str_arg(args, "agent_id");
+                let task_filter = str_arg(args, "task_id");
+                let include_closed = args
+                    .get("include_closed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                match self
+                    .collab
+                    .list_links(agent_filter, task_filter, include_closed, 100)
+                {
+                    Ok(links) => ToolExecutionOutput::ok_json(json!({
+                        "ok": true,
+                        "links": links,
+                    })),
+                    Err(e) => ToolExecutionOutput::err(e.to_string()),
+                }
+            }
+            other => ToolExecutionOutput::err(format!(
+                "invalid hub_orchestrate action '{other}' (expected delegate|open_direct_link|close_direct_link|list_direct_links)"
+            )),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime) async fn run_delegated_turn(
+        &self,
+        target_agent: AgentConfig,
+        session_mode: &str,
+        prompt: &str,
+        capability: Option<&str>,
+        model_override: Option<&str>,
+        caller_cancel: Option<&mut watch::Receiver<bool>>,
+        collab_trace: CollabTrace,
+        dag_id: Option<&str>,
+        dag_node_id: Option<&str>,
+    ) -> Result<(String, String), DomainError> {
+        if session_mode == "isolated" {
+            let sid = format!("bg-{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let now = Utc::now();
+            let bg_session = HotSession {
+                id: sid.clone(),
+                agent_id: target_agent.id.clone(),
+                kind: SessionKind::Background,
+                engine: SessionEngine::Api,
+                target_device: None,
+                acp_device: None,
+                acp_host_device: None,
+                acp_session_id: None,
+                acp_mode: None,
+                acp_model: None,
+                acp_usage: None,
+                parent_session_id: Some(MAIN_SESSION_ID.to_owned()),
+                goal: Some(prompt.chars().take(240).collect()),
+                cwd: None,
+                capability: capability.map(ToOwned::to_owned),
+                background: true,
+                keep_open: false,
+                status: SessionStatus::Active,
+                summary: None,
+                watermark_seq: 0,
+                activated_tool_groups: Vec::new(),
+                entries: Vec::new(),
+                created_at: now,
+                updated_at: now,
+            };
+            self.sessions.create(&bg_session).await?;
+            let _ = self.set_window_focus(
+                &target_agent.id,
+                &sid,
+                &compact_one_line(prompt, 120),
+                None,
+                dag_id,
+                dag_node_id,
+                None,
+            );
+            let (turn_id, mut target_cancel_rx) = self.register_cancel(&target_agent.id, &sid);
+            let bridge = self.spawn_cancel_bridge(&target_agent.id, &sid, caller_cancel);
+            let res = self
+                .run_session_loop(
+                    &target_agent,
+                    bg_session,
+                    prompt,
+                    Vec::new(),
+                    model_override,
+                    None,
+                    &mut target_cancel_rx,
+                    0,
+                    collab_trace,
+                )
+                .await;
+            if let Some(handle) = bridge {
+                handle.abort();
+            }
+            self.clear_cancel(&target_agent.id, &sid, turn_id);
+            let _ = self.clear_window_attention(&target_agent.id, &sid, None);
+            let _ = self.sessions.close_and_remove(&target_agent.id, &sid).await;
+            self.cleanup_closed_session_state(&target_agent.id, &sid);
+            let outcome = res?;
+            return Ok((sid, outcome.content));
+        }
+
+        // Main-session delegation: acquires the target agent's turn lock cooperatively AND
+        // registers a preemptible cancel handle on `(target_agent, main)` so `/stop`, user chat
+        // preemption, caller cancellation, or graceful shutdown can interrupt cleanly.
+        let turn_lock = self.session_turn_lock(&target_agent.id, MAIN_SESSION_ID);
+        let (_turn_guard, turn_id, mut target_cancel_rx) = loop {
+            if caller_cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
+                return Err(DomainError::Storage("delegation cancelled".into()));
+            }
+            let guard = turn_lock.lock().await;
+            if let Some((tid, rx)) =
+                self.try_register_callback_cancel(&target_agent.id, MAIN_SESSION_ID)
+            {
+                break (guard, tid, rx);
+            }
+            // A user turn is actively queued on target's main session: yield so user gets priority.
+            drop(guard);
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+
+        let bridge = self.spawn_cancel_bridge(&target_agent.id, MAIN_SESSION_ID, caller_cancel);
+        let session_res = self.sessions.load_or_create_main(&target_agent.id).await;
+        let outcome = match session_res {
+            Ok(session) => {
+                let (effective_engine, effective_model_override) =
+                    crate::runtime::engine::resolve_turn_engine(
+                        &target_agent,
+                        &session,
+                        model_override,
+                    );
+                match effective_engine {
+                    crate::domain::SessionEngine::Acp { agent_id: acp_id } => {
+                        Box::pin(self.run_acp_session_turn(
+                            &target_agent,
+                            session,
+                            &acp_id,
+                            prompt,
+                            Vec::new(),
+                            None,
+                            effective_model_override,
+                            None,
+                            &mut target_cancel_rx,
+                        ))
+                        .await
+                    }
+                    crate::domain::SessionEngine::Api => {
+                        self.run_session_loop(
+                            &target_agent,
+                            session,
+                            prompt,
+                            Vec::new(),
+                            effective_model_override,
+                            None,
+                            &mut target_cancel_rx,
+                            0,
+                            collab_trace,
+                        )
+                        .await
+                    }
+                }
+            }
+            Err(err) => Err(err),
+        };
+        if let Some(handle) = bridge {
+            handle.abort();
+        }
+        self.clear_cancel(&target_agent.id, MAIN_SESSION_ID, turn_id);
+        drop(_turn_guard);
+
+        let outcome = outcome?;
+        let _ = self
+            .maybe_trigger_host_compact(&target_agent.id, MAIN_SESSION_ID, None)
+            .await;
+        Ok((MAIN_SESSION_ID.to_owned(), outcome.content))
+    }
+
+    fn spawn_cancel_bridge(
+        &self,
+        target_agent_id: &str,
+        target_session_id: &str,
+        caller_cancel: Option<&mut watch::Receiver<bool>>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let mut caller_rx = caller_cancel?.clone();
+        if *caller_rx.borrow() {
+            let _ = self.stop(target_agent_id, target_session_id);
+            return None;
+        }
+        let runtime = self.clone();
+        let aid = target_agent_id.to_owned();
+        let sid = target_session_id.to_owned();
+        Some(tokio::spawn(async move {
+            while caller_rx.changed().await.is_ok() {
+                if *caller_rx.borrow() {
+                    let _ = runtime.stop(&aid, &sid);
+                    break;
+                }
+            }
+        }))
+    }
+}

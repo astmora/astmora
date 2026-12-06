@@ -1,0 +1,384 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+
+use super::types::{CompletionRequest, Protocol, ToolChoice};
+
+/// Vendor policy encapsulating provider-specific parameter and protocol quirks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Vendor {
+    MiniMax,
+    Glm,
+    Kimi,
+    DeepSeek,
+    VolcArk,
+    Anthropic,
+    #[default]
+    OpenAi,
+}
+
+impl Vendor {
+    /// Resolve vendor from an explicit vendor string or fallback heuristics on provider/url/model.
+    ///
+    /// NOTE: Intentionally does NOT infer `Vendor::Anthropic` solely from `upstream_model` containing
+    /// `"claude"`, so OpenAI-compatible proxy routes serving `claude-*` stay untouched.
+    pub fn resolve(vendor: &str, provider_id: &str, base_url: &str, upstream_model: &str) -> Self {
+        match vendor.trim().to_ascii_lowercase().as_str() {
+            "minimax" => return Self::MiniMax,
+            "glm" | "zhipu" => return Self::Glm,
+            "kimi" | "moonshot" => return Self::Kimi,
+            "deepseek" => return Self::DeepSeek,
+            "volcark" | "volcengine" | "ark" | "doubao" => return Self::VolcArk,
+            "anthropic" => return Self::Anthropic,
+            "openai" => return Self::OpenAi,
+            _ => {}
+        }
+
+        let provider = provider_id.to_ascii_lowercase();
+        let url = base_url.to_ascii_lowercase();
+        let model = upstream_model.to_ascii_lowercase();
+
+        if url.contains("minimax")
+            || url.contains("minimaxi.com")
+            || provider.contains("minimax")
+            || model.contains("minimax")
+        {
+            Self::MiniMax
+        } else if url.contains("bigmodel.cn")
+            || url.contains("z.ai")
+            || provider.contains("glm")
+            || provider.contains("zhipu")
+            || model.starts_with("glm-")
+        {
+            Self::Glm
+        } else if url.contains("api.kimi.")
+            || url.contains("moonshot.")
+            || provider.contains("kimi")
+            || provider.contains("moonshot")
+            || model.starts_with("kimi")
+            || model == "k3"
+        {
+            Self::Kimi
+        } else if url.contains("deepseek.com")
+            || provider.contains("deepseek")
+            || model.starts_with("deepseek")
+        {
+            Self::DeepSeek
+        } else if url.contains("volces.com")
+            || url.contains("volcengine")
+            || provider.contains("ark")
+            || provider.contains("volc")
+            || model.starts_with("doubao")
+        {
+            Self::VolcArk
+        } else if url.contains("api.anthropic.com") || provider.contains("anthropic") {
+            Self::Anthropic
+        } else {
+            Self::OpenAi
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MiniMax => "minimax",
+            Self::Glm => "glm",
+            Self::Kimi => "kimi",
+            Self::DeepSeek => "deepseek",
+            Self::VolcArk => "volcark",
+            Self::Anthropic => "anthropic",
+            Self::OpenAi => "openai",
+        }
+    }
+
+    /// MiniMax automatic prefix caching is most reliable on Chat Completions.
+    pub fn effective_protocol(self, configured: Protocol) -> Protocol {
+        if self == Self::MiniMax && configured == Protocol::OpenAiResponses {
+            Protocol::OpenAiChat
+        } else {
+            configured
+        }
+    }
+
+    /// Infer a realistic default context window (tokens) when neither DB model config nor
+    /// explicit env vars override `context_tokens`. Uses conservative model-family ceilings
+    /// so hard-watermark trimming never triggers prematurely on 200K+ models (breaking KV cache).
+    pub fn default_context_tokens(self, upstream_model: &str) -> u32 {
+        let model = upstream_model.trim().to_ascii_lowercase();
+        if model.contains("gemini") {
+            return 1_000_000;
+        }
+        if model.contains("claude") {
+            return 200_000;
+        }
+        match self {
+            Self::MiniMax => {
+                // MiniMax M2/M3 family supports ~204.8K context; keep 200K for tokenizer margin.
+                200_000
+            }
+            Self::Glm => {
+                if model.starts_with("glm-5")
+                    || model.starts_with("glm-4.5")
+                    || model.starts_with("glm-4.6")
+                    || model.starts_with("glm-4.7")
+                {
+                    200_000
+                } else {
+                    128_000
+                }
+            }
+            Self::Kimi => {
+                if model.contains("k2") || model.contains("k3") || model.contains("kimi") {
+                    256_000
+                } else {
+                    128_000
+                }
+            }
+            Self::VolcArk => {
+                if model.contains("seed") || model.contains("doubao-1-5") || model.contains("doubao-1.5") {
+                    256_000
+                } else {
+                    128_000
+                }
+            }
+            Self::OpenAi => {
+                if model.starts_with("gpt-5")
+                    || model.contains("codex")
+                    || model.starts_with("o3")
+                    || model.starts_with("o4")
+                {
+                    256_000
+                } else if model.starts_with("gpt-4.1") {
+                    1_000_000
+                } else {
+                    128_000
+                }
+            }
+            Self::DeepSeek => 128_000,
+            Self::Anthropic => 200_000,
+        }
+    }
+
+    /// Apply vendor-specific parameter rules to an OpenAI Chat Completions JSON payload.
+    pub fn adapt_chat_payload(
+        self,
+        payload: &mut Map<String, Value>,
+        req: &CompletionRequest,
+        upstream_model: &str,
+    ) {
+        let effort = normalize_effort(req.reasoning_effort.as_deref());
+
+        if let Some(temp) = req.temperature {
+            payload.insert("temperature".into(), json!(temp));
+        }
+
+        match self {
+            Self::MiniMax => {
+                // MiniMax splits thinking into `delta.reasoning_content` when `reasoning_split` is true.
+                payload.insert("reasoning_effort".into(), json!(effort.unwrap_or("low")));
+                payload.insert("reasoning_split".into(), json!(true));
+                if let Some(max_tokens) = req.max_output_tokens {
+                    payload.insert("max_completion_tokens".into(), json!(max_tokens));
+                }
+            }
+            Self::Glm => {
+                // GLM-5.x defaults to max reasoning when omitted; only honors `max_tokens`.
+                payload.insert("reasoning_effort".into(), json!(effort.unwrap_or("low")));
+                if let Some(max_tokens) = req.max_output_tokens {
+                    payload.insert("max_tokens".into(), json!(max_tokens));
+                }
+            }
+            Self::Kimi => {
+                // Kimi Chat Completions keeps native thinking on and does not accept `reasoning_effort`.
+                if let Some(max_tokens) = req.max_output_tokens {
+                    payload.insert("max_completion_tokens".into(), json!(max_tokens));
+                }
+            }
+            Self::DeepSeek => {
+                if let Some(max_tokens) = req.max_output_tokens {
+                    payload.insert("max_tokens".into(), json!(max_tokens));
+                }
+            }
+            Self::VolcArk => {
+                if let Some(effort) = effort {
+                    payload.insert("reasoning_effort".into(), json!(effort));
+                }
+                if let Some(max_tokens) = req.max_output_tokens {
+                    payload.insert("max_tokens".into(), json!(max_tokens));
+                }
+            }
+            Self::OpenAi | Self::Anthropic => {
+                if let Some(effort) = effort {
+                    payload.insert("reasoning_effort".into(), json!(effort));
+                }
+                if let Some(max_tokens) = req.max_output_tokens {
+                    payload.insert("max_completion_tokens".into(), json!(max_tokens));
+                }
+            }
+        }
+
+        if !req.tools.is_empty() {
+            if let Some(choice) = self.chat_tool_choice(req.tool_choice.as_ref(), upstream_model) {
+                payload.insert("tool_choice".into(), choice);
+            }
+        }
+    }
+
+    /// Apply vendor-specific parameter rules to an OpenAI Responses (`/v1/responses`) JSON payload.
+    pub fn adapt_responses_payload(
+        self,
+        payload: &mut Map<String, Value>,
+        req: &CompletionRequest,
+        upstream_model: &str,
+    ) {
+        if let Some(max_tokens) = req.max_output_tokens {
+            payload.insert("max_output_tokens".into(), json!(max_tokens));
+        }
+        if let Some(temp) = req.temperature {
+            payload.insert("temperature".into(), json!(temp));
+        }
+
+        let effort = normalize_effort(req.reasoning_effort.as_deref());
+        match self {
+            Self::Kimi => {
+                // Kimi highspeed rejects `reasoning.effort`; K3 / K2.8 accept low/medium/high/max.
+                let is_highspeed = upstream_model.to_ascii_lowercase().contains("highspeed");
+                if !is_highspeed {
+                    if let Some(effort) = effort {
+                        payload.insert("reasoning".into(), json!({ "effort": effort }));
+                    }
+                }
+            }
+            Self::MiniMax => {
+                payload.insert(
+                    "reasoning".into(),
+                    json!({ "effort": effort.unwrap_or("low") }),
+                );
+            }
+            Self::Glm => {
+                payload.insert(
+                    "reasoning".into(),
+                    json!({ "effort": effort.unwrap_or("low"), "summary": "auto" }),
+                );
+            }
+            Self::VolcArk | Self::OpenAi | Self::DeepSeek | Self::Anthropic => {
+                if let Some(effort) = effort {
+                    payload.insert("reasoning".into(), json!({ "effort": effort }));
+                }
+            }
+        }
+
+        if !req.tools.is_empty() {
+            if let Some(choice) = self.responses_tool_choice(req.tool_choice.as_ref()) {
+                payload.insert("tool_choice".into(), choice);
+            }
+        }
+    }
+
+    fn chat_tool_choice(&self, choice: Option<&ToolChoice>, upstream_model: &str) -> Option<Value> {
+        let choice = choice?;
+        if *self == Self::Kimi {
+            // Kimi rejects named function tool_choice when thinking is enabled.
+            let is_highspeed = upstream_model.to_ascii_lowercase().contains("highspeed");
+            return Some(match choice {
+                ToolChoice::Auto => json!("auto"),
+                ToolChoice::Required | ToolChoice::Named(_) => {
+                    if is_highspeed {
+                        json!("auto")
+                    } else {
+                        json!("required")
+                    }
+                }
+            });
+        }
+
+        Some(match choice {
+            ToolChoice::Auto => json!("auto"),
+            ToolChoice::Required => json!("required"),
+            ToolChoice::Named(name) => json!({
+                "type": "function",
+                "function": { "name": name }
+            }),
+        })
+    }
+
+    fn responses_tool_choice(&self, choice: Option<&ToolChoice>) -> Option<Value> {
+        let choice = choice?;
+        if *self == Self::Kimi {
+            // Kimi Responses only accepts `"auto"` when thinking is enabled.
+            return Some(json!("auto"));
+        }
+
+        Some(match choice {
+            ToolChoice::Auto => json!("auto"),
+            ToolChoice::Required => json!("required"),
+            ToolChoice::Named(name) => json!({
+                "type": "function",
+                "name": name
+            }),
+        })
+    }
+}
+
+fn normalize_effort(raw: Option<&str>) -> Option<&'static str> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "minimal" => Some("minimal"),
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "max" => Some("max"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vendor_resolution_detects_known_providers() {
+        assert_eq!(
+            Vendor::resolve("", "ark", "https://ark.cn-beijing.volces.com/api/v3", "ep-1"),
+            Vendor::VolcArk
+        );
+        assert_eq!(
+            Vendor::resolve("", "ds", "https://api.deepseek.com/v1", "deepseek-reasoner"),
+            Vendor::DeepSeek
+        );
+        assert_eq!(
+            Vendor::resolve("", "zhipu", "https://open.bigmodel.cn/api/paas/v4", "glm-5"),
+            Vendor::Glm
+        );
+        assert_eq!(
+            Vendor::resolve("", "moonshot", "https://api.kimi.com/coding/v1", "k3"),
+            Vendor::Kimi
+        );
+        assert_eq!(
+            Vendor::resolve("", "mm", "https://api.minimaxi.com/v1", "MiniMax-M3"),
+            Vendor::MiniMax
+        );
+    }
+
+    #[test]
+    fn default_context_tokens_infers_modern_model_windows() {
+        assert_eq!(Vendor::MiniMax.default_context_tokens("MiniMax-M3"), 200_000);
+        assert_eq!(Vendor::Glm.default_context_tokens("glm-5.3"), 200_000);
+        assert_eq!(Vendor::Kimi.default_context_tokens("kimi-k2.5"), 256_000);
+        assert_eq!(Vendor::OpenAi.default_context_tokens("claude-opus-4-6"), 200_000);
+        assert_eq!(Vendor::OpenAi.default_context_tokens("gpt-5.4"), 256_000);
+        assert_eq!(Vendor::OpenAi.default_context_tokens("gemini-2.5-pro"), 1_000_000);
+        assert_eq!(Vendor::DeepSeek.default_context_tokens("deepseek-reasoner"), 128_000);
+    }
+
+    #[test]
+    fn glm_responses_payload_sets_effort_and_summary_auto() {
+        let mut payload = Map::new();
+        let req = CompletionRequest {
+            model: "glm-5.3".into(),
+            max_output_tokens: Some(6144),
+            ..Default::default()
+        };
+        Vendor::Glm.adapt_responses_payload(&mut payload, &req, "glm-5.3");
+        assert_eq!(payload["max_output_tokens"], json!(6144));
+        assert_eq!(payload["reasoning"], json!({ "effort": "low", "summary": "auto" }));
+    }
+}

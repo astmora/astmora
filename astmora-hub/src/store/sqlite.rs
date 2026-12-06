@@ -1,0 +1,1667 @@
+use std::{
+    net::SocketAddr,
+    path::Path,
+    sync::{Arc, Mutex},
+};
+
+use astmora_mesh::proto::{
+    CreateGroupRequest, CreateGroupTaskRequest, DeviceCapabilitiesDto, GroupCatchupResponse,
+    GroupEventView, GroupMemberView, GroupSummaryView, GroupTaskView, GroupView, JoinRequestView,
+    PairInviteMode, PostGroupEventRequest, PostGroupSummaryRequest, ReviewGroupTaskRequest,
+    ReviewJoinRequestBody, SubmitGroupTaskResultRequest, UpdateGroupMemberBody, UpdateGroupRequest,
+    SCOPE_GROUP, SCOPE_WORKBENCH, SCOPE_XFER,
+};
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use rusqlite::{params, Connection, OptionalExtension};
+use uuid::Uuid;
+
+use super::{
+    AccountRecord, DeviceEndpointRecord, DeviceRecord, EnrollDeviceInput, HubStore, NodeWithStatus,
+    PeerGrantRecord, StoreError, UpsertDeviceInput,
+};
+
+const SCHEMA_SQL: &str = r#"
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 5000;
+
+CREATE TABLE IF NOT EXISTS accounts (
+    id            TEXT PRIMARY KEY,
+    handle        TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    auth_kind     TEXT NOT NULL DEFAULT 'password',
+    created_at    TEXT NOT NULL,
+    disabled_at   TEXT
+);
+
+CREATE TABLE IF NOT EXISTS account_sessions (
+    token_hash    TEXT PRIMARY KEY,
+    account_id    TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    expires_at    TEXT NOT NULL,
+    created_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_account_sessions_account ON account_sessions(account_id);
+
+CREATE TABLE IF NOT EXISTS devices (
+    node_id           TEXT PRIMARY KEY,
+    account_id        TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    name              TEXT NOT NULL,
+    legacy_device_id  TEXT,
+    machine_id        TEXT,
+    os                TEXT NOT NULL DEFAULT '',
+    arch              TEXT NOT NULL DEFAULT '',
+    app_version       TEXT NOT NULL DEFAULT '',
+    capabilities_json TEXT NOT NULL DEFAULT '{}',
+    revoked_at        TEXT,
+    created_at        TEXT NOT NULL,
+    last_seen_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_devices_account ON devices(account_id);
+
+CREATE TABLE IF NOT EXISTS device_endpoints (
+    node_id           TEXT PRIMARY KEY REFERENCES devices(node_id) ON DELETE CASCADE,
+    relay_url         TEXT NOT NULL,
+    direct_addrs_json TEXT NOT NULL DEFAULT '[]',
+    updated_at        TEXT NOT NULL,
+    expires_at        TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pair_invites (
+    code_hash           TEXT PRIMARY KEY,
+    issuer_node_id      TEXT NOT NULL REFERENCES devices(node_id) ON DELETE CASCADE,
+    issuer_account_id   TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    scopes_json         TEXT NOT NULL,
+    mode                TEXT NOT NULL DEFAULT 'peer_grant',
+    expires_at          TEXT NOT NULL,
+    redeemed_by_node_id TEXT,
+    redeemed_at         TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_pair_invites_issuer ON pair_invites(issuer_node_id);
+
+CREATE TABLE IF NOT EXISTS peer_grants (
+    id            TEXT PRIMARY KEY,
+    owner_node_id TEXT NOT NULL REFERENCES devices(node_id) ON DELETE CASCADE,
+    peer_node_id  TEXT NOT NULL REFERENCES devices(node_id) ON DELETE CASCADE,
+    scopes_json   TEXT NOT NULL,
+    created_at    TEXT NOT NULL,
+    revoked_at    TEXT,
+    UNIQUE(owner_node_id, peer_node_id)
+);
+CREATE INDEX IF NOT EXISTS idx_peer_grants_peer ON peer_grants(peer_node_id);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    actor_node_id TEXT,
+    action        TEXT NOT NULL,
+    target        TEXT NOT NULL,
+    detail_json   TEXT NOT NULL DEFAULT '{}',
+    created_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at);
+"#;
+
+#[derive(Clone)]
+pub struct SqliteHubStore {
+    conn: Arc<Mutex<Connection>>,
+}
+
+fn run_migrations(conn: &Connection) -> Result<(), StoreError> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(pair_invites)")
+        .map_err(map_sqlite_err)?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(map_sqlite_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(map_sqlite_err)?;
+    if !cols.iter().any(|c| c == "mode") {
+        conn.execute(
+            "ALTER TABLE pair_invites ADD COLUMN mode TEXT NOT NULL DEFAULT 'peer_grant'",
+            [],
+        )
+        .map_err(map_sqlite_err)?;
+    }
+
+    let mut dstmt = conn
+        .prepare("PRAGMA table_info(devices)")
+        .map_err(map_sqlite_err)?;
+    let dcols: Vec<String> = dstmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(map_sqlite_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(map_sqlite_err)?;
+    if !dcols.iter().any(|c| c == "machine_id") {
+        conn.execute("ALTER TABLE devices ADD COLUMN machine_id TEXT", [])
+            .map_err(map_sqlite_err)?;
+    }
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_devices_machine_id ON devices(machine_id)",
+        [],
+    )
+    .map_err(map_sqlite_err)?;
+
+    let mut gstmt = conn
+        .prepare("PRAGMA table_info(groups)")
+        .map_err(map_sqlite_err)?;
+    let gcols: Vec<String> = gstmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(map_sqlite_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(map_sqlite_err)?;
+    if !gcols.iter().any(|c| c == "is_default") {
+        conn.execute(
+            "ALTER TABLE groups ADD COLUMN is_default INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(map_sqlite_err)?;
+    }
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS group_default_opt_outs (
+            group_id     TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+            node_id      TEXT NOT NULL REFERENCES devices(node_id) ON DELETE CASCADE,
+            opted_out_at TEXT NOT NULL,
+            PRIMARY KEY (group_id, node_id)
+        )",
+        [],
+    )
+    .map_err(map_sqlite_err)?;
+    Ok(())
+}
+
+impl SqliteHubStore {
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| StoreError::Storage(format!("create db dir failed: {e}")))?;
+            }
+        }
+        let conn = Connection::open(path).map_err(|e| StoreError::Storage(e.to_string()))?;
+        conn.execute_batch(SCHEMA_SQL)
+            .map_err(|e| StoreError::Storage(e.to_string()))?;
+        conn.execute_batch(super::sqlite_groups::GROUPS_SCHEMA_SQL)
+            .map_err(|e| StoreError::Storage(e.to_string()))?;
+        run_migrations(&conn)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        let conn = Connection::open_in_memory().map_err(|e| StoreError::Storage(e.to_string()))?;
+        conn.execute_batch(SCHEMA_SQL)
+            .map_err(|e| StoreError::Storage(e.to_string()))?;
+        conn.execute_batch(super::sqlite_groups::GROUPS_SCHEMA_SQL)
+            .map_err(|e| StoreError::Storage(e.to_string()))?;
+        run_migrations(&conn)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    pub(super) async fn run<F, T>(&self, f: F) -> Result<T, StoreError>
+    where
+        F: FnOnce(&mut Connection) -> Result<T, StoreError> + Send + 'static,
+        T: Send + 'static,
+    {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = conn.lock().unwrap_or_else(|e| e.into_inner());
+            f(&mut guard)
+        })
+        .await
+        .map_err(|e| StoreError::Storage(format!("sqlite task failed: {e}")))?
+    }
+}
+
+pub(super) fn parse_dt(raw: &str) -> Result<DateTime<Utc>, StoreError> {
+    DateTime::parse_from_rfc3339(raw)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|e| StoreError::Storage(format!("invalid timestamp '{raw}': {e}")))
+}
+
+pub(super) fn parse_opt_dt(raw: Option<String>) -> Result<Option<DateTime<Utc>>, StoreError> {
+    match raw {
+        Some(s) if !s.trim().is_empty() => Ok(Some(parse_dt(&s)?)),
+        _ => Ok(None),
+    }
+}
+
+pub(super) fn map_sqlite_err(err: rusqlite::Error) -> StoreError {
+    StoreError::Storage(err.to_string())
+}
+
+pub(super) fn read_device_row(row: &rusqlite::Row<'_>) -> Result<DeviceRecord, rusqlite::Error> {
+    let caps_raw: String = row.get(7)?;
+    let capabilities: DeviceCapabilitiesDto =
+        serde_json::from_str(&caps_raw).unwrap_or_default();
+    let revoked_raw: Option<String> = row.get(8)?;
+    let created_raw: String = row.get(9)?;
+    let last_seen_raw: String = row.get(10)?;
+    let machine_id: Option<String> = row.get(11)?;
+    Ok(DeviceRecord {
+        node_id: row.get(0)?,
+        account_id: row.get(1)?,
+        name: row.get(2)?,
+        legacy_device_id: row.get(3)?,
+        machine_id,
+        os: row.get(4)?,
+        arch: row.get(5)?,
+        app_version: row.get(6)?,
+        capabilities,
+        revoked_at: revoked_raw
+            .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+            .map(|dt| dt.with_timezone(&Utc)),
+        created_at: DateTime::parse_from_rfc3339(&created_raw)
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now()),
+        last_seen_at: DateTime::parse_from_rfc3339(&last_seen_raw)
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now()),
+    })
+}
+
+fn pair_mode_to_str(mode: PairInviteMode) -> &'static str {
+    match mode {
+        PairInviteMode::PeerGrant => "peer_grant",
+        PairInviteMode::SameOwner => "same_owner",
+    }
+}
+
+fn pair_mode_from_str(raw: &str) -> PairInviteMode {
+    match raw.trim() {
+        "same_owner" => PairInviteMode::SameOwner,
+        _ => PairInviteMode::PeerGrant,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_existing_device_sync(
+    conn: &Connection,
+    node_id: &str,
+    name: &str,
+    legacy_device_id: Option<&str>,
+    machine_id: Option<&str>,
+    os: &str,
+    arch: &str,
+    app_version: &str,
+    caps_json: &str,
+    now: &str,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "UPDATE devices
+         SET name = ?2,
+             legacy_device_id = COALESCE(?3, legacy_device_id),
+             machine_id = COALESCE(?4, machine_id),
+             os = ?5,
+             arch = ?6,
+             app_version = ?7,
+             capabilities_json = ?8,
+             last_seen_at = ?9
+         WHERE node_id = ?1",
+        params![
+            node_id,
+            name,
+            legacy_device_id,
+            machine_id,
+            os,
+            arch,
+            app_version,
+            caps_json,
+            now,
+        ],
+    )
+    .map_err(map_sqlite_err)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_device_sync(
+    conn: &Connection,
+    node_id: &str,
+    account_id: &str,
+    name: &str,
+    legacy_device_id: Option<&str>,
+    machine_id: Option<&str>,
+    os: &str,
+    arch: &str,
+    app_version: &str,
+    caps_json: &str,
+    now: &str,
+    audit_action: &str,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO devices (
+            node_id, account_id, name, legacy_device_id, machine_id, os, arch, app_version,
+            capabilities_json, revoked_at, created_at, last_seen_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, ?10)",
+        params![
+            node_id,
+            account_id,
+            name,
+            legacy_device_id,
+            machine_id,
+            os,
+            arch,
+            app_version,
+            caps_json,
+            now,
+        ],
+    )
+    .map_err(map_sqlite_err)?;
+    let detail = serde_json::json!({ "account_id": account_id, "name": name, "machine_id": machine_id });
+    let _ = conn.execute(
+        "INSERT INTO audit_logs (actor_node_id, action, target, detail_json, created_at)
+         VALUES (?1, ?2, ?1, ?3, ?4)",
+        params![node_id, audit_action, detail.to_string(), now],
+    );
+    Ok(())
+}
+
+/// When a reinstalled device authenticates into the SAME account with the SAME `machine_id`,
+/// automatically revoke any offline older device records for that `(account_id, machine_id)`
+/// and migrate their group memberships cleanly to the new `node_id`.
+fn supersede_offline_same_machine_devices_tx(
+    conn: &Connection,
+    account_id: &str,
+    new_node_id: &str,
+    machine_id: Option<&str>,
+    now: &str,
+) -> Result<(), StoreError> {
+    let Some(mid) = machine_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let mut stmt = conn
+        .prepare(
+            "SELECT d.node_id
+             FROM devices d
+             LEFT JOIN device_endpoints e ON e.node_id = d.node_id
+             WHERE d.account_id = ?1
+               AND d.machine_id = ?2
+               AND d.node_id != ?3
+               AND d.revoked_at IS NULL
+               AND (e.expires_at IS NULL OR e.expires_at <= ?4)",
+        )
+        .map_err(map_sqlite_err)?;
+    let stale_ids: Vec<String> = stmt
+        .query_map(params![account_id, mid, new_node_id, now], |r| r.get(0))
+        .map_err(map_sqlite_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(map_sqlite_err)?;
+    drop(stmt);
+
+    for old_node_id in stale_ids {
+        conn.execute(
+            "UPDATE devices SET revoked_at = ?2 WHERE node_id = ?1 AND revoked_at IS NULL",
+            params![old_node_id, now],
+        )
+        .map_err(map_sqlite_err)?;
+
+        let mut gstmt = conn
+            .prepare(
+                "SELECT group_id, role, speak_policy FROM group_members WHERE node_id = ?1",
+            )
+            .map_err(map_sqlite_err)?;
+        let memberships: Vec<(String, String, String)> = gstmt
+            .query_map(params![old_node_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .map_err(map_sqlite_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_sqlite_err)?;
+        drop(gstmt);
+
+        for (gid, role, speak_policy) in memberships {
+            conn.execute(
+                "INSERT INTO group_members (group_id, node_id, role, speak_policy, joined_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(group_id, node_id) DO UPDATE SET
+                   role = CASE WHEN excluded.role = 'owner' THEN 'owner' ELSE group_members.role END",
+                params![gid, new_node_id, role, speak_policy, now],
+            )
+            .map_err(map_sqlite_err)?;
+            if role == "owner" {
+                conn.execute(
+                    "UPDATE groups SET owner_node_id = ?2, updated_at = ?3
+                     WHERE id = ?1 AND owner_node_id = ?4",
+                    params![gid, new_node_id, now, old_node_id],
+                )
+                .map_err(map_sqlite_err)?;
+            }
+            conn.execute(
+                "DELETE FROM group_agents WHERE group_id = ?1 AND node_id = ?2",
+                params![gid, old_node_id],
+            )
+            .map_err(map_sqlite_err)?;
+            conn.execute(
+                "DELETE FROM group_members WHERE group_id = ?1 AND node_id = ?2",
+                params![gid, old_node_id],
+            )
+            .map_err(map_sqlite_err)?;
+        }
+
+        let detail = serde_json::json!({
+            "superseded_node_id": old_node_id,
+            "machine_id": mid,
+            "account_id": account_id,
+        });
+        let _ = conn.execute(
+            "INSERT INTO audit_logs (actor_node_id, action, target, detail_json, created_at)
+             VALUES (?1, 'device.superseded_reinstall', ?2, ?3, ?4)",
+            params![new_node_id, old_node_id, detail.to_string(), now],
+        );
+    }
+    Ok(())
+}
+
+fn fetch_device_sync(conn: &Connection, node_id: &str) -> Result<Option<DeviceRecord>, StoreError> {
+    conn.query_row(
+        "SELECT node_id, account_id, name, legacy_device_id, os, arch, app_version,
+                capabilities_json, revoked_at, created_at, last_seen_at, machine_id
+         FROM devices WHERE node_id = ?1",
+        params![node_id],
+        read_device_row,
+    )
+    .optional()
+    .map_err(map_sqlite_err)
+}
+
+#[async_trait]
+impl HubStore for SqliteHubStore {
+    async fn create_account(
+        &self,
+        id: &str,
+        handle: &str,
+        password_hash: &str,
+    ) -> Result<AccountRecord, StoreError> {
+        let id = id.to_owned();
+        let handle = handle.to_owned();
+        let password_hash = password_hash.to_owned();
+        self.run(move |conn| {
+            let now = Utc::now();
+            let now_str = now.to_rfc3339();
+            let inserted = conn.execute(
+                "INSERT INTO accounts (id, handle, password_hash, auth_kind, created_at, disabled_at)
+                 VALUES (?1, ?2, ?3, 'password', ?4, NULL)",
+                params![id, handle, password_hash, now_str],
+            );
+            match inserted {
+                Ok(_) => Ok(AccountRecord {
+                    id,
+                    handle,
+                    password_hash,
+                    auth_kind: "password".into(),
+                    created_at: now,
+                    disabled_at: None,
+                }),
+                Err(rusqlite::Error::SqliteFailure(err, _))
+                    if err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+                        || err.code == rusqlite::ErrorCode::ConstraintViolation =>
+                {
+                    Err(StoreError::Conflict(format!("account handle '{handle}' already exists")))
+                }
+                Err(e) => Err(map_sqlite_err(e)),
+            }
+        })
+        .await
+    }
+
+    async fn get_account_by_handle(&self, handle: &str) -> Result<Option<AccountRecord>, StoreError> {
+        let handle = handle.to_owned();
+        self.run(move |conn| {
+            let row = conn
+                .query_row(
+                    "SELECT id, handle, password_hash, auth_kind, created_at, disabled_at
+                     FROM accounts WHERE handle = ?1",
+                    params![handle],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, Option<String>>(5)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(map_sqlite_err)?;
+            match row {
+                Some((id, handle, password_hash, auth_kind, created_raw, disabled_raw)) => {
+                    Ok(Some(AccountRecord {
+                        id,
+                        handle,
+                        password_hash,
+                        auth_kind,
+                        created_at: parse_dt(&created_raw)?,
+                        disabled_at: parse_opt_dt(disabled_raw)?,
+                    }))
+                }
+                None => Ok(None),
+            }
+        })
+        .await
+    }
+
+    async fn create_session(
+        &self,
+        token_hash: &str,
+        account_id: &str,
+        expires_at: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        let token_hash = token_hash.to_owned();
+        let account_id = account_id.to_owned();
+        let exp = expires_at.to_rfc3339();
+        self.run(move |conn| {
+            let now = Utc::now().to_rfc3339();
+            conn.execute(
+                "INSERT INTO account_sessions (token_hash, account_id, expires_at, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![token_hash, account_id, exp, now],
+            )
+            .map_err(map_sqlite_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn get_account_by_session(
+        &self,
+        token_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<AccountRecord>, StoreError> {
+        let token_hash = token_hash.to_owned();
+        self.run(move |conn| {
+            let row = conn
+                .query_row(
+                    "SELECT a.id, a.handle, a.password_hash, a.auth_kind, a.created_at, a.disabled_at, s.expires_at
+                     FROM account_sessions s
+                     JOIN accounts a ON a.id = s.account_id
+                     WHERE s.token_hash = ?1",
+                    params![token_hash],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, Option<String>>(5)?,
+                            r.get::<_, String>(6)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(map_sqlite_err)?;
+            match row {
+                Some((id, handle, password_hash, auth_kind, created_raw, disabled_raw, exp_raw)) => {
+                    let exp = parse_dt(&exp_raw)?;
+                    if exp <= now || disabled_raw.is_some() {
+                        return Ok(None);
+                    }
+                    Ok(Some(AccountRecord {
+                        id,
+                        handle,
+                        password_hash,
+                        auth_kind,
+                        created_at: parse_dt(&created_raw)?,
+                        disabled_at: None,
+                    }))
+                }
+                None => Ok(None),
+            }
+        })
+        .await
+    }
+
+    async fn delete_session(&self, token_hash: &str) -> Result<(), StoreError> {
+        let token_hash = token_hash.to_owned();
+        self.run(move |conn| {
+            conn.execute(
+                "DELETE FROM account_sessions WHERE token_hash = ?1",
+                params![token_hash],
+            )
+            .map_err(map_sqlite_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn upsert_device(&self, input: UpsertDeviceInput) -> Result<DeviceRecord, StoreError> {
+        self.run(move |conn| {
+            let now = Utc::now().to_rfc3339();
+            let caps_json =
+                serde_json::to_string(&input.capabilities).unwrap_or_else(|_| "{}".into());
+
+            let tx = conn.transaction().map_err(map_sqlite_err)?;
+            if let Some(existing) = fetch_device_sync(&tx, &input.node_id)? {
+                if existing.account_id != input.account_id {
+                    return Err(StoreError::Conflict(
+                        "node_id is already bound to another account".into(),
+                    ));
+                }
+                if existing.revoked_at.is_some() {
+                    return Err(StoreError::Forbidden(
+                        "device has been revoked; generate a new device key".into(),
+                    ));
+                }
+                update_existing_device_sync(
+                    &tx,
+                    &input.node_id,
+                    &input.name,
+                    input.legacy_device_id.as_deref(),
+                    input.machine_id.as_deref(),
+                    &input.os,
+                    &input.arch,
+                    &input.app_version,
+                    &caps_json,
+                    &now,
+                )?;
+            } else {
+                insert_device_sync(
+                    &tx,
+                    &input.node_id,
+                    &input.account_id,
+                    &input.name,
+                    input.legacy_device_id.as_deref(),
+                    input.machine_id.as_deref(),
+                    &input.os,
+                    &input.arch,
+                    &input.app_version,
+                    &caps_json,
+                    &now,
+                    "device.register",
+                )?;
+            }
+            supersede_offline_same_machine_devices_tx(
+                &tx,
+                &input.account_id,
+                &input.node_id,
+                input.machine_id.as_deref(),
+                &now,
+            )?;
+            super::sqlite_groups::ensure_default_groups_for_node_sync(
+                &tx,
+                &input.node_id,
+                &now,
+            )?;
+
+            let rec = fetch_device_sync(&tx, &input.node_id)?
+                .ok_or_else(|| StoreError::Storage("device missing after upsert".into()))?;
+            tx.commit().map_err(map_sqlite_err)?;
+            Ok(rec)
+        })
+        .await
+    }
+
+    async fn enroll_anonymous_device(
+        &self,
+        input: EnrollDeviceInput,
+    ) -> Result<DeviceRecord, StoreError> {
+        self.run(move |conn| {
+            let now = Utc::now().to_rfc3339();
+            let caps_json =
+                serde_json::to_string(&input.capabilities).unwrap_or_else(|_| "{}".into());
+            let tx = conn.transaction().map_err(map_sqlite_err)?;
+
+            if let Some(existing) = fetch_device_sync(&tx, &input.node_id)? {
+                if existing.revoked_at.is_some() {
+                    return Err(StoreError::Forbidden(
+                        "device has been revoked; generate a new device key".into(),
+                    ));
+                }
+                update_existing_device_sync(
+                    &tx,
+                    &input.node_id,
+                    &input.name,
+                    input.legacy_device_id.as_deref(),
+                    input.machine_id.as_deref(),
+                    &input.os,
+                    &input.arch,
+                    &input.app_version,
+                    &caps_json,
+                    &now,
+                )?;
+            } else {
+                let owner_id = format!("own_{}", &Uuid::new_v4().simple().to_string()[..16]);
+                let prefix = &input.node_id[..input.node_id.len().min(10)];
+                let anon_handle = format!(
+                    "anon_{prefix}_{}",
+                    &Uuid::new_v4().simple().to_string()[..6]
+                );
+                tx.execute(
+                    "INSERT INTO accounts (id, handle, password_hash, auth_kind, created_at, disabled_at)
+                     VALUES (?1, ?2, '!anonymous', 'device_key', ?3, NULL)",
+                    params![owner_id, anon_handle, now],
+                )
+                .map_err(map_sqlite_err)?;
+                insert_device_sync(
+                    &tx,
+                    &input.node_id,
+                    &owner_id,
+                    &input.name,
+                    input.legacy_device_id.as_deref(),
+                    input.machine_id.as_deref(),
+                    &input.os,
+                    &input.arch,
+                    &input.app_version,
+                    &caps_json,
+                    &now,
+                    "device.enroll",
+                )?;
+            }
+
+            super::sqlite_groups::ensure_default_groups_for_node_sync(
+                &tx,
+                &input.node_id,
+                &now,
+            )?;
+
+            let record = fetch_device_sync(&tx, &input.node_id)?
+                .ok_or_else(|| StoreError::Storage("device missing after enroll".into()))?;
+            tx.commit().map_err(map_sqlite_err)?;
+            Ok(record)
+        })
+        .await
+    }
+
+    async fn get_device(&self, node_id: &str) -> Result<Option<DeviceRecord>, StoreError> {
+        let node_id = node_id.to_owned();
+        self.run(move |conn| fetch_device_sync(conn, &node_id)).await
+    }
+
+    async fn is_device_active(&self, node_id: &str) -> Result<bool, StoreError> {
+        let node_id = node_id.to_owned();
+        self.run(move |conn| {
+            let exists: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM devices WHERE node_id = ?1 AND revoked_at IS NULL",
+                    params![node_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(map_sqlite_err)?;
+            Ok(exists.is_some())
+        })
+        .await
+    }
+
+    async fn list_account_nodes(
+        &self,
+        account_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<NodeWithStatus>, StoreError> {
+        let account_id = account_id.to_owned();
+        let now_str = now.to_rfc3339();
+        self.run(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT d.node_id, d.account_id, d.name, d.legacy_device_id, d.os, d.arch,
+                            d.app_version, d.capabilities_json, d.revoked_at, d.created_at,
+                            d.last_seen_at, d.machine_id,
+                            CASE WHEN e.expires_at IS NOT NULL AND e.expires_at > ?2 THEN 1 ELSE 0 END AS is_online
+                     FROM devices d
+                     LEFT JOIN device_endpoints e ON e.node_id = d.node_id
+                     WHERE d.account_id = ?1 AND d.revoked_at IS NULL
+                     ORDER BY d.created_at ASC",
+                )
+                .map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map(params![account_id, now_str], |r| {
+                    let dev = read_device_row(r)?;
+                    let online: i64 = r.get(12)?;
+                    Ok(NodeWithStatus {
+                        device: dev,
+                        online: online != 0,
+                    })
+                })
+                .map_err(map_sqlite_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(map_sqlite_err)?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn update_device_metadata(
+        &self,
+        node_id: &str,
+        name: Option<String>,
+        capabilities: Option<DeviceCapabilitiesDto>,
+    ) -> Result<DeviceRecord, StoreError> {
+        let node_id = node_id.to_owned();
+        self.run(move |conn| {
+            let existing = fetch_device_sync(conn, &node_id)?
+                .ok_or_else(|| StoreError::NotFound("device not found".into()))?;
+            if existing.revoked_at.is_some() {
+                return Err(StoreError::Forbidden("device is revoked".into()));
+            }
+            let next_name = name
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(existing.name);
+            let next_caps = capabilities.unwrap_or(existing.capabilities);
+            let caps_json =
+                serde_json::to_string(&next_caps).unwrap_or_else(|_| "{}".into());
+            conn.execute(
+                "UPDATE devices SET name = ?2, capabilities_json = ?3 WHERE node_id = ?1",
+                params![node_id, next_name, caps_json],
+            )
+            .map_err(map_sqlite_err)?;
+            fetch_device_sync(conn, &node_id)?
+                .ok_or_else(|| StoreError::NotFound("device not found".into()))
+        })
+        .await
+    }
+
+    async fn revoke_device(
+        &self,
+        node_id: &str,
+        actor_node_id: Option<&str>,
+    ) -> Result<DateTime<Utc>, StoreError> {
+        let node_id = node_id.to_owned();
+        let actor = actor_node_id.map(str::to_owned);
+        self.run(move |conn| {
+            let tx = conn.transaction().map_err(map_sqlite_err)?;
+            let now = Utc::now();
+            let now_str = now.to_rfc3339();
+            let updated = tx
+                .execute(
+                    "UPDATE devices SET revoked_at = COALESCE(revoked_at, ?2) WHERE node_id = ?1",
+                    params![node_id, now_str],
+                )
+                .map_err(map_sqlite_err)?;
+            if updated == 0 {
+                return Err(StoreError::NotFound("device not found".into()));
+            }
+            tx.execute(
+                "DELETE FROM device_endpoints WHERE node_id = ?1",
+                params![node_id],
+            )
+            .map_err(map_sqlite_err)?;
+            tx.execute(
+                "UPDATE peer_grants SET revoked_at = COALESCE(revoked_at, ?2)
+                 WHERE owner_node_id = ?1 OR peer_node_id = ?1",
+                params![node_id, now_str],
+            )
+            .map_err(map_sqlite_err)?;
+            tx.execute(
+                "INSERT INTO audit_logs (actor_node_id, action, target, detail_json, created_at)
+                 VALUES (?1, 'device.revoke', ?2, '{}', ?3)",
+                params![actor, node_id, now_str],
+            )
+            .map_err(map_sqlite_err)?;
+            tx.commit().map_err(map_sqlite_err)?;
+            Ok(now)
+        })
+        .await
+    }
+
+    async fn upsert_device_endpoint(
+        &self,
+        node_id: &str,
+        relay_url: &str,
+        direct_addrs: &[SocketAddr],
+        capabilities: Option<&DeviceCapabilitiesDto>,
+        expires_at: DateTime<Utc>,
+    ) -> Result<DeviceEndpointRecord, StoreError> {
+        let node_id = node_id.to_owned();
+        let relay_url = relay_url.to_owned();
+        let direct_addrs = direct_addrs.to_vec();
+        let capabilities = capabilities.cloned();
+        self.run(move |conn| {
+            let now = Utc::now();
+            let now_str = now.to_rfc3339();
+            let exp_str = expires_at.to_rfc3339();
+            let addrs_json = serde_json::to_string(&direct_addrs).unwrap_or_else(|_| "[]".into());
+            conn.execute(
+                "INSERT INTO device_endpoints (node_id, relay_url, direct_addrs_json, updated_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(node_id) DO UPDATE SET
+                   relay_url = excluded.relay_url,
+                   direct_addrs_json = excluded.direct_addrs_json,
+                   updated_at = excluded.updated_at,
+                   expires_at = excluded.expires_at",
+                params![node_id, relay_url, addrs_json, now_str, exp_str],
+            )
+            .map_err(map_sqlite_err)?;
+            if let Some(caps) = capabilities {
+                let caps_json = serde_json::to_string(&caps).unwrap_or_else(|_| "{}".into());
+                conn.execute(
+                    "UPDATE devices SET last_seen_at = ?2, capabilities_json = ?3 WHERE node_id = ?1",
+                    params![node_id, now_str, caps_json],
+                )
+                .map_err(map_sqlite_err)?;
+            } else {
+                conn.execute(
+                    "UPDATE devices SET last_seen_at = ?2 WHERE node_id = ?1",
+                    params![node_id, now_str],
+                )
+                .map_err(map_sqlite_err)?;
+            }
+            Ok(DeviceEndpointRecord {
+                node_id,
+                relay_url,
+                direct_addrs,
+                updated_at: now,
+                expires_at,
+            })
+        })
+        .await
+    }
+
+    async fn get_device_endpoint(
+        &self,
+        node_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<DeviceEndpointRecord>, StoreError> {
+        let node_id = node_id.to_owned();
+        self.run(move |conn| {
+            let row = conn
+                .query_row(
+                    "SELECT node_id, relay_url, direct_addrs_json, updated_at, expires_at
+                     FROM device_endpoints WHERE node_id = ?1",
+                    params![node_id],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(map_sqlite_err)?;
+            match row {
+                Some((node_id, relay_url, addrs_raw, updated_raw, exp_raw)) => {
+                    let expires_at = parse_dt(&exp_raw)?;
+                    if expires_at <= now {
+                        return Ok(None);
+                    }
+                    let direct_addrs: Vec<SocketAddr> =
+                        serde_json::from_str(&addrs_raw).unwrap_or_default();
+                    Ok(Some(DeviceEndpointRecord {
+                        node_id,
+                        relay_url,
+                        direct_addrs,
+                        updated_at: parse_dt(&updated_raw)?,
+                        expires_at,
+                    }))
+                }
+                None => Ok(None),
+            }
+        })
+        .await
+    }
+
+    async fn create_pair_invite(
+        &self,
+        code_hash: &str,
+        issuer_node_id: &str,
+        issuer_account_id: &str,
+        scopes: &[String],
+        mode: PairInviteMode,
+        expires_at: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        let code_hash = code_hash.to_owned();
+        let issuer_node_id = issuer_node_id.to_owned();
+        let issuer_account_id = issuer_account_id.to_owned();
+        let scopes_json = serde_json::to_string(scopes).unwrap_or_else(|_| "[]".into());
+        let mode_str = pair_mode_to_str(mode);
+        let exp = expires_at.to_rfc3339();
+        self.run(move |conn| {
+            conn.execute(
+                "INSERT INTO pair_invites (
+                    code_hash, issuer_node_id, issuer_account_id, scopes_json, mode, expires_at,
+                    redeemed_by_node_id, redeemed_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL)",
+                params![code_hash, issuer_node_id, issuer_account_id, scopes_json, mode_str, exp],
+            )
+            .map_err(map_sqlite_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn redeem_pair_invite(
+        &self,
+        code_hash: &str,
+        redeemer_node_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<PeerGrantRecord, StoreError> {
+        let code_hash = code_hash.to_owned();
+        let redeemer_node_id = redeemer_node_id.to_owned();
+        self.run(move |conn| {
+            let tx = conn.transaction().map_err(map_sqlite_err)?;
+            let row = tx
+                .query_row(
+                    "SELECT issuer_node_id, issuer_account_id, scopes_json, mode, expires_at, redeemed_at
+                     FROM pair_invites WHERE code_hash = ?1",
+                    params![code_hash],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, Option<String>>(5)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(map_sqlite_err)?
+                .ok_or_else(|| StoreError::NotFound("pairing code not found".into()))?;
+
+            let (issuer_node_id, _invite_acc_id, scopes_json, mode_str, exp_raw, redeemed_at) = row;
+            if redeemed_at.is_some() {
+                return Err(StoreError::Conflict("pairing code already redeemed".into()));
+            }
+            if parse_dt(&exp_raw)? <= now {
+                return Err(StoreError::InvalidInput("pairing code expired".into()));
+            }
+            if issuer_node_id == redeemer_node_id {
+                return Err(StoreError::InvalidInput("cannot redeem own pairing invite".into()));
+            }
+            let issuer = fetch_device_sync(&tx, &issuer_node_id)?
+                .ok_or_else(|| StoreError::NotFound("issuer device missing".into()))?;
+            if issuer.revoked_at.is_some() {
+                return Err(StoreError::Forbidden("issuer device is revoked".into()));
+            }
+            let redeemer = fetch_device_sync(&tx, &redeemer_node_id)?
+                .ok_or_else(|| StoreError::NotFound("redeemer device missing".into()))?;
+            if redeemer.revoked_at.is_some() {
+                return Err(StoreError::Forbidden("redeemer device is revoked".into()));
+            }
+
+            let now_str = now.to_rfc3339();
+            let marked = tx
+                .execute(
+                    "UPDATE pair_invites
+                     SET redeemed_by_node_id = ?2, redeemed_at = ?3
+                     WHERE code_hash = ?1 AND redeemed_at IS NULL",
+                    params![code_hash, redeemer_node_id, now_str],
+                )
+                .map_err(map_sqlite_err)?;
+            if marked == 0 {
+                return Err(StoreError::Conflict("pairing code already redeemed".into()));
+            }
+
+            if pair_mode_from_str(&mode_str) == PairInviteMode::SameOwner {
+                let target_account_id = issuer.account_id.clone();
+                let old_account_id = redeemer.account_id.clone();
+                if old_account_id != target_account_id {
+                    tx.execute(
+                        "UPDATE devices SET account_id = ?1 WHERE account_id = ?2",
+                        params![target_account_id, old_account_id],
+                    )
+                    .map_err(map_sqlite_err)?;
+                    tx.execute(
+                        "UPDATE groups SET owner_account_id = ?1 WHERE owner_account_id = ?2",
+                        params![target_account_id, old_account_id],
+                    )
+                    .map_err(map_sqlite_err)?;
+                    tx.execute(
+                        "UPDATE pair_invites SET issuer_account_id = ?1 WHERE issuer_account_id = ?2",
+                        params![target_account_id, old_account_id],
+                    )
+                    .map_err(map_sqlite_err)?;
+                }
+                supersede_offline_same_machine_devices_tx(
+                    &tx,
+                    &target_account_id,
+                    &redeemer_node_id,
+                    redeemer.machine_id.as_deref(),
+                    &now_str,
+                )?;
+
+                let ring_id = format!("ring_{}", &Uuid::new_v4().simple().to_string()[..12]);
+                let detail = serde_json::json!({
+                    "owner_account_id": target_account_id,
+                    "previous_account_id": old_account_id,
+                    "issuer_node_id": issuer_node_id,
+                });
+                tx.execute(
+                    "INSERT INTO audit_logs (actor_node_id, action, target, detail_json, created_at)
+                     VALUES (?1, 'peer.ring.join', ?2, ?3, ?4)",
+                    params![redeemer_node_id, issuer_node_id, detail.to_string(), now_str],
+                )
+                .map_err(map_sqlite_err)?;
+                tx.commit().map_err(map_sqlite_err)?;
+
+                return Ok(PeerGrantRecord {
+                    id: ring_id,
+                    owner_node_id: issuer_node_id,
+                    owner_account_id: target_account_id.clone(),
+                    peer_node_id: redeemer_node_id,
+                    peer_account_id: target_account_id,
+                    scopes: vec![
+                        SCOPE_WORKBENCH.into(),
+                        SCOPE_XFER.into(),
+                        SCOPE_GROUP.into(),
+                    ],
+                    mode: PairInviteMode::SameOwner,
+                    created_at: now,
+                    revoked_at: None,
+                });
+            }
+
+            let grant_id = format!("pg_{}", &Uuid::new_v4().simple().to_string()[..16]);
+            tx.execute(
+                "INSERT INTO peer_grants (id, owner_node_id, peer_node_id, scopes_json, created_at, revoked_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, NULL)
+                 ON CONFLICT(owner_node_id, peer_node_id) DO UPDATE SET
+                   scopes_json = excluded.scopes_json,
+                   revoked_at = NULL",
+                params![grant_id, issuer_node_id, redeemer_node_id, scopes_json, now_str],
+            )
+            .map_err(map_sqlite_err)?;
+
+            let stored = tx
+                .query_row(
+                    "SELECT id, owner_node_id, peer_node_id, scopes_json, created_at, revoked_at
+                     FROM peer_grants WHERE owner_node_id = ?1 AND peer_node_id = ?2",
+                    params![issuer_node_id, redeemer_node_id],
+                    |r| {
+                        let scopes_s: String = r.get(3)?;
+                        let scopes: Vec<String> =
+                            serde_json::from_str(&scopes_s).unwrap_or_default();
+                        let created_s: String = r.get(4)?;
+                        let revoked_s: Option<String> = r.get(5)?;
+                        Ok(PeerGrantRecord {
+                            id: r.get(0)?,
+                            owner_node_id: r.get(1)?,
+                            owner_account_id: issuer.account_id.clone(),
+                            peer_node_id: r.get(2)?,
+                            peer_account_id: redeemer.account_id.clone(),
+                            scopes,
+                            mode: PairInviteMode::PeerGrant,
+                            created_at: DateTime::parse_from_rfc3339(&created_s)
+                                .map(|dt| dt.with_timezone(&Utc))
+                                .unwrap_or(now),
+                            revoked_at: revoked_s
+                                .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+                                .map(|dt| dt.with_timezone(&Utc)),
+                        })
+                    },
+                )
+                .map_err(map_sqlite_err)?;
+
+            tx.execute(
+                "INSERT INTO audit_logs (actor_node_id, action, target, detail_json, created_at)
+                 VALUES (?1, 'peer.grant.redeem', ?2, ?3, ?4)",
+                params![redeemer_node_id, issuer_node_id, scopes_json, now_str],
+            )
+            .map_err(map_sqlite_err)?;
+            tx.commit().map_err(map_sqlite_err)?;
+            Ok(stored)
+        })
+        .await
+    }
+
+    async fn list_grants_for_node(&self, node_id: &str) -> Result<Vec<PeerGrantRecord>, StoreError> {
+        let node_id = node_id.to_owned();
+        self.run(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT g.id, g.owner_node_id, o.account_id, g.peer_node_id, p.account_id,
+                            g.scopes_json, g.created_at, g.revoked_at
+                     FROM peer_grants g
+                     JOIN devices o ON o.node_id = g.owner_node_id
+                     JOIN devices p ON p.node_id = g.peer_node_id
+                     WHERE (g.owner_node_id = ?1 OR g.peer_node_id = ?1)
+                       AND g.revoked_at IS NULL
+                       AND o.revoked_at IS NULL
+                       AND p.revoked_at IS NULL
+                     ORDER BY g.created_at DESC",
+                )
+                .map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map(params![node_id], |r| {
+                    let scopes_s: String = r.get(5)?;
+                    let scopes: Vec<String> = serde_json::from_str(&scopes_s).unwrap_or_default();
+                    let created_s: String = r.get(6)?;
+                    Ok(PeerGrantRecord {
+                        id: r.get(0)?,
+                        owner_node_id: r.get(1)?,
+                        owner_account_id: r.get(2)?,
+                        peer_node_id: r.get(3)?,
+                        peer_account_id: r.get(4)?,
+                        scopes,
+                        mode: PairInviteMode::PeerGrant,
+                        created_at: DateTime::parse_from_rfc3339(&created_s)
+                            .map(|dt| dt.with_timezone(&Utc))
+                            .unwrap_or_else(|_| Utc::now()),
+                        revoked_at: None,
+                    })
+                })
+                .map_err(map_sqlite_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(map_sqlite_err)?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn has_active_grant(&self, node_a: &str, node_b: &str) -> Result<bool, StoreError> {
+        let node_a = node_a.to_owned();
+        let node_b = node_b.to_owned();
+        self.run(move |conn| {
+            let found: Option<i64> = conn
+                .query_row(
+                    "SELECT 1
+                     FROM peer_grants g
+                     JOIN devices o ON o.node_id = g.owner_node_id
+                     JOIN devices p ON p.node_id = g.peer_node_id
+                     WHERE ((g.owner_node_id = ?1 AND g.peer_node_id = ?2)
+                         OR (g.owner_node_id = ?2 AND g.peer_node_id = ?1))
+                       AND g.revoked_at IS NULL
+                       AND o.revoked_at IS NULL
+                       AND p.revoked_at IS NULL
+                     LIMIT 1",
+                    params![node_a, node_b],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(map_sqlite_err)?;
+            Ok(found.is_some())
+        })
+        .await
+    }
+
+    async fn revoke_grant(
+        &self,
+        grant_id: &str,
+        actor_node_id: &str,
+        actor_account_id: &str,
+    ) -> Result<(), StoreError> {
+        let grant_id = grant_id.to_owned();
+        let actor_node_id = actor_node_id.to_owned();
+        let actor_account_id = actor_account_id.to_owned();
+        self.run(move |conn| {
+            let row = conn
+                .query_row(
+                    "SELECT g.owner_node_id, o.account_id, g.peer_node_id, p.account_id
+                     FROM peer_grants g
+                     JOIN devices o ON o.node_id = g.owner_node_id
+                     JOIN devices p ON p.node_id = g.peer_node_id
+                     WHERE g.id = ?1",
+                    params![grant_id],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(map_sqlite_err)?
+                .ok_or_else(|| StoreError::NotFound("grant not found".into()))?;
+
+            let (owner_node, owner_acct, peer_node, peer_acct) = row;
+            if owner_node != actor_node_id
+                && peer_node != actor_node_id
+                && owner_acct != actor_account_id
+                && peer_acct != actor_account_id
+            {
+                return Err(StoreError::Forbidden(
+                    "not authorized to revoke this peer grant".into(),
+                ));
+            }
+
+            let now_str = Utc::now().to_rfc3339();
+            conn.execute(
+                "UPDATE peer_grants SET revoked_at = COALESCE(revoked_at, ?2) WHERE id = ?1",
+                params![grant_id, now_str],
+            )
+            .map_err(map_sqlite_err)?;
+            let _ = conn.execute(
+                "INSERT INTO audit_logs (actor_node_id, action, target, detail_json, created_at)
+                 VALUES (?1, 'peer.grant.revoke', ?2, '{}', ?3)",
+                params![actor_node_id, grant_id, now_str],
+            );
+            Ok(())
+        })
+        .await
+    }
+
+    async fn write_audit_log(
+        &self,
+        actor_node_id: Option<&str>,
+        action: &str,
+        target: &str,
+        detail: serde_json::Value,
+    ) -> Result<(), StoreError> {
+        let actor = actor_node_id.map(str::to_owned);
+        let action = action.to_owned();
+        let target = target.to_owned();
+        let detail_json = detail.to_string();
+        self.run(move |conn| {
+            let now = Utc::now().to_rfc3339();
+            conn.execute(
+                "INSERT INTO audit_logs (actor_node_id, action, target, detail_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![actor, action, target, detail_json, now],
+            )
+            .map_err(map_sqlite_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn shares_active_group(&self, node_a: &str, node_b: &str) -> Result<bool, StoreError> {
+        self.shares_active_group_impl(node_a, node_b).await
+    }
+
+    async fn list_group_peer_nodes(
+        &self,
+        node_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<NodeWithStatus>, StoreError> {
+        self.list_group_peer_nodes_impl(node_id, now).await
+    }
+
+    async fn list_active_group_member_ids(&self, group_id: &str) -> Result<Vec<String>, StoreError> {
+        self.list_active_group_member_ids_impl(group_id).await
+    }
+
+    async fn create_group(
+        &self,
+        owner: &DeviceRecord,
+        req: &CreateGroupRequest,
+    ) -> Result<GroupView, StoreError> {
+        self.create_group_impl(owner, req).await
+    }
+
+    async fn list_groups(
+        &self,
+        requester_node_id: &str,
+        public_only: bool,
+    ) -> Result<Vec<GroupView>, StoreError> {
+        self.list_groups_impl(requester_node_id, public_only).await
+    }
+
+    async fn get_group(&self, group_id: &str) -> Result<Option<GroupView>, StoreError> {
+        self.get_group_impl(group_id).await
+    }
+
+    async fn update_group(
+        &self,
+        group_id: &str,
+        actor_node_id: &str,
+        req: &UpdateGroupRequest,
+        now: DateTime<Utc>,
+    ) -> Result<GroupView, StoreError> {
+        self.update_group_impl(group_id, actor_node_id, req, now)
+            .await
+    }
+
+    async fn set_group_default(
+        &self,
+        group_id: &str,
+        is_default: bool,
+        now: DateTime<Utc>,
+    ) -> Result<GroupView, StoreError> {
+        self.set_group_default_impl(group_id, is_default, now).await
+    }
+
+    async fn delete_group(
+        &self,
+        group_id: &str,
+        actor_node_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(Vec<(String, String)>, Vec<String>), StoreError> {
+        self.delete_group_impl(group_id, actor_node_id, now).await
+    }
+
+    async fn get_group_member(
+        &self,
+        group_id: &str,
+        node_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<GroupMemberView>, StoreError> {
+        self.get_group_member_impl(group_id, node_id, now).await
+    }
+
+    async fn list_group_members(
+        &self,
+        group_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<GroupMemberView>, StoreError> {
+        self.list_group_members_impl(group_id, now).await
+    }
+
+    async fn update_group_member(
+        &self,
+        group_id: &str,
+        target_node_id: &str,
+        actor_node_id: &str,
+        body: &UpdateGroupMemberBody,
+        now: DateTime<Utc>,
+    ) -> Result<GroupMemberView, StoreError> {
+        self.update_group_member_impl(group_id, target_node_id, actor_node_id, body, now)
+            .await
+    }
+
+    async fn remove_group_member(
+        &self,
+        group_id: &str,
+        target_node_id: &str,
+        actor_node_id: &str,
+    ) -> Result<(), StoreError> {
+        self.remove_group_member_impl(group_id, target_node_id, actor_node_id)
+            .await
+    }
+
+    async fn list_group_agents(
+        &self,
+        group_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<astmora_mesh::proto::GroupAgentView>, StoreError> {
+        self.list_group_agents_impl(group_id, now).await
+    }
+
+    async fn add_group_agent(
+        &self,
+        group_id: &str,
+        host: &DeviceRecord,
+        req: &astmora_mesh::proto::AddGroupAgentRequest,
+        now: DateTime<Utc>,
+    ) -> Result<astmora_mesh::proto::GroupAgentView, StoreError> {
+        self.add_group_agent_impl(group_id, host, req, now).await
+    }
+
+    async fn remove_group_agent(
+        &self,
+        group_id: &str,
+        target_node_id: &str,
+        agent_id: &str,
+        actor_node_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        self.remove_group_agent_impl(group_id, target_node_id, agent_id, actor_node_id, now)
+            .await
+    }
+
+    async fn insert_group_file(
+        &self,
+        group_id: &str,
+        uploader: &DeviceRecord,
+        file_id: &str,
+        file_name: &str,
+        mime_type: &str,
+        size_bytes: u64,
+        sha256: &str,
+        meta: &serde_json::Value,
+        storage_backend: &str,
+        storage_key: &str,
+        message_seq: Option<i64>,
+        now: DateTime<Utc>,
+    ) -> Result<astmora_mesh::proto::GroupFileView, StoreError> {
+        self.insert_group_file_impl(
+            group_id,
+            uploader,
+            file_id,
+            file_name,
+            mime_type,
+            size_bytes,
+            sha256,
+            meta,
+            storage_backend,
+            storage_key,
+            message_seq,
+            now,
+        )
+        .await
+    }
+
+    async fn list_group_files(
+        &self,
+        group_id: &str,
+        limit: u32,
+    ) -> Result<Vec<astmora_mesh::proto::GroupFileView>, StoreError> {
+        self.list_group_files_impl(group_id, limit).await
+    }
+
+    async fn get_group_file(
+        &self,
+        group_id: &str,
+        file_id: &str,
+    ) -> Result<Option<(astmora_mesh::proto::GroupFileView, String)>, StoreError> {
+        self.get_group_file_impl(group_id, file_id).await
+    }
+
+    async fn delete_group_file(
+        &self,
+        group_id: &str,
+        file_id: &str,
+        actor_node_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(astmora_mesh::proto::GroupFileView, String), StoreError> {
+        self.delete_group_file_impl(group_id, file_id, actor_node_id, now)
+            .await
+    }
+
+    async fn create_join_request(
+        &self,
+        group_id: &str,
+        requester: &DeviceRecord,
+        message: &str,
+    ) -> Result<JoinRequestView, StoreError> {
+        self.create_join_request_impl(group_id, requester, message)
+            .await
+    }
+
+    async fn list_join_requests(&self, group_id: &str) -> Result<Vec<JoinRequestView>, StoreError> {
+        self.list_join_requests_impl(group_id).await
+    }
+
+    async fn review_join_request(
+        &self,
+        group_id: &str,
+        request_id: &str,
+        reviewer_node_id: &str,
+        body: &ReviewJoinRequestBody,
+    ) -> Result<JoinRequestView, StoreError> {
+        self.review_join_request_impl(group_id, request_id, reviewer_node_id, body)
+            .await
+    }
+
+    async fn append_group_event(
+        &self,
+        group_id: &str,
+        sender: &DeviceRecord,
+        req: &PostGroupEventRequest,
+    ) -> Result<GroupEventView, StoreError> {
+        self.append_group_event_impl(group_id, sender, req).await
+    }
+
+    async fn pull_group_catchup(
+        &self,
+        group_id: &str,
+        requester_node_id: &str,
+        after_seq: i64,
+        limit: u32,
+        now: DateTime<Utc>,
+    ) -> Result<GroupCatchupResponse, StoreError> {
+        self.pull_group_catchup_impl(group_id, requester_node_id, after_seq, limit, now)
+            .await
+    }
+
+    async fn write_group_summary(
+        &self,
+        group_id: &str,
+        author: &DeviceRecord,
+        req: &PostGroupSummaryRequest,
+    ) -> Result<GroupSummaryView, StoreError> {
+        self.write_group_summary_impl(group_id, author, req).await
+    }
+
+    async fn reclaim_expired_tasks(
+        &self,
+        group_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<GroupTaskView>, StoreError> {
+        self.reclaim_expired_tasks_impl(group_id, now).await
+    }
+
+    async fn list_group_tasks(
+        &self,
+        group_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<GroupTaskView>, StoreError> {
+        self.list_group_tasks_impl(group_id, now).await
+    }
+
+    async fn create_group_task(
+        &self,
+        group_id: &str,
+        creator: &DeviceRecord,
+        req: &CreateGroupTaskRequest,
+    ) -> Result<(GroupTaskView, GroupEventView), StoreError> {
+        self.create_group_task_impl(group_id, creator, req).await
+    }
+
+    async fn claim_group_task(
+        &self,
+        group_id: &str,
+        task_id: &str,
+        claimer: &DeviceRecord,
+        lease_secs: Option<i64>,
+    ) -> Result<(GroupTaskView, GroupEventView), StoreError> {
+        self.claim_group_task_impl(group_id, task_id, claimer, lease_secs)
+            .await
+    }
+
+    async fn submit_group_task(
+        &self,
+        group_id: &str,
+        task_id: &str,
+        submitter: &DeviceRecord,
+        req: &SubmitGroupTaskResultRequest,
+    ) -> Result<(GroupTaskView, GroupEventView), StoreError> {
+        self.submit_group_task_impl(group_id, task_id, submitter, req)
+            .await
+    }
+
+    async fn review_group_task(
+        &self,
+        group_id: &str,
+        task_id: &str,
+        reviewer: &DeviceRecord,
+        req: &ReviewGroupTaskRequest,
+    ) -> Result<(GroupTaskView, GroupEventView), StoreError> {
+        self.review_group_task_impl(group_id, task_id, reviewer, req)
+            .await
+    }
+}

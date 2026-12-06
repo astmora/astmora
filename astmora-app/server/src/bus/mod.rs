@@ -1,0 +1,855 @@
+pub mod choices;
+pub mod notices;
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use tokio::sync::broadcast;
+
+use crate::{
+    domain::{AgentConfig, DomainError, SessionKind, SharedSqlite},
+    llm::ToolDefinition,
+    runtime::{
+        BroadcastEvent, Runtime, RuntimeEvent, ToolContext, ToolExecutionOutput, ToolProvider,
+        ToolSafetyClass,
+    },
+};
+
+pub use choices::{
+    ChoiceBroker, ChoiceCard, ChoiceDelivery, ChoiceError, ChoiceListResponse, ChoiceMode,
+    ChoiceOption, ChoiceStatus, NewChoiceCard,
+};
+pub use notices::{
+    AttentionLevel, NewNotice, ServiceNotice, ServiceNoticeLevel, ServiceNoticeList,
+    ServiceNoticeStore,
+};
+
+const DEFAULT_CHOICE_TIMEOUT_SECS: u64 = 300;
+const MIN_CHOICE_TIMEOUT_SECS: u64 = 1;
+const MAX_CHOICE_TIMEOUT_SECS: u64 = 3600;
+const BUS_CHANNEL_CAPACITY: usize = 256;
+
+/// Live workbench bus events pushed to all connected WebSocket clients (`/ws`).
+#[derive(Clone, Debug)]
+pub enum BusSignal {
+    Choice {
+        event: &'static str,
+        id: String,
+        status: ChoiceStatus,
+        choice: Box<ChoiceCard>,
+    },
+    ServiceNotices {
+        unread_count: usize,
+    },
+}
+
+/// Multi-client Workbench Attention Bus uniting:
+/// 1. Persistent `L0`–`L3` Service Notices (`service_notices` table on `SharedSqlite`),
+/// 2. Blocking interactive `ask_choice` Choice Cards (`ChoiceBroker`),
+/// 3. Live cross-client WebSocket signal fan-out (`BusSignal`),
+/// 4. First-party `astmora-core` `ToolProvider` plugin (`ask_choice` + `notify_user`).
+#[derive(Clone)]
+pub struct AttentionBus {
+    notices: ServiceNoticeStore,
+    choices: ChoiceBroker,
+    signals: broadcast::Sender<BusSignal>,
+    approval_notices: Arc<Mutex<HashMap<String, String>>>,
+    credential_notices: Arc<Mutex<HashMap<String, String>>>,
+}
+
+impl AttentionBus {
+    pub fn from_shared(db: SharedSqlite) -> Result<Self, DomainError> {
+        let notices = ServiceNoticeStore::from_shared(db)?;
+        let (signals, _) = broadcast::channel(BUS_CHANNEL_CAPACITY);
+        Ok(Self {
+            notices,
+            choices: ChoiceBroker::new(),
+            signals,
+            approval_notices: Arc::new(Mutex::new(HashMap::new())),
+            credential_notices: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
+    pub fn in_memory() -> Result<Self, DomainError> {
+        let notices = ServiceNoticeStore::open_in_memory()?;
+        let (signals, _) = broadcast::channel(BUS_CHANNEL_CAPACITY);
+        Ok(Self {
+            notices,
+            choices: ChoiceBroker::new(),
+            signals,
+            approval_notices: Arc::new(Mutex::new(HashMap::new())),
+            credential_notices: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<BusSignal> {
+        self.signals.subscribe()
+    }
+
+    pub fn publish_notice(&self, notice: NewNotice) -> Result<ServiceNotice, DomainError> {
+        let (saved, unread_count) = self.notices.publish(notice)?;
+        let _ = self
+            .signals
+            .send(BusSignal::ServiceNotices { unread_count });
+        Ok(saved)
+    }
+
+    pub fn list_notices(&self, limit: usize) -> Result<ServiceNoticeList, DomainError> {
+        self.notices.list(limit)
+    }
+
+    pub fn mark_notices_read(
+        &self,
+        ids: &[String],
+        all: bool,
+    ) -> Result<(usize, usize), DomainError> {
+        let (updated, unread_count) = self.notices.mark_read(ids, all)?;
+        if updated > 0 {
+            let _ = self
+                .signals
+                .send(BusSignal::ServiceNotices { unread_count });
+        }
+        Ok((updated, unread_count))
+    }
+
+    pub fn delete_notice(&self, id: &str) -> Result<(bool, usize), DomainError> {
+        let (deleted, unread_count) = self.notices.delete(id)?;
+        if deleted {
+            let _ = self
+                .signals
+                .send(BusSignal::ServiceNotices { unread_count });
+        }
+        Ok((deleted, unread_count))
+    }
+
+    pub fn clear_notices(&self, only_read: bool) -> Result<(usize, usize), DomainError> {
+        let (removed, unread_count) = self.notices.clear(only_read)?;
+        if removed > 0 {
+            let _ = self
+                .signals
+                .send(BusSignal::ServiceNotices { unread_count });
+        }
+        Ok((removed, unread_count))
+    }
+
+    pub fn unread_notice_count(&self) -> usize {
+        self.notices.unread_count().unwrap_or(0)
+    }
+
+    pub fn list_choices(
+        &self,
+        agent: Option<&str>,
+        session: Option<&str>,
+        pending_only: bool,
+    ) -> ChoiceListResponse {
+        self.choices.list(agent, session, pending_only)
+    }
+
+    pub fn answer_choice(
+        &self,
+        id: &str,
+        selected_ids: Vec<String>,
+        custom_text: Option<String>,
+    ) -> Result<ChoiceCard, ChoiceError> {
+        let (card, linked_notice_id) = self.choices.answer(id, selected_ids, custom_text)?;
+        self.resolve_linked_notice(linked_notice_id);
+        let _ = self.signals.send(BusSignal::Choice {
+            event: "updated",
+            id: card.id.clone(),
+            status: card.status,
+            choice: Box::new(card.clone()),
+        });
+        Ok(card)
+    }
+
+    pub fn cancel_choice(&self, id: &str) -> Result<ChoiceCard, ChoiceError> {
+        let (card, linked_notice_id) = self.choices.cancel(id)?;
+        self.resolve_linked_notice(linked_notice_id);
+        let _ = self.signals.send(BusSignal::Choice {
+            event: "updated",
+            id: card.id.clone(),
+            status: card.status,
+            choice: Box::new(card.clone()),
+        });
+        Ok(card)
+    }
+
+    /// Create a pending interactive choice card, raise an `L3` service notice across all clients,
+    /// broadcast the `choice` WS frame, and await user selection/cancellation or timeout.
+    pub async fn ask_choice(&self, spec: NewChoiceCard, timeout: Duration) -> (ChoiceCard, bool) {
+        let notice_detail = spec
+            .prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| {
+                spec.options
+                    .iter()
+                    .map(|o| o.label.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" / ")
+            });
+
+        let linked_notice_id = self
+            .publish_notice(NewNotice {
+                level: ServiceNoticeLevel::Info,
+                attention_level: AttentionLevel::L3,
+                category: "choice".into(),
+                title: format!("待你决策：{}", spec.title),
+                detail: notice_detail,
+                agent_id: spec.agent_id.clone(),
+                agent_name: spec.agent_name.clone().unwrap_or_default(),
+                session_id: spec.session_id.clone(),
+                deduplicate: false,
+            })
+            .ok()
+            .map(|n| n.id);
+
+        let (card, rx) = self.choices.create_pending(spec, linked_notice_id);
+        let card_id = card.id.clone();
+        let _ = self.signals.send(BusSignal::Choice {
+            event: "created",
+            id: card_id.clone(),
+            status: ChoiceStatus::Pending,
+            choice: Box::new(card.clone()),
+        });
+
+        // Guard ensures dropping the future (e.g. session stop/abort) never leaves a zombie card.
+        let mut guard = PendingChoiceGuard {
+            bus: self.clone(),
+            choice_id: card_id.clone(),
+            armed: true,
+        };
+
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(resolved)) => {
+                guard.armed = false;
+                (resolved, false)
+            }
+            Ok(Err(_)) => {
+                guard.armed = false;
+                let fallback = self.cancel_pending_internal(&card_id).unwrap_or(card);
+                (fallback, false)
+            }
+            Err(_) => {
+                guard.armed = false;
+                let timed_out_card = self.cancel_pending_internal(&card_id).unwrap_or(card);
+                (timed_out_card, true)
+            }
+        }
+    }
+
+    fn cancel_pending_internal(&self, id: &str) -> Option<ChoiceCard> {
+        let (card, linked_notice_id) = self.choices.cancel_if_pending(id)?;
+        self.resolve_linked_notice(linked_notice_id);
+        let _ = self.signals.send(BusSignal::Choice {
+            event: "updated",
+            id: card.id.clone(),
+            status: card.status,
+            choice: Box::new(card.clone()),
+        });
+        Some(card)
+    }
+
+    fn resolve_linked_notice(&self, linked_notice_id: Option<String>) {
+        if let Some(notice_id) = linked_notice_id {
+            let _ = self.mark_notices_read(&[notice_id], false);
+        }
+    }
+
+    /// Build the `astmora-core` `ToolProvider` that exposes `ask_choice` and `notify_user`
+    /// to agents without modifying kernel source code.
+    pub fn tool_provider(&self) -> Arc<dyn ToolProvider> {
+        Arc::new(WorkbenchToolProvider { bus: self.clone() })
+    }
+
+    /// Spawn a lightweight background observer that automatically translates critical
+    /// `astmora-core` `RuntimeEvent` broadcasts into persistent `L1`–`L3` service notices.
+    pub fn spawn_runtime_observer(&self, runtime: &Runtime) -> tokio::task::JoinHandle<()> {
+        let bus = self.clone();
+        let rt = runtime.clone();
+        let mut rx = runtime.subscribe_events();
+        tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(BroadcastEvent { agent_id, event }) => {
+                        bus.handle_runtime_event(&rt, &agent_id, &event);
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        })
+    }
+
+    fn handle_runtime_event(&self, runtime: &Runtime, agent_id: &str, event: &RuntimeEvent) {
+        let agent_name = if agent_id.is_empty() {
+            String::new()
+        } else {
+            runtime
+                .agents()
+                .get(agent_id)
+                .map(|a| a.name)
+                .unwrap_or_else(|_| agent_id.to_owned())
+        };
+
+        let maybe_notice = match event {
+            RuntimeEvent::Error {
+                session_id,
+                message,
+            } => {
+                // Intentional user cancellations should not trigger error alerts.
+                if message.to_ascii_lowercase().contains("cancel") {
+                    None
+                } else {
+                    Some(NewNotice {
+                        level: ServiceNoticeLevel::Error,
+                        attention_level: AttentionLevel::L3,
+                        category: "runtime".into(),
+                        title: format!("{agent_name} 执行出错"),
+                        detail: message.clone(),
+                        agent_id: agent_id.to_owned(),
+                        agent_name,
+                        session_id: session_id.clone(),
+                        deduplicate: true,
+                    })
+                }
+            }
+            RuntimeEvent::CompactCompleted {
+                target_agent_id,
+                target_session_id,
+                ok: false,
+                ..
+            } => {
+                let target_name = runtime
+                    .agents()
+                    .get(target_agent_id)
+                    .map(|a| a.name)
+                    .unwrap_or_else(|_| target_agent_id.clone());
+                Some(NewNotice {
+                    level: ServiceNoticeLevel::Warning,
+                    attention_level: AttentionLevel::L2,
+                    category: "compact".into(),
+                    title: format!("{target_name} 后台上下文整理失败"),
+                    detail: format!("窗口 {target_session_id} 的异步整理任务未成功应用，将保留当前上下文继续运行。"),
+                    agent_id: target_agent_id.clone(),
+                    agent_name: target_name,
+                    session_id: target_session_id.clone(),
+                    deduplicate: true,
+                })
+            }
+            RuntimeEvent::SoulTakeoverRecovered {
+                slot,
+                rolled_back,
+                intent,
+                ..
+            } => Some(NewNotice {
+                level: if *rolled_back {
+                    ServiceNoticeLevel::Warning
+                } else {
+                    ServiceNoticeLevel::Info
+                },
+                attention_level: if *rolled_back {
+                    AttentionLevel::L2
+                } else {
+                    AttentionLevel::L1
+                },
+                category: "system".into(),
+                title: if *rolled_back {
+                    format!("热更新已自动回滚至 {slot}")
+                } else {
+                    format!("热更新接管完成（槽位 {slot}）")
+                },
+                detail: intent.clone(),
+                agent_id: agent_id.to_owned(),
+                agent_name,
+                session_id: String::new(),
+                deduplicate: false,
+            }),
+            RuntimeEvent::HubDelegationFinished {
+                target_agent_id,
+                session_id,
+                ok: false,
+                deliverable,
+                ..
+            } => {
+                let target_name = runtime
+                    .agents()
+                    .get(target_agent_id)
+                    .map(|a| a.name)
+                    .unwrap_or_else(|_| target_agent_id.clone());
+                Some(NewNotice {
+                    level: ServiceNoticeLevel::Warning,
+                    attention_level: AttentionLevel::L2,
+                    category: "delegation".into(),
+                    title: format!("委派给 {target_name} 的任务失败"),
+                    detail: deliverable.chars().take(240).collect(),
+                    agent_id: target_agent_id.clone(),
+                    agent_name: target_name,
+                    session_id: session_id.clone(),
+                    deduplicate: true,
+                })
+            }
+            RuntimeEvent::ApprovalRequired {
+                session_id,
+                approval_id,
+                tool_name,
+                reason,
+                summary,
+                title,
+                ..
+            } => {
+                let notice_title = title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| format!("待你审批：{tool_name}"));
+                let detail = if !summary.trim().is_empty() {
+                    summary.clone()
+                } else {
+                    reason.clone()
+                };
+                if let Ok(saved) = self.publish_notice(NewNotice {
+                    level: ServiceNoticeLevel::Warning,
+                    attention_level: AttentionLevel::L3,
+                    category: "approval".into(),
+                    title: notice_title,
+                    detail,
+                    agent_id: agent_id.to_owned(),
+                    agent_name,
+                    session_id: session_id.clone(),
+                    deduplicate: false,
+                }) {
+                    if let Ok(mut map) = self.approval_notices.lock() {
+                        if map.len() > 256 {
+                            map.clear();
+                        }
+                        map.insert(approval_id.clone(), saved.id);
+                    }
+                }
+                None
+            }
+            RuntimeEvent::ApprovalResolved { approval_id, .. } => {
+                let linked_id = self
+                    .approval_notices
+                    .lock()
+                    .ok()
+                    .and_then(|mut map| map.remove(approval_id));
+                self.resolve_linked_notice(linked_id);
+                None
+            }
+            RuntimeEvent::CredentialRequired {
+                session_id,
+                request_id,
+                name,
+                credential_id,
+                reason,
+                ..
+            } => {
+                let display = if !name.trim().is_empty() {
+                    name.trim()
+                } else {
+                    credential_id.trim()
+                };
+                if let Ok(saved) = self.publish_notice(NewNotice {
+                    level: ServiceNoticeLevel::Info,
+                    attention_level: AttentionLevel::L3,
+                    category: "credential".into(),
+                    title: format!("待填凭证：{display}"),
+                    detail: reason.clone(),
+                    agent_id: agent_id.to_owned(),
+                    agent_name,
+                    session_id: session_id.clone(),
+                    deduplicate: false,
+                }) {
+                    if let Ok(mut map) = self.credential_notices.lock() {
+                        if map.len() > 256 {
+                            map.clear();
+                        }
+                        map.insert(request_id.clone(), saved.id);
+                    }
+                }
+                None
+            }
+            RuntimeEvent::CredentialResolved { request_id, .. } => {
+                let linked_id = self
+                    .credential_notices
+                    .lock()
+                    .ok()
+                    .and_then(|mut map| map.remove(request_id));
+                self.resolve_linked_notice(linked_id);
+                None
+            }
+            RuntimeEvent::SecurityBlocked {
+                session_id,
+                tool_name,
+                risk,
+                reason,
+                ..
+            } => Some(NewNotice {
+                level: ServiceNoticeLevel::Warning,
+                attention_level: AttentionLevel::L2,
+                category: "security".into(),
+                title: format!("{agent_name} 触发安全策略拦截 ({tool_name} · {risk})"),
+                detail: reason.clone(),
+                agent_id: agent_id.to_owned(),
+                agent_name,
+                session_id: session_id.clone(),
+                deduplicate: true,
+            }),
+            RuntimeEvent::ScheduleFired {
+                session_id,
+                content,
+                triggered_turn: true,
+                ..
+            } => Some(NewNotice {
+                level: ServiceNoticeLevel::Info,
+                attention_level: AttentionLevel::L1,
+                category: "schedule".into(),
+                title: format!("{agent_name} 定时唤醒已触发"),
+                detail: content.chars().take(240).collect(),
+                agent_id: agent_id.to_owned(),
+                agent_name,
+                session_id: session_id.clone(),
+                deduplicate: false,
+            }),
+            _ => None,
+        };
+
+        if let Some(notice) = maybe_notice {
+            if let Err(err) = self.publish_notice(notice) {
+                tracing::warn!(%err, "failed to record runtime event into service_notices");
+            }
+        }
+    }
+}
+
+struct PendingChoiceGuard {
+    bus: AttentionBus,
+    choice_id: String,
+    armed: bool,
+}
+
+impl Drop for PendingChoiceGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.bus.cancel_pending_internal(&self.choice_id);
+        }
+    }
+}
+
+/// First-party workbench `ToolProvider` injected into `astmora-core` via
+/// `Runtime::register_tool_provider`.
+struct WorkbenchToolProvider {
+    bus: AttentionBus,
+}
+
+#[async_trait]
+impl ToolProvider for WorkbenchToolProvider {
+    fn id(&self) -> &str {
+        "astmora-workbench-bus"
+    }
+
+    fn tools_for_session(&self, agent: &AgentConfig, kind: SessionKind) -> Vec<ToolDefinition> {
+        if agent.persona.eq_ignore_ascii_case("project_owner") {
+            return Vec::new();
+        }
+        match kind {
+            SessionKind::Main | SessionKind::Fork => {
+                vec![ask_choice_tool_def(), notify_user_tool_def()]
+            }
+            SessionKind::Background => vec![notify_user_tool_def()],
+            SessionKind::Compact | SessionKind::Review => Vec::new(),
+        }
+    }
+
+    fn classify_safety(&self, _name: &str, _arguments: &Value) -> ToolSafetyClass {
+        ToolSafetyClass::ExclusiveSerial
+    }
+
+    async fn execute(
+        &self,
+        ctx: &ToolContext,
+        name: &str,
+        arguments: &Value,
+    ) -> Option<ToolExecutionOutput> {
+        match name {
+            "ask_choice" => Some(self.exec_ask_choice(ctx, arguments).await),
+            "notify_user" => Some(self.exec_notify_user(ctx, arguments)),
+            _ => None,
+        }
+    }
+}
+
+impl WorkbenchToolProvider {
+    async fn exec_ask_choice(&self, ctx: &ToolContext, args: &Value) -> ToolExecutionOutput {
+        let title = args
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(title) = title else {
+            return ToolExecutionOutput::err("ask_choice requires a non-empty `title`");
+        };
+
+        let raw_options = args.get("options").and_then(Value::as_array);
+        let Some(raw_options) = raw_options else {
+            return ToolExecutionOutput::err("ask_choice requires an `options` array");
+        };
+
+        let mut options = Vec::with_capacity(raw_options.len());
+        for (idx, item) in raw_options.iter().enumerate() {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let label = obj
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let Some(label) = label else {
+                continue;
+            };
+            let id = obj
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("opt_{}", idx + 1));
+            if options.iter().any(|o: &ChoiceOption| o.id == id) {
+                continue;
+            }
+            let desc = obj
+                .get("desc")
+                .or_else(|| obj.get("description"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let recommended = obj.get("recommended").and_then(Value::as_bool);
+            options.push(ChoiceOption {
+                id,
+                label: label.to_owned(),
+                desc,
+                recommended,
+            });
+        }
+        if options.is_empty() {
+            return ToolExecutionOutput::err(
+                "ask_choice requires at least one valid option with a non-empty `label`",
+            );
+        }
+
+        let prompt = args
+            .get("prompt")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let mode = args
+            .get("mode")
+            .and_then(Value::as_str)
+            .map(ChoiceMode::parse)
+            .unwrap_or(ChoiceMode::Single);
+        let allow_custom = args
+            .get("allow_custom")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let delivery = args
+            .get("delivery")
+            .and_then(Value::as_str)
+            .map(ChoiceDelivery::parse)
+            .unwrap_or(ChoiceDelivery::Auto);
+        let timeout_secs = args
+            .get("timeout_sec")
+            .or_else(|| args.get("timeout_secs"))
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_CHOICE_TIMEOUT_SECS)
+            .clamp(MIN_CHOICE_TIMEOUT_SECS, MAX_CHOICE_TIMEOUT_SECS);
+
+        let (resolved, timed_out) = self
+            .bus
+            .ask_choice(
+                NewChoiceCard {
+                    agent_id: ctx.agent.id.clone(),
+                    agent_name: Some(ctx.agent.name.clone()),
+                    session_id: ctx.session_id.clone(),
+                    title: title.to_owned(),
+                    prompt,
+                    mode,
+                    options,
+                    allow_custom,
+                    delivery,
+                },
+                Duration::from_secs(timeout_secs),
+            )
+            .await;
+
+        ToolExecutionOutput::ok_json(json!({
+            "ok": resolved.status == ChoiceStatus::Answered,
+            "choice_id": resolved.id,
+            "status": resolved.status,
+            "timed_out": timed_out,
+            "selected_ids": resolved.selected_ids.unwrap_or_default(),
+            "selected_labels": resolved.selected_labels.unwrap_or_default(),
+            "custom_text": resolved.custom_text,
+        }))
+    }
+
+    fn exec_notify_user(&self, ctx: &ToolContext, args: &Value) -> ToolExecutionOutput {
+        let title = args
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(title) = title else {
+            return ToolExecutionOutput::err("notify_user requires a non-empty `title`");
+        };
+        let detail = args
+            .get("detail")
+            .or_else(|| args.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let attention_level = args
+            .get("attention_level")
+            .and_then(Value::as_str)
+            .and_then(AttentionLevel::parse)
+            .unwrap_or(AttentionLevel::L1);
+        let level = args
+            .get("level")
+            .and_then(Value::as_str)
+            .and_then(ServiceNoticeLevel::parse)
+            .unwrap_or_else(|| attention_level.default_notice_level());
+        let category = args
+            .get("category")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("agent")
+            .to_owned();
+        let deduplicate = args
+            .get("deduplicate")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        match self.bus.publish_notice(NewNotice {
+            level,
+            attention_level,
+            category,
+            title: title.to_owned(),
+            detail,
+            agent_id: ctx.agent.id.clone(),
+            agent_name: ctx.agent.name.clone(),
+            session_id: ctx.session_id.clone(),
+            deduplicate,
+        }) {
+            Ok(notice) => ToolExecutionOutput::ok_json(json!({
+                "ok": true,
+                "notice": notice,
+            })),
+            Err(err) => ToolExecutionOutput::err(format!("failed to publish notice: {err}")),
+        }
+    }
+}
+
+fn ask_choice_tool_def() -> ToolDefinition {
+    ToolDefinition {
+        name: "ask_choice".into(),
+        description: "向用户展示交互式选择卡片（单选/多选/可补充自定义文本），并通过 L3 注意力通知提醒用户决策。调用后会等待用户确认或取消并返回结构化选择结果。适用于方案拍板、高风险确认、多路径分歧等需要人类决策的场景。".into(),
+        parameters: json!({
+            "type": "object",
+            "required": ["title", "options"],
+            "properties": {
+                "title": {
+                    "type": "string",
+                    "description": "卡片标题（简短明确，如“选择数据库迁移方案”）"
+                },
+                "prompt": {
+                    "type": "string",
+                    "description": "补充说明或上下文背景"
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["single", "multi"],
+                    "description": "single（默认单选）或 multi（多选）"
+                },
+                "options": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "required": ["id", "label"],
+                        "properties": {
+                            "id": { "type": "string" },
+                            "label": { "type": "string" },
+                            "desc": { "type": "string" },
+                            "recommended": { "type": "boolean" }
+                        }
+                    }
+                },
+                "allow_custom": {
+                    "type": "boolean",
+                    "description": "是否允许用户输入自定义补充说明（默认 true）"
+                },
+                "delivery": {
+                    "type": "string",
+                    "enum": ["auto", "chat", "overlay"],
+                    "description": "展示方式：auto / chat / overlay（默认 auto）"
+                },
+                "timeout_sec": {
+                    "type": "integer",
+                    "description": "等待用户响应的超时秒数（默认 300）"
+                }
+            }
+        }),
+    }
+}
+
+fn notify_user_tool_def() -> ToolDefinition {
+    ToolDefinition {
+        name: "notify_user".into(),
+        description: "向用户工作台注意力总线发布 L0-L3 分级通知（非阻塞）：L0 静默审计、L1 常规播报、L2 需关注预警、L3 强提醒告警。".into(),
+        parameters: json!({
+            "type": "object",
+            "required": ["title"],
+            "properties": {
+                "title": {
+                    "type": "string",
+                    "description": "通知标题"
+                },
+                "detail": {
+                    "type": "string",
+                    "description": "详细内容"
+                },
+                "attention_level": {
+                    "type": "string",
+                    "enum": ["L0", "L1", "L2", "L3"],
+                    "description": "注意力等级：L0 静默审计、L1 常规信息、L2 重要提醒、L3 紧急告警（默认 L1）"
+                },
+                "level": {
+                    "type": "string",
+                    "enum": ["info", "warning", "error"],
+                    "description": "通知严重度，默认根据 attention_level 自动推导"
+                },
+                "category": {
+                    "type": "string",
+                    "description": "业务分类（如 agent / system / deploy / patrol）"
+                },
+                "deduplicate": {
+                    "type": "boolean",
+                    "description": "是否对同标题未读通知去重累加计数（默认 false）"
+                }
+            }
+        }),
+    }
+}

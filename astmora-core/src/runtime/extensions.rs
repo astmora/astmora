@@ -1,0 +1,744 @@
+use std::{
+    path::PathBuf,
+    sync::{Arc, RwLock},
+};
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{
+    domain::{AgentConfig, SessionKind},
+    llm::{AcpAgentInfo, AcpError, AcpEvent, AcpTurnOutcome, AcpTurnRequest, ToolDefinition},
+};
+use tokio::sync::{mpsc, watch};
+
+use super::{
+    engine::TurnOutcome,
+    security::{ReviewStageSpec, RiskLevel},
+    tools::{ToolExecutionOutput, ToolSafetyClass},
+};
+
+/// Context passed to external `ToolProvider` implementations and `RuntimeHook` interceptors.
+#[derive(Clone, Debug)]
+pub struct ToolContext {
+    pub agent: AgentConfig,
+    pub session_id: String,
+    pub session_kind: SessionKind,
+    pub base_cwd: PathBuf,
+    pub workspace_root: PathBuf,
+}
+
+/// Extension socket for host applications to register native domain tools
+/// (e.g. Android device autopilot, WeChat channel tools, `ask_choice` interactive cards)
+/// directly into `astmora-core` without modifying kernel source code.
+#[async_trait]
+pub trait ToolProvider: Send + Sync {
+    /// Unique provider identifier (used for idempotent replacement / unregistration).
+    fn id(&self) -> &str;
+
+    /// Return additional tool definitions available for the given agent & session kind.
+    fn tools_for_session(&self, agent: &AgentConfig, kind: SessionKind) -> Vec<ToolDefinition>;
+
+    /// Optional session-ID-aware override (used by fixed triad governance windows `review` / `guardian` / `builder`).
+    fn tools_for_session_with_id(
+        &self,
+        agent: &AgentConfig,
+        kind: SessionKind,
+        _session_id: &str,
+    ) -> Vec<ToolDefinition> {
+        self.tools_for_session(agent, kind)
+    }
+
+    /// Concurrency & speculative pre-execution safety class for a custom tool.
+    /// Defaults to `ExclusiveSerial` for maximum safety.
+    fn classify_safety(&self, _name: &str, _arguments: &Value) -> ToolSafetyClass {
+        ToolSafetyClass::ExclusiveSerial
+    }
+
+    /// Execute the named tool if owned by this provider; return `None` if unhandled.
+    async fn execute(
+        &self,
+        ctx: &ToolContext,
+        name: &str,
+        arguments: &Value,
+    ) -> Option<ToolExecutionOutput>;
+}
+
+/// Structured approval request emitted by a hook (`ProjectHookRunner`, `PluginHookRunner`,
+/// or host `RuntimeHook`) and executed by the unified Astmora Review Flow Engine.
+#[derive(Clone, Debug)]
+pub struct ToolApprovalPrompt {
+    pub source: String,
+    pub category: Option<String>,
+    pub flow: String,
+    pub risk: RiskLevel,
+    pub title: String,
+    pub summary: String,
+    pub reason: String,
+    pub approval_key: String,
+    pub details: Option<Value>,
+    pub allowed_decisions: Vec<String>,
+    pub stages: Vec<ReviewStageSpec>,
+    pub timeout_secs: Option<u64>,
+    pub approved_arguments: Value,
+    pub downgrade_label: Option<String>,
+    pub downgrade_arguments: Option<Value>,
+}
+
+/// Decision returned by `RuntimeHook::before_tool_call`.
+#[derive(Clone, Debug)]
+pub enum ToolHookDecision {
+    /// Proceed with execution using the supplied (original or rewritten) JSON arguments.
+    Allow(Value),
+    /// Pause execution and route through the unified Astmora Review Flow Engine.
+    AskApproval(Box<ToolApprovalPrompt>),
+    /// Block execution and return a structured error message to the model
+    /// (e.g. Phase 2 approval gate, directory sandbox, or policy violation).
+    Deny(String),
+}
+
+/// Extension socket for host applications to intercept runtime lifecycle & tool execution
+/// (approval gates, OS sandbox checks, audit logging, custom prompt overlays, post-processing).
+#[async_trait]
+pub trait RuntimeHook: Send + Sync {
+    /// Unique hook identifier (used for idempotent replacement / unregistration).
+    fn id(&self) -> &str;
+
+    /// Optional extra system-prompt section appended by the host application.
+    fn extra_system_prompt(&self, _agent: &AgentConfig, _kind: SessionKind) -> Option<String> {
+        None
+    }
+
+    /// Intercept right before any built-in or external tool runs.
+    async fn before_tool_call(
+        &self,
+        _ctx: &ToolContext,
+        _name: &str,
+        arguments: &Value,
+    ) -> ToolHookDecision {
+        ToolHookDecision::Allow(arguments.clone())
+    }
+
+    /// Observe or transform a tool's output before persistence and event broadcast.
+    async fn after_tool_call(
+        &self,
+        _ctx: &ToolContext,
+        _name: &str,
+        _arguments: &Value,
+        output: ToolExecutionOutput,
+    ) -> ToolExecutionOutput {
+        output
+    }
+
+    /// Observe completion of a conversational turn.
+    async fn on_turn_complete(&self, _agent: &AgentConfig, _outcome: &TurnOutcome) {}
+}
+
+/// Environment & capabilities metadata of a peer device bound to an agent or session,
+/// supplied by the host application via [`RemoteWorkspaceExecutor::device_context`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemoteDeviceContext {
+    pub device_id: String,
+    pub name: String,
+    pub os: Option<String>,
+    pub workspace: Option<String>,
+    pub default_cwd: Option<String>,
+    pub full_disk: bool,
+    pub online: bool,
+    pub available_acp_agents: Vec<String>,
+}
+
+/// Host-provided executor for transparently routing built-in workspace tools
+/// (`read`, `glob`, `grep`, `write`, `edit`, `apply_patch`, `bash`) to a session-bound remote device CLI.
+#[async_trait]
+pub trait RemoteWorkspaceExecutor: Send + Sync {
+    async fn execute(
+        &self,
+        device_id: &str,
+        ctx: &ToolContext,
+        tool_name: &str,
+        arguments: &Value,
+    ) -> ToolExecutionOutput;
+
+    /// Optional metadata describing the remote device (OS, name, workspace/full-disk scope,
+    /// online status, and available ACP agents) so system prompts accurately reflect the target host.
+    fn device_context(&self, _device_id: &str) -> Option<RemoteDeviceContext> {
+        None
+    }
+}
+
+/// Host-provided executor for running ACP turns over a Remote ACP channel on a registered device.
+#[async_trait]
+pub trait RemoteAcpExecutor: Send + Sync {
+    fn list_agents(&self, device_id: &str) -> Vec<AcpAgentInfo>;
+
+    async fn probe_agent(&self, device_id: &str, acp_agent: &str) -> Option<AcpAgentInfo>;
+
+    async fn run_turn(
+        &self,
+        device_id: &str,
+        request: AcpTurnRequest,
+        events: Option<mpsc::UnboundedSender<AcpEvent>>,
+        cancel: Option<&mut watch::Receiver<bool>>,
+    ) -> Result<AcpTurnOutcome, AcpError>;
+
+    async fn close_window(&self, device_id: &str, agent_id: &str, window_id: &str);
+}
+
+// ============================================================================
+// Pluggable Memory & Knowledge Base SPI (MemoryProvider / KnowledgeProvider)
+// ============================================================================
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MemoryCapabilities {
+    #[serde(default)]
+    pub supports_vector: bool,
+    #[serde(default)]
+    pub supports_graph: bool,
+    #[serde(default)]
+    pub supports_temporal: bool,
+    #[serde(default)]
+    pub supports_deep_recall: bool,
+    #[serde(default)]
+    pub supports_kb_loop: bool,
+    #[serde(default)]
+    pub supports_manage: bool,
+    #[serde(default)]
+    pub supports_export: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct KnowledgeCapabilities {
+    #[serde(default)]
+    pub supports_vector: bool,
+    #[serde(default)]
+    pub supports_toc: bool,
+    #[serde(default)]
+    pub supports_deep_research: bool,
+    #[serde(default)]
+    pub supports_sync_dir: bool,
+    #[serde(default)]
+    pub supports_memory_loop: bool,
+}
+
+/// Scope envelope describing the active agent, workspace, and session for Memory / KB routing.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MemoryScopeContext {
+    pub agent_id: String,
+    #[serde(default)]
+    pub is_hub: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub owned_projects: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub skills: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PreTurnRecallRequest {
+    pub scope: MemoryScopeContext,
+    pub query: String,
+    #[serde(default = "default_pre_turn_memory_limit")]
+    pub memory_limit: usize,
+    #[serde(default = "default_pre_turn_kb_limit")]
+    pub kb_limit: usize,
+}
+
+fn default_pre_turn_memory_limit() -> usize {
+    5
+}
+
+fn default_pre_turn_kb_limit() -> usize {
+    2
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RecalledMemoryItem {
+    pub id: String,
+    pub kind: String,
+    pub scope: String,
+    #[serde(default)]
+    pub origin: String,
+    #[serde(default)]
+    pub confidence: f32,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub l0_summary: String,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_quote: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_to: Option<String>,
+    #[serde(default)]
+    pub score: f32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MemoryRecallRequest {
+    pub scope: MemoryScopeContext,
+    pub query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_scope: Option<String>,
+    #[serde(default)]
+    pub include_historical: bool,
+    #[serde(default = "default_recall_limit")]
+    pub limit: usize,
+}
+
+fn default_recall_limit() -> usize {
+    8
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MemoryWriteRequest {
+    pub scope: MemoryScopeContext,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_scope: Option<String>,
+    #[serde(default = "default_memory_kind")]
+    pub kind: String,
+    pub content: String,
+    #[serde(default = "default_memory_origin")]
+    pub origin: String,
+    #[serde(default = "default_memory_tier")]
+    pub tier: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_quote: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<bool>,
+}
+
+fn default_memory_kind() -> String {
+    "semantic".to_owned()
+}
+
+fn default_memory_origin() -> String {
+    "user_explicit".to_owned()
+}
+
+fn default_memory_tier() -> String {
+    "hot".to_owned()
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MemoryWriteResult {
+    /// Reconciliation verdict: `ADD` | `MERGE` | `SUPERSEDE` | `NOOP`.
+    pub action: String,
+    pub item_id: String,
+    pub scope: String,
+    pub kind: String,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EpisodeToolObservation {
+    pub tool_name: String,
+    pub ok: bool,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EpisodeIngestPayload {
+    pub agent_id: String,
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub owned_projects: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    pub user_text: String,
+    pub assistant_text: String,
+    #[serde(default)]
+    pub tool_observations: Vec<EpisodeToolObservation>,
+}
+
+/// Pluggable persistent memory engine SPI (implemented by `astmora-mind` or any 3rd-party adapter).
+#[async_trait]
+pub trait MemoryProvider: Send + Sync {
+    fn id(&self) -> &str;
+
+    fn capabilities(&self) -> MemoryCapabilities {
+        MemoryCapabilities::default()
+    }
+
+    /// Compact pinned core memory block injected into System Prompt prefix (stable across turns).
+    async fn core_block(&self, scope: &MemoryScopeContext) -> Result<String, String>;
+
+    /// Fast (<200ms) per-turn recall appended to the current user turn tail (preserves KV cache).
+    async fn pre_turn_recall(
+        &self,
+        req: &PreTurnRecallRequest,
+    ) -> Result<Vec<RecalledMemoryItem>, String>;
+
+    /// Explicit tool-driven memory recall (`memory_recall`).
+    async fn recall(&self, req: &MemoryRecallRequest) -> Result<Vec<RecalledMemoryItem>, String>;
+
+    /// Optional multi-hop retrospective recall synthesized by memory agents (`memory_deep_recall`).
+    async fn deep_recall(&self, _req: &MemoryRecallRequest) -> Result<String, String> {
+        Err("deep_recall is not supported by the active memory provider".to_owned())
+    }
+
+    /// Explicit fast-path write (`memory_write`), reconciled via ADD/MERGE/SUPERSEDE/NOOP.
+    async fn write(&self, req: &MemoryWriteRequest) -> Result<MemoryWriteResult, String>;
+
+    /// Fire-and-forget post-turn episode ingestion for background extraction & consolidation.
+    async fn ingest_episode(&self, episode: EpisodeIngestPayload) -> Result<(), String>;
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct KnowledgeHit {
+    pub doc_id: String,
+    pub collection_id: String,
+    #[serde(default)]
+    pub collection_name: String,
+    pub title: String,
+    /// `imported` (user-provided authoritative source) or `distilled` (promoted from verified memory).
+    #[serde(default)]
+    pub authority: String,
+    pub section_id: String,
+    #[serde(default)]
+    pub heading_path: String,
+    #[serde(default)]
+    pub line_start: usize,
+    #[serde(default)]
+    pub line_end: usize,
+    #[serde(default)]
+    pub l0_summary: String,
+    #[serde(default)]
+    pub snippet: String,
+    #[serde(default)]
+    pub score: f32,
+    /// Cross-linked memory caveats/warnings discovered via shared entities in the Memory-KB loop.
+    #[serde(default)]
+    pub memory_caveats: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct KnowledgeSearchRequest {
+    pub scope: MemoryScopeContext,
+    pub query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection_id: Option<String>,
+    #[serde(default = "default_kb_limit")]
+    pub limit: usize,
+}
+
+fn default_kb_limit() -> usize {
+    6
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct KnowledgeSectionRequest {
+    pub doc_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heading_query: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct KnowledgeSectionContent {
+    pub doc_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub authority: String,
+    pub section_id: String,
+    #[serde(default)]
+    pub heading_path: String,
+    #[serde(default)]
+    pub line_start: usize,
+    #[serde(default)]
+    pub line_end: usize,
+    pub content: String,
+    #[serde(default)]
+    pub toc: Vec<Value>,
+    #[serde(default)]
+    pub memory_caveats: Vec<String>,
+}
+
+/// Pluggable Knowledge Base SPI (implemented by `astmora-mind` KB module or any external KB).
+#[async_trait]
+pub trait KnowledgeProvider: Send + Sync {
+    fn id(&self) -> &str;
+
+    fn capabilities(&self) -> KnowledgeCapabilities {
+        KnowledgeCapabilities::default()
+    }
+
+    /// Tiny summary of mounted KB collections (titles + 1-line descriptions, never raw document bodies).
+    async fn mounted_collections_summary(
+        &self,
+        scope: &MemoryScopeContext,
+    ) -> Result<String, String>;
+
+    /// Fast (<200ms) high-confidence KB section pointers injected into the current user turn tail.
+    async fn pre_turn_hints(
+        &self,
+        req: &PreTurnRecallRequest,
+    ) -> Result<Vec<KnowledgeHit>, String>;
+
+    /// Hybrid FTS5 + vector + TOC search over Knowledge Base (`kb_search`).
+    async fn search(&self, req: &KnowledgeSearchRequest) -> Result<Vec<KnowledgeHit>, String>;
+
+    /// Read a specific document section or TOC (`kb_read_section`).
+    async fn read_section(
+        &self,
+        req: &KnowledgeSectionRequest,
+    ) -> Result<KnowledgeSectionContent, String>;
+
+    /// Multi-document synthesis with citations (`kb_deep_research`).
+    async fn deep_research(&self, _req: &KnowledgeSearchRequest) -> Result<String, String> {
+        Err("kb_deep_research is not supported by the active knowledge provider".to_owned())
+    }
+}
+
+#[derive(Default)]
+struct ExtensionRegistryInner {
+    tool_providers: Vec<Arc<dyn ToolProvider>>,
+    hooks: Vec<Arc<dyn RuntimeHook>>,
+    remote_workspace: Option<Arc<dyn RemoteWorkspaceExecutor>>,
+    remote_acp: Option<Arc<dyn RemoteAcpExecutor>>,
+    memory_provider: Option<Arc<dyn MemoryProvider>>,
+    knowledge_provider: Option<Arc<dyn KnowledgeProvider>>,
+}
+
+/// Thread-safe, lock-across-await-free registry shared between `Runtime` and `ContextManager`.
+#[derive(Clone, Default)]
+pub struct ExtensionRegistry {
+    inner: Arc<RwLock<ExtensionRegistryInner>>,
+}
+
+impl ExtensionRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register_tool_provider(&self, provider: Arc<dyn ToolProvider>) {
+        let mut guard = self.inner.write().expect("extension registry poisoned");
+        let id = provider.id().to_owned();
+        if let Some(slot) = guard.tool_providers.iter_mut().find(|p| p.id() == id) {
+            *slot = provider;
+        } else {
+            guard.tool_providers.push(provider);
+        }
+    }
+
+    pub fn unregister_tool_provider(&self, id: &str) -> bool {
+        let mut guard = self.inner.write().expect("extension registry poisoned");
+        let before = guard.tool_providers.len();
+        guard.tool_providers.retain(|p| p.id() != id);
+        guard.tool_providers.len() < before
+    }
+
+    pub fn register_hook(&self, hook: Arc<dyn RuntimeHook>) {
+        let mut guard = self.inner.write().expect("extension registry poisoned");
+        let id = hook.id().to_owned();
+        if let Some(slot) = guard.hooks.iter_mut().find(|h| h.id() == id) {
+            *slot = hook;
+        } else {
+            guard.hooks.push(hook);
+        }
+    }
+
+    pub fn unregister_hook(&self, id: &str) -> bool {
+        let mut guard = self.inner.write().expect("extension registry poisoned");
+        let before = guard.hooks.len();
+        guard.hooks.retain(|h| h.id() != id);
+        guard.hooks.len() < before
+    }
+
+    pub fn set_remote_workspace_executor(&self, executor: Option<Arc<dyn RemoteWorkspaceExecutor>>) {
+        let mut guard = self.inner.write().expect("extension registry poisoned");
+        guard.remote_workspace = executor;
+    }
+
+    pub fn remote_workspace_executor(&self) -> Option<Arc<dyn RemoteWorkspaceExecutor>> {
+        let guard = self.inner.read().expect("extension registry poisoned");
+        guard.remote_workspace.clone()
+    }
+
+    pub fn set_remote_acp_executor(&self, executor: Option<Arc<dyn RemoteAcpExecutor>>) {
+        let mut guard = self.inner.write().expect("extension registry poisoned");
+        guard.remote_acp = executor;
+    }
+
+    pub fn remote_acp_executor(&self) -> Option<Arc<dyn RemoteAcpExecutor>> {
+        let guard = self.inner.read().expect("extension registry poisoned");
+        guard.remote_acp.clone()
+    }
+
+    pub fn set_memory_provider(&self, provider: Option<Arc<dyn MemoryProvider>>) {
+        let mut guard = self.inner.write().expect("extension registry poisoned");
+        guard.memory_provider = provider;
+    }
+
+    pub fn memory_provider(&self) -> Option<Arc<dyn MemoryProvider>> {
+        let guard = self.inner.read().expect("extension registry poisoned");
+        guard.memory_provider.clone()
+    }
+
+    pub fn set_knowledge_provider(&self, provider: Option<Arc<dyn KnowledgeProvider>>) {
+        let mut guard = self.inner.write().expect("extension registry poisoned");
+        guard.knowledge_provider = provider;
+    }
+
+    pub fn knowledge_provider(&self) -> Option<Arc<dyn KnowledgeProvider>> {
+        let guard = self.inner.read().expect("extension registry poisoned");
+        guard.knowledge_provider.clone()
+    }
+
+    pub fn list_tool_provider_ids(&self) -> Vec<String> {
+        let guard = self.inner.read().expect("extension registry poisoned");
+        guard
+            .tool_providers
+            .iter()
+            .map(|p| p.id().to_owned())
+            .collect()
+    }
+
+    pub fn list_hook_ids(&self) -> Vec<String> {
+        let guard = self.inner.read().expect("extension registry poisoned");
+        guard.hooks.iter().map(|h| h.id().to_owned()).collect()
+    }
+
+    pub fn extra_tool_definitions(
+        &self,
+        agent: &AgentConfig,
+        kind: SessionKind,
+    ) -> Vec<ToolDefinition> {
+        self.extra_tool_definitions_for_session(agent, kind, "")
+    }
+
+    pub fn extra_tool_definitions_for_session(
+        &self,
+        agent: &AgentConfig,
+        kind: SessionKind,
+        session_id: &str,
+    ) -> Vec<ToolDefinition> {
+        let providers = self.snapshot_providers();
+        if providers.is_empty() {
+            return Vec::new();
+        }
+        let mut defs = Vec::new();
+        for provider in providers {
+            for def in provider.tools_for_session_with_id(agent, kind, session_id) {
+                if !defs.iter().any(|existing: &ToolDefinition| existing.name == def.name) {
+                    defs.push(def);
+                }
+            }
+        }
+        defs
+    }
+
+    pub fn classify_external_tool_safety(
+        &self,
+        name: &str,
+        arguments: &Value,
+    ) -> Option<ToolSafetyClass> {
+        let providers = self.snapshot_providers();
+        if providers.is_empty() {
+            return None;
+        }
+        // Only classify when a provider claims the tool; default fallback stays ExclusiveSerial.
+        for provider in providers {
+            let class = provider.classify_safety(name, arguments);
+            if class != ToolSafetyClass::ExclusiveSerial {
+                return Some(class);
+            }
+        }
+        None
+    }
+
+    pub fn extra_system_prompts(&self, agent: &AgentConfig, kind: SessionKind) -> Vec<String> {
+        let hooks = self.snapshot_hooks();
+        if hooks.is_empty() {
+            return Vec::new();
+        }
+        hooks
+            .into_iter()
+            .filter_map(|h| h.extra_system_prompt(agent, kind))
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
+    pub async fn run_before_tool_hooks(
+        &self,
+        ctx: &ToolContext,
+        name: &str,
+        arguments: &Value,
+    ) -> ToolHookDecision {
+        let hooks = self.snapshot_hooks();
+        if hooks.is_empty() {
+            return ToolHookDecision::Allow(arguments.clone());
+        }
+        let mut current_args = arguments.clone();
+        for hook in hooks {
+            match hook.before_tool_call(ctx, name, &current_args).await {
+                ToolHookDecision::Allow(next_args) => current_args = next_args,
+                ToolHookDecision::AskApproval(prompt) => {
+                    return ToolHookDecision::AskApproval(prompt);
+                }
+                ToolHookDecision::Deny(reason) => return ToolHookDecision::Deny(reason),
+            }
+        }
+        ToolHookDecision::Allow(current_args)
+    }
+
+    pub async fn run_after_tool_hooks(
+        &self,
+        ctx: &ToolContext,
+        name: &str,
+        arguments: &Value,
+        mut output: ToolExecutionOutput,
+    ) -> ToolExecutionOutput {
+        let hooks = self.snapshot_hooks();
+        for hook in hooks {
+            output = hook.after_tool_call(ctx, name, arguments, output).await;
+        }
+        output
+    }
+
+    pub async fn execute_external_tool(
+        &self,
+        ctx: &ToolContext,
+        name: &str,
+        arguments: &Value,
+    ) -> Option<ToolExecutionOutput> {
+        let providers = self.snapshot_providers();
+        for provider in providers {
+            if let Some(output) = provider.execute(ctx, name, arguments).await {
+                return Some(output);
+            }
+        }
+        None
+    }
+
+    pub async fn notify_turn_complete(&self, agent: &AgentConfig, outcome: &TurnOutcome) {
+        let hooks = self.snapshot_hooks();
+        for hook in hooks {
+            hook.on_turn_complete(agent, outcome).await;
+        }
+    }
+
+    fn snapshot_providers(&self) -> Vec<Arc<dyn ToolProvider>> {
+        let guard = self.inner.read().expect("extension registry poisoned");
+        guard.tool_providers.clone()
+    }
+
+    fn snapshot_hooks(&self) -> Vec<Arc<dyn RuntimeHook>> {
+        let guard = self.inner.read().expect("extension registry poisoned");
+        guard.hooks.clone()
+    }
+}

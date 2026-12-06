@@ -1,0 +1,514 @@
+import { useQuery } from '@tanstack/react-query'
+import { useNavigate, useRouterState } from '@tanstack/react-router'
+import {
+  Bell,
+  BookOpen,
+  CircleDot,
+  FileText,
+  Folder,
+  FolderKanban,
+  Home,
+  KeyRound,
+  Laptop,
+  Layers,
+  LayoutGrid,
+  MessageSquare,
+  MonitorSmartphone,
+  Palette as PaletteIcon,
+  Plus,
+  Puzzle,
+  Server,
+  Settings,
+  Users,
+} from 'lucide-react'
+import { useEffect, useState } from 'react'
+
+import { listAgents, SERVICE_NOTICES_ID } from '@/api'
+import { APPS_QUERY_KEY, fetchAppsState } from '@/components/apps/api'
+import { AppTileIcon } from '@/components/apps/app-icon'
+import {
+  CommandDialog,
+  CommandEmpty,
+  CommandGroup,
+  CommandInput,
+  CommandItem,
+  CommandList,
+  CommandSeparator,
+} from '@/components/ui/command'
+import { Face } from '@/face'
+import { searchWorkspaceFilesApi, type FileSearchHit } from '@/lib/file-ops'
+import { displayName, sortAgents, subtitle } from '@/people'
+import {
+  activeSpaceSummary,
+  apiUrl,
+  HOSTS_UPDATED_EVENT,
+  listSavedHosts,
+  openSpaceSwitcher,
+  SPACE_SWITCHED_EVENT,
+  switchToLocalSpace,
+  switchToSavedHost,
+  type ActiveSpaceSummary,
+  type SavedHostProfile,
+} from '@/server-base'
+import { WORKBENCH_THEMES, useTheme } from '@/theme'
+
+const OPEN_EVENT = 'astmora:open-command'
+
+export function openCommandMenu() {
+  window.dispatchEvent(new CustomEvent(OPEN_EVENT))
+}
+
+type KbSearchHit = {
+  doc_id?: string
+  title?: string
+  heading_path?: string
+  line_start?: number
+  snippet?: string
+}
+
+export function CommandMenu() {
+  const [open, setOpen] = useState(false)
+  const [search, setSearch] = useState('')
+  const [fileHits, setFileHits] = useState<FileSearchHit[]>([])
+  const [kbHits, setKbHits] = useState<KbSearchHit[]>([])
+  const [searchingFiles, setSearchingFiles] = useState(false)
+  const navigate = useNavigate()
+  const { theme, setTheme } = useTheme()
+  const [savedHosts, setSavedHosts] = useState<SavedHostProfile[]>(() => listSavedHosts())
+  const [currentSpace, setCurrentSpace] = useState<ActiveSpaceSummary>(() => activeSpaceSummary())
+  const fileClient = useRouterState({
+    select: (state) => {
+      if (!state.location.pathname.startsWith('/files')) return ''
+      const search = state.location.search as { client?: unknown }
+      return typeof search.client === 'string' ? search.client : ''
+    },
+  })
+  const agents = useQuery({ queryKey: ['agents'], queryFn: listAgents, enabled: open })
+  const appsState = useQuery({
+    queryKey: APPS_QUERY_KEY,
+    queryFn: fetchAppsState,
+    enabled: open,
+    staleTime: 15_000,
+    retry: false,
+  })
+
+  useEffect(() => {
+    if (!open) {
+      setSearch('')
+      setFileHits([])
+      setKbHits([])
+      setSearchingFiles(false)
+      return
+    }
+    const q = search.trim()
+    if (fileClient || q.length < 2) {
+      setFileHits([])
+      setKbHits([])
+      setSearchingFiles(false)
+      return
+    }
+    const controller = new AbortController()
+    let cancelled = false
+    setSearchingFiles(true)
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const [filesRes, kbRes] = await Promise.all([
+            searchWorkspaceFilesApi({ q, includeContent: true, limit: 8 })
+              .then((res) => res.items)
+              .catch(() => [] as FileSearchHit[]),
+            fetch(apiUrl('/api/library/kb/search'), {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ scope: { agent_id: '', is_hub: true }, query: q, limit: 6 }),
+              signal: controller.signal,
+            })
+              .then((r) => (r.ok ? r.json() : null))
+              .then((body: { hits?: KbSearchHit[] } | null) =>
+                Array.isArray(body?.hits) ? body.hits : ([] as KbSearchHit[]),
+              )
+              .catch(() => [] as KbSearchHit[]),
+          ])
+          if (!cancelled) {
+            setFileHits(filesRes)
+            setKbHits(kbRes)
+          }
+        } finally {
+          if (!cancelled) setSearchingFiles(false)
+        }
+      })()
+    }, 180)
+    return () => {
+      cancelled = true
+      controller.abort()
+      window.clearTimeout(timer)
+    }
+  }, [fileClient, open, search])
+
+  useEffect(() => {
+    const syncSpace = () => {
+      setSavedHosts(listSavedHosts())
+      setCurrentSpace(activeSpaceSummary())
+    }
+    window.addEventListener(HOSTS_UPDATED_EVENT, syncSpace)
+    window.addEventListener(SPACE_SWITCHED_EVENT, syncSpace)
+    return () => {
+      window.removeEventListener(HOSTS_UPDATED_EVENT, syncSpace)
+      window.removeEventListener(SPACE_SWITCHED_EVENT, syncSpace)
+    }
+  }, [])
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key.toLowerCase() !== 'k' || !(event.metaKey || event.ctrlKey)) return
+      event.preventDefault()
+      setOpen((value) => !value)
+    }
+    const onOpen = () => setOpen(true)
+    window.addEventListener('keydown', onKey)
+    window.addEventListener(OPEN_EVENT, onOpen)
+    return () => {
+      window.removeEventListener('keydown', onKey)
+      window.removeEventListener(OPEN_EVENT, onOpen)
+    }
+  }, [])
+
+  return (
+    <CommandDialog open={open} onOpenChange={setOpen} title="搜索" description="搜索消息、工作区文件或跳转到页面">
+      <CommandInput
+        value={search}
+        onValueChange={setSearch}
+        placeholder="搜索消息、工作区文件、资料库或页面…"
+      />
+      <CommandList>
+        <CommandEmpty>{agents.isLoading || searchingFiles ? '正在读取…' : '没有匹配结果'}</CommandEmpty>
+        {!fileClient && fileHits.length > 0 && (
+          <>
+            <CommandGroup heading="工作区文件">
+              {fileHits.map((hit) => {
+                const line = hit.snippets[0]?.line
+                const snippet = hit.snippets[0]?.text ?? ''
+                return (
+                  <CommandItem
+                    key={`file:${hit.path}`}
+                    value={`文件 file ${search} ${hit.name} ${hit.path} ${snippet}`}
+                    onSelect={() => {
+                      setOpen(false)
+                      void navigate({
+                        to: '/files',
+                        search: line
+                          ? { path: hit.path, client: fileClient, line }
+                          : { path: hit.path, client: fileClient },
+                      })
+                    }}
+                  >
+                    <FileText size={16} strokeWidth={1.5} className="text-brand" />
+                    <span className="truncate font-normal">{hit.name}</span>
+                    <span className="ms-auto max-w-[46%] truncate font-mono text-[11px] text-muted-foreground">
+                      {line ? `${hit.path}:L${line}` : hit.path}
+                    </span>
+                  </CommandItem>
+                )
+              })}
+            </CommandGroup>
+            <CommandSeparator />
+          </>
+        )}
+        {!fileClient && kbHits.length > 0 && (
+          <>
+            <CommandGroup heading="资料库知识">
+              {kbHits.map((hit, idx) => (
+                <CommandItem
+                  key={`kb:${hit.doc_id ?? ''}:${idx}`}
+                  value={`资料库 knowledge ${search} ${hit.title ?? ''} ${hit.heading_path ?? ''} ${hit.snippet ?? ''}`}
+                  onSelect={() => {
+                    setOpen(false)
+                    void navigate({ to: '/library' })
+                  }}
+                >
+                  <BookOpen size={16} strokeWidth={1.5} className="text-emerald-400" />
+                  <span className="truncate font-normal">{hit.title || hit.heading_path || '知识条目'}</span>
+                  <span className="ms-auto max-w-[46%] truncate text-[11px] text-muted-foreground">
+                    {hit.heading_path || hit.snippet || '资料库'}
+                  </span>
+                </CommandItem>
+              ))}
+            </CommandGroup>
+            <CommandSeparator />
+          </>
+        )}
+        <CommandGroup heading="消息">
+          <CommandItem
+            value="创建智能体 新建专家 角色模板 蓝图 create agent spawn template blueprint"
+            onSelect={() => {
+              setOpen(false)
+              void navigate({ to: '/', search: { agent: '', window: '' } })
+              requestAnimationFrame(() => {
+                window.dispatchEvent(new CustomEvent('astmora:open-agent-creator'))
+              })
+            }}
+          >
+            <Plus size={16} strokeWidth={1.6} className="text-muted-foreground" />
+            <span className="truncate font-normal">创建智能体 / 专家</span>
+            <span className="ms-auto truncate text-xs text-muted-foreground">选择角色模板或自由配置</span>
+          </CommandItem>
+          <CommandItem
+            value="服务通知 报错 错误 警告 告警 service notices alerts"
+            onSelect={() => {
+              setOpen(false)
+              void navigate({ to: '/', search: { agent: SERVICE_NOTICES_ID, window: '' } })
+            }}
+          >
+            <Bell size={16} strokeWidth={1.5} className="text-muted-foreground" />
+            <span className="truncate font-normal">服务通知</span>
+            <span className="ms-auto truncate text-xs text-muted-foreground">系统报错与告警</span>
+          </CommandItem>
+          {sortAgents(agents.data ?? []).map((item) => {
+            const title = displayName(item)
+            const role = subtitle(item)
+            return (
+              <CommandItem
+                key={item.id}
+                value={`${title} ${role} ${item.id}`}
+                onSelect={() => {
+                  setOpen(false)
+                  void navigate({ to: '/', search: { agent: item.id, window: '' } })
+                }}
+              >
+                <Face name={title} seed={item.id} className="size-5 text-[10px]" />
+                <span className="truncate font-normal">{title}</span>
+                {role && <span className="ms-auto truncate text-xs text-muted-foreground">{role}</span>}
+              </CommandItem>
+            )
+          })}
+        </CommandGroup>
+        <CommandSeparator />
+        <CommandGroup heading="模式与主机切换">
+          <CommandItem
+            value="主机模式 本机中枢 host local space 空间 主机 切换 localhost"
+            onSelect={() => {
+              setOpen(false)
+              void switchToLocalSpace().catch(() => openSpaceSwitcher())
+            }}
+          >
+            <Laptop size={16} strokeWidth={1.5} className="text-muted-foreground" />
+            <span>主机模式（本机中枢）</span>
+            {!currentSpace.isRemote && (
+              <span className="ms-auto text-xs text-muted-foreground">当前</span>
+            )}
+          </CommandItem>
+          {savedHosts.map((host) => {
+            const isCurrent =
+              currentSpace.isRemote &&
+              (currentSpace.daemonId === host.daemonId || currentSpace.url === host.activeUrl)
+            return (
+              <CommandItem
+                key={host.daemonId}
+                value={`接入模式 join host space 空间 主机 切换 ${host.name} ${host.daemonId} ${host.activeUrl}`}
+                onSelect={() => {
+                  setOpen(false)
+                  void switchToSavedHost(host).catch(() => openSpaceSwitcher())
+                }}
+              >
+                <Server size={16} strokeWidth={1.5} className="text-muted-foreground" />
+                <span className="truncate font-normal">接入模式 → {host.name}</span>
+                <span className="ms-auto truncate font-mono text-xs text-muted-foreground">
+                  {isCurrent ? '当前' : host.activeUrl}
+                </span>
+              </CommandItem>
+            )
+          })}
+        </CommandGroup>
+        <CommandSeparator />
+        {(appsState.data?.items?.length ?? 0) > 0 && (
+          <>
+            <CommandGroup heading="常用应用与网页">
+              {(appsState.data?.items ?? []).slice(0, 12).map((app) => (
+                <CommandItem
+                  key={`app:${app.id}`}
+                  value={`应用 app ${app.title} ${app.subtitle} ${app.target} ${app.lan_url}`}
+                  onSelect={() => {
+                    setOpen(false)
+                    void navigate({ to: '/apps', search: { launch: app.id } })
+                  }}
+                >
+                  <AppTileIcon item={app} size="sm" />
+                  <span className="truncate font-normal">{app.title}</span>
+                  <span className="ms-auto max-w-[44%] truncate text-xs text-muted-foreground">
+                    {app.kind === 'local'
+                      ? '本机软件'
+                      : app.subtitle || app.target}
+                  </span>
+                </CommandItem>
+              ))}
+            </CommandGroup>
+            <CommandSeparator />
+          </>
+        )}
+        <CommandGroup heading="页面">
+          <CommandItem
+            value="应用 启动台 桌面 常用软件 常用网页 apps launchpad desktop"
+            onSelect={() => {
+              setOpen(false)
+              void navigate({ to: '/apps', search: {} })
+            }}
+          >
+            <LayoutGrid size={16} strokeWidth={1.5} className="text-muted-foreground" />
+            <span>应用 · 常用软件与网页</span>
+            <span className="ms-auto truncate text-xs text-muted-foreground">快捷启动本机软件与内嵌网页</span>
+          </CommandItem>
+          <CommandItem
+            value="首页 个人中枢 仪表盘 home dashboard"
+            onSelect={() => {
+              setOpen(false)
+              void navigate({ to: '/home' })
+            }}
+          >
+            <Home size={16} strokeWidth={1.5} className="text-muted-foreground" />
+            <span>首页 · 个人中枢</span>
+            <span className="ms-auto truncate text-xs text-muted-foreground">暗黑微光个人工作台</span>
+          </CommandItem>
+          <CommandItem
+            value="消息 messages chat"
+            onSelect={() => {
+              setOpen(false)
+              void navigate({ to: '/', search: { agent: '', window: '' } })
+            }}
+          >
+            <MessageSquare size={16} strokeWidth={1.5} className="text-muted-foreground" />
+            <span>消息</span>
+          </CommandItem>
+          <CommandItem
+            value="文件管理 files"
+            onSelect={() => {
+              setOpen(false)
+              void navigate({ to: '/files', search: { path: '', client: fileClient } })
+            }}
+          >
+            <Folder size={16} strokeWidth={1.5} className="text-muted-foreground" />
+            <span>文件管理</span>
+          </CommandItem>
+          <CommandItem
+            value="项目管理 项目 看板 甘特图 任务 todo projects kanban gantt"
+            onSelect={() => {
+              setOpen(false)
+              void navigate({ to: '/projects', search: {} })
+            }}
+          >
+            <FolderKanban size={16} strokeWidth={1.5} className="text-muted-foreground" />
+            <span>项目管理</span>
+            <span className="ms-auto truncate text-xs text-muted-foreground">看板、甘特图、日历与燃尽概况</span>
+          </CommandItem>
+          <CommandItem
+            value="问题和优化 issues"
+            onSelect={() => {
+              setOpen(false)
+              void navigate({ to: '/issues', search: { id: undefined } })
+            }}
+          >
+            <CircleDot size={16} strokeWidth={1.5} className="text-muted-foreground" />
+            <span>问题和优化</span>
+          </CommandItem>
+          <CommandItem
+            value="资料库 记忆 知识库 文档 媒体 星图 library memory vault kb media"
+            onSelect={() => {
+              setOpen(false)
+              void navigate({ to: '/library' })
+            }}
+          >
+            <BookOpen size={16} strokeWidth={1.5} className="text-muted-foreground" />
+            <span>资料库</span>
+            <span className="ms-auto truncate text-xs text-muted-foreground">记忆流水线、文档知识与媒体库</span>
+          </CommandItem>
+          <CommandItem
+            value="技能包 SOP 能力中心 工作指导 blueprints packs skills"
+            onSelect={() => {
+              setOpen(false)
+              void navigate({ to: '/plugins', search: { tab: 'sops' } })
+            }}
+          >
+            <Layers size={16} strokeWidth={1.5} className="text-muted-foreground" />
+            <span>技能包（SOP 工作指导）</span>
+            <span className="ms-auto truncate text-xs text-muted-foreground">SOP 组合、角色模板与 MCP</span>
+          </CommandItem>
+          <CommandItem
+            value="插件管理 外部服务 插件 plugins external mcp"
+            onSelect={() => {
+              setOpen(false)
+              void navigate({ to: '/plugins' })
+            }}
+          >
+            <Puzzle size={16} strokeWidth={1.5} className="text-muted-foreground" />
+            <span>插件管理</span>
+            <span className="ms-auto truncate text-xs text-muted-foreground">插件管理与外部服务接入</span>
+          </CommandItem>
+          <CommandItem
+            value="凭证管理 密钥 外部系统 token secret credentials vault"
+            onSelect={() => {
+              setOpen(false)
+              void navigate({ to: '/credentials' })
+            }}
+          >
+            <KeyRound size={16} strokeWidth={1.5} className="text-muted-foreground" />
+            <span>凭证管理</span>
+            <span className="ms-auto truncate text-xs text-muted-foreground">外部系统加密凭证库</span>
+          </CommandItem>
+          <CommandItem
+            value="通讯录 contacts"
+            onSelect={() => {
+              setOpen(false)
+              void navigate({ to: '/contacts', search: { agent: '' } })
+            }}
+          >
+            <Users size={16} strokeWidth={1.5} className="text-muted-foreground" />
+            <span>通讯录</span>
+          </CommandItem>
+          <CommandItem
+            value="设备管理 devices"
+            onSelect={() => {
+              setOpen(false)
+              void navigate({ to: '/devices' })
+            }}
+          >
+            <MonitorSmartphone size={16} strokeWidth={1.5} className="text-muted-foreground" />
+            <span>设备管理</span>
+          </CommandItem>
+          <CommandItem
+            value="设置 settings"
+            onSelect={() => {
+              setOpen(false)
+              void navigate({ to: '/settings' })
+            }}
+          >
+            <Settings size={16} strokeWidth={1.5} className="text-muted-foreground" />
+            <span>设置</span>
+          </CommandItem>
+        </CommandGroup>
+        <CommandSeparator />
+        <CommandGroup heading="外观">
+          {WORKBENCH_THEMES.map((item) => (
+            <CommandItem
+              key={item.id}
+              value={`主题 theme ${item.id} ${item.label}`}
+              onSelect={() => {
+                setTheme(item.id)
+                setOpen(false)
+              }}
+            >
+              {item.swatch ? (
+                <span
+                  className="size-3.5 shrink-0 rounded-full border border-border-accent"
+                  style={{ backgroundColor: item.swatch }}
+                />
+              ) : (
+                <PaletteIcon size={16} strokeWidth={1.5} className="text-muted-foreground" />
+              )}
+              <span>主题：{item.label}</span>
+              {theme === item.id && <span className="ms-auto text-xs text-muted-foreground">当前</span>}
+            </CommandItem>
+          ))}
+        </CommandGroup>
+      </CommandList>
+    </CommandDialog>
+  )
+}

@@ -1,0 +1,1339 @@
+use std::{
+    io::Read,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use axum::{
+    body::Body,
+    extract::{Request, State},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri},
+    response::{Html, IntoResponse, Redirect, Response},
+    routing::{any, post},
+    Router,
+};
+use serde::{Deserialize, Serialize};
+use tokio::{
+    net::TcpListener,
+    sync::{oneshot, Mutex},
+    task::JoinHandle,
+};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+use crate::config::ConfigStore;
+
+include!(concat!(env!("OUT_DIR"), "/embedded_web_dist.rs"));
+
+pub const INTERNAL_WEB_ACCESS_KEY: &str = "__astmora.web_access";
+pub const DEFAULT_WEB_ACCESS_PORT: u16 = 3000;
+const TOKEN_COOKIE_NAME: &str = "astmora_web_token";
+const TOKEN_HEADER_NAME: &str = "x-astmora-web-token";
+const UNLOCK_PATH: &str = "/__web_access/unlock";
+const LOCK_PATH: &str = "/__web_access/lock";
+const MAX_WEB_ASSET_BYTES: usize = 32 * 1024 * 1024;
+const MAX_ACCESS_TOKEN_LEN: usize = 256;
+const UNLOCK_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+const UNLOCK_RATE_LIMIT_MAX_FAILURES: usize = 20;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerWebAccessConfig {
+    /// Disabled by default: browsers cannot access the Web UI until explicitly enabled
+    /// via native CLI/TUI (`astmora web on` / `/web on`) or native desktop.
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_web_port")]
+    pub port: u16,
+    /// When enabled, listen on `0.0.0.0:<port>` (LAN/MoraLink + localhost); when false, `127.0.0.1:<port>`.
+    #[serde(default = "default_true")]
+    pub allow_lan: bool,
+    #[serde(default)]
+    pub require_token: bool,
+    #[serde(default)]
+    pub access_token: String,
+}
+
+fn default_web_port() -> u16 {
+    DEFAULT_WEB_ACCESS_PORT
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for ServerWebAccessConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: DEFAULT_WEB_ACCESS_PORT,
+            allow_lan: true,
+            require_token: false,
+            access_token: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ServerWebAccessView {
+    pub enabled: bool,
+    pub running: bool,
+    pub port: u16,
+    pub allow_lan: bool,
+    pub require_token: bool,
+    pub access_token: String,
+    pub bind_address: String,
+    pub urls: Vec<String>,
+    pub embedded_assets_count: usize,
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct SetServerWebAccessInput {
+    pub enabled: bool,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub allow_lan: Option<bool>,
+    #[serde(default)]
+    pub require_token: Option<bool>,
+    #[serde(default)]
+    pub access_token: Option<String>,
+    #[serde(default)]
+    pub regenerate_token: bool,
+}
+
+struct RunningWebServer {
+    bound_addr: SocketAddr,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    task: JoinHandle<()>,
+}
+
+struct WebAccessInner {
+    config: ServerWebAccessConfig,
+    api_router: Option<Router>,
+    disk_fallback: Option<PathBuf>,
+    running: Option<RunningWebServer>,
+    last_error: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct ServerWebAccess {
+    inner: Arc<Mutex<WebAccessInner>>,
+    store: ConfigStore,
+}
+
+impl ServerWebAccess {
+    pub fn new(store: ConfigStore, workspace_root: &Path) -> Self {
+        let persisted = store
+            .load_internal_json::<ServerWebAccessConfig>(INTERNAL_WEB_ACCESS_KEY)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let disk_fallback = locate_disk_dist(workspace_root);
+        Self {
+            inner: Arc::new(Mutex::new(WebAccessInner {
+                config: normalize_config(persisted),
+                api_router: None,
+                disk_fallback,
+                running: None,
+                last_error: None,
+            })),
+            store,
+        }
+    }
+
+    pub async fn attach_api_router(&self, router: Router) {
+        let mut guard = self.inner.lock().await;
+        guard.api_router = Some(router);
+    }
+
+    pub async fn set_disk_fallback(&self, dir: PathBuf) {
+        let mut guard = self.inner.lock().await;
+        guard.disk_fallback = Some(dir);
+    }
+
+    /// Start the Web Access listener on server boot ONLY if enabled in persisted config
+    /// or explicitly requested via CLI flags (`astmora serve --web`).
+    pub async fn apply_on_startup(&self, override_cfg: Option<ServerWebAccessConfig>) {
+        let cfg = if let Some(ov) = override_cfg {
+            let norm = normalize_config(ov);
+            let _ = self.store.save_internal_json(
+                INTERNAL_WEB_ACCESS_KEY,
+                "Persisted Web Access gate configuration",
+                &norm,
+            );
+            norm
+        } else {
+            let guard = self.inner.lock().await;
+            guard.config.clone()
+        };
+        if !cfg.enabled {
+            return;
+        }
+        if let Err(err) = self.apply_config(cfg).await {
+            tracing::warn!(%err, "failed to start Web Access listener on startup");
+        }
+    }
+
+    pub async fn state_view(&self, include_token: bool) -> ServerWebAccessView {
+        let guard = self.inner.lock().await;
+        build_view(&guard, include_token)
+    }
+
+    pub async fn update(&self, input: SetServerWebAccessInput) -> Result<ServerWebAccessView, String> {
+        let current = {
+            let guard = self.inner.lock().await;
+            guard.config.clone()
+        };
+        let next_token = if input.regenerate_token {
+            generate_token()
+        } else if let Some(tok) = input.access_token {
+            validate_access_token(&tok)?
+        } else {
+            current.access_token
+        };
+        let mut next = ServerWebAccessConfig {
+            enabled: input.enabled,
+            port: input.port.unwrap_or(current.port),
+            allow_lan: input.allow_lan.unwrap_or(current.allow_lan),
+            require_token: input.require_token.unwrap_or(current.require_token),
+            access_token: next_token,
+        };
+        if next.require_token && next.access_token.is_empty() {
+            next.access_token = generate_token();
+        }
+        let view = self.apply_config(next).await?;
+        let persisted = ServerWebAccessConfig {
+            enabled: view.enabled,
+            port: view.port,
+            allow_lan: view.allow_lan,
+            require_token: view.require_token,
+            access_token: view.access_token.clone(),
+        };
+        self.store
+            .save_internal_json(
+                INTERNAL_WEB_ACCESS_KEY,
+                "Persisted Web Access gate configuration",
+                &persisted,
+            )
+            .map_err(|e| format!("保存 Web 访问配置失败：{e}"))?;
+        Ok(view)
+    }
+
+    pub async fn apply_config(&self, next: ServerWebAccessConfig) -> Result<ServerWebAccessView, String> {
+        let mut next = normalize_config(next);
+        if next.port == 0 {
+            return Err("Web 访问端口必须为 1–65535 之间的有效端口".into());
+        }
+        next.access_token = validate_access_token(&next.access_token)?;
+        if next.require_token && next.access_token.is_empty() {
+            next.access_token = generate_token();
+        }
+
+        let (previous, api_router, disk_fallback) = {
+            let mut guard = self.inner.lock().await;
+            (
+                guard.running.take(),
+                guard.api_router.clone(),
+                guard.disk_fallback.clone(),
+            )
+        };
+        if let Some(prev) = previous {
+            stop_running(prev).await;
+        }
+
+        if !next.enabled {
+            let mut guard = self.inner.lock().await;
+            guard.config = next;
+            guard.last_error = None;
+            return Ok(build_view(&guard, true));
+        }
+
+        let Some(api_router) = api_router else {
+            return Err("后端路由尚未挂载，无法启动 Web 访问".into());
+        };
+
+        let bind_ip = if next.allow_lan {
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        } else {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        };
+        let requested_addr = SocketAddr::new(bind_ip, next.port);
+        let listener = match TcpListener::bind(requested_addr).await {
+            Ok(l) => l,
+            Err(error) => {
+                let msg = format!("无法启动 Web 访问（监听 {requested_addr} 失败）：{error}");
+                let mut guard = self.inner.lock().await;
+                guard.config = ServerWebAccessConfig {
+                    enabled: false,
+                    ..next
+                };
+                guard.last_error = Some(msg.clone());
+                return Err(msg);
+            }
+        };
+        let bound_addr = listener.local_addr().unwrap_or(requested_addr);
+
+        let web_state = WebGatewayState {
+            api_router,
+            disk_fallback,
+            require_token: next.require_token,
+            access_token: next.access_token.clone(),
+            unlock_failures: Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
+        let web_router = Router::new()
+            .route(UNLOCK_PATH, post(handle_unlock))
+            .route(LOCK_PATH, post(handle_lock))
+            .fallback(any(handle_web_request))
+            .with_state(web_state);
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let server = axum::serve(
+                listener,
+                web_router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            });
+            if let Err(err) = server.await {
+                tracing::warn!(%err, "Web Access listener stopped with error");
+            }
+        });
+
+        tracing::info!(
+            %bound_addr,
+            allow_lan = next.allow_lan,
+            require_token = next.require_token,
+            embedded_assets = EMBEDDED_WEB_DIST.len(),
+            "Web Access enabled and listening"
+        );
+
+        let mut guard = self.inner.lock().await;
+        guard.config = ServerWebAccessConfig {
+            port: bound_addr.port(),
+            ..next
+        };
+        guard.last_error = None;
+        guard.running = Some(RunningWebServer {
+            bound_addr,
+            shutdown_tx: Some(shutdown_tx),
+            task,
+        });
+        Ok(build_view(&guard, true))
+    }
+
+    pub async fn shutdown(&self) {
+        let prev = {
+            let mut guard = self.inner.lock().await;
+            guard.running.take()
+        };
+        if let Some(prev) = prev {
+            stop_running(prev).await;
+        }
+    }
+}
+
+async fn stop_running(mut running: RunningWebServer) {
+    if let Some(tx) = running.shutdown_tx.take() {
+        let _ = tx.send(());
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(2), &mut running.task).await;
+    running.task.abort();
+}
+
+fn normalize_config(mut cfg: ServerWebAccessConfig) -> ServerWebAccessConfig {
+    if cfg.port == 0 {
+        cfg.port = DEFAULT_WEB_ACCESS_PORT;
+    }
+    cfg.access_token = cfg.access_token.trim().to_owned();
+    cfg
+}
+
+fn generate_token() -> String {
+    Uuid::new_v4().simple().to_string()
+}
+
+fn validate_access_token(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.chars().count() > MAX_ACCESS_TOKEN_LEN {
+        return Err(format!("访问口令长度不能超过 {MAX_ACCESS_TOKEN_LEN} 个字符"));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, ';' | ',' | '"' | '\\'))
+    {
+        return Err("访问口令不能包含控制字符、空白字符或 ; , \" \\ 等字符".into());
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn locate_disk_dist(workspace_root: &Path) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(explicit) = std::env::var("ASTMORA_WEB_DIST_DIR") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            candidates.push(PathBuf::from(trimmed));
+        }
+    }
+    candidates.push(workspace_root.join("clients/app/dist"));
+    candidates.push(workspace_root.join("astmora-app/clients/app/dist"));
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("web-dist"));
+            candidates.push(dir.join("dist"));
+        }
+    }
+    candidates
+        .into_iter()
+        .find(|p| p.join("index.html").is_file())
+}
+
+fn build_view(inner: &WebAccessInner, include_token: bool) -> ServerWebAccessView {
+    let running = inner.running.is_some();
+    let effective_port = inner
+        .running
+        .as_ref()
+        .map(|r| r.bound_addr.port())
+        .unwrap_or(inner.config.port);
+    let bind_address = if let Some(ref r) = inner.running {
+        r.bound_addr.to_string()
+    } else if inner.config.allow_lan {
+        format!("0.0.0.0:{effective_port}")
+    } else {
+        format!("127.0.0.1:{effective_port}")
+    };
+    let urls = if running {
+        discover_web_urls(effective_port, inner.config.allow_lan)
+    } else {
+        Vec::new()
+    };
+    ServerWebAccessView {
+        enabled: inner.config.enabled && running,
+        running,
+        port: effective_port,
+        allow_lan: inner.config.allow_lan,
+        require_token: inner.config.require_token,
+        access_token: if include_token {
+            inner.config.access_token.clone()
+        } else {
+            String::new()
+        },
+        bind_address,
+        urls,
+        embedded_assets_count: EMBEDDED_WEB_DIST.len(),
+        last_error: inner.last_error.clone(),
+    }
+}
+
+fn is_ignored_virtual_iface(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("docker")
+        || lower.starts_with("br-")
+        || lower.starts_with("veth")
+        || lower.starts_with("virbr")
+        || lower.starts_with("cni")
+        || lower.starts_with("flannel")
+        || lower.starts_with("podman")
+}
+
+fn ip_priority(ip: Ipv4Addr) -> u8 {
+    let [a, b, _, _] = ip.octets();
+    if a == 192 && b == 168 {
+        0
+    } else if a == 10 {
+        1
+    } else if a == 172 && (16..=31).contains(&b) {
+        2
+    } else {
+        3
+    }
+}
+
+pub fn discover_web_urls(port: u16, allow_lan: bool) -> Vec<String> {
+    let mut urls = vec![format!("http://127.0.0.1:{port}")];
+    if !allow_lan {
+        return urls;
+    }
+    let Ok(ifaces) = if_addrs::get_if_addrs() else {
+        return urls;
+    };
+    let mut ips: Vec<Ipv4Addr> = Vec::new();
+    for iface in ifaces {
+        if iface.is_loopback() || is_ignored_virtual_iface(&iface.name) {
+            continue;
+        }
+        if let IpAddr::V4(v4) = iface.ip() {
+            if v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() {
+                continue;
+            }
+            if !ips.contains(&v4) {
+                ips.push(v4);
+            }
+        }
+    }
+    ips.sort_by_key(|ip| (ip_priority(*ip), *ip));
+    for ip in ips {
+        urls.push(format!("http://{ip}:{port}"));
+    }
+    urls
+}
+
+#[derive(Clone)]
+struct WebGatewayState {
+    api_router: Router,
+    disk_fallback: Option<PathBuf>,
+    require_token: bool,
+    access_token: String,
+    unlock_failures: Arc<std::sync::Mutex<Vec<std::time::Instant>>>,
+}
+
+fn check_and_record_unlock_failure(
+    failures: &std::sync::Mutex<Vec<std::time::Instant>>,
+    now: std::time::Instant,
+    window: Duration,
+    max: usize,
+) -> bool {
+    let mut guard = failures.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|ts| now.saturating_duration_since(*ts) < window);
+    if guard.len() >= max {
+        return false;
+    }
+    guard.push(now);
+    true
+}
+
+fn clear_unlock_failures(failures: &std::sync::Mutex<Vec<std::time::Instant>>) {
+    failures.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+fn apply_no_store_security_headers(resp: &mut Response) {
+    let headers = resp.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+}
+
+fn normalize_request_path(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 1);
+    let mut prev_slash = false;
+    for ch in raw.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                out.push('/');
+            }
+            prev_slash = true;
+        } else {
+            out.push(ch);
+            prev_slash = false;
+        }
+    }
+    if !out.starts_with('/') {
+        out.insert(0, '/');
+    }
+    while out.len() > 1 && out.ends_with('/') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "/".to_owned()
+    } else {
+        out
+    }
+}
+
+fn path_has_traversal_or_control(raw: &str) -> bool {
+    if raw.chars().any(|c| c.is_control()) || raw.contains('\\') {
+        return true;
+    }
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("%2f") || lower.contains("%5c") || lower.contains("%2e%2e") {
+        return true;
+    }
+    raw.split('/').any(|seg| seg == "..")
+}
+
+fn is_forbidden_web_control_route(raw_path: &str, method: &Method) -> bool {
+    let norm = normalize_request_path(raw_path);
+    if (norm == "/api/web-access" || norm.starts_with("/api/web-access/")) && *method != Method::GET {
+        return true;
+    }
+    if norm == "/api/pair/create" || norm.starts_with("/api/pair/create/") {
+        return true;
+    }
+    if norm == "/api/pair/devices" || norm.starts_with("/api/pair/devices/") {
+        return true;
+    }
+    if norm == "/api/daemon/auth" || norm.starts_with("/api/daemon/auth/") {
+        return true;
+    }
+    (norm == "/api/mesh" || norm.starts_with("/api/mesh/")) && norm != "/api/mesh/status"
+}
+
+fn lookup_embedded_asset(rel: &str) -> Option<&'static [u8]> {
+    EMBEDDED_WEB_DIST
+        .binary_search_by_key(&rel, |(k, _)| *k)
+        .ok()
+        .map(|idx| EMBEDDED_WEB_DIST[idx].1)
+        .or_else(|| {
+            EMBEDDED_WEB_DIST
+                .iter()
+                .find(|(k, _)| *k == rel)
+                .map(|(_, bytes)| *bytes)
+        })
+}
+
+fn sanitize_asset_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches('/');
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains('\\') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::Normal(seg) => parts.push(seg.to_str()?.to_owned()),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+fn read_web_asset(disk_fallback: Option<&Path>, raw_path: &str) -> Option<(Vec<u8>, String)> {
+    let clean = sanitize_asset_path(raw_path)?;
+    let mime = mime_guess::from_path(&clean)
+        .first_or_octet_stream()
+        .essence_str()
+        .to_owned();
+    if let Some(bytes) = lookup_embedded_asset(&clean) {
+        return Some((bytes.to_vec(), mime));
+    }
+    if let Some(dir) = disk_fallback {
+        if let Some(bytes) = read_disk_asset_bounded(dir, &clean, MAX_WEB_ASSET_BYTES) {
+            return Some((bytes, mime));
+        }
+    }
+    None
+}
+
+fn read_disk_asset_bounded(dir: &Path, clean: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    let target = dir.join(clean);
+    let meta = std::fs::symlink_metadata(&target).ok()?;
+    if !meta.file_type().is_file() || meta.len() > max_bytes as u64 {
+        return None;
+    }
+    let canon_dir = std::fs::canonicalize(dir).ok()?;
+    let canon_target = std::fs::canonicalize(&target).ok()?;
+    if !canon_target.starts_with(&canon_dir) {
+        return None;
+    }
+    let file = std::fs::File::open(&canon_target).ok()?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > max_bytes {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn extract_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
+    for part in raw.split(';') {
+        let mut iter = part.trim().splitn(2, '=');
+        let k = iter.next()?.trim();
+        let v = iter.next()?.trim();
+        if k == name {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn extract_query_param(query: Option<&str>, target: &str) -> Option<String> {
+    let query = query?;
+    for pair in query.split('&') {
+        let mut iter = pair.splitn(2, '=');
+        let k = iter.next()?;
+        let v = iter.next().unwrap_or("");
+        if k == target {
+            return Some(percent_decode(v));
+        }
+    }
+    None
+}
+
+fn strip_query_param(uri: &Uri, target: &str) -> String {
+    let path = uri.path();
+    let raw_full = uri.to_string();
+    let unsafe_path = path.chars().any(|c| c.is_control())
+        || path.contains('\\')
+        || path.starts_with("//")
+        || raw_full.chars().any(|c| c.is_control())
+        || raw_full.contains('\\')
+        || raw_full.starts_with("//");
+    let base = if unsafe_path {
+        "/".to_owned()
+    } else if path.starts_with('/') {
+        path.to_owned()
+    } else {
+        format!("/{path}")
+    };
+    let Some(query) = uri.query() else {
+        return base;
+    };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| !pair.is_empty() && pair.split('=').next() != Some(target))
+        .collect();
+    if kept.is_empty() {
+        base
+    } else {
+        format!("{base}?{}", kept.join("&"))
+    }
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                    continue;
+                }
+                out.push(b'%');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn token_cookie_header(token: &str) -> String {
+    format!("{TOKEN_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax")
+}
+
+fn is_authorized(state: &WebGatewayState, headers: &HeaderMap) -> bool {
+    if !state.require_token || state.access_token.is_empty() {
+        return true;
+    }
+    if let Some(cookie) = extract_cookie(headers, TOKEN_COOKIE_NAME) {
+        if constant_time_eq(cookie, &state.access_token) {
+            return true;
+        }
+    }
+    if let Some(tok) = headers
+        .get(TOKEN_HEADER_NAME)
+        .and_then(|v| v.to_str().ok())
+    {
+        if constant_time_eq(tok.trim(), &state.access_token) {
+            return true;
+        }
+    }
+    if let Some(auth) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some((scheme, rest)) = auth.trim().split_once(|c: char| c.is_ascii_whitespace()) {
+            if scheme.eq_ignore_ascii_case("bearer")
+                && constant_time_eq(rest.trim(), &state.access_token)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_backend_route(raw_path: &str) -> bool {
+    let norm = normalize_request_path(raw_path);
+    norm == "/ws"
+        || norm == "/health"
+        || norm == "/install"
+        || norm == "/install.sh"
+        || norm == "/install.ps1"
+        || norm == "/api"
+        || norm.starts_with("/api/")
+        || norm.starts_with("/install/")
+        || norm == "/dav"
+        || norm.starts_with("/dav/")
+        || norm.starts_with("/s/")
+}
+
+fn is_public_self_authed_route(raw_path: &str) -> bool {
+    if path_has_traversal_or_control(raw_path) {
+        return false;
+    }
+    let norm = normalize_request_path(raw_path);
+    norm == "/dav"
+        || norm.starts_with("/dav/")
+        || norm.starts_with("/s/")
+        || norm.starts_with("/api/public/shares/")
+}
+
+async fn handle_unlock(State(state): State<WebGatewayState>, req: Request) -> Response {
+    let is_json = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("application/json"));
+
+    let Ok(bytes) = axum::body::to_bytes(req.into_body(), 16 * 1024).await else {
+        return (StatusCode::BAD_REQUEST, "invalid request body").into_response();
+    };
+    let submitted = if is_json {
+        serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|v| v.get("token").and_then(|t| t.as_str()).map(str::to_owned))
+            .unwrap_or_default()
+    } else {
+        let body_str = String::from_utf8_lossy(&bytes);
+        extract_query_param(Some(&body_str), "token").unwrap_or_default()
+    };
+
+    if !check_and_record_unlock_failure(
+        &state.unlock_failures,
+        std::time::Instant::now(),
+        UNLOCK_RATE_LIMIT_WINDOW,
+        UNLOCK_RATE_LIMIT_MAX_FAILURES,
+    ) {
+        let mut resp = if is_json {
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                axum::Json(serde_json::json!({ "error": "too_many_unlock_attempts" })),
+            )
+                .into_response()
+        } else {
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                Html(render_unlock_page(Some("尝试次数过多，请稍后再试。"))),
+            )
+                .into_response()
+        };
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+        apply_no_store_security_headers(&mut resp);
+        return resp;
+    }
+
+    if !state.require_token
+        || state.access_token.is_empty()
+        || constant_time_eq(submitted.trim(), &state.access_token)
+    {
+        clear_unlock_failures(&state.unlock_failures);
+        let mut resp = if is_json {
+            (StatusCode::OK, axum::Json(serde_json::json!({ "ok": true }))).into_response()
+        } else {
+            Redirect::to("/").into_response()
+        };
+        if let Ok(val) = HeaderValue::from_str(&token_cookie_header(&state.access_token)) {
+            resp.headers_mut().insert(header::SET_COOKIE, val);
+        }
+        apply_no_store_security_headers(&mut resp);
+        return resp;
+    }
+
+    let mut resp = if is_json {
+        (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(serde_json::json!({ "error": "invalid_web_access_token" })),
+        )
+            .into_response()
+    } else {
+        (
+            StatusCode::UNAUTHORIZED,
+            Html(render_unlock_page(Some("访问口令不正确，请重试。"))),
+        )
+            .into_response()
+    };
+    apply_no_store_security_headers(&mut resp);
+    resp
+}
+
+async fn handle_lock() -> Response {
+    let mut resp = Redirect::to("/").into_response();
+    resp.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_static("astmora_web_token=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"),
+    );
+    apply_no_store_security_headers(&mut resp);
+    resp
+}
+
+async fn handle_web_request(State(state): State<WebGatewayState>, mut req: Request) -> Response {
+    let path = req.uri().path().to_owned();
+
+    // Never allow browsers accessing the Web Access port to mutate Web Access, mint pairing
+    // codes, view/revoke paired devices, or alter daemon remote-auth settings.
+    if is_forbidden_web_control_route(&path, req.method()) {
+        return (
+            StatusCode::FORBIDDEN,
+            axum::Json(serde_json::json!({
+                "error": "此操作仅可在原生端 (CLI/TUI/桌面端) 本地控制"
+            })),
+        )
+            .into_response();
+    }
+
+    if state.require_token && !state.access_token.is_empty() && !is_public_self_authed_route(&path) {
+        if req.method() == Method::GET && !is_backend_route(&path) {
+            if let Some(qtok) = extract_query_param(req.uri().query(), "token") {
+                if constant_time_eq(qtok.trim(), &state.access_token) {
+                    let clean_dest = strip_query_param(req.uri(), "token");
+                    let mut resp = Redirect::to(&clean_dest).into_response();
+                    if let Ok(val) =
+                        HeaderValue::from_str(&token_cookie_header(&state.access_token))
+                    {
+                        resp.headers_mut().insert(header::SET_COOKIE, val);
+                    }
+                    clear_unlock_failures(&state.unlock_failures);
+                    apply_no_store_security_headers(&mut resp);
+                    return resp;
+                }
+            }
+        }
+        if !is_authorized(&state, req.headers()) {
+            let mut resp = if is_backend_route(&path) {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    axum::Json(serde_json::json!({ "error": "web_access_token_required" })),
+                )
+                    .into_response()
+            } else {
+                (StatusCode::UNAUTHORIZED, Html(render_unlock_page(None))).into_response()
+            };
+            apply_no_store_security_headers(&mut resp);
+            return resp;
+        }
+    }
+
+    if is_backend_route(&path) {
+        // Requests entering via an explicitly enabled Web Access listener have already
+        // cleared the Web Access gate; strip ConnectInfo so daemon remote-device-token auth
+        // does not reject browser sessions on the Web Access port.
+        req.extensions_mut()
+            .remove::<axum::extract::ConnectInfo<SocketAddr>>();
+        return match state.api_router.clone().oneshot(req).await {
+            Ok(resp) => resp,
+            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
+    }
+
+    serve_spa_asset(state.disk_fallback.as_deref(), req.method(), &path)
+}
+
+fn serve_spa_asset(disk_fallback: Option<&Path>, method: &Method, path: &str) -> Response {
+    if !matches!(*method, Method::GET | Method::HEAD) {
+        return (StatusCode::METHOD_NOT_ALLOWED, "method not allowed").into_response();
+    }
+
+    let trimmed = path.trim_start_matches('/');
+    let requested = if trimmed.is_empty() {
+        "index.html"
+    } else {
+        trimmed
+    };
+
+    if let Some((bytes, mime)) = read_web_asset(disk_fallback, requested) {
+        let cache = if requested.starts_with("assets/") {
+            "public, max-age=31536000, immutable"
+        } else {
+            "no-cache"
+        };
+        return build_asset_response(method, bytes, &mime, cache);
+    }
+
+    let looks_like_static_file = requested
+        .rsplit('/')
+        .next()
+        .is_some_and(|seg| seg.contains('.'))
+        && !requested.ends_with(".html");
+    if looks_like_static_file {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    }
+
+    if let Some((bytes, mime)) = read_web_asset(disk_fallback, "index.html") {
+        return build_asset_response(method, bytes, &mime, "no-cache");
+    }
+
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Astmora Web 前端资源未内嵌，请先构建 clients/app/dist 后重新编译。",
+    )
+        .into_response()
+}
+
+fn build_asset_response(
+    method: &Method,
+    bytes: Vec<u8>,
+    mime: &str,
+    cache_control: &str,
+) -> Response {
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::CACHE_CONTROL, cache_control)
+        .header("x-content-type-options", "nosniff")
+        .header("referrer-policy", "no-referrer");
+    if *method == Method::HEAD {
+        builder = builder.header(header::CONTENT_LENGTH, bytes.len());
+        builder
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    } else {
+        builder
+            .body(Body::from(bytes))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    }
+}
+
+fn render_unlock_page(error: Option<&str>) -> String {
+    let err_html = match error {
+        Some(msg) => format!(r#"<p class="err">{msg}</p>"#),
+        None => String::new(),
+    };
+    format!(
+        r#"<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Astmora · Web 访问验证</title>
+<style>
+  :root {{ color-scheme: dark; }}
+  body {{ margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0f1115; color: #e6e8ec; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }}
+  .card {{ width: min(360px, calc(100vw - 32px)); padding: 24px; border-radius: 12px; border: 1px solid #262b33; background: #161a20; box-sizing: border-box; }}
+  h1 {{ margin: 0 0 8px; font-size: 18px; font-weight: 600; }}
+  p {{ margin: 0 0 16px; font-size: 13px; color: #9aa3b2; line-height: 1.5; }}
+  .err {{ color: #f87171; margin-top: -6px; margin-bottom: 12px; }}
+  input {{ width: 100%; box-sizing: border-box; height: 38px; padding: 0 12px; border-radius: 8px; border: 1px solid #303744; background: #0f1115; color: #e6e8ec; font-size: 14px; outline: none; }}
+  input:focus {{ border-color: #2d8b62; }}
+  button {{ margin-top: 12px; width: 100%; height: 38px; border: 0; border-radius: 8px; background: #2d8b62; color: #fff; font-size: 14px; font-weight: 500; cursor: pointer; }}
+  button:hover {{ background: #339c6f; }}
+</style>
+</head>
+<body>
+  <form class="card" method="post" action="{UNLOCK_PATH}">
+    <h1>Astmora Web 访问</h1>
+    <p>服务端已启用访问口令保护，请输入口令后继续。</p>
+    {err_html}
+    <input type="password" name="token" placeholder="输入访问口令" autocomplete="current-password" autofocus required />
+    <button type="submit">进入工作台</button>
+  </form>
+</body>
+</html>"#
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_state(token: &str, require_token: bool) -> WebGatewayState {
+        WebGatewayState {
+            api_router: Router::new(),
+            disk_fallback: None,
+            require_token,
+            access_token: token.to_owned(),
+            unlock_failures: Arc::new(std::sync::Mutex::new(Vec::new())),
+        }
+    }
+
+    fn uri(raw: &str) -> Uri {
+        raw.parse::<Uri>().expect("valid uri")
+    }
+
+    fn unlock_request(token: &str) -> Request {
+        Request::builder()
+            .method(Method::POST)
+            .uri(UNLOCK_PATH)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::json!({ "token": token }).to_string()))
+            .expect("request")
+    }
+
+    fn header_str(resp: &Response, name: &str) -> Option<String> {
+        resp.headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    }
+
+    #[test]
+    fn strip_query_param_blocks_protocol_relative_redirects() {
+        for raw in [
+            "//evil.com/?token=abc",
+            "///evil.com/x?token=abc",
+            "/\\evil.com/?token=abc",
+        ] {
+            assert_eq!(
+                strip_query_param(&uri(raw), "token"),
+                "/",
+                "must fall back to / for {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn strip_query_param_keeps_safe_path_and_other_params() {
+        assert_eq!(
+            strip_query_param(&uri("/chat?token=abc&tab=1"), "token"),
+            "/chat?tab=1"
+        );
+        assert_eq!(strip_query_param(&uri("/chat?token=abc"), "token"), "/chat");
+        assert_eq!(strip_query_param(&uri("/chat"), "token"), "/chat");
+    }
+
+    #[test]
+    fn forbidden_web_control_routes_are_blocked() {
+        assert!(is_forbidden_web_control_route("/api/pair/create/", &Method::POST));
+        assert!(is_forbidden_web_control_route("//api/pair/create", &Method::POST));
+        assert!(is_forbidden_web_control_route("/api/web-access/", &Method::PUT));
+        assert!(is_forbidden_web_control_route("//api/daemon/auth", &Method::POST));
+        assert!(is_forbidden_web_control_route("/api/mesh//hub/login", &Method::POST));
+        assert!(is_forbidden_web_control_route("/api/pair/devices", &Method::GET));
+        assert!(is_forbidden_web_control_route("/api/mesh", &Method::GET));
+    }
+
+    #[test]
+    fn allowed_web_control_routes_pass_through() {
+        assert!(!is_forbidden_web_control_route("/api/web-access", &Method::GET));
+        assert!(!is_forbidden_web_control_route("/api/mesh/status", &Method::GET));
+        assert!(!is_forbidden_web_control_route("/api/llm", &Method::POST));
+        assert!(!is_forbidden_web_control_route("/chat", &Method::GET));
+    }
+
+    #[test]
+    fn public_self_authed_routes_allow_expected_paths() {
+        assert!(is_public_self_authed_route("/dav/a"));
+        assert!(is_public_self_authed_route("/dav"));
+        assert!(is_public_self_authed_route("/s/tok"));
+        assert!(is_public_self_authed_route("/api/public/shares/x"));
+        assert!(!is_public_self_authed_route("/api/agent"));
+    }
+
+    #[test]
+    fn public_self_authed_routes_reject_traversal() {
+        assert!(!is_public_self_authed_route("/api/public/shares/../../agent"));
+        assert!(!is_public_self_authed_route("//dav/.."));
+        assert!(!is_public_self_authed_route("/s/a%2f.."));
+        assert!(!is_public_self_authed_route("/s/a%2E%2E"));
+        assert!(!is_public_self_authed_route("/dav/a\\b"));
+    }
+
+    #[test]
+    fn backend_route_detection_normalizes_duplicate_slashes() {
+        assert!(is_backend_route("//api/agent/list"));
+        assert!(is_backend_route("/api//agent"));
+        assert!(is_backend_route("/ws"));
+        assert!(!is_backend_route("/chat"));
+    }
+
+    #[test]
+    fn read_web_asset_reads_regular_file_inside_dist() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("assets")).expect("mkdir");
+        std::fs::write(dir.path().join("assets/app.js"), "console.log(1);").expect("write");
+        let (bytes, mime) =
+            read_web_asset(Some(dir.path()), "assets/app.js").expect("asset must be served");
+        assert_eq!(bytes, b"console.log(1);");
+        assert!(mime.contains("javascript"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_disk_asset_bounded_rejects_symlink_escape() {
+        let outside = tempfile::tempdir().expect("outside");
+        std::fs::write(outside.path().join("secret.txt"), "TOP-SECRET").expect("write");
+        let dir = tempfile::tempdir().expect("dist");
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.txt"),
+            dir.path().join("link.txt"),
+        )
+        .expect("symlink");
+        assert!(read_disk_asset_bounded(dir.path(), "link.txt", MAX_WEB_ASSET_BYTES).is_none());
+        assert!(read_web_asset(Some(dir.path()), "link.txt").is_none());
+    }
+
+    #[test]
+    fn read_disk_asset_bounded_rejects_oversized_and_missing_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("big.bin"), vec![0u8; 4096]).expect("write");
+        assert!(read_disk_asset_bounded(dir.path(), "big.bin", 1024).is_none());
+        assert!(read_disk_asset_bounded(dir.path(), "big.bin", 4096).is_some());
+        assert!(read_disk_asset_bounded(dir.path(), "missing.bin", 4096).is_none());
+    }
+
+    #[test]
+    fn validate_access_token_rejects_injection_and_overlong() {
+        for bad in [
+            "abc;def", "abc,def", "abc\"def", "abc\\def", "abc\ndef", "abc def", "abc\tdef",
+        ] {
+            assert!(validate_access_token(bad).is_err(), "must reject {bad:?}");
+        }
+        assert!(validate_access_token(&"a".repeat(MAX_ACCESS_TOKEN_LEN + 1)).is_err());
+    }
+
+    #[test]
+    fn validate_access_token_accepts_normal_and_empty() {
+        assert_eq!(
+            validate_access_token("  s3cr3t-token  ").unwrap(),
+            "s3cr3t-token"
+        );
+        assert_eq!(validate_access_token("   ").unwrap(), "");
+        let max = "b".repeat(MAX_ACCESS_TOKEN_LEN);
+        assert_eq!(validate_access_token(&max).unwrap(), max);
+    }
+
+    #[test]
+    fn generate_token_is_32_hex_and_unique() {
+        let a = generate_token();
+        let b = generate_token();
+        assert_eq!(a.len(), 32);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
+        assert!(validate_access_token(&a).is_ok());
+    }
+
+    #[test]
+    fn is_authorized_accepts_case_insensitive_bearer_and_alternatives() {
+        let state = test_state("tok-123", true);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, HeaderValue::from_static("BEARER tok-123"));
+        assert!(is_authorized(&state, &headers));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer   tok-123"));
+        assert!(is_authorized(&state, &headers));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_static("other=1; astmora_web_token=tok-123"),
+        );
+        assert!(is_authorized(&state, &headers));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(TOKEN_HEADER_NAME, HeaderValue::from_static("tok-123"));
+        assert!(is_authorized(&state, &headers));
+    }
+
+    #[test]
+    fn is_authorized_rejects_wrong_token() {
+        let state = test_state("tok-123", true);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer nope"));
+        assert!(!is_authorized(&state, &headers));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Basic tok-123"));
+        assert!(!is_authorized(&state, &headers));
+
+        assert!(!is_authorized(&state, &HeaderMap::new()));
+    }
+
+    #[tokio::test]
+    async fn handle_unlock_rate_limits_after_twenty_failures() {
+        let state = test_state("correct-token", true);
+        for _ in 0..UNLOCK_RATE_LIMIT_MAX_FAILURES {
+            let resp = handle_unlock(State(state.clone()), unlock_request("wrong")).await;
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+        let resp = handle_unlock(State(state.clone()), unlock_request("wrong")).await;
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(header_str(&resp, "retry-after").as_deref(), Some("60"));
+        assert_eq!(header_str(&resp, "cache-control").as_deref(), Some("no-store"));
+    }
+
+    #[tokio::test]
+    async fn handle_unlock_success_clears_failures_and_sets_headers() {
+        let state = test_state("correct-token", true);
+        for _ in 0..3 {
+            let resp = handle_unlock(State(state.clone()), unlock_request("wrong")).await;
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+        let resp = handle_unlock(State(state.clone()), unlock_request("correct-token")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(header_str(&resp, "cache-control").as_deref(), Some("no-store"));
+        assert_eq!(header_str(&resp, "referrer-policy").as_deref(), Some("no-referrer"));
+        assert_eq!(
+            header_str(&resp, "x-content-type-options").as_deref(),
+            Some("nosniff")
+        );
+        assert!(state.unlock_failures.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn build_asset_response_sets_nosniff_and_referrer_policy() {
+        let resp = build_asset_response(&Method::GET, b"hello".to_vec(), "text/plain", "no-cache");
+        assert_eq!(
+            header_str(&resp, "x-content-type-options").as_deref(),
+            Some("nosniff")
+        );
+        assert_eq!(header_str(&resp, "referrer-policy").as_deref(), Some("no-referrer"));
+    }
+
+    #[tokio::test]
+    async fn handle_web_request_blocks_open_redirect_and_control_routes() {
+        let state = test_state("valid-token", true);
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("//evil.com/?token=valid-token")
+            .body(Body::empty())
+            .expect("request");
+        let resp = handle_web_request(State(state.clone()), req).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(header_str(&resp, "location").as_deref(), Some("/"));
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/pair/create/")
+            .body(Body::empty())
+            .expect("request");
+        let resp = handle_web_request(State(state), req).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+}

@@ -1,0 +1,8376 @@
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useNavigate, useSearch } from '@tanstack/react-router'
+import {
+  AlarmClock,
+  AlertTriangle,
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
+  Bell,
+  BellOff,
+  Brain,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  CircleStop,
+  Copy,
+  CornerDownRight,
+  FileDiff,
+  FilePenLine,
+  FileText,
+  FolderTree,
+  GitBranch,
+  Globe,
+  Laptop,
+  ListTree,
+  Loader2,
+  Lock,
+  PanelLeft,
+  PanelLeftClose,
+  PanelRight,
+  Paperclip,
+  Pin,
+  Plus,
+  RefreshCw,
+  Scan,
+  Search,
+  Settings,
+  ShieldCheck,
+  Sparkles,
+  Split,
+  SquareTerminal,
+  Terminal,
+  Trash2,
+  UserPlus,
+  Users,
+  Wrench,
+  X,
+  Zap,
+} from 'lucide-react'
+import {
+  CreateGroupDialog,
+  GroupChatPane,
+  JoinGroupDialog,
+} from '@/components/group-chat-pane'
+import {
+  getTriadOverview,
+  isTriadSessionId,
+  TriadHeaderStrip,
+  triadSessionLabel,
+  TriadWindowHeaderBar,
+} from '@/components/triad-panel'
+import {
+  describeLiveTool,
+  LiveActivityStrip,
+  type BackgroundActivityItem,
+} from '@/components/live-activity-strip'
+import { RightWorkbench, type ProcessBadge, type RightWorkbenchTab } from '@/components/right-workbench'
+import type { ChangesSection } from '@/components/workbench-changes-pane'
+import { type WorkbenchFileMutation } from '@/components/workbench-files-pane'
+import {
+  formatFileTabLabels,
+  type ResolvedWorkspaceEntry,
+  type WorkspaceFileTab,
+  WorkspaceFileTabPane,
+} from '@/components/workspace-file-tab-pane'
+import { ChatMarkdownBody, type ChatFileLinkHandler } from '@/components/chat-markdown-body'
+import { copyTextToClipboard, SubtleFileIcon } from '@/components/markdown-code'
+import { groupModelsByPrefix } from '@/lib/model-groups'
+import { randomUuid } from '@/lib/random-id'
+import { ThemeProvider as BlocksThemeProvider, theme as blocksTheme } from 'reablocks'
+import {
+  createContext,
+  forwardRef,
+  memo,
+  useCallback,
+  useContext,
+  useEffect,
+  useImperativeHandle,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+} from 'react'
+import { createPortal } from 'react-dom'
+
+import { ApprovalCardStack } from '@/components/approval-card'
+import {
+  AgentCreatorDialog,
+  AgentQuickListDialog,
+  FirstAgentOnboarding,
+  SlashHelpDialog,
+} from '@/components/agent-creator'
+import { openCommandMenu } from '@/components/command-menu'
+import { CredentialRequestBannerStack } from '@/components/credential-prompt-modal'
+import { normalizeBoardSession, ProcessBoardSplit } from '@/components/chat-board-pane'
+import { ChoiceCardStack } from '@/components/choice-card'
+import {
+  getSlashArgMode,
+  matchSlashCommands,
+  parseSlashInput,
+  type SlashCommandId,
+} from '@/lib/slash-commands'
+import {
+  formatProtocolLabel,
+  formatUsageSummary,
+  normalizePendingSteers,
+  type LoopWarningState,
+  type TokenUsage,
+} from '@/lib/runtime-stream'
+import {
+  attachmentLimitMessage,
+  closeWindow,
+  composeAttachmentMessage,
+  forkWindow,
+  getBoardSnapshot,
+  getSecurityPolicy,
+  getSessionContext,
+  imageExtensionForMime,
+  listAgents,
+  listChoices,
+  listCredentialRequests,
+  listDeviceAcpAgents,
+  listGroups,
+  listPendingApprovals,
+  listServiceNotices,
+  listWorktrees,
+  loadJournal,
+  loadModelCatalog,
+  makeGroupAgentParam,
+  openWindow,
+  parseGroupChatId,
+  probeAcpAgent,
+  SERVICE_NOTICES_ID,
+  type AcpAgentOption,
+  type ApiModelMeta,
+  type ApiProviderGroup,
+  type JournalPage,
+  type ModelCatalog,
+  type SecurityPermissionMode,
+  requestRunReplay,
+  saveAgentEmpowerment,
+  saveModel,
+  saveReasoning,
+  saveWindowAcp,
+  sendChat,
+  steerChat,
+  updateSecurityPolicy,
+  uploadChatFile,
+  stopChat,
+  watchEvents,
+  type Agent,
+  type JournalEntry,
+  type RunEvent,
+  type RunFrame,
+} from '../api'
+import {
+  isRemotePeerClient,
+  listClients,
+  peerClientHasAcp,
+  type WorkClient,
+} from '../client'
+import {
+  findStep,
+  foldLive,
+  foldLiveAnswer,
+  foldResumed,
+  isResumedAnswerLanded,
+  isThinkingTitle,
+  joinReceipt,
+  liveThinkingStep,
+  stepFromText,
+  thoughtPreview,
+  turnSessionKey,
+  type ResumedRun,
+  type Step,
+} from '../lib/resumed-run'
+import { apiUrl, SPACE_SWITCHED_EVENT } from '../server-base'
+import {
+  captureShellRegion,
+  captureViewport,
+  cropIsValid,
+  readDesktopClipboardImage,
+  SHELL_SCREENSHOT_UNAVAILABLE,
+  usesDesktopShellScreenshot,
+  type ScreenshotCrop,
+} from '../screenshot'
+import { isTauriDesktop } from '../server-base'
+import { deviceKindLabel } from '@/device'
+import { hapticSuccess, isTouchComposer } from '../interaction'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
+import { AiLoadingState } from '@/components/ui/ai-primitives'
+import { Input } from '@/components/ui/input'
+import { PhoneBar } from '@/components/phone-bar'
+import { ServiceNoticesPane } from '@/components/service-notices-pane'
+import { Separator } from '@/components/ui/separator'
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+} from '@/components/ui/sheet'
+import { SidebarTrigger } from '@/components/ui/sidebar'
+import { useIsMobile } from '@/hooks/use-mobile'
+import { ExecutionReceipt } from '@/components/diff-view'
+import { parseActivityCommand, type StepKind } from '@/lib/process-step'
+import type { WorkspacePathTarget } from '@/lib/inline-code-semantics'
+import { Face, inferAvatarActivity, type AgentAvatarActivity } from '../face'
+import { cleanAgentName, displayName, resolvedDeviceName, sortAgents, subtitle } from '../people'
+
+const ChatFileLinkContext = createContext<ChatFileLinkHandler | null>(null)
+const ChatActionReplyContext = createContext<((reply: string) => void) | null>(null)
+
+type RemoteFileEntry = { name: string; path: string; kind: string }
+
+const NESTED_CODE_DIRS = new Set(['public', 'src', 'lib', 'test', 'app', 'domains'])
+const FILE_TABS_KEY = 'astmora-chat-file-tabs'
+
+function readFileTabs(): Record<string, WorkspaceFileTab[]> {
+  try {
+    const raw = sessionStorage.getItem(FILE_TABS_KEY)
+    if (!raw) return {}
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    const out: Record<string, WorkspaceFileTab[]> = {}
+    for (const [agent, list] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!Array.isArray(list)) continue
+      const tabs: WorkspaceFileTab[] = []
+      for (const item of list) {
+        if (!item || typeof item !== 'object') continue
+        const row = item as Record<string, unknown>
+        if (
+          typeof row.id === 'string' &&
+          typeof row.path === 'string' &&
+          (row.kind === 'file' || row.kind === 'directory')
+        ) {
+          tabs.push({
+            id: row.id,
+            path: row.path,
+            kind: row.kind,
+            client: typeof row.client === 'string' ? row.client : '',
+            ...(typeof row.lineStart === 'number' ? { lineStart: row.lineStart } : {}),
+            ...(typeof row.lineEnd === 'number' ? { lineEnd: row.lineEnd } : {}),
+          })
+        }
+      }
+      if (tabs.length > 0) out[agent] = tabs
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+function writeFileTabs(next: Record<string, WorkspaceFileTab[]>) {
+  try {
+    sessionStorage.setItem(FILE_TABS_KEY, JSON.stringify(next))
+  } catch {
+    // Session storage may be unavailable in restricted frames.
+  }
+}
+
+async function fetchDirItems(path: string, q = ''): Promise<RemoteFileEntry[]> {
+  if (path.split('/').some((seg) => seg.startsWith('.'))) return []
+  const params = new URLSearchParams({ path, q, limit: '200' })
+  const response = await fetch(apiUrl(`/api/files?${params}`), { cache: 'no-store' })
+  if (!response.ok) return []
+  const body = (await response.json().catch(() => null)) as { items?: unknown } | null
+  if (!body || !Array.isArray(body.items)) return []
+  return body.items.flatMap((item) => {
+    if (!item || typeof item !== 'object') return []
+    const row = item as Record<string, unknown>
+    if (typeof row.name !== 'string' || typeof row.path !== 'string' || typeof row.kind !== 'string') {
+      return []
+    }
+    return [{ name: row.name, path: row.path, kind: row.kind }]
+  })
+}
+
+async function buildAgentFileIndex(
+  agentRelRoot: string,
+): Promise<Map<string, 'file' | 'directory'>> {
+  const map = new Map<string, 'file' | 'directory'>()
+  const record = (items: RemoteFileEntry[]) => {
+    for (const item of items) {
+      map.set(item.path, item.kind === 'directory' ? 'directory' : 'file')
+    }
+  }
+
+  const rootItems = await fetchDirItems('', '')
+  record(rootItems)
+
+  if (!agentRelRoot) return map
+  map.set(agentRelRoot, 'directory')
+  const agentItems = await fetchDirItems(agentRelRoot, '')
+  record(agentItems)
+
+  const childDirs = agentItems
+    .filter(
+      (item) =>
+        item.kind === 'directory' &&
+        !item.name.startsWith('.') &&
+        item.name !== 'sessions' &&
+        item.name !== 'node_modules',
+    )
+    .slice(0, 8)
+
+  await Promise.all(
+    childDirs.map(async (child) => {
+      const subItems = await fetchDirItems(child.path, '')
+      record(subItems)
+      const nested = subItems
+        .filter((item) => item.kind === 'directory' && NESTED_CODE_DIRS.has(item.name))
+        .slice(0, 6)
+      await Promise.all(
+        nested.map(async (sub) => {
+          record(await fetchDirItems(sub.path, ''))
+        }),
+      )
+    }),
+  )
+
+  return map
+}
+
+function resolveIndexedEntry(
+  rawPath: string,
+  agentRelRoot: string,
+  index: Map<string, 'file' | 'directory'>,
+): ResolvedWorkspaceEntry | null {
+  if (agentRelRoot && rawPath !== agentRelRoot && !rawPath.startsWith(`${agentRelRoot}/`)) {
+    const scoped = `${agentRelRoot}/${rawPath}`
+    const kind = index.get(scoped)
+    if (kind) return { path: scoped, kind }
+  }
+
+  const directKind = index.get(rawPath)
+  if (directKind) return { path: rawPath, kind: directKind }
+
+  if (agentRelRoot) {
+    const prefix = `${agentRelRoot}/`
+    for (const [entryPath, kind] of index.entries()) {
+      if (kind !== 'directory' || !entryPath.startsWith(prefix)) continue
+      const rest = entryPath.slice(prefix.length)
+      if (!rest.includes('/')) {
+        const candidate = `${entryPath}/${rawPath}`
+        const match = index.get(candidate)
+        if (match) return { path: candidate, kind: match }
+      }
+    }
+    if (!rawPath.includes('/')) {
+      for (const [entryPath, kind] of index.entries()) {
+        if (kind !== 'directory' || !entryPath.startsWith(prefix)) continue
+        const parts = entryPath.slice(prefix.length).split('/')
+        if (parts.length === 2 && NESTED_CODE_DIRS.has(parts[1])) {
+          const candidate = `${entryPath}/${rawPath}`
+          const match = index.get(candidate)
+          if (match) return { path: candidate, kind: match }
+        }
+      }
+    }
+  }
+
+  return null
+}
+
+async function pathEntryUnder(candidate: string): Promise<'file' | 'directory' | null> {
+  const segments = candidate.split('/').filter(Boolean)
+  if (segments.length === 0 || segments.some((seg) => seg.startsWith('.'))) return null
+  let currentDir = ''
+  let lastKind: 'file' | 'directory' = 'file'
+  for (let index = 0; index < segments.length; index += 1) {
+    const name = segments[index]
+    const items = await fetchDirItems(currentDir, name)
+    const expectedPath = currentDir ? `${currentDir}/${name}` : name
+    const matched = items.find((item) => item.path === expectedPath)
+    if (!matched) return null
+    const kind = matched.kind === 'directory' ? 'directory' : 'file'
+    if (index < segments.length - 1 && kind !== 'directory') return null
+    lastKind = kind
+    currentDir = expectedPath
+  }
+  return lastKind
+}
+
+function defaultAgentPath(rawPath: string, agentRelRoot: string): string {
+  if (
+    agentRelRoot &&
+    rawPath !== agentRelRoot &&
+    !rawPath.startsWith(`${agentRelRoot}/`) &&
+    !rawPath.startsWith('projects/') &&
+    !rawPath.startsWith('agents/')
+  ) {
+    return `${agentRelRoot}/${rawPath}`
+  }
+  return rawPath
+}
+
+async function resolveServerFilePath(
+  rawPath: string,
+  agentRelRoot: string,
+): Promise<ResolvedWorkspaceEntry> {
+  if (agentRelRoot && rawPath !== agentRelRoot && !rawPath.startsWith(`${agentRelRoot}/`)) {
+    const scoped = `${agentRelRoot}/${rawPath}`
+    const kind = await pathEntryUnder(scoped)
+    if (kind) return { path: scoped, kind }
+  }
+
+  const directKind = await pathEntryUnder(rawPath)
+  if (directKind) return { path: rawPath, kind: directKind }
+
+  if (agentRelRoot) {
+    const rootChildren = (await fetchDirItems(agentRelRoot)).filter(
+      (item) => item.kind === 'directory' && !item.name.startsWith('.'),
+    )
+    for (const child of rootChildren) {
+      const candidate = `${child.path}/${rawPath}`
+      const kind = await pathEntryUnder(candidate)
+      if (kind) return { path: candidate, kind }
+    }
+    if (!rawPath.includes('/')) {
+      for (const child of rootChildren) {
+        const subDirs = (await fetchDirItems(child.path)).filter(
+          (item) => item.kind === 'directory' && NESTED_CODE_DIRS.has(item.name),
+        )
+        for (const sub of subDirs) {
+          const candidate = `${sub.path}/${rawPath}`
+          const kind = await pathEntryUnder(candidate)
+          if (kind) return { path: candidate, kind }
+        }
+      }
+    }
+  }
+
+  return { path: defaultAgentPath(rawPath, agentRelRoot), kind: 'missing' }
+}
+
+const MESSAGE_PAGE = 24
+const PREVIEW_PAGE = 8
+const RUN_PAGE = 12
+
+let rememberedDesktopAgent = ''
+
+if (typeof window !== 'undefined') {
+  window.addEventListener(SPACE_SWITCHED_EVENT, () => {
+    rememberedDesktopAgent = ''
+  })
+}
+
+type QueuedSend = { id: string; text: string }
+
+/** Ids already handed to a send, so a strict remount does not post them twice. */
+const launchedQueue = new Set<string>()
+let queueSerial = 0
+
+/** Local queue key. `crypto.randomUUID` is missing on plain http pages. */
+function queueId() {
+  queueSerial += 1
+  const salt = Math.random().toString(36).slice(2, 10)
+  return `q-${Date.now().toString(36)}-${queueSerial.toString(36)}-${salt}`
+}
+
+export function Messages() {
+  const {
+    agent: requestedId,
+    window: windowId,
+    file: requestedFile,
+    line: requestedLine,
+  } = useSearch({ from: '/' })
+  const agentId = requestedId === 'governance' ? '' : requestedId
+  const isServiceNotices = agentId === SERVICE_NOTICES_ID
+  const groupChatId = parseGroupChatId(agentId)
+  const isGroupChat = Boolean(groupChatId)
+  const chatAgentId = isServiceNotices || isGroupChat ? '' : agentId
+  const navigate = useNavigate()
+  const queryClient = useQueryClient()
+  const [query, setQuery] = useState('')
+  const [error, setError] = useState('')
+  const [sessionErrors, setSessionErrors] = useState<Record<string, string>>({})
+  // Every (agent, window) keeps its own turn keyed by `turnSessionKey`, so
+  // switching between agents that both use `sessionId = "main"` never bleeds
+  // one agent's pending bubble, live answer, or process steps into another.
+  const [liveTurns, setLiveTurns] = useState<Record<string, WindowTurn>>({})
+  const [resumed, setResumed] = useState<Record<string, ResumedRun>>({})
+  const [liveBgMeta, setLiveBgMeta] = useState<
+    Record<string, { action: string; round: number; startedAt: number; toolName?: string }>
+  >({})
+  const [rosterFilter, setRosterFilter] = useState<'all' | 'active'>('all')
+  const [thinkings, setThinkings] = useState<Record<string, Step[]>>({})
+  const [liveUsage, setLiveUsage] = useState<Record<string, TokenUsage>>({})
+  const [loopWarnings, setLoopWarnings] = useState<Record<string, LoopWarningState>>({})
+  const [pendingSteers, setPendingSteers] = useState<Record<string, string[]>>({})
+  const [closing, setClosing] = useState('')
+  const [switcherOpen, setSwitcherOpen] = useState(false)
+  const [createOpen, setCreateOpen] = useState(false)
+  const [createTitle, setCreateTitle] = useState('')
+  const [createWorktree, setCreateWorktree] = useState(false)
+  const [creating, setCreating] = useState(false)
+  const [agentCreatorOpen, setAgentCreatorOpen] = useState(false)
+  const [agentCreatorBlueprint, setAgentCreatorBlueprint] = useState<string | undefined>(undefined)
+  const [agentListOpen, setAgentListOpen] = useState(false)
+  const [groupCreatorOpen, setGroupCreatorOpen] = useState(false)
+  const [groupJoinOpen, setGroupJoinOpen] = useState(false)
+  const [slashHelpOpen, setSlashHelpOpen] = useState(false)
+  const [onboardingDismissed, setOnboardingDismissed] = useState(() => {
+    try {
+      return sessionStorage.getItem('astmora:onboarding-dismissed') === '1'
+    } catch {
+      return false
+    }
+  })
+  const [processOpen, setProcessOpen] = useState(readProcessOpen)
+  const [processSheet, setProcessSheet] = useState(false)
+  const [workbenchTab, setWorkbenchTab] = useState<RightWorkbenchTab>(readWorkbenchTab)
+  const [changesSection, setChangesSection] = useState<ChangesSection>('worktrees')
+  const isDesktopXl = useIsDesktopXl()
+  const isMobile = useIsMobile()
+  const [rosterOpen, setRosterOpen] = useState(readRosterOpen)
+
+  const selectWorkbenchTab = useCallback((next: RightWorkbenchTab) => {
+    writeWorkbenchTab(next, setWorkbenchTab)
+  }, [])
+
+  const openWorkbenchTab = useCallback(
+    (tab: RightWorkbenchTab) => {
+      writeWorkbenchTab(tab, setWorkbenchTab)
+      if (window.matchMedia('(min-width: 1280px)').matches) {
+        writeProcessOpen(true, setProcessOpen)
+      } else {
+        setProcessSheet(true)
+      }
+    },
+    [],
+  )
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.ctrlKey && !event.altKey && !event.metaKey && event.key === '`') {
+        event.preventDefault()
+        if (window.matchMedia('(min-width: 1280px)').matches) {
+          if (processOpen && workbenchTab === 'terminal') {
+            writeProcessOpen(false, setProcessOpen)
+          } else {
+            writeWorkbenchTab('terminal', setWorkbenchTab)
+            writeProcessOpen(true, setProcessOpen)
+          }
+        } else if (processSheet && workbenchTab === 'terminal') {
+          setProcessSheet(false)
+        } else {
+          writeWorkbenchTab('terminal', setWorkbenchTab)
+          setProcessSheet(true)
+        }
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [processOpen, processSheet, workbenchTab])
+
+  useEffect(() => {
+    const onEnsureRoster = () => writeRosterOpen(true, setRosterOpen)
+    const onToggleRightWorkbench = () => {
+      if (window.matchMedia('(min-width: 1280px)').matches) {
+        setProcessOpen((prev) => {
+          const next = !prev
+          writeProcessOpen(next, setProcessOpen)
+          return next
+        })
+      } else {
+        setProcessSheet((prev) => !prev)
+      }
+    }
+    const onOpenCreator = (event: Event) => {
+      const detail = (event as CustomEvent<{ blueprintId?: string }>).detail
+      setAgentCreatorBlueprint(detail?.blueprintId)
+      setAgentCreatorOpen(true)
+    }
+    window.addEventListener('astmora:ensure-roster', onEnsureRoster)
+    window.addEventListener('astmora:toggle-right-workbench', onToggleRightWorkbench)
+    window.addEventListener('astmora:open-agent-creator', onOpenCreator)
+    return () => {
+      window.removeEventListener('astmora:ensure-roster', onEnsureRoster)
+      window.removeEventListener('astmora:toggle-right-workbench', onToggleRightWorkbench)
+      window.removeEventListener('astmora:open-agent-creator', onOpenCreator)
+    }
+  }, [])
+  const [loadingEarlier, setLoadingEarlier] = useState(false)
+  const [awayFromBottom, setAwayFromBottom] = useState(false)
+  const [fileTabsByAgent, setFileTabsByAgent] = useState<Record<string, WorkspaceFileTab[]>>(readFileTabs)
+  const [fileNotice, setFileNotice] = useState('')
+  const [windowSession, setWindowSession] = useState('')
+  const normalizedUrlRef = useRef('')
+  const [outbox, setOutbox] = useState<Record<string, QueuedSend[]>>({})
+  const [pumpNonce, setPumpNonce] = useState(0)
+  const [drainHeld, setDrainHeld] = useState<Record<string, 'ack' | 'running'>>({})
+  const [probingAcpAgent, setProbingAcpAgent] = useState('')
+  const probedAcpRef = useRef<Set<string>>(new Set())
+  const lastAcpProviderRef = useRef('')
+  const composerRef = useRef<ComposerHandle>(null)
+  const scrollerRef = useRef<HTMLDivElement>(null)
+  const threadContentRef = useRef<HTMLDivElement>(null)
+  const earlierAnchor = useRef<{ height: number; top: number } | null>(null)
+  const pinnedToBottom = useRef(true)
+  const userScrollGestureRef = useRef(false)
+  const userScrollTimerRef = useRef(0)
+  const threadScrollFrameRef = useRef(0)
+  const lastThreadScrollTopRef = useRef(0)
+  const tabsRef = useRef<HTMLDivElement>(null)
+  const abortRef = useRef<Record<string, AbortController>>({})
+  const replayTarget = useRef<{ agentId: string; session: string } | null>(null)
+  const runGen = useRef<Record<string, number>>({})
+  const suspendPump = useRef(false)
+  const pumping = useRef<Set<string>>(new Set())
+  const busyRef = useRef(false)
+  const heldRef = useRef<Record<string, 'ack' | 'running'>>({})
+  const holdGen = useRef<Record<string, number>>({})
+  const submitRef = useRef<
+    (message: string, opts?: { force?: boolean; interrupt?: boolean }) => Promise<void>
+  >(async () => {})
+  const steerRef = useRef<(message: string) => Promise<void>>(async () => {})
+
+  const omitRecordKey = useCallback(<T,>(curr: Record<string, T>, key: string) => {
+    if (!key || !(key in curr)) return curr
+    const next = { ...curr }
+    delete next[key]
+    return next
+  }, [])
+
+  const applyRuntimeTelemetry = useCallback(
+    (key: string, ev: RunEvent) => {
+      if (!key) return
+      const kind = ev.event
+      if (kind === 'usage' && ev.usage) {
+        const usage = ev.usage
+        setLiveUsage((curr) => ({ ...curr, [key]: usage }))
+        return
+      }
+      if (kind === 'loop_warning') {
+        setLoopWarnings((curr) => ({
+          ...curr,
+          [key]: {
+            reason: ev.reason || '',
+            repeatCount: ev.repeat_count ?? 0,
+            circuitBroken: Boolean(ev.circuit_broken),
+            at: Date.now(),
+          },
+        }))
+        return
+      }
+      if (
+        kind === 'steer_queued' ||
+        kind === 'steer_applied' ||
+        kind === 'started' ||
+        kind === 'finished' ||
+        kind === 'stopped' ||
+        kind === 'error'
+      ) {
+        setPendingSteers((curr) => {
+          const prev = curr[key] ?? []
+          const next = normalizePendingSteers(prev, ev)
+          if (next === prev) return curr
+          if (next.length === 0) return omitRecordKey(curr, key)
+          return { ...curr, [key]: next }
+        })
+      }
+    },
+    [omitRecordKey],
+  )
+
+  function setSessionError(key: string, message: string) {
+    if (!key) return
+    setSessionErrors((current) => {
+      if (!message) {
+        if (!(key in current)) return current
+        const next = { ...current }
+        delete next[key]
+        return next
+      }
+      if (current[key] === message) return current
+      return { ...current, [key]: message }
+    })
+  }
+
+  function holdDrain(key: string, phase: 'ack' | 'running') {
+    if (!key) return
+    const next = { ...heldRef.current, [key]: phase }
+    heldRef.current = next
+    setDrainHeld(next)
+  }
+
+  function releaseHold(key: string) {
+    if (!key) return
+    const expected = holdGen.current[key]
+    delete holdGen.current[key]
+    if (heldRef.current[key]) {
+      const next = { ...heldRef.current }
+      delete next[key]
+      heldRef.current = next
+      setDrainHeld(next)
+    }
+    if (expected !== undefined && runGen.current[key] === expected) {
+      setLiveTurns((current) => clearWindowTurn(current, key))
+    }
+  }
+
+  const agents = useQuery({
+    queryKey: ['agents'],
+    queryFn: listAgents,
+    refetchInterval: (query) =>
+      query.state.data?.some((item) => item.status === 'running') ? 12_000 : false,
+  })
+  const serviceNotices = useQuery({
+    queryKey: ['service-notices'],
+    queryFn: () => listServiceNotices(150),
+    staleTime: 10_000,
+  })
+  const groupsQuery = useQuery({
+    queryKey: ['groups'],
+    queryFn: () => listGroups('mine'),
+    staleTime: 10_000,
+    refetchInterval: 30_000,
+    retry: false,
+  })
+  const modelCatalog = useQuery({
+    queryKey: ['model-catalog'],
+    queryFn: () => loadModelCatalog(),
+    staleTime: 30_000,
+  })
+  const worktreesQuery = useQuery({
+    queryKey: ['worktrees', chatAgentId],
+    queryFn: () => listWorktrees(chatAgentId),
+    enabled: Boolean(chatAgentId),
+    staleTime: 10_000,
+  })
+  const activeWorktreeCount = useMemo(
+    () =>
+      (worktreesQuery.data ?? []).filter(
+        (w) => w.status === 'active' || w.status === 'ready_for_review',
+      ).length,
+    [worktreesQuery.data],
+  )
+  const securityPolicy = useQuery({
+    queryKey: ['security-policy'],
+    queryFn: () => getSecurityPolicy(),
+    staleTime: 30_000,
+  })
+  const securityMode: SecurityPermissionMode =
+    securityPolicy.data?.policy?.mode ?? 'workspace_write'
+  const [refreshingApiModels, setRefreshingApiModels] = useState(false)
+  const modelsList = modelCatalog.data?.models ?? []
+  const apiModelsMeta = modelCatalog.data?.apiModels ?? []
+  const apiProvidersList = modelCatalog.data?.apiProviders ?? []
+  const acpAgentsList = modelCatalog.data?.acpAgents ?? []
+  const defaultApiModel = modelCatalog.data?.defaultModel ?? ''
+  const hands = useQuery({ queryKey: ['clients'], queryFn: listClients, staleTime: 15_000 })
+  const deviceNameById = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const client of hands.data ?? []) {
+      const label = (client.name || '').trim()
+      if (client.id && label) map.set(client.id, label)
+    }
+    return map
+  }, [hands.data])
+  const agentTitle = useCallback(
+    (item: Agent) =>
+      displayName(item, item.deviceId ? deviceNameById.get(item.deviceId) : undefined),
+    [deviceNameById],
+  )
+  const filesRoot = useQuery({
+    queryKey: ['files-root-path'],
+    queryFn: async () => {
+      const response = await fetch(apiUrl('/api/files?path=&limit=1'), { cache: 'no-store' })
+      if (!response.ok) return ''
+      const body = (await response.json().catch(() => null)) as { root_path?: unknown } | null
+      return typeof body?.root_path === 'string' ? body.root_path : ''
+    },
+    staleTime: 300_000,
+  })
+
+  const selected = agents.data?.find((item) => item.id === chatAgentId) ?? null
+  const openWindows = (selected?.windows ?? []).filter((item) => !item.closedAt)
+  const mainWindow =
+    openWindows.find((item) => item.id === 'main' || item.id === `user:${chatAgentId}`) ??
+    openWindows[0]
+  const activeWindow =
+    openWindows.find((item) => item.id === windowId) ?? mainWindow
+  const sessionId = chatAgentId ? (windowId || activeWindow?.id || 'main') : ''
+  const pendingChoices = useQuery({
+    queryKey: ['choices', chatAgentId, sessionId],
+    queryFn: () => listChoices({ agent: chatAgentId, session: sessionId, pending: true }),
+    enabled: Boolean(chatAgentId && sessionId),
+    staleTime: 15_000,
+  })
+  const pendingApprovals = useQuery({
+    queryKey: ['approvals', chatAgentId, sessionId],
+    queryFn: () => listPendingApprovals({ agent: chatAgentId, session: sessionId }),
+    enabled: Boolean(chatAgentId && sessionId),
+    staleTime: 5_000,
+  })
+  const pendingCredentialRequests = useQuery({
+    queryKey: ['credential-requests'],
+    queryFn: () => listCredentialRequests(),
+    refetchInterval: 5_000,
+    staleTime: 2_000,
+  })
+  const isMainSession =
+    !sessionId || sessionId === 'main' || sessionId === `user:${chatAgentId}`
+  const isTriadSession = isTriadSessionId(sessionId)
+  const triadOverview = useQuery({
+    queryKey: ['triad', chatAgentId],
+    queryFn: () => getTriadOverview(chatAgentId),
+    enabled: Boolean(chatAgentId),
+    staleTime: 3_000,
+    refetchInterval: (query) => {
+      if (isTriadSession || query.state.data?.baton?.active) return 3_500
+      return 12_000
+    },
+  })
+  const chatBoard = useQuery({
+    queryKey: ['board', chatAgentId],
+    queryFn: () => getBoardSnapshot({ agent: chatAgentId }),
+    enabled: Boolean(chatAgentId),
+    staleTime: 4_000,
+    refetchInterval: 8_000,
+  })
+  const normBoardSid = normalizeBoardSession(chatAgentId, sessionId)
+  const chatContext = useQuery({
+    queryKey: ['session-context', chatAgentId, normBoardSid],
+    queryFn: () => getSessionContext(chatAgentId, normBoardSid),
+    enabled: Boolean(chatAgentId && normBoardSid),
+    staleTime: 4_000,
+    refetchInterval: 12_000,
+  })
+  const processBadge = useMemo<ProcessBadge | undefined>(() => {
+    const currentWindow = chatBoard.data?.windows.find(
+      (w) =>
+        w.agent_id === chatAgentId &&
+        normalizeBoardSession(w.agent_id, w.session_id) === normBoardSid,
+    )
+    const goalText = currentWindow?.current_focus?.title || currentWindow?.goal?.trim() || ''
+    const pendingCount =
+      (currentWindow?.deferred_stack.length ?? 0) +
+      (isMainSession ? (chatBoard.data?.schedules.length ?? 0) : 0)
+    const activePlans = isMainSession ? (chatBoard.data?.active_dags.length ?? 0) : 0
+    const budget = chatContext.data?.budget
+    const pct = budget ? Math.round(Math.max(0, Math.min(1, budget.usageRatio)) * 100) : null
+    const title = [
+      '执行过程',
+      goalText ? `目标：${goalText}` : '',
+      pendingCount > 0 ? `待处理 ${pendingCount}` : '',
+      pct !== null ? `上下文 ${pct}%` : '',
+    ]
+      .filter(Boolean)
+      .join(' · ')
+    const tone: ProcessBadge['tone'] | undefined = budget?.hardExceeded
+      ? 'hard'
+      : budget?.softExceeded
+        ? 'soft'
+        : goalText || pendingCount > 0 || activePlans > 0
+          ? 'goal'
+          : undefined
+    if (!tone) return undefined
+    const label =
+      pct !== null && (budget?.hardExceeded || budget?.softExceeded) ? `${pct}%` : undefined
+    return { tone, label, title }
+  }, [chatAgentId, chatBoard.data, chatContext.data, isMainSession, normBoardSid])
+  const showAssistantTab = Boolean(
+    selected && (selected.id === 'personal-assistant' || selected.coordinatorEnabled),
+  )
+  const backgroundActivities = useMemo<BackgroundActivityItem[]>(() => {
+    if (!selected) return []
+    const items: BackgroundActivityItem[] = []
+    for (const win of selected.windows) {
+      if (win.closedAt || win.status !== 'running' || win.id === sessionId) continue
+      const key = `${selected.id}:${win.id}`
+      const meta = liveBgMeta[key]
+      const fallbackTitle =
+        win.id === 'auto:coordinator'
+          ? '后台调度'
+          : win.title || (win.id.startsWith('research:') ? '后台调研' : '后台子任务')
+      items.push({
+        key,
+        agentId: selected.id,
+        windowId: win.id,
+        title: fallbackTitle,
+        action: meta?.action || '后台执行中',
+        round: meta?.round || 0,
+        startedAt: meta?.startedAt || 0,
+      })
+    }
+    if (selected.id === 'personal-assistant') {
+      const phoneAgent = (agents.data ?? []).find((a) => a.id === 'phone-operator')
+      if (phoneAgent) {
+        for (const win of phoneAgent.windows) {
+          if (win.closedAt || win.status !== 'running') continue
+          const key = `${phoneAgent.id}:${win.id}`
+          const meta = liveBgMeta[key]
+          items.push({
+            key,
+            agentId: phoneAgent.id,
+            agentLabel: '手机管理员',
+            windowId: win.id,
+            title: win.title || '手机执行中',
+            action: meta?.action || '正在操作手机',
+            round: meta?.round || 0,
+            startedAt: meta?.startedAt || 0,
+          })
+        }
+      }
+    }
+    return items
+  }, [agents.data, liveBgMeta, selected, sessionId])
+  const name = selected ? agentTitle(selected) : ''
+  const selectedBaseName = selected
+    ? cleanAgentName(
+        selected,
+        selected.deviceId ? deviceNameById.get(selected.deviceId) : undefined,
+      )
+    : ''
+  const selectedBoundDevice = selected
+    ? resolvedDeviceName(
+        selected,
+        selected.deviceId ? deviceNameById.get(selected.deviceId) : undefined,
+      )
+    : ''
+  const windowRunning = activeWindow?.status === 'running'
+  // Plane 1: Agent's bound P2P device (workspace, files, API Hands). Empty = local device.
+  const activeAgentDevice = selected?.deviceId || ''
+  // Plane 2: Session's P2P ACP compute-sharing peer device (`local` = Center Host override, '' = inherit agent).
+  const rawWindowAcpDevice = activeWindow?.acpDevice || ''
+  const activeAcpDevice =
+    rawWindowAcpDevice === 'local'
+      ? 'local'
+      : rawWindowAcpDevice || activeAgentDevice
+  const isRemoteAcpCompute = Boolean(
+    activeAcpDevice && activeAcpDevice !== 'server' && activeAcpDevice !== 'local',
+  )
+  const remoteDeviceAcpAgents = useQuery({
+    queryKey: ['device-acp-agents', activeAcpDevice],
+    queryFn: () => listDeviceAcpAgents(activeAcpDevice),
+    enabled: isRemoteAcpCompute,
+    staleTime: 15_000,
+  })
+  const effectiveAcpAgentsList = useMemo(() => {
+    if (!isRemoteAcpCompute) return acpAgentsList
+    const fetched = remoteDeviceAcpAgents.data ?? []
+    if (fetched.length > 0) return fetched
+    const peer = (hands.data ?? []).find((c) => c.id === activeAcpDevice)
+    if (!peer) return []
+    return peer.acpAgents.map((a) => ({
+      id: a.id,
+      name: a.name,
+      available: a.available,
+      modes: [],
+      models: [],
+      currentMode: '',
+      currentModel: '',
+    }))
+  }, [acpAgentsList, activeAcpDevice, hands.data, isRemoteAcpCompute, remoteDeviceAcpAgents.data])
+  const filesRootPath = (filesRoot.data ?? '').replace(/\\/g, '/').replace(/\/+$/, '')
+  const agentWorkspace = (selected?.workspace ?? '').trim().replace(/\\/g, '/').replace(/\/+$/, '')
+  const agentRelRoot = useMemo(() => {
+    if (activeAgentDevice || !agentWorkspace) return ''
+    if (filesRootPath) {
+      if (agentWorkspace === filesRootPath) return ''
+      if (agentWorkspace.startsWith(`${filesRootPath}/`)) {
+        return agentWorkspace.slice(filesRootPath.length + 1)
+      }
+    }
+    if (!agentWorkspace.startsWith('/') && !/^[A-Za-z]:/.test(agentWorkspace)) {
+      return agentWorkspace
+    }
+    return ''
+  }, [activeAgentDevice, agentWorkspace, filesRootPath])
+  const agentFileIndex = useQuery({
+    queryKey: ['agent-file-index', activeAgentDevice, agentRelRoot],
+    queryFn: () => buildAgentFileIndex(agentRelRoot),
+    enabled: !activeAgentDevice && Boolean(chatAgentId) && filesRoot.isSuccess,
+    staleTime: 300_000,
+    refetchOnWindowFocus: false,
+  })
+  const agentFileIndexDataRef = useRef(agentFileIndex.data)
+  agentFileIndexDataRef.current = agentFileIndex.data
+  const agentFileIndexReadyRef = useRef(agentFileIndex.isSuccess)
+  agentFileIndexReadyRef.current = agentFileIndex.isSuccess
+  const agentFileTabs = useMemo(
+    () => (chatAgentId ? (fileTabsByAgent[chatAgentId] ?? []) : []),
+    [chatAgentId, fileTabsByAgent],
+  )
+  const activeFileTab = useMemo(() => {
+    if (!requestedFile) return null
+    const expectedId = `${activeAgentDevice}:${requestedFile}`
+    const direct = agentFileTabs.find((item) => item.id === expectedId || item.path === requestedFile)
+    if (direct) return direct
+    if (agentRelRoot) {
+      const scoped = `${agentRelRoot}/${requestedFile}`
+      return agentFileTabs.find((item) => item.path === scoped) ?? null
+    }
+    return null
+  }, [activeAgentDevice, agentFileTabs, agentRelRoot, requestedFile])
+  const tabLabels = useMemo(() => formatFileTabLabels(agentFileTabs), [agentFileTabs])
+
+  useEffect(() => {
+    if (!fileNotice) return
+    const timer = window.setTimeout(() => setFileNotice(''), 2200)
+    return () => window.clearTimeout(timer)
+  }, [fileNotice])
+
+  // The turn of the window on screen. Keyed by `(agent, session)` because
+  // every agent's main session is named `"main"`.
+  const sessionKey = turnSessionKey(chatAgentId, sessionId)
+  const turn = sessionKey ? (liveTurns[sessionKey] ?? null) : null
+  const sending = turn?.sending ?? false
+  const pending = turn?.pending ?? ''
+  const liveAnswer = turn?.liveAnswer ?? ''
+  const live = useMemo(() => turn?.steps ?? [], [turn])
+  if (windowSession !== sessionKey) {
+    earlierAnchor.current = null
+    pinnedToBottom.current = true
+    setWindowSession(sessionKey)
+    setLoadingEarlier(false)
+    setAwayFromBottom(false)
+    setError('')
+  }
+
+  useEffect(() => {
+    const root = tabsRef.current
+    if (!root) return
+    const selector = activeFileTab
+      ? `[data-file-tab="${CSS.escape(activeFileTab.id)}"]`
+      : sessionId
+        ? `[data-session="${CSS.escape(sessionId)}"]`
+        : ''
+    if (!selector) return
+    const tab = root.querySelector<HTMLElement>(selector)
+    tab?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }, [activeFileTab, sessionId, openWindows.length, agentFileTabs.length])
+
+  const journal = useQuery({
+    queryKey: ['journal', chatAgentId, sessionId],
+    queryFn: async () => {
+      const page = await loadJournal(chatAgentId, sessionId, { limit: MESSAGE_PAGE })
+      const previous = queryClient.getQueryData<JournalPage>(['journal', chatAgentId, sessionId])
+      return mergeJournalPage(previous, page)
+    },
+    enabled: chatAgentId.length > 0 && sessionId.length > 0,
+    refetchInterval: windowRunning ? 12_000 : false,
+  })
+
+  const rosterKey = (agents.data ?? []).map((item) => item.id).join(',')
+  const previews = useQuery({
+    queryKey: ['previews', rosterKey],
+    queryFn: async () => {
+      const fresh = await loadRosterPreviews(agents.data ?? [])
+      const previous =
+        queryClient.getQueryData<Record<string, RosterPreview>>(['previews', rosterKey]) ?? {}
+      return { ...previous, ...fresh }
+    },
+    enabled: rosterKey.length > 0,
+    staleTime: 15_000,
+  })
+
+  const activeAcpAgent = activeWindow?.acpAgent || ''
+  const probeAcpModels = useCallback(
+    (provider: string, force = false, explicitDevice?: string) => {
+      if (!provider || provider === 'api') return
+      const rawDevice = explicitDevice !== undefined ? explicitDevice : activeAcpDevice
+      const deviceScope =
+        rawDevice && rawDevice !== 'server' && rawDevice !== 'local' ? rawDevice : ''
+      const cacheKey = deviceScope ? `${deviceScope}:${provider}` : provider
+      if (deviceScope) {
+        const currentRemote = queryClient.getQueryData<AcpAgentOption[]>([
+          'device-acp-agents',
+          deviceScope,
+        ])
+        const existing = currentRemote?.find((item) => item.id === provider)
+        if (!force && existing && existing.models.length > 0) return
+      } else {
+        const currentCatalog = queryClient.getQueryData<ModelCatalog>(['model-catalog'])
+        const existing = currentCatalog?.acpAgents.find((item) => item.id === provider)
+        if (!force && existing && existing.models.length > 0) return
+      }
+      if (!force && probedAcpRef.current.has(cacheKey)) return
+      probedAcpRef.current.add(cacheKey)
+      setProbingAcpAgent(provider)
+      void probeAcpAgent(provider, force, deviceScope || undefined)
+        .then((probed) => {
+          if (!probed) return
+          if (deviceScope) {
+            queryClient.setQueryData<AcpAgentOption[]>(
+              ['device-acp-agents', deviceScope],
+              (prev) => {
+                const list = prev ?? []
+                const exists = list.some((item) => item.id === probed.id)
+                return exists
+                  ? list.map((item) => (item.id === probed.id ? probed : item))
+                  : [...list, probed]
+              },
+            )
+          } else {
+            queryClient.setQueryData<ModelCatalog>(['model-catalog'], (prev) => {
+              if (!prev) return prev
+              const exists = prev.acpAgents.some((item) => item.id === probed.id)
+              return {
+                ...prev,
+                acpAgents: exists
+                  ? prev.acpAgents.map((item) => (item.id === probed.id ? probed : item))
+                  : [...prev.acpAgents, probed],
+              }
+            })
+          }
+        })
+        .catch(() => {
+          probedAcpRef.current.delete(cacheKey)
+        })
+        .finally(() => {
+          setProbingAcpAgent((current) => (current === provider ? '' : current))
+        })
+    },
+    [activeAcpDevice, queryClient],
+  )
+
+  const refreshApiModels = useCallback(() => {
+    if (refreshingApiModels) return
+    setRefreshingApiModels(true)
+    void loadModelCatalog({ probe: 'api', refresh: true })
+      .then((fresh) => {
+        queryClient.setQueryData<ModelCatalog>(['model-catalog'], fresh)
+      })
+      .finally(() => setRefreshingApiModels(false))
+  }, [queryClient, refreshingApiModels])
+
+  useEffect(() => {
+    if (!activeAcpAgent) return
+    lastAcpProviderRef.current = activeAcpAgent
+    if (!modelCatalog.isSuccess) return
+    probeAcpModels(activeAcpAgent)
+  }, [activeAcpAgent, modelCatalog.isSuccess, probeAcpModels])
+
+  // The run this window shows. The socket asks the server for the copy of
+  // that run, so a reload mid-turn brings the thinking back.
+  useEffect(() => {
+    replayTarget.current = chatAgentId && sessionId ? { agentId: chatAgentId, session: sessionId } : null
+    if (!chatAgentId || !sessionId) return
+    const timer = window.setTimeout(() => requestRunReplay(chatAgentId, sessionId), 200)
+    return () => window.clearTimeout(timer)
+  }, [chatAgentId, sessionId])
+
+  useEffect(() => {
+    if (!selected || !journal.data || mainSessionOf(selected) !== sessionId) return
+    const next = { text: previewOf(journal.data.entries), at: previewAt(journal.data.entries) }
+    queryClient.setQueryData<Record<string, RosterPreview>>(
+      ['previews', rosterKey],
+      (current) => {
+        const prev = current?.[selected.id]
+        if (prev && prev.text === next.text && prev.at === next.at) return current
+        return { ...(current ?? {}), [selected.id]: next }
+      },
+    )
+  }, [selected, journal.data, sessionId, rosterKey, queryClient])
+
+  useEffect(() => {
+    let listTimer = 0
+    const threadTimers = new Map<string, number>()
+    const refreshLists = () => {
+      listTimer = 0
+      void queryClient.invalidateQueries({ queryKey: ['agents'] })
+      void queryClient.invalidateQueries({ queryKey: ['clients'] })
+    }
+    const refreshThread = (agent: string, session: string) => {
+      const key = `${agent}:${session}`
+      const pending = threadTimers.get(key)
+      if (pending !== undefined) {
+        window.clearTimeout(pending)
+        threadTimers.delete(key)
+      }
+      if (agent && session) {
+        void queryClient.invalidateQueries({ queryKey: ['journal', agent, session] })
+      }
+      void queryClient.invalidateQueries({ queryKey: ['previews'] })
+    }
+    const scheduleThreadRefresh = (agent: string, session: string) => {
+      if (!agent || !session) return
+      const key = `${agent}:${session}`
+      if (threadTimers.has(key)) return
+      const timer = window.setTimeout(() => {
+        threadTimers.delete(key)
+        void queryClient.invalidateQueries({ queryKey: ['journal', agent, session] })
+      }, 800)
+      threadTimers.set(key, timer)
+    }
+    let lastFileIndexInvalidate = 0
+    const pendingResumedFrames: RunFrame[] = []
+    let resumedFlushTimer = 0
+    const flushResumedFrames = () => {
+      resumedFlushTimer = 0
+      if (pendingResumedFrames.length === 0) return
+      const batch = pendingResumedFrames.splice(0, pendingResumedFrames.length)
+      setResumed((current) => {
+        let next = current
+        for (const f of batch) {
+          next = foldResumed(next, f)
+        }
+        return next
+      })
+      for (const f of batch) {
+        const k = turnSessionKey(f.agentId, f.session)
+        if (!k) continue
+        if (!f.replay && f.event.event === 'started') {
+          setLoopWarnings((curr) => omitRecordKey(curr, k))
+        }
+        applyRuntimeTelemetry(k, f.event)
+      }
+    }
+    const stop = watchEvents(
+      (frame) => {
+        if (!frame) {
+          void queryClient.invalidateQueries({ queryKey: ['clients'] })
+          return
+        }
+        let isBoundary = false
+        let immediateFlush = false
+        if (!frame.replay) {
+          const kind = frame.event.event
+          const frameKey = turnSessionKey(frame.agentId, frame.session)
+          const phase = frameKey ? heldRef.current[frameKey] : undefined
+          if (phase === 'ack' && kind === 'started') {
+            holdDrain(frameKey, 'running')
+          } else if (
+            phase === 'running' &&
+            (kind === 'finished' || kind === 'stopped' || kind === 'error')
+          ) {
+            releaseHold(frameKey)
+          }
+          if (kind === 'compacted') {
+            refreshThread(frame.agentId, frame.session)
+            return
+          }
+          isBoundary =
+            kind === 'started' || kind === 'finished' || kind === 'stopped' || kind === 'error'
+          immediateFlush =
+            isBoundary ||
+            kind === 'steer_queued' ||
+            kind === 'steer_applied' ||
+            kind === 'loop_warning'
+          if (isBoundary) {
+            window.clearTimeout(listTimer)
+            refreshLists()
+            refreshThread(frame.agentId, frame.session)
+            if (kind === 'finished') {
+              void queryClient.invalidateQueries({ queryKey: ['worktrees'] })
+              if (frame.agentId) {
+                void queryClient.invalidateQueries({ queryKey: ['checkpoints', frame.agentId] })
+              }
+              const now = Date.now()
+              if (now - lastFileIndexInvalidate > 30_000) {
+                lastFileIndexInvalidate = now
+                void queryClient.invalidateQueries({ queryKey: ['agent-file-index'] })
+              }
+            }
+          } else {
+            if (kind === 'tools_started' || kind === 'tool_finished' || kind === 'steer_applied') {
+              scheduleThreadRefresh(frame.agentId, frame.session)
+            }
+            if (!listTimer) {
+              listTimer = window.setTimeout(refreshLists, 6000)
+            }
+          }
+        }
+        pendingResumedFrames.push(frame)
+        if (immediateFlush) {
+          window.clearTimeout(resumedFlushTimer)
+          flushResumedFrames()
+        } else if (!resumedFlushTimer) {
+          resumedFlushTimer = window.setTimeout(flushResumedFrames, 80)
+        }
+        if (frame.agentId && frame.session) {
+          const bgKey = `${frame.agentId}:${frame.session}`
+          const ev = frame.event
+          const evKind = ev.event
+          if (evKind === 'finished' || evKind === 'stopped' || evKind === 'error') {
+            setLiveBgMeta((curr) => {
+              if (!(bgKey in curr)) return curr
+              const next = { ...curr }
+              delete next[bgKey]
+              return next
+            })
+          } else if (evKind === 'started' || evKind === 'thinking') {
+            setLiveBgMeta((curr) => {
+              const prev = curr[bgKey]
+              const round =
+                typeof ev.round === 'number' && ev.round > 0 ? ev.round : prev?.round ?? 1
+              const action = prev?.action && evKind === 'thinking' ? prev.action : '后台思考中'
+              if (prev && prev.action === action && prev.round === round && !prev.toolName) {
+                return curr
+              }
+              return {
+                ...curr,
+                [bgKey]: {
+                  action,
+                  round,
+                  startedAt: prev?.startedAt || Date.now(),
+                  toolName: undefined,
+                },
+              }
+            })
+          } else if (evKind === 'steer_applied') {
+            setLiveBgMeta((curr) => {
+              const prev = curr[bgKey]
+              if (!prev) return curr
+              return { ...curr, [bgKey]: { ...prev, action: '已注入纠偏指令', toolName: undefined } }
+            })
+          } else if (evKind === 'loop_warning' && ev.circuit_broken) {
+            setLiveBgMeta((curr) => {
+              const prev = curr[bgKey]
+              if (!prev) return curr
+              return { ...curr, [bgKey]: { ...prev, action: '触发循环熔断', toolName: undefined } }
+            })
+          } else if (evKind === 'tools_started' || evKind === 'tool_call') {
+            const toolName =
+              ev.name || (Array.isArray(ev.calls) ? ev.calls[0]?.name : undefined)
+            const action = describeLiveTool(toolName)
+            setLiveBgMeta((curr) => {
+              const prev = curr[bgKey]
+              const round =
+                typeof ev.round === 'number' && ev.round > 0
+                  ? ev.round
+                  : (prev?.round ?? 0) + 1
+              return {
+                ...curr,
+                [bgKey]: {
+                  action,
+                  round,
+                  startedAt: prev?.startedAt || Date.now(),
+                  toolName,
+                },
+              }
+            })
+          }
+        }
+      },
+      {
+        replay: () => replayTarget.current,
+        onServiceNotices: () => {
+          void queryClient.invalidateQueries({ queryKey: ['service-notices'] })
+          void queryClient.invalidateQueries({ queryKey: ['board'] })
+        },
+        onChoice: () => {
+          void queryClient.invalidateQueries({ queryKey: ['choices'] })
+          void queryClient.invalidateQueries({ queryKey: ['board'] })
+        },
+        onApproval: () => {
+          void queryClient.invalidateQueries({ queryKey: ['approvals'] })
+          void queryClient.invalidateQueries({ queryKey: ['board'] })
+        },
+        onCredentialRequest: () => {
+          void queryClient.invalidateQueries({ queryKey: ['credential-requests'] })
+          void queryClient.invalidateQueries({ queryKey: ['credentials'] })
+        },
+        onBoard: () => {
+          void queryClient.invalidateQueries({ queryKey: ['board'] })
+        },
+        onGroup: (ev) => {
+          if (ev.event === 'agent_typing') {
+            window.dispatchEvent(new CustomEvent('astmora:group-typing', { detail: ev }))
+            if (ev.typing === false && ev.groupId) {
+              void queryClient.invalidateQueries({ queryKey: ['group-events', ev.groupId] })
+            }
+            return
+          }
+          void queryClient.invalidateQueries({ queryKey: ['groups'] })
+          if (ev.groupId) {
+            void queryClient.invalidateQueries({ queryKey: ['group-events', ev.groupId] })
+            if (ev.event === 'join_request' || ev.event === 'updated') {
+              void queryClient.invalidateQueries({ queryKey: ['group-join-requests', ev.groupId] })
+              void queryClient.invalidateQueries({ queryKey: ['group-members', ev.groupId] })
+              void queryClient.invalidateQueries({ queryKey: ['group-agents', ev.groupId] })
+              void queryClient.invalidateQueries({ queryKey: ['group-files', ev.groupId] })
+            }
+          }
+        },
+        onBrowserOpen: (ev) => {
+          writeWorkbenchTab('browser', setWorkbenchTab)
+          if (window.matchMedia('(min-width: 1280px)').matches) {
+            writeProcessOpen(true, setProcessOpen)
+          } else {
+            setProcessSheet(true)
+          }
+          window.dispatchEvent(new CustomEvent('astmora:browser-open', { detail: ev }))
+        },
+        onResync: () => {
+          window.clearTimeout(listTimer)
+          refreshLists()
+          void queryClient.invalidateQueries({ queryKey: ['service-notices'] })
+          void queryClient.invalidateQueries({ queryKey: ['choices'] })
+          void queryClient.invalidateQueries({ queryKey: ['approvals'] })
+          void queryClient.invalidateQueries({ queryKey: ['credential-requests'] })
+          void queryClient.invalidateQueries({ queryKey: ['board'] })
+          void queryClient.invalidateQueries({ queryKey: ['groups'] })
+          const target = replayTarget.current
+          if (target) refreshThread(target.agentId, target.session)
+        },
+      },
+    )
+    return () => {
+      window.clearTimeout(listTimer)
+      window.clearTimeout(resumedFlushTimer)
+      pendingResumedFrames.length = 0
+      for (const timer of threadTimers.values()) window.clearTimeout(timer)
+      threadTimers.clear()
+      stop()
+    }
+  }, [queryClient, applyRuntimeTelemetry, omitRecordKey])
+
+  // The thinking of a turn that is over stays with the entry it belongs to,
+  // so the journal run keeps it when the next turn starts.
+  useEffect(() => {
+    const found: Record<string, Step[]> = {}
+    for (const [runKey, run] of Object.entries(resumed)) {
+      if (!run.done || !run.assistantEntryId) continue
+      const thinking = run.steps.filter(
+        (step) => isThinkingTitle(step.title) && step.body.trim().length > 0,
+      )
+      if (thinking.length === 0) continue
+      found[`${runKey}:${run.assistantEntryId}`] = thinking
+    }
+    if (Object.keys(found).length === 0) return
+    setThinkings((cache) => {
+      let changed = false
+      const next = { ...cache }
+      for (const [id, steps] of Object.entries(found)) {
+        const current = next[id]
+        if (
+          current &&
+          current.length === steps.length &&
+          current[0]?.body === steps[0]?.body
+        ) {
+          continue
+        }
+        next[id] = steps
+        changed = true
+      }
+      return changed ? next : cache
+    })
+  }, [resumed])
+
+  const revealEarlier = useCallback(() => {
+    const page = journal.data
+    const oldest = page?.entries[0]?.id
+    if (!page?.hasMore || loadingEarlier || !agentId || !sessionId || !oldest) return
+    const node = scrollerRef.current
+    if (node) earlierAnchor.current = { height: node.scrollHeight, top: node.scrollTop }
+    pinnedToBottom.current = false
+    setLoadingEarlier(true)
+    const agent = agentId
+    const session = sessionId
+    void loadJournal(agent, session, { limit: MESSAGE_PAGE, before: oldest })
+      .then((older) => {
+        if (replayTarget.current?.agentId !== agent || replayTarget.current?.session !== session) {
+          earlierAnchor.current = null
+          return
+        }
+        queryClient.setQueryData<JournalPage>(['journal', agent, session], (current) =>
+          current ? prependJournalPage(current, older) : older,
+        )
+      })
+      .catch(() => {
+        earlierAnchor.current = null
+      })
+      .finally(() => setLoadingEarlier(false))
+  }, [agentId, journal.data, loadingEarlier, queryClient, sessionId])
+
+  const markThreadUserGesture = useCallback(() => {
+    userScrollGestureRef.current = true
+    window.clearTimeout(userScrollTimerRef.current)
+    userScrollTimerRef.current = window.setTimeout(() => {
+      userScrollGestureRef.current = false
+    }, 360)
+  }, [])
+
+  const onThreadKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLDivElement>) => {
+      const key = event.key
+      if (
+        key === 'PageUp' ||
+        key === 'PageDown' ||
+        key === 'ArrowUp' ||
+        key === 'ArrowDown' ||
+        key === 'Home' ||
+        key === 'End'
+      ) {
+        markThreadUserGesture()
+      }
+    },
+    [markThreadUserGesture],
+  )
+
+  const snapThreadToBottom = useCallback((node: HTMLDivElement) => {
+    node.scrollTop = node.scrollHeight
+    lastThreadScrollTopRef.current = node.scrollTop
+    setAwayFromBottom((current) => (current ? false : current))
+  }, [])
+
+  const queueThreadScrollToBottom = useCallback(() => {
+    cancelAnimationFrame(threadScrollFrameRef.current)
+    threadScrollFrameRef.current = requestAnimationFrame(() => {
+      threadScrollFrameRef.current = 0
+      const node = scrollerRef.current
+      if (!node || earlierAnchor.current || !pinnedToBottom.current) return
+      snapThreadToBottom(node)
+    })
+  }, [snapThreadToBottom])
+
+  function onThreadScroll() {
+    const node = scrollerRef.current
+    if (!node) return
+    const top = node.scrollTop
+    const prevTop = lastThreadScrollTopRef.current
+    const moved = Math.abs(top - prevTop) > 1
+    const movedUp = top < prevTop - 1
+    lastThreadScrollTopRef.current = top
+    const dist = node.scrollHeight - top - node.clientHeight
+
+    if (dist < 48) {
+      pinnedToBottom.current = true
+      setAwayFromBottom((current) => (current ? false : current))
+      return
+    }
+    if ((userScrollGestureRef.current && moved) || movedUp) {
+      pinnedToBottom.current = false
+      const away = dist > 100
+      setAwayFromBottom((current) => (current === away ? current : away))
+      return
+    }
+    if (pinnedToBottom.current && !earlierAnchor.current) {
+      queueThreadScrollToBottom()
+      return
+    }
+    const away = dist > 100
+    setAwayFromBottom((current) => (current === away ? current : away))
+  }
+
+  const scrollToLatest = useCallback(() => {
+    const node = scrollerRef.current
+    if (!node) return
+    userScrollGestureRef.current = false
+    window.clearTimeout(userScrollTimerRef.current)
+    pinnedToBottom.current = true
+    snapThreadToBottom(node)
+    queueThreadScrollToBottom()
+  }, [queueThreadScrollToBottom, snapThreadToBottom])
+
+  const openFileTab = useCallback(
+    (
+      resolvedPath: string,
+      kind: 'file' | 'directory',
+      lineStart?: number,
+      lineEnd?: number,
+      replaceNav = false,
+      editMode = false,
+    ) => {
+      if (!agentId || !resolvedPath) return
+      const client = activeAgentDevice
+      const id = `${client}:${resolvedPath}`
+      setFileTabsByAgent((current) => {
+        const list = current[agentId] ?? []
+        const existingIndex = list.findIndex((item) => item.id === id)
+        const prev = existingIndex >= 0 ? list[existingIndex] : null
+        if (
+          prev &&
+          prev.path === resolvedPath &&
+          prev.kind === kind &&
+          prev.client === client &&
+          prev.lineStart === lineStart &&
+          prev.lineEnd === (lineStart ? lineEnd : undefined) &&
+          Boolean(prev.editMode) === editMode
+        ) {
+          return current
+        }
+        const nextTab: WorkspaceFileTab = {
+          id,
+          path: resolvedPath,
+          kind,
+          client,
+          ...(lineStart ? { lineStart } : {}),
+          ...(lineStart && lineEnd ? { lineEnd } : {}),
+          ...(editMode ? { editMode: true } : {}),
+        }
+        const nextList =
+          existingIndex >= 0
+            ? list.map((item, idx) => (idx === existingIndex ? nextTab : item))
+            : [...list, nextTab]
+        const nextMap = { ...current, [agentId]: nextList }
+        writeFileTabs(nextMap)
+        return nextMap
+      })
+      void navigate({
+        to: '/',
+        search: {
+          agent: agentId,
+          window: windowId,
+          file: resolvedPath,
+          ...(lineStart ? { line: lineStart } : {}),
+        },
+        replace: replaceNav,
+      })
+    },
+    [activeAgentDevice, agentId, navigate, windowId],
+  )
+
+  const openResolvedFileTab = useCallback(
+    async (
+      rawPath: string,
+      fallbackKind: 'file' | 'directory',
+      lineStart?: number,
+      lineEnd?: number,
+    ) => {
+      if (!agentId || !rawPath) return
+      if (activeAgentDevice) {
+        openFileTab(rawPath, fallbackKind, lineStart, lineEnd)
+        return
+      }
+      const indexedDirect = agentFileIndexDataRef.current?.get(rawPath)
+      if (indexedDirect) {
+        openFileTab(rawPath, indexedDirect, lineStart, lineEnd)
+        return
+      }
+      const resolved = await resolveServerFilePath(rawPath, agentRelRoot)
+      if (resolved.kind === 'missing') {
+        setFileNotice(`工作区中暂未找到 ${rawPath}`)
+        return
+      }
+      openFileTab(resolved.path, resolved.kind, lineStart, lineEnd)
+    },
+    [activeAgentDevice, agentId, agentRelRoot, openFileTab],
+  )
+
+  useEffect(() => {
+    if (!agentId || !requestedFile) {
+      normalizedUrlRef.current = ''
+      return
+    }
+    if (
+      !activeAgentDevice &&
+      !requestedFile.startsWith('agents/') &&
+      !requestedFile.startsWith('projects/') &&
+      (!filesRoot.isSuccess || !selected)
+    ) {
+      return
+    }
+    const currentTabs = fileTabsByAgent[agentId] ?? []
+    const existing = currentTabs.find(
+      (item) =>
+        item.path === requestedFile ||
+        (agentRelRoot && item.path === `${agentRelRoot}/${requestedFile}`),
+    )
+    if (existing) {
+      if (existing.path !== requestedFile) {
+        const navKey = `${agentId}:${windowId}:${requestedFile}->${existing.path}:${requestedLine ?? ''}`
+        if (normalizedUrlRef.current !== navKey) {
+          normalizedUrlRef.current = navKey
+          void navigate({
+            to: '/',
+            search: {
+              agent: agentId,
+              window: windowId,
+              file: existing.path,
+              ...(requestedLine ? { line: requestedLine } : {}),
+            },
+            replace: true,
+          })
+        }
+        return
+      }
+      if (requestedLine !== undefined && existing.lineStart !== requestedLine) {
+        openFileTab(existing.path, existing.kind, requestedLine, existing.lineEnd, true)
+      }
+      return
+    }
+    let cancelled = false
+    void (async () => {
+      if (activeAgentDevice) {
+        if (!cancelled) openFileTab(requestedFile, 'file', requestedLine, undefined, true)
+        return
+      }
+      const resolved = await resolveServerFilePath(requestedFile, agentRelRoot)
+      if (cancelled) return
+      if (resolved.kind === 'missing') {
+        setFileNotice(`工作区中暂未找到 ${requestedFile}`)
+        void navigate({ to: '/', search: { agent: agentId, window: windowId }, replace: true })
+        return
+      }
+      openFileTab(resolved.path, resolved.kind, requestedLine, undefined, true)
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [
+    activeAgentDevice,
+    agentId,
+    agentRelRoot,
+    fileTabsByAgent,
+    filesRoot.isSuccess,
+    navigate,
+    openFileTab,
+    requestedFile,
+    requestedLine,
+    selected,
+    windowId,
+  ])
+
+  const closeFileTab = useCallback(
+    (tabId: string) => {
+      if (!agentId) return
+      const currentList = fileTabsByAgent[agentId] ?? []
+      const closedIndex = currentList.findIndex((item) => item.id === tabId)
+      if (closedIndex < 0) return
+      const remaining = currentList.filter((item) => item.id !== tabId)
+      const nextMap = { ...fileTabsByAgent }
+      if (remaining.length > 0) nextMap[agentId] = remaining
+      else delete nextMap[agentId]
+      writeFileTabs(nextMap)
+      setFileTabsByAgent(nextMap)
+
+      if (activeFileTab?.id === tabId) {
+        const nextTab = remaining[Math.min(closedIndex, remaining.length - 1)]
+        if (nextTab) {
+          void navigate({
+            to: '/',
+            search: {
+              agent: agentId,
+              window: windowId,
+              file: nextTab.path,
+              ...(nextTab.lineStart ? { line: nextTab.lineStart } : {}),
+            },
+          })
+        } else {
+          void navigate({ to: '/', search: { agent: agentId, window: windowId } })
+        }
+      }
+    },
+    [activeFileTab?.id, agentId, fileTabsByAgent, navigate, windowId],
+  )
+
+  const handleWorkbenchFileMutated = useCallback(
+    (event: WorkbenchFileMutation) => {
+      if (!agentId) return
+      const client = activeAgentDevice
+      const currentList = fileTabsByAgent[agentId] ?? []
+      if (currentList.length === 0) return
+
+      if (event.kind === 'deleted') {
+        const prefix = `${event.path}/`
+        const remaining = currentList.filter(
+          (tab) => tab.client !== client || (tab.path !== event.path && !tab.path.startsWith(prefix)),
+        )
+        if (remaining.length === currentList.length) return
+        const nextMap = { ...fileTabsByAgent }
+        if (remaining.length > 0) nextMap[agentId] = remaining
+        else delete nextMap[agentId]
+        writeFileTabs(nextMap)
+        setFileTabsByAgent(nextMap)
+        if (
+          activeFileTab &&
+          activeFileTab.client === client &&
+          (activeFileTab.path === event.path || activeFileTab.path.startsWith(prefix))
+        ) {
+          void navigate({ to: '/', search: { agent: agentId, window: windowId }, replace: true })
+        }
+        return
+      }
+
+      const prefix = `${event.from}/`
+      let changed = false
+      const updated = currentList.map((tab) => {
+        if (tab.client !== client) return tab
+        if (tab.path === event.from) {
+          changed = true
+          return { ...tab, id: `${client}:${event.to}`, path: event.to }
+        }
+        if (tab.path.startsWith(prefix)) {
+          const nextPath = `${event.to}/${tab.path.slice(prefix.length)}`
+          changed = true
+          return { ...tab, id: `${client}:${nextPath}`, path: nextPath }
+        }
+        return tab
+      })
+      if (!changed) return
+      const nextMap = { ...fileTabsByAgent, [agentId]: updated }
+      writeFileTabs(nextMap)
+      setFileTabsByAgent(nextMap)
+      if (activeFileTab && activeFileTab.client === client) {
+        if (activeFileTab.path === event.from) {
+          void navigate({
+            to: '/',
+            search: { agent: agentId, window: windowId, file: event.to },
+            replace: true,
+          })
+        } else if (activeFileTab.path.startsWith(prefix)) {
+          const nextPath = `${event.to}/${activeFileTab.path.slice(prefix.length)}`
+          void navigate({
+            to: '/',
+            search: { agent: agentId, window: windowId, file: nextPath },
+            replace: true,
+          })
+        }
+      }
+    },
+    [activeAgentDevice, activeFileTab, agentId, fileTabsByAgent, navigate, windowId],
+  )
+
+  const canOpenWorkspaceFile = useCallback(
+    (target: WorkspacePathTarget) => {
+      const idxMap = agentFileIndexDataRef.current
+      if (activeAgentDevice || !agentFileIndexReadyRef.current || !idxMap) return true
+      const hit = resolveIndexedEntry(target.path, agentRelRoot, idxMap)
+      if (hit) return true
+      return target.path.split('/').length >= 4
+    },
+    [activeAgentDevice, agentRelRoot],
+  )
+
+  const openWorkspaceFile = useCallback(
+    (target: WorkspacePathTarget) => {
+      void openResolvedFileTab(
+        target.path,
+        target.isDirectory ? 'directory' : 'file',
+        target.lineStart,
+        target.lineEnd,
+      )
+    },
+    [openResolvedFileTab],
+  )
+
+  const workspaceFileHref = useCallback(
+    (target: WorkspacePathTarget) => {
+      const idxMap = agentFileIndexDataRef.current
+      const indexed =
+        !activeAgentDevice && idxMap
+          ? resolveIndexedEntry(target.path, agentRelRoot, idxMap)
+          : null
+      const resolved =
+        indexed?.path ?? (activeAgentDevice ? target.path : defaultAgentPath(target.path, agentRelRoot))
+      const params = new URLSearchParams()
+      if (agentId) params.set('agent', agentId)
+      if (windowId) params.set('window', windowId)
+      if (resolved) params.set('file', resolved)
+      if (target.lineStart) params.set('line', String(target.lineStart))
+      const qs = params.toString()
+      return qs ? `/?${qs}` : '/'
+    },
+    [activeAgentDevice, agentId, agentRelRoot, windowId],
+  )
+
+  const fileLinkHandler = useMemo(
+    () => ({
+      onOpenFile: openWorkspaceFile,
+      canOpenFile: canOpenWorkspaceFile,
+      fileHrefBuilder: workspaceFileHref,
+    }),
+    [canOpenWorkspaceFile, openWorkspaceFile, workspaceFileHref],
+  )
+
+  useLayoutEffect(() => {
+    const node = scrollerRef.current
+    const anchor = earlierAnchor.current
+    if (!node || !anchor) return
+    earlierAnchor.current = null
+    node.scrollTop = node.scrollHeight - anchor.height + anchor.top
+    lastThreadScrollTopRef.current = node.scrollTop
+    pinnedToBottom.current = false
+  }, [journal.data])
+
+  useLayoutEffect(() => {
+    const node = scrollerRef.current
+    if (!node || earlierAnchor.current) return
+    if (pinnedToBottom.current) {
+      snapThreadToBottom(node)
+      queueThreadScrollToBottom()
+      return
+    }
+    const dist = node.scrollHeight - node.scrollTop - node.clientHeight
+    const away = dist > 100
+    setAwayFromBottom((current) => (current === away ? current : away))
+  }, [journal.data, pending, liveAnswer, sending, windowRunning, sessionKey, snapThreadToBottom, queueThreadScrollToBottom])
+
+  useEffect(() => {
+    const scroller = scrollerRef.current
+    const content = threadContentRef.current
+    if (!scroller || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(() => {
+      if (earlierAnchor.current) return
+      if (pinnedToBottom.current) {
+        snapThreadToBottom(scroller)
+        queueThreadScrollToBottom()
+      } else {
+        const dist = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight
+        const away = dist > 100
+        setAwayFromBottom((current) => (current === away ? current : away))
+      }
+    })
+    observer.observe(scroller)
+    if (content) observer.observe(content)
+    return () => {
+      observer.disconnect()
+      cancelAnimationFrame(threadScrollFrameRef.current)
+      window.clearTimeout(userScrollTimerRef.current)
+    }
+  }, [chatAgentId, isServiceNotices, activeFileTab, sessionKey, snapThreadToBottom, queueThreadScrollToBottom])
+
+  useEffect(() => {
+    const viewport = window.visualViewport
+    if (!viewport) return
+    let height = viewport.height
+    let frame = 0
+
+    const stickToBottom = () => {
+      frame = 0
+      const nextHeight = viewport.height
+      const node = scrollerRef.current
+      if (node && pinnedToBottom.current && Math.abs(nextHeight - height) > 1) {
+        node.scrollTop = node.scrollHeight
+      }
+      height = nextHeight
+    }
+
+    const onViewportResize = () => {
+      if (frame === 0) frame = requestAnimationFrame(stickToBottom)
+    }
+
+    viewport.addEventListener('resize', onViewportResize)
+    return () => {
+      if (frame !== 0) cancelAnimationFrame(frame)
+      viewport.removeEventListener('resize', onViewportResize)
+    }
+  }, [])
+
+  useEffect(() => {
+    setSwitcherOpen(false)
+  }, [agentId])
+
+  function openSwitcher() {
+    composerRef.current?.blur()
+    setSwitcherOpen(true)
+  }
+
+  const openAgent = useCallback((id: string, nextWindow = '') => {
+    setError('')
+    setClosing('')
+    void navigate({ to: '/', search: { agent: id, window: nextWindow } })
+  }, [navigate])
+
+  const inspectBoardWindow = useCallback(
+    (targetAgentId: string, targetSessionId: string, closeSheet = false) => {
+      if (closeSheet) setProcessSheet(false)
+      openAgent(
+        targetAgentId,
+        targetSessionId === 'main' || targetSessionId === `user:${targetAgentId}`
+          ? ''
+          : targetSessionId,
+      )
+    },
+    [openAgent],
+  )
+
+  const refreshAgent = useCallback((next: Agent) => {
+    queryClient.setQueryData<Agent[]>(['agents'], (current) =>
+      current?.map((item) => (item.id === next.id ? next : item)),
+    )
+  }, [queryClient])
+
+  const handleBindWorkspace = useCallback(
+    async (dirPath: string) => {
+      if (!selected?.id) return
+      const updated = await saveAgentEmpowerment(selected.id, { workspace: dirPath })
+      refreshAgent(updated)
+      void queryClient.invalidateQueries({ queryKey: ['agents'] })
+      void queryClient.invalidateQueries({ queryKey: ['agent-document', selected.id] })
+    },
+    [queryClient, refreshAgent, selected?.id],
+  )
+
+  const forkMessage = useCallback((messageId: string) => {
+    if (!agentId || !sessionId || !messageId) return
+    void forkWindow(agentId, sessionId, messageId)
+      .then((next) => {
+        refreshAgent(next)
+        const created = next.windows.filter((item) => !item.closedAt).at(-1)
+        if (created && created.id !== 'main' && created.id !== `user:${agentId}`) {
+          openAgent(agentId, created.id)
+        }
+        setSwitcherOpen(false)
+      })
+      .catch((caught: unknown) => {
+        setError(caught instanceof Error ? caught.message : '不能从这条消息分叉')
+      })
+  }, [agentId, sessionId, refreshAgent, openAgent])
+
+  function openCreateDialog() {
+    if (!selected || (sending && !turnAnswerLanded(lines, turn, windowRunning))) return
+    setCreateTitle('')
+    setCreateWorktree(false)
+    setCreateOpen(true)
+  }
+
+  const createWindow = useCallback(async (title: string, worktree = false) => {
+    const trimmedTitle = title.trim()
+    if (!agentId || !trimmedTitle || creating) return
+    setCreating(true)
+    try {
+      const next = await openWindow(
+        agentId,
+        trimmedTitle,
+        worktree ? { worktree: true } : undefined,
+      )
+      refreshAgent(next)
+      if (worktree) {
+        void queryClient.invalidateQueries({ queryKey: ['worktrees'] })
+      }
+      const created = next.windows.filter((item) => !item.closedAt).at(-1)
+      if (created && created.id !== 'main' && created.id !== `user:${agentId}`) {
+        openAgent(agentId, created.id)
+      }
+      setSwitcherOpen(false)
+      setCreateOpen(false)
+    } catch (caught: unknown) {
+      setError(caught instanceof Error ? caught.message : '新建会话失败')
+    } finally {
+      setCreating(false)
+    }
+  }, [agentId, creating, openAgent, queryClient, refreshAgent])
+
+  const confirmCloseWindow = useCallback(
+    (id: string) => {
+      void closeWindow(agentId, id)
+        .then((next) => {
+          refreshAgent(next)
+          void queryClient.invalidateQueries({ queryKey: ['worktrees'] })
+          if (id === sessionId) openAgent(agentId)
+        })
+        .catch((caught: unknown) => {
+          setError(caught instanceof Error ? caught.message : '关闭会话失败')
+        })
+        .finally(() => setClosing(''))
+    },
+    [agentId, openAgent, queryClient, refreshAgent, sessionId],
+  )
+
+  const handleChangesRewound = useCallback(() => {
+    if (chatAgentId && sessionId) {
+      void queryClient.invalidateQueries({ queryKey: ['journal', chatAgentId, sessionId] })
+      void queryClient.invalidateQueries({ queryKey: ['checkpoints', chatAgentId, sessionId] })
+    }
+    void queryClient.invalidateQueries({ queryKey: ['worktrees'] })
+    void queryClient.invalidateQueries({ queryKey: ['agent-file-index'] })
+  }, [chatAgentId, queryClient, sessionId])
+
+  const handleWorktreesChanged = useCallback(() => {
+    void queryClient.invalidateQueries({ queryKey: ['worktrees'] })
+    void queryClient.invalidateQueries({ queryKey: ['agents'] })
+    void queryClient.invalidateQueries({ queryKey: ['agent-file-index'] })
+  }, [queryClient])
+
+  const noticeItems = serviceNotices.data?.items ?? []
+  const latestNotice = noticeItems[0] ?? null
+  const noticeUnread = serviceNotices.data?.unreadCount ?? 0
+  const showServiceNoticesRow = useMemo(() => {
+    const needle = query.trim().toLowerCase()
+    if (!needle) return true
+    return [
+      '服务通知',
+      '通知',
+      '报错',
+      '错误',
+      '警告',
+      '告警',
+      'service',
+      'notice',
+      'error',
+      latestNotice?.title ?? '',
+      latestNotice?.detail ?? '',
+      latestNotice?.agentName ?? '',
+    ]
+      .join(' ')
+      .toLowerCase()
+      .includes(needle)
+  }, [latestNotice, query])
+
+  const visible = useMemo(() => {
+    const needle = query.trim().toLowerCase()
+    return sortByActivity(agents.data ?? [], previews.data ?? {}).filter((item) => {
+      if (!needle) return true
+      return [agentTitle(item), item.roleName, item.id]
+        .join(' ')
+        .toLowerCase()
+        .includes(needle)
+    })
+  }, [agentTitle, agents.data, previews.data, query])
+
+  const activeRosterCount = useMemo(() => {
+    const runningAgents = (agents.data ?? []).filter((item) => item.status === 'running').length
+    const readSeqs = groupsQuery.data?.readSeqs ?? {}
+    const unreadGroups = (groupsQuery.data?.groups ?? []).filter(
+      (g) => Math.max(0, g.latest_seq - (readSeqs[g.id] ?? 0)) > 0,
+    ).length
+    return runningAgents + unreadGroups + (noticeUnread > 0 ? 1 : 0)
+  }, [agents.data, groupsQuery.data, noticeUnread])
+
+  const displayedAgents = useMemo(
+    () => (rosterFilter === 'active' ? visible.filter((item) => item.status === 'running') : visible),
+    [rosterFilter, visible],
+  )
+
+  const defaultDesktopAgent = useMemo(
+    () => sortAgents(agents.data ?? [])[0]?.id ?? '',
+    [agents.data],
+  )
+
+  useEffect(() => {
+    if (!isMobile && agentId) rememberedDesktopAgent = agentId
+  }, [agentId, isMobile])
+
+  useEffect(() => {
+    if (isMobile || requestedId) return
+    const target = rememberedDesktopAgent || visible[0]?.id || defaultDesktopAgent
+    if (!target) return
+    void navigate({ to: '/', search: { agent: target, window: '' }, replace: true })
+  }, [defaultDesktopAgent, isMobile, navigate, requestedId, visible])
+
+  async function submit(
+    message: string,
+    opts?: { force?: boolean; interrupt?: boolean },
+  ) {
+    const force = opts?.force ?? false
+    if (!selected || !sessionId || !message) return
+    if (!force && sending && !turnAnswerLanded(lines, turn, windowRunning)) return
+    const session = sessionId
+    const agent = selected.id
+    const turnKey = turnSessionKey(agent, session)
+    if (!turnKey) return
+    const gen = (runGen.current[turnKey] ?? 0) + 1
+    runGen.current[turnKey] = gen
+    setError('')
+    setSessionError(turnKey, '')
+    setLiveUsage((curr) => omitRecordKey(curr, turnKey))
+    setLoopWarnings((curr) => omitRecordKey(curr, turnKey))
+    setPendingSteers((curr) => omitRecordKey(curr, turnKey))
+    userScrollGestureRef.current = false
+    window.clearTimeout(userScrollTimerRef.current)
+    pinnedToBottom.current = true
+    setAwayFromBottom(false)
+    queueThreadScrollToBottom()
+    const controller = new AbortController()
+    abortRef.current[turnKey] = controller
+    setLiveTurns((current) => ({
+      ...current,
+      [turnKey]: {
+        steps: [liveThinkingStep('live-think')],
+        sending: true,
+        pending: message,
+        liveAnswer: '',
+        anchor: lastMineId(lines),
+        userEntryId: '',
+        assistantEntryId: '',
+      },
+    }))
+    let sawQueued = false
+    const pendingEvents: RunEvent[] = []
+    let flushTimer = 0
+    const flushLiveEvents = () => {
+      flushTimer = 0
+      if (pendingEvents.length === 0) return
+      const batch = pendingEvents.splice(0, pendingEvents.length)
+      setLiveTurns((current) => {
+        const open = current[turnKey]
+        if (!open) return current
+        let steps = open.steps
+        let liveAnswer = open.liveAnswer
+        let userEntryId = open.userEntryId
+        let assistantEntryId = open.assistantEntryId
+        for (const ev of batch) {
+          steps = foldLive(steps, ev)
+          liveAnswer = foldLiveAnswer(liveAnswer, ev)
+          if (ev.event === 'started' && ev.user_entry_id) userEntryId = ev.user_entry_id
+          if (ev.event === 'finished' && ev.assistant_entry_id && !sawQueued) {
+            assistantEntryId = ev.assistant_entry_id
+          }
+        }
+        return {
+          ...current,
+          [turnKey]: { ...open, steps, liveAnswer, userEntryId, assistantEntryId },
+        }
+      })
+      for (const ev of batch) {
+        applyRuntimeTelemetry(turnKey, ev)
+        if (ev.event === 'steer_applied') {
+          void queryClient.invalidateQueries({ queryKey: ['journal', agent, session] })
+        }
+      }
+    }
+    try {
+      await sendChat(
+        agent,
+        message,
+        session,
+        (event) => {
+          if (event.event === 'queued') {
+            sawQueued = true
+            holdGen.current[turnKey] = gen
+            holdDrain(turnKey, 'ack')
+          }
+          if (event.event === 'error') setSessionError(turnKey, event.message || '没有写完')
+          pendingEvents.push(event)
+          const immediate =
+            event.event !== 'answer_delta' &&
+            event.event !== 'thinking' &&
+            event.event !== 'tool_output_delta' &&
+            event.event !== 'usage'
+          if (immediate) {
+            window.clearTimeout(flushTimer)
+            flushLiveEvents()
+          } else if (!flushTimer) {
+            flushTimer = window.setTimeout(flushLiveEvents, 64)
+          }
+        },
+        controller.signal,
+        opts?.interrupt ?? false,
+      )
+      window.clearTimeout(flushTimer)
+      flushLiveEvents()
+      if (runGen.current[turnKey] !== gen) return
+      await queryClient.invalidateQueries({ queryKey: ['journal', agent, session] })
+      void queryClient.invalidateQueries({ queryKey: ['worktrees'] })
+      void queryClient.invalidateQueries({ queryKey: ['checkpoints', agent, session] })
+      if (runGen.current[turnKey] !== gen || sawQueued) return
+      setLiveTurns((current) => clearWindowTurn(current, turnKey))
+    } catch (caught) {
+      if (controller.signal.aborted || runGen.current[turnKey] !== gen) {
+        if (runGen.current[turnKey] === gen) {
+          setLiveTurns((current) => clearWindowTurn(current, turnKey))
+        }
+        return
+      }
+      setSessionError(turnKey, caught instanceof Error ? caught.message : '没有发出去')
+      setLiveTurns((current) => {
+        const open = current[turnKey]
+        if (!open) return current
+        return { ...current, [turnKey]: { ...open, sending: false, pending: '' } }
+      })
+    } finally {
+      if (abortRef.current[turnKey] === controller) delete abortRef.current[turnKey]
+    }
+  }
+
+  const actionSubmitRef = useRef(submit)
+  actionSubmitRef.current = submit
+  const sendActionReply = useCallback((reply: string) => {
+    void actionSubmitRef.current(reply)
+  }, [])
+
+  async function stop() {
+    const session = sessionId
+    const agent = selected?.id ?? ''
+    const turnKey = turnSessionKey(agent, session)
+    if (!turnKey) return
+    const nextGen = (runGen.current[turnKey] ?? 0) + 1
+    runGen.current[turnKey] = nextGen
+    abortRef.current[turnKey]?.abort()
+    setPendingSteers((curr) => omitRecordKey(curr, turnKey))
+    if (heldRef.current[turnKey] || holdGen.current[turnKey] !== undefined) {
+      delete holdGen.current[turnKey]
+      if (heldRef.current[turnKey]) {
+        const next = { ...heldRef.current }
+        delete next[turnKey]
+        heldRef.current = next
+        setDrainHeld(next)
+      }
+    }
+    if (!selected || !session) return
+    try {
+      await stopChat(selected.id, session)
+    } catch (caught) {
+      setSessionError(turnKey, caught instanceof Error ? caught.message : '没有停下来')
+    } finally {
+      if (runGen.current[turnKey] === nextGen) {
+        setLiveTurns((current) => clearWindowTurn(current, turnKey))
+      }
+    }
+  }
+
+  submitRef.current = submit
+
+  const lines = useMemo(() => threadLines(journal.data?.entries ?? []), [journal.data])
+  const bubbles = useMemo(
+    () => lines.filter((line) => line.side !== 'note' || line.text.length > 0),
+    [lines],
+  )
+  // The answer is already in the journal. Drop the local sending flag so the
+  // page does not stay on 回复中 after the turn has ended.
+  const answerLanded = turnAnswerLanded(lines, turn, windowRunning)
+  useEffect(() => {
+    if (sessionKey && answerLanded && liveTurns[sessionKey]) {
+      setLiveTurns((current) => clearWindowTurn(current, sessionKey))
+    }
+  }, [answerLanded, liveTurns, sessionKey])
+  const stillSending = sending && !answerLanded
+  // A reloaded page has no local turn: the shared socket run keeps the reply
+  // visible until the journal carries the closing assistant entry.
+  const activeResumed = sessionKey ? (resumed[sessionKey] ?? null) : null
+  const activeResumedRunning = Boolean(activeResumed && !activeResumed.done)
+  const anchorNow = lastTurnAnchor(lines, true)
+  const resumedAnswerLanded = isResumedAnswerLanded(
+    activeResumed,
+    lines,
+    windowRunning,
+    anchorNow,
+  )
+  const replying =
+    stillSending ||
+    ((windowRunning || activeResumedRunning) &&
+      (anchorNow >= 0 ||
+        Boolean(activeResumed?.liveAnswer) ||
+        Boolean(activeResumed?.steps.length)))
+  const displayedLiveAnswer = stillSending
+    ? liveAnswer
+    : resumedAnswerLanded
+      ? ''
+      : (activeResumed?.liveAnswer ?? '')
+  const queued = sessionKey ? (outbox[sessionKey] ?? []) : []
+  const activeUsage = sessionKey ? liveUsage[sessionKey] : undefined
+  const activeSessionMeta = chatAgentId
+    ? (liveBgMeta[`${chatAgentId}:${sessionId}`] ??
+        (sessionKey ? liveBgMeta[sessionKey] : undefined) ??
+        (isMainSession ? liveBgMeta[`${chatAgentId}:user:${chatAgentId}`] : undefined))
+    : undefined
+  const activeLoopWarning = sessionKey ? loopWarnings[sessionKey] : undefined
+  const activePendingSteers = sessionKey ? (pendingSteers[sessionKey] ?? []) : []
+  const windowBusy = stillSending || windowRunning || Boolean(sessionKey && drainHeld[sessionKey])
+  busyRef.current = windowBusy
+
+  useEffect(() => {
+    if (!sessionKey || drainHeld[sessionKey] !== 'ack' || windowRunning) return
+    const key = sessionKey
+    const timer = window.setTimeout(() => releaseHold(key), 1500)
+    return () => window.clearTimeout(timer)
+  }, [sessionKey, drainHeld, windowRunning])
+
+  useEffect(() => {
+    const agent = selected?.id
+    if (!agent || !sessionKey || suspendPump.current || pumping.current.has(sessionKey)) return
+    if (stillSending || windowRunning || drainHeld[sessionKey]) return
+    const next = outbox[sessionKey]?.[0]
+    if (!next || launchedQueue.has(next.id)) return
+    const key = sessionKey
+    pumping.current.add(key)
+    launchedQueue.add(next.id)
+    setOutbox((current) => ({
+      ...current,
+      [key]: (current[key] ?? []).filter((item) => item.id !== next.id),
+    }))
+    void submitRef.current(next.text).finally(() => {
+      pumping.current.delete(key)
+      launchedQueue.delete(next.id)
+      setPumpNonce((value) => value + 1)
+    })
+  }, [selected, sessionKey, stillSending, windowRunning, drainHeld, outbox, pumpNonce])
+
+  function enqueueMessage(text: string) {
+    const key = sessionKey
+    const body = text.trim()
+    if (!key || !body) return
+    setOutbox((current) => ({
+      ...current,
+      [key]: [...(current[key] ?? []), { id: queueId(), text: body }],
+    }))
+  }
+
+  function dropQueued(id: string) {
+    const key = sessionKey
+    if (!key || launchedQueue.has(id)) return
+    setOutbox((current) => ({
+      ...current,
+      [key]: (current[key] ?? []).filter((item) => item.id !== id),
+    }))
+  }
+
+  function sendQueuedNow(id: string) {
+    const key = sessionKey
+    if (!key || launchedQueue.has(id)) return
+    const item = (outbox[key] ?? []).find((row) => row.id === id)
+    if (!item) return
+    setOutbox((current) => ({
+      ...current,
+      [key]: (current[key] ?? []).filter((row) => row.id !== id),
+    }))
+    void sendNow(item.text)
+  }
+
+  async function sendNow(text: string) {
+    suspendPump.current = true
+    try {
+      if (busyRef.current) await stop()
+      await submit(text, { force: true, interrupt: true })
+    } finally {
+      suspendPump.current = false
+      setPumpNonce((value) => value + 1)
+    }
+  }
+
+  async function steerMessage(text: string) {
+    const body = text.trim()
+    if (!selected || !sessionId || !body) return
+    const agent = selected.id
+    const session = sessionId
+    const turnKey = turnSessionKey(agent, session)
+    setError('')
+    if (turnKey) setSessionError(turnKey, '')
+    try {
+      const res = await steerChat(agent, body, session)
+      if (!res.queued) {
+        await submit(body)
+        return
+      }
+      if (turnKey) {
+        applyRuntimeTelemetry(turnKey, {
+          event: 'steer_queued',
+          message: body,
+          pending_count: res.queueLen,
+        })
+      }
+    } catch (caught) {
+      const msg = caught instanceof Error ? caught.message : '插队纠偏没有发出去'
+      if (turnKey) setSessionError(turnKey, msg)
+      else setError(msg)
+    }
+  }
+
+  steerRef.current = steerMessage
+
+  const runs = useMemo(
+    () =>
+      collectRuns(
+        lines,
+        live,
+        stillSending,
+        pending,
+        {
+          userEntryId: turn?.userEntryId ?? '',
+          assistantEntryId: turn?.assistantEntryId ?? '',
+        },
+        sessionKey ? (resumed[sessionKey] ?? null) : null,
+        windowRunning,
+        thinkings,
+        sessionKey,
+      ),
+    [
+      lines,
+      live,
+      stillSending,
+      pending,
+      resumed,
+      thinkings,
+      sessionKey,
+      windowRunning,
+      turn,
+    ],
+  )
+  const visibleError = (sessionKey ? sessionErrors[sessionKey] : '') || error
+  const showPending =
+    pending.length > 0 && !pendingAlreadyShown(lines, pending, turn?.anchor ?? '')
+
+  const openAgentCreator = useCallback((blueprintId?: string) => {
+    setAgentCreatorBlueprint(blueprintId)
+    setAgentCreatorOpen(true)
+  }, [])
+
+  const dismissOnboarding = useCallback(() => {
+    setOnboardingDismissed(true)
+    try {
+      sessionStorage.setItem('astmora:onboarding-dismissed', '1')
+    } catch {
+      // Ignore storage errors in restricted environments.
+    }
+  }, [])
+
+  const hasSpecialists = useMemo(
+    () => (agents.data ?? []).some((item) => item.id !== 'intelligence-hub'),
+    [agents.data],
+  )
+  const showFirstAgentOnboarding =
+    !agents.isLoading && !agents.isError && !hasSpecialists && !onboardingDismissed
+
+  const handleSlashCommand = useCallback(
+    (commandId: SlashCommandId, rawArg: string) => {
+      const arg = rawArg.trim()
+      setError('')
+      switch (commandId) {
+        case 'create':
+          openAgentCreator(arg || undefined)
+          return
+        case 'agents': {
+          if (arg) {
+            const needle = arg.toLowerCase()
+            const all = agents.data ?? []
+            const exact =
+              all.find((item) => item.id.toLowerCase() === needle) ??
+              all.find((item) => agentTitle(item).toLowerCase() === needle) ??
+              all.find(
+                (item) =>
+                  item.id.toLowerCase().includes(needle) ||
+                  agentTitle(item).toLowerCase().includes(needle) ||
+                  item.roleName.toLowerCase().includes(needle),
+              )
+            if (exact) {
+              openAgent(exact.id)
+              return
+            }
+            setError(`未找到匹配「${arg}」的智能体，已打开列表`)
+          }
+          setAgentListOpen(true)
+          return
+        }
+        case 'model':
+          composerRef.current?.openEngineModal()
+          return
+        case 'new':
+          if (arg) {
+            void createWindow(arg)
+          } else {
+            openCreateDialog()
+          }
+          return
+        case 'device': {
+          if (!arg) {
+            void navigate({ to: '/devices' })
+            return
+          }
+          if (!selected) return
+          if (selected.id === 'intelligence-hub') {
+            setError('智能中枢默认运行在本机')
+            return
+          }
+          const lower = arg.toLowerCase()
+          const nextTarget = lower === 'server' || lower === 'local' || lower === '本机' ? '' : arg
+          if (nextTarget) {
+            const matched = (hands.data ?? []).find(
+              (client) =>
+                isRemotePeerClient(client) &&
+                (client.id.toLowerCase() === lower ||
+                  client.name.toLowerCase().includes(lower) ||
+                  client.id.toLowerCase().includes(lower)),
+            )
+            if (!matched) {
+              setError(`未找到在线对等设备「${arg}」`)
+              return
+            }
+            void saveAgentEmpowerment(selected.id, { device_id: matched.id })
+              .then((next) => {
+                refreshAgent(next)
+                void queryClient.invalidateQueries({ queryKey: ['agents'] })
+                void queryClient.invalidateQueries({ queryKey: ['clients'] })
+              })
+              .catch((caught: unknown) => {
+                setError(caught instanceof Error ? caught.message : '绑定设备没有保存')
+              })
+            return
+          }
+          void saveAgentEmpowerment(selected.id, { device_id: '' })
+            .then((next) => {
+              refreshAgent(next)
+              void queryClient.invalidateQueries({ queryKey: ['agents'] })
+              void queryClient.invalidateQueries({ queryKey: ['clients'] })
+            })
+            .catch((caught: unknown) => {
+              setError(caught instanceof Error ? caught.message : '绑定设备没有保存')
+            })
+          return
+        }
+        case 'mode': {
+          const lower = arg.toLowerCase()
+          const resolved: SecurityPermissionMode | null =
+            lower === 'read_only' || lower === 'readonly' || lower === 'ro'
+              ? 'read_only'
+              : lower === 'workspace_write' || lower === 'write'
+                ? 'workspace_write'
+                : lower === 'danger_full_access' || lower === 'full' || lower === 'auto'
+                  ? 'danger_full_access'
+                  : null
+          if (!resolved) {
+            setError(
+              `当前权限模式：${securityModeLabel(securityMode)}（可选：/mode read_only | workspace_write | danger_full_access）`,
+            )
+            return
+          }
+          void updateSecurityPolicy({ mode: resolved })
+            .then((snapshot) => {
+              queryClient.setQueryData(['security-policy'], snapshot)
+              void queryClient.invalidateQueries({ queryKey: ['config-center'] })
+            })
+            .catch((caught: unknown) => {
+              setError(caught instanceof Error ? caught.message : '权限模式没有切换成功')
+            })
+          return
+        }
+        case 'steer': {
+          if (!arg) {
+            setError('用法：/steer <纠偏指令>（将在运行中注入，不打断当前任务）')
+            return
+          }
+          if (activeAcpAgent && sessionId !== 'auto:coordinator') {
+            setError('ACP 外部引擎暂不支持运行中插队纠偏，可直接排队或停止后重发')
+            return
+          }
+          if (!busyRef.current) {
+            void submitRef.current(arg)
+            return
+          }
+          void steerRef.current(arg)
+          return
+        }
+        case 'worktree':
+          setChangesSection('worktrees')
+          openWorkbenchTab('changes')
+          return
+        case 'rewind':
+          setChangesSection('checkpoints')
+          openWorkbenchTab('changes')
+          return
+        case 'stop':
+          void stop()
+          return
+        case 'contacts':
+          void navigate({ to: '/contacts', search: { agent: '' } })
+          return
+        case 'plugins':
+          void navigate({ to: '/plugins', search: { tab: 'plugins' } })
+          return
+        case 'palette':
+          openCommandMenu()
+          return
+        case 'settings':
+          void navigate({ to: '/settings' })
+          return
+        case 'help':
+          setSlashHelpOpen(true)
+          return
+      }
+    },
+    [
+      activeAcpAgent,
+      agents.data,
+      createWindow,
+      hands.data,
+      navigate,
+      openAgent,
+      openAgentCreator,
+      openWorkbenchTab,
+      queryClient,
+      refreshAgent,
+      securityMode,
+      selected,
+      sessionId,
+      stop,
+    ],
+  )
+
+  return (
+    <main className="flex h-full bg-background text-foreground">
+      <aside
+        className={
+          isMobile
+            ? `${agentId ? 'hidden' : 'flex'} h-full min-h-0 w-full shrink-0 flex-col bg-background`
+            : `${rosterOpen ? 'flex' : 'hidden'} h-full min-h-0 w-[268px] shrink-0 flex-col border-e border-sidebar-border bg-sidebar`
+        }
+      >
+        <PhoneBar
+          navigation={<SidebarTrigger />}
+          title="消息"
+          actions={
+            <div className="flex items-center gap-1.5">
+              <span className="text-xs text-muted-foreground tabular-nums">
+                {agents.data ? `${agents.data.length} 人` : ''}
+              </span>
+              <button
+                type="button"
+                aria-label="创建智能体"
+                title="创建智能体"
+                className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                onClick={() => openAgentCreator()}
+              >
+                <Plus size={15} strokeWidth={1.6} />
+              </button>
+            </div>
+          }
+        />
+        <div className="hidden h-11 shrink-0 items-center justify-between gap-2 border-b border-border px-3.5 md:flex">
+          <div className="flex min-w-0 items-baseline gap-1.5">
+            <h1 className="text-[14px] font-medium text-foreground">消息</h1>
+            {agents.data ? (
+              <span className="text-xs tabular-nums text-muted-foreground">{agents.data.length}</span>
+            ) : null}
+          </div>
+          <div className="flex items-center gap-0.5">
+            {(activeRosterCount > 0 || rosterFilter === 'active') && (
+              <button
+                type="button"
+                aria-pressed={rosterFilter === 'active'}
+                title={rosterFilter === 'active' ? '返回全部会话' : '仅看进行中或未读会话'}
+                onClick={() => setRosterFilter((curr) => (curr === 'active' ? 'all' : 'active'))}
+                className={`me-0.5 inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] font-medium transition-colors ${
+                  rosterFilter === 'active'
+                    ? 'bg-muted text-foreground ring-1 ring-border-accent'
+                    : 'text-muted-foreground hover:bg-muted hover:text-foreground'
+                }`}
+              >
+                <span
+                  className={`size-1.5 rounded-full ${
+                    activeRosterCount > 0 ? 'bg-status-running' : 'bg-muted-foreground/50'
+                  }`}
+                  aria-hidden
+                />
+                <span>{rosterFilter === 'active' ? '全部' : `活跃 ${activeRosterCount}`}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              aria-label="创建智能体"
+              title="创建智能体 (/create)"
+              className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+              onClick={() => openAgentCreator()}
+            >
+              <Plus size={15} strokeWidth={1.6} />
+            </button>
+            <button
+              type="button"
+              aria-label="收起消息列表"
+              title="收起消息列表"
+              className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+              onClick={() => writeRosterOpen(false, setRosterOpen)}
+            >
+              <PanelLeftClose size={15} strokeWidth={1.5} />
+            </button>
+          </div>
+        </div>
+        <div className="shrink-0 border-b border-border/50 px-2.5 py-2">
+          <label className="flex h-8 items-center rounded-md bg-muted/80 px-2.5 transition-colors focus-within:bg-muted focus-within:ring-1 focus-within:ring-border-accent md:h-7">
+            <Search size={13.5} strokeWidth={1.5} className="me-1.5 shrink-0 text-muted-foreground" />
+            <input
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder="搜索"
+              className="w-full bg-transparent text-xs text-foreground placeholder:text-muted-foreground outline-none"
+            />
+          </label>
+        </div>
+        <div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto p-2 pb-[calc(env(safe-area-inset-bottom)+4.75rem)] md:pb-2">
+          {showServiceNoticesRow && (rosterFilter === 'all' || noticeUnread > 0) && (
+            <button
+              type="button"
+              className={`flex w-full items-center gap-3 rounded-lg px-2.5 py-2 text-left transition-colors ${
+                isServiceNotices ? 'bg-sidebar-selected' : 'hover:bg-sidebar-hover'
+              }`}
+              onClick={() => openAgent(SERVICE_NOTICES_ID)}
+            >
+              <span className="relative shrink-0">
+                <span
+                  className={`inline-flex size-10 items-center justify-center rounded-lg border ${
+                    noticeUnread > 0 && latestNotice?.level === 'error'
+                      ? 'border-destructive/30 bg-destructive/12 text-destructive'
+                      : noticeUnread > 0
+                        ? 'border-amber-500/30 bg-amber-500/12 text-amber-600 dark:text-amber-400'
+                        : 'border-border bg-muted text-muted-foreground'
+                  }`}
+                >
+                  <Bell size={18} strokeWidth={1.7} />
+                </span>
+                {noticeUnread > 0 && (
+                  <span className="absolute -end-1 -top-1 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-destructive px-1 text-[10px] leading-none font-medium text-white tabular-nums">
+                    {noticeUnread > 99 ? '99+' : noticeUnread}
+                  </span>
+                )}
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="flex items-baseline gap-2">
+                  <span className="min-w-0 flex-1 truncate text-[14px] font-normal text-foreground">
+                    服务通知
+                  </span>
+                  {latestNotice?.updatedAt && (
+                    <span className="shrink-0 text-[11px] tabular-nums text-[var(--extra-muted)]">
+                      {listTime(latestNotice.updatedAt)}
+                    </span>
+                  )}
+                </span>
+                <span className="mt-0.5 block truncate text-[12px] text-muted-foreground">
+                  {latestNotice ? (
+                    <>
+                      <span
+                        className={
+                          latestNotice.level === 'error'
+                            ? 'text-destructive'
+                            : latestNotice.level === 'warning'
+                              ? 'text-amber-600 dark:text-amber-400'
+                              : ''
+                        }
+                      >
+                        [{latestNotice.level === 'error' ? '错误' : latestNotice.level === 'warning' ? '警告' : '通知'}]
+                      </span>{' '}
+                      {latestNotice.agentName ? `${latestNotice.agentName} · ` : ''}
+                      {latestNotice.title}
+                      {latestNotice.count > 1 ? ` (×${latestNotice.count})` : ''}
+                    </>
+                  ) : (
+                    '运行正常 · 暂无异常通知'
+                  )}
+                </span>
+              </span>
+            </button>
+          )}
+          {(() => {
+            const qLower = query.trim().toLowerCase()
+            const allGroups = groupsQuery.data?.groups ?? []
+            const readSeqs = groupsQuery.data?.readSeqs ?? {}
+            const e2eeSet = new Set(groupsQuery.data?.e2eeGroups ?? [])
+            const pinnedSet = new Set(groupsQuery.data?.pinnedGroups ?? [])
+            const mutedSet = new Set(groupsQuery.data?.mutedGroups ?? [])
+            const filteredGroups = allGroups
+              .filter((g) => {
+                if (rosterFilter === 'active' && Math.max(0, g.latest_seq - (readSeqs[g.id] ?? 0)) === 0) {
+                  return false
+                }
+                if (!qLower) return true
+                return (
+                  g.name.toLowerCase().includes(qLower) ||
+                  g.id.toLowerCase().includes(qLower) ||
+                  g.description.toLowerCase().includes(qLower)
+                )
+              })
+              .sort((a, b) => {
+                const ap = pinnedSet.has(a.id) ? 1 : 0
+                const bp = pinnedSet.has(b.id) ? 1 : 0
+                if (ap !== bp) return bp - ap
+                return (b.updated_at || '').localeCompare(a.updated_at || '')
+              })
+            if ((qLower || rosterFilter === 'active') && filteredGroups.length === 0) return null
+            return (
+              <div className="my-1.5 border-y border-border/50 py-1.5">
+                <div className="mb-1 flex items-center justify-between px-2">
+                  <span className="flex items-center gap-1 text-[11px] font-medium text-muted-foreground">
+                    <Users size={12} />
+                    端到端群聊
+                    {allGroups.length > 0 && (
+                      <span className="tabular-nums opacity-75">({allGroups.length})</span>
+                    )}
+                  </span>
+                  <div className="flex items-center gap-0.5">
+                    <button
+                      type="button"
+                      title="加入群聊（邀请链接 / 公开群）"
+                      onClick={() => setGroupJoinOpen(true)}
+                      className="inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                    >
+                      <UserPlus size={12} />
+                      <span>加入</span>
+                    </button>
+                    <button
+                      type="button"
+                      title="新建端到端群聊"
+                      onClick={() => setGroupCreatorOpen(true)}
+                      className="inline-flex size-6 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                    >
+                      <Plus size={13} />
+                    </button>
+                  </div>
+                </div>
+                {filteredGroups.length === 0 ? (
+                  <p className="px-2.5 py-1 text-[11.5px] text-muted-foreground">
+                    暂无群聊，可新建或粘贴邀请链接加入
+                  </p>
+                ) : (
+                  <div className="space-y-0.5">
+                    {filteredGroups.map((g) => {
+                      const active = groupChatId === g.id
+                      const readSeq = readSeqs[g.id] ?? 0
+                      const unread = Math.max(0, g.latest_seq - readSeq)
+                      const encrypted = e2eeSet.has(g.id)
+                      const pinned = pinnedSet.has(g.id)
+                      const muted = mutedSet.has(g.id)
+                      return (
+                        <button
+                          key={g.id}
+                          type="button"
+                          onClick={() => openAgent(makeGroupAgentParam(g.id))}
+                          className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors ${
+                            active ? 'bg-sidebar-selected' : 'hover:bg-sidebar-hover'
+                          }`}
+                        >
+                          <span className="relative shrink-0">
+                            <span className="inline-flex size-9 items-center justify-center rounded-lg border border-border bg-muted text-foreground">
+                              <Users size={16} strokeWidth={1.6} />
+                            </span>
+                            {unread > 0 && !active && (
+                              muted ? (
+                                <span className="absolute -end-0.5 -top-0.5 size-2 rounded-full bg-muted-foreground/70 ring-2 ring-sidebar" />
+                              ) : (
+                                <span className="absolute -end-1 -top-1 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-destructive px-1 text-[10px] leading-none font-medium text-white tabular-nums">
+                                  {unread > 99 ? '99+' : unread}
+                                </span>
+                              )
+                            )}
+                          </span>
+                          <span className="min-w-0 flex-1">
+                            <span className="flex items-center justify-between gap-1.5">
+                              <span className="flex min-w-0 items-center gap-1">
+                                {pinned && (
+                                  <Pin
+                                    size={10.5}
+                                    className="shrink-0 text-amber-500 dark:text-amber-400"
+                                  />
+                                )}
+                                <span className="truncate text-[13.5px] font-normal text-foreground">
+                                  {g.name}
+                                </span>
+                                {encrypted && (
+                                  <Lock
+                                    size={11}
+                                    className="shrink-0 text-emerald-600 dark:text-emerald-400"
+                                  />
+                                )}
+                                {muted && (
+                                  <BellOff
+                                    size={10.5}
+                                    className="shrink-0 text-muted-foreground/75"
+                                  />
+                                )}
+                              </span>
+                              {g.updated_at && (
+                                <span className="shrink-0 text-[10.5px] tabular-nums text-[var(--extra-muted)]">
+                                  {listTime(g.updated_at)}
+                                </span>
+                              )}
+                            </span>
+                            <span className="mt-0.5 block truncate text-[11.5px] text-muted-foreground">
+                              {g.member_count} 成员
+                              {g.description ? ` · ${g.description}` : ''}
+                            </span>
+                          </span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+            )
+          })()}
+          {agents.isLoading && <p className="px-2.5 py-2 text-sm text-muted-foreground">正在读取…</p>}
+          {agents.isError && (
+            <p className="px-2.5 py-2 text-sm text-destructive">名单没有读到</p>
+          )}
+          {agents.data?.length === 0 && (
+            <p className="px-2.5 py-2 text-sm text-muted-foreground">还没有智能体。</p>
+          )}
+          {rosterFilter === 'all' && !showServiceNoticesRow && visible.length === 0 && (agents.data?.length ?? 0) > 0 && (
+            <p className="px-2.5 py-2 text-sm text-muted-foreground">没有匹配的智能体。</p>
+          )}
+          {rosterFilter === 'active' &&
+            displayedAgents.length === 0 &&
+            !(showServiceNoticesRow && noticeUnread > 0) &&
+            (groupsQuery.data?.groups ?? []).every(
+              (g) => Math.max(0, g.latest_seq - (groupsQuery.data?.readSeqs?.[g.id] ?? 0)) === 0,
+            ) && (
+              <div className="px-2.5 py-6 text-center">
+                <p className="text-xs text-muted-foreground">暂无进行中或未读的会话</p>
+                <button
+                  type="button"
+                  onClick={() => setRosterFilter('all')}
+                  className="mt-2 inline-flex h-7 items-center rounded-md bg-secondary px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+                >
+                  查看全部
+                </button>
+              </div>
+            )}
+          {displayedAgents.map((item) => {
+            const title = agentTitle(item)
+            const peer = item.deviceId
+              ? (hands.data ?? []).find((c) => c.id === item.deviceId)
+              : undefined
+            const deviceLabel = resolvedDeviceName(item, peer?.name)
+            const baseTitle = cleanAgentName(item, peer?.name)
+            const deviceOnline = peer?.online ?? false
+            const preview = previews.data?.[item.id]
+            const agentMeta =
+              liveBgMeta[`${item.id}:main`] ??
+              liveBgMeta[`${item.id}:user:${item.id}`] ??
+              Object.entries(liveBgMeta).find(([k]) => k.startsWith(`${item.id}:`))?.[1]
+            const avatarActivity = inferAvatarActivity({
+              status: item.status,
+              toolName: agentMeta?.toolName,
+              actionText: agentMeta?.action,
+            })
+            return (
+              <button
+                key={item.id}
+                type="button"
+                title={title}
+                className={`flex w-full items-center gap-3 rounded-lg px-2.5 py-2 text-left transition-colors ${
+                  item.id === agentId ? 'bg-sidebar-selected' : 'hover:bg-sidebar-hover'
+                }`}
+                onClick={() => openAgent(item.id)}
+              >
+                <span className="relative shrink-0">
+                  <Face
+                    name={baseTitle}
+                    seed={item.id}
+                    motion="lazy"
+                    status={item.status}
+                    activity={avatarActivity}
+                    className="size-10 text-[14px]"
+                  />
+                  {item.status === 'running' && (
+                    <span className="absolute -end-0.5 -bottom-0.5 size-2.5 rounded-full border-2 border-background bg-status-running" />
+                  )}
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="flex items-baseline gap-2">
+                    <span className="min-w-0 flex-1 truncate text-[14px] font-normal text-foreground">
+                      {baseTitle}
+                    </span>
+                    {preview?.at && (
+                      <span className="shrink-0 text-[11px] tabular-nums text-[var(--extra-muted)]">
+                        {listTime(preview.at)}
+                      </span>
+                    )}
+                  </span>
+                  {deviceLabel && (
+                    <span className="mt-1 flex items-center">
+                      <span
+                        className={`inline-flex max-w-full items-center gap-1 rounded border px-1.5 py-0.5 text-[10.5px] leading-tight font-medium ${
+                          deviceOnline
+                            ? 'border-border-accent bg-background/80 text-foreground/90'
+                            : 'border-border/70 bg-muted/50 text-muted-foreground'
+                        }`}
+                      >
+                        <span
+                          className={`size-1.5 shrink-0 rounded-full ${
+                            deviceOnline ? 'bg-emerald-500' : 'bg-muted-foreground/50'
+                          }`}
+                        />
+                        <Laptop size={10} strokeWidth={1.6} className="shrink-0 opacity-80" />
+                        <span className="break-all">{deviceLabel}</span>
+                        {!deviceOnline && (
+                          <span className="shrink-0 text-[9.5px] font-normal text-muted-foreground">
+                            离线
+                          </span>
+                        )}
+                      </span>
+                    </span>
+                  )}
+                  <span className="mt-0.5 block truncate text-[12px] text-muted-foreground">
+                    {preview?.text || subtitle(item) || '主会话'}
+                  </span>
+                </span>
+              </button>
+            )
+          })}
+        </div>
+      </aside>
+
+      {isServiceNotices ? (
+        <ServiceNoticesPane
+          rosterOpen={rosterOpen}
+          onOpenRoster={() => writeRosterOpen(true, setRosterOpen)}
+          onBackMobile={() => openAgent('')}
+          onJumpToAgent={(id, win) => openAgent(id, win ?? '')}
+        />
+      ) : isGroupChat ? (
+        <GroupChatPane
+          groupId={groupChatId}
+          group={(groupsQuery.data?.groups ?? []).find((g) => g.id === groupChatId) ?? null}
+          selfNodeId={groupsQuery.data?.selfNodeId}
+          selfDeviceName={groupsQuery.data?.selfDeviceName}
+          rosterOpen={rosterOpen}
+          onOpenRoster={() => writeRosterOpen(true, setRosterOpen)}
+          onBackMobile={() => openAgent('')}
+          onGroupRemoved={() => {
+            void groupsQuery.refetch()
+            openAgent('')
+          }}
+        />
+      ) : chatAgentId ? (
+        <section className="flex min-h-0 min-w-0 flex-1 flex-col bg-background">
+          <PhoneBar
+            navigation={
+              <button
+                type="button"
+                className="inline-flex size-8 items-center justify-center rounded-md hover:bg-accent"
+                aria-label={activeFileTab ? '返回聊天' : '返回名单'}
+                onClick={() =>
+                  activeFileTab ? openAgent(agentId, windowId) : openAgent('')
+                }
+              >
+                <ArrowLeft size={18} strokeWidth={1.5} />
+              </button>
+            }
+            title={
+              activeFileTab
+                ? tabLabels[activeFileTab.id] || activeFileTab.path
+                : selectedBaseName || name || agentId
+            }
+            subtitle={
+              activeFileTab
+                ? activeFileTab.path
+                : selectedBoundDevice
+                  ? `${selectedBoundDevice} · ${((hands.data ?? []).find((c) => c.id === activeAgentDevice)?.online ?? false) ? '在线' : '离线'}`
+                  : selected
+                    ? subtitle(selected) || '主会话'
+                    : ''
+            }
+            onTitle={activeFileTab ? undefined : openSwitcher}
+            titleLabel="选择其他会话"
+            actions={
+              <span className="flex items-center">
+                <button
+                  type="button"
+                  className="inline-flex size-8 items-center justify-center"
+                  aria-label={`${Math.max(openWindows.length, 1)} 个会话`}
+                  aria-haspopup="dialog"
+                  onClick={openSwitcher}
+                >
+                  <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-sm border border-muted-foreground px-0.5 text-[10px] leading-none font-medium text-muted-foreground tabular-nums">
+                    {Math.max(openWindows.length, 1)}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="inline-flex size-8 items-center justify-center rounded-md md:hidden"
+                  aria-label="执行过程"
+                  onClick={() => setProcessSheet(true)}
+                >
+                  <PanelRight size={18} strokeWidth={1.5} />
+                </button>
+              </span>
+            }
+          />
+          <header className="hidden h-11 shrink-0 items-center gap-2 border-b border-border bg-background px-3 md:flex">
+            {!rosterOpen && (
+              <>
+                <button
+                  type="button"
+                  aria-label="展开消息列表"
+                  title="展开消息列表"
+                  className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                  onClick={() => writeRosterOpen(true, setRosterOpen)}
+                >
+                  <PanelLeft size={15} strokeWidth={1.5} />
+                </button>
+                <Separator orientation="vertical" className="h-4" />
+              </>
+            )}
+            <button
+              type="button"
+              aria-label="切换会话"
+              aria-haspopup="dialog"
+              onClick={openSwitcher}
+              className="inline-flex h-7 max-w-60 shrink-0 items-center gap-1.5 rounded-md px-1.5 text-[14px] font-normal text-foreground hover:bg-muted lg:pointer-events-none"
+            >
+              <Face
+                name={selectedBaseName || name || agentId}
+                seed={agentId}
+                className="size-6 shrink-0 text-[11px]"
+              />
+              <span className="truncate">{selectedBaseName || name || agentId}</span>
+            </button>
+            {activeAgentDevice && (() => {
+              const boundPeer = (hands.data ?? []).find((c) => c.id === activeAgentDevice)
+              const peerLabel = selectedBoundDevice || boundPeer?.name || activeAgentDevice
+              const online = boundPeer?.online ?? false
+              return (
+                <button
+                  type="button"
+                  title={`绑定设备：${peerLabel}（${online ? '在线' : '离线'}）· 点击查看智能体配置`}
+                  onClick={() => void navigate({ to: '/contacts', search: { agent: agentId } })}
+                  className={`inline-flex h-6 shrink-0 items-center gap-1.5 rounded-md border px-2 text-[11.5px] font-medium transition-colors ${
+                    online
+                      ? 'border-border-accent bg-muted/60 text-foreground hover:bg-muted'
+                      : 'border-border bg-muted/40 text-muted-foreground hover:bg-muted hover:text-foreground'
+                  }`}
+                >
+                  <span
+                    className={`size-1.5 shrink-0 rounded-full ${online ? 'bg-emerald-500' : 'bg-muted-foreground/50'}`}
+                  />
+                  <Laptop size={11.5} strokeWidth={1.6} className="shrink-0 opacity-80" />
+                  <span className="whitespace-nowrap">{peerLabel}</span>
+                  {!online && (
+                    <span className="text-[10px] font-normal text-muted-foreground">离线</span>
+                  )}
+                </button>
+              )
+            })()}
+            <Separator orientation="vertical" className="h-4" />
+            <div ref={tabsRef} className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+              {openWindows
+                .filter((item) => !isTriadSessionId(item.id))
+                .map((item) => {
+                const active = !activeFileTab && item.id === sessionId
+                const isMain = item.id === 'main' || item.id === `user:${agentId}`
+                const title = item.title || (isMain ? '主会话' : '会话')
+                const closable = !isMain
+                return (
+                  <div key={item.id} className="group relative flex flex-none items-center">
+                    <button
+                      type="button"
+                      data-session={item.id}
+                      className={`inline-flex h-7 max-w-52 items-center gap-1.5 rounded-md px-2.5 text-[13px] font-normal ${closable ? 'group-hover:pe-6' : ''} ${active ? 'bg-muted text-foreground' : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground'}`}
+                      title={[title, item.windowType && `类型：${item.windowType}`, item.taskRef && `任务：${item.taskRef.ownerAgentId} / ${item.taskRef.taskId}`].filter(Boolean).join('\n')}
+                      onClick={() => openAgent(agentId, isMain ? '' : item.id)}
+                    >
+                      {item.status === 'running' && (
+                        <Loader2
+                          size={12}
+                          strokeWidth={1.5}
+                          className="size-3 shrink-0 animate-spin text-status-running"
+                          aria-label="运行中"
+                        />
+                      )}
+                      <span className="min-w-0 truncate">{title}</span>
+                      {item.windowType && <span className="shrink-0 rounded bg-background/60 px-1 text-[10px] text-muted-foreground">{item.windowType}</span>}
+                    </button>
+                    {closable && closing !== item.id && (
+                      <button
+                        type="button"
+                        aria-label={`关闭 ${title}`}
+                        className="absolute end-1 hidden size-4 items-center justify-center rounded-sm text-muted-foreground hover:text-foreground group-hover:flex"
+                        onClick={() => setClosing(item.id)}
+                      >
+                        <X size={11} strokeWidth={1.5} />
+                      </button>
+                    )}
+                    {closing === item.id && (
+                      <button
+                        type="button"
+                        className="ms-1 text-[11px] text-destructive"
+                        onClick={() => confirmCloseWindow(item.id)}
+                      >
+                        确认关闭
+                      </button>
+                    )}
+                  </div>
+                )
+              })}
+              <button
+                type="button"
+                className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-40"
+                aria-label="新建会话"
+                disabled={stillSending || !selected}
+                onClick={openCreateDialog}
+              >
+                <Plus size={14} strokeWidth={1.5} />
+              </button>
+              {agentFileTabs.length > 0 && (
+                <Separator orientation="vertical" className="mx-0.5 h-3.5 shrink-0" />
+              )}
+              {agentFileTabs.map((tab) => {
+                const active = activeFileTab?.id === tab.id
+                const label = tabLabels[tab.id] || tab.path
+                return (
+                  <div key={tab.id} className="group relative flex flex-none items-center">
+                    <button
+                      type="button"
+                      data-file-tab={tab.id}
+                      title={tab.path}
+                      className={`inline-flex h-7 max-w-52 items-center gap-1.5 rounded-md px-2.5 pe-6 font-mono text-[12.5px] font-normal transition-colors ${
+                        active
+                          ? 'bg-muted text-foreground'
+                          : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground'
+                      }`}
+                      onClick={() =>
+                        void navigate({
+                          to: '/',
+                          search: {
+                            agent: agentId,
+                            window: windowId,
+                            file: tab.path,
+                            ...(tab.lineStart ? { line: tab.lineStart } : {}),
+                          },
+                        })
+                      }
+                      onAuxClick={(event) => {
+                        if (event.button === 1) {
+                          event.preventDefault()
+                          closeFileTab(tab.id)
+                        }
+                      }}
+                    >
+                      <SubtleFileIcon
+                        target={{
+                          isDirectory: tab.kind === 'directory',
+                          displayBase: label,
+                        }}
+                        className="size-3.5 shrink-0 text-muted-foreground"
+                      />
+                      <span className="min-w-0 truncate">{label}</span>
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`关闭 ${label}`}
+                      className={`absolute end-1 inline-flex size-4 items-center justify-center rounded-sm text-muted-foreground transition-opacity hover:text-foreground ${
+                        active ? 'flex' : 'hidden group-hover:flex'
+                      }`}
+                      onClick={(event) => {
+                        event.stopPropagation()
+                        closeFileTab(tab.id)
+                      }}
+                    >
+                      <X size={11} strokeWidth={1.5} />
+                    </button>
+                  </div>
+                )
+              })}
+            </div>
+            {selected && (
+              <div className="flex shrink-0 items-center gap-1">
+                <Separator orientation="vertical" className="mx-1 h-4 shrink-0" />
+                <TriadHeaderStrip
+                  activeSessionId={sessionId}
+                  hasActiveFileTab={Boolean(activeFileTab)}
+                  overview={triadOverview.data}
+                  onSelectSession={(sid) => openAgent(agentId, sid)}
+                />
+              </div>
+            )}
+            <div className={`flex shrink-0 items-center gap-0.5 ${processOpen ? 'xl:hidden' : ''}`}>
+              {selected && <Separator orientation="vertical" className="mx-1 h-4 shrink-0" />}
+              {showAssistantTab && (
+                <button
+                  type="button"
+                  className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12.5px] font-normal text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                  aria-label="助理档案与提醒"
+                  title="助理档案、记忆与定时提醒"
+                  onClick={() => openWorkbenchTab('assistant')}
+                >
+                  <Sparkles size={14} strokeWidth={1.5} />
+                  <span className="hidden lg:inline">助理</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12.5px] font-normal text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                aria-label="执行过程"
+                title={processBadge?.title || '执行过程'}
+                onClick={() => openWorkbenchTab('process')}
+              >
+                {runs.some((run) => run.live) ? (
+                  <Loader2 size={14} strokeWidth={1.5} className="animate-spin text-status-running" />
+                ) : (
+                  <ListTree size={14} strokeWidth={1.5} />
+                )}
+                <span className="hidden lg:inline">过程</span>
+                {!runs.some((run) => run.live) && processBadge?.label ? (
+                  <span
+                    className={`rounded px-1 text-[10px] font-medium tabular-nums ${
+                      processBadge.tone === 'hard'
+                        ? 'bg-destructive/15 text-destructive'
+                        : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                    }`}
+                  >
+                    {processBadge.label}
+                  </span>
+                ) : !runs.some((run) => run.live) && processBadge?.tone === 'goal' ? (
+                  <span
+                    className="size-1.5 shrink-0 rounded-full bg-amber-500 dark:bg-amber-400"
+                    aria-hidden
+                  />
+                ) : null}
+              </button>
+              <button
+                type="button"
+                className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12.5px] font-normal text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                aria-label="打开变更面板"
+                title="Git Worktree 与回合快照 (/worktree, /rewind)"
+                onClick={() => openWorkbenchTab('changes')}
+              >
+                <GitBranch size={14} strokeWidth={1.5} />
+                <span className="hidden lg:inline">变更</span>
+                {activeWorktreeCount > 0 ? (
+                  <span className="rounded bg-brand/15 px-1 text-[10px] text-brand-bright tabular-nums">
+                    {activeWorktreeCount}
+                  </span>
+                ) : null}
+              </button>
+              <button
+                type="button"
+                className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12.5px] font-normal text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                aria-label="打开终端"
+                title="终端 (Ctrl + `)"
+                onClick={() => openWorkbenchTab('terminal')}
+              >
+                <SquareTerminal size={14} strokeWidth={1.5} />
+                <span className="hidden lg:inline">终端</span>
+              </button>
+              <button
+                type="button"
+                className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12.5px] font-normal text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                aria-label="打开浏览器"
+                title="浏览器"
+                onClick={() => openWorkbenchTab('browser')}
+              >
+                <Globe size={14} strokeWidth={1.5} />
+                <span className="hidden lg:inline">浏览器</span>
+              </button>
+              <button
+                type="button"
+                className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12.5px] font-normal text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                aria-label="打开文件树"
+                title="文件"
+                onClick={() => openWorkbenchTab('files')}
+              >
+                <FolderTree size={14} strokeWidth={1.5} />
+                <span className="hidden lg:inline">文件</span>
+              </button>
+            </div>
+          </header>
+          <SwitcherSheet
+            open={switcherOpen}
+            agentId={agentId}
+            sessionId={sessionId}
+            windows={openWindows}
+            people={sortAgents(agents.data ?? [])}
+            closing={closing}
+            creatingDisabled={stillSending || !selected}
+            onOpenChange={setSwitcherOpen}
+            onOpenSession={(id) => {
+              openAgent(agentId, id === 'main' || id === `user:${agentId}` ? '' : id)
+              setSwitcherOpen(false)
+            }}
+            onOpenAgent={(id) => {
+              openAgent(id)
+              setSwitcherOpen(false)
+            }}
+            onCreate={() => {
+              setSwitcherOpen(false)
+              openCreateDialog()
+            }}
+            onAskClose={setClosing}
+            onConfirmClose={confirmCloseWindow}
+          />
+
+          <Dialog
+            open={createOpen}
+            onOpenChange={(open) => {
+              if (!creating || open) setCreateOpen(open)
+            }}
+          >
+            <DialogContent className="max-w-sm">
+              <form
+                className="grid gap-4"
+                onSubmit={(event) => {
+                  event.preventDefault()
+                  void createWindow(createTitle, createWorktree)
+                }}
+              >
+                <DialogHeader>
+                  <DialogTitle>新建会话</DialogTitle>
+                  <DialogDescription>为这个会话填写标题。</DialogDescription>
+                </DialogHeader>
+                <Input
+                  autoFocus
+                  value={createTitle}
+                  maxLength={24}
+                  placeholder="会话标题"
+                  aria-label="会话标题"
+                  onChange={(event) => setCreateTitle(event.target.value)}
+                />
+                <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-border px-2.5 py-2 text-xs">
+                  <input
+                    type="checkbox"
+                    checked={createWorktree}
+                    disabled={creating}
+                    onChange={(event) => setCreateWorktree(event.target.checked)}
+                    className="mt-0.5 accent-brand"
+                  />
+                  <span className="min-w-0 flex-1 leading-4">
+                    <span className="block font-medium text-foreground">
+                      在隔离 Git Worktree 分支中运行
+                    </span>
+                    <span className="mt-0.5 block text-[11px] text-muted-foreground">
+                      独立目录与分支改代码，互不干扰，完成后可在「变更」审阅并一键 Squash 合并。
+                    </span>
+                  </span>
+                </label>
+                <DialogFooter className="gap-2">
+                  <button
+                    type="button"
+                    className="inline-flex h-8 min-w-18 items-center justify-center rounded-lg border border-border-accent px-3 text-xs font-normal text-foreground transition-colors hover:bg-muted disabled:opacity-40"
+                    disabled={creating}
+                    onClick={() => setCreateOpen(false)}
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="submit"
+                    className="inline-flex h-8 min-w-18 items-center justify-center rounded-lg bg-foreground px-3 text-xs font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-40"
+                    disabled={creating || !createTitle.trim()}
+                  >
+                    创建
+                  </button>
+                </DialogFooter>
+              </form>
+            </DialogContent>
+          </Dialog>
+
+          <div className="flex min-h-0 min-w-0 flex-1">
+          <BlocksThemeProvider theme={blocksTheme}>
+          <ChatActionReplyContext.Provider value={sendActionReply}>
+          <ChatFileLinkContext.Provider value={fileLinkHandler}>
+          <div className={activeFileTab ? 'hidden' : 'flex min-h-0 min-w-0 flex-1 flex-col'}>
+          <LiveActivityStrip
+            items={backgroundActivities}
+            onInspect={(targetAgentId, targetWinId) =>
+              openAgent(
+                targetAgentId,
+                targetWinId === 'main' || targetWinId === `user:${targetAgentId}` ? '' : targetWinId,
+              )
+            }
+            onStop={async (targetAgentId, targetWinId) => {
+              await stopChat(targetAgentId, targetWinId)
+              void queryClient.invalidateQueries({ queryKey: ['agents'] })
+            }}
+          />
+          <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+          {isTriadSession && chatAgentId && (
+            <TriadWindowHeaderBar
+              agentId={chatAgentId}
+              sessionId={sessionId}
+              overview={triadOverview.data}
+              onSelectSession={(sid) => openAgent(chatAgentId, sid)}
+              onBackToMain={() => openAgent(chatAgentId, '')}
+              onRefresh={() => {
+                void queryClient.invalidateQueries({ queryKey: ['triad', chatAgentId] })
+                void queryClient.invalidateQueries({ queryKey: ['journal', chatAgentId, sessionId] })
+              }}
+            />
+          )}
+          <div
+            ref={scrollerRef}
+            onScroll={onThreadScroll}
+            onWheel={markThreadUserGesture}
+            onTouchMove={markThreadUserGesture}
+            onPointerDown={markThreadUserGesture}
+            onKeyDown={onThreadKeyDown}
+            className="app-chat-stream flex min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden overflow-y-auto px-4 py-5 md:px-6"
+            style={{ overflowAnchor: 'none' }}
+          >
+            <div ref={threadContentRef} className="mx-auto flex w-full max-w-[1440px] flex-col gap-4">
+            {journal.isLoading && bubbles.length === 0 && (
+              <p className="text-sm text-muted-foreground">正在读取消息…</p>
+            )}
+            {journal.isError && <p className="text-sm text-destructive">消息没有读到</p>}
+            {!journal.isLoading && !journal.isError && bubbles.length === 0 && !showPending && (
+              showFirstAgentOnboarding ? (
+                <FirstAgentOnboarding
+                  existingAgents={agents.data ?? []}
+                  canDismiss
+                  onDismiss={dismissOnboarding}
+                  onOpenFullCreator={openAgentCreator}
+                  onCreated={(created) => openAgent(created.id)}
+                />
+              ) : (
+                <div className="m-auto flex max-w-sm flex-col items-center gap-2 py-14 text-center">
+                  <p className="text-sm font-normal text-foreground">{name || '消息'}</p>
+                  <p className="text-xs text-muted-foreground">
+                    在下方输入消息，发给{name || '对方'}
+                  </p>
+                  <div className="mt-1 flex flex-wrap items-center justify-center gap-1.5 text-[11px] text-muted-foreground">
+                    <span>快捷命令：</span>
+                    <button
+                      type="button"
+                      onClick={() => openAgentCreator()}
+                      className="rounded border border-border bg-card px-1.5 py-0.5 font-mono text-foreground transition-colors hover:bg-muted"
+                    >
+                      /create
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAgentListOpen(true)}
+                      className="rounded border border-border bg-card px-1.5 py-0.5 font-mono text-foreground transition-colors hover:bg-muted"
+                    >
+                      /agents
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => composerRef.current?.openEngineModal()}
+                      className="rounded border border-border bg-card px-1.5 py-0.5 font-mono text-foreground transition-colors hover:bg-muted"
+                    >
+                      /model
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSlashHelpOpen(true)}
+                      className="rounded border border-border bg-card px-1.5 py-0.5 font-mono text-foreground transition-colors hover:bg-muted"
+                    >
+                      /help
+                    </button>
+                  </div>
+                </div>
+              )
+            )}
+            {journal.data?.hasMore && (
+              <button
+                type="button"
+                className="mx-auto rounded-full px-3 py-1 text-xs text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-40"
+                disabled={loadingEarlier}
+                onClick={revealEarlier}
+              >
+                {loadingEarlier ? '正在读取更早的消息…' : '更早的消息'}
+              </button>
+            )}
+            {bubbles.map((line, index) => (
+              <ThreadLine
+                key={line.id}
+                line={line}
+                previous={bubbles[index - 1]}
+                onFork={forkMessage}
+              />
+            ))}
+            {showPending && (
+              <Bubble side="mine" text={pending} />
+            )}
+            {(replying || (activeResumed?.done && !resumedAnswerLanded)) &&
+              displayedLiveAnswer.length > 0 && (
+                <Bubble
+                  side="theirs"
+                  text={displayedLiveAnswer}
+                  streaming={stillSending || !activeResumed?.done}
+                />
+              )}
+            {replying && (
+              <ReplyingStatus
+                agentId={chatAgentId}
+                agentName={selectedBaseName || name || chatAgentId}
+                activity={inferAvatarActivity({
+                  status: 'running',
+                  toolName: activeSessionMeta?.toolName,
+                  actionText: activeSessionMeta?.action,
+                  composing: displayedLiveAnswer.length > 0,
+                  thinking: !activeSessionMeta?.toolName && displayedLiveAnswer.length === 0,
+                })}
+                label={
+                  activeSessionMeta?.action ||
+                  (displayedLiveAnswer.length > 0 ? '回复中' : '思考中')
+                }
+                startedAt={activeSessionMeta?.startedAt}
+                usage={activeUsage}
+              />
+            )}
+            </div>
+          </div>
+          {awayFromBottom && (
+            <div className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex justify-center">
+              <button
+                type="button"
+                aria-label={replying ? '跳转到最新回复' : '回到底部'}
+                onClick={scrollToLatest}
+                className="pointer-events-auto inline-flex h-8 items-center gap-1.5 rounded-full border border-border-accent bg-card/95 px-3 text-xs font-normal text-foreground shadow-lg shadow-black/25 backdrop-blur-sm transition-colors hover:bg-accent"
+              >
+                {replying ? (
+                  <span className="size-1.5 animate-pulse rounded-full bg-status-running" aria-hidden />
+                ) : null}
+                <ArrowDown size={13} strokeWidth={1.75} className="text-muted-foreground" />
+                <span>{replying ? '最新回复' : '回到底部'}</span>
+              </button>
+            </div>
+          )}
+          </div>
+          {visibleError && <p className="px-4 pb-1 text-sm text-destructive">{visibleError}</p>}
+          {fileNotice && <p className="px-4 pb-1 text-xs text-muted-foreground">{fileNotice}</p>}
+          {activeLoopWarning && (
+            <div className="px-4">
+              <div
+                role="status"
+                className={`mx-auto mb-2 flex w-full max-w-[1440px] items-start gap-2 rounded-xl border px-3 py-2 text-xs ${
+                  activeLoopWarning.circuitBroken
+                    ? 'border-destructive/35 bg-destructive/10 text-destructive'
+                    : 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                }`}
+              >
+                <AlertTriangle size={14} strokeWidth={1.75} className="mt-0.5 shrink-0" />
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <p className="font-medium">
+                    {activeLoopWarning.circuitBroken
+                      ? `检测到连续重复调用${activeLoopWarning.repeatCount > 0 ? `（${activeLoopWarning.repeatCount} 次）` : ''}，已触发循环熔断`
+                      : `检测到重复工具调用${activeLoopWarning.repeatCount > 0 ? `（${activeLoopWarning.repeatCount} 次）` : ''}，已提示模型调整策略`}
+                  </p>
+                  {activeLoopWarning.reason ? (
+                    <p className="break-words opacity-90">{activeLoopWarning.reason}</p>
+                  ) : null}
+                </div>
+                <button
+                  type="button"
+                  aria-label="关闭循环预警"
+                  onClick={() =>
+                    sessionKey && setLoopWarnings((curr) => omitRecordKey(curr, sessionKey))
+                  }
+                  className="inline-flex size-5 shrink-0 items-center justify-center rounded opacity-70 transition-opacity hover:opacity-100"
+                >
+                  <X size={13} strokeWidth={1.75} />
+                </button>
+              </div>
+            </div>
+          )}
+          <CredentialRequestBannerStack
+            requests={(pendingCredentialRequests.data?.items ?? []).filter(
+              (r) => !chatAgentId || r.agentId === chatAgentId,
+            )}
+            onChanged={() => {
+              void queryClient.invalidateQueries({ queryKey: ['credential-requests'] })
+              void queryClient.invalidateQueries({ queryKey: ['credentials'] })
+            }}
+          />
+          <ApprovalCardStack
+            approvals={pendingApprovals.data?.items ?? []}
+            onResolved={() => {
+              void queryClient.invalidateQueries({ queryKey: ['approvals'] })
+            }}
+          />
+          <ChoiceCardStack
+            cards={pendingChoices.data?.items ?? []}
+            onChanged={() => {
+              void queryClient.invalidateQueries({ queryKey: ['choices'] })
+            }}
+          />
+          <Composer
+            ref={composerRef}
+            name={name}
+            ready={selected !== null}
+            busy={windowBusy}
+            queue={queued}
+            pendingSteers={activePendingSteers}
+            agents={agents.data ?? []}
+            onSlashCommand={handleSlashCommand}
+            model={selected?.model || defaultApiModel || modelsList[0] || ''}
+            defaultModel={defaultApiModel}
+            models={modelsList}
+            apiModels={apiModelsMeta}
+            apiProviders={apiProvidersList}
+            apiRefreshing={refreshingApiModels}
+            onRefreshApi={refreshApiModels}
+            onOpenSettings={() => void navigate({ to: '/settings', search: { tab: 'models' } })}
+            effort={selected?.reasoningEffort || 'low'}
+            securityMode={securityMode}
+            onSecurityMode={(mode) => {
+              void updateSecurityPolicy({ mode })
+                .then((snapshot) => {
+                  queryClient.setQueryData(['security-policy'], snapshot)
+                  void queryClient.invalidateQueries({ queryKey: ['config-center'] })
+                })
+                .catch((caught: unknown) => {
+                  setError(caught instanceof Error ? caught.message : '权限模式没有切换成功')
+                })
+            }}
+            onSend={(message) => void submit(message)}
+            onEnqueue={enqueueMessage}
+            onSteer={(message) => void steerMessage(message)}
+            onSendNow={(message) => void sendNow(message)}
+            onSendQueued={sendQueuedNow}
+            onRemoveQueued={dropQueued}
+            onStop={() => void stop()}
+            onModel={(value) => {
+              if (!selected) return
+              void saveModel(selected.id, value)
+                .then(refreshAgent)
+                .catch((caught: unknown) => {
+                  setError(caught instanceof Error ? caught.message : '设置没有保存')
+                })
+            }}
+            onEffort={(value) => {
+              if (!selected) return
+              void saveReasoning(selected.id, value)
+                .then(refreshAgent)
+                .catch((caught: unknown) => {
+                  setError(caught instanceof Error ? caught.message : '设置没有保存')
+                })
+            }}
+            agentDevice={activeAgentDevice}
+            clients={hands.data ?? []}
+            onRefreshPeers={() => {
+              void queryClient.invalidateQueries({ queryKey: ['clients'] })
+              void queryClient.invalidateQueries({ queryKey: ['device-acp-agents'] })
+            }}
+            onOpenDevices={() => void navigate({ to: '/devices' })}
+            acpDevice={activeAcpDevice}
+            acpAgent={activeWindow?.acpAgent || ''}
+            acpMode={activeWindow?.acpMode || ''}
+            acpModel={activeWindow?.acpModel || ''}
+            localAcpAgents={acpAgentsList}
+            acpAgents={effectiveAcpAgentsList}
+            acpProbing={Boolean(activeAcpAgent && probingAcpAgent === activeAcpAgent)}
+            onRefreshAcp={(provider, deviceId) => probeAcpModels(provider, true, deviceId)}
+            lastAcpProvider={lastAcpProviderRef.current}
+            acpDisabled={sessionId === 'auto:coordinator'}
+            onAcpAgent={(value, deviceId) => {
+              if (!selected || !sessionId) return
+              const nextProvider = value === 'api' ? '' : value
+              const nextDevice = deviceId !== undefined ? deviceId : activeAcpDevice
+              if (nextProvider) {
+                lastAcpProviderRef.current = nextProvider
+              }
+              void saveWindowAcp(
+                selected.id,
+                sessionId,
+                nextProvider,
+                deviceId !== undefined ? { acpDevice: nextDevice } : undefined,
+              )
+                .then((next) => {
+                  refreshAgent(next)
+                  if (nextProvider) {
+                    probeAcpModels(nextProvider, false, nextDevice)
+                    if (nextDevice) {
+                      void queryClient.invalidateQueries({
+                        queryKey: ['device-acp-agents', nextDevice],
+                      })
+                    }
+                  } else {
+                    void queryClient.invalidateQueries({ queryKey: ['model-catalog'] })
+                  }
+                })
+                .catch((caught: unknown) => {
+                  setError(caught instanceof Error ? caught.message : '对话引擎没有切换成功')
+                })
+            }}
+            onAcpMode={(mode) => {
+              if (!selected || !sessionId || !activeWindow?.acpAgent) return
+              void saveWindowAcp(selected.id, sessionId, activeWindow.acpAgent, {
+                mode,
+              })
+                .then(refreshAgent)
+                .catch((caught: unknown) => {
+                  setError(caught instanceof Error ? caught.message : '权限模式没有切换成功')
+                })
+            }}
+            onAcpModel={(modelValue) => {
+              if (!selected || !sessionId || !activeWindow?.acpAgent) return
+              void saveWindowAcp(selected.id, sessionId, activeWindow.acpAgent, {
+                model: modelValue === 'default' ? '' : modelValue,
+              })
+                .then(refreshAgent)
+                .catch((caught: unknown) => {
+                  setError(caught instanceof Error ? caught.message : 'ACP 模型没有切换成功')
+                })
+            }}
+            onError={setError}
+          />
+          </div>
+          </ChatFileLinkContext.Provider>
+          </ChatActionReplyContext.Provider>
+          </BlocksThemeProvider>
+          {activeFileTab ? (
+            <WorkspaceFileTabPane
+              tab={activeFileTab}
+              agentRelRoot={agentRelRoot}
+              onOpenPathTab={(path, kind, lineStart) =>
+                void openResolvedFileTab(path, kind, lineStart)
+              }
+              onOpenInFiles={(path, lineStart) =>
+                void navigate({
+                  to: '/files',
+                  search: {
+                    path,
+                    client: activeFileTab.client,
+                    ...(lineStart ? { line: lineStart } : {}),
+                  },
+                })
+              }
+            />
+          ) : null}
+          {processOpen && isDesktopXl && (
+            <RightWorkbench
+              agentId={agentId}
+              sessionId={sessionId || 'main'}
+              workspace={selected?.workspace}
+              agentRelRoot={agentRelRoot}
+              workClient={activeAgentDevice}
+              activeFilePath={activeFileTab?.path}
+              tab={workbenchTab}
+              onTabChange={selectWorkbenchTab}
+              runsCount={runs.length}
+              liveRun={runs.some((run) => run.live)}
+              processBadge={processBadge}
+              processBody={
+                <ProcessBoardSplit
+                  agentId={chatAgentId}
+                  sessionId={sessionId}
+                  isMainSession={isMainSession}
+                  live={runs.some((run) => run.live)}
+                  runsCount={runs.length}
+                  liveUsageText={formatUsageSummary(activeUsage)}
+                  board={chatBoard.data}
+                  onInspectWindow={(targetAgentId, targetSessionId) =>
+                    inspectBoardWindow(targetAgentId, targetSessionId, false)
+                  }
+                >
+                  <RunProcessBody key={sessionKey} runs={runs} liveUsage={activeUsage} />
+                </ProcessBoardSplit>
+              }
+              changesCount={activeWorktreeCount}
+              changesSection={changesSection}
+              onChangesSectionChange={setChangesSection}
+              onRewound={handleChangesRewound}
+              onWorktreesChanged={handleWorktreesChanged}
+              showAssistantTab={showAssistantTab}
+              coordinatorEnabled={selected?.coordinatorEnabled ?? false}
+              coordinatorWakeAt={selected?.coordinatorWakeAt ?? ''}
+              onOpenCoordinator={() => openAgent(agentId, 'auto:coordinator')}
+              onQuickReply={(text) => void submit(text)}
+              onInsertContext={(text, files) => composerRef.current?.insertContext(text, files)}
+              onSelectFile={(path, kind, opts) =>
+                openFileTab(path, kind, undefined, undefined, false, Boolean(opts?.edit))
+              }
+              onFileMutated={handleWorkbenchFileMutated}
+              onBindWorkspace={handleBindWorkspace}
+              onOpenInFilesApp={(path) =>
+                void navigate({
+                  to: '/files',
+                  search: {
+                    path,
+                    client: activeAgentDevice,
+                  },
+                })
+              }
+              onClose={() => writeProcessOpen(false, setProcessOpen)}
+            />
+          )}
+          </div>
+          {!isDesktopXl && (
+            <Sheet open={processSheet} onOpenChange={setProcessSheet}>
+              <SheetContent side="right" className="w-full gap-0 p-0 sm:max-w-[26rem] [&>button]:hidden">
+                <SheetHeader className="sr-only">
+                  <SheetTitle>右侧工作台</SheetTitle>
+                  <SheetDescription>助理档案、执行过程、终端、浏览器与工作区文件</SheetDescription>
+                </SheetHeader>
+                <RightWorkbench
+                  mobileSheet
+                  agentId={agentId}
+                  sessionId={sessionId || 'main'}
+                  workspace={selected?.workspace}
+                  agentRelRoot={agentRelRoot}
+                  workClient={activeAgentDevice}
+                  activeFilePath={activeFileTab?.path}
+                  tab={workbenchTab}
+                  onTabChange={selectWorkbenchTab}
+                  runsCount={runs.length}
+                  liveRun={runs.some((run) => run.live)}
+                  processBadge={processBadge}
+                  processBody={
+                    <ProcessBoardSplit
+                      agentId={chatAgentId}
+                      sessionId={sessionId}
+                      isMainSession={isMainSession}
+                      live={runs.some((run) => run.live)}
+                      runsCount={runs.length}
+                      liveUsageText={formatUsageSummary(activeUsage)}
+                      board={chatBoard.data}
+                      onInspectWindow={(targetAgentId, targetSessionId) =>
+                        inspectBoardWindow(targetAgentId, targetSessionId, true)
+                      }
+                    >
+                      <RunProcessBody key={sessionKey} runs={runs} liveUsage={activeUsage} />
+                    </ProcessBoardSplit>
+                  }
+                  changesCount={activeWorktreeCount}
+                  changesSection={changesSection}
+                  onChangesSectionChange={setChangesSection}
+                  onRewound={handleChangesRewound}
+                  onWorktreesChanged={handleWorktreesChanged}
+                  showAssistantTab={showAssistantTab}
+                  coordinatorEnabled={selected?.coordinatorEnabled ?? false}
+                  coordinatorWakeAt={selected?.coordinatorWakeAt ?? ''}
+                  onOpenCoordinator={() => {
+                    setProcessSheet(false)
+                    openAgent(agentId, 'auto:coordinator')
+                  }}
+                  onQuickReply={(text) => {
+                    setProcessSheet(false)
+                    void submit(text)
+                  }}
+                  onInsertContext={(text, files) => {
+                    setProcessSheet(false)
+                    composerRef.current?.insertContext(text, files)
+                  }}
+                  onSelectFile={(path, kind, opts) => {
+                    openFileTab(path, kind, undefined, undefined, false, Boolean(opts?.edit))
+                    setProcessSheet(false)
+                  }}
+                  onFileMutated={handleWorkbenchFileMutated}
+                  onBindWorkspace={handleBindWorkspace}
+                  onOpenInFilesApp={(path) => {
+                    setProcessSheet(false)
+                    void navigate({
+                      to: '/files',
+                      search: {
+                        path,
+                        client: activeAgentDevice,
+                      },
+                    })
+                  }}
+                  onClose={() => setProcessSheet(false)}
+                />
+              </SheetContent>
+            </Sheet>
+          )}
+        </section>
+      ) : (
+        <section className="hidden min-w-0 flex-1 flex-col bg-background md:flex">
+          <header className="flex h-11 shrink-0 items-center gap-2 border-b border-border px-3">
+            {!rosterOpen && (
+              <>
+                <button
+                  type="button"
+                  aria-label="展开消息列表"
+                  title="展开消息列表"
+                  className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                  onClick={() => writeRosterOpen(true, setRosterOpen)}
+                >
+                  <PanelLeft size={15} strokeWidth={1.5} />
+                </button>
+                <Separator orientation="vertical" className="h-4" />
+              </>
+            )}
+            <span className="text-[14px] font-normal text-foreground">消息</span>
+          </header>
+          <div className="flex min-h-0 flex-1 overflow-y-auto px-4 py-6 md:px-6">
+            {agents.isLoading ? (
+              <p className="m-auto text-sm text-muted-foreground">正在读取…</p>
+            ) : (
+              <FirstAgentOnboarding
+                existingAgents={agents.data ?? []}
+                onOpenFullCreator={openAgentCreator}
+                onCreated={(created) => openAgent(created.id)}
+              />
+            )}
+          </div>
+        </section>
+      )}
+      <AgentCreatorDialog
+        open={agentCreatorOpen}
+        onOpenChange={setAgentCreatorOpen}
+        initialBlueprintId={agentCreatorBlueprint}
+        existingAgents={agents.data ?? []}
+        onCreated={(created) => openAgent(created.id)}
+      />
+      <CreateGroupDialog
+        open={groupCreatorOpen}
+        onOpenChange={setGroupCreatorOpen}
+        hostLabel={groupsQuery.data?.selfDeviceName}
+        onCreated={(created) => openAgent(makeGroupAgentParam(created.id))}
+      />
+      <JoinGroupDialog
+        open={groupJoinOpen}
+        onOpenChange={setGroupJoinOpen}
+        onJoined={(joinedId) => openAgent(makeGroupAgentParam(joinedId))}
+      />
+      <AgentQuickListDialog
+        open={agentListOpen}
+        onOpenChange={setAgentListOpen}
+        agents={agents.data ?? []}
+        currentAgentId={chatAgentId}
+        onSelectAgent={(id) => openAgent(id)}
+        onOpenProfile={(id) => void navigate({ to: '/contacts', search: { agent: id } })}
+        onOpenCreate={() => openAgentCreator()}
+      />
+      <SlashHelpDialog
+        open={slashHelpOpen}
+        onOpenChange={setSlashHelpOpen}
+        onRunCommand={(cmd) => {
+          const parsed = parseSlashInput(cmd)
+          if (parsed.kind === 'command') {
+            handleSlashCommand(parsed.spec.id, parsed.arg)
+          }
+        }}
+      />
+    </main>
+  )
+}
+
+type ProcessRun = {
+  id: string
+  at: string
+  cue: string
+  steps: Step[]
+  live: boolean
+  line: number
+}
+
+/**
+ * The turn of one window. Every window keeps its own turn, so the process
+ * panel of one window never shows the turn of another one.
+ */
+type WindowTurn = {
+  /** The steps of the turn that is running now. */
+  steps: Step[]
+  /** True while the window is waiting for its answer. */
+  sending: boolean
+  /** The line the reader wrote, shown until the answer lands. */
+  pending: string
+  /** Reply text that has streamed before the closing assistant entry lands. */
+  liveAnswer: string
+  /** The journal entry the turn started at. */
+  anchor: string
+  /** The journal entry of the user line that opened the turn. */
+  userEntryId: string
+  /** The journal entry of the answer that closed the turn. */
+  assistantEntryId: string
+}
+
+/** Drop the turn of one window. The other windows keep theirs. */
+function clearWindowTurn(current: Record<string, WindowTurn>, session: string) {
+  if (!current[session]) return current
+  const next = { ...current }
+  delete next[session]
+  return next
+}
+
+/**
+ * The answer is already in the journal, so this turn is over even when the
+ * chat stream has not cleared its local sending flag yet.
+ */
+function turnAnswerLanded(lines: Line[], turn: WindowTurn | null, windowRunning: boolean) {
+  if (!turn?.sending) return false
+  if (
+    turn.assistantEntryId.length > 0 &&
+    lines.some((line) => line.id === turn.assistantEntryId)
+  ) {
+    return true
+  }
+  // A window that is still running may already have shown one reply and then
+  // kept going. Only a stopped window can be closed from the trailing reply.
+  if (windowRunning) return false
+  const named = indexOfLine(lines, turn.userEntryId)
+  const anchor = named >= 0 ? named : pendingAnchor(lines, turn)
+  return anchor >= 0 && hasClosingReply(lines, anchor)
+}
+
+/** The user line of this turn, after the line that was already on screen. */
+function pendingAnchor(lines: Line[], turn: WindowTurn) {
+  const text = turn.pending.trim()
+  if (!text) return -1
+  const floor = indexOfLine(lines, turn.anchor)
+  for (let index = lines.length - 1; index > floor; index -= 1) {
+    const line = lines[index]
+    if (line.side !== 'mine') continue
+    if (line.text.trim() === text) return index
+    return -1
+  }
+  return -1
+}
+
+/**
+ * Every turn of the current window keeps its own run, so the execution panel
+ * can show the whole process without the reader picking a chat record first.
+ * The live run is the turn that is still running. The server names the two
+ * entries of that turn, so the live copy is dropped the moment the journal
+ * carries the same turn and the journal one stays.
+ */
+function collectRuns(
+  lines: Line[],
+  live: Step[],
+  sending: boolean,
+  pending: string,
+  turn: { userEntryId: string; assistantEntryId: string },
+  resumed: ResumedRun | null,
+  windowRunning: boolean,
+  thinkings: Record<string, Step[]>,
+  sessionKey: string,
+): ProcessRun[] {
+  const runs: ProcessRun[] = []
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index]
+    // The journal keeps the receipts of the steps. The thinking of that turn
+    // lives on the socket (or persisted history), so avoid duplicating it.
+    const hasPersistedThinking = line.steps.some((step) => isThinkingTitle(step.title))
+    const cached = hasPersistedThinking
+      ? []
+      : (thinkings[`${sessionKey}:${line.id}`] ?? [])
+    if (line.steps.length === 0 && cached.length === 0) continue
+    const previous = lines[index - 1]
+    runs.push({
+      id: line.id,
+      at: line.at,
+      cue: previous?.side === 'mine' ? plainText(previous.text).slice(0, 72) : '',
+      steps: mergedSteps(line.steps, cached),
+      live: false,
+      line: index,
+    })
+  }
+  const current = liveTurn(
+    lines,
+    runs,
+    live,
+    sending,
+    pending,
+    turn,
+    resumed,
+    // The reloaded page has not polled the agent list yet, so the socket run
+    // itself proves the turn is still running.
+    windowRunning || Boolean(resumed && !resumed.done),
+  )
+  if (!current) return runs
+
+  // The turn is finished once its assistant entry sits in the journal. Until
+  // then the journal only holds the tool rows of the running turn, and the
+  // live copy is the one that shows the whole turn.
+  const currentTurn =
+    current.anchor >= 0 ? runs.filter((run) => run.line > current.anchor) : []
+  const kept = runs.filter((run) => !currentTurn.includes(run))
+  kept.push({
+    // The turn id keeps the live copy apart from the journal copy, so a new
+    // turn reads as a new last run for the panel.
+    id: `live:${current.userEntryId || current.cue}`,
+    at: '',
+    cue: current.cue,
+    steps: current.steps,
+    live: true,
+    line: lines.length,
+  })
+  return kept
+}
+
+type LiveTurn = {
+  anchor: number
+  userEntryId: string
+  cue: string
+  steps: Step[]
+}
+
+/**
+ * The turn that is still running. A reader who reloads the page keeps that
+ * turn in the panel: the journal names the turn, the shared socket carries
+ * the rest of its process.
+ */
+function liveTurn(
+  lines: Line[],
+  runs: ProcessRun[],
+  live: Step[],
+  sending: boolean,
+  pending: string,
+  turn: { userEntryId: string; assistantEntryId: string },
+  resumed: ResumedRun | null,
+  windowRunning: boolean,
+): LiveTurn | null {
+  const journalSteps = (anchor: number) =>
+    anchor < 0 ? [] : runs.filter((run) => run.line > anchor).flatMap((run) => run.steps)
+
+  if (sending && live.length > 0) {
+    const named = indexOfLine(lines, turn.userEntryId)
+    const finished =
+      (turn.assistantEntryId.length > 0 &&
+        runs.some((run) => run.id === turn.assistantEntryId)) ||
+      (!windowRunning && named >= 0 && hasClosingReply(lines, named))
+    if (finished) return null
+    return {
+      anchor: indexOfLine(lines, turn.userEntryId),
+      userEntryId: turn.userEntryId,
+      cue: plainText(pending).slice(0, 72),
+      steps: live,
+    }
+  }
+
+  if (resumed) {
+    const named = resumed.userEntryId ? indexOfLine(lines, resumed.userEntryId) : -1
+    const open = lastTurnAnchor(lines, windowRunning)
+    if (resumed.done) {
+      // The turn is over. The journal carries it, so the panel shows the
+      // journal copy of that turn instead of a second one.
+      if (!resumed.assistantEntryId) return null
+      if (lines.some((line) => line.id === resumed.assistantEntryId)) return null
+      const anchor = named >= 0 ? named : open
+      if (anchor < 0) return null
+      if (!windowRunning && hasClosingReply(lines, anchor)) return null
+      const later = lines.slice(anchor + 1).some((line) => isTurnOpener(line))
+      if (later) return null
+      const steps = mergedSteps(journalSteps(anchor), resumed.steps)
+      if (steps.length === 0) return null
+      return {
+        anchor,
+        userEntryId: resumed.userEntryId || lines[anchor].id,
+        cue: plainText(lines[anchor].text).slice(0, 72),
+        steps,
+      }
+    }
+    const anchor = named >= 0 ? named : open
+    // While the window is still running, progress text beside tool calls writes
+    // intermediate `theirs` entries into the journal. Only treat a trailing reply
+    // as closing the turn once the window has actually stopped running.
+    if (!windowRunning && anchor >= 0 && hasClosingReply(lines, anchor)) return null
+    return {
+      anchor,
+      userEntryId: resumed.userEntryId || (anchor >= 0 ? lines[anchor].id : ''),
+      cue: anchor >= 0 ? plainText(lines[anchor].text).slice(0, 72) : '',
+      steps: mergedSteps(journalSteps(anchor), resumed.steps),
+    }
+  }
+
+  if (windowRunning) {
+    const anchor = lastTurnAnchor(lines, true)
+    if (anchor < 0) return null
+    return {
+      anchor,
+      userEntryId: lines[anchor].id,
+      cue: plainText(lines[anchor].text).slice(0, 72),
+      steps: journalSteps(anchor),
+    }
+  }
+  return null
+}
+
+function indexOfLine(lines: Line[], id: string) {
+  if (!id) return -1
+  return lines.findIndex((line) => line.id === id)
+}
+
+function isTurnOpener(line: Line) {
+  return line.side === 'mine' || (line.side === 'note' && Boolean(line.wakeLabel))
+}
+
+/**
+ * The last user or internal-wake line opening the current turn.
+ * When `allowProgressReply` is true (window is actively running), intermediate
+ * assistant progress bubbles do not close the turn.
+ */
+function lastTurnAnchor(lines: Line[], allowProgressReply: boolean) {
+  let anchor = -1
+  for (let index = 0; index < lines.length; index += 1) {
+    if (isTurnOpener(lines[index])) anchor = index
+  }
+  if (anchor < 0) return -1
+  if (!allowProgressReply && hasClosingReply(lines, anchor)) return -1
+  return anchor
+}
+
+function isActiveLiveStep(step: Step) {
+  return step.title === '正在思考'
+}
+
+/**
+ * Merge persisted journal steps with live socket steps while preserving true
+ * chronological order. Never yank all completed Thinking rows into a wall at
+ * the top: prepend only journal steps missing from `live` (e.g. older steps
+ * trimmed from replay), keep `live` in chronological order, and drop empty
+ * completed thinking placeholders.
+ */
+function mergedSteps(journal: Step[], live: Step[]) {
+  if (journal.length === 0) return live
+  if (live.length === 0) return journal
+  const cleanedLive = live.filter(
+    (step) =>
+      !(isThinkingTitle(step.title) && !isActiveLiveStep(step) && step.body.trim().length === 0),
+  )
+  if (cleanedLive.length === 0) return journal
+  const hasNonThinking = cleanedLive.some((step) => !isThinkingTitle(step.title))
+  if (!hasNonThinking) {
+    const active = cleanedLive.filter(isActiveLiveStep)
+    const done = cleanedLive.filter((step) => !isActiveLiveStep(step))
+    return [...done, ...journal, ...active]
+  }
+  const missingJournal = journal.filter((step) => findStep(cleanedLive, step) < 0)
+  return [...missingJournal, ...cleanedLive]
+}
+
+function hasClosingReply(lines: Line[], anchor: number) {
+  for (let index = anchor + 1; index < lines.length; index += 1) {
+    if (lines[index].side === 'theirs') return true
+  }
+  return false
+}
+
+const RunProcessBody = memo(function RunProcessBody({
+  runs,
+  liveUsage,
+}: {
+  runs: ProcessRun[]
+  liveUsage?: TokenUsage
+}) {
+  const [manualOpen, setManualOpen] = useState<ReadonlySet<string>>(() => new Set())
+  const [autoOpen, setAutoOpen] = useState('')
+  const [runWindow, setRunWindow] = useState(RUN_PAGE)
+  const runAnchor = useRef<{ height: number; top: number } | null>(null)
+  const last = runs[runs.length - 1]
+  const lastStep = last?.steps[last.steps.length - 1]
+  const newestStepId = lastStep?.id ?? ''
+  const openSignature = [...manualOpen, autoOpen].filter(Boolean).sort().join(',')
+  const watch = last
+    ? `${last.id}:${last.steps.length}:${newestStepId}:${lastStep?.summary ?? ''}:${lastStep?.liveOutput?.length ?? 0}`
+    : ''
+  const stick = useStickToBottom(watch || undefined)
+  const holdRow = useRef<{ top: number; row: HTMLElement } | null>(null)
+
+  // The newest activity opens by itself. The reader always sees the latest
+  // line of the window without reaching for it.
+  useEffect(() => {
+    setAutoOpen((current) => (current === newestStepId ? current : newestStepId))
+  }, [newestStepId])
+
+  // A new turn jumps to the end of the panel and holds the scroll there.
+  const lastRunId = last?.id ?? ''
+  const prevRunId = useRef(lastRunId)
+  useLayoutEffect(() => {
+    if (prevRunId.current === lastRunId) return
+    prevRunId.current = lastRunId
+    stick.toBottom()
+  }, [lastRunId, stick])
+
+  function toggle(step: Step, row: HTMLElement) {
+    // Opening a receipt grows the list. Let go of the tail and keep this row
+    // where the reader clicked it, instead of jumping the panel to the end.
+    holdRow.current = { top: row.getBoundingClientRect().top, row }
+    stick.pin(false)
+    const id = step.id
+    if (manualOpen.has(id) || autoOpen === id) {
+      setManualOpen((current) => {
+        if (!current.has(id)) return current
+        const next = new Set(current)
+        next.delete(id)
+        return next
+      })
+      if (autoOpen === id) setAutoOpen('')
+      return
+    }
+    setManualOpen((current) => {
+      const next = new Set(current)
+      next.add(id)
+      return next
+    })
+  }
+
+  const hiddenRuns = Math.max(0, runs.length - runWindow)
+  const shownRuns = hiddenRuns > 0 ? runs.slice(hiddenRuns) : runs
+
+  function revealRuns() {
+    const node = stick.ref.current
+    if (node) runAnchor.current = { height: node.scrollHeight, top: node.scrollTop }
+    stick.pin(false)
+    setRunWindow((count) => count + RUN_PAGE)
+  }
+
+  useLayoutEffect(() => {
+    const anchor = runAnchor.current
+    const node = stick.ref.current
+    if (!anchor || !node) return
+    runAnchor.current = null
+    node.scrollTop = node.scrollHeight - anchor.height + anchor.top
+  }, [runWindow])
+
+  useLayoutEffect(() => {
+    const node = stick.ref.current
+    const held = holdRow.current
+    if (!node || !held) return
+    holdRow.current = null
+    const delta = held.row.getBoundingClientRect().top - held.top
+    if (Math.abs(delta) > 1) node.scrollTop += delta
+  }, [openSignature])
+
+  return (
+    <div
+      ref={stick.ref}
+      onScroll={stick.onScroll}
+      onWheel={stick.markGesture}
+      onTouchMove={stick.markGesture}
+      onKeyDown={stick.onKeyScroll}
+      className="min-h-0 flex-1 overflow-y-auto px-2.5 py-2"
+      style={{ overflowAnchor: 'none' }}
+    >
+      {hiddenRuns > 0 && (
+        <button
+          type="button"
+          className="mx-1 mb-1 rounded-full px-2 py-1 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground"
+          onClick={revealRuns}
+        >
+          更早记录
+        </button>
+      )}
+      {runs.length === 0 ? (
+        <p className="px-2 py-4 text-xs leading-6 text-muted-foreground">
+          暂无执行记录。发送消息后，当前窗口每一轮的思考与工具调用都会展示在这里。
+        </p>
+      ) : (
+        shownRuns.map((run, runIndex) => (
+          <section
+            key={run.id}
+            className="process-run-section flex flex-col gap-1 border-b border-border/55 py-2.5 last:border-b-0"
+          >
+            <RunProcessHeading
+              run={run}
+              usage={runIndex === shownRuns.length - 1 ? liveUsage : undefined}
+            />
+            <div className="space-y-0.5">
+              {run.steps.map((step, stepIndex) => (
+                <ActivityRow
+                  key={step.id}
+                  step={step}
+                  isLast={stepIndex === run.steps.length - 1}
+                  spinning={run.live && stepIndex === run.steps.length - 1}
+                  open={
+                    (manualOpen.has(step.id) || autoOpen === step.id) &&
+                    (step.body.trim().length > 0 || (step.liveOutput?.trim().length ?? 0) > 0)
+                  }
+                  onToggle={(row) => toggle(step, row)}
+                />
+              ))}
+            </div>
+          </section>
+        ))
+      )}
+    </div>
+  )
+})
+
+function RunProcessHeading({ run, usage }: { run: ProcessRun; usage?: TokenUsage }) {
+  const usageText = formatUsageSummary(usage)
+  const stepCount = run.steps.length
+  return (
+    <div className="flex items-center gap-2 px-1 pb-1 text-[11px] text-muted-foreground">
+      <span className="shrink-0 font-mono font-medium text-foreground/75 tabular-nums">
+        {run.live ? '运行中' : executionStamp(run.at) || '回合'}
+      </span>
+      {run.cue ? (
+        <span className="min-w-0 flex-1 truncate text-muted-foreground/80">· {run.cue}</span>
+      ) : (
+        <span className="h-px flex-1 bg-border/75" />
+      )}
+      {stepCount > 0 || usageText ? (
+        <div className="ms-auto flex shrink-0 items-center gap-1.5 font-mono text-[10.5px] text-muted-foreground/75 tabular-nums">
+          {stepCount > 0 ? <span>{stepCount} 步</span> : null}
+          {usageText ? <span>{stepCount > 0 ? `· ${usageText}` : usageText}</span> : null}
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
+function executionStamp(iso: string) {
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return ''
+  const time = date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
+  const now = new Date()
+  if (sameDay(date, now)) return time
+  const yesterday = new Date(now)
+  yesterday.setDate(now.getDate() - 1)
+  if (sameDay(date, yesterday)) return `昨天 ${time}`
+  return `${date.getMonth() + 1}月${date.getDate()}日`
+}
+
+function translateSegment(segment: string) {
+  const trimmed = segment.trim()
+  const rules: Array<[RegExp, string]> = [
+    [/^(?:删除定时)\s*(.*)$/, 'schedule remove $1'],
+    [/^(?:列出定时)\s*(.*)$/, 'schedule list $1'],
+    [/^(?:已写入|写入)\s*(.*)$/, 'write $1'],
+    [/^(?:已读取|读取)\s*(.*)$/, 'read $1'],
+    [/^(?:已编辑|编辑|修改)\s*(.*)$/, 'edit $1'],
+    [/^(?:已执行|执行|终端)\s*(.*)$/, '$1'],
+    [/^(?:搜索)\s*(.*)$/, 'search $1'],
+    [/^(?:列出)\s*(.*)$/, 'list $1'],
+    [/^(?:定时)\s*(.*)$/, 'schedule $1'],
+    [/^(?:开分支)\s*(.*)$/, 'fork $1'],
+    [/^(?:移除)\s*(.*)$/, 'remove $1'],
+    [/^(?:通知)\s*(.*)$/, 'notify $1'],
+    [/^(?:增加)\s*(.*)$/, 'add $1'],
+    [/^(?:设置)\s*(.*)$/, 'set $1'],
+    [/^(?:送到)\s*(.*)$/, 'send $1'],
+    [/^(?:正在处理|处理了一步)\s*(.*)$/, '$1'],
+  ]
+  for (const [pattern, replacement] of rules) {
+    if (pattern.test(trimmed)) return trimmed.replace(pattern, replacement).replace(/\s+/g, ' ').trim()
+  }
+  return trimmed
+}
+
+function shellLines(step: Step) {
+  const raw = [step.title, step.summary].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim()
+  const parts = raw.split('→').map((part) => part.trim()).filter(Boolean)
+  const lines = (parts.length > 0 ? parts : ['']).map((part) => {
+    const command = translateSegment(part)
+    if (command && /[A-Za-z0-9]/.test(command)) return command
+    return step.failed ? 'failed' : ''
+  })
+  return lines.length > 0 ? lines : [step.failed ? 'failed' : '']
+}
+
+function shimmerDuration(label: string, command: string) {
+  const chars = label.trim().length + command.trim().length
+  const short = chars <= 12 ? 0.25 : 0
+  return Math.max(1, Math.min(2.3, 1.25 + chars * 0.008 - short))
+}
+
+const ActivityRow = memo(function ActivityRow({
+  step,
+  isLast,
+  spinning,
+  open,
+  onToggle,
+}: {
+  step: Step
+  isLast: boolean
+  spinning: boolean
+  open: boolean
+  onToggle: (row: HTMLElement) => void
+}) {
+  const thinking = isThinkingTitle(step.title)
+  const specialTone = step.tone === 'steer' || step.tone === 'warning'
+  const commands = useMemo(
+    () => (thinking ? [''] : specialTone ? [step.summary || step.title] : shellLines(step)),
+    [specialTone, step, thinking],
+  )
+  const displayBody = useMemo(
+    () => (step.liveOutput ? joinReceipt(step.body, step.liveOutput) : step.body),
+    [step.body, step.liveOutput],
+  )
+  const expandable = displayBody.trim().length > 0
+  return (
+    <div className="relative">
+      {!isLast ? (
+        <span
+          aria-hidden
+          className="pointer-events-none absolute top-6 bottom-0 left-[13.5px] w-px bg-border/60"
+        />
+      ) : null}
+      {commands.map((command, index) => (
+        <ActivityCommand
+          key={`${step.id}-${index}`}
+          command={command}
+          body={index === 0 ? displayBody : undefined}
+          thinking={thinking}
+          tone={step.tone}
+          failed={step.failed}
+          live={spinning && index === commands.length - 1}
+          open={open}
+          expandable={expandable}
+          onToggle={onToggle}
+        />
+      ))}
+      {open ? <ExecutionReceipt body={displayBody} failed={step.failed} /> : null}
+    </div>
+  )
+})
+
+function prefersReducedMotion(): boolean {
+  if (typeof window === 'undefined' || !window.matchMedia) return false
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches
+}
+
+function stepKindIcon(kind: StepKind) {
+  switch (kind) {
+    case 'think':
+      return Brain
+    case 'terminal':
+      return Terminal
+    case 'read':
+      return FileText
+    case 'write':
+      return FilePenLine
+    case 'edit':
+      return FileDiff
+    case 'search':
+      return Search
+    case 'web':
+    case 'browser':
+      return Globe
+    case 'schedule':
+      return AlarmClock
+    case 'memory':
+      return Sparkles
+    case 'agent':
+      return ArrowRight
+    case 'steer':
+      return CornerDownRight
+    case 'warning':
+      return AlertTriangle
+    default:
+      return Wrench
+  }
+}
+
+function ActivityCommand({
+  command,
+  body,
+  thinking,
+  tone,
+  failed,
+  live,
+  open,
+  expandable,
+  onToggle,
+}: {
+  command: string
+  body?: string
+  thinking: boolean
+  tone?: 'warning' | 'steer'
+  failed: boolean
+  live: boolean
+  open: boolean
+  expandable: boolean
+  onToggle: (row: HTMLElement) => void
+}) {
+  const parsed = useMemo(
+    () => parseActivityCommand(command, { thinking, tone, failed, body }),
+    [body, command, failed, thinking, tone],
+  )
+  const isAmberWarning = tone === 'warning' && !failed
+  const isSteerTone = tone === 'steer' && !failed
+  const activeLive = live && tone !== 'warning'
+  const Icon = activeLive ? Loader2 : stepKindIcon(parsed.kind)
+  const shimmer = activeLive && !prefersReducedMotion()
+  const detailText = parsed.detail
+  const duration = shimmerDuration(parsed.label, detailText)
+
+  return (
+    <button
+      type="button"
+      className={`group relative flex min-h-7 w-full items-center gap-2 rounded-lg ps-1 pe-1.5 py-1 text-left text-[12.5px] leading-5 transition-colors ${
+        open ? 'bg-muted/65' : 'hover:bg-muted/50'
+      } ${
+        failed
+          ? 'text-destructive'
+          : isAmberWarning
+            ? 'text-amber-700 dark:text-amber-300'
+            : activeLive
+              ? 'text-foreground'
+              : 'text-muted-foreground'
+      }`}
+      aria-expanded={expandable ? open : undefined}
+      onClick={(event) => onToggle(event.currentTarget)}
+    >
+      <span
+        className={`relative z-10 inline-flex size-5 shrink-0 items-center justify-center rounded-full border transition-colors ${
+          failed
+            ? 'border-destructive/40 bg-destructive/10 text-destructive'
+            : isAmberWarning
+              ? 'border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-400'
+              : isSteerTone
+                ? 'border-brand/40 bg-brand/10 text-brand-bright'
+                : activeLive
+                  ? 'border-status-running/40 bg-background text-status-running'
+                  : open
+                    ? 'border-border-accent bg-card text-foreground shadow-2xs'
+                    : 'border-border/75 bg-background text-muted-foreground/85 group-hover:border-border-accent group-hover:text-foreground'
+        }`}
+      >
+        <Icon size={11.5} strokeWidth={1.65} className={activeLive ? 'animate-spin' : ''} />
+      </span>
+
+      <span className="relative flex min-w-0 flex-1 items-center gap-1.5">
+        <span
+          className={`shrink-0 text-[12px] font-medium ${shimmer ? 'opacity-[0.72]' : ''} ${
+            failed
+              ? 'text-destructive'
+              : isAmberWarning
+                ? 'text-amber-600 dark:text-amber-400'
+                : isSteerTone
+                  ? 'text-brand-bright'
+                  : 'text-foreground/90'
+          }`}
+        >
+          {parsed.label}
+        </span>
+        {parsed.badge ? (
+          <span className="shrink-0 rounded bg-muted/85 px-1.5 py-px font-mono text-[10px] text-muted-foreground">
+            {parsed.badge}
+          </span>
+        ) : null}
+        {detailText ? (
+          <span
+            className={`min-w-0 flex-1 truncate ${
+              tone === 'warning' || tone === 'steer' || parsed.kind === 'think'
+                ? 'text-[11.5px]'
+                : 'font-mono text-[11.5px]'
+            } ${
+              failed
+                ? 'text-destructive/90'
+                : open || activeLive
+                  ? 'text-foreground/85'
+                  : 'text-muted-foreground group-hover:text-foreground/80'
+            } ${shimmer ? 'opacity-[0.72]' : ''}`}
+          >
+            {detailText}
+          </span>
+        ) : null}
+        {failed ? (
+          <span className="shrink-0 rounded bg-destructive/12 px-1.5 py-px text-[10px] font-medium text-destructive">
+            失败
+          </span>
+        ) : null}
+        {shimmer ? (
+          <span aria-hidden className="pointer-events-none absolute inset-0 flex items-center overflow-hidden">
+            <span
+              className="run-live-shimmer-track"
+              style={{ '--run-shimmer-duration': `${duration}s` } as CSSProperties}
+            >
+              <span className="shrink-0 text-[12px] font-medium">{parsed.label}</span>
+              {detailText ? (
+                <span className="min-w-0 truncate font-mono text-[11.5px]">{detailText}</span>
+              ) : null}
+            </span>
+          </span>
+        ) : null}
+      </span>
+
+      {expandable ? (
+        <ChevronRight
+          size={12}
+          strokeWidth={1.75}
+          className={`shrink-0 text-muted-foreground/60 transition-all duration-150 ${
+            open ? 'rotate-90 text-foreground/80' : 'opacity-0 group-hover:opacity-100'
+          }`}
+        />
+      ) : null}
+    </button>
+  )
+}
+
+const ROSTER_KEY = 'astmora-roster-open'
+const PROCESS_KEY = 'astmora-run-process'
+const WORKBENCH_TAB_KEY = 'astmora-workbench-tab'
+
+function readWorkbenchTab(): RightWorkbenchTab {
+  try {
+    const raw = localStorage.getItem(WORKBENCH_TAB_KEY)
+    if (
+      raw === 'assistant' ||
+      raw === 'changes' ||
+      raw === 'terminal' ||
+      raw === 'browser' ||
+      raw === 'files'
+    )
+      return raw
+    return 'process'
+  } catch {
+    return 'process'
+  }
+}
+
+function writeWorkbenchTab(tab: RightWorkbenchTab, setTab: (value: RightWorkbenchTab) => void) {
+  setTab(tab)
+  try {
+    localStorage.setItem(WORKBENCH_TAB_KEY, tab)
+  } catch {
+    // Tab state still persists for this session when storage is blocked.
+  }
+}
+
+function useIsDesktopXl() {
+  const [matches, setMatches] = useState(() =>
+    typeof window !== 'undefined' ? window.matchMedia('(min-width: 1280px)').matches : true,
+  )
+
+  useEffect(() => {
+    const media = window.matchMedia('(min-width: 1280px)')
+    const onChange = () => setMatches(media.matches)
+    onChange()
+    media.addEventListener('change', onChange)
+    return () => media.removeEventListener('change', onChange)
+  }, [])
+
+  return matches
+}
+
+
+function readProcessOpen() {
+  try {
+    if (localStorage.getItem(PROCESS_KEY) === 'closed') return false
+    if (window.matchMedia('(max-width: 767px)').matches) return false
+    return true
+  } catch {
+    return true
+  }
+}
+
+function writeProcessOpen(open: boolean, setOpen: (value: boolean) => void) {
+  setOpen(open)
+  try {
+    localStorage.setItem(PROCESS_KEY, open ? 'open' : 'closed')
+  } catch {
+    // The panel still toggles for this view when storage is blocked.
+  }
+}
+
+function readRosterOpen() {
+  try {
+    return localStorage.getItem(ROSTER_KEY) !== 'closed'
+  } catch {
+    return true
+  }
+}
+
+function writeRosterOpen(open: boolean, setOpen: (value: boolean) => void) {
+  setOpen(open)
+  try {
+    localStorage.setItem(ROSTER_KEY, open ? 'open' : 'closed')
+  } catch {
+    // The list still toggles for this view when storage is blocked.
+  }
+}
+
+type ComposerHandle = {
+  blur: () => void
+  insertContext: (text: string, incomingFiles?: File[]) => void
+  openEngineModal: () => void
+}
+
+type SlashPopupItem =
+  | {
+      kind: 'command'
+      key: string
+      cmd: string
+      argHint?: string
+      title: string
+      description: string
+      shortcut?: string
+      commandId: SlashCommandId
+    }
+  | {
+      kind: 'agent'
+      key: string
+      agent: Agent
+      title: string
+      description: string
+    }
+  | {
+      kind: 'device'
+      key: string
+      value: string
+      title: string
+      description: string
+    }
+  | {
+      kind: 'mode'
+      key: string
+      value: SecurityPermissionMode
+      title: string
+      description: string
+    }
+
+const Composer = forwardRef<
+  ComposerHandle,
+  {
+    name: string
+    ready: boolean
+    busy: boolean
+    queue: QueuedSend[]
+    pendingSteers?: string[]
+    agents?: Agent[]
+    onSlashCommand?: (id: SlashCommandId, arg: string) => void
+    model: string
+    defaultModel?: string
+    models: string[]
+    apiModels?: ApiModelMeta[]
+    apiProviders: ApiProviderGroup[]
+    apiRefreshing?: boolean
+    onRefreshApi?: () => void
+    onOpenSettings?: () => void
+    effort: string
+    securityMode: SecurityPermissionMode
+    onSecurityMode: (mode: SecurityPermissionMode) => void
+    agentDevice: string
+    clients: WorkClient[]
+    onRefreshPeers?: () => void
+    onOpenDevices?: () => void
+    acpDevice: string
+    acpAgent: string
+    acpMode: string
+    acpModel: string
+    localAcpAgents: AcpAgentOption[]
+    acpAgents: AcpAgentOption[]
+    acpProbing?: boolean
+    onRefreshAcp?: (provider: string, deviceId?: string) => void
+    lastAcpProvider?: string
+    acpDisabled?: boolean
+    onAcpAgent: (value: string, deviceId?: string) => void
+    onAcpMode: (value: string) => void
+    onAcpModel: (value: string) => void
+    onSend: (message: string) => void
+    onEnqueue: (message: string) => void
+    onSteer?: (message: string) => void
+    onSendNow: (message: string) => void
+    onSendQueued: (id: string) => void
+    onRemoveQueued: (id: string) => void
+    onStop: () => void
+    onModel: (value: string) => void
+    onEffort: (value: string) => void
+    onError?: (message: string) => void
+  }
+>(function Composer(
+  { name, ready, busy, queue, pendingSteers = [], agents = [], onSlashCommand, model, defaultModel, models, apiModels, apiProviders, apiRefreshing, onRefreshApi, onOpenSettings, effort, securityMode, onSecurityMode, agentDevice, clients, onRefreshPeers, onOpenDevices, acpDevice, acpAgent, acpMode, acpModel, localAcpAgents, acpAgents, acpProbing, onRefreshAcp, lastAcpProvider, acpDisabled, onAcpAgent, onAcpMode, onAcpModel, onSend, onEnqueue, onSteer, onSendNow, onSendQueued, onRemoveQueued, onStop, onModel, onEffort, onError },
+  ref,
+) {
+  const queryClient = useQueryClient()
+  const [draft, setDraft] = useState('')
+  const [files, setFiles] = useState<PendingAttachment[]>([])
+  const [uploading, setUploading] = useState(false)
+  const [choiceOpen, setChoiceOpen] = useState(false)
+  const [engineModalOpen, setEngineModalOpen] = useState(false)
+  const [modalEngineTab, setModalEngineTab] = useState<'api' | 'acp'>('api')
+  const [acpScope, setAcpScope] = useState<'local' | 'remote'>('local')
+  const [draftRemoteDevice, setDraftRemoteDevice] = useState('')
+  const [rescanningRemote, setRescanningRemote] = useState(false)
+  const [selectedApiProvider, setSelectedApiProvider] = useState('all')
+  const [selectedModelPrefix, setSelectedModelPrefix] = useState('all')
+  const [expandedPrefixGroups, setExpandedPrefixGroups] = useState<Record<string, boolean>>({})
+  const [modelSearch, setModelSearch] = useState('')
+  const [shooting, setShooting] = useState(false)
+  const [selecting, setSelecting] = useState(false)
+  const [slashIndex, setSlashIndex] = useState(0)
+  const [slashDismissed, setSlashDismissed] = useState(false)
+  const slashListRef = useRef<HTMLDivElement>(null)
+  const draftRef = useRef<HTMLTextAreaElement>(null)
+  const fileRef = useRef<HTMLInputElement>(null)
+  const filesRef = useRef(files)
+  const shotLock = useRef(false)
+  const delivering = useRef(false)
+  const alive = useRef(true)
+  const lastPasteAtRef = useRef(0)
+  const nativePasteLockRef = useRef(false)
+  filesRef.current = files
+
+  const isRemoteAcpDevice = (id: string) => Boolean(id && id !== 'local' && id !== 'server')
+  const localAcpTarget = agentDevice ? 'local' : ''
+  const acpPeerDevices = useMemo(() => {
+    const filtered = clients.filter((item) => {
+      if (!isRemotePeerClient(item)) return false
+      if (isRemoteAcpDevice(acpDevice) && item.id === acpDevice) return true
+      return item.online && peerClientHasAcp(item)
+    })
+    return [...filtered].sort((a, b) => {
+      if (agentDevice && a.id === agentDevice && b.id !== agentDevice) return -1
+      if (agentDevice && b.id === agentDevice && a.id !== agentDevice) return 1
+      if (a.online !== b.online) return a.online ? -1 : 1
+      const aCount = a.acpAgents.filter((x) => x.available).length
+      const bCount = b.acpAgents.filter((x) => x.available).length
+      if (aCount !== bCount) return bCount - aCount
+      return (a.name || a.id).localeCompare(b.name || b.id, 'zh')
+    })
+  }, [acpDevice, agentDevice, clients])
+  const hasRemotePeers = acpPeerDevices.length > 0 || isRemoteAcpDevice(acpDevice)
+  const onlineAcpPeers = useMemo(
+    () => acpPeerDevices.filter((item) => item.online && peerClientHasAcp(item)),
+    [acpPeerDevices],
+  )
+  const activeModalRemoteDevice =
+    acpScope === 'remote'
+      ? draftRemoteDevice || (isRemoteAcpDevice(acpDevice) ? acpDevice : '') || onlineAcpPeers[0]?.id || ''
+      : ''
+  const modalRemoteAgentsQuery = useQuery({
+    queryKey: ['device-acp-agents', activeModalRemoteDevice],
+    queryFn: () => listDeviceAcpAgents(activeModalRemoteDevice),
+    enabled: engineModalOpen && acpScope === 'remote' && Boolean(activeModalRemoteDevice),
+    staleTime: 15_000,
+  })
+  const modalAcpAgents = useMemo<AcpAgentOption[]>(() => {
+    if (acpScope === 'local') return localAcpAgents
+    if (!activeModalRemoteDevice) return []
+    const fetched = modalRemoteAgentsQuery.data ?? []
+    if (fetched.length > 0) return fetched
+    const peer = clients.find((c) => c.id === activeModalRemoteDevice)
+    if (!peer) return []
+    return peer.acpAgents.map((a) => ({
+      id: a.id,
+      name: a.name,
+      available: a.available,
+      modes: [],
+      models: [],
+      currentMode: '',
+      currentModel: '',
+    }))
+  }, [acpScope, activeModalRemoteDevice, clients, localAcpAgents, modalRemoteAgentsQuery.data])
+
+  const openEnginePicker = useCallback(() => {
+    setModelSearch('')
+    setSelectedModelPrefix('all')
+    setExpandedPrefixGroups({})
+    setModalEngineTab(acpAgent && !acpDisabled ? 'acp' : 'api')
+    const hasLocal = localAcpAgents.some((item) => item.available)
+    if (isRemoteAcpDevice(acpDevice)) {
+      setAcpScope('remote')
+      setDraftRemoteDevice(acpDevice)
+    } else if (acpDevice === 'local' || hasLocal || onlineAcpPeers.length === 0) {
+      setAcpScope('local')
+      setDraftRemoteDevice(onlineAcpPeers[0]?.id ?? '')
+    } else {
+      setAcpScope('remote')
+      setDraftRemoteDevice(onlineAcpPeers[0].id)
+    }
+    const owner = apiProviders.find((group) => group.models.includes(model))
+    setSelectedApiProvider(owner?.id ?? (apiProviders.length === 1 ? apiProviders[0].id : 'all'))
+    setEngineModalOpen(true)
+  }, [acpAgent, acpDevice, acpDisabled, apiProviders, localAcpAgents, model, onlineAcpPeers])
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      blur: () => draftRef.current?.blur(),
+      insertContext: (text: string, incomingFiles?: File[]) => {
+        if (incomingFiles && incomingFiles.length > 0) {
+          addFiles(incomingFiles)
+        }
+        const trimmed = text.trim()
+        if (trimmed) {
+          setDraft((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${trimmed}` : trimmed))
+        }
+        requestAnimationFrame(() => draftRef.current?.focus())
+      },
+      openEngineModal: openEnginePicker,
+    }),
+    [openEnginePicker],
+  )
+
+  const slashPopupItems = useMemo<SlashPopupItem[]>(() => {
+    if (!onSlashCommand || !draft.startsWith('/') || draft.startsWith('//') || draft.includes('\n')) {
+      return []
+    }
+    const argMode = getSlashArgMode(draft)
+    if (argMode.kind === 'agent') {
+      const needle = argMode.query
+      const resolveName = (item: Agent) => {
+        const peerName = item.deviceId
+          ? (clients.find((c) => c.id === item.deviceId)?.name ?? '')
+          : ''
+        return displayName(item, peerName)
+      }
+      return sortAgents(agents)
+        .filter((item) => {
+          if (!needle) return true
+          return [resolveName(item), item.id, item.roleName, subtitle(item)]
+            .join(' ')
+            .toLowerCase()
+            .includes(needle)
+        })
+        .slice(0, 10)
+        .map((item) => ({
+          kind: 'agent',
+          key: `agent:${item.id}`,
+          agent: item,
+          title: resolveName(item),
+          description: subtitle(item) || item.id,
+        }))
+    }
+    if (argMode.kind === 'device') {
+      const needle = argMode.query
+      const entries: SlashPopupItem[] = [
+        {
+          kind: 'device',
+          key: 'device:server',
+          value: 'server',
+          title: 'Server（本机服务端）',
+          description: '切回在服务端本机执行工具与命令',
+        },
+        ...clients.map((client) => ({
+          kind: 'device' as const,
+          key: `device:${client.id}`,
+          value: client.id,
+          title: client.name || client.id,
+          description: `${client.os || client.kind || 'device'} · ${client.id}`,
+        })),
+      ]
+      return entries.filter((entry) =>
+        !needle
+          ? true
+          : `${entry.title} ${entry.description}`.toLowerCase().includes(needle),
+      )
+    }
+    if (argMode.kind === 'mode') {
+      const needle = argMode.query
+      const modes: SlashPopupItem[] = [
+        {
+          kind: 'mode',
+          key: 'mode:read_only',
+          value: 'read_only',
+          title: 'read_only（只读）',
+          description: '禁止写入文件与执行破坏性命令',
+        },
+        {
+          kind: 'mode',
+          key: 'mode:workspace_write',
+          value: 'workspace_write',
+          title: 'workspace_write（工作区写入）',
+          description: '允许在工作区读写文件，高危命令需审批',
+        },
+        {
+          kind: 'mode',
+          key: 'mode:danger_full_access',
+          value: 'danger_full_access',
+          title: 'danger_full_access（完全权限）',
+          description: '跳过常规审批，直接执行所有操作',
+        },
+      ]
+      return modes.filter((entry) =>
+        !needle
+          ? true
+          : `${entry.title} ${entry.description}`.toLowerCase().includes(needle),
+      )
+    }
+    return matchSlashCommands(draft).map((spec) => ({
+      kind: 'command',
+      key: `cmd:${spec.id}`,
+      cmd: spec.cmd,
+      argHint: spec.argHint,
+      title: spec.title,
+      description: spec.description,
+      shortcut: spec.shortcut,
+      commandId: spec.id,
+    }))
+  }, [agents, clients, draft, onSlashCommand])
+
+  const slashPopupOpen = ready && !uploading && !slashDismissed && slashPopupItems.length > 0
+
+  useEffect(() => {
+    setSlashIndex(0)
+    setSlashDismissed(false)
+  }, [draft])
+
+  useEffect(() => {
+    if (!slashPopupOpen) return
+    const activeEl = slashListRef.current?.querySelector<HTMLElement>('[data-slash-active="true"]')
+    activeEl?.scrollIntoView({ block: 'nearest' })
+  }, [slashIndex, slashPopupOpen])
+
+  function runSlashPopupItem(item: SlashPopupItem) {
+    if (!onSlashCommand) return
+    setDraft('')
+    setSlashDismissed(false)
+    onError?.('')
+    if (item.kind === 'command') {
+      onSlashCommand(item.commandId, '')
+    } else if (item.kind === 'agent') {
+      onSlashCommand('agents', item.agent.id)
+    } else if (item.kind === 'device') {
+      onSlashCommand('device', item.value)
+    } else if (item.kind === 'mode') {
+      onSlashCommand('mode', item.value)
+    }
+    requestAnimationFrame(() => draftRef.current?.focus())
+  }
+
+  function autocompleteSlashItem(item: SlashPopupItem) {
+    if (item.kind === 'command') {
+      setDraft(item.argHint ? `${item.cmd} ` : item.cmd)
+    } else if (item.kind === 'agent') {
+      setDraft(`/agent ${item.agent.id}`)
+    } else if (item.kind === 'device') {
+      setDraft(`/device ${item.value}`)
+    } else if (item.kind === 'mode') {
+      setDraft(`/mode ${item.value}`)
+    }
+    requestAnimationFrame(() => draftRef.current?.focus())
+  }
+
+  useEffect(() => {
+    alive.current = true
+    return () => {
+      alive.current = false
+      for (const item of filesRef.current) {
+        if (item.preview) URL.revokeObjectURL(item.preview)
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      const target = event.target
+      if (target instanceof HTMLElement && target.closest('[role="listbox"], [role="dialog"]')) return
+      if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'l') return
+      event.preventDefault()
+      draftRef.current?.focus()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
+
+  const takeScreenshotRef = useRef<() => void>(() => {})
+
+  useEffect(() => {
+    if (!isTauriDesktop() || typeof window === 'undefined') return
+    const listen = (
+      window as Window & {
+        __TAURI__?: {
+          event?: {
+            listen?: (event: string, cb: () => void) => Promise<() => void>
+          }
+        }
+      }
+    ).__TAURI__?.event?.listen
+    if (typeof listen !== 'function') return
+    let cancelled = false
+    let unlisten: (() => void) | null = null
+    void listen('desktop://screenshot-requested', () => {
+      takeScreenshotRef.current()
+    })
+      .then((fn) => {
+        if (cancelled) fn()
+        else unlisten = fn
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+      unlisten?.()
+    }
+  }, [])
+
+  function takeScreenshot() {
+    if (shotLock.current || selecting || shooting) return
+    if (!ready || uploading) return
+    onError?.('')
+    if (usesDesktopShellScreenshot()) {
+      void captureFromShell()
+      return
+    }
+    setSelecting(true)
+  }
+  takeScreenshotRef.current = takeScreenshot
+
+  async function captureFromShell() {
+    if (shotLock.current) return
+    shotLock.current = true
+    setShooting(true)
+    onError?.('')
+    try {
+      const file = await captureShellRegion()
+      if (!alive.current || !file) return
+      addFiles([file])
+    } catch (caught) {
+      if (!alive.current) return
+      if (caught instanceof Error && caught.message === SHELL_SCREENSHOT_UNAVAILABLE) {
+        setSelecting(true)
+        return
+      }
+      onError?.(caught instanceof Error && caught.message ? caught.message : '没有截到画面')
+    } finally {
+      shotLock.current = false
+      if (alive.current) setShooting(false)
+    }
+  }
+
+  async function tryPasteNativeDesktopImage() {
+    if (!isTauriDesktop() || !ready || uploading || nativePasteLockRef.current) return
+    nativePasteLockRef.current = true
+    try {
+      const file = await readDesktopClipboardImage()
+      if (!alive.current || !file) return
+      addFiles([file])
+    } catch (caught) {
+      if (!alive.current) return
+      onError?.(caught instanceof Error && caught.message ? caught.message : '粘贴图片失败')
+    } finally {
+      nativePasteLockRef.current = false
+    }
+  }
+
+  function cancelScreenshot() {
+    if (shotLock.current) return
+    setSelecting(false)
+  }
+
+  async function confirmScreenshot(crop: ScreenshotCrop | null) {
+    if (shotLock.current) return
+    shotLock.current = true
+    setSelecting(false)
+    setShooting(true)
+    onError?.('')
+    try {
+      await nextFrame()
+      await nextFrame()
+      if (!alive.current) return
+      const file = await captureViewport(crop)
+      if (!alive.current) return
+      addFiles([file])
+    } catch (caught) {
+      onError?.(caught instanceof Error && caught.message ? caught.message : '没有截到画面')
+    } finally {
+      shotLock.current = false
+      setShooting(false)
+    }
+  }
+
+  function addFiles(list: FileList | File[]) {
+    const incoming = Array.from(list)
+    if (incoming.length === 0) return
+    const accepted: PendingAttachment[] = []
+    let rejected = ''
+    for (const file of incoming) {
+      const reason = attachmentLimitMessage(file)
+      if (reason) {
+        rejected = reason
+        continue
+      }
+      accepted.push({
+        id: randomUuid(),
+        file,
+        preview: file.type.startsWith('image/') ? URL.createObjectURL(file) : '',
+      })
+    }
+    if (accepted.length > 0) setFiles((current) => [...current, ...accepted])
+    onError?.(rejected)
+  }
+
+  function removeFile(id: string) {
+    setFiles((current) => {
+      const found = current.find((item) => item.id === id)
+      if (found?.preview) URL.revokeObjectURL(found.preview)
+      return current.filter((item) => item.id !== id)
+    })
+  }
+
+  const canSteer = Boolean(onSteer) && !(acpAgent && !acpDisabled)
+
+  async function deliver(mode: 'send' | 'queue' | 'steer' | 'now', overrideMessage?: string) {
+    const message = (overrideMessage ?? draft).trim()
+    if (delivering.current || !ready || uploading || (!message && files.length === 0)) return
+    delivering.current = true
+    setUploading(true)
+    onError?.('')
+    try {
+      const uploaded = []
+      for (const item of files) uploaded.push(await uploadChatFile(item.file))
+      const text = composeAttachmentMessage(message, uploaded)
+      if (!text) return
+      for (const item of files) {
+        if (item.preview) URL.revokeObjectURL(item.preview)
+      }
+      setDraft('')
+      setFiles([])
+      setChoiceOpen(false)
+      if (mode === 'steer') {
+        if (onSteer) onSteer(text)
+        else onEnqueue(text)
+      } else if (mode === 'now') onSendNow(text)
+      else if (mode === 'queue') onEnqueue(text)
+      else onSend(text)
+    } catch (caught) {
+      onError?.(caught instanceof Error ? caught.message : '附件没有传上去')
+    } finally {
+      delivering.current = false
+      setUploading(false)
+    }
+  }
+
+  function send() {
+    if (!ready || uploading || (!draft.trim() && files.length === 0)) return
+    if (files.length === 0 && onSlashCommand) {
+      const parsed = parseSlashInput(draft)
+      if (parsed.kind === 'command') {
+        setDraft('')
+        onError?.('')
+        onSlashCommand(parsed.spec.id, parsed.arg)
+        return
+      }
+      if (parsed.kind === 'unknown') {
+        onError?.(
+          `未识别的命令 ${parsed.rawCmd}，输入 /help 查看全部命令，或以 // 开头发送普通文本`,
+        )
+        return
+      }
+      if (parsed.kind === 'escaped') {
+        if (busy) {
+          setChoiceOpen(true)
+          return
+        }
+        void deliver('send', parsed.text)
+        return
+      }
+    }
+    if (busy) {
+      setChoiceOpen(true)
+      return
+    }
+    void deliver('send')
+  }
+
+  const hasDraft = Boolean(draft.trim() || files.length)
+  const canPressSend = ready && !uploading && hasDraft
+
+  return (
+    <form
+      className="shrink-0 px-4 pt-1 pb-[max(0.75rem,env(safe-area-inset-bottom))]"
+      onSubmit={(event) => {
+        event.preventDefault()
+        send()
+      }}
+    >
+      <div className="mx-auto w-full max-w-[1440px]">
+        {pendingSteers.length > 0 && (
+          <ul className="mb-2 flex flex-col gap-1.5">
+            {pendingSteers.map((steerText, index) => (
+              <li
+                key={`${index}-${steerText.slice(0, 24)}`}
+                className="flex items-center gap-2 rounded-xl border border-brand/30 bg-brand/10 px-3 py-1.5 text-xs"
+              >
+                <CornerDownRight
+                  size={13}
+                  strokeWidth={1.75}
+                  className="shrink-0 text-brand-bright"
+                />
+                <span className="shrink-0 font-medium text-brand-bright">
+                  插队纠偏 · 待下轮注入
+                </span>
+                <p className="min-w-0 flex-1 truncate text-foreground" title={steerText}>
+                  {queueLabel(steerText)}
+                </p>
+              </li>
+            ))}
+          </ul>
+        )}
+        {queue.length > 0 && (
+          <ul className="mb-2 flex flex-col gap-1.5">
+            {queue.map((item) => (
+              <li
+                key={item.id}
+                className="flex items-center gap-2 rounded-xl border border-border bg-muted px-3 py-2"
+              >
+                <p className="min-w-0 flex-1 truncate text-sm" title={item.text}>
+                  {queueLabel(item.text)}
+                </p>
+                <button
+                  type="button"
+                  className="shrink-0 text-xs text-muted-foreground hover:text-foreground"
+                  onClick={() => onSendQueued(item.id)}
+                >
+                  立即发送
+                </button>
+                <button
+                  type="button"
+                  aria-label="移除这条排队消息"
+                  className="inline-flex size-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground"
+                  onClick={() => onRemoveQueued(item.id)}
+                >
+                  <Trash2 size={14} strokeWidth={1.5} />
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+        <div
+          className="composer-shell relative rounded-xl border border-border-accent bg-card px-3.5 pt-3 pb-2 transition-colors focus-within:border-muted-foreground/45"
+          onPaste={(event) => {
+            lastPasteAtRef.current = Date.now()
+            if (!ready || uploading) return
+            try {
+              const pasted = pastedFiles(event.clipboardData)
+              if (pasted.length > 0) {
+                event.preventDefault()
+                addFiles(pasted)
+                return
+              }
+              const plain = event.clipboardData?.getData('text/plain') ?? ''
+              if (!plain && isTauriDesktop()) {
+                void tryPasteNativeDesktopImage()
+              }
+            } catch (caught) {
+              onError?.(caught instanceof Error && caught.message ? caught.message : '粘贴图片失败')
+            }
+          }}
+        >
+        {slashPopupOpen && (
+          <div
+            role="listbox"
+            aria-label="斜杠快捷命令"
+            className="absolute inset-x-0 bottom-full z-30 mb-1.5 overflow-hidden rounded-xl border border-border-accent bg-popover text-popover-foreground shadow-xl shadow-black/35"
+          >
+            <div className="flex items-center justify-between border-b border-border/70 px-3 py-1.5 text-[11px] text-muted-foreground">
+              <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+                <Terminal size={11.5} strokeWidth={1.7} />
+                <span>快捷命令</span>
+              </span>
+              <span className="hidden sm:inline">↑↓ 选择 · Tab 补全 · Enter 执行 · Esc 关闭</span>
+            </div>
+            <div ref={slashListRef} className="max-h-60 space-y-0.5 overflow-y-auto p-1">
+              {slashPopupItems.map((item, idx) => {
+                const active = idx === slashIndex
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    role="option"
+                    aria-selected={active}
+                    data-slash-active={active ? 'true' : undefined}
+                    onMouseEnter={() => setSlashIndex(idx)}
+                    onMouseDown={(event) => {
+                      event.preventDefault()
+                      runSlashPopupItem(item)
+                    }}
+                    className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left transition-colors ${
+                      active ? 'bg-muted text-foreground' : 'text-foreground/90 hover:bg-muted/60'
+                    }`}
+                  >
+                    {item.kind === 'agent' ? (
+                      <>
+                        <Face name={item.title} seed={item.agent.id} className="size-6 shrink-0 text-[10px]" />
+                        <span className="min-w-0 flex-1">
+                          <span className="flex items-center gap-1.5">
+                            <span className="truncate text-xs font-medium">{item.title}</span>
+                            <span className="font-mono text-[10.5px] text-muted-foreground">
+                              {item.agent.id}
+                            </span>
+                          </span>
+                          <span className="block truncate text-[11px] text-muted-foreground">
+                            {item.description}
+                          </span>
+                        </span>
+                      </>
+                    ) : item.kind === 'command' ? (
+                      <>
+                        <span className="min-w-28 shrink-0 font-mono text-xs font-medium text-foreground">
+                          {item.cmd}
+                          {item.argHint ? (
+                            <span className="ms-1 font-normal text-[10.5px] text-muted-foreground">
+                              {item.argHint}
+                            </span>
+                          ) : null}
+                        </span>
+                        <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
+                          <span className="me-1.5 text-foreground/90">{item.title}</span>
+                          <span className="hidden sm:inline">· {item.description}</span>
+                        </span>
+                        {item.shortcut ? (
+                          <kbd className="shrink-0 rounded border border-border-accent bg-background px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                            {item.shortcut}
+                          </kbd>
+                        ) : null}
+                      </>
+                    ) : (
+                      <>
+                        <span className="min-w-36 shrink-0 font-mono text-xs font-medium text-foreground">
+                          {item.title}
+                        </span>
+                        <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
+                          {item.description}
+                        </span>
+                      </>
+                    )}
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+        )}
+        {files.length > 0 && (
+          <div className="mb-2 flex gap-2 overflow-x-auto">
+            {files.map((item) => (
+              <div
+                key={item.id}
+                className="relative flex h-16 w-16 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-muted"
+              >
+                {item.preview ? (
+                  <img src={item.preview} alt={item.file.name} className="h-full w-full object-cover" />
+                ) : (
+                  <span className="line-clamp-3 px-1 text-center text-[10px] leading-3 break-all text-muted-foreground">
+                    {item.file.name}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  aria-label={`移除 ${item.file.name}`}
+                  disabled={uploading}
+                  className="absolute end-0.5 top-0.5 inline-flex size-4 items-center justify-center rounded-full bg-foreground/70 text-background"
+                  onClick={() => removeFile(item.id)}
+                >
+                  <X size={10} />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+        <div>
+          <textarea
+            ref={draftRef}
+            rows={2}
+            value={draft}
+            disabled={!ready || uploading}
+            placeholder={ready ? `给${name}发消息，或输入 / 使用快捷命令` : '先选一个人'}
+            className="max-h-40 min-h-11 w-full resize-none bg-transparent text-[15px] leading-6 outline-none placeholder:text-muted-foreground"
+            onChange={(event) => setDraft(event.target.value)}
+            onKeyDown={(event) => {
+              if (
+                (event.ctrlKey || event.metaKey) &&
+                !event.altKey &&
+                event.key.toLowerCase() === 'v' &&
+                isTauriDesktop() &&
+                ready &&
+                !uploading
+              ) {
+                const pressedAt = Date.now()
+                window.setTimeout(() => {
+                  if (!alive.current || lastPasteAtRef.current >= pressedAt) return
+                  void tryPasteNativeDesktopImage()
+                }, 50)
+              }
+              if (slashPopupOpen && !event.nativeEvent.isComposing) {
+                if (event.key === 'ArrowDown' || (event.ctrlKey && event.key.toLowerCase() === 'n')) {
+                  event.preventDefault()
+                  setSlashIndex((idx) => (idx + 1) % slashPopupItems.length)
+                  return
+                }
+                if (event.key === 'ArrowUp' || (event.ctrlKey && event.key.toLowerCase() === 'p')) {
+                  event.preventDefault()
+                  setSlashIndex((idx) => (idx - 1 + slashPopupItems.length) % slashPopupItems.length)
+                  return
+                }
+                if (event.key === 'Escape') {
+                  event.preventDefault()
+                  setSlashDismissed(true)
+                  return
+                }
+                if (event.key === 'Tab') {
+                  event.preventDefault()
+                  const picked = slashPopupItems[slashIndex]
+                  if (picked) autocompleteSlashItem(picked)
+                  return
+                }
+                if (event.key === 'Enter' && !event.shiftKey) {
+                  event.preventDefault()
+                  const picked = slashPopupItems[slashIndex]
+                  if (picked) runSlashPopupItem(picked)
+                  return
+                }
+              }
+              if (
+                !isTouchComposer &&
+                event.key === 'Enter' &&
+                !event.shiftKey &&
+                !event.nativeEvent.isComposing
+              ) {
+                event.preventDefault()
+                void send()
+              }
+            }}
+          />
+        </div>
+        <div className="flex flex-wrap items-center gap-0.5 pt-1">
+          <input
+            ref={fileRef}
+            type="file"
+            multiple
+            className="hidden"
+            onChange={(event) => {
+              if (event.target.files) addFiles(event.target.files)
+              event.target.value = ''
+            }}
+          />
+          <button
+            type="button"
+            aria-label="添加附件"
+            disabled={!ready || uploading}
+            className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-40"
+            onClick={() => fileRef.current?.click()}
+          >
+            <Paperclip size={15} strokeWidth={1.5} />
+          </button>
+          <button
+            type="button"
+            aria-label="截图"
+            disabled={!ready || uploading || shooting || selecting}
+            className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-40"
+            onClick={takeScreenshot}
+          >
+            {shooting ? <Loader2 size={15} strokeWidth={1.5} className="animate-spin" /> : <Scan size={15} strokeWidth={1.5} />}
+          </button>
+          <button
+            type="button"
+            aria-label="选择模型与引擎"
+            title={(() => {
+              if (!(acpAgent && !acpDisabled)) return '选择模型与引擎'
+              const effectiveBrain = isRemoteAcpDevice(acpDevice) ? acpDevice : ''
+              const effectiveHands = agentDevice || ''
+              const computeName = effectiveBrain
+                ? clients.find((c) => c.id === effectiveBrain)?.name || effectiveBrain
+                : '本机'
+              const handsName = effectiveHands
+                ? clients.find((c) => c.id === effectiveHands)?.name || effectiveHands
+                : '本机'
+              if (effectiveBrain !== effectiveHands) {
+                return `ACP 跨机算力共享：${computeName} 推理 → ${handsName} 执行`
+              }
+              return effectiveBrain ? `ACP 算力共享 · ${computeName}` : '选择模型与引擎'
+            })()}
+            disabled={!ready || busy}
+            onClick={openEnginePicker}
+            className={`inline-flex h-7 max-w-64 items-center gap-1.5 rounded-md border px-2 text-xs transition-colors disabled:opacity-40 ${
+              acpAgent && !acpDisabled
+                ? 'border-brand/35 bg-brand/10 text-brand-bright hover:bg-brand/15'
+                : 'border-transparent text-muted-foreground hover:bg-muted hover:text-foreground'
+            }`}
+          >
+            {acpAgent && !acpDisabled && (isRemoteAcpDevice(acpDevice) || Boolean(agentDevice)) ? (
+              <Globe size={12.5} strokeWidth={1.6} className="shrink-0" />
+            ) : (
+              <Zap size={13} strokeWidth={1.5} className="shrink-0" />
+            )}
+            <span className="truncate font-normal">
+              {acpAgent && !acpDisabled
+                ? (() => {
+                    const summary = acpActiveModelSummary(acpModel, acpAgent, acpAgents, Boolean(acpProbing))
+                    const effectiveBrain = isRemoteAcpDevice(acpDevice) ? acpDevice : ''
+                    const effectiveHands = agentDevice || ''
+                    const computeName = effectiveBrain
+                      ? clients.find((c) => c.id === effectiveBrain)?.name || effectiveBrain
+                      : '本机'
+                    const handsName = effectiveHands
+                      ? clients.find((c) => c.id === effectiveHands)?.name || effectiveHands
+                      : '本机'
+                    if (effectiveBrain !== effectiveHands) {
+                      return `${summary} · ${computeName} → ${handsName}`
+                    }
+                    if (!effectiveBrain) return summary
+                    return `${summary} · ${computeName}`
+                  })()
+                : model || '默认模型'}
+            </span>
+            <ChevronDown size={12} strokeWidth={1.6} className="shrink-0 opacity-70" />
+          </button>
+          {!(acpAgent && !acpDisabled) ? (
+            <>
+              <MenuSelect
+                label="思考程度"
+                icon={<Brain size={14} strokeWidth={1.5} className="shrink-0" />}
+                value={effort}
+                display={effortLabel(effort)}
+                disabled={!ready || busy}
+                options={[
+                  ['low', '低'],
+                  ['high', '高'],
+                  ['max', '最深'],
+                ]}
+                onChange={onEffort}
+              />
+              <MenuSelect
+                label="权限模式"
+                icon={<ShieldCheck size={14} strokeWidth={1.5} className="shrink-0" />}
+                tone={securityMode === 'danger_full_access' ? 'brand' : 'plain'}
+                emphasized={securityMode === 'danger_full_access'}
+                value={securityMode}
+                display={securityModeLabel(securityMode)}
+                disabled={!ready || busy}
+                options={[
+                  ['read_only', '只读'],
+                  ['workspace_write', '工作区写入'],
+                  ['danger_full_access', '完全权限'],
+                ]}
+                onChange={(value) => onSecurityMode(value as SecurityPermissionMode)}
+              />
+            </>
+          ) : (() => {
+            const acpModes = acpPermissionOptions(acpAgent, acpAgents)
+            const effectiveAcpMode = acpMode || acpDefaultModeValue(acpAgent, acpAgents)
+            const activeLabel =
+              acpModes.find(([id]) => id === effectiveAcpMode)?.[1] ?? effectiveAcpMode
+            return (
+              <MenuSelect
+                label="权限模式"
+                icon={<ShieldCheck size={14} strokeWidth={1.5} className="shrink-0" />}
+                tone="brand"
+                emphasized={effectiveAcpMode === 'full-access' || effectiveAcpMode === 'bypassPermissions'}
+                value={effectiveAcpMode}
+                display={activeLabel}
+                disabled={!ready || busy}
+                options={acpModes}
+                onChange={onAcpMode}
+              />
+            )
+          })()}
+          <div className="ms-auto">
+            {busy && !hasDraft ? (
+              <button
+                type="button"
+                aria-label="暂停"
+                className="inline-flex size-7 items-center justify-center rounded-full text-foreground hover:bg-muted"
+                onClick={onStop}
+              >
+                <CircleStop size={17} strokeWidth={1.5} />
+              </button>
+            ) : (
+              <button
+                type="submit"
+                aria-label={uploading ? '正在上传' : '发送'}
+                disabled={!canPressSend}
+                className={`inline-flex size-7 items-center justify-center rounded-full transition-opacity ${
+                  canPressSend
+                    ? 'bg-foreground text-background hover:opacity-90'
+                    : 'bg-muted text-muted-foreground opacity-40'
+                }`}
+              >
+                {uploading ? <Loader2 size={15} strokeWidth={1.75} className="animate-spin" /> : <ArrowUp size={15} strokeWidth={2} />}
+              </button>
+            )}
+          </div>
+        </div>
+        </div>
+      </div>
+      {selecting && (
+        <ScreenshotSelectLayer onCancel={cancelScreenshot} onCapture={(crop) => void confirmScreenshot(crop)} />
+      )}
+      <Dialog
+        open={choiceOpen}
+        onOpenChange={(open) => {
+          if (!uploading || open) setChoiceOpen(open)
+        }}
+      >
+        <DialogContent
+          className="max-w-sm"
+          onOpenAutoFocus={(event) => event.preventDefault()}
+        >
+          <DialogHeader>
+            <DialogTitle>这条消息怎么发</DialogTitle>
+            <DialogDescription>
+              {canSteer
+                ? '窗口正在回复。推荐「插队纠偏」不打断当前进度，在下一轮工具边界直接注入；也可排队或打断重发。'
+                : '窗口正在回复。可以立即发送，或先排在输入框上方。'}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter className="flex-wrap gap-2">
+            <button
+              type="button"
+              className="inline-flex h-8 min-w-18 items-center justify-center rounded-lg border border-border-accent px-3 text-xs font-normal text-foreground transition-colors hover:bg-muted disabled:opacity-40"
+              disabled={uploading}
+              onClick={() => void deliver('queue')}
+            >
+              加入队列
+            </button>
+            {canSteer ? (
+              <>
+                <button
+                  type="button"
+                  className="inline-flex h-8 min-w-18 items-center justify-center rounded-lg border border-border-accent px-3 text-xs font-normal text-foreground transition-colors hover:bg-muted disabled:opacity-40"
+                  disabled={uploading}
+                  onClick={() => void deliver('now')}
+                >
+                  打断重发
+                </button>
+                <button
+                  type="button"
+                  className="inline-flex h-8 min-w-18 items-center justify-center rounded-lg bg-foreground px-3 text-xs font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-40"
+                  disabled={uploading}
+                  onClick={() => void deliver('steer')}
+                >
+                  插队纠偏
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="inline-flex h-8 min-w-18 items-center justify-center rounded-lg bg-foreground px-3 text-xs font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-40"
+                disabled={uploading}
+                onClick={() => void deliver('now')}
+              >
+                立即发送
+              </button>
+            )}
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      <Dialog
+        open={engineModalOpen}
+        onOpenChange={(open) => {
+          setEngineModalOpen(open)
+          if (!open) setModelSearch('')
+        }}
+      >
+        <DialogContent
+          className="sm:max-w-lg"
+          onOpenAutoFocus={(event) => event.preventDefault()}
+        >
+          <DialogHeader>
+            <DialogTitle>模型与引擎</DialogTitle>
+            <DialogDescription>
+              按当前窗口选择 API 或 ACP 引擎及对应模型。
+            </DialogDescription>
+          </DialogHeader>
+          {(() => {
+            const hasLocalAcp = localAcpAgents.some((item) => item.available)
+            const hasAcp =
+              !acpDisabled &&
+              (hasLocalAcp ||
+                onlineAcpPeers.length > 0 ||
+                hasRemotePeers ||
+                Boolean(acpAgent))
+            const isAcp = !acpDisabled && (Boolean(acpAgent) || modalEngineTab === 'acp')
+            const modalMatchesLiveHost =
+              (acpScope === 'local' && !isRemoteAcpDevice(acpDevice)) ||
+              (acpScope === 'remote' && Boolean(activeModalRemoteDevice) && acpDevice === activeModalRemoteDevice)
+            const activeProviderInModal = modalMatchesLiveHost ? acpAgent : ''
+            const acpProviders = acpProviderOptions(activeProviderInModal, modalAcpAgents)
+            const rawAcpModels = acpModelOptions(
+              modalMatchesLiveHost ? acpModel : '',
+              activeProviderInModal,
+              modalAcpAgents,
+            )
+            const acpDefaultRow = rawAcpModels.find(([id]) => id === 'default') ?? null
+            const acpNamedRows = rawAcpModels.filter(([id]) => id !== 'default')
+            const allAcpPrefixGroups = groupModelsByPrefix(
+              acpNamedRows,
+              ([id]) => id,
+              ([, label]) => label,
+            )
+            const activeAcpPrefix =
+              selectedModelPrefix !== 'all' &&
+              allAcpPrefixGroups.some((g) => g.key === selectedModelPrefix)
+                ? selectedModelPrefix
+                : 'all'
+            const needle = modelSearch.trim().toLowerCase()
+            const scopedAcpGroups =
+              activeAcpPrefix === 'all'
+                ? allAcpPrefixGroups
+                : allAcpPrefixGroups.filter((g) => g.key === activeAcpPrefix)
+            const filteredAcpGroups = needle
+              ? scopedAcpGroups
+                  .map((g) => ({
+                    ...g,
+                    entries: g.entries.filter(
+                      (e) =>
+                        e.id.toLowerCase().includes(needle) ||
+                        e.fullLabel.toLowerCase().includes(needle) ||
+                        g.label.toLowerCase().includes(needle),
+                    ),
+                  }))
+                  .filter((g) => g.entries.length > 0)
+              : scopedAcpGroups
+            const acpMatchedCount = filteredAcpGroups.reduce((acc, g) => acc + g.entries.length, 0)
+            const activeAcpModelId = acpModel || 'default'
+            const defaultExpandedAcpKey =
+              allAcpPrefixGroups.find((g) => g.entries.some((e) => e.id === activeAcpModelId))?.key ??
+              allAcpPrefixGroups[0]?.key ??
+              ''
+            const collapseAcpByDefault =
+              !needle && activeAcpPrefix === 'all' && allAcpPrefixGroups.length > 1 && acpNamedRows.length > 18
+
+            const activeApiGroup =
+              selectedApiProvider !== 'all'
+                ? apiProviders.find((group) => group.id === selectedApiProvider) ?? null
+                : null
+            const scopedApiModels = activeApiGroup ? activeApiGroup.models : models
+            const allApiPrefixGroups = groupModelsByPrefix(scopedApiModels, (item) => item)
+            const activeApiPrefix =
+              selectedModelPrefix !== 'all' &&
+              allApiPrefixGroups.some((g) => g.key === selectedModelPrefix)
+                ? selectedModelPrefix
+                : 'all'
+            const scopedApiPrefixGroups =
+              activeApiPrefix === 'all'
+                ? allApiPrefixGroups
+                : allApiPrefixGroups.filter((g) => g.key === activeApiPrefix)
+            const filteredApiGroups = needle
+              ? scopedApiPrefixGroups
+                  .map((g) => ({
+                    ...g,
+                    entries: g.entries.filter(
+                      (e) =>
+                        e.id.toLowerCase().includes(needle) ||
+                        g.label.toLowerCase().includes(needle),
+                    ),
+                  }))
+                  .filter((g) => g.entries.length > 0)
+              : scopedApiPrefixGroups
+            const apiMatchedCount = filteredApiGroups.reduce((acc, g) => acc + g.entries.length, 0)
+            const defaultExpandedApiKey =
+              allApiPrefixGroups.find((g) => g.entries.some((e) => e.id === model))?.key ??
+              allApiPrefixGroups[0]?.key ??
+              ''
+            const collapseApiByDefault =
+              !needle && activeApiPrefix === 'all' && allApiPrefixGroups.length > 1 && scopedApiModels.length > 18
+
+            const isGroupExpanded = (scope: 'api' | 'acp', key: string, defaultKey: string, collapseDefault: boolean) => {
+              if (needle || (scope === 'api' ? activeApiPrefix : activeAcpPrefix) !== 'all') return true
+              const mapKey = `${scope}:${key}`
+              if (mapKey in expandedPrefixGroups) return expandedPrefixGroups[mapKey]
+              return collapseDefault ? key === defaultKey : true
+            }
+            const toggleGroupExpanded = (scope: 'api' | 'acp', key: string, current: boolean) => {
+              const mapKey = `${scope}:${key}`
+              setExpandedPrefixGroups((prev) => ({ ...prev, [mapKey]: !current }))
+            }
+            const resetPrefixFilter = () => {
+              setModelSearch('')
+              setSelectedModelPrefix('all')
+              setExpandedPrefixGroups({})
+            }
+
+            return (
+              <div className="min-w-0 space-y-4">
+                {hasAcp ? (
+                  <div className="space-y-1.5">
+                    <div className="text-xs font-medium text-muted-foreground">引擎类型</div>
+                    <div className="grid grid-cols-2 gap-1.5 rounded-lg bg-muted/60 p-1">
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => {
+                          setModalEngineTab('api')
+                          if (acpAgent) {
+                            resetPrefixFilter()
+                            onAcpAgent('api')
+                          }
+                        }}
+                        className={`inline-flex h-8 items-center justify-center gap-1.5 rounded-md text-xs font-medium transition-colors disabled:opacity-40 ${
+                          !isAcp
+                            ? 'bg-background text-foreground shadow-xs'
+                            : 'text-muted-foreground hover:text-foreground'
+                        }`}
+                      >
+                        <Zap size={13} strokeWidth={1.6} />
+                        API
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => {
+                          setModalEngineTab('acp')
+                          if (!acpAgent) {
+                            resetPrefixFilter()
+                            const preferredLocal =
+                              (lastAcpProvider &&
+                                localAcpAgents.find((item) => item.id === lastAcpProvider && item.available)?.id) ||
+                              localAcpAgents.find((item) => item.available)?.id ||
+                              ''
+                            if (preferredLocal) {
+                              setAcpScope('local')
+                              onAcpAgent(preferredLocal, localAcpTarget)
+                              return
+                            }
+                            const firstPeer = onlineAcpPeers[0]
+                            const firstPeerProvider =
+                              (lastAcpProvider &&
+                                firstPeer?.acpAgents.find((a) => a.id === lastAcpProvider && a.available)?.id) ||
+                              firstPeer?.acpAgents.find((a) => a.available)?.id ||
+                              ''
+                            if (firstPeer && firstPeerProvider) {
+                              setAcpScope('remote')
+                              setDraftRemoteDevice(firstPeer.id)
+                              onAcpAgent(firstPeerProvider, firstPeer.id)
+                            } else if (hasRemotePeers) {
+                              setAcpScope('remote')
+                            }
+                          }
+                        }}
+                        className={`inline-flex h-8 items-center justify-center gap-1.5 rounded-md text-xs font-medium transition-colors disabled:opacity-40 ${
+                          isAcp
+                            ? 'bg-brand/15 text-brand-bright shadow-xs ring-1 ring-brand/30'
+                            : 'text-muted-foreground hover:text-foreground'
+                        }`}
+                      >
+                        <SquareTerminal size={13} strokeWidth={1.6} />
+                        ACP
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+
+                {isAcp ? (
+                  <>
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between text-xs font-medium text-muted-foreground">
+                        <span>算力节点</span>
+                        <span className="text-[11px] font-normal opacity-80">已接入设备算力共享</span>
+                      </div>
+                      <div className="grid grid-cols-2 gap-1.5 rounded-lg bg-muted/60 p-1">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => {
+                            setAcpScope('local')
+                            resetPrefixFilter()
+                            if (isRemoteAcpDevice(acpDevice)) {
+                              const preferredLocal =
+                                (acpAgent &&
+                                  localAcpAgents.find((item) => item.id === acpAgent && item.available)?.id) ||
+                                (lastAcpProvider &&
+                                  localAcpAgents.find((item) => item.id === lastAcpProvider && item.available)?.id) ||
+                                localAcpAgents.find((item) => item.available)?.id ||
+                                ''
+                              if (preferredLocal) {
+                                onAcpAgent(preferredLocal, localAcpTarget)
+                              }
+                            }
+                          }}
+                          className={`inline-flex h-8 items-center justify-center gap-1.5 rounded-md text-xs font-medium transition-colors disabled:opacity-40 ${
+                            acpScope === 'local'
+                              ? 'bg-background text-foreground shadow-xs'
+                              : 'text-muted-foreground hover:text-foreground'
+                          }`}
+                        >
+                          <Laptop size={13} strokeWidth={1.6} />
+                          <span className="truncate">Local · 本机</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => {
+                            setAcpScope('remote')
+                            resetPrefixFilter()
+                            const targetPeer =
+                              (acpDevice && acpPeerDevices.find((p) => p.id === acpDevice)) ||
+                              onlineAcpPeers[0] ||
+                              null
+                            if (targetPeer) {
+                              setDraftRemoteDevice(targetPeer.id)
+                              if (acpDevice !== targetPeer.id) {
+                                const nextProvider =
+                                  (acpAgent &&
+                                    targetPeer.acpAgents.find((a) => a.id === acpAgent && a.available)?.id) ||
+                                  (lastAcpProvider &&
+                                    targetPeer.acpAgents.find((a) => a.id === lastAcpProvider && a.available)?.id) ||
+                                  targetPeer.acpAgents.find((a) => a.available)?.id ||
+                                  ''
+                                if (nextProvider) {
+                                  onAcpAgent(nextProvider, targetPeer.id)
+                                }
+                              }
+                            }
+                          }}
+                          className={`inline-flex h-8 items-center justify-center gap-1.5 rounded-md text-xs font-medium transition-colors disabled:opacity-40 ${
+                            acpScope === 'remote'
+                              ? 'bg-brand/15 text-brand-bright shadow-xs ring-1 ring-brand/30'
+                              : 'text-muted-foreground hover:text-foreground'
+                          }`}
+                        >
+                          <Globe size={13} strokeWidth={1.6} />
+                          <span>已接入设备</span>
+                          {onlineAcpPeers.length > 0 && (
+                            <span className="rounded bg-background/70 px-1 font-mono text-[10px] tabular-nums opacity-85">
+                              {onlineAcpPeers.length}
+                            </span>
+                          )}
+                        </button>
+                      </div>
+                    </div>
+
+                    {(() => {
+                      const modalBrain = acpScope === 'remote' ? activeModalRemoteDevice : ''
+                      const effectiveHands = agentDevice || ''
+                      if (!modalBrain && !effectiveHands) return null
+                      if (modalBrain === effectiveHands) return null
+                      const computeLabel = modalBrain
+                        ? clients.find((c) => c.id === modalBrain)?.name || modalBrain
+                        : '本机'
+                      const handsLabel = effectiveHands
+                        ? clients.find((c) => c.id === effectiveHands)?.name || effectiveHands
+                        : '本机'
+                      return (
+                        <div className="rounded-lg border border-brand/30 bg-brand/8 px-3 py-2 text-[11px] leading-relaxed text-brand-bright">
+                          跨机算力共享已启用：ACP 在「{computeLabel}」推理，文件与终端工具自动通过 MCP 路由到「{handsLabel}」执行。
+                        </div>
+                      )
+                    })()}
+
+                    {acpScope === 'remote' ? (
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between text-xs font-medium text-muted-foreground">
+                          <span>远程设备（含可用 ACP）</span>
+                          <button
+                            type="button"
+                            disabled={busy || rescanningRemote}
+                            onClick={() => {
+                              setRescanningRemote(true)
+                              onRefreshPeers?.()
+                              const target = activeModalRemoteDevice
+                              if (target) {
+                                void listDeviceAcpAgents(target, true)
+                                  .then((fresh) => {
+                                    queryClient.setQueryData(['device-acp-agents', target], fresh)
+                                  })
+                                  .finally(() => setRescanningRemote(false))
+                              } else {
+                                window.setTimeout(() => setRescanningRemote(false), 350)
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-normal text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-40"
+                          >
+                            <RefreshCw
+                              size={10.5}
+                              strokeWidth={1.7}
+                              className={rescanningRemote ? 'animate-spin' : ''}
+                            />
+                            <span>刷新设备</span>
+                          </button>
+                        </div>
+                        {acpPeerDevices.length > 0 ? (
+                          <div className="max-h-36 space-y-1 overflow-y-auto rounded-lg border border-border-accent p-1">
+                            {acpPeerDevices.map((peer) => {
+                              const selectedPeer = peer.id === activeModalRemoteDevice
+                              const availNames = peer.acpAgents
+                                .filter((a) => a.available)
+                                .map((a) => a.name || a.id)
+                              const isAgentBound = Boolean(agentDevice && peer.id === agentDevice)
+                              return (
+                                <button
+                                  key={peer.id}
+                                  type="button"
+                                  disabled={busy || (!peer.online && !selectedPeer)}
+                                  onClick={() => {
+                                    setDraftRemoteDevice(peer.id)
+                                    resetPrefixFilter()
+                                    if (!peer.online) return
+                                    const nextProvider =
+                                      (acpAgent &&
+                                        peer.acpAgents.find((a) => a.id === acpAgent && a.available)?.id) ||
+                                      (lastAcpProvider &&
+                                        peer.acpAgents.find((a) => a.id === lastAcpProvider && a.available)?.id) ||
+                                      peer.acpAgents.find((a) => a.available)?.id ||
+                                      ''
+                                    if (nextProvider) {
+                                      onAcpAgent(nextProvider, peer.id)
+                                    }
+                                  }}
+                                  className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors disabled:opacity-45 ${
+                                    selectedPeer
+                                      ? 'bg-brand/15 font-medium text-brand-bright'
+                                      : 'text-foreground hover:bg-muted/70'
+                                  }`}
+                                >
+                                  <div className="flex min-w-0 flex-1 items-center gap-2">
+                                    <span
+                                      className={`size-1.5 shrink-0 rounded-full ${
+                                        peer.online ? 'bg-emerald-500' : 'bg-muted-foreground/45'
+                                      }`}
+                                    />
+                                    <span className="truncate">{peer.name || peer.id}</span>
+                                    {peer.os ? (
+                                      <span className="shrink-0 rounded bg-muted px-1 py-0.5 text-[10px] font-normal text-muted-foreground">
+                                        {peer.os}
+                                      </span>
+                                    ) : null}
+                                    {isAgentBound ? (
+                                      <span className="shrink-0 rounded bg-brand/15 px-1 py-0.5 text-[10px] font-normal text-brand-bright">
+                                        绑定设备
+                                      </span>
+                                    ) : null}
+                                    {!peer.online ? (
+                                      <span className="shrink-0 text-[10px] font-normal text-muted-foreground">
+                                        离线
+                                      </span>
+                                    ) : null}
+                                  </div>
+                                  <div className="flex shrink-0 items-center gap-1.5">
+                                    {availNames.length > 0 && (
+                                      <span className="max-w-36 truncate text-[11px] font-normal text-muted-foreground">
+                                        {availNames.join(' · ')}
+                                      </span>
+                                    )}
+                                    {selectedPeer && (
+                                      <Check size={13} strokeWidth={2} className="shrink-0 text-brand-bright" />
+                                    )}
+                                  </div>
+                                </button>
+                              )
+                            })}
+                          </div>
+                        ) : (
+                          <div className="flex items-center justify-between gap-2 rounded-lg border border-dashed border-border-accent px-3 py-2.5 text-xs text-muted-foreground">
+                            <span>
+                              暂无其他在线接入设备的可用 ACP；在另一台电脑切换「接入模式」连入本主机后即可远程调用。
+                            </span>
+                            {onOpenDevices ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEngineModalOpen(false)
+                                  onOpenDevices()
+                                }}
+                                className="shrink-0 rounded-md border border-border bg-background px-2 py-1 text-[11px] text-foreground hover:bg-muted"
+                              >
+                                去设备管理
+                              </button>
+                            ) : null}
+                          </div>
+                        )}
+                      </div>
+                    ) : null}
+
+                    <div className="space-y-1.5">
+                      <div className="text-xs font-medium text-muted-foreground">ACP 提供商</div>
+                      {acpProviders.length > 0 ? (
+                        <div className="flex flex-wrap gap-1.5">
+                          {acpProviders.map(([id, label]) => {
+                            const active = modalMatchesLiveHost && id === acpAgent
+                            return (
+                              <button
+                                key={id}
+                                type="button"
+                                disabled={busy || (acpScope === 'remote' && !activeModalRemoteDevice)}
+                                onClick={() => {
+                                  if (!active) {
+                                    resetPrefixFilter()
+                                    onAcpAgent(id, acpScope === 'remote' ? activeModalRemoteDevice : localAcpTarget)
+                                  }
+                                }}
+                                className={`inline-flex h-7 items-center gap-1 rounded-md border px-2.5 text-xs transition-colors disabled:opacity-40 ${
+                                  active
+                                    ? 'border-brand/45 bg-brand/15 font-medium text-brand-bright'
+                                    : 'border-border-accent bg-transparent text-muted-foreground hover:bg-muted hover:text-foreground'
+                                }`}
+                              >
+                                {label}
+                              </button>
+                            )
+                          })}
+                        </div>
+                      ) : (
+                        <div className="rounded-lg border border-dashed border-border-accent px-3 py-2 text-xs text-muted-foreground">
+                          {acpScope === 'local'
+                            ? '本机暂未检测到可用 ACP，可切换到 Remote 共享其他设备算力。'
+                            : '请先选择上方一台在线且含 ACP 的设备。'}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="min-w-0 space-y-1.5">
+                      <div className="flex items-center justify-between text-xs font-medium text-muted-foreground">
+                        <span>模型</span>
+                        {acpProbing ? (
+                          <span className="inline-flex items-center gap-1 text-[11px] font-normal">
+                            <Loader2 size={11} className="animate-spin" />
+                            正在探测模型列表…
+                          </span>
+                        ) : onRefreshAcp && activeProviderInModal ? (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              onRefreshAcp(
+                                activeProviderInModal,
+                                acpScope === 'remote' ? activeModalRemoteDevice : '',
+                              )
+                            }
+                            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-normal text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-40"
+                          >
+                            <RefreshCw size={10.5} strokeWidth={1.7} />
+                            <span>重新探测</span>
+                          </button>
+                        ) : null}
+                      </div>
+                      {rawAcpModels.length > 6 ? (
+                        <div className="relative">
+                          <Search
+                            size={13}
+                            className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-muted-foreground"
+                          />
+                          <Input
+                            value={modelSearch}
+                            onChange={(e) => setModelSearch(e.target.value)}
+                            placeholder="搜索模型…"
+                            className="h-8 pl-8 text-xs"
+                          />
+                        </div>
+                      ) : null}
+                      {allAcpPrefixGroups.length > 1 ? (
+                        <div className="flex max-h-24 flex-wrap items-center gap-1 overflow-y-auto">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => setSelectedModelPrefix('all')}
+                            className={`inline-flex h-6 shrink-0 items-center gap-1 rounded-md border px-2 text-[11px] transition-colors disabled:opacity-40 ${
+                              activeAcpPrefix === 'all'
+                                ? 'border-brand/45 bg-brand/15 font-medium text-brand-bright'
+                                : 'border-border-accent bg-transparent text-muted-foreground hover:bg-muted/60 hover:text-foreground'
+                            }`}
+                          >
+                            <span>全部</span>
+                            <span className="font-mono text-[10px] opacity-70 tabular-nums">
+                              {acpNamedRows.length}
+                            </span>
+                          </button>
+                          {allAcpPrefixGroups.map((group) => {
+                            const active = activeAcpPrefix === group.key
+                            return (
+                              <button
+                                key={group.key}
+                                type="button"
+                                disabled={busy}
+                                onClick={() => setSelectedModelPrefix(group.key)}
+                                className={`inline-flex h-6 shrink-0 items-center gap-1 rounded-md border px-2 text-[11px] transition-colors disabled:opacity-40 ${
+                                  active
+                                    ? 'border-brand/45 bg-brand/15 font-medium text-brand-bright'
+                                    : 'border-border-accent bg-transparent text-muted-foreground hover:bg-muted/60 hover:text-foreground'
+                                }`}
+                              >
+                                <span>{group.label}</span>
+                                <span className="font-mono text-[10px] opacity-70 tabular-nums">
+                                  {group.entries.length}
+                                </span>
+                              </button>
+                            )
+                          })}
+                        </div>
+                      ) : null}
+                      <div className="max-h-60 space-y-0.5 overflow-x-hidden overflow-y-auto rounded-lg border border-border-accent p-1">
+                        {acpDefaultRow && (!needle || acpDefaultRow[1].toLowerCase().includes(needle)) ? (
+                          <button
+                            key={acpDefaultRow[0]}
+                            type="button"
+                            disabled={busy}
+                            onClick={() => {
+                              onAcpModel(acpDefaultRow[0])
+                              setEngineModalOpen(false)
+                            }}
+                            className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors disabled:opacity-40 ${
+                              activeAcpModelId === 'default'
+                                ? 'bg-brand/12 font-medium text-brand-bright'
+                                : 'text-foreground hover:bg-muted'
+                            }`}
+                          >
+                            <span className="min-w-0 flex-1 truncate">{acpDefaultRow[1]}</span>
+                            {activeAcpModelId === 'default' ? (
+                              <Check size={13} strokeWidth={2} className="shrink-0" />
+                            ) : null}
+                          </button>
+                        ) : null}
+                        {filteredAcpGroups.map((group) => {
+                          const showHeader = allAcpPrefixGroups.length > 1
+                          const expanded = showHeader
+                            ? isGroupExpanded('acp', group.key, defaultExpandedAcpKey, collapseAcpByDefault)
+                            : true
+                          const hasSelected = group.entries.some((e) => e.id === activeAcpModelId)
+                          return (
+                            <div key={group.key} className="space-y-0.5">
+                              {showHeader ? (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => toggleGroupExpanded('acp', group.key, expanded)}
+                                  className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
+                                >
+                                  <span className="inline-flex min-w-0 items-center gap-1">
+                                    {expanded ? (
+                                      <ChevronDown size={11} className="shrink-0 opacity-75" />
+                                    ) : (
+                                      <ChevronRight size={11} className="shrink-0 opacity-75" />
+                                    )}
+                                    <span className="truncate">{group.label}</span>
+                                    {hasSelected && !expanded ? (
+                                      <span className="size-1.5 shrink-0 rounded-full bg-brand-bright" />
+                                    ) : null}
+                                  </span>
+                                  <span className="shrink-0 rounded bg-muted px-1.5 py-0.2 font-mono text-[10px] text-muted-foreground tabular-nums">
+                                    {group.entries.length}
+                                  </span>
+                                </button>
+                              ) : null}
+                              {expanded
+                                ? group.entries.map((entry) => {
+                                    const active = activeAcpModelId === entry.id
+                                    return (
+                                      <button
+                                        key={entry.id}
+                                        type="button"
+                                        title={entry.fullLabel}
+                                        disabled={busy}
+                                        onClick={() => {
+                                          onAcpModel(entry.id)
+                                          setEngineModalOpen(false)
+                                        }}
+                                        className={`flex w-full items-center justify-between gap-2 rounded-md py-1.5 text-left text-xs transition-colors disabled:opacity-40 ${
+                                          showHeader ? 'ps-5 pe-2.5' : 'px-2.5'
+                                        } ${
+                                          active
+                                            ? 'bg-brand/12 font-medium text-brand-bright'
+                                            : 'text-foreground hover:bg-muted'
+                                        }`}
+                                      >
+                                        <span className="min-w-0 flex-1 truncate">{entry.displayLabel}</span>
+                                        {active ? <Check size={13} strokeWidth={2} className="shrink-0" /> : null}
+                                      </button>
+                                    )
+                                  })
+                                : null}
+                            </div>
+                          )
+                        })}
+                        {acpMatchedCount === 0 && (!acpDefaultRow || Boolean(needle)) ? (
+                          <div className="px-2.5 py-3 text-center text-xs text-muted-foreground">
+                            没有匹配的模型
+                          </div>
+                        ) : null}
+                      </div>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    {apiProviders.length > 0 ? (
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between text-xs font-medium text-muted-foreground">
+                          <span>API 渠道</span>
+                          {onRefreshApi ? (
+                            <button
+                              type="button"
+                              disabled={busy || apiRefreshing}
+                              onClick={onRefreshApi}
+                              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-normal text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-40"
+                            >
+                              <RefreshCw
+                                size={10.5}
+                                strokeWidth={1.7}
+                                className={apiRefreshing ? 'animate-spin' : ''}
+                              />
+                              <span>{apiRefreshing ? '扫描中…' : '扫描模型'}</span>
+                            </button>
+                          ) : null}
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {apiProviders.length > 1 ? (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => {
+                                resetPrefixFilter()
+                                setSelectedApiProvider('all')
+                              }}
+                              className={`inline-flex h-7 items-center gap-1 rounded-md border px-2.5 text-xs transition-colors disabled:opacity-40 ${
+                                selectedApiProvider === 'all' || !activeApiGroup
+                                  ? 'border-foreground/30 bg-muted font-medium text-foreground'
+                                  : 'border-border-accent bg-transparent text-muted-foreground hover:bg-muted/60 hover:text-foreground'
+                              }`}
+                            >
+                              全部
+                            </button>
+                          ) : null}
+                          {apiProviders.map((group) => {
+                            const active = activeApiGroup?.id === group.id
+                            return (
+                              <button
+                                key={group.id}
+                                type="button"
+                                disabled={busy}
+                                onClick={() => {
+                                  resetPrefixFilter()
+                                  setSelectedApiProvider(group.id)
+                                }}
+                                className={`inline-flex h-7 items-center gap-1 rounded-md border px-2.5 text-xs transition-colors disabled:opacity-40 ${
+                                  active
+                                    ? 'border-foreground/30 bg-muted font-medium text-foreground'
+                                    : 'border-border-accent bg-transparent text-muted-foreground hover:bg-muted/60 hover:text-foreground'
+                                }`}
+                              >
+                                {group.name}
+                              </button>
+                            )
+                          })}
+                        </div>
+                      </div>
+                    ) : null}
+
+                    <div className="min-w-0 space-y-1.5">
+                      <div className="flex items-center justify-between text-xs font-medium text-muted-foreground">
+                        <span>模型</span>
+                        {apiProviders.length === 0 && onRefreshApi ? (
+                          <button
+                            type="button"
+                            disabled={busy || apiRefreshing}
+                            onClick={onRefreshApi}
+                            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-normal text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-40"
+                          >
+                            <RefreshCw
+                              size={10.5}
+                              strokeWidth={1.7}
+                              className={apiRefreshing ? 'animate-spin' : ''}
+                            />
+                            <span>{apiRefreshing ? '扫描中…' : '刷新'}</span>
+                          </button>
+                        ) : null}
+                      </div>
+                      {scopedApiModels.length > 6 ? (
+                        <div className="relative">
+                          <Search
+                            size={13}
+                            className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-muted-foreground"
+                          />
+                          <Input
+                            value={modelSearch}
+                            onChange={(e) => setModelSearch(e.target.value)}
+                            placeholder="搜索模型…"
+                            className="h-8 pl-8 text-xs"
+                          />
+                        </div>
+                      ) : null}
+                      {allApiPrefixGroups.length > 1 ? (
+                        <div className="flex max-h-24 flex-wrap items-center gap-1 overflow-y-auto">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => setSelectedModelPrefix('all')}
+                            className={`inline-flex h-6 shrink-0 items-center gap-1 rounded-md border px-2 text-[11px] transition-colors disabled:opacity-40 ${
+                              activeApiPrefix === 'all'
+                                ? 'border-foreground/30 bg-muted font-medium text-foreground'
+                                : 'border-border-accent bg-transparent text-muted-foreground hover:bg-muted/60 hover:text-foreground'
+                            }`}
+                          >
+                            <span>全部</span>
+                            <span className="font-mono text-[10px] opacity-70 tabular-nums">
+                              {scopedApiModels.length}
+                            </span>
+                          </button>
+                          {allApiPrefixGroups.map((group) => {
+                            const active = activeApiPrefix === group.key
+                            return (
+                              <button
+                                key={group.key}
+                                type="button"
+                                disabled={busy}
+                                onClick={() => setSelectedModelPrefix(group.key)}
+                                className={`inline-flex h-6 shrink-0 items-center gap-1 rounded-md border px-2 text-[11px] transition-colors disabled:opacity-40 ${
+                                  active
+                                    ? 'border-foreground/30 bg-muted font-medium text-foreground'
+                                    : 'border-border-accent bg-transparent text-muted-foreground hover:bg-muted/60 hover:text-foreground'
+                                }`}
+                              >
+                                <span>{group.label}</span>
+                                <span className="font-mono text-[10px] opacity-70 tabular-nums">
+                                  {group.entries.length}
+                                </span>
+                              </button>
+                            )
+                          })}
+                        </div>
+                      ) : null}
+                      <div className="max-h-60 space-y-0.5 overflow-x-hidden overflow-y-auto rounded-lg border border-border-accent p-1">
+                        {filteredApiGroups.map((group) => {
+                          const showHeader = allApiPrefixGroups.length > 1
+                          const expanded = showHeader
+                            ? isGroupExpanded('api', group.key, defaultExpandedApiKey, collapseApiByDefault)
+                            : true
+                          const hasSelected = group.entries.some((e) => e.id === model)
+                          return (
+                            <div key={group.key} className="space-y-0.5">
+                              {showHeader ? (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => toggleGroupExpanded('api', group.key, expanded)}
+                                  className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
+                                >
+                                  <span className="inline-flex min-w-0 items-center gap-1">
+                                    {expanded ? (
+                                      <ChevronDown size={11} className="shrink-0 opacity-75" />
+                                    ) : (
+                                      <ChevronRight size={11} className="shrink-0 opacity-75" />
+                                    )}
+                                    <span className="truncate">{group.label}</span>
+                                    {hasSelected && !expanded ? (
+                                      <span className="size-1.5 shrink-0 rounded-full bg-foreground" />
+                                    ) : null}
+                                  </span>
+                                  <span className="shrink-0 rounded bg-muted px-1.5 py-0.2 font-mono text-[10px] text-muted-foreground tabular-nums">
+                                    {group.entries.length}
+                                  </span>
+                                </button>
+                              ) : null}
+                              {expanded
+                                ? group.entries.map((entry) => {
+                                    const item = entry.id
+                                    const active = item === model
+                                    const meta = apiModels?.find((m) => m.id === item)
+                                    const ctxLabel =
+                                      meta && meta.contextTokens > 0
+                                        ? meta.contextTokens >= 1_000_000
+                                          ? `${(meta.contextTokens / 1_000_000).toFixed(meta.contextTokens % 1_000_000 === 0 ? 0 : 1)}M`
+                                          : `${Math.round(meta.contextTokens / 1000)}k`
+                                        : ''
+                                    const protoLabel = formatProtocolLabel(meta?.protocol)
+                                    return (
+                                      <button
+                                        key={item}
+                                        type="button"
+                                        title={item}
+                                        disabled={busy}
+                                        onClick={() => {
+                                          onModel(item)
+                                          setEngineModalOpen(false)
+                                        }}
+                                        className={`flex w-full items-center justify-between gap-2 rounded-md py-1.5 text-left text-xs transition-colors disabled:opacity-40 ${
+                                          showHeader ? 'ps-5 pe-2.5' : 'px-2.5'
+                                        } ${
+                                          active
+                                            ? 'bg-muted font-medium text-foreground'
+                                            : 'text-foreground hover:bg-muted/70'
+                                        }`}
+                                      >
+                                        <span className="min-w-0 flex-1 truncate">
+                                          {entry.displayLabel}
+                                          {defaultModel && item === defaultModel ? (
+                                            <span className="ms-1.5 text-[10.5px] font-normal text-muted-foreground">
+                                              默认
+                                            </span>
+                                          ) : null}
+                                        </span>
+                                        <span className="flex shrink-0 items-center gap-1.5">
+                                          {ctxLabel ? (
+                                            <span className="rounded bg-background/80 px-1 py-0.5 font-mono text-[10px] text-muted-foreground tabular-nums">
+                                              {ctxLabel}
+                                            </span>
+                                          ) : null}
+                                          {protoLabel ? (
+                                            <span className="rounded bg-background/80 px-1 py-0.5 text-[10px] text-muted-foreground">
+                                              {protoLabel}
+                                            </span>
+                                          ) : null}
+                                          {active ? <Check size={13} strokeWidth={2} className="shrink-0" /> : null}
+                                        </span>
+                                      </button>
+                                    )
+                                  })
+                                : null}
+                            </div>
+                          )
+                        })}
+                        {apiMatchedCount === 0 ? (
+                          <div className="space-y-2 px-2.5 py-4 text-center text-xs text-muted-foreground">
+                            <p>{models.length === 0 ? '尚未配置 API 模型渠道' : '没有匹配的模型'}</p>
+                            {models.length === 0 && onOpenSettings ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEngineModalOpen(false)
+                                  onOpenSettings()
+                                }}
+                                className="inline-flex h-7 items-center gap-1.5 rounded-md border border-border-accent bg-background px-2.5 text-xs text-foreground transition-colors hover:bg-muted"
+                              >
+                                <Settings size={12} strokeWidth={1.6} />
+                                <span>前往设置配置 API 渠道</span>
+                              </button>
+                            ) : null}
+                          </div>
+                        ) : null}
+                      </div>
+                    </div>
+                  </>
+                )}
+              </div>
+            )
+          })()}
+        </DialogContent>
+      </Dialog>
+    </form>
+  )
+})
+
+function queueLabel(text: string) {
+  const line = text.split('\n').find((item) => item.trim()) ?? text
+  return line.trim()
+}
+
+function ScreenshotSelectLayer({
+  onCancel,
+  onCapture,
+}: {
+  onCancel: () => void
+  onCapture: (crop: ScreenshotCrop | null) => void
+}) {
+  const origin = useRef<{ x: number; y: number } | null>(null)
+  const [crop, setCrop] = useState<ScreenshotCrop | null>(null)
+  const [dragging, setDragging] = useState(false)
+  const cropRef = useRef(crop)
+  cropRef.current = crop
+
+  useEffect(() => {
+    const previousUserSelect = document.body.style.userSelect
+    const previousOverflow = document.documentElement.style.overflow
+    document.body.style.userSelect = 'none'
+    document.documentElement.style.overflow = 'hidden'
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        onCancel()
+        return
+      }
+      const current = cropRef.current
+      if (event.key === 'Enter' && cropIsValid(current)) {
+        event.preventDefault()
+        event.stopPropagation()
+        onCapture(normalizeCrop(current))
+      }
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => {
+      document.body.style.userSelect = previousUserSelect
+      document.documentElement.style.overflow = previousOverflow
+      window.removeEventListener('keydown', onKey, true)
+    }
+  }, [onCancel, onCapture])
+
+  function point(event: ReactPointerEvent<HTMLDivElement>) {
+    return {
+      x: clampView(event.clientX, window.innerWidth),
+      y: clampView(event.clientY, window.innerHeight),
+    }
+  }
+
+  function onPointerDown(event: ReactPointerEvent<HTMLDivElement>) {
+    if (event.button !== 0) return
+    if (event.target instanceof Element && event.target.closest('[data-screenshot-action]')) return
+    event.preventDefault()
+    const start = point(event)
+    origin.current = start
+    setDragging(true)
+    setCrop({ x: start.x, y: start.y, width: 0, height: 0 })
+    event.currentTarget.setPointerCapture(event.pointerId)
+  }
+
+  function onPointerMove(event: ReactPointerEvent<HTMLDivElement>) {
+    const start = origin.current
+    if (!start) return
+    setCrop(boxBetween(start, point(event)))
+  }
+
+  function onPointerUp() {
+    const start = origin.current
+    origin.current = null
+    setDragging(false)
+    if (!start) return
+    setCrop((current) => (cropIsValid(current) ? normalizeCrop(current) : null))
+  }
+
+  const readyCrop = !dragging && cropIsValid(crop) && crop ? normalizeCrop(crop) : null
+  const bar = readyCrop ? placeShotBar(readyCrop) : null
+
+  return createPortal(
+    <div
+      data-screenshot-ui=""
+      role="dialog"
+      aria-label="自定义截图"
+      className="fixed inset-0 z-[200] cursor-crosshair touch-none select-none"
+      onPointerDown={onPointerDown}
+      onPointerMove={onPointerMove}
+      onPointerUp={onPointerUp}
+      onPointerCancel={onPointerUp}
+      onContextMenu={(event) => event.preventDefault()}
+    >
+      {!(crop && crop.width > 0 && crop.height > 0) && <div className="pointer-events-none absolute inset-0 bg-black/45" />}
+      {crop && crop.width > 0 && crop.height > 0 && (
+        <div
+          className="pointer-events-none absolute border-2 border-white"
+          style={{
+            left: crop.x,
+            top: crop.y,
+            width: Math.max(crop.width, 1),
+            height: Math.max(crop.height, 1),
+            boxShadow: '0 0 0 9999px rgba(0, 0, 0, 0.45)',
+          }}
+        >
+          <span className="absolute bottom-1 left-1 rounded bg-black/70 px-1.5 py-0.5 text-[11px] leading-4 text-white">
+            {Math.round(crop.width)} × {Math.round(crop.height)}
+          </span>
+        </div>
+      )}
+      <div
+        data-screenshot-action=""
+        className="absolute start-1/2 top-[max(0.75rem,env(safe-area-inset-top))] flex -translate-x-1/2 items-center gap-2 rounded-xl border border-white/20 bg-black/80 px-2 py-1.5 text-xs text-white shadow-lg"
+      >
+        <span className="px-1">拖拽框选，Esc 取消</span>
+        <button
+          type="button"
+          className="inline-flex h-8 items-center rounded-lg px-2 font-medium hover:bg-white/10"
+          onClick={onCancel}
+        >
+          取消
+        </button>
+        <button
+          type="button"
+          className="inline-flex h-8 items-center rounded-lg bg-white/15 px-2 font-medium hover:bg-white/25"
+          onClick={() => onCapture(null)}
+        >
+          截取当前页面
+        </button>
+      </div>
+      {readyCrop && bar && (
+        <div
+          data-screenshot-action=""
+          className="absolute flex items-center gap-2 rounded-xl border border-white/20 bg-black/80 p-1.5 shadow-lg"
+          style={{ left: bar.left, top: bar.top }}
+        >
+          <button
+            type="button"
+            className="inline-flex h-8 items-center rounded-lg px-2 text-xs font-medium text-white hover:bg-white/10"
+            onClick={onCancel}
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            className="inline-flex h-8 items-center rounded-lg bg-brand px-3 text-xs font-medium text-white"
+            onClick={() => onCapture(readyCrop)}
+          >
+            截取选区
+          </button>
+        </div>
+      )}
+    </div>,
+    document.body,
+  )
+}
+
+function boxBetween(start: { x: number; y: number }, end: { x: number; y: number }): ScreenshotCrop {
+  const x = Math.min(start.x, end.x)
+  const y = Math.min(start.y, end.y)
+  return { x, y, width: Math.abs(end.x - start.x), height: Math.abs(end.y - start.y) }
+}
+
+function normalizeCrop(crop: ScreenshotCrop): ScreenshotCrop {
+  return {
+    x: Math.round(crop.x),
+    y: Math.round(crop.y),
+    width: Math.round(crop.width),
+    height: Math.round(crop.height),
+  }
+}
+
+function placeShotBar(crop: ScreenshotCrop) {
+  const width = 168
+  const height = 44
+  let left = crop.x + crop.width - width
+  let top = crop.y + crop.height + 8
+  if (left < 8) left = 8
+  if (left + width > window.innerWidth - 8) left = Math.max(8, window.innerWidth - width - 8)
+  if (top + height > window.innerHeight - 8) top = crop.y - height - 8
+  if (top < 8) top = 8
+  return { left, top }
+}
+
+function clampView(value: number, max: number) {
+  return Math.min(max, Math.max(0, value))
+}
+
+function nextFrame() {
+  return new Promise((resolve) => window.requestAnimationFrame(() => resolve(undefined)))
+}
+
+function windowLabel(agentId: string, item: { id: string; title: string }) {
+  if (isTriadSessionId(item.id)) return triadSessionLabel(item.id)
+  return item.title || (item.id === 'main' || item.id === `user:${agentId}` ? '主会话' : '会话')
+}
+
+function SwitcherSheet({
+  open,
+  agentId,
+  sessionId,
+  windows,
+  people,
+  closing,
+  creatingDisabled,
+  onOpenChange,
+  onOpenSession,
+  onOpenAgent,
+  onCreate,
+  onAskClose,
+  onConfirmClose,
+}: {
+  open: boolean
+  agentId: string
+  sessionId: string
+  windows: Array<{ id: string; title: string; status?: string; windowType?: string; taskRef?: { ownerAgentId: string; taskId: string } }>
+  people: Agent[]
+  closing: string
+  creatingDisabled: boolean
+  onOpenChange: (open: boolean) => void
+  onOpenSession: (id: string) => void
+  onOpenAgent: (id: string) => void
+  onCreate: () => void
+  onAskClose: (id: string) => void
+  onConfirmClose: (id: string) => void
+}) {
+  const baseSessions: typeof windows =
+    windows.length > 0
+      ? windows.filter((w) => !isTriadSessionId(w.id))
+      : sessionId && !isTriadSessionId(sessionId)
+        ? [{ id: sessionId, title: '', status: '' }]
+        : []
+  const sessions: typeof windows = [
+    ...baseSessions,
+    { id: 'review', title: '审校', status: '' },
+    { id: 'guardian', title: '守门', status: '' },
+    { id: 'builder', title: '实作', status: '' },
+  ]
+  return (
+    <Sheet open={open} onOpenChange={onOpenChange}>
+      <SheetContent
+        side="bottom"
+        className="gap-0 rounded-t-3xl bg-background p-0 pb-[env(safe-area-inset-bottom)] [&>button]:hidden"
+      >
+        <SheetHeader className="gap-0 px-6 pt-2 pb-2 text-left">
+          <SheetTitle className="text-base font-medium">切换</SheetTitle>
+          <SheetDescription className="sr-only">选择会话，或换一个人。</SheetDescription>
+        </SheetHeader>
+        <div className="max-h-[60vh] overflow-y-auto px-2 pb-2">
+          <p className="px-3 pt-1 pb-1 text-xs text-muted-foreground">会话</p>
+          {sessions.map((item) => {
+            const title = windowLabel(agentId, item)
+            const active = item.id === sessionId
+            const closable =
+              item.id !== 'main' && !isTriadSessionId(item.id) && item.id !== `user:${agentId}`
+            return (
+              <div key={item.id} className="flex items-center gap-1">
+                <button
+                  type="button"
+                  className={`flex min-h-11 min-w-0 flex-1 items-center gap-2 rounded-lg px-3 text-left text-sm ${active ? 'bg-accent font-medium' : 'hover:bg-accent'}`}
+                  onClick={() => onOpenSession(item.id)}
+                >
+                  {item.status === 'running' && (
+                    <Loader2 size={14} strokeWidth={1.5} className="size-3.5 shrink-0 animate-spin" aria-label="运行中" />
+                  )}
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate">{title}</span>
+                    {(item.windowType || item.taskRef) && <span className="block truncate text-xs text-muted-foreground">{[item.windowType, item.taskRef && `${item.taskRef.ownerAgentId} / ${item.taskRef.taskId}`].filter(Boolean).join(' · ')}</span>}
+                  </span>
+                  {active && <Check size={16} strokeWidth={1.5} className="shrink-0 text-muted-foreground" />}
+                </button>
+                {closable && closing !== item.id && (
+                  <button
+                    type="button"
+                    aria-label={`关闭 ${title}`}
+                    className="inline-flex size-9 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-accent"
+                    onClick={() => onAskClose(item.id)}
+                  >
+                    <X size={16} strokeWidth={1.5} />
+                  </button>
+                )}
+                {closing === item.id && (
+                  <button
+                    type="button"
+                    className="shrink-0 px-2 text-xs text-destructive"
+                    onClick={() => onConfirmClose(item.id)}
+                  >
+                    确认关闭
+                  </button>
+                )}
+              </div>
+            )
+          })}
+          <p className="px-3 pt-3 pb-1 text-xs text-muted-foreground">其他人</p>
+          {people.map((item) => {
+            const baseTitle = cleanAgentName(item)
+            const devName = resolvedDeviceName(item)
+            const active = item.id === agentId
+            return (
+              <button
+                key={item.id}
+                type="button"
+                className={`flex min-h-11 w-full items-center gap-3 rounded-lg px-3 py-1.5 text-left ${active ? 'bg-accent' : 'hover:bg-accent'}`}
+                onClick={() => onOpenAgent(item.id)}
+              >
+                <Face name={baseTitle} seed={item.id} className="size-8 shrink-0 text-[12px]" />
+                <span className="min-w-0 flex-1">
+                  <span className="flex flex-wrap items-center gap-1.5">
+                    <span className="truncate text-sm font-medium">{baseTitle}</span>
+                    {devName && (
+                      <span className="inline-flex shrink-0 items-center gap-1 rounded border border-border bg-background/80 px-1.5 py-0.5 text-[10.5px] leading-none font-medium text-foreground/85">
+                        <Laptop size={10} strokeWidth={1.6} className="shrink-0 opacity-75" />
+                        <span>{devName}</span>
+                      </span>
+                    )}
+                  </span>
+                  {subtitle(item) ? (
+                    <span className="block truncate text-xs text-muted-foreground">{subtitle(item)}</span>
+                  ) : null}
+                </span>
+                {active && <Check size={16} strokeWidth={1.5} className="shrink-0 text-muted-foreground" />}
+              </button>
+            )
+          })}
+        </div>
+        <div className="border-t border-border px-6 py-3">
+          <button
+            type="button"
+            className="inline-flex h-9 w-full items-center justify-center gap-2 rounded-lg bg-secondary text-sm font-medium text-secondary-foreground disabled:opacity-40"
+            disabled={creatingDisabled}
+            onClick={onCreate}
+          >
+            <Plus size={16} strokeWidth={1.5} />
+            新会话
+          </button>
+        </div>
+      </SheetContent>
+    </Sheet>
+  )
+}
+
+
+function acpProviderOptions(acpAgent: string, acpAgents: AcpAgentOption[]) {
+  const options: Array<[string, string]> = []
+  for (const item of acpAgents) {
+    if (!item.available && item.id !== acpAgent) continue
+    options.push([item.id, item.available ? item.name : `${item.name}（未安装）`])
+  }
+  if (acpAgent && !options.some(([value]) => value === acpAgent)) {
+    options.push([acpAgent, acpAgent])
+  }
+  return options
+}
+
+function acpDefaultModeValue(acpAgent: string, acpAgents: AcpAgentOption[]) {
+  const spec = acpAgents.find((item) => item.id === acpAgent)
+  if (spec?.currentMode) return spec.currentMode
+  if (spec?.modes.some((m) => m.id === 'default')) return 'default'
+  if (spec?.modes.some((m) => m.id === 'auto')) return 'auto'
+  return spec?.modes[0]?.id || 'auto'
+}
+
+function acpPermissionOptions(acpAgent: string, acpAgents: AcpAgentOption[]): Array<[string, string]> {
+  const spec = acpAgents.find((item) => item.id === acpAgent)
+  if (spec && spec.modes.length > 0) {
+    return spec.modes.map((m) => [m.id, m.name])
+  }
+  return [
+    ['read-only', '只读'],
+    ['auto', '默认'],
+    ['full-access', '完全访问'],
+  ]
+}
+
+function acpActiveModelSummary(
+  acpModel: string,
+  acpAgent: string,
+  acpAgents: AcpAgentOption[],
+  probing = false,
+) {
+  const spec = acpAgents.find((item) => item.id === acpAgent)
+  const providerName = spec?.name || acpAgent || 'ACP'
+  if (acpModel && acpModel !== 'default') {
+    return spec?.models.find((m) => m.id === acpModel)?.name || acpModel
+  }
+  if (spec?.currentModel) {
+    return spec.models.find((m) => m.id === spec.currentModel)?.name || spec.currentModel
+  }
+  if (probing) return `${providerName} · 加载中…`
+  return providerName
+}
+
+function acpModelOptions(
+  acpModel: string,
+  acpAgent: string,
+  acpAgents: AcpAgentOption[],
+): Array<[string, string]> {
+  const spec = acpAgents.find((item) => item.id === acpAgent)
+  const current = spec?.currentModel
+  const currentLabel = current
+    ? `默认 (${spec?.models.find((m) => m.id === current)?.name || current})`
+    : '默认模型'
+  const options: Array<[string, string]> = [['default', currentLabel]]
+  for (const item of spec?.models ?? []) {
+    options.push([item.id, item.name])
+  }
+  if (acpModel && !options.some(([value]) => value === acpModel)) {
+    options.push([acpModel, acpModel])
+  }
+  return options
+}
+
+function MenuSelect({
+  label,
+  icon,
+  value,
+  display,
+  options,
+  disabled,
+  onChange,
+  caret = true,
+  mark = true,
+  tone = 'plain',
+  emphasized = false,
+}: {
+  label: string
+  icon?: ReactNode
+  value: string
+  display?: string
+  options: Array<string | [string, string]>
+  disabled?: boolean
+  onChange: (value: string) => void
+  caret?: boolean
+  mark?: boolean
+  tone?: 'plain' | 'brand'
+  emphasized?: boolean
+}) {
+  const pairs = options.map((item) => (Array.isArray(item) ? item : [item, item]))
+  const [open, setOpen] = useState(false)
+  const rootRef = useRef<HTMLSpanElement>(null)
+  const menuRef = useRef<HTMLDivElement>(null)
+  const [box, setBox] = useState<{ left: number; bottom: number; minWidth: number; maxWidth: number; maxHeight: number } | null>(null)
+
+  const place = () => {
+    const node = rootRef.current
+    if (!node) return
+    const rect = node.getBoundingClientRect()
+    const gap = 6
+    setBox({
+      left: Math.max(8, rect.left),
+      bottom: window.innerHeight - rect.top + gap,
+      minWidth: Math.max(rect.width, 196),
+      maxWidth: Math.max(196, Math.min(360, window.innerWidth - Math.max(8, rect.left) - 8)),
+      maxHeight: Math.max(160, Math.min(320, rect.top - gap - 8)),
+    })
+  }
+
+  useEffect(() => {
+    if (!open) return
+    place()
+    const onPointer = (event: PointerEvent) => {
+      const target = event.target as Node
+      if (rootRef.current?.contains(target) || menuRef.current?.contains(target)) return
+      setOpen(false)
+    }
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setOpen(false)
+    }
+    window.addEventListener('pointerdown', onPointer)
+    window.addEventListener('keydown', onKey)
+    window.addEventListener('resize', place)
+    window.addEventListener('scroll', place, true)
+    return () => {
+      window.removeEventListener('pointerdown', onPointer)
+      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('resize', place)
+      window.removeEventListener('scroll', place, true)
+    }
+  }, [open])
+
+  useEffect(() => {
+    if (!open) return
+    menuRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' })
+  }, [open, box])
+
+  return (
+    <span ref={rootRef} className={`relative inline-flex ${caret ? 'max-w-44' : 'max-w-56'}`}>
+      <button
+        type="button"
+        aria-label={label}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        disabled={disabled}
+        className={`inline-flex h-7 min-w-0 items-center gap-1.5 rounded-md px-2 text-[13px] font-normal transition-colors disabled:opacity-40 ${
+          tone === 'brand' && emphasized
+            ? `bg-muted text-foreground ring-1 ring-inset ring-border-accent`
+            : open
+              ? 'bg-muted text-foreground'
+              : 'text-muted-foreground hover:bg-muted hover:text-foreground'
+        }`}
+        onClick={() => setOpen((next) => !next)}
+      >
+        {icon}
+        <span className="truncate">{display || value || label}</span>
+        {caret && <ChevronDown size={14} className="shrink-0 text-muted-foreground" />}
+      </button>
+      {open &&
+        box &&
+        createPortal(
+          <div
+            ref={menuRef}
+            role="listbox"
+            aria-label={label}
+            className="native-menu fixed z-50 overflow-y-auto rounded-xl border border-border-accent bg-popover p-1 text-xs text-popover-foreground shadow-xl shadow-black/45"
+            style={{
+              left: box.left,
+              bottom: box.bottom,
+              minWidth: box.minWidth,
+              maxWidth: box.maxWidth,
+              maxHeight: box.maxHeight,
+            }}
+          >
+            {pairs.map(([option, text]) => {
+              const active = option === value
+              return (
+                <button
+                  key={option}
+                  type="button"
+                  role="option"
+                  aria-selected={active}
+                  className={`flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[13px] transition-colors hover:bg-menu-hover ${
+                    active ? 'bg-menu-hover font-medium text-popover-foreground' : 'font-normal text-popover-foreground'
+                  }`}
+                  onClick={() => {
+                    onChange(option)
+                    setOpen(false)
+                  }}
+                >
+                  <span className="min-w-0 flex-1">{text}</span>
+                  {mark && active && <Check size={14} className="shrink-0" />}
+                </button>
+              )
+            })}
+          </div>,
+          document.body,
+        )}
+    </span>
+  )
+}
+
+type Line = {
+  id: string
+  side: 'mine' | 'theirs' | 'note'
+  text: string
+  at: string
+  startedAt: string
+  steps: Step[]
+  source: string
+  compaction?: boolean
+  wakeLabel?: string
+}
+
+function lastMineId(lines: Line[]) {
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    if (lines[index].side === 'mine') return lines[index].id
+  }
+  return ''
+}
+
+function pendingAlreadyShown(lines: Line[], pending: string, anchorId: string) {
+  const text = pending.trim()
+  if (!text) return false
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    if (lines[index].side !== 'mine') continue
+    if (lines[index].id === anchorId) return false
+    return lines[index].text.trim() === text
+  }
+  return false
+}
+
+function stageNote(entry: JournalEntry): string {
+  const detail = entry.detail.trim()
+  if (!detail.startsWith('进入') && detail !== '结束当前阶段') return ''
+  const loaded = entry.text
+    .split('\n')
+    .map((line) => line.trim())
+    .find((line) => line.startsWith('进入') || line === '结束当前阶段')
+  return loaded || detail
+}
+
+function compressionNote(text: string) {
+  const raw = text.trim()
+  if (!raw || /^已按 id 移除 \d+ 条记录。$/.test(raw)) return '已压缩较早的对话。'
+  return raw
+}
+
+function parseInternalWake(entry: JournalEntry): { humanText?: string; wakeLabel?: string } {
+  const stop = entry.stop.trim()
+  if (!stop) return { humanText: entry.text }
+  if (stop === 'inbox') {
+    const rawLines = entry.text.trim().split('\n')
+    const header = /^收件箱\s+\d+\s+封。/.test(rawLines[0] ?? '')
+    if (header && rawLines.length >= 2) {
+      const rest = rawLines.slice(1)
+      const itemStarts = rest.filter((line) => /^\d+\.\s+来自\s+/.test(line))
+      const allHuman =
+        itemStarts.length > 0 && itemStarts.every((line) => /^\d+\.\s+来自\s+user\s+/.test(line))
+      if (allHuman) {
+        const cleaned = rest
+          .map((line) => line.replace(/^\d+\.\s+来自\s+user\s+/, ''))
+          .join('\n')
+          .trim()
+        return { humanText: cleaned || entry.text }
+      }
+    }
+    const childMatch = entry.text.match(/子窗口\s+`[^`]+`（([^，）]+)/)
+    if (childMatch?.[1]) {
+      return { wakeLabel: `子窗口回执 · ${childMatch[1]}` }
+    }
+    return { wakeLabel: '收到窗口消息' }
+  }
+  if (stop === 'handoff') return { wakeLabel: '收到任务派单' }
+  if (stop === 'schedule') return { wakeLabel: '定时唤醒' }
+  return { wakeLabel: '系统唤醒' }
+}
+
+function threadLines(entries: JournalEntry[]): Line[] {
+  const lines: Line[] = []
+  let tools: JournalEntry[] = []
+  let toolAt = ''
+  let pendingStart = ''
+  const takeSteps = () => {
+    const steps = tools.map((item, index) =>
+      stepFromText(item.id || `tool-${index}`, item.detail, item.text, item.ok),
+    )
+    tools = []
+    return steps
+  }
+  const note = (
+    id: string,
+    text: string,
+    at: string,
+    steps: Step[],
+    compaction = false,
+    wakeLabel?: string,
+  ) => {
+    lines.push({ id, side: 'note', text, at, startedAt: '', steps, source: '', compaction, wakeLabel })
+  }
+  for (const entry of entries) {
+    if (entry.kind === 'tool') {
+      const stage = stageNote(entry)
+      if (stage) {
+        const steps = takeSteps()
+        if (steps.length > 0) note(`tools-${entry.id}`, '', entry.at, steps)
+        note(entry.id, stage, entry.at, [])
+        continue
+      }
+      tools.push(entry)
+      toolAt = entry.at
+      continue
+    }
+    const steps = takeSteps()
+    if (entry.kind === 'user') pendingStart = entry.at || pendingStart
+    if (entry.kind === 'compression') {
+      if (steps.length > 0) note(`tools-${entry.id}`, '', entry.at, steps)
+      const text = compressionNote(entry.text)
+      const previous = lines[lines.length - 1]
+      if (previous?.side === 'note' && previous.text === text) continue
+      note(entry.id, text, entry.at, [], true)
+      continue
+    }
+    if (entry.kind === 'user' && steps.length > 0) {
+      note(`tools-${entry.id}`, '', entry.at, steps)
+    }
+    if (!entry.text.trim()) {
+      if (entry.kind === 'assistant' && steps.length > 0) {
+        note(entry.id, '', entry.at, steps)
+      }
+      continue
+    }
+    if (entry.kind === 'assistant' && entry.stop === 'inbox') {
+      if (steps.length > 0) note(entry.id, '', entry.at, steps)
+      continue
+    }
+    if (entry.kind === 'user' && entry.stop) {
+      const parsed = parseInternalWake(entry)
+      if (parsed.wakeLabel) {
+        note(entry.id, entry.text, entry.at, [], false, parsed.wakeLabel)
+        continue
+      }
+      lines.push({
+        id: entry.id,
+        side: 'mine',
+        text: parsed.humanText ?? entry.text,
+        at: entry.at,
+        startedAt: '',
+        steps: [],
+        source: entry.deviceName || deviceKindLabel(entry.deviceKind),
+      })
+      continue
+    }
+    const startedAt = entry.kind === 'assistant' ? pendingStart : ''
+    if (entry.kind === 'assistant') pendingStart = ''
+    const assistantThinking =
+      entry.kind === 'assistant' && entry.detail.trim()
+        ? [
+            {
+              id: `think-${entry.id}`,
+              title: '思考已完成',
+              summary: thoughtPreview(entry.detail),
+              body: entry.detail,
+              failed: false,
+            },
+          ]
+        : []
+    lines.push({
+      id: entry.id,
+      side: entry.kind === 'user' ? 'mine' : 'theirs',
+      text: entry.text,
+      at: entry.at,
+      startedAt,
+      steps: entry.kind === 'assistant' ? [...assistantThinking, ...steps] : [],
+      source:
+        entry.kind === 'user' ? entry.deviceName || deviceKindLabel(entry.deviceKind) : '',
+    })
+  }
+  const leftover = takeSteps()
+  if (leftover.length > 0) note('tools-tail', '', toolAt, leftover)
+  return lines
+}
+
+function compactionBadgeLabel(text: string) {
+  const countMatch = text.match(/(\d+)\s*条/)
+  return countMatch ? `上下文已压缩（${countMatch[1]} 条记录）` : '上下文已压缩'
+}
+
+function DividerReceiptPanel({
+  label,
+  actionCollapsed,
+  actionExpanded,
+  body,
+}: {
+  label: string
+  actionCollapsed: string
+  actionExpanded: string
+  body: string
+}) {
+  const [expanded, setExpanded] = useState(false)
+  const [copied, setCopied] = useState(false)
+
+  useEffect(() => {
+    if (!copied) return
+    const timer = window.setTimeout(() => setCopied(false), 1200)
+    return () => window.clearTimeout(timer)
+  }, [copied])
+
+  if (!body) {
+    return (
+      <div className="my-1 flex items-center gap-3 px-2">
+        <span className="h-px flex-1 bg-border/60" />
+        <span className="rounded-full border border-border/60 bg-muted/30 px-3 py-0.5 text-[11px] text-muted-foreground">
+          {label}
+        </span>
+        <span className="h-px flex-1 bg-border/60" />
+      </div>
+    )
+  }
+
+  function onCopy() {
+    void copyTextToClipboard(body).then((ok) => {
+      if (!ok) return
+      hapticSuccess()
+      setCopied(true)
+    })
+  }
+
+  return (
+    <div className="my-1 flex flex-col items-center gap-2.5 px-2">
+      <div className="flex w-full items-center gap-3">
+        <span className="h-px flex-1 bg-border/60" />
+        <button
+          type="button"
+          onClick={() => setExpanded((prev) => !prev)}
+          aria-expanded={expanded}
+          className="inline-flex items-center gap-1.5 rounded-full border border-border/80 bg-card/85 px-3 py-1 text-[11px] text-muted-foreground transition-colors hover:border-border-accent hover:bg-muted/70 hover:text-foreground"
+        >
+          <span>{label}</span>
+          <span className="opacity-45">·</span>
+          <span>{expanded ? actionExpanded : actionCollapsed}</span>
+          <ChevronDown
+            className={`size-3.5 transition-transform duration-150 ${expanded ? 'rotate-180' : ''}`}
+          />
+        </button>
+        <span className="h-px flex-1 bg-border/60" />
+      </div>
+      {expanded && body && (
+        <div className="relative w-full max-w-[1100px] rounded-xl border border-border bg-card/60 px-4 py-3 pe-10 text-[13.5px] leading-relaxed text-foreground/90">
+          <button
+            type="button"
+            aria-label={copied ? '已复制回执内容' : '复制回执内容'}
+            className="absolute top-2.5 end-2.5 inline-flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            onClick={onCopy}
+          >
+            {copied ? (
+              <Check size={13} strokeWidth={1.5} />
+            ) : (
+              <Copy size={13} strokeWidth={1.5} />
+            )}
+          </button>
+          <MessageBody text={body} mine={false} compact />
+        </div>
+      )}
+    </div>
+  )
+}
+
+function CompactionDivider({ text }: { text: string }) {
+  const trimmed = text.trim()
+  const hasDetail = trimmed.length > 0 && trimmed !== '已压缩较早的对话。'
+  const label = compactionBadgeLabel(trimmed)
+
+  if (!hasDetail) {
+    return (
+      <div className="my-1 flex items-center gap-3 px-2">
+        <span className="h-px flex-1 bg-border/60" />
+        <span className="rounded-full border border-border/60 bg-muted/30 px-3 py-0.5 text-[11px] text-muted-foreground">
+          {label}
+        </span>
+        <span className="h-px flex-1 bg-border/60" />
+      </div>
+    )
+  }
+
+  return (
+    <DividerReceiptPanel
+      label={label}
+      actionCollapsed="查看说明"
+      actionExpanded="收起说明"
+      body={trimmed}
+    />
+  )
+}
+
+function InternalWakeDivider({ label, text }: { label: string; text: string }) {
+  const trimmed = text.trim()
+  return (
+    <DividerReceiptPanel
+      label={label}
+      actionCollapsed="查看内容"
+      actionExpanded="收起内容"
+      body={trimmed}
+    />
+  )
+}
+
+const ThreadLine = memo(function ThreadLine({
+  line,
+  previous,
+  onFork,
+}: {
+  line: Line
+  previous?: Line
+  onFork?: (id: string) => void
+}) {
+  const stamp = stampBetween(previous, line)
+  return (
+    <div className="chat-thread-item flex flex-col gap-3">
+      {stamp && <div className="text-center text-[11px] text-muted-foreground">{stamp}</div>}
+      {line.side === 'note' && line.text && line.compaction && (
+        <CompactionDivider text={line.text} />
+      )}
+      {line.side === 'note' && line.text && line.wakeLabel && !line.compaction && (
+        <InternalWakeDivider label={line.wakeLabel} text={line.text} />
+      )}
+      {line.side === 'note' && line.text && !line.compaction && !line.wakeLabel && (
+        <p className="text-center text-xs text-muted-foreground">{line.text}</p>
+      )}
+      {line.side !== 'note' && (
+        <Bubble
+          side={line.side}
+          text={line.text}
+          source={line.source}
+          footer={
+            line.side === 'theirs' ? (
+              <TurnFooter
+                text={line.text}
+                at={line.at}
+                startedAt={line.startedAt}
+                onFork={onFork ? () => onFork(line.id) : undefined}
+              />
+            ) : null
+          }
+        />
+      )}
+    </div>
+  )
+})
+
+function ReplyingStatus({
+  agentId,
+  agentName,
+  activity,
+  label,
+  startedAt,
+  usage,
+}: {
+  agentId: string
+  agentName: string
+  activity: AgentAvatarActivity
+  label: string
+  startedAt?: number
+  usage?: TokenUsage
+}) {
+  const summary = formatUsageSummary(usage)
+  return (
+    <div className="flex items-center gap-2.5 px-1 py-0.5">
+      <Face
+        name={agentName}
+        seed={agentId}
+        motion="running"
+        interactive
+        activity={activity}
+        className="size-7 shrink-0"
+      />
+      <AiLoadingState label={label} startedAt={startedAt} meta={summary} />
+    </div>
+  )
+}
+
+function useStickToBottom(watch: string | undefined) {
+  const ref = useRef<HTMLDivElement>(null)
+  const pinned = useRef(true)
+  const gesture = useRef(false)
+  const gestureTimer = useRef(0)
+  const lastTop = useRef(0)
+  const frame = useRef(0)
+
+  // Only a reader gesture takes the panel off the tail. Content that grows
+  // under the reader, browser scroll restoration and scroll anchoring move
+  // the panel too, and they must not look like a reader who scrolled away.
+  function markGesture() {
+    gesture.current = true
+    window.clearTimeout(gestureTimer.current)
+    gestureTimer.current = window.setTimeout(() => {
+      gesture.current = false
+    }, 250)
+  }
+
+  function onKeyScroll(event: ReactKeyboardEvent<HTMLDivElement>) {
+    const key = event.key
+    if (
+      key === 'PageUp' ||
+      key === 'PageDown' ||
+      key === 'ArrowUp' ||
+      key === 'ArrowDown' ||
+      key === 'Home' ||
+      key === 'End'
+    ) {
+      markGesture()
+    }
+  }
+
+  function scrollToEnd(node: HTMLDivElement) {
+    node.scrollTop = node.scrollHeight
+    lastTop.current = node.scrollTop
+  }
+
+  function queueToEnd() {
+    cancelAnimationFrame(frame.current)
+    frame.current = requestAnimationFrame(() => {
+      const node = ref.current
+      if (!node || !pinned.current) return
+      scrollToEnd(node)
+    })
+  }
+
+  function onScroll() {
+    const node = ref.current
+    if (!node) return
+    const top = node.scrollTop
+    const moved = Math.abs(top - lastTop.current) > 1
+    lastTop.current = top
+    if (moved && gesture.current) {
+      // The reader moved the panel on purpose, so the follow waits until the
+      // panel is back at the tail.
+      pinned.current = node.scrollHeight - top - node.clientHeight < 32
+    }
+    if (pinned.current) queueToEnd()
+  }
+
+  function toBottom() {
+    const node = ref.current
+    if (!node) return
+    pinned.current = true
+    scrollToEnd(node)
+  }
+
+  function pin(next: boolean) {
+    pinned.current = next
+  }
+
+  useLayoutEffect(() => {
+    const node = ref.current
+    if (!node || !watch || !pinned.current) return
+    scrollToEnd(node)
+  }, [watch])
+
+  // The panel follows the newest content while it grows, for example when a
+  // receipt opens or a live step streams more text.
+  useEffect(() => {
+    const node = ref.current
+    if (!node) return
+    let observer: ResizeObserver | null = null
+    let mutations: MutationObserver | null = null
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(() => {
+        if (pinned.current) queueToEnd()
+      })
+      const observeChildren = () => {
+        observer?.observe(node)
+        for (const child of Array.from(node.children)) observer?.observe(child)
+      }
+      observeChildren()
+      // A run that arrives later is a new child, and it grows the panel too.
+      mutations = new MutationObserver(() => observeChildren())
+      mutations.observe(node, { childList: true })
+    }
+    return () => {
+      cancelAnimationFrame(frame.current)
+      window.clearTimeout(gestureTimer.current)
+      mutations?.disconnect()
+      observer?.disconnect()
+    }
+  }, [])
+
+  return { ref, onScroll, onKeyScroll, markGesture, toBottom, pin }
+}
+
+const USER_PREVIEW_THRESHOLD = 260
+
+function Bubble({
+  side,
+  text,
+  source,
+  footer,
+  streaming = false,
+}: {
+  side: 'mine' | 'theirs'
+  text: string
+  source?: string
+  footer?: ReactNode
+  streaming?: boolean
+}) {
+  const mine = side === 'mine'
+  if (mine) {
+    return <MineBubble text={text} source={source} />
+  }
+  return (
+    <div className="flex min-w-0 w-full flex-col items-start">
+      <div className="w-full max-w-full py-1 text-[15px] leading-[1.6] text-foreground">
+        <MessageBody text={text} mine={false} streaming={streaming} />
+      </div>
+      {footer}
+    </div>
+  )
+}
+
+function MineBubble({ text, source }: { text: string; source?: string }) {
+  const bodyRef = useRef<HTMLDivElement>(null)
+  const [expanded, setExpanded] = useState(false)
+  const [overflowing, setOverflowing] = useState(false)
+  const [copied, setCopied] = useState(false)
+
+  useEffect(() => {
+    setExpanded(false)
+  }, [text])
+
+  useEffect(() => {
+    if (!copied) return
+    const timer = window.setTimeout(() => setCopied(false), 1200)
+    return () => window.clearTimeout(timer)
+  }, [copied])
+
+  useLayoutEffect(() => {
+    const el = bodyRef.current
+    if (!el) return
+    const measure = () => {
+      const over = el.scrollHeight > USER_PREVIEW_THRESHOLD
+      setOverflowing((prev) => (prev === over ? prev : over))
+    }
+    measure()
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(measure)
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [text])
+
+  function onCopy() {
+    void copyTextToClipboard(text).then((ok) => {
+      if (!ok) return
+      hapticSuccess()
+      setCopied(true)
+    })
+  }
+
+  return (
+    <div className="flex min-w-0 w-full justify-end">
+      <div className="group/mine relative flex min-w-0 max-w-[min(88%,42rem)] flex-col items-end">
+        <div className="w-fit max-w-full rounded-[14px] border border-user-bubble-border bg-user-bubble px-3.5 py-2.5 text-[14.5px] leading-[1.55] text-foreground shadow-[0_1px_2px_rgb(0_0_0/0.02)] dark:shadow-none">
+          <div className={overflowing && !expanded ? 'relative max-h-[220px] overflow-hidden' : ''}>
+            <div ref={bodyRef}>
+              <MessageBody text={text} mine />
+            </div>
+            {overflowing && !expanded ? (
+              <div
+                aria-hidden
+                className="chat-user-fade pointer-events-none absolute inset-x-0 bottom-0 h-14"
+              />
+            ) : null}
+          </div>
+          {overflowing ? (
+            <button
+              type="button"
+              aria-expanded={expanded}
+              onClick={() => setExpanded((value) => !value)}
+              className="mt-1.5 inline-flex items-center gap-1 text-xs text-muted-foreground transition-colors hover:text-foreground"
+            >
+              <span>{expanded ? '收起' : '展开全文'}</span>
+              <ChevronDown
+                size={13}
+                strokeWidth={1.5}
+                className={`transition-transform duration-150 ${expanded ? 'rotate-180' : ''}`}
+              />
+            </button>
+          ) : null}
+        </div>
+        <button
+          type="button"
+          aria-label={copied ? '已复制' : '复制消息'}
+          data-copied={copied ? 'true' : undefined}
+          onClick={onCopy}
+          className="mt-1 inline-flex size-6 items-center justify-center rounded-md text-muted-foreground opacity-75 transition-all hover:bg-accent hover:text-foreground focus-visible:opacity-100 md:absolute md:-start-8 md:bottom-0.5 md:mt-0 md:opacity-0 md:group-hover/mine:opacity-100 data-[copied=true]:opacity-100"
+        >
+          {copied ? (
+            <Check size={13} strokeWidth={1.5} />
+          ) : (
+            <Copy size={13} strokeWidth={1.5} />
+          )}
+        </button>
+        {source ? <p className="mt-1 text-[11px] text-muted-foreground">{source}</p> : null}
+      </div>
+    </div>
+  )
+}
+
+function TurnFooter({
+  text,
+  at,
+  startedAt,
+  onFork,
+}: {
+  text: string
+  at: string
+  startedAt: string
+  onFork?: () => void
+}) {
+  const [copied, setCopied] = useState(false)
+  const [showTime, setShowTime] = useState(false)
+  const [menuOpen, setMenuOpen] = useState(false)
+  const rootRef = useRef<HTMLDivElement>(null)
+  const duration = durationLabel(startedAt, at)
+  const ended = endedLabel(at)
+  const label = showTime && ended ? ended : duration || ended
+
+  useEffect(() => {
+    if (!copied) return
+    const timer = window.setTimeout(() => setCopied(false), 1200)
+    return () => window.clearTimeout(timer)
+  }, [copied])
+
+  useEffect(() => {
+    if (!menuOpen) return
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setMenuOpen(false)
+    }
+    const onPointer = (event: PointerEvent) => {
+      if (!rootRef.current?.contains(event.target as Node)) setMenuOpen(false)
+    }
+    window.addEventListener('keydown', onKey)
+    window.addEventListener('pointerdown', onPointer)
+    return () => {
+      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('pointerdown', onPointer)
+    }
+  }, [menuOpen])
+
+  async function copy() {
+    const ok = await copyTextToClipboard(text)
+    if (!ok) {
+      setCopied(false)
+      return
+    }
+    hapticSuccess()
+    setCopied(true)
+  }
+
+  return (
+    <div ref={rootRef} className="mt-1 flex items-center gap-0.5 text-muted-foreground">
+      <button
+        type="button"
+        aria-label={copied ? '已复制' : '复制消息'}
+        className="inline-flex size-7 items-center justify-center rounded-md hover:bg-accent hover:text-foreground"
+        onClick={() => void copy()}
+      >
+        {copied ? <Check size={14} strokeWidth={1.5} /> : <Copy size={14} strokeWidth={1.5} />}
+      </button>
+      {onFork && (
+        <span className="relative">
+          <button
+            type="button"
+            aria-label="分叉消息"
+            aria-expanded={menuOpen}
+            className="inline-flex size-7 items-center justify-center rounded-md hover:bg-accent hover:text-foreground"
+            onClick={() => setMenuOpen((open) => !open)}
+          >
+            <Split size={14} strokeWidth={1.5} />
+          </button>
+          {menuOpen && (
+            <div
+              data-native-overlay="fork-menu"
+              className="absolute bottom-full start-0 z-30 mb-1 min-w-36 rounded-xl border border-border-accent bg-popover p-1 text-popover-foreground shadow-xl shadow-black/45"
+            >
+              <button
+                type="button"
+                className="block w-full rounded-md px-2.5 py-1.5 text-left text-xs whitespace-nowrap transition-colors hover:bg-menu-hover"
+                onClick={() => {
+                  setMenuOpen(false)
+                  onFork()
+                }}
+              >
+                分叉到新会话
+              </button>
+            </div>
+          )}
+        </span>
+      )}
+      {label && (
+        <button
+          type="button"
+          className="px-1.5 text-xs text-muted-foreground"
+          onMouseEnter={() => setShowTime(true)}
+          onMouseLeave={() => setShowTime(false)}
+          onClick={() => setShowTime((value) => !value)}
+        >
+          {label}
+        </button>
+      )}
+    </div>
+  )
+}
+
+function durationLabel(startedAt: string, endedAt: string) {
+  const start = Date.parse(startedAt)
+  const end = Date.parse(endedAt)
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return ''
+  return `工作了 ${formatDuration(end - start)}`
+}
+
+function formatDuration(durationMs: number) {
+  if (!Number.isFinite(durationMs) || durationMs < 0) return '0s'
+  const totalSeconds = durationMs / 1000
+  if (totalSeconds < 60) return `${Math.floor(totalSeconds)}s`
+  const totalMinutes = Math.floor(totalSeconds / 60)
+  if (totalMinutes < 60) {
+    const seconds = Math.floor(totalSeconds) % 60
+    return seconds === 0 ? `${totalMinutes}m` : `${totalMinutes}m ${seconds}s`
+  }
+  const hours = Math.floor(totalMinutes / 60)
+  const minutes = totalMinutes % 60
+  return minutes === 0 ? `${hours}h` : `${hours}h ${minutes}m`
+}
+
+function endedLabel(iso: string) {
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return ''
+  const time = clock(date)
+  const now = new Date()
+  if (sameDay(date, now)) return time
+  const yesterday = new Date(now)
+  yesterday.setDate(now.getDate() - 1)
+  if (sameDay(date, yesterday)) return `昨天 ${time}`
+  return `${date.getMonth() + 1}月${date.getDate()}日 ${time}`
+}
+
+const MessageBody = memo(function MessageBody({
+  text,
+  mine,
+  compact = false,
+  streaming = false,
+}: {
+  text: string
+  mine: boolean
+  compact?: boolean
+  streaming?: boolean
+}) {
+  const fileLinks = useContext(ChatFileLinkContext)
+  const actionReply = useContext(ChatActionReplyContext)
+  return (
+    <ChatMarkdownBody
+      text={text}
+      mine={mine}
+      compact={compact}
+      streaming={streaming}
+      fileLinks={fileLinks}
+      actionReply={actionReply}
+    />
+  )
+})
+
+type PendingAttachment = { id: string; file: File; preview: string }
+
+function normalizePastedFile(file: File, index: number): File {
+  if (!file.type.startsWith('image/')) return file
+  const rawName = file.name.trim()
+  const hasRealExtension = /\.[a-z0-9]{1,10}$/i.test(rawName)
+  const genericBase = !rawName || /^(image|blob)(\.[a-z0-9]+)?$/i.test(rawName)
+  if (hasRealExtension && !genericBase) return file
+  const ext = imageExtensionForMime(file.type) || 'png'
+  const when = new Date()
+  const pad = (v: number) => String(v).padStart(2, '0')
+  const stamp = `${when.getFullYear()}${pad(when.getMonth() + 1)}${pad(when.getDate())}-${pad(when.getHours())}${pad(when.getMinutes())}${pad(when.getSeconds())}`
+  const name = `pasted-image-${stamp}-${index + 1}.${ext}`
+  return new File([file], name, {
+    type: file.type,
+    lastModified: file.lastModified || Date.now(),
+  })
+}
+
+function decodeHtmlClipboardImage(data: DataTransfer): File[] {
+  const plain = data.getData('text/plain').trim()
+  if (plain) return []
+  const html = data.getData('text/html')
+  if (!html) return []
+  const match = html.match(/<img[^>]+src=["']data:(image\/[a-zA-Z0-9.+-]+);base64,([^"']+)["']/i)
+  if (!match) return []
+  const mime = match[1].toLowerCase()
+  const b64 = match[2].replace(/\s+/g, '')
+  const binary = atob(b64)
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i)
+  }
+  const file = new File([bytes], '', { type: mime })
+  return [normalizePastedFile(file, 0)]
+}
+
+function pastedFiles(data: DataTransfer | null): File[] {
+  if (!data) return []
+  const fromItems: File[] = []
+  for (const item of Array.from(data.items ?? [])) {
+    if (item.kind !== 'file') continue
+    const file = item.getAsFile()
+    if (file) fromItems.push(file)
+  }
+  if (fromItems.length > 0) {
+    return fromItems.map((file, idx) => normalizePastedFile(file, idx))
+  }
+  const fromFiles = Array.from(data.files ?? [])
+  if (fromFiles.length > 0) {
+    return fromFiles.map((file, idx) => normalizePastedFile(file, idx))
+  }
+  return decodeHtmlClipboardImage(data)
+}
+
+function plainText(text: string) {
+  return text
+    .replace(/```[a-zA-Z]*\n?/g, '')
+    .replace(/```/g, '')
+    .replace(/`([^`]*)`/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+type RosterPreview = { text: string; at: string }
+
+function mainSessionOf(item: Agent) {
+  return (
+    item.windows.find(
+      (window) => !window.closedAt && (window.id === 'main' || window.id === `user:${item.id}`),
+    )?.id ??
+    item.windows.find((window) => !window.closedAt)?.id ??
+    'main'
+  )
+}
+
+async function loadRosterPreviews(items: Agent[]) {
+  const result: Record<string, RosterPreview> = {}
+  await Promise.all(
+    items.map(async (item) => {
+      try {
+        const page = await loadJournal(item.id, mainSessionOf(item), { limit: PREVIEW_PAGE })
+        const text = previewOf(page.entries)
+        const at = previewAt(page.entries)
+        if (text) result[item.id] = { text, at }
+      } catch {
+        // A failed preview leaves the previous line in place.
+      }
+    }),
+  )
+  return result
+}
+
+function mergeJournalPage(previous: JournalPage | undefined, page: JournalPage): JournalPage {
+  if (!previous || previous.entries.length === 0 || page.entries.length === 0) {
+    return page.entries.length === 0 && previous ? previous : page
+  }
+  const anchor = page.entries[0]?.id
+  const index = anchor ? previous.entries.findIndex((entry) => entry.id === anchor) : -1
+  if (index > 0) {
+    return {
+      entries: [...previous.entries.slice(0, index), ...page.entries],
+      hasMore: previous.hasMore,
+    }
+  }
+  return page
+}
+
+function prependJournalPage(current: JournalPage, older: JournalPage): JournalPage {
+  const seen = new Set(current.entries.map((entry) => entry.id))
+  const prefix = older.entries.filter((entry) => entry.id && !seen.has(entry.id))
+  return { entries: [...prefix, ...current.entries], hasMore: older.hasMore }
+}
+
+function sortByActivity(items: Agent[], previews: Record<string, RosterPreview>) {
+  return [...items].sort((left, right) => {
+    const leftAt = previews[left.id]?.at || left.updatedAt
+    const rightAt = previews[right.id]?.at || right.updatedAt
+    const delta = rightAt.localeCompare(leftAt)
+    if (delta !== 0) return delta
+    return displayName(left).localeCompare(displayName(right), 'zh')
+  })
+}
+
+function previewOf(entries: JournalEntry[]) {
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index]
+    if (entry.kind !== 'user' && entry.kind !== 'assistant') continue
+    if (entry.stop === 'inbox') continue
+    const text = plainText(entry.text)
+    if (!text) continue
+    return entry.kind === 'user' ? `你：${text.slice(0, 80)}` : text.slice(0, 80)
+  }
+  return ''
+}
+
+function previewAt(entries: JournalEntry[]) {
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index]
+    if (entry.kind !== 'user' && entry.kind !== 'assistant') continue
+    if (entry.stop === 'inbox') continue
+    if (!plainText(entry.text)) continue
+    return entry.at
+  }
+  return ''
+}
+
+function listTime(iso: string) {
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return ''
+  const now = new Date()
+  if (sameDay(date, now)) return clock(date)
+  const yesterday = new Date(now)
+  yesterday.setDate(now.getDate() - 1)
+  if (sameDay(date, yesterday)) return '昨天'
+  if (date.getFullYear() === now.getFullYear()) return `${date.getMonth() + 1}/${date.getDate()}`
+  return `${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()}`
+}
+
+function stampBetween(previous: Line | undefined, line: Line) {
+  if (!line.at) return ''
+  const date = new Date(line.at)
+  if (Number.isNaN(date.getTime())) return ''
+  if (previous?.at) {
+    const earlier = new Date(previous.at)
+    if (!Number.isNaN(earlier.getTime())) {
+      const gap = date.getTime() - earlier.getTime()
+      if (sameDay(date, earlier) && gap >= 0 && gap < 5 * 60 * 1000) return ''
+    }
+  }
+  const time = clock(date)
+  const now = new Date()
+  if (sameDay(date, now)) return time
+  const yesterday = new Date(now)
+  yesterday.setDate(now.getDate() - 1)
+  if (sameDay(date, yesterday)) return `昨天 ${time}`
+  return `${date.getMonth() + 1}月${date.getDate()}日 ${time}`
+}
+
+function sameDay(left: Date, right: Date) {
+  return left.toDateString() === right.toDateString()
+}
+
+function clock(date: Date) {
+  return date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
+}
+
+function effortLabel(value: string) {
+  if (value === 'max') return '最深'
+  if (value === 'high') return '高'
+  return '低'
+}
+
+function securityModeLabel(mode: SecurityPermissionMode) {
+  if (mode === 'read_only') return '只读'
+  if (mode === 'danger_full_access') return '完全权限'
+  return '写入'
+}

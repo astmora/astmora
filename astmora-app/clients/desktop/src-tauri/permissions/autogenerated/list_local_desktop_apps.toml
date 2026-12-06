@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-list-local-desktop-apps"
+description = "Enables the list_local_desktop_apps command without any pre-configured scope."
+commands.allow = ["list_local_desktop_apps"]
+
+[[permission]]
+identifier = "deny-list-local-desktop-apps"
+description = "Denies the list_local_desktop_apps command without any pre-configured scope."
+commands.deny = ["list_local_desktop_apps"]

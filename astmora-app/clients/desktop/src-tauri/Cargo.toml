@@ -1,0 +1,53 @@
+[package]
+name = "astmora-desktop-tauri"
+version = "0.3.24"
+description = "Unified Tauri desktop shell for Astmora"
+authors = ["Astmora"]
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/astmora/astmora"
+rust-version = "1.88"
+
+[lib]
+name = "astmora_desktop_tauri_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+arboard = "3"
+astmora-hands = { path = "../../../crates/hands" }
+astmora-mesh = { path = "../../../../astmora-mesh", default-features = false }
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+directories = "6"
+futures-util = "0.3"
+global-hotkey = "0.7"
+if-addrs = "0.15"
+image = { version = "0.25", default-features = false, features = ["png"] }
+mime_guess = "2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "stream"] }
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tauri = { version = "2", features = ["unstable", "tray-icon", "image-png"] }
+tokio = { version = "1", features = ["fs", "io-util", "net", "sync", "time"] }
+tokio-tungstenite = "0.24"
+uuid = { version = "1", features = ["v4"] }
+xcap = "0.8"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+cairo-rs = { version = "0.18", features = ["png"] }
+gio = "0.18"
+gtk = "0.18"
+webkit2gtk = "2"
+wl-clipboard-rs = "0.9"
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,617 @@
+use std::net::SocketAddr;
+
+use astmora_hub::{HubConfig, HubServer};
+use astmora_mesh::{
+    identity::DeviceKeypair,
+    proto::{DeviceCapabilitiesDto, RegisterDeviceRequest},
+    MeshNode, MeshNodeConfig, PairInviteMode, SCOPE_WORKBENCH, SCOPE_XFER,
+};
+use axum::{
+    body::Body,
+    extract::{ConnectInfo, Request},
+    http::StatusCode,
+};
+use futures::{SinkExt, StreamExt};
+use serde_json::json;
+use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::Message as WsMsg;
+use tower::ServiceExt;
+
+use astmora_server::{
+    browser::BrowserManager,
+    bus::AttentionBus,
+    capability::CapabilityRegistry,
+    config::ConfigStore,
+    daemon::DaemonManager,
+    devices::DeviceHub,
+    domain::{
+        open_shared_sqlite, AgentStore, ArchiveStore, CollabStore, CredentialStore, DataPaths,
+        HubTaskStore, ScheduleStore, SessionStore,
+    },
+    http::{router_with_all_extensions_daemon_and_mesh, AppState},
+    issues::WorkIssueStore,
+    llm::{LlmHub, LlmStore},
+    memory::MemoryStore,
+    mesh::{MeshManager, MeshPeerContext},
+    moralink::MoraLinkBridge,
+    runtime::{CompactPolicy, Runtime, RuntimeMode},
+    web_access::ServerWebAccess,
+};
+
+async fn build_test_app_with_mesh(
+    require_remote_auth: bool,
+) -> (axum::Router, MeshManager, DaemonManager, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join(".data");
+    let db_path = data_dir.join("test.db");
+    let paths = DataPaths::new(data_dir.clone(), db_path);
+    let shared_db = open_shared_sqlite(paths.db_path()).unwrap();
+    let config = ConfigStore::from_shared(shared_db.clone()).unwrap();
+    let llm = LlmHub::from_env(LlmStore::from_shared(shared_db.clone()).ok()).unwrap();
+    let agents = AgentStore::new(paths.clone());
+    agents.ensure_hub_bootstrapped().unwrap();
+    let sessions = SessionStore::new(paths.clone());
+    let archive = ArchiveStore::from_shared(shared_db.clone()).unwrap();
+    let memory = MemoryStore::from_shared(paths.clone(), shared_db.clone()).unwrap();
+    let tasks = HubTaskStore::from_shared(paths.clone(), shared_db.clone()).unwrap();
+    let schedules = ScheduleStore::from_shared(shared_db.clone()).unwrap();
+    let collab = CollabStore::from_shared(shared_db.clone()).unwrap();
+    let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
+    let devices = DeviceHub::from_shared(shared_db.clone()).unwrap();
+    let issues = WorkIssueStore::from_shared(shared_db.clone()).unwrap();
+    let credentials = CredentialStore::from_shared(paths.data_dir(), shared_db).unwrap();
+    let capabilities = CapabilityRegistry::discover(dir.path());
+
+    let runtime = Runtime::from_llm_hub(
+        &llm,
+        agents,
+        sessions,
+        archive,
+        memory,
+        tasks,
+        schedules,
+        collab,
+        capabilities,
+        CompactPolicy::from_env(),
+        dir.path(),
+    )
+    .with_credentials(credentials.clone())
+    .with_runtime_mode(RuntimeMode::ConsumerApp)
+    .with_capability_plugin_enabled(false);
+
+    let browser = BrowserManager::new(data_dir);
+    let web_access = ServerWebAccess::new(config.clone(), dir.path());
+    let moralink = MoraLinkBridge::new(credentials, config.clone());
+    let daemon = DaemonManager::new(
+        config.clone(),
+        dir.path().to_path_buf(),
+        8000,
+        "127.0.0.1:8000".to_owned(),
+    );
+    if require_remote_auth {
+        let _ = daemon.update_settings(astmora_server::daemon::UpdateDaemonAuthRequest {
+            require_remote_auth: Some(true),
+            name: None,
+            public_urls: None,
+        });
+    }
+    let mesh = MeshManager::new(config.clone(), dir.path().join(".astmora"));
+
+    let app = router_with_all_extensions_daemon_and_mesh(
+        AppState {
+            llm,
+            runtime,
+            workspace_root: dir.path().to_path_buf(),
+            bus,
+            devices,
+            issues,
+            config,
+        },
+        browser,
+        moralink,
+        web_access,
+        daemon.clone(),
+        mesh.clone(),
+    );
+    mesh.attach_router(app.clone()).await;
+
+    (app, mesh, daemon, dir)
+}
+
+#[tokio::test]
+async fn mesh_peer_cannot_bypass_loopback_guards() {
+    let (app, _mesh, _daemon, _dir) = build_test_app_with_mesh(true).await;
+
+    let privileged_routes = [
+        ("POST", "/api/pair/create", Some("{}")),
+        ("GET", "/api/pair/devices", None),
+        (
+            "PUT",
+            "/api/daemon/auth",
+            Some(r#"{"require_remote_auth":false}"#),
+        ),
+        ("PUT", "/api/web-access", Some(r#"{"enabled":true}"#)),
+        (
+            "POST",
+            "/api/mesh/hub/login",
+            Some(r#"{"handle":"evil","password":"password123"}"#),
+        ),
+    ];
+
+    // Both cross-account and same-account Mesh peers must be rejected from loopback-only routes.
+    for is_same_account in [false, true] {
+        for (method, path, body) in privileged_routes {
+            let mut builder = Request::builder().method(method).uri(path);
+            if body.is_some() {
+                builder = builder.header("content-type", "application/json");
+            }
+            let mut req = builder
+                .body(match body {
+                    Some(b) => Body::from(b),
+                    None => Body::empty(),
+                })
+                .unwrap();
+            req.extensions_mut().insert(MeshPeerContext {
+                remote_node_id: "node_remote".into(),
+                account_id: "acc_1".into(),
+                is_same_account,
+                scopes: vec![SCOPE_WORKBENCH.into(), SCOPE_XFER.into()],
+            });
+
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "expected 403 for {method} {path} with MeshPeerContext (same_account={is_same_account})"
+            );
+        }
+    }
+
+    // MeshPeerContext missing `workbench` scope gets 403 on workbench API routes
+    let mut xfer_only_req = Request::builder()
+        .method("GET")
+        .uri("/api/agent")
+        .body(Body::empty())
+        .unwrap();
+    xfer_only_req.extensions_mut().insert(MeshPeerContext {
+        remote_node_id: "node_xfer_only".into(),
+        account_id: "acc_2".into(),
+        is_same_account: false,
+        scopes: vec![SCOPE_XFER.into()],
+    });
+    let xfer_resp = app.clone().oneshot(xfer_only_req).await.unwrap();
+    assert_eq!(xfer_resp.status(), StatusCode::FORBIDDEN);
+
+    // MeshPeerContext with `workbench` scope passes remote_auth_middleware even with require_remote_auth = true
+    let mut wb_req = Request::builder()
+        .method("GET")
+        .uri("/api/agent")
+        .body(Body::empty())
+        .unwrap();
+    wb_req.extensions_mut().insert(MeshPeerContext {
+        remote_node_id: "node_wb".into(),
+        account_id: "acc_2".into(),
+        is_same_account: false,
+        scopes: vec![SCOPE_WORKBENCH.into()],
+    });
+    let wb_resp = app.clone().oneshot(wb_req).await.unwrap();
+    assert_eq!(wb_resp.status(), StatusCode::OK);
+
+    // Genuine local loopback TCP client (no MeshPeerContext, loopback ConnectInfo) still works
+    let mut local_req = Request::builder()
+        .method("POST")
+        .uri("/api/pair/create")
+        .body(Body::empty())
+        .unwrap();
+    local_req.extensions_mut().insert(ConnectInfo(
+        "127.0.0.1:43210".parse::<SocketAddr>().unwrap(),
+    ));
+    let local_resp = app.clone().oneshot(local_req).await.unwrap();
+    assert_eq!(local_resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn mesh_in_process_workbench_tunnel_http_ws_and_security() {
+    // 1. Boot in-process HubServer (control plane + embedded iroh-relay)
+    let hub = HubServer::start(HubConfig {
+        http_bind: "127.0.0.1:0".parse().unwrap(),
+        relay_bind: "127.0.0.1:0".parse().unwrap(),
+        public_hub_url: None,
+        public_relay_url: None,
+        db_path: None,
+        allow_register: true,
+        allow_anonymous_enroll: true,
+        access_key: None,
+        addr_ttl_secs: 300,
+    })
+    .await
+    .unwrap();
+
+    let (app, mesh_a, _daemon, dir_a) = build_test_app_with_mesh(true).await;
+    // Also spawn TCP listener to simulate local workbench host running alongside Mesh
+    let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_serve = app.clone();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(
+            tcp_listener,
+            app_serve.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    // 2. Register account and Host A node on Hub, attached directly to Axum Router via MeshManager
+    let kp_a = DeviceKeypair::generate("host-a");
+    let client_a =
+        astmora_mesh::HubClient::new(hub.http_url().clone(), kp_a.secret_key.clone()).unwrap();
+    let acc = client_a
+        .register_account("mesh-owner", "pass1234")
+        .await
+        .unwrap();
+    client_a
+        .register_device(&RegisterDeviceRequest {
+            name: "host-a".into(),
+            legacy_device_id: None,
+            machine_id: None,
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            app_version: "0.1.0".into(),
+            capabilities: DeviceCapabilitiesDto::default(),
+        })
+        .await
+        .unwrap();
+
+    let node_a = MeshNode::start_with_session(
+        MeshNodeConfig::new(hub.http_url().clone(), kp_a, dir_a.path().join("xfer-a")),
+        Some(acc.session_token.clone()),
+    )
+    .await
+    .unwrap();
+    let node_a_id = node_a.node_id();
+    mesh_a
+        .attach_started_node(
+            node_a,
+            hub.http_url().to_string(),
+            acc.account_id.clone(),
+            acc.handle.clone(),
+        )
+        .await;
+
+    // 3. Register Client B under the same account
+    let dir_b = tempfile::tempdir().unwrap();
+    let kp_b = DeviceKeypair::generate("client-b");
+    let client_b =
+        astmora_mesh::HubClient::new(hub.http_url().clone(), kp_b.secret_key.clone()).unwrap();
+    client_b.set_session_token(Some(acc.session_token.clone()));
+    client_b
+        .register_device(&RegisterDeviceRequest {
+            name: "client-b".into(),
+            legacy_device_id: None,
+            machine_id: None,
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            app_version: "0.1.0".into(),
+            capabilities: DeviceCapabilitiesDto::default(),
+        })
+        .await
+        .unwrap();
+
+    let node_b = MeshNode::start_with_session(
+        MeshNodeConfig::new(hub.http_url().clone(), kp_b, dir_b.path().join("xfer-b")),
+        Some(acc.session_token.clone()),
+    )
+    .await
+    .unwrap();
+    let node_b_id = node_b.node_id().to_string();
+    node_b.sync_authorizations().await.unwrap();
+
+    // 4. Open LoopbackTunnel from Client B -> Host A's in-process Axum Router
+    let tunnel = node_b.open_workbench_tunnel(node_a_id).await.unwrap();
+    let http = reqwest::Client::new();
+
+    let health = http
+        .get(format!("{}/health", tunnel.base_url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(health.status(), reqwest::StatusCode::OK);
+
+    // Authenticated via MeshPeerContext without needing legacy device_token
+    let agents_resp = http
+        .get(format!("{}/api/agent", tunnel.base_url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(agents_resp.status(), reqwest::StatusCode::OK);
+
+    // Loopback-only pairing route MUST be rejected (403) across the Mesh tunnel!
+    let spoof_pair = http
+        .post(format!("{}/api/pair/create", tunnel.base_url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spoof_pair.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // WebSocket `/ws` works directly over the in-process Hyper+Axum QUIC stream
+    let (mut ws_stream, _) = tokio_tungstenite::connect_async(tunnel.ws_url("/ws"))
+        .await
+        .expect("connect /ws over mesh tunnel");
+    ws_stream
+        .send(WsMsg::Text(json!({ "type": "ping" }).to_string().into()))
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(5), ws_stream.next())
+        .await
+        .expect("ws reply timeout")
+        .expect("ws stream open")
+        .expect("ws frame ok");
+    let reply_text = reply.into_text().unwrap();
+    assert!(
+        reply_text.contains("pong") || !reply_text.is_empty(),
+        "unexpected ws reply: {reply_text}"
+    );
+
+    // Hello over the Mesh WS tunnel must record cryptographically authenticated `mesh_node_id`.
+    ws_stream
+        .send(WsMsg::Text(
+            json!({
+                "type": "hello",
+                "clientId": "dev-b",
+                "clientType": "cli",
+                "name": "client-b",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let mut saw_hello_ok = false;
+    for _ in 0..8 {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), ws_stream.next())
+            .await
+            .expect("hello.ok timeout")
+            .expect("ws open")
+            .expect("ws frame");
+        if let Ok(text) = frame.into_text() {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                if v.get("type").and_then(|t| t.as_str()) == Some("hello.ok") {
+                    saw_hello_ok = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(saw_hello_ok, "expected hello.ok over mesh ws tunnel");
+
+    let devices_resp = http
+        .get(format!("{}/api/devices", tunnel.base_url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(devices_resp.status(), reqwest::StatusCode::OK);
+    let devices_json: serde_json::Value = devices_resp.json().await.unwrap();
+    let dev_b = devices_json["devices"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|d| d["id"] == "dev-b"))
+        .expect("dev-b present in /api/devices");
+    assert_eq!(dev_b["online"], true);
+    assert_eq!(dev_b["mesh_node_id"], node_b_id);
+
+    let _ = ws_stream.close(None).await;
+
+    tunnel.shutdown().await;
+    server_task.abort();
+    node_b.shutdown().await;
+    mesh_a.shutdown().await;
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn accountless_enroll_and_same_owner_pair_uri_e2e() {
+    let hub = HubServer::start(HubConfig {
+        http_bind: "127.0.0.1:0".parse().unwrap(),
+        relay_bind: "127.0.0.1:0".parse().unwrap(),
+        public_hub_url: None,
+        public_relay_url: None,
+        db_path: None,
+        allow_register: false,
+        allow_anonymous_enroll: true,
+        access_key: None,
+        addr_ttl_secs: 300,
+    })
+    .await
+    .unwrap();
+
+    let (_app_a, mesh_a, _daemon_a, _dir_a) = build_test_app_with_mesh(true).await;
+    let status_a = mesh_a
+        .connect_anonymous(
+            Some(hub.http_url().to_string()),
+            Some("host-a".into()),
+            None,
+        )
+        .await
+        .expect("host A connects without account");
+    assert_eq!(status_a.status, "ready");
+    assert_eq!(status_a.auth_mode, "anonymous");
+
+    let invite = mesh_a
+        .create_pair_invite(vec![], Some(300), PairInviteMode::SameOwner)
+        .await
+        .expect("create SameOwner invite");
+    assert_eq!(invite.mode, PairInviteMode::SameOwner);
+
+    // Fresh Device B is NOT connected yet; redeeming the astmora://mesh-pair? URI auto-enrolls
+    // anonymously to Hub and merges B into A's trust ring.
+    let (_app_b, mesh_b, _daemon_b, _dir_b) = build_test_app_with_mesh(true).await;
+    let grant = mesh_b
+        .redeem_pair_invite(&invite.pair_uri)
+        .await
+        .expect("auto-enroll and redeem SameOwner URI");
+    assert_eq!(grant.mode, PairInviteMode::SameOwner);
+
+    let status_b = mesh_b.status_view().await;
+    assert_eq!(status_b.status, "ready");
+    assert_eq!(status_b.auth_mode, "anonymous");
+    assert_eq!(status_b.account_id.as_deref(), Some(grant.owner_account_id.as_str()));
+
+    let tunnel = mesh_b
+        .open_tunnel(&status_a.node_id)
+        .await
+        .expect("open workbench tunnel across SameOwner trust ring");
+    let http = reqwest::Client::new();
+    let health = http
+        .get(format!("{}/health", tunnel.local_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(health.status(), reqwest::StatusCode::OK);
+    let agent = http
+        .get(format!("{}/api/agent", tunnel.local_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(agent.status(), reqwest::StatusCode::OK);
+
+    mesh_b.shutdown().await;
+    mesh_a.shutdown().await;
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn mesh_remote_hands_rpc_and_security_e2e() {
+    let hub = HubServer::start(HubConfig {
+        http_bind: "127.0.0.1:0".parse().unwrap(),
+        relay_bind: "127.0.0.1:0".parse().unwrap(),
+        public_hub_url: None,
+        public_relay_url: None,
+        db_path: None,
+        allow_register: false,
+        allow_anonymous_enroll: true,
+        access_key: None,
+        addr_ttl_secs: 300,
+    })
+    .await
+    .unwrap();
+
+    // Host A = target execution host (like worker-host-a)
+    let (app_a, mesh_a, _daemon_a, dir_a) = build_test_app_with_mesh(true).await;
+
+    // 1. Plain local HTTP caller WITHOUT MeshPeerContext must receive 403 on Mesh RPC endpoints
+    let unauth_req = Request::builder()
+        .method("POST")
+        .uri("/api/mesh/rpc/tool")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"name":"bash","arguments":{"command":"echo hi"}}"#))
+        .unwrap();
+    let unauth_resp = app_a.clone().oneshot(unauth_req).await.unwrap();
+    assert_eq!(unauth_resp.status(), StatusCode::FORBIDDEN);
+
+    // 2. Group-only (non-workbench) Mesh peer must also receive 403 on Mesh RPC endpoints
+    let mut group_only_req = Request::builder()
+        .method("GET")
+        .uri("/api/mesh/rpc/info")
+        .body(Body::empty())
+        .unwrap();
+    group_only_req.extensions_mut().insert(MeshPeerContext {
+        remote_node_id: "node_group_peer".into(),
+        account_id: "acc_other".into(),
+        is_same_account: false,
+        scopes: vec![SCOPE_XFER.into()],
+    });
+    let group_only_resp = app_a.clone().oneshot(group_only_req).await.unwrap();
+    assert_eq!(group_only_resp.status(), StatusCode::FORBIDDEN);
+
+    // 3. Connect Host A & Host B into the same accountless SameOwner trust ring
+    let status_a = mesh_a
+        .connect_anonymous(
+            Some(hub.http_url().to_string()),
+            Some("dev-target".into()),
+            None,
+        )
+        .await
+        .unwrap();
+    let invite = mesh_a
+        .create_pair_invite(vec![], Some(300), PairInviteMode::SameOwner)
+        .await
+        .unwrap();
+
+    let (app_b, mesh_b, _daemon_b, _dir_b) = build_test_app_with_mesh(true).await;
+    mesh_b.redeem_pair_invite(&invite.pair_uri).await.unwrap();
+    let nodes = mesh_b.list_nodes().await.unwrap();
+    assert!(nodes.iter().any(|n| n.node_id == status_a.node_id));
+
+    // 4. Host B fetches Host A info, runs remote write/read/bash Hands over Mesh QUIC
+    let info = mesh_b.fetch_remote_info(&status_a.node_id).await.unwrap();
+    assert_eq!(info["hands"], json!(true));
+    assert_eq!(
+        info["workspace"].as_str().unwrap(),
+        dir_a.path().display().to_string()
+    );
+
+    let write_out = mesh_b
+        .execute_workspace_tool(
+            &status_a.node_id,
+            "write",
+            &json!({ "path": "mesh_probe.txt", "content": "hello-from-mesh-rpc" }),
+        )
+        .await;
+    assert!(write_out.ok, "mesh write failed: {}", write_out.content);
+
+    let read_out = mesh_b
+        .execute_workspace_tool(
+            &status_a.node_id,
+            "read",
+            &json!({ "path": "mesh_probe.txt" }),
+        )
+        .await;
+    assert!(read_out.ok, "mesh read failed: {}", read_out.content);
+    assert!(
+        read_out.content.contains("hello-from-mesh-rpc"),
+        "unexpected read output: {}",
+        read_out.content
+    );
+
+    let bash_out = mesh_b
+        .execute_workspace_tool(
+            &status_a.node_id,
+            "bash",
+            &json!({ "command": "cat mesh_probe.txt" }),
+        )
+        .await;
+    assert!(bash_out.ok, "mesh bash failed: {}", bash_out.content);
+    assert!(
+        bash_out.content.contains("hello-from-mesh-rpc"),
+        "unexpected bash output: {}",
+        bash_out.content
+    );
+
+    // 5. Host B's /api/clients and /api/devices expose `mesh:<node_a_id>`
+    let clients_resp = app_b
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/clients")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(clients_resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(clients_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let expected_id = format!("mesh:{}", status_a.node_id);
+    assert!(
+        parsed["clients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"].as_str() == Some(expected_id.as_str()) && c["source"] == "mesh"),
+        "expected {expected_id} in /api/clients: {parsed}"
+    );
+
+    mesh_b.shutdown().await;
+    mesh_a.shutdown().await;
+    hub.shutdown().await;
+}

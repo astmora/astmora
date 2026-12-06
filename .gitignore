@@ -1,0 +1,61 @@
+# Companion / separate repositories (managed outside this monorepo)
+/astmora-plugins/
+/astmora-site/
+
+# Local ops scripts, internal design drafts, and private eval harnesses
+/scripts/
+/astmora-core/docs/
+/astmora-core/evals/
+/astmora-core/AGENTS.md
+/astmora-app/docs/
+/astmora-app/scripts/
+/astmora-app/AGENTS.md
+/astmora-app/clients/desktop/niri-pet.kdl
+
+# Local runtime state, vaults, installed plugin caches, and secrets
+/.data/
+/data/
+**/.data/
+/astmora-core/data/
+/astmora-app/data/
+/astmora-app/vault/
+/astmora-app/projects/
+/astmora-app/capabilities/packs/
+/astmora-app/capabilities/plugins/
+/astmora-app/capabilities/blueprints/
+**/.astmora/
+**/.serena/
+**/.trash/
+/astmora-app/.astmora_write_probe.bak
+
+# Secrets and local environment overrides
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.jks
+*.keystore
+/astmora-app/clients/app/android/local.properties
+/astmora-app/clients/app/android/debug-signing.properties
+
+# Rust / Node / Python / Android build artifacts
+**/target/
+**/node_modules/
+/astmora-app/dist/
+/astmora-app/clients/app/dist/
+/astmora-app/clients/app/android/build/
+/astmora-app/clients/app/android/app/build/
+/astmora-app/clients/app/android/.gradle/
+**/.pytest_cache/
+**/__pycache__/
+*.pyc
+.venv/
+
+# Databases, logs, and OS files
+*.db
+*.db-wal
+*.db-shm
+*.log
+.DS_Store
+Thumbs.db

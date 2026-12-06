@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-upsert-shared-host"
+description = "Enables the upsert_shared_host command without any pre-configured scope."
+commands.allow = ["upsert_shared_host"]
+
+[[permission]]
+identifier = "deny-upsert-shared-host"
+description = "Denies the upsert_shared_host command without any pre-configured scope."
+commands.deny = ["upsert_shared_host"]

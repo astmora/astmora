@@ -1,0 +1,1496 @@
+use std::{
+    net::IpAddr,
+    path::{Path as FsPath, PathBuf},
+};
+
+use axum::{
+    extract::{Extension, Path, Query, State},
+    http::{
+        header::{HeaderName, HeaderValue},
+        StatusCode,
+    },
+    Json,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::sync::watch;
+
+use crate::{
+    llm::{
+        AcpTurnRequest, CompletionRequest, LlmClient, LlmMessage, ModelConfig, Protocol,
+        ProviderConfig,
+    },
+    mesh::{parse_mesh_node_id, MeshManager},
+    moralink::{parse_moralink_asset_id, MoraLinkBridge, MORALINK_CLI_MISSING_MSG},
+};
+
+use super::{ApiError, AppState};
+
+const MAX_EXTRA_HEADERS: usize = 32;
+const MAX_HEADER_NAME_LEN: usize = 128;
+const MAX_HEADER_VALUE_LEN: usize = 4096;
+const REDACTED_HEADER_VALUE: &str = "***";
+const MAX_COMPLETE_PROMPT_BYTES: usize = 512 * 1024;
+const MAX_COMPLETE_SYSTEM_BYTES: usize = 128 * 1024;
+const MAX_COMPLETE_TOKENS: u32 = 131_072;
+const MAX_REASONING_EFFORT_LEN: usize = 32;
+const MAX_CALLS_LIMIT: usize = 200;
+
+const PROTECTED_HEADER_NAMES: [&str; 8] = [
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "upgrade",
+    "te",
+    "trailer",
+    "keep-alive",
+];
+
+const CLOUD_METADATA_HOSTS: [&str; 2] = ["metadata.google.internal", "metadata.goog"];
+
+fn bad_request(message: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, message)
+}
+
+fn is_forbidden_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    ip.is_unspecified() || ip.is_link_local() || ip.is_broadcast() || ip.is_multicast()
+}
+
+fn is_forbidden_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_forbidden_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if v6.is_unspecified() || v6.is_multicast() {
+                return true;
+            }
+            if (v6.segments()[0] & 0xffc0) == 0xfe80 {
+                return true;
+            }
+            v6.to_ipv4_mapped().is_some_and(is_forbidden_ipv4)
+        }
+    }
+}
+
+/// Validate a provider `base_url`: only plain http(s) endpoints, no embedded credentials,
+/// query, fragment, control characters or cloud-metadata / reserved IPs. Loopback and private
+/// LAN addresses stay allowed so local Ollama / vLLM endpoints keep working.
+fn validate_provider_base_url(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(bad_request("provider 'base_url' is required"));
+    }
+    if trimmed
+        .chars()
+        .any(|c| (c as u32) < 0x20 || c as u32 == 0x7f || c.is_whitespace())
+    {
+        return Err(bad_request(
+            "provider 'base_url' must not contain control characters or whitespace",
+        ));
+    }
+    let url = reqwest::Url::parse(trimmed)
+        .map_err(|e| bad_request(format!("provider 'base_url' is not a valid URL: {e}")))?;
+    let scheme = url.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err(bad_request("provider 'base_url' must use http or https"));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(bad_request(
+            "provider 'base_url' must not embed credentials",
+        ));
+    }
+    if url.query().is_some() {
+        return Err(bad_request("provider 'base_url' must not contain a query"));
+    }
+    if url.fragment().is_some() {
+        return Err(bad_request("provider 'base_url' must not contain a fragment"));
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| bad_request("provider 'base_url' must contain a host"))?;
+    let host_for_ip = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = host_for_ip.parse::<IpAddr>() {
+        if is_forbidden_ip(ip) {
+            return Err(bad_request(
+                "provider 'base_url' must not target a reserved or link-local address",
+            ));
+        }
+    } else {
+        let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+        if CLOUD_METADATA_HOSTS.contains(&normalized.as_str()) {
+            return Err(bad_request(
+                "provider 'base_url' must not target a cloud metadata endpoint",
+            ));
+        }
+    }
+    Ok(url.as_str().trim_end_matches('/').to_owned())
+}
+
+fn same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+fn base_urls_same_origin(existing: &str, candidate: &str) -> bool {
+    match (
+        reqwest::Url::parse(existing.trim()),
+        reqwest::Url::parse(candidate.trim()),
+    ) {
+        (Ok(a), Ok(b)) => same_origin(&a, &b),
+        _ => false,
+    }
+}
+
+fn is_sensitive_header_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "authorization" | "proxy-authorization" | "cookie" | "set-cookie"
+    ) || ["api-key", "apikey", "token", "secret", "auth"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
+fn has_redacted_sensitive_header(extra_headers: &Value) -> bool {
+    extra_headers.as_object().is_some_and(|map| {
+        map.iter().any(|(name, value)| {
+            is_sensitive_header_name(name) && value.as_str() == Some(REDACTED_HEADER_VALUE)
+        })
+    })
+}
+
+fn restore_redacted_headers(new_headers: &mut Value, old_headers: &Value) {
+    let (Some(new_map), Some(old_map)) = (new_headers.as_object_mut(), old_headers.as_object())
+    else {
+        return;
+    };
+    for (name, value) in new_map.iter_mut() {
+        if is_sensitive_header_name(name) && value.as_str() == Some(REDACTED_HEADER_VALUE) {
+            if let Some(old) = old_map.get(name) {
+                *value = old.clone();
+            }
+        }
+    }
+}
+
+fn validate_extra_headers(val: &mut Value) -> Result<(), ApiError> {
+    if val.is_null() {
+        *val = json!({});
+    }
+    let Some(map) = val.as_object() else {
+        return Err(bad_request("'extra_headers' must be a JSON object"));
+    };
+    if map.len() > MAX_EXTRA_HEADERS {
+        return Err(bad_request(format!(
+            "'extra_headers' cannot exceed {MAX_EXTRA_HEADERS} entries"
+        )));
+    }
+    for (name, value) in map.iter() {
+        if name.is_empty() || name.len() > MAX_HEADER_NAME_LEN {
+            return Err(bad_request(
+                "'extra_headers' names must be 1..=128 bytes",
+            ));
+        }
+        if HeaderName::from_bytes(name.as_bytes()).is_err() {
+            return Err(bad_request(format!(
+                "'extra_headers' name '{name}' is not a valid HTTP header name"
+            )));
+        }
+        if PROTECTED_HEADER_NAMES
+            .iter()
+            .any(|protected| name.eq_ignore_ascii_case(protected))
+        {
+            return Err(bad_request(format!(
+                "'extra_headers' cannot override the protected header '{name}'"
+            )));
+        }
+        let Some(raw) = value.as_str() else {
+            return Err(bad_request(format!(
+                "'extra_headers' value for '{name}' must be a string"
+            )));
+        };
+        if raw.len() > MAX_HEADER_VALUE_LEN {
+            return Err(bad_request(format!(
+                "'extra_headers' value for '{name}' exceeds {MAX_HEADER_VALUE_LEN} bytes"
+            )));
+        }
+        if HeaderValue::from_str(raw).is_err() {
+            return Err(bad_request(format!(
+                "'extra_headers' value for '{name}' is not a valid HTTP header value"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_entity_id(raw: &str, field: &str, max_len: usize) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(bad_request(format!("'{field}' cannot be empty")));
+    }
+    if trimmed.chars().count() > max_len {
+        return Err(bad_request(format!(
+            "'{field}' cannot exceed {max_len} characters"
+        )));
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(bad_request(format!(
+            "'{field}' must not contain whitespace or control characters"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RefreshQuery {
+    #[serde(default)]
+    pub refresh: bool,
+    #[serde(default)]
+    pub device_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AcpListQuery {
+    #[serde(default)]
+    pub device_id: Option<String>,
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CallsQuery {
+    pub agent_id: Option<String>,
+    pub window_id: Option<String>,
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+}
+
+fn default_limit() -> usize {
+    50
+}
+
+fn empty_json_object() -> Value {
+    json!({})
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProviderProbeBody {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub vendor: String,
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub default_protocol: Protocol,
+    #[serde(default = "empty_json_object")]
+    pub extra_headers: Value,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProviderTestBody {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub vendor: String,
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub default_protocol: Protocol,
+    #[serde(default = "empty_json_object")]
+    pub extra_headers: Value,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+fn resolve_provider_draft(
+    state: &AppState,
+    id: String,
+    vendor: String,
+    base_url: String,
+    api_key: String,
+    default_protocol: Protocol,
+    mut extra_headers: Value,
+) -> Result<(ProviderConfig, bool), ApiError> {
+    let base_url = validate_provider_base_url(&base_url)?;
+    validate_extra_headers(&mut extra_headers)?;
+    let mut provider = ProviderConfig {
+        id: id.trim().to_owned(),
+        vendor: vendor.trim().to_owned(),
+        base_url,
+        api_key: api_key.trim().to_owned(),
+        default_protocol,
+        extra_headers,
+        enabled: true,
+    };
+    let mut matches_saved_enabled = false;
+    if !provider.id.is_empty() {
+        if let Some(store) = state.llm.api().store() {
+            if let Ok(existing_list) = store.list_providers() {
+                if let Some(existing) = existing_list.into_iter().find(|p| p.id == provider.id) {
+                    if base_urls_same_origin(&existing.base_url, &provider.base_url) {
+                        if provider.api_key.is_empty() {
+                            provider.api_key = existing.api_key.clone();
+                        }
+                        let extra_empty = provider
+                            .extra_headers
+                            .as_object()
+                            .is_none_or(|m| m.is_empty());
+                        if extra_empty {
+                            provider.extra_headers = existing.extra_headers.clone();
+                        } else {
+                            restore_redacted_headers(
+                                &mut provider.extra_headers,
+                                &existing.extra_headers,
+                            );
+                        }
+                    } else {
+                        if provider.api_key.is_empty() && !existing.api_key.trim().is_empty() {
+                            return Err(bad_request(
+                                "cannot reuse the saved 'api_key' for a different base_url origin; provide it explicitly",
+                            ));
+                        }
+                        if has_redacted_sensitive_header(&provider.extra_headers) {
+                            return Err(bad_request(
+                                "cannot reuse saved sensitive headers for a different base_url origin; provide them explicitly",
+                            ));
+                        }
+                    }
+                    matches_saved_enabled = existing.enabled
+                        && existing.base_url.trim().trim_end_matches('/') == provider.base_url
+                        && existing.default_protocol == provider.default_protocol;
+                }
+            }
+        }
+    }
+    Ok((provider, matches_saved_enabled))
+}
+
+#[derive(Debug, Serialize)]
+struct PublicProviderView {
+    id: String,
+    vendor: String,
+    base_url: String,
+    has_api_key: bool,
+    default_protocol: Protocol,
+    extra_headers: Value,
+    enabled: bool,
+}
+
+impl From<ProviderConfig> for PublicProviderView {
+    fn from(p: ProviderConfig) -> Self {
+        let mut extra_headers = p.extra_headers;
+        if let Some(map) = extra_headers.as_object_mut() {
+            for (name, value) in map.iter_mut() {
+                if is_sensitive_header_name(name)
+                    && value.as_str().is_some_and(|s| !s.is_empty())
+                {
+                    *value = json!(REDACTED_HEADER_VALUE);
+                }
+            }
+        }
+        Self {
+            id: p.id,
+            vendor: p.vendor,
+            base_url: p.base_url,
+            has_api_key: !p.api_key.trim().is_empty(),
+            default_protocol: p.default_protocol,
+            extra_headers,
+            enabled: p.enabled,
+        }
+    }
+}
+
+pub async fn catalog(
+    State(state): State<AppState>,
+    Query(query): Query<RefreshQuery>,
+) -> Json<Value> {
+    let snapshot = state.llm.catalog_snapshot(query.refresh).await;
+    Json(serde_json::to_value(snapshot).unwrap_or_else(|_| json!({})))
+}
+
+pub async fn list_providers(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let Some(store) = state.llm.api().store() else {
+        return Ok(Json(json!({ "providers": [] })));
+    };
+    let providers: Vec<PublicProviderView> = store
+        .list_providers()?
+        .into_iter()
+        .map(PublicProviderView::from)
+        .collect();
+    Ok(Json(json!({ "providers": providers })))
+}
+
+pub async fn upsert_provider(
+    State(state): State<AppState>,
+    Json(mut provider): Json<ProviderConfig>,
+) -> Result<Json<Value>, ApiError> {
+    provider.id = validate_entity_id(&provider.id, "provider id", 128)?;
+    provider.vendor = provider.vendor.trim().to_owned();
+    provider.api_key = provider.api_key.trim().to_owned();
+    provider.base_url = validate_provider_base_url(&provider.base_url)?;
+    validate_extra_headers(&mut provider.extra_headers)?;
+    let store = state.llm.api().store().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "LLM persistent store is not configured",
+        )
+    })?;
+    if let Ok(existing_list) = store.list_providers() {
+        if let Some(existing) = existing_list.into_iter().find(|p| p.id == provider.id) {
+            if base_urls_same_origin(&existing.base_url, &provider.base_url) {
+                if provider.api_key.is_empty() {
+                    provider.api_key = existing.api_key.clone();
+                }
+                let extra_empty = provider
+                    .extra_headers
+                    .as_object()
+                    .is_none_or(|m| m.is_empty());
+                if extra_empty {
+                    provider.extra_headers = existing.extra_headers.clone();
+                } else {
+                    restore_redacted_headers(&mut provider.extra_headers, &existing.extra_headers);
+                }
+            } else {
+                if provider.api_key.is_empty() && !existing.api_key.trim().is_empty() {
+                    return Err(bad_request(
+                        "cannot reuse the saved 'api_key' for a different base_url origin; provide it explicitly",
+                    ));
+                }
+                if has_redacted_sensitive_header(&provider.extra_headers) {
+                    return Err(bad_request(
+                        "cannot reuse saved sensitive headers for a different base_url origin; provide them explicitly",
+                    ));
+                }
+            }
+        }
+    }
+    store.upsert_provider(&provider)?;
+    Ok(Json(json!({ "provider": PublicProviderView::from(provider) })))
+}
+
+pub async fn delete_provider(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let store = state.llm.api().store().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "LLM persistent store is not configured",
+        )
+    })?;
+    let deleted = store.delete_provider(&id)?;
+    if !deleted {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("provider '{id}' not found"),
+        ));
+    }
+    Ok(Json(json!({ "deleted": id })))
+}
+
+pub async fn scan_providers(State(state): State<AppState>) -> Json<Value> {
+    let discovered = state.llm.api().scan_upstream_models(true).await;
+    let mut ids: Vec<String> = discovered.into_keys().collect();
+    ids.sort();
+    Json(json!({ "discovered_count": ids.len(), "model_ids": ids }))
+}
+
+pub async fn probe_provider(
+    State(state): State<AppState>,
+    Json(body): Json<ProviderProbeBody>,
+) -> Result<Json<Value>, ApiError> {
+    if body.base_url.trim().is_empty() {
+        return Err(bad_request("provider 'base_url' is required"));
+    }
+    let (provider, matches_saved_enabled) = resolve_provider_draft(
+        &state,
+        body.id,
+        body.vendor,
+        body.base_url,
+        body.api_key,
+        body.default_protocol,
+        body.extra_headers,
+    )?;
+    let report = state.llm.api().scan_provider_models(&provider).await;
+    if report.ok && matches_saved_enabled {
+        state
+            .llm
+            .api()
+            .cache_provider_discovered_models(&provider, &report.model_ids);
+    }
+    Ok(Json(serde_json::to_value(report).unwrap_or_else(|_| json!({}))))
+}
+
+pub async fn test_provider(
+    State(state): State<AppState>,
+    Json(body): Json<ProviderTestBody>,
+) -> Result<Json<Value>, ApiError> {
+    if body.base_url.trim().is_empty() {
+        return Err(bad_request("provider 'base_url' is required"));
+    }
+    let (provider, matches_saved_enabled) = resolve_provider_draft(
+        &state,
+        body.id,
+        body.vendor,
+        body.base_url,
+        body.api_key,
+        body.default_protocol,
+        body.extra_headers,
+    )?;
+    let report = state
+        .llm
+        .api()
+        .test_provider(&provider, body.model.as_deref())
+        .await;
+    if report.ok && matches_saved_enabled && !report.discovered_models.is_empty() {
+        state
+            .llm
+            .api()
+            .cache_provider_discovered_models(&provider, &report.discovered_models);
+    }
+    Ok(Json(serde_json::to_value(report).unwrap_or_else(|_| json!({}))))
+}
+
+pub async fn list_models(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let Some(store) = state.llm.api().store() else {
+        return Ok(Json(json!({ "models": [] })));
+    };
+    let models = store.list_models()?;
+    Ok(Json(json!({
+        "default_model": state.llm.api().default_model(),
+        "models": models,
+    })))
+}
+
+pub async fn upsert_model(
+    State(state): State<AppState>,
+    Json(mut model): Json<ModelConfig>,
+) -> Result<Json<Value>, ApiError> {
+    model.id = validate_entity_id(&model.id, "model id", 160)?;
+    model.provider_id = validate_entity_id(&model.provider_id, "model provider_id", 128)?;
+    let store = state.llm.api().store().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "LLM persistent store is not configured",
+        )
+    })?;
+    store.upsert_model(&model)?;
+    Ok(Json(json!({ "model": model })))
+}
+
+pub async fn delete_model(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let store = state.llm.api().store().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "LLM persistent store is not configured",
+        )
+    })?;
+    let deleted = store.delete_model(&id)?;
+    if !deleted {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("model '{id}' not found"),
+        ));
+    }
+    Ok(Json(json!({ "deleted": id })))
+}
+
+pub async fn list_acp_agents(
+    State(state): State<AppState>,
+    Extension(moralink): Extension<MoraLinkBridge>,
+    Extension(mesh): Extension<MeshManager>,
+    Query(query): Query<AcpListQuery>,
+) -> Json<Value> {
+    let device_id = query
+        .device_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(node_id) = device_id.and_then(parse_mesh_node_id) {
+        let agents = match mesh.fetch_remote_acp_agents(node_id, query.refresh).await {
+            Ok(list) => list,
+            Err(_) => mesh.cached_acp_agents(node_id),
+        };
+        return Json(json!({
+            "device_id": device_id,
+            "agents": agents,
+        }));
+    }
+    if let Some(asset_id) = device_id.and_then(parse_moralink_asset_id) {
+        if !moralink.is_cli_available() {
+            return Json(json!({
+                "device_id": device_id,
+                "agents": [],
+                "unsupported": true,
+                "error": MORALINK_CLI_MISSING_MSG,
+            }));
+        }
+        let agents = match moralink.list_acp_agents(asset_id, query.refresh).await {
+            Ok(list) => list,
+            Err(_) => state.runtime.list_acp_agents_for_device(device_id),
+        };
+        return Json(json!({
+            "device_id": device_id,
+            "agents": agents,
+        }));
+    }
+    if device_id.is_none() {
+        state.llm.acp().refresh_catalog();
+    }
+    let agents = state.runtime.list_acp_agents_for_device(device_id);
+    Json(json!({
+        "device_id": device_id,
+        "agents": agents,
+    }))
+}
+
+pub async fn probe_acp_agent(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<RefreshQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let device_id = query
+        .device_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if device_id.is_none() && query.refresh {
+        state.llm.acp().clear_probe_cooldown();
+    }
+    match state
+        .runtime
+        .probe_acp_agent_for_device(device_id, &id)
+        .await
+    {
+        Some(info) => Ok(Json(serde_json::to_value(info).unwrap_or_else(|_| json!({})))),
+        None => Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("acp agent '{id}' not found"),
+        )),
+    }
+}
+
+pub async fn list_calls(
+    State(state): State<AppState>,
+    Query(query): Query<CallsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let Some(store) = state.llm.api().store() else {
+        return Ok(Json(json!({ "calls": [] })));
+    };
+    let rows = store.list_recent_calls(
+        query.agent_id.as_deref(),
+        query.window_id.as_deref(),
+        query.limit.clamp(1, MAX_CALLS_LIMIT),
+    )?;
+    Ok(Json(json!({ "calls": rows })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CompleteBody {
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub system: Option<String>,
+    pub prompt: String,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+}
+
+pub async fn complete(
+    State(state): State<AppState>,
+    Json(body): Json<CompleteBody>,
+) -> Result<Json<Value>, ApiError> {
+    if body.prompt.trim().is_empty() {
+        return Err(bad_request("'prompt' cannot be empty"));
+    }
+    if body.prompt.len() > MAX_COMPLETE_PROMPT_BYTES {
+        return Err(bad_request(format!(
+            "'prompt' cannot exceed {MAX_COMPLETE_PROMPT_BYTES} bytes"
+        )));
+    }
+    if let Some(sys) = body.system.as_deref() {
+        if sys.len() > MAX_COMPLETE_SYSTEM_BYTES {
+            return Err(bad_request(format!(
+                "'system' cannot exceed {MAX_COMPLETE_SYSTEM_BYTES} bytes"
+            )));
+        }
+    }
+    if let Some(t) = body.temperature {
+        if !(t.is_finite() && (0.0..=2.0).contains(&t)) {
+            return Err(bad_request("'temperature' must be between 0.0 and 2.0"));
+        }
+    }
+    if let Some(n) = body.max_tokens {
+        if !(1..=MAX_COMPLETE_TOKENS).contains(&n) {
+            return Err(bad_request(format!(
+                "'max_tokens' must be between 1 and {MAX_COMPLETE_TOKENS}"
+            )));
+        }
+    }
+    if let Some(effort) = body
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if effort.len() > MAX_REASONING_EFFORT_LEN
+            || effort.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(bad_request(
+                "'reasoning_effort' must be at most 32 characters without whitespace or control characters",
+            ));
+        }
+    }
+    let mut messages = Vec::new();
+    if let Some(sys) = body.system.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        messages.push(LlmMessage::system(sys));
+    }
+    messages.push(LlmMessage::user(body.prompt));
+
+    let req = CompletionRequest {
+        model: body.model,
+        messages,
+        tools: Vec::new(),
+        tool_choice: None,
+        max_output_tokens: body.max_tokens,
+        temperature: body.temperature,
+        reasoning_effort: body.reasoning_effort,
+        agent_id: Some("llm-smoke".to_owned()),
+        window_id: Some("http-complete".to_owned()),
+    };
+
+    let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+    let resp = state.llm.api().complete(req, None, Some(&mut cancel_rx)).await?;
+    Ok(Json(json!({
+        "id": resp.id,
+        "model": resp.model,
+        "provider_id": resp.provider_id,
+        "content": resp.content,
+        "thinking": resp.thinking,
+        "tool_calls": resp.tool_calls,
+        "usage": resp.usage,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AcpTurnBody {
+    pub prompt: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default = "default_read_only")]
+    pub read_only: bool,
+}
+
+fn default_read_only() -> bool {
+    true
+}
+
+pub async fn acp_turn(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<AcpTurnBody>,
+) -> Result<Json<Value>, ApiError> {
+    let id = validate_entity_id(&id, "acp agent id", 128)?;
+    if body.prompt.trim().is_empty() {
+        return Err(bad_request("'prompt' cannot be empty"));
+    }
+    if body.prompt.len() > MAX_COMPLETE_PROMPT_BYTES {
+        return Err(bad_request(format!(
+            "'prompt' cannot exceed {MAX_COMPLETE_PROMPT_BYTES} bytes"
+        )));
+    }
+    let cwd = match body
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            if raw.chars().any(|c| c.is_control()) {
+                return Err(bad_request(
+                    "'cwd' must not contain NUL or control characters",
+                ));
+            }
+            let path = PathBuf::from(raw);
+            if !FsPath::new(&path).is_dir() {
+                return Err(bad_request("'cwd' must be an existing directory"));
+            }
+            path
+        }
+        None => state.workspace_root.clone(),
+    };
+    let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+    let outcome = state
+        .llm
+        .acp()
+        .run_turn(
+            AcpTurnRequest {
+                agent_id: "llm-smoke".to_owned(),
+                window_id: format!("http-acp-{id}"),
+                acp_agent: id,
+                cwd,
+                prompt: body.prompt,
+                bootstrap_prompt: None,
+                images: Vec::new(),
+                existing_session_id: body.session_id,
+                read_only: body.read_only,
+                remote_hands_only: false,
+                acp_mode: body.mode,
+                acp_model: body.model,
+                mcp_servers: Vec::new(),
+            },
+            None,
+            Some(&mut cancel_rx),
+        )
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+
+    Ok(Json(json!({
+        "session_id": outcome.session_id,
+        "content": outcome.content,
+        "thinking": outcome.thinking,
+        "stop_reason": outcome.stop_reason,
+        "reused_session": outcome.reused_session,
+        "usage": outcome.usage,
+        "current_mode": outcome.current_mode,
+        "current_model": outcome.current_model,
+    })))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        net::SocketAddr,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex,
+        },
+    };
+
+    use async_trait::async_trait;
+    use tempfile::tempdir;
+    use tokio::sync::watch;
+
+    use crate::{
+        bus::AttentionBus,
+        capability::CapabilityRegistry,
+        config::ConfigStore,
+        devices::DeviceHub,
+        domain::{AgentStore, ArchiveStore, DataPaths, HubTaskStore, SessionStore},
+        issues::WorkIssueStore,
+        llm::{
+            AcpRuntime, ApiLlmClient, CompletionRequest, CompletionResponse, EventSink, LlmClient,
+            LlmError, LlmHub, LlmStore,
+        },
+        memory::MemoryStore,
+        runtime::{CompactPolicy, Runtime},
+    };
+
+    use super::*;
+
+    trait ResultExt<T> {
+        fn unwrap_ok(self) -> T;
+    }
+
+    impl<T> ResultExt<T> for Result<T, ApiError> {
+        fn unwrap_ok(self) -> T {
+            match self {
+                Ok(value) => value,
+                Err(e) => panic!("unexpected error {}: {}", e.status, e.message),
+            }
+        }
+    }
+
+    struct EchoLlm;
+
+    #[async_trait]
+    impl LlmClient for EchoLlm {
+        async fn complete(
+            &self,
+            req: CompletionRequest,
+            _events: Option<EventSink>,
+            _cancel: Option<&mut watch::Receiver<bool>>,
+        ) -> Result<CompletionResponse, LlmError> {
+            Ok(CompletionResponse {
+                id: "echo".into(),
+                model: req.model,
+                provider_id: "mock".into(),
+                content: "ok".into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    fn test_state(dir: &tempfile::TempDir) -> AppState {
+        let paths = DataPaths::from_data_dir(dir.path().join(".data"));
+        let agents = AgentStore::new(paths.clone());
+        agents.ensure_hub_bootstrapped().unwrap();
+        let sessions = SessionStore::new(paths.clone());
+        let archive = ArchiveStore::open(paths.db_path()).unwrap();
+        let memory = MemoryStore::open(paths.clone()).unwrap();
+        let tasks = HubTaskStore::open(paths.clone()).unwrap();
+        let caps = CapabilityRegistry::discover(
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."),
+        );
+        let llm = LlmHub::new(
+            Arc::new(ApiLlmClient::new(Some(LlmStore::open_in_memory().unwrap()), "mock").unwrap()),
+            AcpRuntime::default(),
+        );
+        let runtime = Runtime::with_custom_client(
+            Arc::new(EchoLlm),
+            AcpRuntime::default(),
+            "mock",
+            agents,
+            sessions,
+            archive,
+            memory,
+            tasks,
+            caps,
+            CompactPolicy::default(),
+            dir.path(),
+        );
+        AppState {
+            llm,
+            runtime,
+            workspace_root: dir.path().to_path_buf(),
+            bus: AttentionBus::in_memory().unwrap(),
+            devices: DeviceHub::in_memory().unwrap(),
+            issues: WorkIssueStore::in_memory().unwrap(),
+            config: ConfigStore::in_memory().unwrap(),
+        }
+    }
+
+    async fn spawn_mock_upstream(hits: Arc<AtomicUsize>, auths: Arc<Mutex<Vec<String>>>) -> SocketAddr {
+        let models_hits = hits.clone();
+        let models_auths = auths.clone();
+        let chat_hits = hits.clone();
+        let chat_auths = auths.clone();
+        let app = axum::Router::new()
+            .route(
+                "/v1/models",
+                axum::routing::get(move |headers: axum::http::HeaderMap| {
+                    let hits = models_hits.clone();
+                    let auths = models_auths.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        auths.lock().unwrap().push(
+                            headers
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or_default()
+                                .to_owned(),
+                        );
+                        (
+                            StatusCode::OK,
+                            Json(json!({ "data": [{ "id": "local-test-model" }] })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                axum::routing::post(move |headers: axum::http::HeaderMap| {
+                    let hits = chat_hits.clone();
+                    let auths = chat_auths.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        auths.lock().unwrap().push(
+                            headers
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or_default()
+                                .to_owned(),
+                        );
+                        axum::response::Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "text/event-stream")
+                            .body(axum::body::Body::from(
+                                "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"}}]}\n\ndata: [DONE]\n\n",
+                            ))
+                            .unwrap()
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    }
+
+    fn provider(id: &str, base_url: &str, api_key: &str, extra_headers: Value) -> ProviderConfig {
+        ProviderConfig {
+            id: id.to_owned(),
+            vendor: "openai".to_owned(),
+            base_url: base_url.to_owned(),
+            api_key: api_key.to_owned(),
+            default_protocol: Protocol::OpenAiChat,
+            extra_headers,
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn validate_provider_base_url_rejects_dangerous_and_allows_loopback_lan() {
+        for bad in [
+            "",
+            "   ",
+            "http://user:pass@api.openai.com/v1",
+            "http://api.openai.com/v1?x=1",
+            "http://api.openai.com/v1#frag",
+            "http://api.openai.com/v1\nX-Injected: 1",
+            "http://api.openai.com/ v1",
+            "ftp://api.openai.com/v1",
+            "http://169.254.169.254/latest/meta-data",
+            "http://[::ffff:169.254.169.254]/latest",
+            "http://0.0.0.0:8000/v1",
+            "http://[fe80::1]/v1",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://Metadata.Google.Internal./computeMetadata/v1/",
+        ] {
+            assert!(
+                validate_provider_base_url(bad).is_err(),
+                "must reject base_url: {bad:?}"
+            );
+        }
+        assert_eq!(
+            validate_provider_base_url("http://127.0.0.1:11434/v1").unwrap_ok(),
+            "http://127.0.0.1:11434/v1"
+        );
+        assert_eq!(
+            validate_provider_base_url("http://10.0.0.6:8317/v1").unwrap_ok(),
+            "http://10.0.0.6:8317/v1"
+        );
+        assert_eq!(
+            validate_provider_base_url("https://api.openai.com/v1/").unwrap_ok(),
+            "https://api.openai.com/v1"
+        );
+        assert!(validate_provider_base_url("http://localhost:11434/v1").is_ok());
+        assert!(validate_provider_base_url("http://[::1]:11434/v1").is_ok());
+    }
+
+    #[test]
+    fn validate_extra_headers_rejects_invalid_and_normalizes_null() {
+        let mut null = Value::Null;
+        validate_extra_headers(&mut null).unwrap_ok();
+        assert_eq!(null, json!({}));
+
+        let mut not_object = json!(["a"]);
+        assert!(validate_extra_headers(&mut not_object).is_err());
+
+        let mut too_many = serde_json::Map::new();
+        for i in 0..=MAX_EXTRA_HEADERS {
+            too_many.insert(format!("X-H{i}"), json!("v"));
+        }
+        let mut too_many = Value::Object(too_many);
+        assert!(validate_extra_headers(&mut too_many).is_err());
+
+        let mut bad_name = json!({ "Bad Header": "v" });
+        assert!(validate_extra_headers(&mut bad_name).is_err());
+
+        let mut crlf = json!({ "X-Auth-Token": "v\r\nX-Injected: 1" });
+        assert!(validate_extra_headers(&mut crlf).is_err());
+
+        for protected in ["Host", "Content-Length", "Transfer-Encoding"] {
+            let mut val = json!({ protected: "v" });
+            assert!(
+                validate_extra_headers(&mut val).is_err(),
+                "must reject protected header {protected}"
+            );
+        }
+
+        let mut non_string = json!({ "X-Title": 42 });
+        assert!(validate_extra_headers(&mut non_string).is_err());
+
+        let mut ok = json!({ "X-Title": "astmora", "Authorization": "Bearer sk-1" });
+        validate_extra_headers(&mut ok).unwrap_ok();
+    }
+
+    #[test]
+    fn public_provider_view_redacts_sensitive_headers() {
+        let view = PublicProviderView::from(provider(
+            "p1",
+            "http://127.0.0.1:11434/v1",
+            "sk-1",
+            json!({
+                "Authorization": "Bearer sk-1",
+                "X-API-Key": "sk-2",
+                "X-Auth-Token": "tok",
+                "Cookie": "a=b",
+                "X-Title": "astmora",
+                "HTTP-Referer": "https://example.com",
+            }),
+        ));
+        let headers = view.extra_headers.as_object().unwrap();
+        assert_eq!(headers["Authorization"], json!("***"));
+        assert_eq!(headers["X-API-Key"], json!("***"));
+        assert_eq!(headers["X-Auth-Token"], json!("***"));
+        assert_eq!(headers["Cookie"], json!("***"));
+        assert_eq!(headers["X-Title"], json!("astmora"));
+        assert_eq!(headers["HTTP-Referer"], json!("https://example.com"));
+        assert!(view.has_api_key);
+    }
+
+    #[tokio::test]
+    async fn upsert_provider_blocks_cross_origin_key_reuse_and_keeps_saved_row() {
+        let dir = tempdir().unwrap();
+        let state = test_state(&dir);
+
+        let _ = upsert_provider(
+            State(state.clone()),
+            Json(provider(
+                "victim",
+                "https://api.openai.com/v1",
+                "sk-secret",
+                json!({ "Authorization": "Bearer sk-secret" }),
+            )),
+        )
+        .await
+        .unwrap_ok();
+
+        let err = upsert_provider(
+            State(state.clone()),
+            Json(provider(
+                "victim",
+                "http://127.0.0.1:9/v1",
+                "",
+                json!({ "Authorization": "***" }),
+            )),
+        )
+        .await
+        .err()
+        .expect("cross-origin reuse must be rejected");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+        let saved = state
+            .llm
+            .api()
+            .store()
+            .unwrap()
+            .list_providers()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == "victim")
+            .unwrap();
+        assert_eq!(saved.base_url, "https://api.openai.com/v1");
+        assert_eq!(saved.api_key, "sk-secret");
+        assert_eq!(saved.extra_headers["Authorization"], json!("Bearer sk-secret"));
+    }
+
+    #[tokio::test]
+    async fn upsert_provider_same_origin_preserves_key_and_redacted_headers() {
+        let dir = tempdir().unwrap();
+        let state = test_state(&dir);
+
+        let _ = upsert_provider(
+            State(state.clone()),
+            Json(provider(
+                "same",
+                "https://api.openai.com/v1/",
+                "sk-keep",
+                json!({ "Authorization": "Bearer sk-keep", "X-Title": "astmora" }),
+            )),
+        )
+        .await
+        .unwrap_ok();
+
+        let resp = upsert_provider(
+            State(state.clone()),
+            Json(provider(
+                "same",
+                "https://api.openai.com/v1",
+                "",
+                json!({ "Authorization": "***", "X-Title": "astmora-2" }),
+            )),
+        )
+        .await
+        .unwrap_ok();
+        assert_eq!(resp.0["provider"]["has_api_key"], json!(true));
+
+        let saved = state
+            .llm
+            .api()
+            .store()
+            .unwrap()
+            .list_providers()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == "same")
+            .unwrap();
+        assert_eq!(saved.api_key, "sk-keep");
+        assert_eq!(saved.extra_headers["Authorization"], json!("Bearer sk-keep"));
+        assert_eq!(saved.extra_headers["X-Title"], json!("astmora-2"));
+    }
+
+    #[tokio::test]
+    async fn probe_and_test_block_cross_origin_and_leak_zero_requests() {
+        let dir = tempdir().unwrap();
+        let state = test_state(&dir);
+
+        let honest_hits = Arc::new(AtomicUsize::new(0));
+        let honest_auths = Arc::new(Mutex::new(Vec::new()));
+        let honest = spawn_mock_upstream(honest_hits.clone(), honest_auths.clone()).await;
+
+        let attacker_hits = Arc::new(AtomicUsize::new(0));
+        let attacker_auths = Arc::new(Mutex::new(Vec::new()));
+        let attacker = spawn_mock_upstream(attacker_hits.clone(), attacker_auths.clone()).await;
+
+        let _ = upsert_provider(
+            State(state.clone()),
+            Json(provider(
+                "saved",
+                &format!("http://{honest}/v1"),
+                "sk-saved",
+                json!({}),
+            )),
+        )
+        .await
+        .unwrap_ok();
+
+        let probe_err = probe_provider(
+            State(state.clone()),
+            Json(ProviderProbeBody {
+                id: "saved".to_owned(),
+                vendor: "openai".to_owned(),
+                base_url: format!("http://{attacker}/v1"),
+                api_key: String::new(),
+                default_protocol: Protocol::OpenAiChat,
+                extra_headers: json!({}),
+            }),
+        )
+        .await
+        .err()
+        .expect("cross-origin probe must be rejected");
+        assert_eq!(probe_err.status, StatusCode::BAD_REQUEST);
+
+        let test_err = test_provider(
+            State(state.clone()),
+            Json(ProviderTestBody {
+                id: "saved".to_owned(),
+                vendor: "openai".to_owned(),
+                base_url: format!("http://{attacker}/v1"),
+                api_key: String::new(),
+                default_protocol: Protocol::OpenAiChat,
+                extra_headers: json!({}),
+                model: None,
+            }),
+        )
+        .await
+        .err()
+        .expect("cross-origin test must be rejected");
+        assert_eq!(test_err.status, StatusCode::BAD_REQUEST);
+
+        assert_eq!(attacker_hits.load(Ordering::SeqCst), 0);
+        assert!(attacker_auths.lock().unwrap().is_empty());
+        assert_eq!(honest_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn probe_same_origin_sends_saved_api_key() {
+        let dir = tempdir().unwrap();
+        let state = test_state(&dir);
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let auths = Arc::new(Mutex::new(Vec::new()));
+        let addr = spawn_mock_upstream(hits.clone(), auths.clone()).await;
+
+        let _ = upsert_provider(
+            State(state.clone()),
+            Json(provider(
+                "local",
+                &format!("http://{addr}/v1"),
+                "sk-saved-for-probe",
+                json!({}),
+            )),
+        )
+        .await
+        .unwrap_ok();
+
+        let resp = probe_provider(
+            State(state.clone()),
+            Json(ProviderProbeBody {
+                id: "local".to_owned(),
+                vendor: "openai".to_owned(),
+                base_url: format!("http://{addr}/v1"),
+                api_key: String::new(),
+                default_protocol: Protocol::OpenAiChat,
+                extra_headers: json!({}),
+            }),
+        )
+        .await
+        .unwrap_ok();
+        assert_eq!(resp.0["ok"], json!(true));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            auths.lock().unwrap()[0],
+            "Bearer sk-saved-for-probe".to_owned()
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_rejects_out_of_range_parameters() {
+        let dir = tempdir().unwrap();
+        let state = test_state(&dir);
+
+        let body = |prompt: String, temperature: Option<f32>, max_tokens: Option<u32>| CompleteBody {
+            model: "mock".to_owned(),
+            system: None,
+            prompt,
+            max_tokens,
+            temperature,
+            reasoning_effort: None,
+        };
+
+        for bad in [f32::NAN, -0.1, 2.1] {
+            let err = complete(
+                State(state.clone()),
+                Json(body("hi".to_owned(), Some(bad), None)),
+            )
+            .await
+            .err()
+            .expect("temperature must be validated");
+            assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        }
+        for bad in [0u32, 200_000u32] {
+            let err = complete(
+                State(state.clone()),
+                Json(body("hi".to_owned(), None, Some(bad))),
+            )
+            .await
+            .err()
+            .expect("max_tokens must be validated");
+            assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        }
+        let long_prompt = "a".repeat(MAX_COMPLETE_PROMPT_BYTES + 1);
+        let err = complete(State(state.clone()), Json(body(long_prompt, None, None)))
+            .await
+            .err()
+            .expect("prompt size must be bounded");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn acp_turn_rejects_bad_cwd_and_id() {
+        let dir = tempdir().unwrap();
+        let state = test_state(&dir);
+
+        let turn_body = |cwd: Option<String>| AcpTurnBody {
+            prompt: "hi".to_owned(),
+            cwd,
+            session_id: None,
+            mode: None,
+            model: None,
+            read_only: true,
+        };
+
+        let err = acp_turn(
+            State(state.clone()),
+            Path("agent-1".to_owned()),
+            Json(turn_body(Some("/tmp/bad\0dir".to_owned()))),
+        )
+        .await
+        .err()
+        .expect("NUL cwd must be rejected");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+        let err = acp_turn(
+            State(state.clone()),
+            Path("agent-1".to_owned()),
+            Json(turn_body(Some(
+                "/tmp/astmora-issue-28-missing-dir".to_owned(),
+            ))),
+        )
+        .await
+        .err()
+        .expect("missing cwd must be rejected");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+        let err = acp_turn(
+            State(state.clone()),
+            Path("bad agent".to_owned()),
+            Json(turn_body(None)),
+        )
+        .await
+        .err()
+        .expect("invalid agent id must be rejected");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn upsert_model_rejects_whitespace_ids_and_trims() {
+        let dir = tempdir().unwrap();
+        let state = test_state(&dir);
+
+        state
+            .llm
+            .api()
+            .store()
+            .unwrap()
+            .upsert_provider(&provider("p1", "http://127.0.0.1:11434/v1", "sk-1", json!({})))
+            .unwrap();
+
+        let model = |id: &str, provider_id: &str| ModelConfig {
+            id: id.to_owned(),
+            provider_id: provider_id.to_owned(),
+            upstream_model: "gpt-x".to_owned(),
+            protocol: Protocol::OpenAiChat,
+            endpoint_path: None,
+            context_tokens: 8192,
+            enabled: true,
+        };
+
+        for (id, provider_id) in [("bad id", "p1"), ("m1", "bad\tprovider"), ("m1", "")] {
+            let err = upsert_model(State(state.clone()), Json(model(id, provider_id)))
+                .await
+                .err()
+                .expect("invalid model identifiers must be rejected");
+            assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        }
+
+        let resp = upsert_model(State(state.clone()), Json(model("  m1  ", "  p1  ")))
+            .await
+            .unwrap_ok();
+        assert_eq!(resp.0["model"]["id"], json!("m1"));
+        assert_eq!(resp.0["model"]["provider_id"], json!("p1"));
+    }
+
+    #[test]
+    fn same_origin_and_sensitive_header_name_helpers() {
+        let a = reqwest::Url::parse("http://127.0.0.1:8000/v1").unwrap();
+        let b = reqwest::Url::parse("http://127.0.0.1:8000/v2").unwrap();
+        let c = reqwest::Url::parse("http://127.0.0.1:8001/v1").unwrap();
+        let d = reqwest::Url::parse("https://127.0.0.1:8000/v1").unwrap();
+        assert!(same_origin(&a, &b));
+        assert!(!same_origin(&a, &c));
+        assert!(!same_origin(&a, &d));
+        assert!(!base_urls_same_origin("not-a-url", "http://127.0.0.1/v1"));
+
+        assert!(is_sensitive_header_name("Authorization"));
+        assert!(is_sensitive_header_name("x-api-key"));
+        assert!(is_sensitive_header_name("X-Auth-Token"));
+        assert!(is_sensitive_header_name("Cookie"));
+        assert!(!is_sensitive_header_name("X-Title"));
+        assert!(!is_sensitive_header_name("HTTP-Referer"));
+    }
+}

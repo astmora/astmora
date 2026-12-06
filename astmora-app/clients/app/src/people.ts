@@ -1,0 +1,67 @@
+import type { Agent } from './api'
+
+const HUB = 'intelligence-hub'
+
+export function baseDisplayName(agent: Agent) {
+  const name = agent.name.trim()
+  if (name && name !== agent.id) return name
+  return agent.roleName.trim() || name || agent.id
+}
+
+export function resolvedDeviceName(agent: Agent, deviceNameOverride?: string) {
+  if (agent.id === HUB) return ''
+  return (
+    deviceNameOverride?.trim() ||
+    agent.deviceName?.trim() ||
+    agent.deviceId?.trim() ||
+    ''
+  )
+}
+
+export function cleanAgentName(agent: Agent, deviceNameOverride?: string) {
+  const base = baseDisplayName(agent)
+  const dev = resolvedDeviceName(agent, deviceNameOverride)
+  if (!dev) return base
+  const suffix = ` - ${dev}`
+  return base.endsWith(suffix) ? base.slice(0, -suffix.length).trim() || base : base
+}
+
+export function formatAgentDisplayName(
+  base: string,
+  deviceName?: string,
+  isHub?: boolean,
+) {
+  const cleanBase = base.trim()
+  if (isHub) return cleanBase
+  const cleanDevice = (deviceName ?? '').trim()
+  if (!cleanDevice) return cleanBase
+  const suffix = ` - ${cleanDevice}`
+  return cleanBase.endsWith(suffix) ? cleanBase : `${cleanBase}${suffix}`
+}
+
+export function displayName(agent: Agent, deviceNameOverride?: string) {
+  return formatAgentDisplayName(
+    baseDisplayName(agent),
+    deviceNameOverride?.trim() || agent.deviceName,
+    agent.id === HUB,
+  )
+}
+
+export function subtitle(agent: Agent) {
+  const baseTitle = baseDisplayName(agent)
+  const role = agent.roleName.trim()
+  if (role && role !== baseTitle) return role
+  if (agent.status === 'running') return '正在忙'
+  if (agent.status === 'failed') return '出错了'
+  return ''
+}
+
+export function sortAgents(agents: Agent[]) {
+  return [...agents].sort((left, right) => {
+    if (left.id === HUB) return -1
+    if (right.id === HUB) return 1
+    const delta = right.updatedAt.localeCompare(left.updatedAt)
+    if (delta !== 0) return delta
+    return displayName(left).localeCompare(displayName(right), 'zh')
+  })
+}

@@ -1,0 +1,3312 @@
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::{BufRead, BufReader, Read},
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::{Duration, Instant},
+};
+
+use base64::Engine as _;
+use serde_json::{json, Value};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    sync::{mpsc, watch},
+};
+
+use crate::{
+    domain::{atomic_write_bytes, redact_secrets_in_text, AgentConfig},
+    llm::ImageAttachment,
+    memory::{MemoryKind, MemoryScope, MemoryTier},
+};
+
+pub use super::tool_defs::tool_definitions_for_session;
+
+use super::sandbox::{
+    prepare_command_wrapper, prepare_sandbox, ChildContainmentGuard, SandboxConfig,
+};
+
+const MAX_READ_LINES: usize = 800;
+const MAX_READ_BYTES: usize = 48 * 1024;
+const DEFAULT_UNBOUNDED_READ_LINES: usize = 500;
+const DEFAULT_UNBOUNDED_READ_BYTES: usize = 36 * 1024;
+const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+const EXEC_HEAD_BYTES: usize = 4 * 1024;
+const EXEC_TAIL_BYTES: usize = 8 * 1024;
+const MAX_EXEC_OUTPUT_BYTES: usize = EXEC_HEAD_BYTES + EXEC_TAIL_BYTES;
+const MAX_GREP_COLLECT_BYTES: usize = 256 * 1024;
+const DEFAULT_EXEC_TIMEOUT_SECS: u64 = 60;
+const MAX_EXEC_TIMEOUT_SECS: u64 = 300;
+const DEFAULT_TOOL_SPILL_BYTES: usize = 16 * 1024;
+const MIN_TOOL_SPILL_BYTES: usize = 4 * 1024;
+const MAX_TOOL_SPILL_BYTES: usize = 512 * 1024;
+const SPILL_HEAD_BYTES: usize = 4 * 1024;
+const SPILL_TAIL_BYTES: usize = 6 * 1024;
+const MAX_SPILL_FILES_PER_SESSION: usize = 100;
+
+/// Concurrency & mid-stream speculative pre-execution safety classification for a tool call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolSafetyClass {
+    /// Pure read-only query with zero side effects: safe for BOTH mid-stream speculative
+    /// pre-execution (`LlmStreamEvent::ToolCall`) AND batch parallel execution (`join_all`).
+    ReadOnlySpeculative,
+    /// Isolated concurrent execution (e.g. `session_open` or `hub_orchestrate(delegate)`):
+    /// waits for full assistant response before starting, then runs concurrently in batches.
+    ParallelBatch,
+    /// Mutates files, session state, schedules, or external environment: strictly serial.
+    ExclusiveSerial,
+}
+
+/// Classify a concrete tool call by name and `action` argument for safe parallelism and
+/// read-only mid-stream speculative pre-execution.
+pub fn classify_tool_safety(name: &str, arguments: &Value) -> ToolSafetyClass {
+    let action = arguments
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+
+    match name {
+        "read"
+        | "glob"
+        | "grep"
+        | "web_search"
+        | "web_fetch"
+        | "memory_recall"
+        | "memory_deep_recall"
+        | "kb_search"
+        | "kb_read_section"
+        | "kb_deep_research"
+        | "session_status"
+        | "hub_session_list"
+        | "hub_task_list"
+        | "hub_task_get" => ToolSafetyClass::ReadOnlySpeculative,
+        "schedule" if action == "list" => ToolSafetyClass::ReadOnlySpeculative,
+        "window_attention" if matches!(action.as_str(), "" | "get" | "status") => {
+            ToolSafetyClass::ReadOnlySpeculative
+        }
+        "dag_board" if matches!(action.as_str(), "" | "list" | "snapshot") => {
+            ToolSafetyClass::ReadOnlySpeculative
+        }
+        "capability_registry" if matches!(action.as_str(), "list" | "inspect") => {
+            ToolSafetyClass::ReadOnlySpeculative
+        }
+        "capability_pkg"
+            if matches!(
+                action.as_str(),
+                "tap_list"
+                    | "search"
+                    | "inspect"
+                    | "doctor"
+                    | "telemetry_candidates"
+                    | "audit_log"
+            ) =>
+        {
+            ToolSafetyClass::ReadOnlySpeculative
+        }
+        "agent_foundry" if matches!(action.as_str(), "list" | "inspect") => {
+            ToolSafetyClass::ReadOnlySpeculative
+        }
+        "hub_orchestrate" if action == "list_direct_links" => ToolSafetyClass::ReadOnlySpeculative,
+        "collab_send" if action == "list_peers" => ToolSafetyClass::ReadOnlySpeculative,
+        "mcp_call" if matches!(action.as_str(), "" | "list_servers" | "list_tools") => {
+            ToolSafetyClass::ReadOnlySpeculative
+        }
+        "credential" if matches!(action.as_str(), "" | "list" | "inspect" | "get" | "audit") => {
+            ToolSafetyClass::ReadOnlySpeculative
+        }
+        "pty" if action == "list" => ToolSafetyClass::ReadOnlySpeculative,
+        "symbols"
+            if matches!(
+                action.as_str(),
+                "outline" | "definition" | "def" | "definitions" | "references" | "refs" | "ref"
+            ) =>
+        {
+            ToolSafetyClass::ReadOnlySpeculative
+        }
+        "bash"
+            if arguments
+                .get("command")
+                .and_then(Value::as_str)
+                .is_some_and(super::security::is_strictly_readonly_shell_command) =>
+        {
+            ToolSafetyClass::ParallelBatch
+        }
+        "session_open" => ToolSafetyClass::ParallelBatch,
+        "hub_orchestrate" if action == "delegate" => ToolSafetyClass::ParallelBatch,
+        "collab_send" => ToolSafetyClass::ParallelBatch,
+        _ => ToolSafetyClass::ExclusiveSerial,
+    }
+}
+
+/// Returns `true` when invoking `tool_name` represents real execution / orchestration work that
+/// MUST be preceded by `window_attention(action="focus")` under the Kernel Attention Gate.
+/// Pure read/inspection/meta tools and casual chat remain completely unblocked.
+pub(super) fn tool_requires_window_focus(tool_name: &str, arguments: &Value) -> bool {
+    let action = arguments
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match tool_name {
+        "write" | "edit" | "apply_patch" | "pty" | "session_open" => true,
+        "bash" => !arguments
+            .get("command")
+            .and_then(Value::as_str)
+            .is_some_and(super::security::is_strictly_readonly_shell_command),
+        "hub_orchestrate" => action == "delegate",
+        "agent_foundry" => !matches!(action.as_str(), "" | "list" | "inspect"),
+        "capability_forge" => !matches!(action.as_str(), "" | "list"),
+        "credential" => match action.as_str() {
+            "" | "list" | "inspect" | "get" | "audit" | "request_input" | "prompt" | "ask" => false,
+            "http_request" | "request" | "call" | "http" => {
+                let method = arguments
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or("GET")
+                    .trim()
+                    .to_ascii_uppercase();
+                !matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS")
+            }
+            _ => true,
+        },
+        "collab_send" => action == "send",
+        _ => false,
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ToolExecutionOutput {
+    pub ok: bool,
+    pub content: String,
+    pub images: Vec<ImageAttachment>,
+    /// Canonical file path touched by `read`/`write`/`edit` for 0-token pruning.
+    pub tool_path: Option<String>,
+    /// Additional/all canonical file paths touched by multi-file tools (e.g. `apply_patch`).
+    pub tool_paths: Vec<String>,
+    /// Set when a Fork sub-session calls `session_done` to conclude cleanly.
+    pub fork_done_summary: Option<String>,
+    /// Set when a Compact worker session calls `session_compact_apply` to finish the compact task.
+    pub compact_applied: Option<Value>,
+    /// Canonical machine-readable error code populated on failure by `tool_pipeline`.
+    pub error_code: Option<String>,
+    /// Set when oversized output was spilled losslessly to a workspace/data scratch file.
+    pub spilled_path: Option<String>,
+}
+
+impl ToolExecutionOutput {
+    pub fn ok_json(val: Value) -> Self {
+        Self {
+            ok: true,
+            content: val.to_string(),
+            images: Vec::new(),
+            tool_path: None,
+            tool_paths: Vec::new(),
+            fork_done_summary: None,
+            compact_applied: None,
+            error_code: None,
+            spilled_path: None,
+        }
+    }
+
+    pub fn err(msg: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            content: json!({ "ok": false, "error": msg.into() }).to_string(),
+            images: Vec::new(),
+            tool_path: None,
+            tool_paths: Vec::new(),
+            fork_done_summary: None,
+            compact_applied: None,
+            error_code: None,
+            spilled_path: None,
+        }
+    }
+}
+
+pub fn resolve_path(raw: &str, base_cwd: &Path) -> PathBuf {
+    let p = Path::new(raw.trim());
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        base_cwd.join(p)
+    }
+}
+
+fn read_file_tail_lines(
+    path: &Path,
+    tail_count: usize,
+    file_bytes: u64,
+    canonical: &str,
+    note: Option<&str>,
+) -> ToolExecutionOutput {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) => return ToolExecutionOutput::err(format!("read file failed: {e}")),
+    };
+    let cap = tail_count.clamp(1, MAX_READ_LINES);
+    let mut reader = BufReader::new(file);
+    let mut raw_line = Vec::new();
+    let mut ring: std::collections::VecDeque<(usize, String)> =
+        std::collections::VecDeque::with_capacity(cap + 1);
+    let mut line_no = 0usize;
+
+    loop {
+        raw_line.clear();
+        let n = match reader.read_until(b'\n', &mut raw_line) {
+            Ok(n) => n,
+            Err(e) => return ToolExecutionOutput::err(format!("read file failed: {e}")),
+        };
+        if n == 0 {
+            break;
+        }
+        line_no += 1;
+        if line_no <= 4 && raw_line.iter().take(4096).any(|&b| b == 0) {
+            return ToolExecutionOutput::err(format!(
+                "refusing to read binary file ({file_bytes} bytes): {canonical}"
+            ));
+        }
+        if raw_line.ends_with(b"\n") {
+            raw_line.pop();
+            if raw_line.ends_with(b"\r") {
+                raw_line.pop();
+            }
+        }
+        let formatted = format!("L{line_no}: {}\n", String::from_utf8_lossy(&raw_line));
+        if ring.len() == cap {
+            ring.pop_front();
+        }
+        ring.push_back((line_no, formatted));
+    }
+
+    let mut chosen: Vec<(usize, String)> = Vec::new();
+    let mut byte_total = 0usize;
+    for (ln, fmt) in ring.into_iter().rev() {
+        if !chosen.is_empty() && byte_total + fmt.len() > MAX_READ_BYTES {
+            break;
+        }
+        byte_total += fmt.len();
+        chosen.push((ln, fmt));
+    }
+    chosen.reverse();
+
+    let start_line = chosen.first().map(|(ln, _)| *ln).unwrap_or(1);
+    let end_line = chosen.last().map(|(ln, _)| *ln).unwrap_or(0);
+    let truncated = start_line > 1;
+    let rendered: String = chosen.into_iter().map(|(_, s)| s).collect();
+
+    let mut payload = json!({
+        "ok": true,
+        "kind": "text",
+        "path": canonical,
+        "bytes": file_bytes,
+        "total_lines": line_no,
+        "start_line": start_line,
+        "end_line": end_line,
+        "truncated": truncated,
+        "content": rendered,
+    });
+    if let Some(msg) = note {
+        payload["note"] = json!(msg);
+    }
+
+    ToolExecutionOutput {
+        ok: true,
+        content: payload.to_string(),
+        images: Vec::new(),
+        tool_path: Some(canonical.to_owned()),
+        tool_paths: Vec::new(),
+        fork_done_summary: None,
+        compact_applied: None,
+        error_code: None,
+        spilled_path: None,
+    }
+}
+
+pub fn execute_read(args: &Value, base_cwd: &Path) -> ToolExecutionOutput {
+    let Some(raw_path) = args.get("path").and_then(Value::as_str).map(str::trim) else {
+        return ToolExecutionOutput::err("missing required parameter: path");
+    };
+    if raw_path.is_empty() {
+        return ToolExecutionOutput::err("path cannot be empty");
+    }
+    let path = resolve_path(raw_path, base_cwd);
+    if !path.exists() {
+        return ToolExecutionOutput::err(format!("file not found: {}", path.display()));
+    }
+    if path.is_dir() {
+        return ToolExecutionOutput::err(format!(
+            "{} is a directory; use bash(command='ls -la ...') in a forked session",
+            path.display()
+        ));
+    }
+
+    let canonical = path
+        .canonicalize()
+        .unwrap_or_else(|_| path.clone())
+        .display()
+        .to_string();
+
+    if let Some(mime) = image_mime_for_path(&path) {
+        let meta = match std::fs::metadata(&path) {
+            Ok(m) => m,
+            Err(e) => return ToolExecutionOutput::err(format!("stat image failed: {e}")),
+        };
+        if meta.len() > MAX_IMAGE_BYTES as u64 {
+            return ToolExecutionOutput::err(format!(
+                "image too large ({} bytes > {} byte limit)",
+                meta.len(),
+                MAX_IMAGE_BYTES
+            ));
+        }
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => return ToolExecutionOutput::err(format!("read image failed: {e}")),
+        };
+        if bytes.len() > MAX_IMAGE_BYTES {
+            return ToolExecutionOutput::err(format!(
+                "image too large ({} bytes > {} byte limit)",
+                bytes.len(),
+                MAX_IMAGE_BYTES
+            ));
+        }
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        return ToolExecutionOutput {
+            ok: true,
+            content: json!({
+                "ok": true,
+                "kind": "image",
+                "path": canonical,
+                "mime_type": mime,
+                "bytes": bytes.len(),
+                "note": "Image attached to the next user vision frame."
+            })
+            .to_string(),
+            images: vec![ImageAttachment {
+                mime_type: mime.to_owned(),
+                data_base64: b64,
+            }],
+            tool_path: Some(canonical),
+            tool_paths: Vec::new(),
+            fork_done_summary: None,
+            compact_applied: None,
+            error_code: None,
+            spilled_path: None,
+        };
+    }
+
+    let file = match File::open(&path) {
+        Ok(f) => f,
+        Err(e) => return ToolExecutionOutput::err(format!("read file failed: {e}")),
+    };
+    let file_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+
+    if let Some(sep) = procfs_nul_text_separator(&path) {
+        return execute_read_procfs_nul_text(args, file, &canonical, sep);
+    }
+
+    if let Some(tail_count) = args
+        .get("tail_lines")
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0)
+        .map(|n| (n as usize).clamp(1, MAX_READ_LINES))
+    {
+        return read_file_tail_lines(&path, tail_count, file_bytes, &canonical, None);
+    }
+
+    let start = args
+        .get("start_line")
+        .or_else(|| args.get("offset"))
+        .and_then(Value::as_u64)
+        .map(|n| n.max(1) as usize)
+        .unwrap_or(1);
+    let requested_end = args
+        .get("end_line")
+        .and_then(Value::as_u64)
+        .map(|n| n.max(start as u64) as usize)
+        .or_else(|| {
+            args.get("limit")
+                .and_then(Value::as_u64)
+                .filter(|&n| n > 0)
+                .map(|limit| start.saturating_add(limit as usize).saturating_sub(1))
+        });
+    let has_explicit_range =
+        requested_end.is_some() || args.get("start_line").or_else(|| args.get("offset")).is_some();
+    let line_cap = if has_explicit_range {
+        MAX_READ_LINES
+    } else {
+        DEFAULT_UNBOUNDED_READ_LINES
+    };
+    let byte_cap = if has_explicit_range {
+        MAX_READ_BYTES
+    } else {
+        DEFAULT_UNBOUNDED_READ_BYTES
+    };
+    let max_end = match requested_end {
+        Some(req_end) => req_end.min(start.saturating_add(line_cap).saturating_sub(1)),
+        None => start.saturating_add(line_cap).saturating_sub(1),
+    };
+
+    // Stream line-by-line so reading a slice of a large log/file never buffers the whole file in RAM.
+    let mut reader = BufReader::new(file);
+    let mut raw_line = Vec::new();
+    let mut line_no = 0usize;
+    let mut rendered = String::new();
+    let mut last_line = start.saturating_sub(1);
+    let mut truncated = false;
+    let mut eof = false;
+
+    loop {
+        raw_line.clear();
+        let n = match reader.read_until(b'\n', &mut raw_line) {
+            Ok(n) => n,
+            Err(e) => return ToolExecutionOutput::err(format!("read file failed: {e}")),
+        };
+        if n == 0 {
+            eof = true;
+            break;
+        }
+        line_no += 1;
+
+        // Guard against binary files (e.g. sqlite DB, executables) on the initial chunk.
+        if line_no <= 4 && raw_line.iter().take(4096).any(|&b| b == 0) {
+            return ToolExecutionOutput::err(format!(
+                "refusing to read binary file ({file_bytes} bytes): {canonical}"
+            ));
+        }
+
+        if line_no < start {
+            continue;
+        }
+        if line_no > max_end {
+            truncated = true;
+            break;
+        }
+
+        if raw_line.ends_with(b"\n") {
+            raw_line.pop();
+            if raw_line.ends_with(b"\r") {
+                raw_line.pop();
+            }
+        }
+        let line_str = String::from_utf8_lossy(&raw_line);
+        let formatted = format!("L{line_no}: {line_str}\n");
+        if rendered.len() + formatted.len() > byte_cap && !rendered.is_empty() {
+            truncated = true;
+            break;
+        }
+        rendered.push_str(&formatted);
+        last_line = line_no;
+    }
+
+    // For reasonably sized files (<= 4 MiB), finish counting remaining lines so `total_lines` stays exact.
+    const EXACT_LINE_COUNT_LIMIT_BYTES: u64 = 4 * 1024 * 1024;
+    let total_lines: Option<usize> = if eof {
+        Some(line_no)
+    } else if file_bytes <= EXACT_LINE_COUNT_LIMIT_BYTES {
+        let mut count = line_no;
+        loop {
+            raw_line.clear();
+            match reader.read_until(b'\n', &mut raw_line) {
+                Ok(0) => break,
+                Ok(_) => count += 1,
+                Err(_) => break,
+            }
+        }
+        Some(count)
+    } else {
+        None
+    };
+
+    if rendered.is_empty() && start > 1 && total_lines.is_some_and(|n| n > 0 && start > n) {
+        return read_file_tail_lines(
+            &path,
+            40,
+            file_bytes,
+            &canonical,
+            Some("requested start_line exceeded EOF; showing last 40 lines"),
+        );
+    }
+
+    let mut payload = json!({
+        "ok": true,
+        "kind": "text",
+        "path": canonical,
+        "bytes": file_bytes,
+        "total_lines": total_lines,
+        "start_line": start,
+        "end_line": last_line,
+        "truncated": truncated,
+        "content": rendered,
+    });
+    if truncated {
+        payload["hint"] = json!(
+            "File truncated; use grep to locate specific matches or pass start_line/end_line to read targeted slices."
+        );
+    }
+
+    ToolExecutionOutput {
+        ok: true,
+        content: payload.to_string(),
+        images: Vec::new(),
+        tool_path: Some(canonical),
+        tool_paths: Vec::new(),
+        fork_done_summary: None,
+        compact_applied: None,
+        error_code: None,
+        spilled_path: None,
+    }
+}
+
+fn procfs_nul_text_separator(path: &Path) -> Option<u8> {
+    #[cfg(unix)]
+    {
+        if path.starts_with("/proc") {
+            return match path.file_name().and_then(|s| s.to_str()) {
+                Some("cmdline") => Some(b' '),
+                Some("environ") => Some(b'\n'),
+                _ => None,
+            };
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+fn execute_read_procfs_nul_text(
+    args: &Value,
+    file: File,
+    canonical: &str,
+    sep: u8,
+) -> ToolExecutionOutput {
+    let mut raw = Vec::new();
+    if let Err(err) = file.take((MAX_READ_BYTES + 1) as u64).read_to_end(&mut raw) {
+        return ToolExecutionOutput::err(format!("read file failed: {err}"));
+    }
+    let bytes_truncated = raw.len() > MAX_READ_BYTES;
+    if bytes_truncated {
+        raw.truncate(MAX_READ_BYTES);
+    }
+    while raw.last() == Some(&0) {
+        raw.pop();
+    }
+    for byte in &mut raw {
+        if *byte == 0 {
+            *byte = sep;
+        }
+    }
+
+    let raw_len = raw.len();
+    let text = String::from_utf8_lossy(&raw);
+    let lines: Vec<&str> = if text.is_empty() {
+        Vec::new()
+    } else {
+        text.lines().collect()
+    };
+    let total_lines = lines.len();
+
+    let mut rendered = String::new();
+    let start_line: usize;
+    let mut end_line: usize;
+    let mut truncated = bytes_truncated;
+
+    if let Some(tail_count) = args
+        .get("tail_lines")
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0)
+        .map(|n| (n as usize).clamp(1, MAX_READ_LINES))
+    {
+        let skip = total_lines.saturating_sub(tail_count);
+        start_line = skip + 1;
+        end_line = skip;
+        for (idx, line) in lines.iter().enumerate().skip(skip) {
+            let line_no = idx + 1;
+            let formatted = format!("L{line_no}: {line}\n");
+            if rendered.len() + formatted.len() > MAX_READ_BYTES && !rendered.is_empty() {
+                truncated = true;
+                break;
+            }
+            rendered.push_str(&formatted);
+            end_line = line_no;
+        }
+        if skip > 0 {
+            truncated = true;
+        }
+    } else {
+        let start = args
+            .get("start_line")
+            .or_else(|| args.get("offset"))
+            .and_then(Value::as_u64)
+            .map(|n| n.max(1) as usize)
+            .unwrap_or(1);
+        let requested_end = args
+            .get("end_line")
+            .and_then(Value::as_u64)
+            .map(|n| n.max(start as u64) as usize)
+            .or_else(|| {
+                args.get("limit")
+                    .and_then(Value::as_u64)
+                    .filter(|&n| n > 0)
+                    .map(|limit| start.saturating_add(limit as usize).saturating_sub(1))
+            });
+        let has_explicit_range =
+            requested_end.is_some() || args.get("start_line").or_else(|| args.get("offset")).is_some();
+        let line_cap = if has_explicit_range {
+            MAX_READ_LINES
+        } else {
+            DEFAULT_UNBOUNDED_READ_LINES
+        };
+        let byte_cap = if has_explicit_range {
+            MAX_READ_BYTES
+        } else {
+            DEFAULT_UNBOUNDED_READ_BYTES
+        };
+        let max_end = match requested_end {
+            Some(req_end) => req_end.min(start.saturating_add(line_cap).saturating_sub(1)),
+            None => start.saturating_add(line_cap).saturating_sub(1),
+        };
+
+        start_line = start;
+        end_line = start.saturating_sub(1);
+        for (idx, line) in lines.iter().enumerate() {
+            let line_no = idx + 1;
+            if line_no < start {
+                continue;
+            }
+            if line_no > max_end {
+                truncated = true;
+                break;
+            }
+            let formatted = format!("L{line_no}: {line}\n");
+            if rendered.len() + formatted.len() > byte_cap && !rendered.is_empty() {
+                truncated = true;
+                break;
+            }
+            rendered.push_str(&formatted);
+            end_line = line_no;
+        }
+    }
+
+    let mut payload = json!({
+        "ok": true,
+        "kind": "text",
+        "path": canonical,
+        "bytes": raw_len,
+        "total_lines": total_lines,
+        "start_line": start_line,
+        "end_line": end_line,
+        "truncated": truncated,
+        "content": rendered,
+    });
+    if truncated {
+        payload["hint"] = json!(
+            "File truncated; use grep to locate specific matches or pass start_line/end_line to read targeted slices."
+        );
+    }
+
+    ToolExecutionOutput {
+        ok: true,
+        content: payload.to_string(),
+        images: Vec::new(),
+        tool_path: Some(canonical.to_owned()),
+        tool_paths: Vec::new(),
+        fork_done_summary: None,
+        compact_applied: None,
+        error_code: None,
+        spilled_path: None,
+    }
+}
+
+pub fn execute_write(args: &Value, base_cwd: &Path) -> ToolExecutionOutput {
+    let Some(raw_path) = args.get("path").and_then(Value::as_str).map(str::trim) else {
+        return ToolExecutionOutput::err("missing required parameter: path");
+    };
+    let Some(content) = args.get("content").and_then(Value::as_str) else {
+        return ToolExecutionOutput::err("missing required parameter: content");
+    };
+    if raw_path.is_empty() {
+        return ToolExecutionOutput::err("path cannot be empty");
+    }
+    let path = resolve_path(raw_path, base_cwd);
+    if let Err(err) = atomic_write_bytes(&path, content.as_bytes()) {
+        return ToolExecutionOutput::err(format!("write failed: {err}"));
+    }
+    let canonical = path
+        .canonicalize()
+        .unwrap_or(path)
+        .display()
+        .to_string();
+    ToolExecutionOutput {
+        ok: true,
+        content: json!({
+            "ok": true,
+            "path": canonical,
+            "bytes": content.len(),
+            "lines": content.lines().count(),
+        })
+        .to_string(),
+        images: Vec::new(),
+        tool_path: Some(canonical),
+        tool_paths: Vec::new(),
+        fork_done_summary: None,
+        compact_applied: None,
+        error_code: None,
+        spilled_path: None,
+    }
+}
+
+pub fn execute_edit(args: &Value, base_cwd: &Path) -> ToolExecutionOutput {
+    let Some(raw_path) = args.get("path").and_then(Value::as_str).map(str::trim) else {
+        return ToolExecutionOutput::err("missing required parameter: path");
+    };
+    let Some(old_text) = args
+        .get("old_text")
+        .or_else(|| args.get("oldText"))
+        .and_then(Value::as_str)
+    else {
+        return ToolExecutionOutput::err("missing required parameter: old_text");
+    };
+    let Some(new_text) = args
+        .get("new_text")
+        .or_else(|| args.get("newText"))
+        .and_then(Value::as_str)
+    else {
+        return ToolExecutionOutput::err("missing required parameter: new_text");
+    };
+    if old_text.is_empty() {
+        return ToolExecutionOutput::err("old_text cannot be empty");
+    }
+    let replace_all = args
+        .get("replace_all")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let path = resolve_path(raw_path, base_cwd);
+    let existing = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) => return ToolExecutionOutput::err(format!("read failed: {e}")),
+    };
+    let match_count = existing.matches(old_text).count();
+    let (updated, replacements, relaxed_mode) = if match_count > 0 {
+        if match_count > 1 && !replace_all {
+            let match_lines: Vec<usize> = existing
+                .match_indices(old_text)
+                .take(10)
+                .map(|(byte_idx, _)| {
+                    existing[..byte_idx].bytes().filter(|&b| b == b'\n').count() + 1
+                })
+                .collect();
+            return ToolExecutionOutput::err(format!(
+                "old_text matched {match_count} times in {} (at lines {:?}); provide more context or set replace_all=true",
+                path.display(),
+                match_lines
+            ));
+        }
+        let next = if replace_all {
+            existing.replace(old_text, new_text)
+        } else {
+            existing.replacen(old_text, new_text, 1)
+        };
+        (next, if replace_all { match_count } else { 1 }, false)
+    } else if !replace_all {
+        match relaxed_unique_replace(&existing, old_text, new_text) {
+            Ok(Some(next)) => (next, 1, true),
+            Ok(None) => return ToolExecutionOutput::err(format_edit_not_found_error(&path, &existing, old_text)),
+            Err(ambiguous_msg) => {
+                return ToolExecutionOutput::err(format!("{ambiguous_msg} in {}", path.display()))
+            }
+        }
+    } else {
+        return ToolExecutionOutput::err(format_edit_not_found_error(&path, &existing, old_text));
+    };
+    if let Err(err) = atomic_write_bytes(&path, updated.as_bytes()) {
+        return ToolExecutionOutput::err(format!("write failed: {err}"));
+    }
+    let canonical = path
+        .canonicalize()
+        .unwrap_or(path)
+        .display()
+        .to_string();
+    let mut payload = json!({
+        "ok": true,
+        "path": canonical,
+        "replacements": replacements,
+        "bytes": updated.len(),
+    });
+    if relaxed_mode {
+        payload["match_mode"] = json!("relaxed_whitespace");
+    }
+    ToolExecutionOutput {
+        ok: true,
+        content: payload.to_string(),
+        images: Vec::new(),
+        tool_path: Some(canonical),
+        tool_paths: Vec::new(),
+        fork_done_summary: None,
+        compact_applied: None,
+        error_code: None,
+        spilled_path: None,
+    }
+}
+
+fn format_edit_not_found_error(path: &Path, existing: &str, old_text: &str) -> String {
+    let file_lines: Vec<String> = existing.lines().map(ToOwned::to_owned).collect();
+    let query_lines: Vec<&str> = old_text.lines().collect();
+    let closest = super::patch::format_closest_file_window(&file_lines, &query_lines, 10, 1200)
+        .map(|snippet| format!("\n{snippet}"))
+        .unwrap_or_default();
+    format!("old_text not found in {}{closest}", path.display())
+}
+
+#[cfg(unix)]
+struct ProcessGroupGuard {
+    pgid: Option<i32>,
+}
+
+#[cfg(unix)]
+impl ProcessGroupGuard {
+    fn new(pid: Option<u32>) -> Self {
+        Self {
+            pgid: pid.and_then(|p| i32::try_from(p).ok()).filter(|&p| p > 0),
+        }
+    }
+
+    /// Send `sig` to the whole process group at most ONCE per guard (consumes the pgid), so a
+    /// post-exit SIGKILL followed by `Drop` can never signal a recycled PGID owned by someone else.
+    fn kill_group(&mut self, sig: i32) {
+        if let Some(pgid) = self.pgid.take() {
+            extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            // SAFETY: sends signal solely to the dedicated process group created by
+            // `Command::process_group(0)` for this bash invocation.
+            unsafe {
+                kill(-pgid, sig);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        // SIGKILL (9) reaps any orphaned background subshells/servers left by this bash call.
+        self.kill_group(9);
+    }
+}
+
+pub async fn execute_bash(
+    args: &Value,
+    base_cwd: &Path,
+    cancel_rx: Option<&mut watch::Receiver<bool>>,
+) -> ToolExecutionOutput {
+    execute_bash_with_sandbox(args, base_cwd, cancel_rx, None).await
+}
+
+pub async fn execute_bash_with_sandbox(
+    args: &Value,
+    base_cwd: &Path,
+    cancel_rx: Option<&mut watch::Receiver<bool>>,
+    sandbox: Option<&SandboxConfig>,
+) -> ToolExecutionOutput {
+    let empty_env = BTreeMap::new();
+    execute_bash_with_env_and_redaction(args, base_cwd, cancel_rx, sandbox, &empty_env, &[]).await
+}
+
+pub async fn execute_bash_with_env_and_redaction(
+    args: &Value,
+    base_cwd: &Path,
+    cancel_rx: Option<&mut watch::Receiver<bool>>,
+    sandbox: Option<&SandboxConfig>,
+    extra_env: &BTreeMap<String, String>,
+    redact_secrets: &[(String, String)],
+) -> ToolExecutionOutput {
+    execute_bash_streaming(
+        args,
+        base_cwd,
+        cancel_rx,
+        sandbox,
+        extra_env,
+        redact_secrets,
+        None,
+    )
+    .await
+}
+
+const STREAM_FLUSH_INTERVAL: Duration = Duration::from_millis(120);
+const STREAM_FLUSH_CHUNK_BYTES: usize = 2048;
+const MAX_CAPTURED_STREAM_BYTES: usize = 16 * 1024 * 1024;
+/// Phase 1: after the child exits, how long we wait for the stdio pipes to reach EOF. Normal
+/// commands finish in <1ms; only orphans that inherited the pipe write-ends keep them open.
+const POST_EXIT_PIPE_GRACE: Duration = Duration::from_millis(200);
+/// Phase 2: after SIGKILLing the process group, a short extra drain window before we give up on
+/// writers that escaped the group (e.g. `setsid` children) and simply abort the drain tasks.
+const POST_EXIT_KILL_DRAIN: Duration = Duration::from_millis(150);
+
+/// Await both pipe-drain tasks to completion, cancel-safe: each `JoinHandle` is taken out of its
+/// `Option` the moment it finishes, so a second call after a Phase-1 timeout never re-polls an
+/// already-completed handle (which would panic inside Tokio). Returns `true` if both finished.
+async fn await_stream_tasks(
+    stdout_task: &mut Option<tokio::task::JoinHandle<()>>,
+    stderr_task: &mut Option<tokio::task::JoinHandle<()>>,
+) {
+    let out_fut = async {
+        if let Some(h) = stdout_task.as_mut() {
+            let _ = h.await;
+            *stdout_task = None;
+        }
+    };
+    let err_fut = async {
+        if let Some(h) = stderr_task.as_mut() {
+            let _ = h.await;
+            *stderr_task = None;
+        }
+    };
+    tokio::join!(out_fut, err_fut);
+}
+
+pub async fn execute_bash_streaming(
+    args: &Value,
+    base_cwd: &Path,
+    mut cancel_rx: Option<&mut watch::Receiver<bool>>,
+    sandbox: Option<&SandboxConfig>,
+    extra_env: &BTreeMap<String, String>,
+    redact_secrets: &[(String, String)],
+    output_tx: Option<mpsc::UnboundedSender<(String, String)>>,
+) -> ToolExecutionOutput {
+    if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+        return ToolExecutionOutput::err("bash cancelled");
+    }
+    let Some(command) = args.get("command").and_then(Value::as_str) else {
+        return ToolExecutionOutput::err("missing required parameter: command");
+    };
+    if command.trim().is_empty() {
+        return ToolExecutionOutput::err("command cannot be empty");
+    }
+    let cwd = args
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(|raw| resolve_path(raw, base_cwd))
+        .unwrap_or_else(|| base_cwd.to_path_buf());
+    if !cwd.is_dir() {
+        return ToolExecutionOutput::err(format!("cwd is not a directory: {}", cwd.display()));
+    }
+    let timeout_secs = args
+        .get("timeout")
+        .or_else(|| args.get("timeout_sec"))
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_EXEC_TIMEOUT_SECS)
+        .clamp(1, MAX_EXEC_TIMEOUT_SECS);
+    let prepared_sandbox = sandbox.and_then(prepare_sandbox);
+    let command_wrapper = sandbox.and_then(|cfg| prepare_command_wrapper(cfg, false));
+
+    let mut cmd = if let Some(wrapper) = command_wrapper {
+        let mut c = tokio::process::Command::new(wrapper.program);
+        c.args(wrapper.prefix_args).arg("bash");
+        c
+    } else {
+        tokio::process::Command::new("bash")
+    };
+    cmd.arg("-lc")
+        .arg(command)
+        .current_dir(&cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if !extra_env.is_empty() {
+        cmd.envs(extra_env);
+    }
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+        if let Some(sb) = prepared_sandbox {
+            // SAFETY: `PreparedSandbox::apply_in_child` only invokes async-signal-safe
+            // OS syscalls (`syscall`, `open`, `close`, `prctl`) with zero heap allocations.
+            unsafe {
+                cmd.pre_exec(move || sb.apply_in_child());
+            }
+        }
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => return ToolExecutionOutput::err(format!("bash failed: {err}")),
+    };
+    let _containment = ChildContainmentGuard::attach(child.id());
+    #[cfg(unix)]
+    let mut pg_guard = ProcessGroupGuard::new(child.id());
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let redactions_vec = redact_secrets.to_vec();
+    let stdout_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let stderr_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    // Wrapped in `Option` from the start so the post-exit drain can consume each handle exactly
+    // once (see `await_stream_tasks`); cancel/err/timeout branches keep plain `abort()` semantics.
+    let mut stdout_task = Some(tokio::spawn(drain_child_stream(
+        stdout_pipe,
+        "stdout",
+        redactions_vec.clone(),
+        output_tx.clone(),
+        std::sync::Arc::clone(&stdout_buf),
+    )));
+    let mut stderr_task = Some(tokio::spawn(drain_child_stream(
+        stderr_pipe,
+        "stderr",
+        redactions_vec,
+        output_tx,
+        std::sync::Arc::clone(&stderr_buf),
+    )));
+
+    let wait_cancel = async {
+        match cancel_rx.as_mut() {
+            Some(rx) => loop {
+                if *rx.borrow() {
+                    break;
+                }
+                if rx.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            },
+            None => std::future::pending::<()>().await,
+        }
+    };
+
+    let wait_outcome = tokio::select! {
+        biased;
+        () = wait_cancel => {
+            let _ = child.kill().await;
+            if let Some(h) = stdout_task.take() { h.abort(); }
+            if let Some(h) = stderr_task.take() { h.abort(); }
+            return ToolExecutionOutput::err("bash cancelled");
+        }
+        res = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()) => res,
+    };
+
+    let status = match wait_outcome {
+        Ok(Ok(status)) => status,
+        Ok(Err(err)) => {
+            if let Some(h) = stdout_task.take() { h.abort(); }
+            if let Some(h) = stderr_task.take() { h.abort(); }
+            return ToolExecutionOutput::err(format!("bash failed: {err}"));
+        }
+        Err(_) => {
+            #[cfg(unix)]
+            pg_guard.kill_group(9);
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_millis(150), async {
+                if let Some(h) = stdout_task.as_mut() { let _ = h.await; }
+                if let Some(h) = stderr_task.as_mut() { let _ = h.await; }
+            })
+            .await;
+            if let Some(h) = stdout_task.take() { h.abort(); }
+            if let Some(h) = stderr_task.take() { h.abort(); }
+
+            let stdout_bytes = std::mem::take(&mut *stdout_buf.lock().unwrap_or_else(|e| e.into_inner()));
+            let stderr_bytes = std::mem::take(&mut *stderr_buf.lock().unwrap_or_else(|e| e.into_inner()));
+            let content = format_bash_output_payload(
+                &stdout_bytes,
+                &stderr_bytes,
+                redact_secrets,
+                json!({
+                    "ok": false,
+                    "timed_out": true,
+                    "timeout_secs": timeout_secs,
+                    "cwd": cwd.display().to_string(),
+                    "error": format!("bash timed out after {timeout_secs}s"),
+                }),
+            );
+            return ToolExecutionOutput {
+                ok: false,
+                content,
+                images: Vec::new(),
+                tool_path: None,
+                tool_paths: Vec::new(),
+                fork_done_summary: None,
+                compact_applied: None,
+                error_code: None,
+                spilled_path: None,
+            };
+        }
+    };
+
+    // Two-phase bounded post-exit pipe drain. The child has exited, but background orphans that
+    // inherited the pipe write-ends keep them open, so an unbounded `stdout_task.await` would
+    // hang forever and bypass both `timeout` and `ProcessGroupGuard::drop`.
+    //   Phase 1: short grace — normal commands complete in <1ms.
+    //   Phase 2: SIGKILL the process group (breaks same-pg orphan loops) and drain briefly again.
+    //   Fallback: writers escaped the group (`setsid`) or non-unix — abort drain tasks, keep the
+    //             output captured so far and flag `detached_pipe_fds: true`.
+    let mut detached_pipe_fds = false;
+    if tokio::time::timeout(POST_EXIT_PIPE_GRACE, await_stream_tasks(&mut stdout_task, &mut stderr_task))
+        .await
+        .is_err()
+    {
+        #[cfg(unix)]
+        pg_guard.kill_group(9);
+        if tokio::time::timeout(POST_EXIT_KILL_DRAIN, await_stream_tasks(&mut stdout_task, &mut stderr_task))
+            .await
+            .is_err()
+        {
+            if let Some(h) = stdout_task.take() { h.abort(); }
+            if let Some(h) = stderr_task.take() { h.abort(); }
+            detached_pipe_fds = true;
+        }
+    }
+    let stdout_bytes = std::mem::take(&mut *stdout_buf.lock().unwrap_or_else(|e| e.into_inner()));
+    let stderr_bytes = std::mem::take(&mut *stderr_buf.lock().unwrap_or_else(|e| e.into_inner()));
+
+    let exit_code = status.code().unwrap_or(-1);
+    let ok = status.success();
+    let mut payload = json!({
+        "ok": ok,
+        "cwd": cwd.display().to_string(),
+        "exit_code": exit_code,
+    });
+    if detached_pipe_fds {
+        payload["detached_pipe_fds"] = json!(true);
+    }
+    let content = format_bash_output_payload(&stdout_bytes, &stderr_bytes, redact_secrets, payload);
+    ToolExecutionOutput {
+        ok,
+        content,
+        images: Vec::new(),
+        tool_path: None,
+        tool_paths: Vec::new(),
+        fork_done_summary: None,
+        compact_applied: None,
+        error_code: None,
+        spilled_path: None,
+    }
+}
+
+fn format_bash_output_payload(
+    stdout_bytes: &[u8],
+    stderr_bytes: &[u8],
+    redact_secrets: &[(String, String)],
+    mut payload: Value,
+) -> String {
+    let raw_stdout_lossy = String::from_utf8_lossy(stdout_bytes);
+    let raw_stderr_lossy = String::from_utf8_lossy(stderr_bytes);
+    let raw_stdout = if redact_secrets.is_empty() {
+        raw_stdout_lossy
+    } else {
+        std::borrow::Cow::Owned(redact_secrets_in_text(&raw_stdout_lossy, redact_secrets))
+    };
+    let raw_stderr = if redact_secrets.is_empty() {
+        raw_stderr_lossy
+    } else {
+        std::borrow::Cow::Owned(redact_secrets_in_text(&raw_stderr_lossy, redact_secrets))
+    };
+    let needs_spill =
+        raw_stdout.len() > MAX_EXEC_OUTPUT_BYTES || raw_stderr.len() > MAX_EXEC_OUTPUT_BYTES;
+    let spill_path = if needs_spill {
+        write_exec_spill_log(&raw_stdout, &raw_stderr)
+    } else {
+        None
+    };
+    let (stdout, stdout_trunc) = truncate_head_tail_utf8(
+        &raw_stdout,
+        EXEC_HEAD_BYTES,
+        EXEC_TAIL_BYTES,
+        spill_path.as_deref(),
+    );
+    let (stderr, stderr_trunc) = truncate_head_tail_utf8(
+        &raw_stderr,
+        EXEC_HEAD_BYTES,
+        EXEC_TAIL_BYTES,
+        spill_path.as_deref(),
+    );
+    payload["stdout"] = json!(stdout);
+    payload["stderr"] = json!(stderr);
+    if (stdout_trunc || stderr_trunc) && spill_path.is_some() {
+        payload["full_output_path"] = json!(spill_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default());
+    }
+    payload.to_string()
+}
+
+async fn drain_child_stream<R: AsyncRead + Unpin>(
+    pipe: Option<R>,
+    stream_name: &'static str,
+    redactions: Vec<(String, String)>,
+    output_tx: Option<mpsc::UnboundedSender<(String, String)>>,
+    shared_buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+) {
+    let Some(mut reader) = pipe else {
+        return;
+    };
+    let mut pending = Vec::new();
+    let mut last_flush = tokio::time::Instant::now();
+    let mut buf = [0u8; 4096];
+
+    loop {
+        let read_res = if output_tx.is_some() && !pending.is_empty() {
+            match tokio::time::timeout(STREAM_FLUSH_INTERVAL, reader.read(&mut buf)).await {
+                Ok(r) => r,
+                Err(_) => {
+                    flush_stream_delta(&mut pending, false, stream_name, &redactions, &output_tx);
+                    last_flush = tokio::time::Instant::now();
+                    continue;
+                }
+            }
+        } else {
+            reader.read(&mut buf).await
+        };
+
+        let n = match read_res {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        {
+            let mut guard = shared_buf.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() < MAX_CAPTURED_STREAM_BYTES {
+                let take = (MAX_CAPTURED_STREAM_BYTES - guard.len()).min(n);
+                guard.extend_from_slice(&buf[..take]);
+            }
+        }
+        if output_tx.is_some() {
+            pending.extend_from_slice(&buf[..n]);
+            if pending.len() >= STREAM_FLUSH_CHUNK_BYTES
+                || last_flush.elapsed() >= STREAM_FLUSH_INTERVAL
+            {
+                flush_stream_delta(&mut pending, false, stream_name, &redactions, &output_tx);
+                last_flush = tokio::time::Instant::now();
+            }
+        }
+    }
+
+    if output_tx.is_some() && !pending.is_empty() {
+        flush_stream_delta(&mut pending, true, stream_name, &redactions, &output_tx);
+    }
+}
+
+fn flush_stream_delta(
+    pending: &mut Vec<u8>,
+    eof: bool,
+    stream_name: &str,
+    redactions: &[(String, String)],
+    output_tx: &Option<mpsc::UnboundedSender<(String, String)>>,
+) {
+    let Some(ref tx) = output_tx else {
+        pending.clear();
+        return;
+    };
+    if pending.is_empty() {
+        return;
+    }
+    let text = if eof {
+        let s = String::from_utf8_lossy(pending).into_owned();
+        pending.clear();
+        s
+    } else {
+        match std::str::from_utf8(pending) {
+            Ok(s) => {
+                let out = s.to_owned();
+                pending.clear();
+                out
+            }
+            Err(err) => {
+                let valid = err.valid_up_to();
+                if err.error_len().is_none() {
+                    if valid == 0 {
+                        return;
+                    }
+                    let out = String::from_utf8_lossy(&pending[..valid]).into_owned();
+                    pending.drain(..valid);
+                    out
+                } else {
+                    let out = String::from_utf8_lossy(pending).into_owned();
+                    pending.clear();
+                    out
+                }
+            }
+        }
+    };
+    if text.is_empty() {
+        return;
+    }
+    let clean = if redactions.is_empty() {
+        text
+    } else {
+        redact_secrets_in_text(&text, redactions)
+    };
+    let _ = tx.send((stream_name.to_owned(), clean));
+}
+
+const SKIP_WALK_DIRS: &[&str] = &[
+    ".git",
+    ".astmora",
+    "target",
+    "node_modules",
+    ".data",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".next",
+    "dist",
+    "build",
+];
+
+const GLOB_RG_TIMEOUT: Duration = Duration::from_secs(15);
+const GREP_RG_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_WALK_VISITED_ENTRIES: usize = 100_000;
+const MAX_RG_STDERR_BYTES: usize = 16 * 1024;
+
+fn is_filesystem_root(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        path == Path::new("/") || path.canonicalize().ok().as_deref() == Some(Path::new("/"))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn is_linux_virtual_fs_dir(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        matches!(path.to_str(), Some("/proc" | "/sys" | "/dev" | "/run"))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn apply_root_fs_rg_guards(cmd: &mut std::process::Command, root: &Path) {
+    if is_filesystem_root(root) {
+        cmd.args([
+            "--one-file-system",
+            "--glob",
+            "!/proc/**",
+            "--glob",
+            "!/sys/**",
+            "--glob",
+            "!/dev/**",
+            "--glob",
+            "!/run/**",
+        ]);
+    }
+}
+
+struct StreamingRgResult {
+    lines: Vec<String>,
+    truncated: bool,
+    #[allow(dead_code)]
+    timed_out: bool,
+    exit_code: Option<i32>,
+    stderr: String,
+}
+
+fn run_rg_streaming(
+    mut cmd: std::process::Command,
+    max_lines: usize,
+    max_bytes: usize,
+    timeout: Duration,
+    capture_stderr: bool,
+) -> Result<StreamingRgResult, std::io::Error> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(if capture_stderr {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+
+    let mut child = cmd.spawn()?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "missing rg stdout"))?;
+    let stderr_handle = child.stderr.take().map(|mut err_pipe| {
+        std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                match err_pipe.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if captured.len() < MAX_RG_STDERR_BYTES {
+                            let take = (MAX_RG_STDERR_BYTES - captured.len()).min(n);
+                            captured.extend_from_slice(&chunk[..take]);
+                        }
+                    }
+                }
+            }
+            String::from_utf8_lossy(&captured).into_owned()
+        })
+    });
+
+    let (tx, rx) = std::sync::mpsc::sync_channel::<String>(256);
+    let stdout_handle = std::thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line_res in reader.lines() {
+            match line_res {
+                Ok(line) => {
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut lines = Vec::new();
+    let mut byte_total = 0usize;
+    let mut truncated = false;
+    let mut timed_out = false;
+
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            timed_out = true;
+            truncated = true;
+            break;
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(line) => {
+                if lines.len() >= max_lines || byte_total.saturating_add(line.len()) > max_bytes {
+                    truncated = true;
+                    break;
+                }
+                byte_total += line.len() + 1;
+                lines.push(line);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                timed_out = true;
+                truncated = true;
+                break;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    drop(rx);
+    if truncated || timed_out {
+        let _ = child.kill();
+    }
+    let exit_code = child.wait().ok().and_then(|s| s.code());
+    let _ = stdout_handle.join();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    Ok(StreamingRgResult {
+        lines,
+        truncated,
+        timed_out,
+        exit_code,
+        stderr,
+    })
+}
+
+/// Fast read-only workspace file finder (`rg --files` when installed, pure-Rust walker fallback).
+pub fn execute_glob(args: &Value, base_cwd: &Path) -> ToolExecutionOutput {
+    let Some(pattern) = args
+        .get("pattern")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return ToolExecutionOutput::err("missing required parameter: pattern");
+    };
+    let search_root = args
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|p| resolve_path(p, base_cwd))
+        .unwrap_or_else(|| base_cwd.to_path_buf());
+    if !search_root.exists() {
+        return ToolExecutionOutput::err(format!("path not found: {}", search_root.display()));
+    }
+    if !search_root.is_dir() {
+        return ToolExecutionOutput::err(format!("not a directory: {}", search_root.display()));
+    }
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|v| (v as usize).clamp(1, 500))
+        .unwrap_or(200);
+
+    const MAX_GLOB_CANDIDATES: usize = 5000;
+    const MAX_GLOB_STDOUT_BYTES: usize = 8 * 1024 * 1024;
+    // Prefer `rg --files` with streaming early-stop & timeout; fallback to bounded pure-Rust walk.
+    let mut cmd = std::process::Command::new("rg");
+    cmd.arg("--files")
+        .arg("--glob")
+        .arg(pattern)
+        .arg("--glob")
+        .arg("!.git/**")
+        .arg("--glob")
+        .arg("!.data/**")
+        .arg("--glob")
+        .arg("!.astmora/**");
+    apply_root_fs_rg_guards(&mut cmd, &search_root);
+    cmd.current_dir(&search_root);
+
+    let mut candidate_cap_hit = false;
+    let mut matched: Vec<(String, std::time::SystemTime)> = match run_rg_streaming(
+        cmd,
+        MAX_GLOB_CANDIDATES,
+        MAX_GLOB_STDOUT_BYTES,
+        GLOB_RG_TIMEOUT,
+        false,
+    ) {
+        Ok(res)
+            if res.exit_code == Some(0)
+                || res.exit_code == Some(1)
+                || res.truncated
+                || !res.lines.is_empty() =>
+        {
+            candidate_cap_hit = res.truncated;
+            let mut rows = Vec::with_capacity(res.lines.len());
+            for rel in res
+                .lines
+                .iter()
+                .map(|l| l.trim())
+                .filter(|l| !l.is_empty())
+            {
+                let mtime = std::fs::metadata(search_root.join(rel))
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                rows.push((rel.to_owned(), mtime));
+            }
+            rows
+        }
+        _ => {
+            let mut acc = Vec::new();
+            let mut budget = WalkBudget::new(MAX_WALK_VISITED_ENTRIES, GLOB_RG_TIMEOUT);
+            walk_files_for_glob(
+                &search_root,
+                &search_root,
+                pattern,
+                &mut acc,
+                MAX_GLOB_CANDIDATES + 1,
+                &mut budget,
+            );
+            if acc.len() > MAX_GLOB_CANDIDATES {
+                candidate_cap_hit = true;
+                acc.truncate(MAX_GLOB_CANDIDATES);
+            } else if budget.truncated {
+                candidate_cap_hit = true;
+            }
+            acc
+        }
+    };
+
+    // Newest modified files first for relevant workspace search.
+    matched.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let total_found = matched.len();
+    let truncated = candidate_cap_hit || total_found > limit;
+    let files: Vec<String> = matched.into_iter().take(limit).map(|(p, _)| p).collect();
+
+    ToolExecutionOutput::ok_json(json!({
+        "ok": true,
+        "base": search_root.display().to_string(),
+        "pattern": pattern,
+        "count": files.len(),
+        "total_found": total_found,
+        "truncated": truncated,
+        "files": files,
+    }))
+}
+
+fn grep_line_file_key(line: &str) -> Option<&str> {
+    if line == "--" {
+        return None;
+    }
+    let bytes = line.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if (b == b':' || b == b'-') && idx > 0 {
+            let after = &line[idx + 1..];
+            let sep2 = after.find(|c: char| !c.is_ascii_digit());
+            if let Some(pos) = sep2 {
+                if pos > 0 && after.as_bytes()[pos] == b {
+                    return Some(&line[..idx]);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Fast read-only content search (`rg` when available, pure-Rust recursive scanner fallback).
+pub fn execute_grep(args: &Value, base_cwd: &Path) -> ToolExecutionOutput {
+    const MAX_DIR_GREP_SCAN_LINES: usize = 4000;
+    const MAX_DIR_GREP_SCAN_BYTES: usize = 512 * 1024;
+    const BALANCED_INLINE_BYTES: usize = 14 * 1024;
+    const BALANCED_PER_FILE_CAP: usize = 12;
+
+    let Some(pattern) = args
+        .get("pattern")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return ToolExecutionOutput::err("missing required parameter: pattern");
+    };
+    let target = args
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|p| resolve_path(p, base_cwd))
+        .unwrap_or_else(|| base_cwd.to_path_buf());
+    if !target.exists() {
+        return ToolExecutionOutput::err(format!("path not found: {}", target.display()));
+    }
+    let glob_filter = args
+        .get("glob")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let case_insensitive = args
+        .get("case_insensitive")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let fixed_strings = args
+        .get("fixed_strings")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let context_lines = args
+        .get("context_lines")
+        .and_then(Value::as_u64)
+        .map(|v| (v as usize).min(5))
+        .unwrap_or(0);
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|v| (v as usize).clamp(1, 2000))
+        .unwrap_or(1000);
+
+    let is_dir_search = target.is_dir();
+    let scan_line_cap = if is_dir_search {
+        MAX_DIR_GREP_SCAN_LINES.max(limit)
+    } else {
+        limit
+    };
+    let scan_byte_cap = if is_dir_search {
+        MAX_DIR_GREP_SCAN_BYTES
+    } else {
+        MAX_GREP_COLLECT_BYTES
+    };
+
+    let mut cmd = std::process::Command::new("rg");
+    cmd.args(["--line-number", "--no-heading", "--color=never", "--with-filename"])
+        .args(["--glob", "!.git/**", "--glob", "!.data/**", "--glob", "!.astmora/**"]);
+    if case_insensitive {
+        cmd.arg("-i");
+    }
+    if fixed_strings {
+        cmd.arg("-F");
+    }
+    if context_lines > 0 {
+        cmd.arg("-C").arg(context_lines.to_string());
+    }
+    if let Some(g) = glob_filter {
+        cmd.arg("--glob").arg(g);
+    }
+    if is_dir_search {
+        apply_root_fs_rg_guards(&mut cmd, &target);
+    }
+    cmd.arg("--").arg(pattern);
+    if !is_dir_search {
+        cmd.arg(&target);
+    } else {
+        cmd.current_dir(&target);
+    }
+
+    let (raw_lines, scan_truncated) = match run_rg_streaming(
+        cmd,
+        scan_line_cap,
+        scan_byte_cap,
+        GREP_RG_TIMEOUT,
+        true,
+    ) {
+        Ok(res)
+            if res.exit_code == Some(0)
+                || res.exit_code == Some(1)
+                || res.truncated
+                || !res.lines.is_empty() =>
+        {
+            (res.lines, res.truncated)
+        }
+        Ok(res) => {
+            let stderr = res.stderr.trim();
+            return ToolExecutionOutput::err(format!("grep failed: {stderr}"));
+        }
+        Err(_) => fallback_grep(
+            &target,
+            pattern,
+            glob_filter,
+            case_insensitive,
+            fixed_strings,
+            scan_line_cap,
+            scan_byte_cap,
+        ),
+    };
+
+    if !is_dir_search {
+        return ToolExecutionOutput::ok_json(json!({
+            "ok": true,
+            "path": target.display().to_string(),
+            "pattern": pattern,
+            "match_lines": raw_lines.len(),
+            "truncated": scan_truncated,
+            "output": raw_lines.join("\n"),
+        }));
+    }
+
+    let mut groups: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    let mut unkeyed: Vec<String> = Vec::new();
+    for line in raw_lines {
+        if line == "--" {
+            continue;
+        }
+        if let Some(file_key) = grep_line_file_key(&line) {
+            let norm = file_key.strip_prefix("./").unwrap_or(file_key).to_owned();
+            groups.entry(norm).or_default().push(line);
+        } else {
+            unkeyed.push(line);
+        }
+    }
+
+    let mut ordered_groups: Vec<(u8, String, Vec<String>)> = groups
+        .into_iter()
+        .map(|(file, lines)| (super::context::repo_path_priority_tier(&file), file, lines))
+        .collect();
+    ordered_groups.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+
+    let distinct_files = ordered_groups.len();
+    let total_raw_lines: usize =
+        ordered_groups.iter().map(|(_, _, ls)| ls.len()).sum::<usize>() + unkeyed.len();
+
+    if total_raw_lines > 40 && distinct_files >= 4 {
+        let mut ranked_summary: Vec<(u8, usize, &str)> = ordered_groups
+            .iter()
+            .map(|(tier, file, ls)| (*tier, ls.len(), file.as_str()))
+            .collect();
+        ranked_summary.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(a.2.cmp(b.2)));
+        let files_summary: Vec<Value> = ranked_summary
+            .into_iter()
+            .take(20)
+            .map(|(_, matches, file)| json!({ "path": file, "matches": matches }))
+            .collect();
+
+        let per_file_cap = if total_raw_lines > 60 {
+            BALANCED_PER_FILE_CAP
+        } else {
+            usize::MAX
+        };
+        let mut output_lines = Vec::new();
+        let mut out_bytes = 0usize;
+        let mut omitted_any = scan_truncated;
+
+        'outer: for (_, file, lines) in &ordered_groups {
+            let take_n = lines.len().min(per_file_cap);
+            for line in lines.iter().take(take_n) {
+                if output_lines.len() >= limit || out_bytes + line.len() > BALANCED_INLINE_BYTES {
+                    omitted_any = true;
+                    break 'outer;
+                }
+                out_bytes += line.len() + 1;
+                output_lines.push(line.clone());
+            }
+            if lines.len() > take_n {
+                omitted_any = true;
+                let note = format!("{file}: ... (+{} more matches)", lines.len() - take_n);
+                if output_lines.len() < limit && out_bytes + note.len() <= BALANCED_INLINE_BYTES {
+                    out_bytes += note.len() + 1;
+                    output_lines.push(note);
+                }
+            }
+        }
+
+        return ToolExecutionOutput::ok_json(json!({
+            "ok": true,
+            "path": target.display().to_string(),
+            "pattern": pattern,
+            "match_lines": output_lines.len(),
+            "total_matches": total_raw_lines,
+            "distinct_files": distinct_files,
+            "truncated": omitted_any,
+            "files_summary": files_summary,
+            "output": output_lines.join("\n"),
+        }));
+    }
+
+    let mut lines = Vec::new();
+    let mut byte_total = 0usize;
+    let mut truncated = scan_truncated;
+    'flat: for (_, _, file_lines) in ordered_groups {
+        for line in file_lines {
+            if lines.len() >= limit || byte_total + line.len() > MAX_GREP_COLLECT_BYTES {
+                truncated = true;
+                break 'flat;
+            }
+            byte_total += line.len() + 1;
+            lines.push(line);
+        }
+    }
+    if !truncated {
+        for line in unkeyed {
+            if lines.len() >= limit || byte_total + line.len() > MAX_GREP_COLLECT_BYTES {
+                truncated = true;
+                break;
+            }
+            byte_total += line.len() + 1;
+            lines.push(line);
+        }
+    }
+
+    ToolExecutionOutput::ok_json(json!({
+        "ok": true,
+        "path": target.display().to_string(),
+        "pattern": pattern,
+        "match_lines": lines.len(),
+        "truncated": truncated,
+        "output": lines.join("\n"),
+    }))
+}
+
+struct WalkBudget {
+    visited: usize,
+    max_visited: usize,
+    deadline: Instant,
+    truncated: bool,
+}
+
+impl WalkBudget {
+    fn new(max_visited: usize, timeout: Duration) -> Self {
+        Self {
+            visited: 0,
+            max_visited,
+            deadline: Instant::now() + timeout,
+            truncated: false,
+        }
+    }
+}
+
+fn walk_files_for_glob(
+    root: &Path,
+    dir: &Path,
+    pattern: &str,
+    out: &mut Vec<(String, std::time::SystemTime)>,
+    cap: usize,
+    budget: &mut WalkBudget,
+) {
+    if out.len() >= cap || budget.truncated {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= cap || budget.truncated {
+            break;
+        }
+        budget.visited += 1;
+        if budget.visited >= budget.max_visited
+            || (budget.visited & 255 == 0 && Instant::now() >= budget.deadline)
+        {
+            budget.truncated = true;
+            break;
+        }
+        // Use lstat-based `entry.file_type()` so symlinks (e.g. `/dev/fd -> /proc/self/fd`) are never followed.
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if ft.is_dir() {
+            if SKIP_WALK_DIRS.contains(&name_str.as_ref()) || is_linux_virtual_fs_dir(&path) {
+                continue;
+            }
+            walk_files_for_glob(root, &path, pattern, out, cap, budget);
+        } else if ft.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if glob_matches(pattern, &rel) || (!pattern.contains('/') && glob_matches(pattern, &name_str)) {
+                let mtime = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                out.push((rel, mtime));
+            }
+        }
+    }
+}
+
+fn fallback_grep(
+    target: &Path,
+    pattern: &str,
+    glob_filter: Option<&str>,
+    case_insensitive: bool,
+    _fixed_strings: bool,
+    limit: usize,
+    max_bytes: usize,
+) -> (Vec<String>, bool) {
+    let needle = if case_insensitive {
+        pattern.to_ascii_lowercase()
+    } else {
+        pattern.to_owned()
+    };
+    let mut files = Vec::new();
+    if target.is_file() {
+        files.push((target.display().to_string(), target.to_path_buf()));
+    } else {
+        let mut walked = Vec::new();
+        let mut budget = WalkBudget::new(MAX_WALK_VISITED_ENTRIES, GLOB_RG_TIMEOUT);
+        walk_files_for_glob(
+            target,
+            target,
+            glob_filter.unwrap_or("**/*"),
+            &mut walked,
+            4000,
+            &mut budget,
+        );
+        for (rel, _) in walked {
+            files.push((rel.clone(), target.join(&rel)));
+        }
+    }
+    let mut matches = Vec::new();
+    let mut bytes = 0usize;
+    for (label, path) in files {
+        let Ok(raw) = std::fs::read(&path) else {
+            continue;
+        };
+        if raw.len() > 2 * 1024 * 1024 || raw.iter().take(4096).any(|&b| b == 0) {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&raw) else {
+            continue;
+        };
+        for (idx, line) in text.lines().enumerate() {
+            let hit = if case_insensitive {
+                line.to_ascii_lowercase().contains(&needle)
+            } else {
+                line.contains(&needle)
+            };
+            if hit {
+                let formatted = format!("{label}:{}:{}", idx + 1, line);
+                if matches.len() >= limit || bytes + formatted.len() > max_bytes {
+                    return (matches, true);
+                }
+                bytes += formatted.len() + 1;
+                matches.push(formatted);
+            }
+        }
+    }
+    (matches, false)
+}
+
+/// Simple pure-Rust glob matcher supporting `*`, `**`, and `?`.
+pub(crate) fn glob_matches(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    glob_dp(&p, &t)
+}
+
+fn glob_dp(p: &[char], t: &[char]) -> bool {
+    let (m, n) = (p.len(), t.len());
+    let mut dp = vec![vec![false; n + 1]; m + 1];
+    dp[0][0] = true;
+    let mut i = 1;
+    while i <= m {
+        if i < m && p[i - 1] == '*' && p[i] == '*' {
+            // `**/` can match zero directories
+            dp[i][0] = dp[i - 1][0];
+            dp[i + 1][0] = dp[i - 1][0];
+            if i + 2 <= m && p[i + 1] == '/' {
+                dp[i + 2][0] = dp[i - 1][0];
+            }
+            i += 2;
+        } else if p[i - 1] == '*' {
+            dp[i][0] = dp[i - 1][0];
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    for pi in 1..=m {
+        let is_double_star = pi >= 2 && p[pi - 2] == '*' && p[pi - 1] == '*';
+        for ti in 1..=n {
+            if is_double_star {
+                dp[pi][ti] = dp[pi - 2][ti] || dp[pi][ti - 1];
+            } else if p[pi - 1] == '*' {
+                if pi < m && p[pi] == '*' {
+                    dp[pi][ti] = dp[pi - 1][ti];
+                } else {
+                    dp[pi][ti] = dp[pi - 1][ti] || (t[ti - 1] != '/' && dp[pi][ti - 1]);
+                }
+            } else if p[pi - 1] == '?' {
+                dp[pi][ti] = t[ti - 1] != '/' && dp[pi - 1][ti - 1];
+            } else {
+                dp[pi][ti] = p[pi - 1] == t[ti - 1] && dp[pi - 1][ti - 1];
+            }
+        }
+        // Handle `**/` matching empty prefix before slash
+        if p[pi - 1] == '/' && pi >= 3 && p[pi - 3] == '*' && p[pi - 2] == '*' {
+            let (prev_rows, curr_rows) = dp.split_at_mut(pi);
+            for (dst, &src) in curr_rows[0].iter_mut().zip(&prev_rows[pi - 3]) {
+                if src {
+                    *dst = true;
+                }
+            }
+        }
+    }
+    dp[m][n]
+}
+
+pub fn agent_workspace_domain_scope(agent: &AgentConfig) -> Option<MemoryScope> {
+    let ws = agent.workspace.as_deref()?.trim();
+    if ws.is_empty() {
+        return None;
+    }
+    let norm = ws.replace('\\', "/");
+    let slug = norm.rsplit('/').find(|seg| !seg.is_empty())?;
+    MemoryScope::parse(&format!("domain:{slug}")).ok()
+}
+
+pub fn is_scope_allowed_for_agent(agent: &AgentConfig, scope: &MemoryScope) -> bool {
+    if agent.is_hub {
+        return true;
+    }
+    match scope {
+        MemoryScope::User => true,
+        MemoryScope::Agent(id) => id == &agent.id,
+        MemoryScope::Domain(_) => {
+            let target = scope.as_key();
+            agent.owned_projects.iter().any(|p| {
+                MemoryScope::parse(&format!("domain:{p}"))
+                    .map(|s| s.as_key() == target)
+                    .unwrap_or(false)
+            }) || agent_workspace_domain_scope(agent)
+                .map(|s| s.as_key() == target)
+                .unwrap_or(false)
+        }
+    }
+}
+
+pub fn allowed_memory_scopes(
+    agent: &AgentConfig,
+    requested_scope: Option<&str>,
+) -> Result<Option<Vec<String>>, String> {
+    if let Some(raw) = requested_scope.map(str::trim).filter(|s| !s.is_empty()) {
+        let parsed = MemoryScope::parse(raw).map_err(|e| e.to_string())?;
+        if !is_scope_allowed_for_agent(agent, &parsed) {
+            return Err(format!(
+                "permission denied: agent '{}' cannot access memory scope '{}'",
+                agent.id,
+                parsed.as_key()
+            ));
+        }
+        return Ok(Some(vec![parsed.as_key()]));
+    }
+    if agent.is_hub {
+        return Ok(None);
+    }
+    let mut scopes = vec!["user".to_owned(), format!("agent:{}", agent.id)];
+    for project in &agent.owned_projects {
+        if let Ok(scope) = MemoryScope::parse(&format!("domain:{project}")) {
+            let key = scope.as_key();
+            if !scopes.contains(&key) {
+                scopes.push(key);
+            }
+        }
+    }
+    if let Some(ws_scope) = agent_workspace_domain_scope(agent) {
+        let key = ws_scope.as_key();
+        if !scopes.contains(&key) {
+            scopes.push(key);
+        }
+    }
+    Ok(Some(scopes))
+}
+
+pub fn parse_write_memory_args(
+    agent: &AgentConfig,
+    args: &Value,
+) -> Result<(MemoryScope, MemoryKind, String, MemoryTier), String> {
+    let content = args
+        .get("content")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing required parameter: content".to_owned())?
+        .to_owned();
+    let scope_raw = args
+        .get("scope")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("agent:{}", agent.id));
+    let scope = MemoryScope::parse(&scope_raw).map_err(|e| e.to_string())?;
+    if !is_scope_allowed_for_agent(agent, &scope) {
+        return Err(format!(
+            "permission denied: agent '{}' cannot write memory scope '{}'",
+            agent.id,
+            scope.as_key()
+        ));
+    }
+    let kind = args
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(MemoryKind::parse)
+        .unwrap_or(MemoryKind::Fact);
+    let tier = args
+        .get("tier")
+        .and_then(Value::as_str)
+        .map(MemoryTier::parse)
+        .unwrap_or(MemoryTier::Hot);
+    Ok((scope, kind, content, tier))
+}
+
+fn image_mime_for_path(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        _ => None,
+    }
+}
+
+/// Strictly-unique relaxed fallback for `execute_edit` when exact substring match finds 0 hits:
+/// 1. CRLF-normalized exact match (when file uses `\r\n` and `old_text` uses `\n`).
+/// 2. Line-wise trailing-whitespace-trimmed match (requires exact count == 1; errors if ambiguous).
+fn relaxed_unique_replace(
+    existing: &str,
+    old_text: &str,
+    new_text: &str,
+) -> Result<Option<String>, String> {
+    let eol = if existing.contains("\r\n") { "\r\n" } else { "\n" };
+
+    // Pass 1: CRLF normalization when line-ending styles differ.
+    if eol == "\r\n" && !old_text.contains("\r\n") && old_text.contains('\n') {
+        let old_crlf = old_text.replace('\n', "\r\n");
+        let count = existing.matches(&old_crlf).count();
+        if count == 1 {
+            let new_crlf = new_text.replace("\r\n", "\n").replace('\n', "\r\n");
+            return Ok(Some(existing.replacen(&old_crlf, &new_crlf, 1)));
+        }
+        if count > 1 {
+            return Err(format!(
+                "old_text matched {count} times after CRLF normalization; provide more context"
+            ));
+        }
+    }
+
+    // Pass 2: Line-wise trailing-whitespace-trimmed unique match.
+    let old_norm = old_text.replace("\r\n", "\n");
+    let old_trimmed_block = old_norm.strip_suffix('\n').unwrap_or(&old_norm);
+    let old_lines: Vec<&str> = old_trimmed_block.split('\n').collect();
+    if old_lines.is_empty() || old_lines.iter().all(|l| l.trim().is_empty()) {
+        return Ok(None);
+    }
+
+    let had_trailing_nl = existing.ends_with('\n');
+    let stripped = existing
+        .strip_suffix("\r\n")
+        .or_else(|| existing.strip_suffix('\n'))
+        .unwrap_or(existing);
+    let mut file_lines: Vec<String> = stripped
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_owned())
+        .collect();
+
+    if old_lines.len() > file_lines.len() {
+        return Ok(None);
+    }
+
+    let mut match_starts = Vec::new();
+    for start in 0..=(file_lines.len() - old_lines.len()) {
+        let all_match = old_lines
+            .iter()
+            .enumerate()
+            .all(|(off, pat)| file_lines[start + off].trim_end() == pat.trim_end());
+        if all_match {
+            match_starts.push(start);
+        }
+    }
+
+    match match_starts.len() {
+        0 => Ok(None),
+        1 => {
+            let idx = match_starts[0];
+            let new_norm = new_text.replace("\r\n", "\n");
+            let new_block = new_norm.strip_suffix('\n').unwrap_or(&new_norm);
+            let replacement_lines: Vec<String> = if new_norm.is_empty() {
+                Vec::new()
+            } else {
+                new_block.split('\n').map(ToOwned::to_owned).collect()
+            };
+            file_lines.splice(idx..idx + old_lines.len(), replacement_lines);
+            let mut out = file_lines.join(eol);
+            if had_trailing_nl && !out.is_empty() {
+                out.push_str(eol);
+            }
+            Ok(Some(out))
+        }
+        n => Err(format!(
+            "old_text matched {n} times after trimming trailing whitespace; provide more surrounding context"
+        )),
+    }
+}
+
+fn write_exec_spill_log(stdout: &str, stderr: &str) -> Option<PathBuf> {
+    let dir = std::env::temp_dir().join("astmora-exec-logs");
+    std::fs::create_dir_all(&dir).ok()?;
+    let id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let path = dir.join(format!("bash-{id}.log"));
+    let mut combined = String::with_capacity(stdout.len() + stderr.len() + 64);
+    if !stdout.is_empty() {
+        combined.push_str("=== STDOUT ===\n");
+        combined.push_str(stdout);
+        if !stdout.ends_with('\n') {
+            combined.push('\n');
+        }
+    }
+    if !stderr.is_empty() {
+        combined.push_str("=== STDERR ===\n");
+        combined.push_str(stderr);
+        if !stderr.ends_with('\n') {
+            combined.push('\n');
+        }
+    }
+    std::fs::write(&path, combined).ok()?;
+    Some(path)
+}
+
+fn find_head_tail_split(input: &str, head_bytes: usize, tail_bytes: usize) -> Option<(usize, usize)> {
+    if input.len() <= head_bytes.saturating_add(tail_bytes) {
+        return None;
+    }
+
+    let mut head_end = head_bytes.min(input.len());
+    while head_end > 0 && !input.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    if let Some(nl) = input[..head_end].rfind('\n') {
+        if head_end.saturating_sub(nl) <= 256 && nl > 0 {
+            head_end = nl + 1;
+        }
+    }
+
+    let mut tail_start = input.len().saturating_sub(tail_bytes);
+    while tail_start < input.len() && !input.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    if let Some(rel_nl) = input[tail_start..].find('\n') {
+        if rel_nl <= 256 && tail_start + rel_nl + 1 < input.len() {
+            tail_start += rel_nl + 1;
+        }
+    }
+
+    (tail_start > head_end).then_some((head_end, tail_start))
+}
+
+/// Smart Head+Tail UTF-8 truncation that preserves both initial context (`head_bytes`) and
+/// trailing error summaries/tracebacks (`tail_bytes`), snapping cleanly to line boundaries.
+fn truncate_head_tail_utf8(
+    input: &str,
+    head_bytes: usize,
+    tail_bytes: usize,
+    spill_path: Option<&Path>,
+) -> (String, bool) {
+    let Some((head_end, tail_start)) = find_head_tail_split(input, head_bytes, tail_bytes) else {
+        return (input.to_owned(), false);
+    };
+
+    let omitted = &input[head_end..tail_start];
+    let omitted_bytes = omitted.len();
+    let omitted_lines = omitted.bytes().filter(|&b| b == b'\n').count();
+    let spill_note = spill_path
+        .map(|p| format!("; full output saved to {}", p.display()))
+        .unwrap_or_default();
+
+    let rendered = format!(
+        "{}\n... [omitted {} lines / {} bytes{} — use `read`/`grep` on the log file if needed] ...\n{}",
+        input[..head_end].trim_end_matches('\n'),
+        omitted_lines,
+        omitted_bytes,
+        spill_note,
+        input[tail_start..].trim_start_matches('\n')
+    );
+    (rendered, true)
+}
+
+fn resolve_tool_spill_bytes() -> usize {
+    std::env::var("ASTMORA_TOOL_SPILL_BYTES")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(MIN_TOOL_SPILL_BYTES, MAX_TOOL_SPILL_BYTES))
+        .unwrap_or(DEFAULT_TOOL_SPILL_BYTES)
+}
+
+fn sanitize_spill_token(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(64)
+        .collect();
+    let trimmed = cleaned.trim_matches('-');
+    if trimmed.is_empty() {
+        fallback.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn prune_old_spill_files(dir: &Path, max_files: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        files.push((mtime, path));
+    }
+    if files.len() <= max_files {
+        return;
+    }
+    let excess = files.len() - max_files;
+    files.sort_by_key(|(mtime, _)| *mtime);
+    for (_, path) in files.into_iter().take(excess) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Externalize oversized non-`read` tool outputs (> 16 KiB default) to `<data_dir>/tool-outputs/`
+/// and return a head+tail preview with a precise `read` pointer so context remains lean.
+pub fn externalize_large_tool_output(
+    data_dir: &Path,
+    session_id: &str,
+    tool_name: &str,
+    call_id: &str,
+    content: &str,
+) -> Option<(String, PathBuf)> {
+    externalize_large_tool_output_with_threshold(
+        data_dir,
+        session_id,
+        tool_name,
+        call_id,
+        content,
+        resolve_tool_spill_bytes(),
+    )
+}
+
+fn format_spill_content(content: &str) -> std::borrow::Cow<'_, str> {
+    if let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(content) {
+        for key in ["output", "stdout", "content", "text", "body"] {
+            let is_large_multiline = map
+                .get(key)
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.len() >= 1024 && s.contains('\n'));
+            if is_large_multiline {
+                if let Some(Value::String(body)) = map.remove(key) {
+                    let meta = serde_json::to_string(&Value::Object(map))
+                        .unwrap_or_else(|_| "{}".to_owned());
+                    return std::borrow::Cow::Owned(format!("{meta}\n---\n{body}"));
+                }
+            }
+        }
+        if !content.contains('\n') {
+            if let Ok(pretty) = serde_json::to_string_pretty(&Value::Object(map)) {
+                return std::borrow::Cow::Owned(pretty);
+            }
+        }
+    }
+    std::borrow::Cow::Borrowed(content)
+}
+
+pub(crate) fn externalize_large_tool_output_with_threshold(
+    data_dir: &Path,
+    session_id: &str,
+    tool_name: &str,
+    call_id: &str,
+    content: &str,
+    threshold_bytes: usize,
+) -> Option<(String, PathBuf)> {
+    if tool_name == "read" || content.len() <= threshold_bytes {
+        return None;
+    }
+    // `bash` already writes a structured head+tail spill log with `full_output_path`.
+    if content.contains("\"full_output_path\"") {
+        return None;
+    }
+
+    let safe_session = sanitize_spill_token(session_id, "session");
+    let uid = uuid::Uuid::new_v4().simple().to_string();
+    let fallback_call = format!("call-{}", &uid[..8]);
+    let safe_call = sanitize_spill_token(call_id, &fallback_call);
+    let dir = data_dir.join("tool-outputs").join(safe_session);
+    std::fs::create_dir_all(&dir).ok()?;
+
+    let spill_text = format_spill_content(content);
+    let file_path = dir.join(format!("{safe_call}.txt"));
+    std::fs::write(&file_path, spill_text.as_bytes()).ok()?;
+    prune_old_spill_files(&dir, MAX_SPILL_FILES_PER_SESSION);
+
+    let canonical_path = file_path.canonicalize().unwrap_or(file_path);
+    let eff_threshold = threshold_bytes.max(MIN_TOOL_SPILL_BYTES);
+    let head_budget = SPILL_HEAD_BYTES.min(eff_threshold * 2 / 5);
+    let tail_budget = SPILL_TAIL_BYTES.min(eff_threshold * 2 / 5);
+    let (head_end, tail_start) = find_head_tail_split(&spill_text, head_budget, tail_budget)?;
+
+    let omitted_bytes = tail_start.saturating_sub(head_end);
+    let total_lines = spill_text.lines().count();
+    let total_bytes = spill_text.len();
+    let compacted = format!(
+        "{}\n\n... [已省略中间 {} 字节；完整输出共 {} 行 / {} 字节，已归档至 `{}`，可用 `read` 工具指定 `start_line`/`end_line` 分段查看] ...\n\n{}",
+        spill_text[..head_end].trim_end_matches('\n'),
+        omitted_bytes,
+        total_lines,
+        total_bytes,
+        canonical_path.display(),
+        spill_text[tail_start..].trim_start_matches('\n'),
+    );
+    Some((compacted, canonical_path))
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn read_write_edit_and_bash_work_cleanly() {
+        let dir = tempdir().unwrap();
+
+        let w = execute_write(
+            &json!({ "path": "notes/demo.txt", "content": "alpha\nbeta\ngamma\n" }),
+            dir.path(),
+        );
+        assert!(w.ok);
+        assert!(w.tool_path.is_some());
+
+        let e = execute_edit(
+            &json!({ "path": "notes/demo.txt", "old_text": "beta", "new_text": "BETA_2" }),
+            dir.path(),
+        );
+        assert!(e.ok);
+
+        // Also verify pi-compatible camelCase edit aliases.
+        let e2 = execute_edit(
+            &json!({ "path": "notes/demo.txt", "oldText": "gamma", "newText": "GAMMA_3" }),
+            dir.path(),
+        );
+        assert!(e2.ok);
+
+        let r = execute_read(&json!({ "path": "notes/demo.txt" }), dir.path());
+        assert!(r.ok);
+        assert!(r.content.contains("L2: BETA_2"));
+        assert!(r.content.contains("L3: GAMMA_3"));
+
+        let sh = execute_bash(
+            &json!({
+                "command": "python3 - <<'PY'\ntext = open('notes/demo.txt').read()\nprint('\"QUOTED\"', text.splitlines()[1])\nPY"
+            }),
+            dir.path(),
+            None,
+        )
+        .await;
+        assert!(sh.ok, "bash failed: {}", sh.content);
+        assert!(sh.content.contains("BETA_2"));
+    }
+
+    #[test]
+    fn read_loads_png_as_multimodal_image_attachment() {
+        let dir = tempdir().unwrap();
+        let img_path = dir.path().join("sample.png");
+        std::fs::write(&img_path, [137u8, 80, 78, 71, 13, 10, 26, 10]).unwrap();
+        let out = execute_read(&json!({ "path": "sample.png" }), dir.path());
+        assert!(out.ok);
+        assert_eq!(out.images.len(), 1);
+        assert_eq!(out.images[0].mime_type, "image/png");
+    }
+
+    #[test]
+    fn read_rejects_binary_files_and_streams_line_ranges() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("blob.bin"), [0u8, 1, 2, 3, 4]).unwrap();
+        let bin_out = execute_read(&json!({ "path": "blob.bin" }), dir.path());
+        assert!(!bin_out.ok);
+        assert!(bin_out.content.contains("binary"));
+
+        let text: String = (1..=50).map(|i| format!("line-{i}\n")).collect();
+        std::fs::write(dir.path().join("many.txt"), text).unwrap();
+        let slice = execute_read(
+            &json!({ "path": "many.txt", "start_line": 10, "end_line": 12 }),
+            dir.path(),
+        );
+        assert!(slice.ok);
+        let parsed: Value = serde_json::from_str(&slice.content).unwrap();
+        assert_eq!(parsed["total_lines"], 50);
+        assert_eq!(parsed["start_line"], 10);
+        assert_eq!(parsed["end_line"], 12);
+        assert!(parsed["content"].as_str().unwrap().contains("L11: line-11"));
+
+        // Also verify pi-compatible offset/limit aliases.
+        let alias_slice = execute_read(
+            &json!({ "path": "many.txt", "offset": 20, "limit": 3 }),
+            dir.path(),
+        );
+        assert!(alias_slice.ok);
+        let parsed_alias: Value = serde_json::from_str(&alias_slice.content).unwrap();
+        assert_eq!(parsed_alias["start_line"], 20);
+        assert_eq!(parsed_alias["end_line"], 22);
+        assert!(parsed_alias["content"]
+            .as_str()
+            .unwrap()
+            .contains("L21: line-21"));
+    }
+
+    #[tokio::test]
+    async fn execute_bash_kills_subprocess_immediately_when_cancelled() {
+        let dir = tempdir().unwrap();
+        let (tx, mut rx) = watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let _ = tx.send(true);
+        });
+        let started = std::time::Instant::now();
+        let out = execute_bash(
+            &json!({ "command": "sleep 15", "timeout": 30 }),
+            dir.path(),
+            Some(&mut rx),
+        )
+        .await;
+        assert!(!out.ok);
+        assert!(out.content.contains("cancelled"));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn classifies_tool_safety_for_parallel_and_speculative_execution() {
+        assert_eq!(
+            classify_tool_safety("read", &json!({ "path": "a.rs" })),
+            ToolSafetyClass::ReadOnlySpeculative
+        );
+        assert_eq!(
+            classify_tool_safety("memory_recall", &json!({ "query": "test" })),
+            ToolSafetyClass::ReadOnlySpeculative
+        );
+        assert_eq!(
+            classify_tool_safety("capability_registry", &json!({ "action": "inspect", "pack_id": "coding" })),
+            ToolSafetyClass::ReadOnlySpeculative
+        );
+        assert_eq!(
+            classify_tool_safety("capability_registry", &json!({ "action": "register_pack" })),
+            ToolSafetyClass::ExclusiveSerial
+        );
+        assert_eq!(
+            classify_tool_safety("schedule", &json!({ "action": "list" })),
+            ToolSafetyClass::ReadOnlySpeculative
+        );
+        assert_eq!(
+            classify_tool_safety("schedule", &json!({ "action": "add" })),
+            ToolSafetyClass::ExclusiveSerial
+        );
+        assert_eq!(
+            classify_tool_safety("session_open", &json!({ "goal": "work" })),
+            ToolSafetyClass::ParallelBatch
+        );
+        assert_eq!(
+            classify_tool_safety("hub_orchestrate", &json!({ "action": "delegate" })),
+            ToolSafetyClass::ParallelBatch
+        );
+        assert_eq!(
+            classify_tool_safety("collab_send", &json!({ "action": "list_peers" })),
+            ToolSafetyClass::ReadOnlySpeculative
+        );
+        assert_eq!(
+            classify_tool_safety(
+                "collab_send",
+                &json!({ "to": "intelligence-hub", "message": "escalate" })
+            ),
+            ToolSafetyClass::ParallelBatch
+        );
+        assert_eq!(
+            classify_tool_safety("mcp_call", &json!({ "action": "list_servers" })),
+            ToolSafetyClass::ReadOnlySpeculative
+        );
+        assert_eq!(
+            classify_tool_safety("mcp_call", &json!({ "action": "list_tools", "mcp_id": "demo" })),
+            ToolSafetyClass::ReadOnlySpeculative
+        );
+        assert_eq!(
+            classify_tool_safety(
+                "mcp_call",
+                &json!({ "action": "call_tool", "mcp_id": "demo", "tool_name": "run" })
+            ),
+            ToolSafetyClass::ExclusiveSerial
+        );
+        assert_eq!(
+            classify_tool_safety("write", &json!({ "path": "a.rs", "content": "x" })),
+            ToolSafetyClass::ExclusiveSerial
+        );
+        assert_eq!(
+            classify_tool_safety("bash", &json!({ "command": "ls -la && git status" })),
+            ToolSafetyClass::ParallelBatch
+        );
+        assert_eq!(
+            classify_tool_safety("bash", &json!({ "command": "ls > out.txt" })),
+            ToolSafetyClass::ExclusiveSerial
+        );
+        assert_eq!(
+            classify_tool_safety("bash", &json!({ "command": "cargo test" })),
+            ToolSafetyClass::ExclusiveSerial
+        );
+        assert_eq!(
+            classify_tool_safety("glob", &json!({ "pattern": "**/*.rs" })),
+            ToolSafetyClass::ReadOnlySpeculative
+        );
+        assert_eq!(
+            classify_tool_safety("grep", &json!({ "pattern": "fn main" })),
+            ToolSafetyClass::ReadOnlySpeculative
+        );
+        assert_eq!(
+            classify_tool_safety("apply_patch", &json!({ "patch": "*** Begin Patch\n*** End Patch" })),
+            ToolSafetyClass::ExclusiveSerial
+        );
+        assert_eq!(
+            classify_tool_safety("pty", &json!({ "action": "list" })),
+            ToolSafetyClass::ReadOnlySpeculative
+        );
+        assert_eq!(
+            classify_tool_safety("pty", &json!({ "action": "write", "pty_id": "pty-1", "input": "ls\n" })),
+            ToolSafetyClass::ExclusiveSerial
+        );
+    }
+
+    #[test]
+    fn glob_and_grep_find_files_and_matches_cleanly() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src/sub")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        std::fs::write(dir.path().join("src/main.rs"), "fn main() {\n    println!(\"HELLO_GREP_TOKEN\");\n}\n").unwrap();
+        std::fs::write(dir.path().join("src/sub/helper.rs"), "pub fn helper() -> i32 { 42 }\n").unwrap();
+        std::fs::write(dir.path().join("README.md"), "HELLO_GREP_TOKEN in readme\n").unwrap();
+        std::fs::write(dir.path().join(".git/ignored.rs"), "HELLO_GREP_TOKEN secret\n").unwrap();
+
+        let g = execute_glob(&json!({ "pattern": "**/*.rs" }), dir.path());
+        assert!(g.ok, "glob failed: {}", g.content);
+        let gp: Value = serde_json::from_str(&g.content).unwrap();
+        let files: Vec<&str> = gp["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(files.len(), 2, "must find 2 rs files and skip .git: {files:?}");
+        assert!(files.iter().any(|f| f.ends_with("main.rs")));
+        assert!(files.iter().any(|f| f.ends_with("helper.rs")));
+
+        let gr = execute_grep(
+            &json!({ "pattern": "HELLO_GREP_TOKEN", "glob": "*.rs" }),
+            dir.path(),
+        );
+        assert!(gr.ok, "grep failed: {}", gr.content);
+        let grp: Value = serde_json::from_str(&gr.content).unwrap();
+        let out = grp["output"].as_str().unwrap();
+        assert!(out.contains("main.rs") && out.contains("HELLO_GREP_TOKEN"));
+        assert!(!out.contains("README.md"));
+        assert!(!out.contains(".git"));
+
+        assert!(glob_matches("**/*.rs", "src/sub/helper.rs"));
+        assert!(glob_matches("*.rs", "main.rs"));
+        assert!(!glob_matches("*.rs", "README.md"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn execute_bash_reaps_orphan_child_process_group() {
+        let dir = tempdir().unwrap();
+        let pid_file = dir.path().join("orphan.pid");
+        let cmd = format!(
+            "sleep 30 >/dev/null 2>&1 & echo $! > \"{}\"; echo STARTED",
+            pid_file.display()
+        );
+        let out = execute_bash(&json!({ "command": cmd, "timeout": 10 }), dir.path(), None).await;
+        assert!(out.ok, "bash failed: {}", out.content);
+
+        let pid_text = std::fs::read_to_string(&pid_file).unwrap();
+        let pid: i32 = pid_text.trim().parse().expect("valid child pid");
+        assert!(pid > 0);
+
+        // Give the OS a tiny moment to process SIGKILL on the child process group.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        // Check signal 0: ESRCH (-1) means the orphaned sleep process was cleanly reaped.
+        let alive = unsafe { kill(pid, 0) } == 0;
+        assert!(
+            !alive,
+            "orphan background child PID {pid} survived execute_bash exit!"
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_bash_uses_head_tail_truncation_and_spills_full_output() {
+        let dir = tempdir().unwrap();
+        let cmd = "python3 -c 'print(\"HEADER_LINE_001\"); [print(f\"mid-{i:05d}-\" + \"x\"*80) for i in range(400)]; print(\"FINAL_TAIL_ERROR_999\")'";
+        let out = execute_bash(&json!({ "command": cmd }), dir.path(), None).await;
+        assert!(out.ok, "bash failed: {}", out.content);
+        let parsed: Value = serde_json::from_str(&out.content).unwrap();
+        let stdout = parsed["stdout"].as_str().unwrap();
+        assert!(stdout.contains("HEADER_LINE_001"), "head must be preserved");
+        assert!(
+            stdout.contains("FINAL_TAIL_ERROR_999"),
+            "tail failure summary must be preserved!"
+        );
+        assert!(stdout.contains("omitted"), "omission marker expected");
+        assert!(
+            stdout.len() < 14_000,
+            "truncated output should stay compact (~12KB), got {}",
+            stdout.len()
+        );
+
+        let full_path = parsed["full_output_path"]
+            .as_str()
+            .expect("truncated exec must expose full_output_path");
+        let full = std::fs::read_to_string(full_path).unwrap();
+        assert!(full.contains("mid-00200-"), "full spill file must preserve omitted middle lines");
+        let _ = std::fs::remove_file(full_path);
+    }
+
+    #[tokio::test]
+    async fn execute_bash_timeout_preserves_partial_stdout_and_stderr() {
+        let dir = tempdir().unwrap();
+        let cmd = "echo \"PARTIAL_OUT_MARKER\"; echo \"PARTIAL_ERR_MARKER\" >&2; sleep 15";
+        let out = execute_bash(&json!({ "command": cmd, "timeout": 1 }), dir.path(), None).await;
+        assert!(!out.ok, "timeout must fail: {}", out.content);
+        let parsed: Value = serde_json::from_str(&out.content)
+            .unwrap_or_else(|e| panic!("expected JSON timeout payload: {e}\n{}", out.content));
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["timed_out"], true);
+        assert_eq!(parsed["timeout_secs"], 1);
+        assert!(
+            parsed["error"].as_str().unwrap_or("").contains("timed out"),
+            "unexpected error field: {parsed}"
+        );
+        assert!(
+            parsed["stdout"]
+                .as_str()
+                .unwrap_or("")
+                .contains("PARTIAL_OUT_MARKER"),
+            "partial stdout lost on timeout: {parsed}"
+        );
+        assert!(
+            parsed["stderr"]
+                .as_str()
+                .unwrap_or("")
+                .contains("PARTIAL_ERR_MARKER"),
+            "partial stderr lost on timeout: {parsed}"
+        );
+    }
+
+    #[test]
+    fn execute_edit_relaxed_whitespace_and_crlf_fallback_preserves_uniqueness() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("crlf.rs");
+        std::fs::write(&file, "fn alpha() {  \r\n    let x = 1;  \r\n}\r\n").unwrap();
+
+        // LF + stripped trailing whitespace matches uniquely and preserves CRLF!
+        let ok = execute_edit(
+            &json!({
+                "path": "crlf.rs",
+                "old_text": "fn alpha() {\n    let x = 1;\n}",
+                "new_text": "fn alpha() {\n    let x = 42;\n}"
+            }),
+            dir.path(),
+        );
+        assert!(ok.ok, "relaxed edit failed: {}", ok.content);
+        assert!(ok.content.contains("relaxed_whitespace"));
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "fn alpha() {\r\n    let x = 42;\r\n}\r\n"
+        );
+
+        // Ambiguous trailing-whitespace match MUST still fail safely.
+        let dup = dir.path().join("dup.txt");
+        std::fs::write(&dup, "item  \nother\nitem \n").unwrap();
+        let err = execute_edit(
+            &json!({
+                "path": "dup.txt",
+                "old_text": "item",
+                "new_text": "changed"
+            }),
+            dir.path(),
+        );
+        assert!(!err.ok, "ambiguous edit must fail");
+    }
+
+    #[test]
+    fn externalize_large_tool_output_spills_losslessly_and_skips_read_or_bash_spill() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path();
+
+        let mut payload = String::from("HEAD_START\n");
+        for i in 0..800 {
+            payload.push_str(&format!("line-{i:04}-中文内容载荷-abcdefghij\n"));
+        }
+        payload.push_str("TAIL_END\n");
+        assert!(payload.len() > 16 * 1024);
+
+        // `read` and already-spilled bash outputs are skipped cleanly.
+        assert!(externalize_large_tool_output(data_dir, "s1", "read", "c1", &payload).is_none());
+        let bash_spilled = format!("{{\"full_output_path\":\"/tmp/x.log\",\"stdout\":\"{payload}\"}}");
+        assert!(externalize_large_tool_output(data_dir, "s1", "bash", "c2", &bash_spilled).is_none());
+
+        // Oversized MCP/web output is spilled losslessly to disk and compacted to head+tail+pointer.
+        let (compacted, path) =
+            externalize_large_tool_output(data_dir, "s1", "web_fetch", "call-99", &payload)
+                .expect("oversized non-read output must spill");
+        assert!(path.is_file());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), payload);
+        assert!(compacted.contains("HEAD_START"));
+        assert!(compacted.contains("TAIL_END"));
+        assert!(compacted.contains(&path.display().to_string()));
+        assert!(compacted.len() < payload.len());
+        assert!(compacted.contains("可用 `read` 工具"));
+    }
+
+    #[test]
+    fn large_grep_spills_as_multiline_file_and_supports_read_drilldown() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let log_file = dir.path().join("big.log");
+        let mut lines = Vec::new();
+        for i in 1..=600 {
+            if i == 580 {
+                lines.push(format!("LOG_ENTRY line={i:04} marker=SENTINEL_580_OK payload=abcdefghijklmnopqrstuvwxyz0123456789"));
+            } else {
+                lines.push(format!("LOG_ENTRY line={i:04} status=OK payload=abcdefghijklmnopqrstuvwxyz0123456789_steady"));
+            }
+        }
+        std::fs::write(&log_file, lines.join("\n") + "\n").unwrap();
+
+        let grep_out = execute_grep(
+            &json!({ "pattern": "LOG_ENTRY", "path": "big.log" }),
+            dir.path(),
+        );
+        assert!(grep_out.ok);
+        let parsed: Value = serde_json::from_str(&grep_out.content).unwrap();
+        assert_eq!(parsed["match_lines"].as_u64(), Some(600));
+        assert!(grep_out.content.len() > 16 * 1024);
+
+        let (compacted, spill_path) = externalize_large_tool_output(
+            &data_dir,
+            "s-grep",
+            "grep",
+            "call-grep-1",
+            &grep_out.content,
+        )
+        .expect("600-line grep output must externalize cleanly");
+        assert!(compacted.contains(&spill_path.display().to_string()));
+
+        let read_mid = execute_read(
+            &json!({
+                "path": spill_path.display().to_string(),
+                "start_line": 575,
+                "end_line": 590
+            }),
+            dir.path(),
+        );
+        assert!(read_mid.ok, "read spill failed: {}", read_mid.content);
+        assert!(
+            read_mid.content.contains("SENTINEL_580_OK"),
+            "expected SENTINEL_580_OK around line 580, got:\n{}",
+            read_mid.content
+        );
+    }
+
+    #[test]
+    fn readonly_bash_exempt_from_attention_focus_gate() {
+        assert!(!tool_requires_window_focus(
+            "bash",
+            &json!({ "command": "find . -name '*.rs'" })
+        ));
+        assert!(!tool_requires_window_focus(
+            "bash",
+            &json!({ "command": "git status --short" })
+        ));
+        assert!(tool_requires_window_focus(
+            "bash",
+            &json!({ "command": "cargo test" })
+        ));
+        assert!(tool_requires_window_focus(
+            "write",
+            &json!({ "path": "a.rs", "content": "x" })
+        ));
+    }
+
+    #[test]
+    fn unbounded_read_caps_large_files_while_explicit_range_allows_larger_slices() {
+        let dir = tempdir().unwrap();
+        let large_log = dir.path().join("trace.log");
+        let lines: Vec<String> = (1..=600).map(|i| format!("entry-{i:04} payload")).collect();
+        std::fs::write(&large_log, lines.join("\n") + "\n").unwrap();
+
+        let unbounded = execute_read(&json!({ "path": "trace.log" }), dir.path());
+        assert!(unbounded.ok);
+        let uj: Value = serde_json::from_str(&unbounded.content).unwrap();
+        assert_eq!(uj["truncated"], true);
+        assert_eq!(uj["start_line"], 1);
+        assert_eq!(uj["end_line"], 500);
+        assert_eq!(uj["total_lines"], 600);
+        assert!(uj["hint"].as_str().unwrap_or("").contains("grep"));
+
+        let ranged = execute_read(
+            &json!({ "path": "trace.log", "start_line": 200, "end_line": 550 }),
+            dir.path(),
+        );
+        assert!(ranged.ok);
+        let rj: Value = serde_json::from_str(&ranged.content).unwrap();
+        assert_eq!(rj["start_line"], 200);
+        assert_eq!(rj["end_line"], 550);
+        assert_eq!(rj["truncated"], true);
+
+        let full_tail = execute_read(
+            &json!({ "path": "trace.log", "start_line": 200, "end_line": 650 }),
+            dir.path(),
+        );
+        assert!(full_tail.ok);
+        let ftj: Value = serde_json::from_str(&full_tail.content).unwrap();
+        assert_eq!(ftj["start_line"], 200);
+        assert_eq!(ftj["end_line"], 600);
+        assert_eq!(ftj["truncated"], false);
+    }
+
+    #[test]
+    fn execute_edit_reports_match_lines_and_closest_window_on_failure() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("sample.rs");
+        std::fs::write(
+            &file,
+            "fn one() {\n    let x = 1;\n}\n\nfn two() {\n    let x = 1;\n}\n\nfn compute_total(items: &[i64]) -> i64 {\n    let acc = 0;\n    acc\n}\n",
+        )
+        .unwrap();
+
+        let dup = execute_edit(
+            &json!({
+                "path": "sample.rs",
+                "old_text": "let x = 1;",
+                "new_text": "let x = 2;"
+            }),
+            dir.path(),
+        );
+        assert!(!dup.ok);
+        assert!(
+            dup.content.contains("matched 2 times") && dup.content.contains("(at lines [2, 6])"),
+            "duplicate error should list 1-indexed lines: {}",
+            dup.content
+        );
+
+        let miss = execute_edit(
+            &json!({
+                "path": "sample.rs",
+                "old_text": "fn compute_total(items: &[i64]) -> i64 {\n    let total = 999;\n    total\n}",
+                "new_text": "fn compute_total(items: &[i64]) -> i64 { 1 }"
+            }),
+            dir.path(),
+        );
+        assert!(!miss.ok);
+        assert!(
+            miss.content.contains("Closest lines in file (L")
+                && miss.content.contains("L10:     let acc = 0;"),
+            "not-found error should show closest numbered lines: {}",
+            miss.content
+        );
+    }
+
+    #[test]
+    fn dir_grep_prioritizes_source_and_balances_high_fanout() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("doc")).unwrap();
+        std::fs::create_dir_all(root.join("testing")).unwrap();
+        std::fs::create_dir_all(root.join("src/pkg")).unwrap();
+
+        // Heavy noise in docs and tests (>15 lines each) vs concise match in src/.
+        let doc_lines: Vec<String> = (1..=25)
+            .map(|i| format!("Doc line {i} mentioning MARKER_TOKEN"))
+            .collect();
+        std::fs::write(root.join("doc/guide.rst"), doc_lines.join("\n")).unwrap();
+        std::fs::write(
+            root.join("doc/ref.rst"),
+            (1..=15)
+                .map(|i| format!("Ref line {i} MARKER_TOKEN"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+        let test_lines: Vec<String> = (1..=25)
+            .map(|i| format!("assert MARKER_TOKEN == {i}"))
+            .collect();
+        std::fs::write(root.join("testing/test_alpha.py"), test_lines.join("\n")).unwrap();
+        std::fs::write(
+            root.join("src/pkg/engine.py"),
+            "def handle_marker():\n    return 'MARKER_TOKEN'\n",
+        )
+        .unwrap();
+
+        let out = execute_grep(&json!({ "pattern": "MARKER_TOKEN" }), root);
+        assert!(out.ok, "{}", out.content);
+        let v: Value = serde_json::from_str(&out.content).unwrap();
+        let body = v["output"].as_str().unwrap();
+        assert!(
+            body.starts_with("src/pkg/engine.py:"),
+            "expected src/pkg/engine.py first, got:\n{body}"
+        );
+        let summary = v["files_summary"].as_array().expect("expected files_summary on >40 matches / >=4 files");
+        assert_eq!(summary[0]["path"], "src/pkg/engine.py");
+        assert_eq!(summary[0]["matches"], 1);
+        assert_eq!(v["distinct_files"], 4);
+    }
+
+    #[test]
+    fn read_supports_tail_lines_and_eof_clamp() {
+        let dir = tempdir().unwrap();
+        let p = dir.path().join("sample.log");
+        let lines: Vec<String> = (1..=300).map(|i| format!("line-{i:03}")).collect();
+        std::fs::write(&p, lines.join("\n") + "\n").unwrap();
+
+        let tail = execute_read(&json!({ "path": "sample.log", "tail_lines": 15 }), dir.path());
+        assert!(tail.ok, "{}", tail.content);
+        let tj: Value = serde_json::from_str(&tail.content).unwrap();
+        assert_eq!(tj["total_lines"], 300);
+        assert_eq!(tj["start_line"], 286);
+        assert_eq!(tj["end_line"], 300);
+        assert_eq!(tj["truncated"], true);
+        let tc = tj["content"].as_str().unwrap();
+        assert!(tc.contains("L286: line-286") && tc.contains("L300: line-300"));
+        assert!(!tc.contains("L285:"));
+
+        let clamp = execute_read(
+            &json!({ "path": "sample.log", "start_line": 999, "end_line": 1100 }),
+            dir.path(),
+        );
+        assert!(clamp.ok, "{}", clamp.content);
+        let cj: Value = serde_json::from_str(&clamp.content).unwrap();
+        assert_eq!(cj["total_lines"], 300);
+        assert_eq!(cj["start_line"], 261);
+        assert_eq!(cj["end_line"], 300);
+        assert!(cj["note"].as_str().unwrap_or("").contains("exceeded EOF"));
+        assert!(cj["content"].as_str().unwrap().contains("L300: line-300"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walk_files_for_glob_skips_symlinked_dirs_without_looping() {
+        let dir = tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("real.txt"), "hello\n").unwrap();
+        std::os::unix::fs::symlink(dir.path(), sub.join("loop")).unwrap();
+
+        let mut out = Vec::new();
+        let mut budget = WalkBudget::new(MAX_WALK_VISITED_ENTRIES, Duration::from_secs(5));
+        let t0 = Instant::now();
+        walk_files_for_glob(dir.path(), dir.path(), "**/*", &mut out, 100, &mut budget);
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "walk_files_for_glob took too long: {:?}",
+            t0.elapsed()
+        );
+        assert!(!budget.truncated);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, "sub/real.txt");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn execute_glob_on_linux_root_is_fast_and_excludes_virtual_filesystems() {
+        let t0 = Instant::now();
+        let out = execute_glob(
+            &json!({ "path": "/", "pattern": "*", "limit": 10 }),
+            Path::new("/"),
+        );
+        let elapsed = t0.elapsed();
+        assert!(out.ok, "glob('/') failed: {}", out.content);
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "glob('/') exceeded 5s budget: {elapsed:?}"
+        );
+        let payload: Value = serde_json::from_str(&out.content).unwrap();
+        let files: Vec<&str> = payload["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        for f in files {
+            assert!(
+                !f.starts_with("proc/") && !f.starts_with("sys/") && !f.starts_with("dev/"),
+                "unexpected virtual fs entry in glob('/'): {f}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn execute_read_on_linux_procfs_cmdline_succeeds() {
+        let out = execute_read(&json!({ "path": "/proc/self/cmdline" }), Path::new("/"));
+        assert!(out.ok, "read('/proc/self/cmdline') failed: {}", out.content);
+        let payload: Value = serde_json::from_str(&out.content).unwrap();
+        let content = payload["content"].as_str().unwrap_or("");
+        assert!(!content.trim().is_empty(), "expected non-empty /proc/self/cmdline");
+    }
+
+    // ---- 工单 #8: bounded post-exit pipe drain (orphan inheriting stdio must not hang) ----
+
+    #[cfg(unix)]
+    fn unix_kill0_alive(pid: i32) -> bool {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        unsafe { kill(pid, 0) == 0 }
+    }
+
+    #[cfg(unix)]
+    fn unix_sigkill(pid: i32) {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        unsafe {
+            kill(pid, 9);
+        }
+    }
+
+    #[cfg(unix)]
+    fn read_pid_file(pid_file: &Path) -> i32 {
+        std::fs::read_to_string(pid_file)
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .filter(|p| *p > 0)
+            .unwrap_or_else(|| panic!("valid pid in {}", pid_file.display()))
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn execute_bash_does_not_hang_when_orphan_inherits_stdio_pipes() {
+        let dir = tempdir().unwrap();
+        let pid_file = dir.path().join("orphan.pid");
+        // No redirection: the orphan `sleep` keeps BOTH pipe write-ends open after bash exits.
+        let cmd = format!(
+            "sleep 30 & echo $! > \"{}\"; echo STARTED",
+            pid_file.display()
+        );
+        let started = Instant::now();
+        let out = tokio::time::timeout(
+            Duration::from_secs(3),
+            execute_bash(&json!({ "command": cmd, "timeout": 1 }), dir.path(), None),
+        )
+        .await
+        .expect("execute_bash must not block on post-exit pipe drain (orphan holds stdio pipes)");
+        assert!(out.ok, "bash failed: {}", out.content);
+        let parsed: Value = serde_json::from_str(&out.content).unwrap();
+        assert!(parsed["stdout"].as_str().unwrap().contains("STARTED"), "{parsed}");
+        assert!(parsed.get("detached_pipe_fds").is_none(), "same-pg orphan must be reaped by SIGKILL: {parsed}");
+        assert!(started.elapsed() < Duration::from_secs(3), "took {:?}", started.elapsed());
+
+        let pid = read_pid_file(&pid_file);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(!unix_kill0_alive(pid), "orphan PID {pid} survived execute_bash exit!");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn execute_bash_does_not_hang_when_orphan_leaks_single_stderr_pipe() {
+        let dir = tempdir().unwrap();
+        let pid_file = dir.path().join("orphan.pid");
+        // stdout redirected, stderr inherited: Phase 1 completes stdout first, Phase 2 must not
+        // re-poll the finished stdout JoinHandle (would panic) while waiting on stderr.
+        let cmd = format!(
+            "sleep 30 >/dev/null & echo $! > \"{}\"; echo ONLY_STDERR_LEAK",
+            pid_file.display()
+        );
+        let out = tokio::time::timeout(
+            Duration::from_secs(3),
+            execute_bash(&json!({ "command": cmd, "timeout": 1 }), dir.path(), None),
+        )
+        .await
+        .expect("execute_bash must not block on single-pipe stderr leak");
+        assert!(out.ok, "bash failed: {}", out.content);
+        let parsed: Value = serde_json::from_str(&out.content).unwrap();
+        assert!(parsed["stdout"].as_str().unwrap().contains("ONLY_STDERR_LEAK"), "{parsed}");
+        assert!(parsed.get("detached_pipe_fds").is_none(), "same-pg orphan must be reaped: {parsed}");
+
+        let pid = read_pid_file(&pid_file);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(!unix_kill0_alive(pid), "orphan PID {pid} survived execute_bash exit!");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn execute_bash_does_not_hang_when_detached_setsid_child_holds_stderr() {
+        let dir = tempdir().unwrap();
+        let pid_file = dir.path().join("orphan.pid");
+        // `setsid` escapes our process group: SIGKILL(-pgid) cannot reach it, so Phase 2 also
+        // times out and we must abort the drain tasks (reporting detached_pipe_fds=true) rather
+        // than hang. stderr stays attached to our pipe.
+        let cmd = format!(
+            "setsid sleep 15 >/dev/null & echo $! > \"{}\"; echo DETACHED_OK",
+            pid_file.display()
+        );
+        let out = tokio::time::timeout(
+            Duration::from_secs(3),
+            execute_bash(&json!({ "command": cmd, "timeout": 1 }), dir.path(), None),
+        )
+        .await
+        .expect("execute_bash must not block on setsid-detached stderr holder");
+        assert!(out.ok, "bash failed: {}", out.content);
+        let parsed: Value = serde_json::from_str(&out.content).unwrap();
+        assert!(parsed["stdout"].as_str().unwrap().contains("DETACHED_OK"), "{parsed}");
+        assert_eq!(parsed["detached_pipe_fds"], json!(true), "expected detached_pipe_fds=true: {parsed}");
+
+        // Cleanup: the detached process is outside our pgid, so kill it explicitly.
+        let pid = read_pid_file(&pid_file);
+        unix_sigkill(pid);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = unix_kill0_alive(pid); // best-effort; zombie reaping is init's job
+    }
+}

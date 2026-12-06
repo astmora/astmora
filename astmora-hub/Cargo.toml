@@ -1,0 +1,47 @@
+[package]
+name = "astmora-hub"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/astmora/astmora"
+description = "Central Astmora Hub server: Axum control plane, SQLite WAL directory & auth, embedded self-hosted iroh-relay"
+
+[lib]
+name = "astmora_hub"
+path = "src/lib.rs"
+
+[[bin]]
+name = "astmora-hub"
+path = "src/main.rs"
+
+[dependencies]
+argon2 = { version = "0.5", features = ["std"] }
+astmora-mesh = { path = "../astmora-mesh", default-features = false }
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws", "macros"] }
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+futures = "0.3"
+iroh-base = { version = "1.6.0", features = ["key", "relay"] }
+iroh-relay = { version = "1.6.0", features = ["server"] }
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.5", features = ["cors"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+astmora-mesh = { path = "../astmora-mesh" }
+iroh = { version = "1.6.0", default-features = false, features = ["tls-ring", "metrics"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tempfile = "3"
+tokio-tungstenite = "0.24"

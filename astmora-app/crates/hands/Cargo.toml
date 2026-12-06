@@ -1,0 +1,25 @@
+[package]
+name = "astmora-hands"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/astmora/astmora"
+description = "Shared Astmora device hands runtime (workspace/full-disk executor + Remote ACP host + loopback MCP tunnel) for CLI and Desktop clients"
+
+[dependencies]
+astmora-acp = { path = "../../../astmora-acp" }
+base64 = "0.22"
+futures = "0.3"
+regex = "1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

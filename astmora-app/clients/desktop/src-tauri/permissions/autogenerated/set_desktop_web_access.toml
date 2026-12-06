@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-desktop-web-access"
+description = "Enables the set_desktop_web_access command without any pre-configured scope."
+commands.allow = ["set_desktop_web_access"]
+
+[[permission]]
+identifier = "deny-set-desktop-web-access"
+description = "Denies the set_desktop_web_access command without any pre-configured scope."
+commands.deny = ["set_desktop_web_access"]

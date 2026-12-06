@@ -1,0 +1,198 @@
+use std::{
+    future::Future,
+    net::SocketAddr,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+};
+
+use iroh::endpoint::{Connection, RecvStream, SendStream};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
+    net::{TcpListener, TcpStream},
+    sync::watch,
+    task::JoinHandle,
+};
+use tracing::{debug, warn};
+
+use crate::alpn::PeerAuthInfo;
+
+/// Combined `AsyncRead + AsyncWrite` adapter over a QUIC `(SendStream, RecvStream)` pair,
+/// suitable for embedding into `hyper` / `tokio_util` HTTP+WebSocket servers directly in-process.
+pub struct QuicBiIo {
+    send: SendStream,
+    recv: RecvStream,
+}
+
+impl QuicBiIo {
+    pub fn new(send: SendStream, recv: RecvStream) -> Self {
+        Self { send, recv }
+    }
+}
+
+impl AsyncRead for QuicBiIo {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.recv).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for QuicBiIo {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        <SendStream as AsyncWrite>::poll_write(Pin::new(&mut self.send), cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        <SendStream as AsyncWrite>::poll_flush(Pin::new(&mut self.send), cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        <SendStream as AsyncWrite>::poll_shutdown(Pin::new(&mut self.send), cx)
+    }
+}
+
+/// Server-side handler invoked for each accepted `/astmora/workbench/1` QUIC bi-stream.
+///
+/// Hosts such as `astmora-server` plug an in-process Hyper + Axum handler here that injects
+/// `MeshPeerContext` directly rather than forwarding over TCP `127.0.0.1` loopback.
+pub type WorkbenchStreamHandler = Arc<
+    dyn Fn(PeerAuthInfo, SendStream, RecvStream) -> Pin<Box<dyn Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Bidirectional stream bridge between a local TCP socket and a QUIC bi-stream.
+pub async fn bridge_tcp_and_quic(
+    tcp: TcpStream,
+    mut quic_send: SendStream,
+    mut quic_recv: RecvStream,
+) -> std::io::Result<()> {
+    let (mut tcp_read, mut tcp_write) = tcp.into_split();
+    let client_to_peer = async {
+        let res = tokio::io::copy(&mut tcp_read, &mut quic_send).await;
+        let _ = quic_send.finish();
+        res
+    };
+    let peer_to_client = async {
+        let res = tokio::io::copy(&mut quic_recv, &mut tcp_write).await;
+        let _ = tcp_write.shutdown().await;
+        res
+    };
+    let (r1, r2) = tokio::join!(client_to_peer, peer_to_client);
+    r1?;
+    r2?;
+    Ok(())
+}
+
+/// Helper handler that forwards incoming `/astmora/workbench/1` streams to a dedicated upstream
+/// TCP socket (used in standalone tunnel mode and tests; `astmora-server` uses an in-process
+/// router handler to preserve `MeshPeerContext`).
+pub fn tcp_upstream_handler(upstream_addr: SocketAddr) -> WorkbenchStreamHandler {
+    Arc::new(move |_peer, mut quic_send, quic_recv| {
+        Box::pin(async move {
+            match TcpStream::connect(upstream_addr).await {
+                Ok(tcp) => {
+                    if let Err(err) = bridge_tcp_and_quic(tcp, quic_send, quic_recv).await {
+                        debug!("workbench upstream stream closed with error: {err}");
+                    }
+                }
+                Err(err) => {
+                    warn!("failed to connect workbench upstream {upstream_addr}: {err}");
+                    let _ = quic_send.reset(502u32.into());
+                }
+            }
+        })
+    })
+}
+
+/// Client-side local loopback proxy (`http://127.0.0.1:<ephemeral_port>`) forwarding every
+/// accepted TCP connection over a dedicated `/astmora/workbench/1` QUIC bi-stream.
+pub struct LoopbackTunnel {
+    local_addr: std::net::SocketAddr,
+    stop_tx: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+impl LoopbackTunnel {
+    pub async fn start(conn: Connection) -> std::io::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let local_addr = listener.local_addr()?;
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    accepted = listener.accept() => {
+                        match accepted {
+                            Ok((tcp, _peer)) => {
+                                let conn_clone = conn.clone();
+                                tokio::spawn(async move {
+                                    match conn_clone.open_bi().await {
+                                        Ok((quic_send, quic_recv)) => {
+                                            if let Err(err) = bridge_tcp_and_quic(tcp, quic_send, quic_recv).await {
+                                                debug!("loopback tunnel stream ended: {err}");
+                                            }
+                                        }
+                                        Err(err) => {
+                                            debug!("failed to open workbench bi-stream: {err}");
+                                        }
+                                    }
+                                });
+                            }
+                            Err(err) => {
+                                warn!("loopback tunnel accept failed: {err}");
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            local_addr,
+            stop_tx,
+            task,
+        })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub fn base_url(&self) -> String {
+        format!("http://{}", self.local_addr)
+    }
+
+    pub fn ws_url(&self, path: &str) -> String {
+        let clean = if path.starts_with('/') {
+            path.to_owned()
+        } else {
+            format!("/{path}")
+        };
+        format!("ws://{}{}", self.local_addr, clean)
+    }
+
+    pub async fn shutdown(self) {
+        let _ = self.stop_tx.send(true);
+        let _ = self.task.await;
+    }
+}
