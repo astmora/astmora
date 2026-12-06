@@ -53,6 +53,7 @@ import {
   GroupChatPane,
   JoinGroupDialog,
 } from '@/components/group-chat-pane'
+import { GROUP_MENTIONS_EVENT, getMentionedGroupIds } from '@/components/group-notifier'
 import {
   getTriadOverview,
   isTriadSessionId,
@@ -523,6 +524,12 @@ export function Messages() {
   const [agentListOpen, setAgentListOpen] = useState(false)
   const [groupCreatorOpen, setGroupCreatorOpen] = useState(false)
   const [groupJoinOpen, setGroupJoinOpen] = useState(false)
+  const [mentionedGroupIds, setMentionedGroupIds] = useState<Set<string>>(() => getMentionedGroupIds())
+  useEffect(() => {
+    const syncMentions = () => setMentionedGroupIds(getMentionedGroupIds())
+    window.addEventListener(GROUP_MENTIONS_EVENT, syncMentions)
+    return () => window.removeEventListener(GROUP_MENTIONS_EVENT, syncMentions)
+  }, [])
   const [slashHelpOpen, setSlashHelpOpen] = useState(false)
   const [onboardingDismissed, setOnboardingDismissed] = useState(() => {
     try {
@@ -2860,6 +2867,9 @@ export function Messages() {
                 const ap = pinnedSet.has(a.id) ? 1 : 0
                 const bp = pinnedSet.has(b.id) ? 1 : 0
                 if (ap !== bp) return bp - ap
+                const ad = a.is_default ? 1 : 0
+                const bd = b.is_default ? 1 : 0
+                if (ad !== bd) return bd - ad
                 return (b.updated_at || '').localeCompare(a.updated_at || '')
               })
             if ((qLower || rosterFilter === 'active') && filteredGroups.length === 0) return null
@@ -2906,6 +2916,7 @@ export function Messages() {
                       const encrypted = e2eeSet.has(g.id)
                       const pinned = pinnedSet.has(g.id)
                       const muted = mutedSet.has(g.id)
+                      const hasMention = mentionedGroupIds.has(g.id) && unread > 0 && !active
                       return (
                         <button
                           key={g.id}
@@ -2916,11 +2927,17 @@ export function Messages() {
                           }`}
                         >
                           <span className="relative shrink-0">
-                            <span className="inline-flex size-9 items-center justify-center rounded-lg border border-border bg-muted text-foreground">
+                            <span
+                              className={`inline-flex size-9 items-center justify-center rounded-lg border ${
+                                g.is_default
+                                  ? 'border-sky-500/30 bg-sky-500/10 text-sky-600 dark:text-sky-400'
+                                  : 'border-border bg-muted text-foreground'
+                              }`}
+                            >
                               <Users size={16} strokeWidth={1.6} />
                             </span>
                             {unread > 0 && !active && (
-                              muted ? (
+                              muted && !hasMention ? (
                                 <span className="absolute -end-0.5 -top-0.5 size-2 rounded-full bg-muted-foreground/70 ring-2 ring-sidebar" />
                               ) : (
                                 <span className="absolute -end-1 -top-1 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-destructive px-1 text-[10px] leading-none font-medium text-white tabular-nums">
@@ -2941,6 +2958,11 @@ export function Messages() {
                                 <span className="truncate text-[13.5px] font-normal text-foreground">
                                   {g.name}
                                 </span>
+                                {g.is_default && (
+                                  <span className="shrink-0 rounded bg-sky-500/12 px-1 py-0.5 text-[9.5px] font-medium leading-none text-sky-600 dark:text-sky-400">
+                                    官方
+                                  </span>
+                                )}
                                 {encrypted && (
                                   <Lock
                                     size={11}
@@ -2961,6 +2983,9 @@ export function Messages() {
                               )}
                             </span>
                             <span className="mt-0.5 block truncate text-[11.5px] text-muted-foreground">
+                              {hasMention && (
+                                <span className="mr-1 font-medium text-destructive">[有人@我]</span>
+                              )}
                               {g.member_count} 成员
                               {g.description ? ` · ${g.description}` : ''}
                             </span>

@@ -154,6 +154,7 @@ internal data class GroupItemData(
     val name: String,
     val description: String = "",
     val visibility: String = "invite_only",
+    val isDefault: Boolean = false,
     val latestSeq: Long = 0L,
     val memberCount: Long = 0L,
     val updatedAt: String = "",
@@ -166,7 +167,19 @@ internal data class GroupListMetaData(
     val selfDeviceName: String = "",
     val readSeqs: Map<String, Long> = emptyMap(),
     val e2eeGroups: Set<String> = emptySet(),
-)
+    val pinnedGroups: Set<String> = emptySet(),
+    val mutedGroups: Set<String> = emptySet(),
+) {
+    fun loudUnreadCount(): Int {
+        var total = 0L
+        for (g in groups) {
+            if (mutedGroups.contains(g.id)) continue
+            val readSeq = readSeqs[g.id] ?: 0L
+            total += (g.latestSeq - readSeq).coerceAtLeast(0L)
+        }
+        return total.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+    }
+}
 
 @Immutable
 internal data class GroupMentionRef(
@@ -389,6 +402,7 @@ internal object GroupChatApi {
                     name = g.strVal("name").ifBlank { id },
                     description = g.strVal("description"),
                     visibility = g.strVal("visibility").ifBlank { "invite_only" },
+                    isDefault = g.boolVal("is_default"),
                     latestSeq = g.longVal("latest_seq"),
                     memberCount = g.longVal("member_count"),
                     updatedAt = g.strVal("updated_at"),
@@ -401,12 +415,20 @@ internal object GroupChatApi {
             val e2eeGroups = (obj["e2ee_groups"] as? JsonArray)?.mapNotNull {
                 (it as? JsonPrimitive)?.contentOrNull
             }?.toSet().orEmpty()
+            val pinnedGroups = (obj["pinned_groups"] as? JsonArray)?.mapNotNull {
+                (it as? JsonPrimitive)?.contentOrNull
+            }?.toSet().orEmpty()
+            val mutedGroups = (obj["muted_groups"] as? JsonArray)?.mapNotNull {
+                (it as? JsonPrimitive)?.contentOrNull
+            }?.toSet().orEmpty()
             GroupListMetaData(
                 groups = groups,
                 selfNodeId = obj.strVal("self_node_id"),
                 selfDeviceName = obj.strVal("self_device_name"),
                 readSeqs = readSeqs,
                 e2eeGroups = e2eeGroups,
+                pinnedGroups = pinnedGroups,
+                mutedGroups = mutedGroups,
             )
         }
     }
@@ -1238,10 +1260,16 @@ internal fun GroupChatRosterSection(
                 )
             }
         } else {
-            meta.groups.forEach { g ->
+            val sortedGroups = meta.groups.sortedWith(
+                compareByDescending<GroupItemData> { if (meta.pinnedGroups.contains(it.id)) 1 else 0 }
+                    .thenByDescending { if (it.isDefault) 1 else 0 }
+                    .thenByDescending { it.updatedAt },
+            )
+            sortedGroups.forEach { g ->
                 val readSeq = meta.readSeqs[g.id] ?: 0L
                 val unread = (g.latestSeq - readSeq).coerceAtLeast(0L)
                 val encrypted = meta.e2eeGroups.contains(g.id)
+                val muted = meta.mutedGroups.contains(g.id)
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -1303,20 +1331,45 @@ internal fun GroupChatRosterSection(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f, fill = false),
                             )
-                            if (unread > 0) {
+                            if (g.isDefault) {
                                 Box(
                                     contentAlignment = Alignment.Center,
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(999.dp))
-                                        .background(colors.destructive)
-                                        .padding(horizontal = 6.dp, vertical = 1.dp),
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(colors.brandBright.copy(alpha = 0.14f))
+                                        .padding(horizontal = 5.dp, vertical = 1.dp),
                                 ) {
                                     Text(
-                                        text = if (unread > 99) "99+" else "$unread",
-                                        color = Color.White,
-                                        fontSize = 10.sp,
+                                        text = "官方",
+                                        color = colors.brandBright,
+                                        fontSize = 9.5.sp,
                                         fontWeight = FontWeight.SemiBold,
                                     )
+                                }
+                            }
+                            if (unread > 0) {
+                                if (muted) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .clip(CircleShape)
+                                            .background(colors.mutedForeground.copy(alpha = 0.65f)),
+                                    )
+                                } else {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(colors.destructive)
+                                            .padding(horizontal = 6.dp, vertical = 1.dp),
+                                    ) {
+                                        Text(
+                                            text = if (unread > 99) "99+" else "$unread",
+                                            color = Color.White,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                    }
                                 }
                             }
                         }

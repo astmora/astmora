@@ -10,6 +10,7 @@ data class WorkbenchNotificationRoute(
     val stamp: Long,
     val decisionKind: String = "",
     val decisionId: String = "",
+    val groupId: String = "",
 )
 
 data class WorkbenchIncomingShare(
@@ -21,9 +22,10 @@ data class WorkbenchIncomingShare(
 fun Intent.workbenchNotificationRoute(): WorkbenchNotificationRoute? {
     val decisionKind = getStringExtra("decision_kind")?.trim().orEmpty()
     val decisionId = getStringExtra("decision_id")?.trim().orEmpty()
+    val groupId = getStringExtra("group_id")?.trim().orEmpty()
     val agent = getStringExtra("reply_agent")?.trim().orEmpty()
     val rawSession = getStringExtra("reply_session")?.trim().orEmpty()
-    if (decisionId.isEmpty() && (agent.isEmpty() || rawSession.isEmpty())) return null
+    if (groupId.isEmpty() && decisionId.isEmpty() && (agent.isEmpty() || rawSession.isEmpty())) return null
     val session = if (rawSession.isEmpty() || rawSession == "user:$agent") "main" else rawSession
     return WorkbenchNotificationRoute(
         agentId = agent,
@@ -31,6 +33,7 @@ fun Intent.workbenchNotificationRoute(): WorkbenchNotificationRoute? {
         stamp = System.currentTimeMillis(),
         decisionKind = decisionKind,
         decisionId = decisionId,
+        groupId = groupId,
     )
 }
 

@@ -51,6 +51,7 @@ public class AstmoraBridgeService extends Service {
     private static final String CHANNEL_ID = "astmora_device_bridge_v2";
     private static final String AGENT_CHANNEL_ID = "astmora_agent_banner_v1";
     private static final String DECISION_CHANNEL_ID = "astmora_decision_v1";
+    private static final String GROUP_CHANNEL_ID = "astmora_group_messages_v1";
     private static final String ACTION_INLINE_REPLY =
         "ai.astmora.action.INLINE_REPLY";
     private static final String ACTION_RESOLVE_APPROVAL =
@@ -62,6 +63,7 @@ public class AstmoraBridgeService extends Service {
     private static final String EXTRA_APPROVAL_DECISION = "approval_decision";
     private static final String EXTRA_DECISION_KIND = "decision_kind";
     private static final String EXTRA_DECISION_ID = "decision_id";
+    private static final String EXTRA_GROUP_ID = "group_id";
     private static final MediaType JSON_MEDIA =
         MediaType.parse("application/json; charset=utf-8");
     private static final int NOTIFICATION_ID = 4301;
@@ -952,6 +954,88 @@ public class AstmoraBridgeService extends Service {
         manager.createNotificationChannel(channel);
     }
 
+    private static void createGroupNotificationChannel(Context context) {
+        NotificationManager manager = context.getSystemService(NotificationManager.class);
+        if (manager == null) return;
+        NotificationChannel channel = new NotificationChannel(
+            GROUP_CHANNEL_ID,
+            "群聊消息",
+            NotificationManager.IMPORTANCE_HIGH
+        );
+        channel.setDescription("跨端协作群与产品体验群的新消息提醒");
+        channel.setShowBadge(true);
+        channel.enableVibration(true);
+        channel.enableLights(true);
+        manager.createNotificationChannel(channel);
+    }
+
+    private void handleGroupEvent(JSONObject raw) {
+        String ev = safeStr(raw, "event");
+        if (!"message".equals(ev) && !"join_request".equals(ev)) return;
+        if (raw.optBoolean("self_sent", false)) return;
+        String groupId = safeStr(raw, "group_id");
+        if (groupId.isEmpty()) return;
+
+        boolean muted = raw.optBoolean("muted", false);
+        boolean mentionedMe = raw.optBoolean("mentioned_me", false);
+        if (muted && !mentionedMe && !"join_request".equals(ev)) return;
+        if (!shouldNotifyFromRouting(raw) || isUserViewingApp(this)) return;
+
+        long seq = raw.optLong("seq", 0L);
+        String dedupKey = "group:" + groupId + ":" + seq;
+        long now = System.currentTimeMillis();
+        synchronized (notificationDedupLock) {
+            Long prev = recentNotificationTimestamps.get(dedupKey);
+            if (prev != null && now - prev < NOTIFICATION_DEDUP_WINDOW_MS) {
+                return;
+            }
+            recentNotificationTimestamps.put(dedupKey, now);
+        }
+
+        String groupName = safeStr(raw, "group_name");
+        if (groupName.isEmpty()) groupName = "协作群聊";
+        String senderName = safeStr(raw, "sender_name");
+        String preview = safeStr(raw, "preview");
+        if (preview.isEmpty()) {
+            preview = "join_request".equals(ev) ? "有新成员申请加入群聊" : "收到一条新消息";
+        }
+        String title = mentionedMe ? ("[@你] " + groupName) : groupName;
+        String body = senderName.isEmpty() ? preview : (senderName + ": " + preview);
+
+        NotificationManager manager = getSystemService(NotificationManager.class);
+        if (manager == null || !manager.areNotificationsEnabled()) return;
+        createGroupNotificationChannel(this);
+
+        Intent open = new Intent(this, MainActivity.class);
+        open.setAction(Intent.ACTION_VIEW);
+        open.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        open.putExtra(EXTRA_GROUP_ID, groupId);
+        PendingIntent openPending = PendingIntent.getActivity(
+            this,
+            ("group:" + groupId).hashCode() & 0x7fffffff,
+            open,
+            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+        );
+
+        int notifId = 0x30000000 | (groupId.hashCode() & 0x0fffffff);
+        Notification.BigTextStyle style = new Notification.BigTextStyle()
+            .setBigContentTitle(sanitizeNotificationText(title))
+            .bigText(sanitizeNotificationText(body));
+        Notification.Builder builder = new Notification.Builder(this, GROUP_CHANNEL_ID);
+        builder.setSmallIcon(R.drawable.ic_stat_astmora)
+            .setColor(AstmoraOverlayService.OverlayTheme.brand(this))
+            .setContentTitle(sanitizeNotificationText(title))
+            .setContentText(sanitizeNotificationText(body))
+            .setCategory(Notification.CATEGORY_MESSAGE)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setGroup("astmora_groups")
+            .setStyle(style)
+            .setPriority(Notification.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(openPending);
+        manager.notify(notifId, builder.build());
+    }
+
     private void handleChoiceEvent(JSONObject raw) {
         String event = safeStr(raw, "event");
         JSONObject choice = raw.optJSONObject("choice");
@@ -1007,6 +1091,10 @@ public class AstmoraBridgeService extends Service {
         }
         if ("choice".equals(rawType)) {
             handleChoiceEvent(raw);
+            return;
+        }
+        if ("group".equals(rawType)) {
+            handleGroupEvent(raw);
             return;
         }
         if (!"session".equals(rawType)) return;

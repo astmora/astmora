@@ -2,7 +2,7 @@ import { useQuery } from '@tanstack/react-query'
 import { useNavigate, useRouterState } from '@tanstack/react-router'
 import { CircleDot, Folder, MessageSquare, Settings, Users } from 'lucide-react'
 
-import { listServiceNotices } from '@/api'
+import { computeGroupUnreadSummary, listGroups, listServiceNotices } from '@/api'
 import { hapticLight } from '@/interaction'
 
 const TABS = [
@@ -26,7 +26,16 @@ export function MobileTabBar() {
     staleTime: 10_000,
     refetchInterval: 15_000,
   })
+  const groupsQuery = useQuery({
+    queryKey: ['groups'],
+    queryFn: () => listGroups('mine'),
+    staleTime: 10_000,
+    refetchInterval: 20_000,
+    retry: false,
+  })
   const noticeUnread = serviceNotices.data?.unreadCount ?? 0
+  const groupUnread = computeGroupUnreadSummary(groupsQuery.data)
+  const totalMessagesUnread = noticeUnread + groupUnread.loudUnread
 
   if ((pathname === '/' || pathname.startsWith('/contacts')) && agent) return null
 
@@ -39,7 +48,8 @@ export function MobileTabBar() {
         {TABS.map((tab) => {
           const Icon = tab.icon
           const active = tab.path === '/' ? pathname === '/' : pathname.startsWith(tab.path)
-          const showBadge = tab.path === '/' && noticeUnread > 0
+          const showBadge = tab.path === '/' && totalMessagesUnread > 0
+          const showMutedDot = tab.path === '/' && totalMessagesUnread === 0 && groupUnread.hasMutedUnread
           return (
             <button
               key={tab.path}
@@ -65,8 +75,11 @@ export function MobileTabBar() {
                 <Icon size={19} strokeWidth={active ? 1.75 : 1.5} />
                 {showBadge && (
                   <span className='absolute -end-2 -top-1 inline-flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-destructive px-1 text-[9px] leading-none font-medium text-white tabular-nums'>
-                    {noticeUnread > 99 ? '99+' : noticeUnread}
+                    {totalMessagesUnread > 99 ? '99+' : totalMessagesUnread}
                   </span>
+                )}
+                {showMutedDot && (
+                  <span className='absolute -end-0.5 -top-0.5 size-2 rounded-full bg-muted-foreground/75 ring-2 ring-background' />
                 )}
               </span>
               <span className='text-[11px] leading-none font-normal'>{tab.label}</span>

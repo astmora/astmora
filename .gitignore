@@ -26,6 +26,7 @@
 **/.astmora/
 **/.serena/
 **/.trash/
+/.pi/
 /astmora-app/.astmora_write_probe.bak
 
 # Secrets and local environment overrides

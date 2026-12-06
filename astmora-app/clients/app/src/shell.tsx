@@ -5,6 +5,7 @@ import type { CSSProperties, ReactNode } from 'react'
 import { CommandMenu } from '@/components/command-menu'
 import { GlobalCredentialPromptModal } from '@/components/credential-prompt-modal'
 import { GlobalDecisionCenter } from '@/components/decision-modal'
+import { GlobalGroupNotifier } from '@/components/group-notifier'
 import { RemoteSpaceBanner } from '@/components/host-space-switcher'
 import { AppSidebar } from '@/components/layout/app-sidebar'
 import { DESKTOP_TITLEBAR_HEIGHT_PX, DesktopTitlebar } from '@/components/layout/desktop-titlebar'
@@ -187,6 +188,7 @@ export function Shell({ children }: { children: ReactNode }) {
         <CommandMenu />
         <GlobalCredentialPromptModal />
         <GlobalDecisionCenter />
+        <GlobalGroupNotifier />
         <DesktopUpdateController />
       </SidebarProvider>
     </div>

@@ -262,6 +262,7 @@ fun WorkbenchRoot(
     var bridgeOfflineNotice by remember { mutableStateOf(false) }
     var commandPaletteOpen by remember { mutableStateOf(false) }
     var unreadNoticeCount by remember { mutableIntStateOf(0) }
+    var unreadGroupCount by remember { mutableIntStateOf(0) }
     var openCapabilityCenterOnContacts by remember { mutableStateOf(false) }
     var openNoticesRequested by remember { mutableStateOf(false) }
     var openGlobalBoardRequested by remember { mutableStateOf(false) }
@@ -271,6 +272,17 @@ fun WorkbenchRoot(
     var suppressedDecisionKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
     var forcedDecisionKey by remember { mutableStateOf("") }
     val rootScope = rememberCoroutineScope()
+
+    DisposableEffect(uiState.serverConfigRevision) {
+        val unsub = GroupWsBus.subscribe { _, _ ->
+            rootScope.launch {
+                GroupChatApi.listGroups().onSuccess { meta ->
+                    unreadGroupCount = meta.loudUnreadCount()
+                }
+            }
+        }
+        onDispose { unsub() }
+    }
 
     suspend fun reloadGlobalDecisions() {
         WorkbenchApi.listPendingApprovals().onSuccess { list ->
@@ -395,6 +407,21 @@ fun WorkbenchRoot(
             suppressedDecisionKeys = suppressedDecisionKeys - key
             forcedDecisionKey = key
             rootScope.launch { reloadGlobalDecisions() }
+        }
+        if (route.groupId.isNotBlank()) {
+            viewModel.selectSection(WorkbenchSection.Messages)
+            viewModel.closeChat()
+            rootScope.launch {
+                val found = GroupChatApi.listGroups().getOrNull()?.groups?.firstOrNull {
+                    it.id == route.groupId
+                }
+                activeGroup = found ?: GroupItemData(
+                    id = route.groupId,
+                    name = "群聊 ${route.groupId.take(8)}",
+                )
+            }
+            onNotificationRouteHandled()
+            return@LaunchedEffect
         }
         if (route.agentId.isNotBlank()) {
             val target = uiState.agents.firstOrNull { it.id == route.agentId }
@@ -527,6 +554,7 @@ fun WorkbenchRoot(
                             openGlobalBoardRequest = openGlobalBoardRequested,
                             onClearOpenGlobalBoardRequest = { openGlobalBoardRequested = false },
                             onUnreadNoticeCount = { unreadNoticeCount = it },
+                            onUnreadGroupCount = { unreadGroupCount = it },
                             onOpenCommandPalette = { commandPaletteOpen = true },
                             onMergePreviews = viewModel::mergePreviews,
                             onRefresh = viewModel::reloadAgents,
@@ -582,7 +610,7 @@ fun WorkbenchRoot(
             ) {
                 WorkbenchTabBar(
                     selected = uiState.section,
-                    unreadNotices = unreadNoticeCount,
+                    unreadNotices = unreadNoticeCount + unreadGroupCount,
                     runningAgents = runningAgentsCount,
                     onSelect = viewModel::selectSection,
                     modifier = Modifier.fillMaxWidth(),
@@ -1065,6 +1093,7 @@ private fun MessagesScreen(
     openGlobalBoardRequest: Boolean = false,
     onClearOpenGlobalBoardRequest: () -> Unit = {},
     onUnreadNoticeCount: (Int) -> Unit = {},
+    onUnreadGroupCount: (Int) -> Unit = {},
     onOpenCommandPalette: () -> Unit = {},
     onMergePreviews: (Map<String, RosterPreview>) -> Unit,
     onRefresh: suspend () -> Unit,
@@ -1139,6 +1168,7 @@ private fun MessagesScreen(
         scope.launch {
             GroupChatApi.listGroups().onSuccess { meta ->
                 groupsMeta = meta
+                onUnreadGroupCount(meta.loudUnreadCount())
             }
         }
     }

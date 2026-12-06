@@ -7,7 +7,7 @@ import {
   computeGroupUnreadSummary,
   listGroups,
   makeGroupAgentParam,
-  parseGroupIdFromAgent,
+  parseGroupChatId,
   type GroupSignalEvent,
 } from '@/api'
 import {
@@ -79,11 +79,11 @@ export function GlobalGroupNotifier() {
   // Clear mention flag when user opens a group chat.
   const activeGroupId =
     location.pathname === '/'
-      ? parseGroupIdFromAgent(
+      ? parseGroupChatId(
           typeof (location.search as { agent?: unknown }).agent === 'string'
             ? (location.search as { agent: string }).agent
             : '',
-        )
+        ) || null
       : null
 
   useEffect(() => {
@@ -121,7 +121,7 @@ export function GlobalGroupNotifier() {
         loc.pathname === '/' && typeof (loc.search as { agent?: unknown }).agent === 'string'
           ? (loc.search as { agent: string }).agent
           : ''
-      const curGroupId = parseGroupIdFromAgent(curAgent)
+      const curGroupId = parseGroupChatId(curAgent) || null
       const isFocused =
         typeof document !== 'undefined' &&
         document.visibilityState === 'visible' &&

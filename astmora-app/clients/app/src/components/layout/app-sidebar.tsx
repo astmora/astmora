@@ -20,7 +20,7 @@ import {
 } from 'lucide-react'
 import { useEffect } from 'react'
 
-import { listAgents, listServiceNotices } from '@/api'
+import { computeGroupUnreadSummary, listAgents, listGroups, listServiceNotices } from '@/api'
 import { isMoraLinkClient, listClients } from '@/client'
 import { openCommandMenu } from '@/components/command-menu'
 import { HostSpaceSwitcher } from '@/components/host-space-switcher'
@@ -89,6 +89,13 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
     staleTime: 10_000,
     refetchInterval: 15_000,
   })
+  const groupsQuery = useQuery({
+    queryKey: ['groups'],
+    queryFn: () => listGroups('mine'),
+    staleTime: 10_000,
+    refetchInterval: 20_000,
+    retry: false,
+  })
   const pluginsSummaryQuery = useQuery({
     queryKey: ['plugins'],
     queryFn: fetchPlugins,
@@ -101,6 +108,8 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
   const anyOnline = clientList.some((c) => c.online)
   const anyRunning = (agents.data ?? []).some((a) => a.status === 'running')
   const noticeUnread = serviceNotices.data?.unreadCount ?? 0
+  const groupUnread = computeGroupUnreadSummary(groupsQuery.data)
+  const totalMessagesUnread = noticeUnread + groupUnread.loudUnread
 
   const homeActive = path === '/home' || path.startsWith('/home/')
   const appsActive = path === '/apps' || path.startsWith('/apps/')
@@ -173,7 +182,7 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
             icon={MessageSquare}
             label="消息"
             dot={anyRunning ? 'running' : undefined}
-            badge={noticeUnread}
+            badge={totalMessagesUnread}
             onClick={() => {
               ensureMessagesRoster()
               setOpenMobile(false)
@@ -329,9 +338,15 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
             search={{ agent: activeAgent || lastDesktopAgent, window: '' }}
             active={messagesActive}
             icon={MessageSquare}
-            label={noticeUnread > 0 ? `消息（${noticeUnread} 条未读服务通知）` : '消息'}
+            label={
+              totalMessagesUnread > 0
+                ? `消息（${groupUnread.loudUnread > 0 ? `${groupUnread.loudUnread} 条未读群消息` : ''}${groupUnread.loudUnread > 0 && noticeUnread > 0 ? ' · ' : ''}${noticeUnread > 0 ? `${noticeUnread} 条未读服务通知` : ''}）`
+                : groupUnread.hasMutedUnread
+                  ? '消息（免打扰群有新消息）'
+                  : '消息'
+            }
             dot={anyRunning ? 'running' : undefined}
-            badge={noticeUnread}
+            badge={totalMessagesUnread}
             onClick={() => ensureMessagesRoster()}
           />
           <RailLink

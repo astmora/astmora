@@ -1630,6 +1630,11 @@ export function GroupChatPane({
               size={26}
             />
             <span className="truncate text-[13.5px] font-medium text-foreground">{groupTitle}</span>
+            {group?.is_default && (
+              <span className="shrink-0 rounded bg-sky-500/12 px-1.5 py-0.5 text-[10px] font-medium leading-none text-sky-600 dark:text-sky-400">
+                官方
+              </span>
+            )}
             <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
               ({members.length || group?.member_count || 0})
             </span>
