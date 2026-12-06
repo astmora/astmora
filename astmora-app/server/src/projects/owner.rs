@@ -352,8 +352,13 @@ pub async fn trigger_project_initialization(
         .map_err(|e| format!("创建初始化会话窗口失败: {e}"))?;
     let session_id = session.id.clone();
 
+    let git_line = if project.git_url.trim().is_empty() {
+        String::new()
+    } else {
+        format!("，Git 仓库：`{}`", project.git_url.trim())
+    };
     let init_prompt = format!(
-        r#"你刚刚被任命为项目「{name}」（`project_id: {pid}`，目录：`{ws}`）的唯一全权负责人，请立即完成本项目的一次性初始化工作（先调用 `activate_tools(groups=["project", "memory"])` 挂载项目与记忆工具）：
+        r#"你刚刚被任命为项目「{name}」（`project_id: {pid}`，目录：`{ws}`{git_line}）的唯一全权负责人，请立即完成本项目的一次性初始化工作（先调用 `activate_tools(groups=["project", "memory"])` 挂载项目与记忆工具）：
 
 1. **摸底项目目录与代码仓库**：
    - 调用 `project_workspace`（`action: "list"` 和 `action: "git_status"`）了解项目目录结构、子仓库、当前分支、技术栈与现有文档。

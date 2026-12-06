@@ -206,6 +206,7 @@ fn row_to_project(row: &Row<'_>) -> rusqlite::Result<Project> {
     let meta_json: String = row.get(11)?;
     let ws: String = row.get(17).unwrap_or_default();
     let owner_agent_id: String = row.get(18).unwrap_or_default();
+    let git_url: String = row.get(19).unwrap_or_default();
     let is_template = i64_to_bool(row.get(6)?);
     Ok(Project {
         id: row.get(0)?,
@@ -223,6 +224,7 @@ fn row_to_project(row: &Row<'_>) -> rusqlite::Result<Project> {
         template_category: row.get(7)?,
         starred: i64_to_bool(row.get(8)?),
         workspace_dir: row.get(9)?,
+        git_url,
         owner_agent_id,
         cover: row.get(10)?,
         meta: parse_meta(&meta_json),
@@ -294,7 +296,8 @@ SELECT p.id, p.name, p.description, p.group_id, p.status, p.is_todo, p.is_templa
        (SELECT COUNT(*) FROM project_tasks t WHERE t.project_id = p.id AND t.status = 'active' AND t.parent_id = ''),
        (SELECT COUNT(*) FROM project_tasks t WHERE t.project_id = p.id AND t.status = 'active' AND t.parent_id = '' AND t.completed = 1),
        p.workspace_id,
-       p.owner_agent_id
+       p.owner_agent_id,
+       p.git_url
 FROM projects p";
 
 const TASK_SELECT_SQL: &str = "
@@ -350,6 +353,7 @@ impl ProjectStore {
                  template_category TEXT NOT NULL DEFAULT '',
                  starred INTEGER NOT NULL DEFAULT 0,
                  workspace_dir TEXT NOT NULL DEFAULT '',
+                 git_url TEXT NOT NULL DEFAULT '',
                  owner_agent_id TEXT NOT NULL DEFAULT '',
                  cover TEXT NOT NULL DEFAULT '',
                  meta_json TEXT NOT NULL DEFAULT '{}',
@@ -459,6 +463,10 @@ impl ProjectStore {
         );
         let _ = conn.execute(
             "ALTER TABLE projects ADD COLUMN owner_agent_id TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE projects ADD COLUMN git_url TEXT NOT NULL DEFAULT ''",
             [],
         );
         let _ = conn.execute(
@@ -1423,6 +1431,7 @@ impl ProjectStore {
                 Some(input.group_id.trim().to_owned()),
                 Some(resolved_ws_id),
                 Some(input.workspace_dir.trim().to_owned()),
+                Some(input.git_url.trim().to_owned()),
                 input.is_template,
                 if input.is_template {
                     Some(input.template_category.trim().to_owned())
@@ -1454,8 +1463,8 @@ impl ProjectStore {
             input.cover.trim().to_owned()
         };
         conn.execute(
-            "INSERT INTO projects (id, workspace_id, name, description, group_id, status, is_todo, is_template, template_category, starred, workspace_dir, owner_agent_id, cover, meta_json, background, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'active', 0, ?6, ?7, 0, ?8, ?9, ?10, ?11, '', ?12, ?12)",
+            "INSERT INTO projects (id, workspace_id, name, description, group_id, status, is_todo, is_template, template_category, starred, workspace_dir, git_url, owner_agent_id, cover, meta_json, background, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'active', 0, ?6, ?7, 0, ?8, ?9, ?10, ?11, ?12, '', ?13, ?13)",
             params![
                 id,
                 &resolved_ws_id,
@@ -1465,6 +1474,7 @@ impl ProjectStore {
                 bool_to_i64(input.is_template),
                 input.template_category.trim(),
                 input.workspace_dir.trim(),
+                input.git_url.trim(),
                 input.owner_agent_id.trim(),
                 cover,
                 serde_json::to_string(&meta).unwrap_or_default(),
@@ -1504,6 +1514,7 @@ impl ProjectStore {
         new_group_id: Option<String>,
         new_workspace_id: Option<String>,
         workspace_dir: Option<String>,
+        git_url: Option<String>,
         as_template: bool,
         template_category: Option<String>,
     ) -> Result<Project, String> {
@@ -1514,6 +1525,7 @@ impl ProjectStore {
             new_group_id,
             new_workspace_id,
             workspace_dir,
+            git_url,
             as_template,
             template_category,
             true,
@@ -1529,6 +1541,7 @@ impl ProjectStore {
         new_group_id: Option<String>,
         new_workspace_id: Option<String>,
         workspace_dir: Option<String>,
+        git_url: Option<String>,
         as_template: bool,
         template_category: Option<String>,
         include_tasks: bool,
@@ -1569,11 +1582,14 @@ impl ProjectStore {
             }
         });
         let final_ws = workspace_dir.unwrap_or_default();
+        let final_git_url = git_url
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_else(|| if as_template { String::new() } else { src.git_url.clone() });
         let final_cat = template_category.unwrap_or_else(|| if as_template { "自定义".to_owned() } else { String::new() });
 
         conn.execute(
-            "INSERT INTO projects (id, workspace_id, name, description, group_id, status, is_todo, is_template, template_category, starred, workspace_dir, cover, meta_json, background, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'active', 0, ?6, ?7, 0, ?8, ?9, ?10, ?11, ?12, ?12)",
+            "INSERT INTO projects (id, workspace_id, name, description, group_id, status, is_todo, is_template, template_category, starred, workspace_dir, git_url, cover, meta_json, background, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'active', 0, ?6, ?7, 0, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
             params![
                 &new_id,
                 &final_ws_id,
@@ -1583,6 +1599,7 @@ impl ProjectStore {
                 bool_to_i64(as_template),
                 &final_cat,
                 &final_ws,
+                &final_git_url,
                 &src.cover,
                 serde_json::to_string(&src.meta).unwrap_or_default(),
                 &src.background,
@@ -1747,6 +1764,10 @@ impl ProjectStore {
         let next_tpl = input.is_template.unwrap_or(cur.is_template);
         let next_tpl_cat = input.template_category.unwrap_or(cur.template_category);
         let next_ws = input.workspace_dir.unwrap_or(cur.workspace_dir);
+        let next_git_url = input
+            .git_url
+            .map(|s| s.trim().to_owned())
+            .unwrap_or(cur.git_url);
         let next_owner_agent_id = input
             .owner_agent_id
             .map(|s| s.trim().to_owned())
@@ -1759,8 +1780,8 @@ impl ProjectStore {
         conn.execute(
             "UPDATE projects
              SET name = ?2, workspace_id = ?3, description = ?4, group_id = ?5, status = ?6, starred = ?7,
-                 is_template = ?8, template_category = ?9, workspace_dir = ?10, owner_agent_id = ?11,
-                 cover = ?12, background = ?13, meta_json = ?14, updated_at = ?15
+                 is_template = ?8, template_category = ?9, workspace_dir = ?10, git_url = ?11, owner_agent_id = ?12,
+                 cover = ?13, background = ?14, meta_json = ?15, updated_at = ?16
              WHERE id = ?1",
             params![
                 id,
@@ -1773,6 +1794,7 @@ impl ProjectStore {
                 bool_to_i64(next_tpl),
                 &next_tpl_cat,
                 &next_ws,
+                &next_git_url,
                 &next_owner_agent_id,
                 &next_cover,
                 &next_bg,

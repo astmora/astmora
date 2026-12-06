@@ -1,6 +1,6 @@
 use std::{
     path::{Path as FsPath, PathBuf},
-    time::UNIX_EPOCH,
+    time::{Duration, UNIX_EPOCH},
 };
 
 use axum::{
@@ -64,6 +64,245 @@ fn sanitize_project_slug(name: &str) -> String {
         "project".to_owned()
     } else {
         trimmed
+    }
+}
+
+pub(crate) fn validate_git_url(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.len() > 512 {
+        return Err(bad_req("Git 仓库地址过长（最多 512 字符）"));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || (c as u32) < 0x20 || c == '\u{7f}')
+    {
+        return Err(bad_req("Git 仓库地址不能包含空白或控制字符"));
+    }
+    if trimmed.starts_with('-') {
+        return Err(bad_req("非法的 Git 仓库地址"));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("ssh://")
+    {
+        let parsed = reqwest::Url::parse(trimmed)
+            .map_err(|e| bad_req(format!("Git 仓库地址格式无效：{e}")))?;
+        let host = parsed
+            .host_str()
+            .filter(|h| !h.is_empty())
+            .ok_or_else(|| bad_req("Git 仓库地址缺少主机名"))?;
+        if host.starts_with('-') {
+            return Err(bad_req("Git 仓库主机名非法"));
+        }
+        if (lower.starts_with("http://") || lower.starts_with("https://"))
+            && parsed.password().is_some()
+        {
+            return Err(bad_req(
+                "请勿在 Git 仓库地址中内嵌密码或令牌（建议改用 SSH 或本机凭据助手）",
+            ));
+        }
+        return Ok(trimmed.to_owned());
+    }
+
+    // Standard SCP-style SSH URL: `git@github.com:owner/repo.git`
+    if let Some((user_host, repo_path)) = trimmed.split_once(':') {
+        if !user_host.contains('/') && !user_host.contains("://") {
+            if let Some((user, host)) = user_host.split_once('@') {
+                let valid_user = !user.is_empty()
+                    && !user.starts_with('-')
+                    && user
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+                let valid_host = !host.is_empty()
+                    && !host.starts_with('-')
+                    && host
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'));
+                let valid_path = !repo_path.is_empty()
+                    && !repo_path.starts_with('-')
+                    && !repo_path.starts_with('/')
+                    && !repo_path.contains("..");
+                if valid_user && valid_host && valid_path {
+                    return Ok(trimmed.to_owned());
+                }
+            }
+        }
+    }
+
+    Err(bad_req(
+        "仅支持 https://、http://、ssh:// 或 git@host:owner/repo.git 格式的 Git 仓库地址",
+    ))
+}
+
+fn validate_git_branch(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.len() > 128
+        || trimmed.starts_with('-')
+        || trimmed.contains("..")
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || (c as u32) < 0x20 || c == '\u{7f}' || c == '\\')
+    {
+        return Err(bad_req("Git 分支名称格式无效"));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn derive_repo_slug_from_git_url(git_url: &str) -> Option<String> {
+    let trimmed = git_url.trim().trim_end_matches('/');
+    let last_seg = trimmed.rsplit(['/', ':']).next()?.trim();
+    let base = last_seg.strip_suffix(".git").unwrap_or(last_seg).trim();
+    if base.is_empty() {
+        None
+    } else {
+        Some(sanitize_project_slug(base))
+    }
+}
+
+fn sanitize_remote_git_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        if let Ok(mut parsed) = reqwest::Url::parse(trimmed) {
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                let _ = parsed.set_username("");
+                let _ = parsed.set_password(None);
+            }
+            return parsed.to_string();
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn read_git_origin_url(dir: &FsPath) -> String {
+    let Ok(out) = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["remote", "get-url", "origin"])
+        .output()
+    else {
+        return String::new();
+    };
+    if !out.status.success() {
+        return String::new();
+    }
+    sanitize_remote_git_url(&String::from_utf8_lossy(&out.stdout))
+}
+
+async fn clone_git_repo_into_workspace(
+    engine: &ProjectEngine,
+    git_url: &str,
+    git_branch: &str,
+    raw_dir: &str,
+    fallback_name: &str,
+) -> Result<String, ApiError> {
+    let trimmed_dir = raw_dir.trim();
+    let (target_abs, stored_dir) = if trimmed_dir.is_empty() {
+        let slug = derive_repo_slug_from_git_url(git_url)
+            .filter(|s| !s.is_empty() && s != "project")
+            .unwrap_or_else(|| sanitize_project_slug(fallback_name));
+        let target_raw = format!("projects/{slug}");
+        resolve_jailed_path(&engine.workspace_root, &target_raw)?
+    } else if is_external_abs_path(trimmed_dir) {
+        let expanded = expand_local_path(trimmed_dir);
+        let parent = expanded
+            .parent()
+            .ok_or_else(|| bad_req("目标克隆目录路径无效"))?;
+        if !parent.exists() || !parent.is_dir() {
+            return Err(bad_req(format!(
+                "目标克隆目录的父目录不存在：{}",
+                parent.display()
+            )));
+        }
+        let stored = expanded.to_string_lossy().replace('\\', "/");
+        (expanded, stored)
+    } else {
+        resolve_jailed_path(&engine.workspace_root, trimmed_dir)?
+    };
+
+    if target_abs.exists() {
+        if !target_abs.is_dir() {
+            return Err(bad_req(format!(
+                "目标路径已存在且不是目录：{}",
+                stored_dir
+            )));
+        }
+        let is_empty = std::fs::read_dir(&target_abs)
+            .map(|mut rd| rd.next().is_none())
+            .unwrap_or(false);
+        if !is_empty {
+            return Err(bad_req(format!(
+                "目标目录已存在且非空：{stored_dir}，请改选「绑定本机已有目录」或更换项目目录"
+            )));
+        }
+    }
+
+    let existed_before = target_abs.exists();
+    if let Some(parent) = target_abs.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    }
+
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .args([
+            "-c",
+            "protocol.ext.allow=never",
+            "-c",
+            "protocol.file.allow=never",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.symlinks=false",
+            "clone",
+        ]);
+    if !git_branch.is_empty() {
+        cmd.args(["--branch", git_branch]);
+    }
+    cmd.arg("--").arg(git_url).arg(&target_abs);
+
+    let output = match tokio::time::timeout(Duration::from_secs(180), cmd.output()).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(err)) => {
+            if !existed_before {
+                let _ = std::fs::remove_dir_all(&target_abs);
+            }
+            return Err(bad_req(format!("执行 git clone 失败：{err}")));
+        }
+        Err(_) => {
+            if !existed_before {
+                let _ = std::fs::remove_dir_all(&target_abs);
+            }
+            return Err(bad_req("克隆 Git 仓库超时（180s），请检查网络或认证配置"));
+        }
+    };
+
+    if !output.status.success() {
+        if !existed_before {
+            let _ = std::fs::remove_dir_all(&target_abs);
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let brief = stderr
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("请检查仓库地址、分支名及访问权限");
+        return Err(bad_req(format!("克隆 Git 仓库失败：{brief}")));
+    }
+
+    if is_external_abs_path(trimmed_dir) {
+        let canon = std::fs::canonicalize(&target_abs).unwrap_or(target_abs);
+        Ok(canon.to_string_lossy().replace('\\', "/"))
+    } else {
+        Ok(stored_dir)
     }
 }
 
@@ -161,6 +400,12 @@ struct CreateProjectReq {
     #[serde(default)]
     workspace_dir: String,
     #[serde(default)]
+    git_url: String,
+    #[serde(default)]
+    git_branch: String,
+    #[serde(default)]
+    clone_git_repo: bool,
+    #[serde(default)]
     init_workspace_dir: bool,
     #[serde(default)]
     cover: String,
@@ -208,6 +453,8 @@ struct UpdateProjectReq {
     template_category: Option<String>,
     #[serde(default)]
     workspace_dir: Option<String>,
+    #[serde(default)]
+    git_url: Option<String>,
     #[serde(default)]
     init_workspace_dir: bool,
     #[serde(default)]
@@ -322,6 +569,8 @@ struct CopyProjectReq {
     group_id: Option<String>,
     #[serde(default)]
     workspace_dir: Option<String>,
+    #[serde(default)]
+    git_url: Option<String>,
     #[serde(default)]
     as_template: bool,
     #[serde(default)]
@@ -565,8 +814,13 @@ async fn create_project(
     State(engine): State<ProjectEngine>,
     Json(req): Json<CreateProjectReq>,
 ) -> Result<Json<Value>, ApiError> {
+    let git_url = validate_git_url(&req.git_url)?;
+    let git_branch = validate_git_branch(&req.git_branch)?;
     let ws = if req.is_template {
         String::new()
+    } else if req.clone_git_repo && !git_url.is_empty() {
+        clone_git_repo_into_workspace(&engine, &git_url, &git_branch, &req.workspace_dir, &req.name)
+            .await?
     } else if !req.workspace_dir.trim().is_empty() || req.init_workspace_dir {
         ensure_project_workspace_dir(&engine, &req.workspace_dir, &req.name, true)?
     } else {
@@ -581,6 +835,7 @@ async fn create_project(
             description: req.description,
             group_id: req.group_id,
             workspace_dir: ws,
+            git_url,
             cover: req.cover,
             from_template_id: req.from_template_id,
             is_template: req.is_template,
@@ -658,6 +913,11 @@ async fn update_project(
         None
     };
 
+    let next_git_url = match req.git_url.as_deref() {
+        Some(raw) => Some(validate_git_url(raw)?),
+        None => None,
+    };
+
     let updated = engine
         .store
         .update_project(
@@ -672,6 +932,7 @@ async fn update_project(
                 is_template: req.is_template,
                 template_category: req.template_category,
                 workspace_dir: next_ws,
+                git_url: next_git_url,
                 cover: req.cover,
                 background: req.background,
                 owner_agent_id: req.owner_agent_id,
@@ -872,6 +1133,10 @@ async fn copy_project(
     } else {
         None
     };
+    let git_url = match req.git_url.as_deref() {
+        Some(raw) => Some(validate_git_url(raw)?),
+        None => None,
+    };
     let copied = engine
         .store
         .copy_project(
@@ -881,6 +1146,7 @@ async fn copy_project(
             req.group_id,
             req.workspace_id,
             ws,
+            git_url,
             req.as_template,
             req.template_category,
         )
@@ -1317,6 +1583,11 @@ async fn probe_dir(Json(req): Json<ProbeDirReq>) -> Result<Json<Value>, ApiError
         .unwrap_or("project")
         .to_owned();
     let (is_git, git_branch) = read_git_branch(&canon);
+    let git_url = if is_git {
+        read_git_origin_url(&canon)
+    } else {
+        String::new()
+    };
 
     let mut subdirs: Vec<String> = Vec::new();
     let mut doc_count = 0usize;
@@ -1378,6 +1649,7 @@ async fn probe_dir(Json(req): Json<ProbeDirReq>) -> Result<Json<Value>, ApiError
         "suggested_name": suggested_name,
         "is_git": is_git,
         "git_branch": git_branch,
+        "git_url": git_url,
         "subdirs": subdirs,
         "docs_dir": docs_dir,
         "doc_count": doc_count,
@@ -1637,4 +1909,84 @@ async fn rename_project_file(
     std::fs::rename(&src_path, &dst_path)
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(json!({ "ok": true, "from": src_rel, "to": dst_rel })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_git_url_accepts_optional_and_safe_protocols() {
+        let ok = |s: &str| validate_git_url(s).map_err(|e| e.message).unwrap();
+        assert_eq!(ok(""), "");
+        assert_eq!(ok("   "), "");
+        assert_eq!(
+            ok("https://github.com/astmora/astmora.git"),
+            "https://github.com/astmora/astmora.git"
+        );
+        assert_eq!(
+            ok("http://git.example.com/team/app"),
+            "http://git.example.com/team/app"
+        );
+        assert_eq!(
+            ok("ssh://git@github.com/astmora/astmora.git"),
+            "ssh://git@github.com/astmora/astmora.git"
+        );
+        assert_eq!(
+            ok("git@github.com:astmora/astmora.git"),
+            "git@github.com:astmora/astmora.git"
+        );
+    }
+
+    #[test]
+    fn validate_git_url_rejects_unsafe_or_secret_inputs() {
+        for bad in [
+            "file:///etc/passwd",
+            "ext::sh -c id",
+            "--upload-pack=sh",
+            "-oProxyCommand=sh",
+            "https://user:secret@github.com/astmora/astmora.git",
+            "https://github.com/astmora/astmora.git --depth=1",
+            "git@github.com:../escape.git",
+            "git@-badhost:org/repo.git",
+            "not-a-git-url",
+        ] {
+            assert!(
+                validate_git_url(bad).is_err(),
+                "expected validate_git_url to reject: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_git_branch_slug_and_sanitize_remote() {
+        let ok_branch = |s: &str| validate_git_branch(s).map_err(|e| e.message).unwrap();
+        assert_eq!(ok_branch(""), "");
+        assert_eq!(ok_branch("main"), "main");
+        assert_eq!(ok_branch("release/v1.0"), "release/v1.0");
+        for bad in ["-b", "a..b", "feat branch", "a\\b"] {
+            assert!(
+                validate_git_branch(bad).is_err(),
+                "expected validate_git_branch to reject: {bad}"
+            );
+        }
+
+        assert_eq!(
+            derive_repo_slug_from_git_url("https://github.com/astmora/astmora.git").as_deref(),
+            Some("astmora")
+        );
+        assert_eq!(
+            derive_repo_slug_from_git_url("git@github.com:astmora/my-app.git").as_deref(),
+            Some("my-app")
+        );
+
+        assert_eq!(
+            sanitize_remote_git_url("https://user:secret@github.com/astmora/demo.git"),
+            "https://github.com/astmora/demo.git"
+        );
+        assert_eq!(
+            sanitize_remote_git_url("git@github.com:astmora/demo.git"),
+            "git@github.com:astmora/demo.git"
+        );
+    }
 }

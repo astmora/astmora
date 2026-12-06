@@ -209,6 +209,8 @@ pub struct Project {
     pub starred: bool,
     pub workspace_dir: String,
     #[serde(default)]
+    pub git_url: String,
+    #[serde(default)]
     pub owner_agent_id: String,
     pub cover: String,
     pub background: String,
@@ -431,6 +433,8 @@ pub struct CreateProjectInput {
     #[serde(default)]
     pub workspace_dir: String,
     #[serde(default)]
+    pub git_url: String,
+    #[serde(default)]
     pub owner_agent_id: String,
     #[serde(default)]
     pub skip_template_tasks: bool,
@@ -457,6 +461,7 @@ pub struct UpdateProjectInput {
     pub is_template: Option<bool>,
     pub template_category: Option<String>,
     pub workspace_dir: Option<String>,
+    pub git_url: Option<String>,
     pub owner_agent_id: Option<String>,
     pub cover: Option<String>,
     pub background: Option<String>,

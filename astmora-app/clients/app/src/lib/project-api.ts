@@ -162,6 +162,7 @@ export type ProjectRecord = {
   template_category: string
   starred: boolean
   workspace_dir: string
+  git_url: string
   cover: string
   background: string
   owner_agent_id: string
@@ -661,6 +662,9 @@ export function createProjectApi(body: {
   description?: string
   group_id?: string
   workspace_dir?: string
+  git_url?: string
+  git_branch?: string
+  clone_git_repo?: boolean
   init_workspace_dir?: boolean
   cover?: string
   from_template_id?: string
@@ -784,6 +788,7 @@ export function copyProjectApi(
     description?: string
     group_id?: string
     workspace_dir?: string
+    git_url?: string
     as_template?: boolean
     template_category?: string
   },
@@ -1081,10 +1086,67 @@ export type ProbeDirResult = {
   suggested_name: string
   is_git: boolean
   git_branch: string
+  git_url?: string
   subdirs: string[]
   docs_dir: string
   doc_count: number
   suggested_description: string
+}
+
+export function extractGitRepoName(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '')
+  if (!trimmed) return ''
+  // Standard HTTP(S)/SSH URL with host + at least owner/repo
+  if (/^(https?|ssh):\/\//i.test(trimmed)) {
+    try {
+      const u = new URL(trimmed)
+      const segs = u.pathname.split('/').filter(Boolean)
+      if (segs.length < 2) return ''
+      return segs[segs.length - 1].replace(/\.git$/i, '').trim()
+    } catch {
+      return ''
+    }
+  }
+  // SCP-style SSH URL: git@host:owner/repo(.git)
+  const scp = /^[^/\s@]+@[^/\s:]+:(.+)$/.exec(trimmed)
+  if (scp) {
+    const segs = scp[1].split('/').filter(Boolean)
+    if (segs.length === 0) return ''
+    return segs[segs.length - 1].replace(/\.git$/i, '').trim()
+  }
+  return ''
+}
+
+export function formatGitRepoLabel(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '')
+  if (!trimmed) return ''
+  if (/^(https?|ssh):\/\//i.test(trimmed)) {
+    try {
+      const u = new URL(trimmed)
+      const path = u.pathname.replace(/^\/+/, '').replace(/\.git$/i, '')
+      return path || u.host
+    } catch {
+      return trimmed
+    }
+  }
+  const scp = /^[^/\s@]+@([^/\s:]+):(.+)$/.exec(trimmed)
+  if (scp) {
+    return scp[2].replace(/\.git$/i, '') || scp[1]
+  }
+  return trimmed
+}
+
+export function safeExternalGitHref(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (!/^https?:\/\//i.test(trimmed)) return null
+  try {
+    const u = new URL(trimmed)
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null
+    if (u.username || u.password) return null
+    return trimmed.replace(/\.git$/i, '')
+  } catch {
+    return null
+  }
 }
 
 export function isExternalProjectDir(dir: string): boolean {

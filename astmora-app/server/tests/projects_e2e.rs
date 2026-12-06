@@ -904,3 +904,158 @@ async fn project_owner_lifecycle_tools_and_parallel_window_dispatch() {
     assert_eq!(boot["created_new"], true);
     assert_eq!(boot["project"]["owner_agent_id"], "proj-alpha-legacy");
 }
+
+#[tokio::test]
+async fn project_optional_git_url_persistence_validation_and_probe_dir() {
+    let dir = tempdir().unwrap();
+    let (app, _) = build_test_app(dir.path());
+
+    // 1. Optional: creating without git_url succeeds with empty git_url
+    let (st, p_empty) = call_json(
+        &app,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "No Git Project" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(p_empty["git_url"], "");
+
+    // 2. Creating with a valid HTTPS git_url (metadata only, no clone) persists across hub & snapshot
+    let (st, p_git) = call_json(
+        &app,
+        Method::POST,
+        "/api/projects",
+        Some(json!({
+            "name": "Astmora Demo",
+            "git_url": "https://github.com/astmora/astmora.git",
+            "clone_git_repo": false,
+            "init_workspace_dir": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let pid = p_git["id"].as_str().unwrap().to_owned();
+    assert_eq!(p_git["git_url"], "https://github.com/astmora/astmora.git");
+
+    let (st, snap) = call_json(&app, Method::GET, &format!("/api/projects/{pid}"), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(snap["project"]["git_url"], "https://github.com/astmora/astmora.git");
+
+    // 3. Creating from a template also persists git_url
+    let (st, p_tpl) = call_json(
+        &app,
+        Method::POST,
+        "/api/projects",
+        Some(json!({
+            "name": "Template Git Project",
+            "from_template_id": "tpl_scrum",
+            "git_url": "git@github.com:astmora/template-repo.git",
+            "clone_git_repo": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(p_tpl["git_url"], "git@github.com:astmora/template-repo.git");
+
+    // 4. Update git_url to SCP SSH and then clear it
+    let (st, updated) = call_json(
+        &app,
+        Method::PUT,
+        &format!("/api/projects/{pid}"),
+        Some(json!({ "git_url": "git@github.com:astmora/astmora.git" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(updated["git_url"], "git@github.com:astmora/astmora.git");
+
+    let (st, cleared) = call_json(
+        &app,
+        Method::PUT,
+        &format!("/api/projects/{pid}"),
+        Some(json!({ "git_url": "" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cleared["git_url"], "");
+
+    // 5. Reject unsafe protocols, option injection, embedded credentials, and bad branch names
+    for bad_url in [
+        "file:///etc/passwd",
+        "ext::sh -c id",
+        "--upload-pack=sh",
+        "https://user:token@github.com/astmora/astmora.git",
+    ] {
+        let (st, _) = call_json(
+            &app,
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": "Bad Git", "git_url": bad_url })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "should reject {bad_url}");
+    }
+
+    let (st, _) = call_json(
+        &app,
+        Method::POST,
+        "/api/projects",
+        Some(json!({
+            "name": "Bad Branch",
+            "git_url": "https://github.com/astmora/astmora.git",
+            "git_branch": "--evil"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 6. Reject clone_git_repo into an existing non-empty directory without touching its files
+    let existing = dir.path().join("projects").join("occupied-dir");
+    std::fs::create_dir_all(&existing).unwrap();
+    let keep_file = existing.join("keep.txt");
+    std::fs::write(&keep_file, "do-not-delete").unwrap();
+    let (st, _) = call_json(
+        &app,
+        Method::POST,
+        "/api/projects",
+        Some(json!({
+            "name": "occupied-dir",
+            "workspace_dir": "projects/occupied-dir",
+            "git_url": "https://github.com/astmora/astmora.git",
+            "clone_git_repo": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(std::fs::read_to_string(&keep_file).unwrap(), "do-not-delete");
+
+    // 7. probe-dir extracts and sanitizes origin remote URL from a local git repository
+    let repo_dir = tempdir().unwrap();
+    let init_ok = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(repo_dir.path())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if init_ok {
+        let _ = std::process::Command::new("git")
+            .args([
+                "remote",
+                "add",
+                "origin",
+                "https://user:secret-token@github.com/astmora/sample.git",
+            ])
+            .current_dir(repo_dir.path())
+            .status();
+        let (st, probed) = call_json(
+            &app,
+            Method::POST,
+            "/api/projects/probe-dir",
+            Some(json!({ "path": repo_dir.path().to_string_lossy() })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(probed["is_git"], true);
+        assert_eq!(probed["git_url"], "https://github.com/astmora/sample.git");
+    }
+}

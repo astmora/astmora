@@ -1,6 +1,19 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from '@tanstack/react-router'
-import { ArrowDown, ArrowUp, Bot, Check, Download, Plus, RefreshCw, Trash2, Upload, X } from 'lucide-react'
+import {
+  ArrowDown,
+  ArrowUp,
+  Bot,
+  Check,
+  Download,
+  ExternalLink,
+  GitBranch,
+  Plus,
+  RefreshCw,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react'
 import { useState } from 'react'
 
 import { listAgents } from '@/api'
@@ -15,6 +28,7 @@ import {
   importProjectTasksApi,
   initProjectOwnerApi,
   PROJECT_COVERS,
+  safeExternalGitHref,
   TAG_COLORS,
   tagStyle,
   updateProjectApi,
@@ -58,6 +72,7 @@ export function ProjectSettingsDialog({
   const [groupId, setGroupId] = useState(project.group_id)
   const [cover, setCover] = useState(project.cover)
   const [wsDir, setWsDir] = useState(project.workspace_dir)
+  const [gitUrl, setGitUrl] = useState(project.git_url || '')
   const [ownerAgentId, setOwnerAgentId] = useState(project.owner_agent_id || '')
   const [ownerBusy, setOwnerBusy] = useState(false)
   const [meta, setMeta] = useState<ProjectMeta>(() => JSON.parse(JSON.stringify(project.meta)))
@@ -84,6 +99,7 @@ export function ProjectSettingsDialog({
         group_id: groupId,
         cover,
         workspace_dir: wsDir.trim(),
+        git_url: gitUrl.trim(),
         init_workspace_dir: Boolean(wsDir.trim()) && !isExternalProjectDir(wsDir.trim()),
         owner_agent_id: ownerAgentId,
         meta,
@@ -244,6 +260,32 @@ export function ProjectSettingsDialog({
                   />
                 </label>
               </div>
+              <label className="block space-y-1">
+                <span className="inline-flex items-center gap-1 text-muted-foreground">
+                  <GitBranch size={12} />
+                  <span>Git 仓库地址（可选）</span>
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    value={gitUrl}
+                    onChange={(e) => setGitUrl(e.target.value)}
+                    placeholder="https://github.com/org/repo.git 或 git@github.com:org/repo.git"
+                    className="h-9 min-w-0 flex-1 rounded-lg border border-border bg-background px-3 font-mono outline-none"
+                  />
+                  {safeExternalGitHref(gitUrl) && (
+                    <a
+                      href={safeExternalGitHref(gitUrl)!}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title="在新标签页打开 Git 仓库"
+                      className="inline-flex h-9 shrink-0 items-center gap-1 rounded-lg border border-border bg-panel px-2.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+                    >
+                      <ExternalLink size={13} />
+                      <span>打开</span>
+                    </a>
+                  )}
+                </div>
+              </label>
               {/* Project Owner Binding */}
               {!project.is_todo && !project.is_template && (
                 <div className="space-y-2.5 rounded-xl border border-violet-500/30 bg-violet-500/[0.05] p-3.5">

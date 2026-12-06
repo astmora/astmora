@@ -16,6 +16,7 @@ import {
   Clock,
   Copy,
   Edit3,
+  ExternalLink,
   Folder,
   FolderInput,
   FolderKanban,
@@ -48,9 +49,11 @@ import {
   deleteGroupApi,
   deleteProjectApi,
   deleteProjectWorkspaceApi,
+  extractGitRepoName,
   fetchGlobalCalendarApi,
   fetchMyTasksApi,
   fetchProjectHubApi,
+  formatGitRepoLabel,
   getProjectSnapshotApi,
   isExternalProjectDir,
   localTodayIso,
@@ -58,6 +61,7 @@ import {
   probeProjectDirApi,
   PROJECT_COVERS,
   projectCoverStyle,
+  safeExternalGitHref,
   updateGroupApi,
   updateProjectApi,
   updateProjectTaskApi,
@@ -122,6 +126,9 @@ export function ProjectHubView({
   const [createCover, setCreateCover] = useState(PROJECT_COVERS[0].id)
   const [createDirMode, setCreateDirMode] = useState<'auto' | 'local' | 'none'>('auto')
   const [createLocalPath, setCreateLocalPath] = useState('')
+  const [createGitUrl, setCreateGitUrl] = useState('')
+  const [createGitBranch, setCreateGitBranch] = useState('')
+  const [createCloneGit, setCreateCloneGit] = useState(true)
   const [createAutoOwner, setCreateAutoOwner] = useState(true)
   const [createAutoInit, setCreateAutoInit] = useState(true)
   const [createOwnerName, setCreateOwnerName] = useState('')
@@ -262,6 +269,9 @@ export function ProjectHubView({
     setCreateCover(PROJECT_COVERS[Math.floor(Math.random() * PROJECT_COVERS.length)].id)
     setCreateDirMode(dirMode)
     setCreateLocalPath('')
+    setCreateGitUrl('')
+    setCreateGitBranch('')
+    setCreateCloneGit(true)
     setCreateAutoOwner(true)
     setCreateAutoInit(true)
     setCreateOwnerName('')
@@ -285,6 +295,7 @@ export function ProjectHubView({
       setCreateLocalPath(res.path)
       if (!createName.trim()) setCreateName(res.suggested_name)
       if (!createDesc.trim()) setCreateDesc(res.suggested_description)
+      if (!createGitUrl.trim() && res.git_url) setCreateGitUrl(res.git_url)
     } catch (e) {
       setProbeResult(null)
       setProbeErr(e instanceof Error ? e.message : '扫描目录失败')
@@ -305,6 +316,8 @@ export function ProjectHubView({
     }
     setCreateBusy(true)
     setCreateErr('')
+    const gitUrlTrimmed = createGitUrl.trim()
+    const shouldCloneGit = createDirMode === 'auto' && createCloneGit && Boolean(gitUrlTrimmed)
     try {
       const created = await createProjectApi({
         name,
@@ -312,6 +325,9 @@ export function ProjectHubView({
         description: createDesc.trim(),
         group_id: createGroupId,
         workspace_dir: createDirMode === 'local' ? createLocalPath.trim() : undefined,
+        git_url: gitUrlTrimmed || undefined,
+        git_branch: shouldCloneGit && createGitBranch.trim() ? createGitBranch.trim() : undefined,
+        clone_git_repo: shouldCloneGit,
         cover: createCover,
         from_template_id: createTplId,
         init_workspace_dir: createDirMode === 'auto',
@@ -1382,30 +1398,61 @@ export function ProjectHubView({
                         <p className="line-clamp-2 min-h-[34px] text-muted-foreground">
                           {p.description || '点击进入项目多维工作台'}
                         </p>
-                        {p.workspace_dir && (
-                          <button
-                            type="button"
-                            onClick={(ev) => {
-                              ev.stopPropagation()
-                              if (isExternalProjectDir(p.workspace_dir)) {
-                                onOpenProject(p.id, 'file')
-                              } else {
-                                void navigate({
-                                  to: '/files',
-                                  search: { path: p.workspace_dir, client: '' },
-                                })
-                              }
-                            }}
-                            title={
-                              isExternalProjectDir(p.workspace_dir)
-                                ? '打开项目文件浏览'
-                                : '在文件管理中打开'
-                            }
-                            className="inline-flex max-w-full items-center gap-1 rounded bg-muted/80 px-2 py-0.5 font-mono text-[10.5px] text-muted-foreground hover:text-foreground"
-                          >
-                            <Folder size={10.5} className="shrink-0" />
-                            <span className="truncate">{p.workspace_dir}</span>
-                          </button>
+                        {(p.workspace_dir || p.git_url) && (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {p.workspace_dir && (
+                              <button
+                                type="button"
+                                onClick={(ev) => {
+                                  ev.stopPropagation()
+                                  if (isExternalProjectDir(p.workspace_dir)) {
+                                    onOpenProject(p.id, 'file')
+                                  } else {
+                                    void navigate({
+                                      to: '/files',
+                                      search: { path: p.workspace_dir, client: '' },
+                                    })
+                                  }
+                                }}
+                                title={
+                                  isExternalProjectDir(p.workspace_dir)
+                                    ? '打开项目文件浏览'
+                                    : '在文件管理中打开'
+                                }
+                                className="inline-flex max-w-full items-center gap-1 rounded bg-muted/80 px-2 py-0.5 font-mono text-[10.5px] text-muted-foreground hover:text-foreground"
+                              >
+                                <Folder size={10.5} className="shrink-0" />
+                                <span className="truncate">{p.workspace_dir}</span>
+                              </button>
+                            )}
+                            {p.git_url &&
+                              (() => {
+                                const href = safeExternalGitHref(p.git_url)
+                                const label = formatGitRepoLabel(p.git_url)
+                                return href ? (
+                                  <a
+                                    href={href}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    onClick={(ev) => ev.stopPropagation()}
+                                    title={`打开 Git 仓库：${p.git_url}`}
+                                    className="inline-flex max-w-full items-center gap-1 rounded bg-muted/80 px-2 py-0.5 font-mono text-[10.5px] text-muted-foreground hover:text-foreground"
+                                  >
+                                    <GitBranch size={10.5} className="shrink-0" />
+                                    <span className="truncate">{label}</span>
+                                    <ExternalLink size={9.5} className="shrink-0 opacity-70" />
+                                  </a>
+                                ) : (
+                                  <span
+                                    title={p.git_url}
+                                    className="inline-flex max-w-full items-center gap-1 rounded bg-muted/80 px-2 py-0.5 font-mono text-[10.5px] text-muted-foreground"
+                                  >
+                                    <GitBranch size={10.5} className="shrink-0" />
+                                    <span className="truncate">{label}</span>
+                                  </span>
+                                )
+                              })()}
+                          </div>
                         )}
                         <div className="mt-auto space-y-1.5 pt-1">
                           <div className="flex items-center justify-between text-[11px] text-muted-foreground tabular-nums">
@@ -1434,11 +1481,11 @@ export function ProjectHubView({
       {/* Create Project Modal */}
       {createOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4">
-          <div className="w-full max-w-md rounded-2xl border border-border-accent bg-popover p-5 text-xs shadow-2xl">
-            <h3 className="text-sm font-semibold text-foreground">
+          <div className="flex max-h-[90vh] w-full max-w-md flex-col rounded-2xl border border-border-accent bg-popover p-5 text-xs shadow-2xl">
+            <h3 className="shrink-0 text-sm font-semibold text-foreground">
               {createTplId ? '通过模板创建项目' : '新建项目'}
             </h3>
-            <div className="mt-3 space-y-3">
+            <div className="mt-3 min-h-0 flex-1 space-y-3 overflow-y-auto pr-0.5">
               <label className="block space-y-1">
                 <span className="text-muted-foreground">项目名称 *</span>
                 <input
@@ -1609,9 +1656,60 @@ export function ProjectHubView({
 
                 {createDirMode === 'auto' && (
                   <p className="text-[11px] text-muted-foreground">
-                    将自动在当前工作区下初始化 <code className="font-mono">projects/项目名</code> 文件夹。
+                    {createCloneGit && createGitUrl.trim() ? (
+                      <>
+                        将自动克隆该 Git 仓库到当前工作区下的 <code className="font-mono">projects/项目名</code> 目录。
+                      </>
+                    ) : (
+                      <>
+                        将自动在当前工作区下初始化 <code className="font-mono">projects/项目名</code> 文件夹。
+                      </>
+                    )}
                   </p>
                 )}
+
+                <div className="space-y-1.5 pt-1">
+                  <label className="block space-y-1">
+                    <span className="inline-flex items-center gap-1 text-muted-foreground">
+                      <GitBranch size={11.5} />
+                      <span>Git 仓库地址（可选）</span>
+                    </span>
+                    <input
+                      value={createGitUrl}
+                      onChange={(e) => {
+                        const val = e.target.value
+                        const prevSuggested = extractGitRepoName(createGitUrl)
+                        setCreateGitUrl(val)
+                        const suggested = extractGitRepoName(val)
+                        if (suggested && (!createName.trim() || createName === prevSuggested)) {
+                          setCreateName(suggested)
+                        }
+                      }}
+                      placeholder="https://github.com/org/repo.git 或 git@github.com:org/repo.git"
+                      className="h-8 w-full rounded-lg border border-border bg-background px-2.5 font-mono text-[11.5px] outline-none"
+                    />
+                  </label>
+                  {createDirMode === 'auto' && createGitUrl.trim() && (
+                    <div className="space-y-2 rounded-xl border border-border bg-background/60 p-2.5">
+                      <label className="flex cursor-pointer items-center gap-2 text-[11px] text-foreground">
+                        <input
+                          type="checkbox"
+                          checked={createCloneGit}
+                          onChange={(e) => setCreateCloneGit(e.target.checked)}
+                        />
+                        <span>创建时自动克隆仓库到工作区目录</span>
+                      </label>
+                      {createCloneGit && (
+                        <input
+                          value={createGitBranch}
+                          onChange={(e) => setCreateGitBranch(e.target.value)}
+                          placeholder="指定分支（可选，留空克隆默认分支）"
+                          className="h-7 w-full rounded-lg border border-border bg-background px-2.5 font-mono text-[11px] outline-none"
+                        />
+                      )}
+                    </div>
+                  )}
+                </div>
               </div>
 
               {/* Project Owner ("One-Person Army") Auto-Provision */}
@@ -1654,7 +1752,7 @@ export function ProjectHubView({
               </div>
               {createErr && <p className="text-destructive">{createErr}</p>}
             </div>
-            <div className="mt-4 flex justify-end gap-2">
+            <div className="mt-4 flex shrink-0 justify-end gap-2">
               <button
                 type="button"
                 disabled={createBusy}
@@ -1669,7 +1767,11 @@ export function ProjectHubView({
                 onClick={() => void submitCreate()}
                 className="h-8 rounded-lg bg-primary px-4 font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-45"
               >
-                {createBusy ? '创建中…' : '创建并进入'}
+                {createBusy
+                  ? createDirMode === 'auto' && createCloneGit && createGitUrl.trim()
+                    ? '克隆并创建中…'
+                    : '创建中…'
+                  : '创建并进入'}
               </button>
             </div>
           </div>

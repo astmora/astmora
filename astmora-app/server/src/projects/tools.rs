@@ -186,6 +186,7 @@ impl ProjectToolProvider {
                                 "name": p.name,
                                 "workspace_id": p.workspace_id,
                                 "workspace_dir": p.workspace_dir,
+                                "git_url": p.git_url,
                                 "owner_agent_id": p.owner_agent_id,
                                 "task_total": p.task_total,
                                 "task_done": p.task_done,
@@ -338,11 +339,20 @@ impl ProjectToolProvider {
                     meta_changed = true;
                 }
 
+                let git_url = match args.get("git_url").and_then(Value::as_str) {
+                    Some(raw) => match super::router::validate_git_url(raw) {
+                        Ok(valid) => Some(valid),
+                        Err(err) => return ToolOutput::err(err.message),
+                    },
+                    None => None,
+                };
+
                 let input = UpdateProjectInput {
                     name: opt_str(args, "name"),
                     description: opt_str(args, "description"),
                     status: opt_str(args, "status"),
                     workspace_dir: opt_str(args, "workspace_dir"),
+                    git_url,
                     cover: opt_str(args, "cover"),
                     meta: if meta_changed { Some(next_meta) } else { None },
                     ..Default::default()
@@ -1145,6 +1155,7 @@ impl ToolProvider for ProjectToolProvider {
                         "description": { "type": "string" },
                         "status": { "type": "string", "enum": ["active", "archived", "recycle"] },
                         "workspace_dir": { "type": "string" },
+                        "git_url": { "type": "string", "description": "Optional Git repository URL (https/http/ssh/SCP format)" },
                         "cover": { "type": "string" },
                         "finish_type": { "type": "string", "enum": ["taskCheck", "taskStatus", "taskBug", "custom"] },
                         "tags": { "type": "array", "items": { "type": "object" } },
