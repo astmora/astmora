@@ -1,0 +1,56 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+
+import { baseDisplayName, cleanAgentName, displayName, subtitle } from './src/people.ts'
+
+function makeAgent(overrides = {}) {
+  return {
+    id: 'intelligence-hub',
+    name: '智能中枢',
+    nickname: '',
+    status: 'idle',
+    workspace: '',
+    category: 'meta',
+    deviceId: '',
+    deviceName: '',
+    ownedProjects: [],
+    plugins: [],
+    empowerment: null,
+    model: '',
+    reasoningEffort: 'low',
+    coordinatorEnabled: false,
+    coordinatorWakeAt: '',
+    roleName: '',
+    updatedAt: '2026-12-08T00:00:00Z',
+    windows: [],
+    ...overrides,
+  }
+}
+
+test('baseDisplayName prioritizes non-empty nickname and falls back cleanly', () => {
+  const hub = makeAgent()
+  assert.equal(baseDisplayName(hub), '智能中枢')
+
+  const nicknamed = makeAgent({ nickname: '  阿墨  ' })
+  assert.equal(baseDisplayName(nicknamed), '阿墨')
+  assert.equal(displayName(nicknamed), '阿墨')
+  assert.equal(subtitle(nicknamed), '智能中枢')
+
+  const cleared = makeAgent({ nickname: '   ' })
+  assert.equal(baseDisplayName(cleared), '智能中枢')
+  assert.equal(subtitle(cleared), '')
+})
+
+test('specialist nickname keeps device suffix formatting and cleanAgentName stripping', () => {
+  const specialist = makeAgent({
+    id: 'coder-1',
+    name: '研发专家',
+    nickname: '码农一号',
+    deviceId: 'peer-1',
+    deviceName: 'MacBook',
+  })
+  assert.equal(baseDisplayName(specialist), '码农一号')
+  assert.equal(displayName(specialist), '码农一号 - MacBook')
+  assert.equal(cleanAgentName(specialist), '码农一号')
+  assert.equal(subtitle(specialist), '研发专家')
+})
