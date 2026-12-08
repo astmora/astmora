@@ -4,10 +4,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use astmora_core::{
-    domain::{
-        AgentConfig, SessionKind, BUILDER_SESSION_ID, COACH_SESSION_ID, GUARDIAN_SESSION_ID,
-        REVIEW_SESSION_ID,
-    },
+    domain::{parse_evolve_target_id, AgentConfig, SessionKind, REVIEW_SESSION_ID},
     llm::ToolDefinition,
     runtime::{ToolContext, ToolExecutionOutput, ToolProvider, ToolSafetyClass},
 };
@@ -39,20 +36,20 @@ impl ToolProvider for TriadToolProvider {
 
     fn tools_for_session_with_id(
         &self,
-        _agent: &AgentConfig,
+        agent: &AgentConfig,
         kind: SessionKind,
         session_id: &str,
     ) -> Vec<ToolDefinition> {
         if kind != SessionKind::Review {
             return Vec::new();
         }
-        match session_id {
-            GUARDIAN_SESSION_ID => vec![
+        match TriadRole::from_agent_and_session(&agent.id, session_id) {
+            Some(TriadRole::Guardian) => vec![
                 def_triad_git_inspect(),
                 def_triad_guard_vote(),
                 def_update_role_lesson(),
             ],
-            BUILDER_SESSION_ID => vec![
+            Some(TriadRole::Builder) => vec![
                 def_triad_git_inspect(),
                 def_triad_worktree_prepare(),
                 def_triad_worktree_patch(),
@@ -65,13 +62,13 @@ impl ToolProvider for TriadToolProvider {
                 def_triad_build_reject_upstream(),
                 def_update_role_lesson(),
             ],
-            REVIEW_SESSION_ID | COACH_SESSION_ID | "" => vec![
+            Some(TriadRole::Reviewer) => vec![
                 def_triad_git_inspect(),
                 def_triad_propose(),
                 def_triad_verify_submit(),
                 def_update_role_lesson(),
             ],
-            _ => Vec::new(),
+            None => Vec::new(),
         }
     }
 
@@ -114,10 +111,11 @@ impl ToolProvider for TriadToolProvider {
                 "triad governance tools are restricted strictly to SessionKind::Review windows",
             ));
         }
-        let Some(caller_role) = TriadRole::from_session_id(&ctx.session_id) else {
+        let Some(caller_role) = TriadRole::from_agent_and_session(&ctx.agent.id, &ctx.session_id)
+        else {
             return Some(ToolExecutionOutput::err(format!(
-                "unrecognized triad session_id '{}'",
-                ctx.session_id
+                "unrecognized triad caller `{}` / session `{}`",
+                ctx.agent.id, ctx.session_id
             )));
         };
 
@@ -132,7 +130,12 @@ impl ToolProvider for TriadToolProvider {
                     .get("max_lines")
                     .and_then(Value::as_u64)
                     .unwrap_or(160) as usize;
-                let cwd = resolve_agent_repo_dir(&self.service.workspace_root, &ctx.agent, &ctx.base_cwd);
+                let target_agent = self.target_agent(ctx);
+                let cwd = resolve_agent_repo_dir(
+                    &self.service.workspace_root,
+                    &target_agent,
+                    &ctx.base_cwd,
+                );
                 run_readonly_git(&cwd, action, target, max_lines)
             }
             "update_role_lesson" => self.exec_update_role_lesson(ctx, caller_role, arguments),
@@ -145,63 +148,81 @@ impl ToolProvider for TriadToolProvider {
             }
             "triad_guard_vote" => {
                 if caller_role != TriadRole::Guardian {
-                    ToolExecutionOutput::err("triad_guard_vote may only be called by 守门 (guardian)")
+                    ToolExecutionOutput::err(
+                        "triad_guard_vote may only be called by 守门 (guardian)",
+                    )
                 } else {
                     self.exec_triad_guard_vote(ctx, arguments)
                 }
             }
             "triad_worktree_prepare" => {
                 if caller_role != TriadRole::Builder {
-                    ToolExecutionOutput::err("triad_worktree_prepare may only be called by 实作 (builder)")
+                    ToolExecutionOutput::err(
+                        "triad_worktree_prepare may only be called by 实作 (builder)",
+                    )
                 } else {
                     self.exec_worktree_prepare(ctx)
                 }
             }
             "triad_worktree_patch" => {
                 if caller_role != TriadRole::Builder {
-                    ToolExecutionOutput::err("triad_worktree_patch may only be called by 实作 (builder)")
+                    ToolExecutionOutput::err(
+                        "triad_worktree_patch may only be called by 实作 (builder)",
+                    )
                 } else {
                     self.exec_worktree_patch(ctx, arguments)
                 }
             }
             "triad_worktree_test" => {
                 if caller_role != TriadRole::Builder {
-                    ToolExecutionOutput::err("triad_worktree_test may only be called by 实作 (builder)")
+                    ToolExecutionOutput::err(
+                        "triad_worktree_test may only be called by 实作 (builder)",
+                    )
                 } else {
                     self.exec_worktree_test(ctx, arguments).await
                 }
             }
             "triad_plugin_prepare" => {
                 if caller_role != TriadRole::Builder {
-                    ToolExecutionOutput::err("triad_plugin_prepare may only be called by 实作 (builder)")
+                    ToolExecutionOutput::err(
+                        "triad_plugin_prepare may only be called by 实作 (builder)",
+                    )
                 } else {
                     self.exec_plugin_prepare(ctx, arguments)
                 }
             }
             "triad_plugin_write" => {
                 if caller_role != TriadRole::Builder {
-                    ToolExecutionOutput::err("triad_plugin_write may only be called by 实作 (builder)")
+                    ToolExecutionOutput::err(
+                        "triad_plugin_write may only be called by 实作 (builder)",
+                    )
                 } else {
                     self.exec_plugin_write(ctx, arguments)
                 }
             }
             "triad_plugin_patch" => {
                 if caller_role != TriadRole::Builder {
-                    ToolExecutionOutput::err("triad_plugin_patch may only be called by 实作 (builder)")
+                    ToolExecutionOutput::err(
+                        "triad_plugin_patch may only be called by 实作 (builder)",
+                    )
                 } else {
                     self.exec_plugin_patch(ctx, arguments)
                 }
             }
             "triad_plugin_verify" => {
                 if caller_role != TriadRole::Builder {
-                    ToolExecutionOutput::err("triad_plugin_verify may only be called by 实作 (builder)")
+                    ToolExecutionOutput::err(
+                        "triad_plugin_verify may only be called by 实作 (builder)",
+                    )
                 } else {
                     self.exec_plugin_verify(ctx, arguments).await
                 }
             }
             "triad_build_submit" => {
                 if caller_role != TriadRole::Builder {
-                    ToolExecutionOutput::err("triad_build_submit may only be called by 实作 (builder)")
+                    ToolExecutionOutput::err(
+                        "triad_build_submit may only be called by 实作 (builder)",
+                    )
                 } else {
                     self.exec_build_submit(ctx, arguments)
                 }
@@ -217,7 +238,9 @@ impl ToolProvider for TriadToolProvider {
             }
             "triad_verify_submit" => {
                 if caller_role != TriadRole::Reviewer {
-                    ToolExecutionOutput::err("triad_verify_submit may only be called by 审校 (review)")
+                    ToolExecutionOutput::err(
+                        "triad_verify_submit may only be called by 审校 (review)",
+                    )
                 } else {
                     self.exec_verify_submit(ctx, arguments)
                 }
@@ -229,6 +252,22 @@ impl ToolProvider for TriadToolProvider {
 }
 
 impl TriadToolProvider {
+    fn target_agent_id<'a>(&self, ctx: &'a ToolContext) -> &'a str {
+        parse_evolve_target_id(&ctx.session_id).unwrap_or(ctx.agent.id.as_str())
+    }
+
+    fn target_agent(&self, ctx: &ToolContext) -> AgentConfig {
+        let tid = self.target_agent_id(ctx);
+        if tid == ctx.agent.id {
+            return ctx.agent.clone();
+        }
+        self.service
+            .runtime
+            .agents()
+            .get(tid)
+            .unwrap_or_else(|_| ctx.agent.clone())
+    }
+
     fn exec_update_role_lesson(
         &self,
         ctx: &ToolContext,
@@ -244,16 +283,21 @@ impl TriadToolProvider {
             .and_then(Value::as_str)
             .unwrap_or("upstream self-reflection");
 
+        let target_id = self.target_agent_id(ctx);
         let source_run = {
-            let guard = self.service.active_runs.lock().expect("active_runs poisoned");
+            let guard = self
+                .service
+                .active_runs
+                .lock()
+                .expect("active_runs poisoned");
             guard
-                .get(&ctx.agent.id)
+                .get(target_id)
                 .map(|r| r.run_id.clone())
                 .unwrap_or_default()
         };
 
         match self.service.lessons.mutate(
-            &ctx.agent.id,
+            target_id,
             caller_role,
             op,
             rule_id,
@@ -263,8 +307,12 @@ impl TriadToolProvider {
             &source_run,
         ) {
             Ok(res) => {
-                let mut guard = self.service.active_runs.lock().expect("active_runs poisoned");
-                if let Some(active) = guard.get_mut(&ctx.agent.id) {
+                let mut guard = self
+                    .service
+                    .active_runs
+                    .lock()
+                    .expect("active_runs poisoned");
+                if let Some(active) = guard.get_mut(target_id) {
                     active.lesson_updated_in_step = true;
                     active.last_lesson_mutation = Some(format!(
                         "{}:{} ({}/{})",
@@ -298,8 +346,12 @@ impl TriadToolProvider {
             );
         }
 
-        let mut guard = self.service.active_runs.lock().expect("active_runs poisoned");
-        let Some(active) = guard.get_mut(&ctx.agent.id) else {
+        let mut guard = self
+            .service
+            .active_runs
+            .lock()
+            .expect("active_runs poisoned");
+        let Some(active) = guard.get_mut(self.target_agent_id(ctx)) else {
             return ToolExecutionOutput::err("no active triad baton run for this agent");
         };
         if active.require_reflection && !active.lesson_updated_in_step && action != "noop" {
@@ -476,8 +528,12 @@ impl TriadToolProvider {
             );
         }
 
-        let mut guard = self.service.active_runs.lock().expect("active_runs poisoned");
-        let Some(active) = guard.get_mut(&ctx.agent.id) else {
+        let mut guard = self
+            .service
+            .active_runs
+            .lock()
+            .expect("active_runs poisoned");
+        let Some(active) = guard.get_mut(self.target_agent_id(ctx)) else {
             return ToolExecutionOutput::err("no active triad baton run for this agent");
         };
         active.guard_decision = Some(GuardDecision {
@@ -494,9 +550,14 @@ impl TriadToolProvider {
     }
 
     fn exec_worktree_prepare(&self, ctx: &ToolContext) -> ToolExecutionOutput {
+        let target_id = self.target_agent_id(ctx);
         let run_id = {
-            let guard = self.service.active_runs.lock().expect("active_runs poisoned");
-            let Some(active) = guard.get(&ctx.agent.id) else {
+            let guard = self
+                .service
+                .active_runs
+                .lock()
+                .expect("active_runs poisoned");
+            let Some(active) = guard.get(target_id) else {
                 return ToolExecutionOutput::err("no active triad baton run for this agent");
             };
             if let Some(ref existing) = active.worktree {
@@ -509,11 +570,17 @@ impl TriadToolProvider {
             active.run_id.clone()
         };
 
-        let repo_dir = resolve_agent_repo_dir(&self.service.workspace_root, &ctx.agent, &ctx.base_cwd);
-        match prepare_worktree(&self.service.worktree_root, &repo_dir, &ctx.agent.id, &run_id) {
+        let target_agent = self.target_agent(ctx);
+        let repo_dir =
+            resolve_agent_repo_dir(&self.service.workspace_root, &target_agent, &ctx.base_cwd);
+        match prepare_worktree(&self.service.worktree_root, &repo_dir, target_id, &run_id) {
             Ok(handle) => {
-                let mut guard = self.service.active_runs.lock().expect("active_runs poisoned");
-                if let Some(active) = guard.get_mut(&ctx.agent.id) {
+                let mut guard = self
+                    .service
+                    .active_runs
+                    .lock()
+                    .expect("active_runs poisoned");
+                if let Some(active) = guard.get_mut(target_id) {
                     active.worktree = Some(handle.clone());
                 }
                 ToolExecutionOutput::ok_json(json!({
@@ -527,10 +594,15 @@ impl TriadToolProvider {
     }
 
     fn exec_worktree_patch(&self, ctx: &ToolContext, args: &Value) -> ToolExecutionOutput {
+        let target_id = self.target_agent_id(ctx);
         let wt_dir = {
-            let guard = self.service.active_runs.lock().expect("active_runs poisoned");
+            let guard = self
+                .service
+                .active_runs
+                .lock()
+                .expect("active_runs poisoned");
             guard
-                .get(&ctx.agent.id)
+                .get(target_id)
                 .and_then(|a| a.worktree.as_ref())
                 .map(|w| PathBuf::from(&w.worktree_dir))
         };
@@ -545,8 +617,12 @@ impl TriadToolProvider {
         match apply_worktree_patch(&wt_dir, file, old_text, new_text) {
             Ok(diff_stat) => {
                 // Any code modification invalidates prior test pass until re-tested.
-                let mut guard = self.service.active_runs.lock().expect("active_runs poisoned");
-                if let Some(active) = guard.get_mut(&ctx.agent.id) {
+                let mut guard = self
+                    .service
+                    .active_runs
+                    .lock()
+                    .expect("active_runs poisoned");
+                if let Some(active) = guard.get_mut(target_id) {
                     active.last_test = None;
                 }
                 ToolExecutionOutput::ok_json(json!({
@@ -561,10 +637,15 @@ impl TriadToolProvider {
     }
 
     async fn exec_worktree_test(&self, ctx: &ToolContext, args: &Value) -> ToolExecutionOutput {
+        let target_id = self.target_agent_id(ctx);
         let wt_dir = {
-            let guard = self.service.active_runs.lock().expect("active_runs poisoned");
+            let guard = self
+                .service
+                .active_runs
+                .lock()
+                .expect("active_runs poisoned");
             guard
-                .get(&ctx.agent.id)
+                .get(target_id)
                 .and_then(|a| a.worktree.as_ref())
                 .map(|w| PathBuf::from(&w.worktree_dir))
         };
@@ -577,8 +658,12 @@ impl TriadToolProvider {
         let cmd_args = parse_string_vec(args.get("args"));
         match run_worktree_test(&wt_dir, program, &cmd_args).await {
             Ok(res) => {
-                let mut guard = self.service.active_runs.lock().expect("active_runs poisoned");
-                if let Some(active) = guard.get_mut(&ctx.agent.id) {
+                let mut guard = self
+                    .service
+                    .active_runs
+                    .lock()
+                    .expect("active_runs poisoned");
+                if let Some(active) = guard.get_mut(target_id) {
                     active.last_test = Some(res.clone());
                 }
                 ToolExecutionOutput::ok_json(json!({
@@ -591,9 +676,14 @@ impl TriadToolProvider {
     }
 
     fn exec_plugin_prepare(&self, ctx: &ToolContext, args: &Value) -> ToolExecutionOutput {
+        let target_id = self.target_agent_id(ctx);
         let (run_id, default_pid, default_mode) = {
-            let guard = self.service.active_runs.lock().expect("active_runs poisoned");
-            let Some(active) = guard.get(&ctx.agent.id) else {
+            let guard = self
+                .service
+                .active_runs
+                .lock()
+                .expect("active_runs poisoned");
+            let Some(active) = guard.get(target_id) else {
                 return ToolExecutionOutput::err("no active triad baton run for this agent");
             };
             if let Some(ref existing) = active.plugin_staging {
@@ -644,8 +734,12 @@ impl TriadToolProvider {
             &mode,
         ) {
             Ok(handle) => {
-                let mut guard = self.service.active_runs.lock().expect("active_runs poisoned");
-                if let Some(active) = guard.get_mut(&ctx.agent.id) {
+                let mut guard = self
+                    .service
+                    .active_runs
+                    .lock()
+                    .expect("active_runs poisoned");
+                if let Some(active) = guard.get_mut(target_id) {
                     active.plugin_staging = Some(handle.clone());
                     active.last_plugin_verify = None;
                 }
@@ -660,10 +754,15 @@ impl TriadToolProvider {
     }
 
     fn exec_plugin_write(&self, ctx: &ToolContext, args: &Value) -> ToolExecutionOutput {
+        let target_id = self.target_agent_id(ctx);
         let stage_dir = {
-            let guard = self.service.active_runs.lock().expect("active_runs poisoned");
+            let guard = self
+                .service
+                .active_runs
+                .lock()
+                .expect("active_runs poisoned");
             guard
-                .get(&ctx.agent.id)
+                .get(target_id)
                 .and_then(|a| a.plugin_staging.as_ref())
                 .map(|s| PathBuf::from(&s.staging_dir))
         };
@@ -676,8 +775,12 @@ impl TriadToolProvider {
         let content = args.get("content").and_then(Value::as_str).unwrap_or("");
         match write_plugin_staging_file(&stage_dir, path, content) {
             Ok(msg) => {
-                let mut guard = self.service.active_runs.lock().expect("active_runs poisoned");
-                if let Some(active) = guard.get_mut(&ctx.agent.id) {
+                let mut guard = self
+                    .service
+                    .active_runs
+                    .lock()
+                    .expect("active_runs poisoned");
+                if let Some(active) = guard.get_mut(target_id) {
                     active.last_plugin_verify = None;
                 }
                 ToolExecutionOutput::ok_json(json!({
@@ -691,10 +794,15 @@ impl TriadToolProvider {
     }
 
     fn exec_plugin_patch(&self, ctx: &ToolContext, args: &Value) -> ToolExecutionOutput {
+        let target_id = self.target_agent_id(ctx);
         let stage_dir = {
-            let guard = self.service.active_runs.lock().expect("active_runs poisoned");
+            let guard = self
+                .service
+                .active_runs
+                .lock()
+                .expect("active_runs poisoned");
             guard
-                .get(&ctx.agent.id)
+                .get(target_id)
                 .and_then(|a| a.plugin_staging.as_ref())
                 .map(|s| PathBuf::from(&s.staging_dir))
         };
@@ -708,8 +816,12 @@ impl TriadToolProvider {
         let new_text = args.get("new_text").and_then(Value::as_str).unwrap_or("");
         match patch_plugin_staging_file(&stage_dir, path, old_text, new_text) {
             Ok(msg) => {
-                let mut guard = self.service.active_runs.lock().expect("active_runs poisoned");
-                if let Some(active) = guard.get_mut(&ctx.agent.id) {
+                let mut guard = self
+                    .service
+                    .active_runs
+                    .lock()
+                    .expect("active_runs poisoned");
+                if let Some(active) = guard.get_mut(target_id) {
                     active.last_plugin_verify = None;
                 }
                 ToolExecutionOutput::ok_json(json!({
@@ -723,11 +835,14 @@ impl TriadToolProvider {
     }
 
     async fn exec_plugin_verify(&self, ctx: &ToolContext, args: &Value) -> ToolExecutionOutput {
+        let target_id = self.target_agent_id(ctx);
         let handle = {
-            let guard = self.service.active_runs.lock().expect("active_runs poisoned");
-            guard
-                .get(&ctx.agent.id)
-                .and_then(|a| a.plugin_staging.clone())
+            let guard = self
+                .service
+                .active_runs
+                .lock()
+                .expect("active_runs poisoned");
+            guard.get(target_id).and_then(|a| a.plugin_staging.clone())
         };
         let Some(handle) = handle else {
             return ToolExecutionOutput::err(
@@ -738,8 +853,12 @@ impl TriadToolProvider {
         let cmd_args = parse_string_vec(args.get("args"));
         match verify_plugin_staging(&handle, program, &cmd_args).await {
             Ok(res) => {
-                let mut guard = self.service.active_runs.lock().expect("active_runs poisoned");
-                if let Some(active) = guard.get_mut(&ctx.agent.id) {
+                let mut guard = self
+                    .service
+                    .active_runs
+                    .lock()
+                    .expect("active_runs poisoned");
+                if let Some(active) = guard.get_mut(target_id) {
                     active.last_plugin_verify = Some(res.clone());
                 }
                 ToolExecutionOutput::ok_json(json!({
@@ -752,8 +871,12 @@ impl TriadToolProvider {
     }
 
     fn exec_build_submit(&self, ctx: &ToolContext, args: &Value) -> ToolExecutionOutput {
-        let mut guard = self.service.active_runs.lock().expect("active_runs poisoned");
-        let Some(active) = guard.get_mut(&ctx.agent.id) else {
+        let mut guard = self
+            .service
+            .active_runs
+            .lock()
+            .expect("active_runs poisoned");
+        let Some(active) = guard.get_mut(self.target_agent_id(ctx)) else {
             return ToolExecutionOutput::err("no active triad baton run for this agent");
         };
         if active.require_reflection && !active.lesson_updated_in_step {
@@ -856,9 +979,10 @@ impl TriadToolProvider {
             );
         }
         if matches!(kind, "sop" | "memory") {
-            if let Some(reason) =
-                crate::library::experiences::check_one_off_ticket_summary(&staged_title, &staged_content)
-            {
+            if let Some(reason) = crate::library::experiences::check_one_off_ticket_summary(
+                &staged_title,
+                &staged_content,
+            ) {
                 return ToolExecutionOutput::err(format!(
                     "rejected by experience metabolism guard: {reason}. Either generalize into reusable SOP or call `triad_build_reject_upstream`."
                 ));
@@ -902,8 +1026,12 @@ impl TriadToolProvider {
             );
         }
 
-        let mut guard = self.service.active_runs.lock().expect("active_runs poisoned");
-        let Some(active) = guard.get_mut(&ctx.agent.id) else {
+        let mut guard = self
+            .service
+            .active_runs
+            .lock()
+            .expect("active_runs poisoned");
+        let Some(active) = guard.get_mut(self.target_agent_id(ctx)) else {
             return ToolExecutionOutput::err("no active triad baton run for this agent");
         };
         active.build_reject = Some(BuildUpstreamReject {
@@ -950,8 +1078,12 @@ impl TriadToolProvider {
             );
         }
 
-        let mut guard = self.service.active_runs.lock().expect("active_runs poisoned");
-        let Some(active) = guard.get_mut(&ctx.agent.id) else {
+        let mut guard = self
+            .service
+            .active_runs
+            .lock()
+            .expect("active_runs poisoned");
+        let Some(active) = guard.get_mut(self.target_agent_id(ctx)) else {
             return ToolExecutionOutput::err("no active triad baton run for this agent");
         };
         active.verify_decision = Some(VerifyDecision {
@@ -1049,9 +1181,17 @@ pub(super) fn run_readonly_git(
     }
     let cap = max_lines.clamp(20, 400);
     let lines: Vec<&str> = stdout.lines().collect();
-    let mut body = lines.iter().take(cap).copied().collect::<Vec<_>>().join("\n");
+    let mut body = lines
+        .iter()
+        .take(cap)
+        .copied()
+        .collect::<Vec<_>>()
+        .join("\n");
     if lines.len() > cap {
-        body.push_str(&format!("\n... ({} more lines truncated)", lines.len() - cap));
+        body.push_str(&format!(
+            "\n... ({} more lines truncated)",
+            lines.len() - cap
+        ));
     }
     if body.trim().is_empty() {
         body = "(clean / empty output)".to_owned();

@@ -64,6 +64,103 @@ pub fn git_head_sha(cwd: &Path) -> Option<String> {
     }
 }
 
+/// Executability precondition for `project_patch` proposals (task #21).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProjectPatchPrecondition {
+    /// `repo_dir` (or any ancestor) is not inside a git repository, so no
+    /// isolated worktree can ever be created for a real exit_code chain.
+    NotAGitRepo { inspected_dir: String },
+    /// The path exists on disk but is NOT tracked in the baseline HEAD commit
+    /// (uncommitted / untracked working-tree-only file): a fresh worktree would
+    /// not contain it, so Builder (C) cannot patch it without smuggling
+    /// uncommitted changes across the isolation boundary.
+    UntrackedInHead { rel_path: String },
+    /// The path is absent both on disk and in HEAD (bad citation).
+    PathMissing { rel_path: String },
+}
+
+impl ProjectPatchPrecondition {
+    /// Human-readable fault suitable for `outcome_reason` / step messages.
+    pub fn fault_message(&self) -> String {
+        match self {
+            Self::NotAGitRepo { inspected_dir } => format!(
+                "precheck executability failed: target directory '{inspected_dir}' is not inside a git repository (no .git); isolated worktree + real exit_code chain cannot start (kind=precondition_unmet)"
+            ),
+            Self::UntrackedInHead { rel_path } => format!(
+                "precheck executability failed: target path '{rel_path}' is not tracked in the baseline HEAD (uncommitted working-tree-only); a fresh worktree would not contain it (kind=precondition_unmet)"
+            ),
+            Self::PathMissing { rel_path } => format!(
+                "precheck executability failed: target path '{rel_path}' does not exist on disk nor in the baseline HEAD (kind=precondition_unmet)"
+            ),
+        }
+    }
+}
+
+/// 0-token `project_patch` executability precheck (task #21): every cited
+/// target path must live in a git repository AND be tracked in the baseline
+/// HEAD commit, so Builder (C)'s isolated worktree actually contains it.
+/// "Readable on disk" must never be mistaken for "executable from baseline".
+pub fn project_patch_preconditions(
+    repo_dir: &Path,
+    target_paths: &[String],
+) -> Option<ProjectPatchPrecondition> {
+    let inspected = repo_dir.display().to_string();
+    let Some(top) = git_repo_root(repo_dir) else {
+        return Some(ProjectPatchPrecondition::NotAGitRepo {
+            inspected_dir: inspected,
+        });
+    };
+    for raw in target_paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Absolute paths are agent-specific; validate the repo-relative part
+        // when it is inside the repository, otherwise treat as missing.
+        let rel = if Path::new(trimmed).is_absolute() {
+            match Path::new(trimmed).strip_prefix(&top) {
+                Ok(stripped) => stripped.display().to_string(),
+                Err(_) => {
+                    return Some(ProjectPatchPrecondition::PathMissing {
+                        rel_path: trimmed.to_owned(),
+                    })
+                }
+            }
+        } else {
+            trimmed.to_owned()
+        };
+        if rel.is_empty() {
+            continue;
+        }
+        let on_disk = top.join(&rel).exists();
+        // Strict HEAD-tree membership (NOT the index: staged-but-uncommitted
+        // files must still fail — the worktree is created from the HEAD commit).
+        let tracked = path_tracked_in_head(&top, &rel);
+        if !tracked {
+            return Some(if on_disk {
+                ProjectPatchPrecondition::UntrackedInHead { rel_path: rel }
+            } else {
+                ProjectPatchPrecondition::PathMissing { rel_path: rel }
+            });
+        }
+    }
+    None
+}
+
+/// Whether `rel_path` is tracked in the baseline HEAD commit (tree) of the
+/// repository at `top` (used by the precheck above and unit tests).
+pub fn path_tracked_in_head(top: &Path, rel_path: &str) -> bool {
+    let spec = format!("HEAD:{rel_path}");
+    Command::new("git")
+        .current_dir(top)
+        .args(["cat-file", "-e", &spec])
+        .stderr(Stdio::null())
+        .stdout(Stdio::null())
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
 /// Create an isolated Git Worktree & branch for Builder (C), NEVER touching the user's main working tree.
 pub fn prepare_worktree(
     worktree_root: &Path,
@@ -77,11 +174,23 @@ pub fn prepare_worktree(
         .ok_or_else(|| format!("unable to read HEAD sha for '{}'", top.display()))?;
     let safe_agent: String = agent_id
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     let safe_run: String = run_id
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     let branch_name = format!("triad/{safe_agent}/{safe_run}");
     let wt_dir = worktree_root.join(&safe_agent).join(&safe_run);
@@ -278,7 +387,11 @@ pub fn worktree_full_diff(worktree_dir: &Path, max_chars: usize) -> String {
 }
 
 /// Remove an isolated worktree directory and its temporary branch cleanly.
-pub fn cleanup_worktree(repo_dir: &Path, worktree_dir: &Path, branch_name: &str) -> Result<(), String> {
+pub fn cleanup_worktree(
+    repo_dir: &Path,
+    worktree_dir: &Path,
+    branch_name: &str,
+) -> Result<(), String> {
     if repo_dir.exists() {
         let _ = Command::new("git")
             .current_dir(repo_dir)
@@ -342,12 +455,15 @@ fn resolve_confined_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
         return Err("path must be relative to the isolated worktree root".to_owned());
     }
     for comp in p.components() {
-        if matches!(comp, Component::ParentDir | Component::RootDir | Component::Prefix(_)) {
+        if matches!(
+            comp,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        ) {
             return Err("path traversal outside isolated worktree is forbidden".to_owned());
         }
     }
-    let root_canon = std::fs::canonicalize(root)
-        .map_err(|e| format!("canonicalize worktree root: {e}"))?;
+    let root_canon =
+        std::fs::canonicalize(root).map_err(|e| format!("canonicalize worktree root: {e}"))?;
     let joined = root_canon.join(p);
     let canon = std::fs::canonicalize(&joined)
         .map_err(|e| format!("resolve target file '{}': {e}", rel))?;

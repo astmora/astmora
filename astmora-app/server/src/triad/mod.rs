@@ -6,7 +6,10 @@ pub mod worktree;
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 
@@ -24,9 +27,10 @@ use astmora_core::{
     runtime::{Runtime, RuntimeHook, ToolProvider, TurnOutcome, TurnRequest},
 };
 
+use crate::bus::{AttentionLevel, NewNotice, ServiceNoticeLevel};
 use crate::{
-    issues::{NewWorkIssue, ReviseWorkIssue, WorkIssueStore},
     library::experiences::{ExperienceService, UpsertExperienceReq},
+    projects::{CreateGlobalTaskInput, ProjectStore, UpdateTaskInput},
 };
 
 use self::{
@@ -45,14 +49,75 @@ use self::{
 pub const TRIAD_HOOK_ID: &str = "astmora-triad-self-opt-hook";
 pub const TRIAD_TOOL_PROVIDER_ID: &str = "astmora-triad-self-opt-tools";
 
-const STEP_TIMEOUT_SECS: u64 = 90;
+const STEP_TIMEOUT_SECS: u64 = 240;
+/// 2× base budget for large/long-running reviewer contexts (hub `bg-hub-mind-*` mind
+/// sessions, wide `to_seq - from_seq` review windows, or heavy-turn triggers).
+/// Rationale (task #9): reviewer must complete self-reflection over very long hub
+/// transcripts with abundant tool evidence; the plain 240s budget is structurally
+/// insufficient and must not fail-closed-drop healthy-LLM runs.
+const HEAVY_CONTEXT_STEP_TIMEOUT_SECS: u64 = STEP_TIMEOUT_SECS * 2;
+/// Context window width above which a step is considered "heavy".
+const HEAVY_CONTEXT_SEQ_SPAN: i64 = 60;
 const MAX_SLIDING_TRIAD_ENTRIES: usize = 20;
+
+/// Dynamic per-step timeout budget (task #9).
+///
+/// Reviewer steps over hub `bg-hub-mind-*` self-reflection sessions (and any wide
+/// `to_seq - from_seq` window or heavy-turn trigger set) structurally need more than
+/// the plain 240s wall-clock: the reviewer must replay a very long transcript with
+/// many tool-evidence rounds before casting `triad_propose`. A hard 240s cap turns
+/// healthy-LLM runs into fail-closed drops that previously also pushed the circuit
+/// breaker toward a false trip.
+#[derive(Clone, Debug)]
+pub struct StepTimeoutContext {
+    pub source_session_id: String,
+    pub from_seq: i64,
+    pub to_seq: i64,
+    pub trigger_reasons: Vec<String>,
+    pub is_manual: bool,
+}
+
+impl StepTimeoutContext {
+    /// True when this cycle reviews a hub mind self-reflection session.
+    fn is_hub_mind_source(&self) -> bool {
+        self.source_session_id.starts_with("bg-hub-mind-")
+            || astmora_core::domain::is_hub_mind_session_id(&self.source_session_id)
+    }
+
+    /// True when the review window or trigger signals indicate a heavy context.
+    fn is_heavy_context(&self) -> bool {
+        self.is_hub_mind_source()
+            || (self.to_seq - self.from_seq) >= HEAVY_CONTEXT_SEQ_SPAN
+            || self
+                .trigger_reasons
+                .iter()
+                .any(|r| r.starts_with("heavy_turn:"))
+    }
+
+    /// Effective timeout: manual cycles get 2×; heavy contexts (hub mind sessions /
+    /// wide review windows / heavy turns) get at least `HEAVY_CONTEXT_STEP_TIMEOUT_SECS`
+    /// (2× base) instead of the plain auto budget.
+    pub fn effective_timeout_secs(&self, is_auto: bool) -> u64 {
+        if !is_auto {
+            return STEP_TIMEOUT_SECS * 2;
+        }
+        if self.is_heavy_context() {
+            HEAVY_CONTEXT_STEP_TIMEOUT_SECS.max(STEP_TIMEOUT_SECS * 2)
+        } else {
+            STEP_TIMEOUT_SECS
+        }
+    }
+}
+
 const MAX_TRANSCRIPT_CHARS: usize = 8_000;
 const MAX_A_REVISIONS: u32 = 2;
 const MAX_C_REWORKS: u32 = 2;
 const DEFAULT_DAILY_AUTO_BUDGET: i64 = 8;
 const CIRCUIT_BREAKER_FAIL_LIMIT: i64 = 3;
 const TOPIC_DROP_COOLDOWN_HOURS: i64 = 24;
+/// Non-timeout/non-network dropped runs within a trailing 24h window before an
+/// L2 escalation notice is raised (task #5: no more silent fail-closed drops).
+const NON_TIMEOUT_DROP_ALERT_THRESHOLD: i64 = 2;
 
 const TRIAD_SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS triad_watermarks (
@@ -291,6 +356,146 @@ pub struct TriadWakeDecision {
     pub to_seq: i64,
 }
 
+/// Machine-readable failure classification for Triad run outcomes (task #9 / #5).
+/// `timeout` and `network` are considered *recoverable*: they must not push the
+/// circuit-breaker `consecutive_failures` counter the same way unrecoverable
+/// protocol/storage failures do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TriadFailureKind {
+    /// A role step exceeded its wall-clock budget (`... timed out after Ns`).
+    Timeout,
+    /// LLM gateway / transport unreachable (No route to host, connection refused, stream stalled).
+    Network,
+    /// Role violated the state-machine protocol (exited without casting its tool vote,
+    /// empty proposal, missing build submission).
+    Protocol,
+    /// Persistence-side failure (sqlite write error, cancelled storage task).
+    Storage,
+    /// Recoverable infra flake not attributable to the proposal pipeline itself
+    /// (e.g. a cancelled request mid-run).
+    Recoverable,
+    /// A `project_patch` proposal failed its 0-token executability precheck:
+    /// target paths are not tracked in the baseline HEAD (uncommitted working
+    /// tree only) or the target directory is not a git repository at all, so an
+    /// isolated worktree + real exit_code chain cannot even start. Task #21.
+    PreconditionUnmet,
+    /// LLM account-level quota/billing exhaustion (MiniMax `2056: 已达到 Token
+    /// Plan 用量上限`, insufficient_quota, out of credits). The gateway and
+    /// model pipeline are healthy; retrying cannot recover and the remediation
+    /// is switching to a backup model or topping up the plan. Task #62: these
+    /// previously fell into Timeout/Storage misclassification and silently
+    /// never opened the circuit, so self-evolution failed 100% with no alert.
+    QuotaBilling,
+    /// Anything else — treated as a genuine failure for circuit accounting.
+    Other,
+}
+
+impl TriadFailureKind {
+    /// Outcome classification for statistics (`[failure:timeout]`, `[failure:network]`, ...).
+    /// Marker format used both in persisted `outcome_reason` and log lines.
+    pub fn as_marker(self) -> &'static str {
+        match self {
+            Self::Timeout => "[failure:timeout]",
+            Self::Network => "[failure:network]",
+            Self::Protocol => "[failure:protocol]",
+            Self::Storage => "[failure:storage]",
+            Self::Recoverable => "[failure:recoverable]",
+            Self::PreconditionUnmet => "[failure:precondition_unmet]",
+            Self::QuotaBilling => "[failure:quota_billing]",
+            Self::Other => "[failure:other]",
+        }
+    }
+
+    /// Whether this failure kind is recoverable and must not be counted as a full
+    /// circuit-breaker strike (the failure is still recorded & visible). A
+    /// precheck rejection is an upstream-input problem, not pipeline failure.
+    /// Quota/billing exhaustion DOES count toward the breaker (task #62): the
+    /// model route is deterministically unusable until the plan is topped up
+    /// or the agent switches models, so the breaker must open and alert.
+    pub fn counts_toward_circuit(self) -> bool {
+        !matches!(
+            self,
+            Self::Timeout | Self::Network | Self::Recoverable | Self::PreconditionUnmet
+        )
+    }
+}
+
+/// Classify a raw drop/error reason (or lower-level `run_role_turn` error) into a
+/// `TriadFailureKind`. Order matters: timeout detection wins over generic error text.
+pub fn classify_triad_failure(reason: &str) -> TriadFailureKind {
+    let r = reason.trim();
+    if r.is_empty() {
+        return TriadFailureKind::Other;
+    }
+    let lower = r.to_ascii_lowercase();
+    // Persisted marker is itself authoritative for re-classification (idempotent
+    // path): `outcome_reason` rows already carry `[failure:quota_billing]`.
+    if lower.contains("[failure:quota_billing]") {
+        return TriadFailureKind::QuotaBilling;
+    }
+    // Task #62: quota/billing detection MUST win over everything else. Real
+    // production drop reasons wrap the upstream 2056 body inside chains like
+    // "reviewer failed/timed out (fail-closed): storage error: upstream http
+    // 500: {\"error\":{\"message\":\"已达到 Token Plan 用量上限...(2056)\"...}}",
+    // where the leading timeout wording and the storage keyword would both
+    // hijack the classification and permanently mask the billing root cause.
+    if astmora_core::llm::is_quota_billing_text(&lower) {
+        return TriadFailureKind::QuotaBilling;
+    }
+    if lower.contains("timed out") || lower.contains("timeout") {
+        return TriadFailureKind::Timeout;
+    }
+    if lower.contains("stream stalled")
+        || lower.contains("no route to host")
+        || lower.contains("connection refused")
+        || lower.contains("connection reset")
+        || lower.contains("network")
+        || lower.contains("llm gateway")
+        || lower.contains("gateway")
+        || lower.contains("502")
+        || lower.contains("503")
+        || lower.contains("504")
+    {
+        return TriadFailureKind::Network;
+    }
+    if lower.contains("request cancelled") || lower.contains("cancelled") {
+        return TriadFailureKind::Recoverable;
+    }
+    if lower.contains("precondition_unmet") || lower.contains("precheck executability") {
+        return TriadFailureKind::PreconditionUnmet;
+    }
+    if lower.contains("sqlite")
+        || lower.contains("database")
+        || lower.contains("db ")
+        || lower.contains("write failed")
+        || lower.contains("storage")
+    {
+        return TriadFailureKind::Storage;
+    }
+    if lower.contains("fail-closed")
+        || lower.contains("exited without")
+        || lower.contains("without calling")
+        || lower.contains("empty proposal")
+        || lower.contains("missing submit")
+        || lower.contains("missing vote")
+    {
+        return TriadFailureKind::Protocol;
+    }
+    TriadFailureKind::Other
+}
+
+/// Prefix an outcome reason with its failure classification marker so per-class
+/// statistics (hub sensor, SQL group-bys, UI) work without string guessing.
+pub fn mark_failure_reason(reason: &str) -> String {
+    let kind = classify_triad_failure(reason);
+    let trimmed = reason.trim();
+    if trimmed.is_empty() || trimmed.contains(kind.as_marker()) {
+        return trimmed.to_owned();
+    }
+    format!("{} {}", kind.as_marker(), trimmed)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TriadOverview {
     pub agent_id: String,
@@ -309,6 +514,34 @@ pub struct TriadOverview {
     pub runs: Vec<TriadRunRecord>,
     pub watermarks: Vec<TriadWatermark>,
     pub recent_friction: Vec<astmora_core::domain::FrictionEventRow>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TriadAgentSummary {
+    pub agent_id: String,
+    pub agent_name: String,
+    pub is_hub: bool,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guardian_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builder_model: Option<String>,
+    pub baton: TriadBatonState,
+    pub guard_status: TriadGuardStatus,
+    pub role_lessons: HashMap<String, Vec<RoleLesson>>,
+    pub max_lessons_per_role: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TriadGlobalOverview {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_agent_id: Option<String>,
+    pub device_branch: String,
+    pub max_lessons_per_role: usize,
+    pub agents: Vec<TriadAgentSummary>,
+    pub runs: Vec<TriadRunRecord>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -375,8 +608,9 @@ pub struct TriadService {
     pub(super) db: SharedSqlite,
     pub(super) runtime: Runtime,
     pub(super) experiences: ExperienceService,
-    pub(super) issues: WorkIssueStore,
+    pub(super) projects: ProjectStore,
     pub(super) lessons: RoleLessonStore,
+    pub(super) groups: Arc<Mutex<Option<crate::groups::GroupManager>>>,
     pub(super) workspace_root: PathBuf,
     pub(super) worktree_root: PathBuf,
     pub(super) plugin_staging_root: PathBuf,
@@ -387,6 +621,17 @@ pub struct TriadService {
     pub(super) active_runs: Arc<Mutex<HashMap<String, ActiveRunState>>>,
     /// Coalesced follow-up wakeups accumulated while baton is busy.
     pending_rechecks: Arc<Mutex<HashMap<String, (String, Vec<String>)>>>,
+    /// Per-(run_id, group_id) thread root seq & most recent posted seq for threaded group UI.
+    thread_roots: Arc<Mutex<HashMap<(String, String), i64>>>,
+    thread_last_seq: Arc<Mutex<HashMap<(String, String), i64>>>,
+    /// Pending manual trigger user message (group_id, user_seq) awaiting next run on target agent.
+    pending_trigger_thread: Arc<Mutex<HashMap<String, (String, i64)>>>,
+    /// Optional recorder invoked on terminal evolution runs to populate hub decision ledger.
+    decision_recorder: Arc<Mutex<Option<Arc<dyn Fn(&str, &str, &str, &str) + Send + Sync>>>>,
+    /// Optional attention bus for non-timeout dropped-run escalation notices (L2).
+    bus: Arc<Mutex<Option<crate::bus::AttentionBus>>>,
+    /// When true, decentralized post-turn Triad auto-wakes are paused; Hub initiates evolution on demand.
+    hub_only_orchestration: Arc<AtomicBool>,
 }
 
 impl TriadService {
@@ -394,7 +639,7 @@ impl TriadService {
         db: SharedSqlite,
         runtime: Runtime,
         experiences: ExperienceService,
-        issues: WorkIssueStore,
+        projects: ProjectStore,
         workspace_root: PathBuf,
         device_slug: String,
     ) -> Result<Self, String> {
@@ -403,10 +648,8 @@ impl TriadService {
             conn.execute_batch(TRIAD_SCHEMA_SQL)
                 .map_err(|e| format!("init triad schema: {e}"))?;
         }
-        let lessons = RoleLessonStore::open(
-            db.clone(),
-            workspace_root.join("_ai").join("experiences"),
-        )?;
+        let lessons =
+            RoleLessonStore::open(db.clone(), workspace_root.join("_ai").join("experiences"))?;
         let data_dir = runtime.agents().paths().data_dir().to_path_buf();
         let worktree_root = data_dir.join("triad_worktrees");
         let plugin_staging_root = data_dir.join("triad_plugin_staging");
@@ -415,8 +658,9 @@ impl TriadService {
             db,
             runtime,
             experiences,
-            issues,
+            projects,
             lessons,
+            groups: Arc::new(Mutex::new(None)),
             workspace_root,
             worktree_root,
             plugin_staging_root,
@@ -424,9 +668,151 @@ impl TriadService {
             baton_locks: Arc::new(Mutex::new(HashMap::new())),
             active_runs: Arc::new(Mutex::new(HashMap::new())),
             pending_rechecks: Arc::new(Mutex::new(HashMap::new())),
+            thread_roots: Arc::new(Mutex::new(HashMap::new())),
+            thread_last_seq: Arc::new(Mutex::new(HashMap::new())),
+            pending_trigger_thread: Arc::new(Mutex::new(HashMap::new())),
+            decision_recorder: Arc::new(Mutex::new(None)),
+            bus: Arc::new(Mutex::new(None)),
+            hub_only_orchestration: Arc::new(AtomicBool::new(false)),
         };
         svc.recover_on_startup();
         Ok(svc)
+    }
+
+    pub fn set_hub_only_orchestration(&self, enabled: bool) {
+        self.hub_only_orchestration
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn is_hub_only_orchestration(&self) -> bool {
+        self.hub_only_orchestration.load(Ordering::Relaxed)
+    }
+
+    pub fn attach_groups(&self, groups: crate::groups::GroupManager) {
+        *self.groups.lock().expect("triad groups mutex poisoned") = Some(groups);
+    }
+
+    /// Attach the shared attention bus so non-timeout dropped Triad runs can
+    /// escalate to L2 notices (24h threshold) instead of failing silently.
+    pub fn attach_bus(&self, bus: crate::bus::AttentionBus) {
+        *self.bus.lock().expect("triad bus mutex poisoned") = Some(bus);
+    }
+
+    pub fn attach_decision_recorder(
+        &self,
+        recorder: Arc<dyn Fn(&str, &str, &str, &str) + Send + Sync>,
+    ) {
+        *self
+            .decision_recorder
+            .lock()
+            .expect("decision_recorder mutex poisoned") = Some(recorder);
+    }
+
+    pub fn register_pending_thread_root(
+        &self,
+        target_agent_id: &str,
+        group_id: &str,
+        user_seq: i64,
+    ) {
+        if let Ok(mut map) = self.pending_trigger_thread.lock() {
+            if map.len() > 64 {
+                map.clear();
+            }
+            map.insert(target_agent_id.to_owned(), (group_id.to_owned(), user_seq));
+        }
+    }
+
+    fn seed_run_thread_from_pending(&self, target_agent_id: &str, run_id: &str) {
+        let pending = self
+            .pending_trigger_thread
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(target_agent_id));
+        if let Some((gid, user_seq)) = pending {
+            if let Ok(mut roots) = self.thread_roots.lock() {
+                if roots.len() > 256 {
+                    roots.clear();
+                }
+                roots.insert((run_id.to_owned(), gid.clone()), user_seq);
+            }
+            if let Ok(mut last) = self.thread_last_seq.lock() {
+                if last.len() > 256 {
+                    last.clear();
+                }
+                last.insert((run_id.to_owned(), gid), user_seq);
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    fn thread_reply_context(&self, run_id: &str, group_id: &str) -> (Option<i64>, Option<i64>) {
+        let key = (run_id.to_owned(), group_id.to_owned());
+        let root = self
+            .thread_roots
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&key).copied());
+        let last = self
+            .thread_last_seq
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&key).copied());
+        (root, last)
+    }
+
+    #[allow(dead_code)]
+    fn record_posted_thread_seq(&self, run_id: &str, group_id: &str, posted_seq: i64) {
+        let key = (run_id.to_owned(), group_id.to_owned());
+        if let Ok(mut roots) = self.thread_roots.lock() {
+            if roots.len() > 256 {
+                roots.clear();
+            }
+            roots.entry(key.clone()).or_insert(posted_seq);
+        }
+        if let Ok(mut last) = self.thread_last_seq.lock() {
+            if last.len() > 256 {
+                last.clear();
+            }
+            last.insert(key, posted_seq);
+        }
+    }
+
+    #[allow(dead_code)]
+    fn attached_groups(&self) -> Option<crate::groups::GroupManager> {
+        self.groups
+            .lock()
+            .expect("triad groups mutex poisoned")
+            .clone()
+    }
+
+    fn set_triad_typing(&self, _target_agent_id: &str, _role: TriadRole, _active: bool) {}
+
+    fn clear_all_triad_typing(&self, _target_agent_id: &str) {}
+
+    async fn publish_triad_system_event(
+        &self,
+        _target_agent: &AgentConfig,
+        _kind: &str,
+        _body: String,
+        _meta: Value,
+    ) {
+        // Evolution state machine now runs directly per-agent (no group chat mirroring).
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn publish_triad_step_message(
+        &self,
+        _target_agent: &AgentConfig,
+        _run_id: &str,
+        _phase: &str,
+        _role: TriadRole,
+        _decision: &str,
+        _body: String,
+        _extra_meta: Value,
+        _suppress_toast: bool,
+    ) {
+        // Evolution state machine steps are persisted directly in `triad_steps` and rendered
+        // inside each agent's dedicated workbench Evolution panel.
     }
 
     /// Startup crash recovery: mark any interrupted `running` runs as `aborted_on_restart`
@@ -669,53 +1055,19 @@ impl TriadService {
         Ok(true)
     }
 
+    /// Record a run health outcome with failure classification (task #9).
+    /// `count_as_failure=true` failures are classified first:
+    /// - recoverable kinds (timeout / network / flake) only bump a **soft** counter
+    ///   (`recoverable_failures`) and **never** open the circuit breaker by themselves;
+    /// - unrecoverable kinds (protocol / storage / other) keep incrementing
+    ///   `consecutive_failures` and can trip the breaker as before.
     fn record_run_health(&self, agent_id: &str, failed: bool, reason: &str) {
         let now = Utc::now().to_rfc3339();
         let today = Utc::now().format("%Y-%m-%d").to_string();
+        // Recoverable failures (timeout / network / flake) never trip the breaker.
+        let failed = failed && classify_triad_failure(reason).counts_toward_circuit();
         let conn = self.db.lock().expect("triad sqlite mutex poisoned");
-        if !failed {
-            let _ = conn.execute(
-                "INSERT INTO triad_agent_guards (agent_id, budget_day, auto_runs_today, consecutive_failures, circuit_open, circuit_reason, updated_at)
-                 VALUES (?1, ?2, 0, 0, 0, '', ?3)
-                 ON CONFLICT(agent_id) DO UPDATE SET
-                   consecutive_failures = 0,
-                   circuit_open = 0,
-                   circuit_reason = '',
-                   updated_at = excluded.updated_at",
-                params![agent_id, today, now],
-            );
-            return;
-        }
-        let prev_fails: i64 = conn
-            .query_row(
-                "SELECT consecutive_failures FROM triad_agent_guards WHERE agent_id = ?1",
-                params![agent_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .unwrap_or(None)
-            .unwrap_or(0);
-        let next_fails = prev_fails + 1;
-        let open = if next_fails >= CIRCUIT_BREAKER_FAIL_LIMIT { 1 } else { 0 };
-        let open_reason = if open == 1 {
-            format!(
-                "连续 {} 轮失败已自动熔断（最近原因：{}）",
-                next_fails,
-                reason.chars().take(120).collect::<String>()
-            )
-        } else {
-            String::new()
-        };
-        let _ = conn.execute(
-            "INSERT INTO triad_agent_guards (agent_id, budget_day, auto_runs_today, consecutive_failures, circuit_open, circuit_reason, updated_at)
-             VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6)
-             ON CONFLICT(agent_id) DO UPDATE SET
-               consecutive_failures = excluded.consecutive_failures,
-               circuit_open = excluded.circuit_open,
-               circuit_reason = excluded.circuit_reason,
-               updated_at = excluded.updated_at",
-            params![agent_id, today, next_fails, open, open_reason, now],
-        );
+        apply_run_health(&conn, agent_id, &today, &now, failed, reason);
     }
 
     pub fn is_topic_in_cooldown(&self, agent_id: &str, topic_key: &str) -> Option<String> {
@@ -850,41 +1202,7 @@ impl TriadService {
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(params![agent_id, limit as i64], |r| {
-                let reasons_raw: String = r.get(5)?;
-                let snap_raw: String = r.get(22)?;
-                let rolled_back: i64 = r.get(23)?;
-                let status: String = r.get(7)?;
-                Ok(TriadRunRecord {
-                    id: r.get(0)?,
-                    agent_id: r.get(1)?,
-                    source_session_id: r.get(2)?,
-                    from_seq: r.get(3)?,
-                    to_seq: r.get(4)?,
-                    trigger_reasons: serde_json::from_str(&reasons_raw).unwrap_or_default(),
-                    phase: r.get(6)?,
-                    status: status.clone(),
-                    proposal_kind: r.get(8)?,
-                    proposal_title: r.get(9)?,
-                    topic_key: r.get(10)?,
-                    proposal_summary: r.get(11)?,
-                    base_head_sha: r.get(12)?,
-                    worktree_path: r.get(13)?,
-                    worktree_branch: r.get(14)?,
-                    test_command: r.get(15)?,
-                    test_exit_code: r.get(16)?,
-                    a_revisions: r.get(17)?,
-                    c_reworks: r.get(18)?,
-                    outcome_reason: r.get(19)?,
-                    promoted_target_kind: r.get(20)?,
-                    promoted_target_id: r.get(21)?,
-                    can_rollback: status == "promoted" && rolled_back == 0 && !snap_raw.trim().is_empty(),
-                    rolled_back: rolled_back != 0,
-                    created_at: r.get(24)?,
-                    updated_at: r.get(25)?,
-                    steps: Vec::new(),
-                })
-            })
+            .query_map(params![agent_id, limit as i64], map_triad_run_row)
             .map_err(|e| e.to_string())?;
         let mut runs = Vec::new();
         for row in rows {
@@ -894,6 +1212,82 @@ impl TriadService {
             run.steps = list_steps_with_conn(&conn, &run.id).unwrap_or_default();
         }
         Ok(runs)
+    }
+
+    pub fn list_recent_runs(
+        &self,
+        target_agent_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<TriadRunRecord>, String> {
+        if let Some(tid) = target_agent_id.map(str::trim).filter(|s| !s.is_empty()) {
+            return self.list_runs(tid, limit);
+        }
+        let conn = self.db.lock().expect("triad sqlite mutex poisoned");
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, agent_id, source_session_id, from_seq, to_seq, trigger_reasons_json,
+                        phase, status, proposal_kind, proposal_title, topic_key, proposal_summary,
+                        base_head_sha, worktree_path, worktree_branch, test_command, test_exit_code,
+                        a_revisions, c_reworks, outcome_reason, promoted_target_kind,
+                        promoted_target_id, rollback_snapshot_json, rolled_back, created_at, updated_at
+                 FROM triad_runs
+                 ORDER BY created_at DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![limit as i64], map_triad_run_row)
+            .map_err(|e| e.to_string())?;
+        let mut runs = Vec::new();
+        for row in rows {
+            runs.push(row.map_err(|e| e.to_string())?);
+        }
+        for run in &mut runs {
+            run.steps = list_steps_with_conn(&conn, &run.id).unwrap_or_default();
+        }
+        Ok(runs)
+    }
+
+    pub async fn global_overview(
+        &self,
+        target_agent_id: Option<&str>,
+    ) -> Result<TriadGlobalOverview, String> {
+        let clean_target = target_agent_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let all_agents = self.runtime.agents().list().unwrap_or_default();
+        let mut summaries = Vec::with_capacity(all_agents.len());
+        for a in all_agents {
+            let mut role_lessons = HashMap::new();
+            for role in [TriadRole::Reviewer, TriadRole::Guardian, TriadRole::Builder] {
+                role_lessons.insert(
+                    role.as_str().to_owned(),
+                    self.lessons.list(&a.id, role).unwrap_or_default(),
+                );
+            }
+            summaries.push(TriadAgentSummary {
+                agent_id: a.id.clone(),
+                agent_name: agent_display_name(&a),
+                is_hub: a.is_hub,
+                enabled: a.review_enabled,
+                reviewer_model: a.reviewer_model,
+                guardian_model: a.guardian_model,
+                builder_model: a.builder_model,
+                baton: self.baton_state(&a.id),
+                guard_status: self.guard_status(&a.id),
+                role_lessons,
+                max_lessons_per_role: lessons::MAX_ROLE_LESSONS,
+            });
+        }
+        let runs = self.list_recent_runs(clean_target.as_deref(), 20)?;
+        Ok(TriadGlobalOverview {
+            target_agent_id: clean_target,
+            device_branch: device_branch_name(&self.device_slug),
+            max_lessons_per_role: lessons::MAX_ROLE_LESSONS,
+            agents: summaries,
+            runs,
+        })
     }
 
     pub async fn overview(&self, agent_id: &str) -> Result<TriadOverview, String> {
@@ -942,8 +1336,13 @@ impl TriadService {
         assistant_reply: &str,
     ) -> TriadWakeDecision {
         if !agent.review_enabled
+            || self.is_hub_only_orchestration()
+            || astmora_core::domain::is_governance_agent_id(&agent.id)
             || is_triad_session_id(source_session_id)
+            || astmora_core::domain::is_hub_mind_session_id(source_session_id)
+            || source_session_id.starts_with("bg-gatekeeper-")
             || source_session_id.starts_with("compact-")
+            || source_session_id.starts_with("group-smgrp_")
             || self.runtime.is_draining()
             || self.runtime.is_shadow_mode()
         {
@@ -1067,7 +1466,10 @@ impl TriadService {
         let lock = self.agent_baton_lock(&agent_id);
         if lock.try_lock().is_err() {
             // Baton is already held — coalesce into pending_rechecks instead of running concurrently!
-            let mut pending = self.pending_rechecks.lock().expect("pending_rechecks poisoned");
+            let mut pending = self
+                .pending_rechecks
+                .lock()
+                .expect("pending_rechecks poisoned");
             let entry = pending
                 .entry(agent_id)
                 .or_insert_with(|| (source_session_id.clone(), Vec::new()));
@@ -1108,14 +1510,18 @@ impl TriadService {
             .await;
 
         let next = {
-            let mut pending = self.pending_rechecks.lock().expect("pending_rechecks poisoned");
+            let mut pending = self
+                .pending_rechecks
+                .lock()
+                .expect("pending_rechecks poisoned");
             pending.remove(agent_id)
         };
         if let Some((next_src, next_reasons)) = next {
             let svc = self.clone();
             let aid = agent_id.to_owned();
             tokio::spawn(async move {
-                svc.drain_pending_rechecks(aid, next_src, next_reasons).await;
+                svc.drain_pending_rechecks(aid, next_src, next_reasons)
+                    .await;
             });
         }
         result
@@ -1132,7 +1538,10 @@ impl TriadService {
                 .run_cycle_once(&agent_id, &source_session_id, reasons, None, true)
                 .await;
             let next = {
-                let mut pending = self.pending_rechecks.lock().expect("pending_rechecks poisoned");
+                let mut pending = self
+                    .pending_rechecks
+                    .lock()
+                    .expect("pending_rechecks poisoned");
                 pending.remove(&agent_id)
             };
             match next {
@@ -1161,6 +1570,9 @@ impl TriadService {
             .agents()
             .get(agent_id)
             .map_err(|e| e.to_string())?;
+        if astmora_core::domain::is_governance_agent_id(&agent.id) {
+            return Err("governance officers cannot be self-evolution targets".to_owned());
+        }
         if is_auto {
             if !agent.review_enabled {
                 return Err("triad self-optimization is paused for this agent".to_owned());
@@ -1175,6 +1587,7 @@ impl TriadService {
         let _baton_guard = baton_lock.lock().await;
 
         let run_id = format!("trun_{}", &Uuid::new_v4().simple().to_string()[..10]);
+        self.seed_run_thread_from_pending(&agent.id, &run_id);
         let from_seq = self
             .get_watermark(&agent.id, source_session_id)
             .unwrap_or(0);
@@ -1225,6 +1638,7 @@ impl TriadService {
             let mut active = self.active_runs.lock().expect("active_runs poisoned");
             active.remove(&agent.id);
         }
+        self.clear_all_triad_typing(&agent.id);
         if to_seq > from_seq {
             let _ = self.set_watermark(&agent.id, source_session_id, to_seq);
         }
@@ -1248,12 +1662,20 @@ impl TriadService {
         base_head_sha: &str,
         is_auto: bool,
     ) -> Result<TriadRunRecord, String> {
-        let digest =
-            format_untrusted_digest(source_session_id, from_seq, to_seq, rows, frictions);
+        let digest = format_untrusted_digest(source_session_id, from_seq, to_seq, rows, frictions);
         let reason_line = if trigger_reasons.is_empty() {
             "manual_trigger".to_owned()
         } else {
             trigger_reasons.join(", ")
+        };
+        // Task #9: dynamic per-step timeout budget — hub mind sessions and wide
+        // review windows get 2× the base wall-clock instead of a hard 240s.
+        let step_timeout_ctx = StepTimeoutContext {
+            source_session_id: source_session_id.to_owned(),
+            from_seq,
+            to_seq,
+            trigger_reasons: trigger_reasons.to_vec(),
+            is_manual: !is_auto,
         };
         let plugins_dir = self.runtime.capabilities().plugins_dir();
         let cwd_hint = format!(
@@ -1271,6 +1693,9 @@ impl TriadService {
         let mut step_seq: i64 = 0;
         let mut a_revisions: u32 = 0;
         let mut c_reworks: u32 = 0;
+        // Task #5: reviewer protocol-violation remediation flag — allows exactly
+        // one corrective retry when A exits without calling `triad_propose`.
+        let mut protocol_remediated: bool = false;
 
         // Initialize active run slot.
         {
@@ -1298,8 +1723,28 @@ impl TriadService {
             );
         }
 
+        let target_name = agent_display_name(agent);
+        self.publish_triad_system_event(
+            agent,
+            "triad.run_start",
+            format!(
+                "🚀 启动三方进化接力 · 目标：**{target_name}**（`{}`）· 触发：{reason_line} · `{run_id}`",
+                agent.id
+            ),
+            json!({
+                "run_id": run_id,
+                "target_agent_id": agent.id,
+                "target_agent_name": target_name,
+                "phase": "a_proposing",
+                "trigger_reasons": trigger_reasons,
+            }),
+        )
+        .await;
+
         // ==================== STAGE 1: A (审校) Propose ====================
-        let a_lessons = self.lessons.render_prompt_block(&agent.id, TriadRole::Reviewer);
+        let a_lessons = self
+            .lessons
+            .render_prompt_block(&agent.id, TriadRole::Reviewer);
         let recent_runs_hint = self.recent_runs_status_summary(&agent.id, run_id);
         let mut a_prompt = format!(
             "[审校 · A 阶段 1：复盘与提案 · run `{run_id}` · 来源 `{source_session_id}` seq {from_seq}..={to_seq}]\n\
@@ -1318,19 +1763,37 @@ impl TriadService {
             } else {
                 "a_reflect_revise"
             };
-            self.set_active_phase(&agent.id, run_id, phase, TriadRole::Reviewer, a_revisions > 0);
-            if let Err(err) = self
-                .run_role_turn(agent, TriadRole::Reviewer, a_prompt, is_auto)
-                .await
-            {
-                return self.finish_dropped(
-                    &agent.id,
-                    run_id,
-                    phase,
-                    &format!("reviewer failed/timed out (fail-closed): {err}"),
-                    true,
-                    None,
-                );
+            self.set_active_phase(
+                &agent.id,
+                run_id,
+                phase,
+                TriadRole::Reviewer,
+                a_revisions > 0,
+            );
+            self.set_triad_typing(&agent.id, TriadRole::Reviewer, true);
+            let a_res = self
+                .run_role_turn(
+                    agent,
+                    TriadRole::Reviewer,
+                    a_prompt.clone(),
+                    is_auto,
+                    step_timeout_ctx.clone(),
+                )
+                .await;
+            self.set_triad_typing(&agent.id, TriadRole::Reviewer, false);
+            if let Err(err) = a_res {
+                return self
+                    .finish_dropped_and_notify(
+                        agent,
+                        run_id,
+                        phase,
+                        TriadRole::Reviewer,
+                        &format!("reviewer failed/timed out (fail-closed): {err}"),
+                        true,
+                        None,
+                        None,
+                    )
+                    .await;
             }
 
             let (action, draft, lesson_updated, lesson_note) = {
@@ -1361,6 +1824,23 @@ impl TriadService {
                     );
                     self.record_run_health(&agent.id, false, "");
                     self.update_run_terminal(run_id, phase, "noop", &msg, "", "", "");
+                    let target_name = agent_display_name(agent);
+                    self.publish_triad_system_event(
+                        agent,
+                        "triad.noop",
+                        format!(
+                            "✓ 审校复盘 **{target_name}**（`{}`）无高杠杆变更：{msg}",
+                            agent.id
+                        ),
+                        json!({
+                            "run_id": run_id,
+                            "target_agent_id": agent.id,
+                            "target_agent_name": target_name,
+                            "phase": phase,
+                            "decision": "noop",
+                        }),
+                    )
+                    .await;
                     return self.get_run(run_id);
                 }
                 Some("drop") => {
@@ -1376,18 +1856,33 @@ impl TriadService {
                         lesson_updated,
                         &lesson_note,
                     );
-                    return self.finish_dropped(&agent.id, run_id, phase, &msg, false, None);
+                    return self
+                        .finish_dropped_and_notify(
+                            agent,
+                            run_id,
+                            phase,
+                            TriadRole::Reviewer,
+                            &msg,
+                            false,
+                            None,
+                            None,
+                        )
+                        .await;
                 }
                 Some("propose") => {
                     let Some(prop) = draft else {
-                        return self.finish_dropped(
-                            &agent.id,
-                            run_id,
-                            phase,
-                            "reviewer submitted empty proposal (fail-closed)",
-                            true,
-                            None,
-                        );
+                        return self
+                            .finish_dropped_and_notify(
+                                agent,
+                                run_id,
+                                phase,
+                                TriadRole::Reviewer,
+                                "reviewer submitted empty proposal (fail-closed)",
+                                true,
+                                None,
+                                None,
+                            )
+                            .await;
                     };
                     self.record_step(
                         run_id,
@@ -1401,9 +1896,30 @@ impl TriadService {
                         &lesson_note,
                     );
                     self.update_run_proposal(run_id, &prop, a_revisions as i64);
+                    self.publish_triad_step_message(
+                        agent,
+                        run_id,
+                        phase,
+                        TriadRole::Reviewer,
+                        "propose",
+                        format!(
+                            "提出进化提案「**{}**」（`{}`）→ 移交 **守门官 (B)**\n\n{}\n\n**依据**：{}",
+                            prop.title, prop.kind, prop.summary, prop.rationale
+                        ),
+                        json!({
+                            "proposal_kind": prop.kind,
+                            "proposal_title": prop.title,
+                            "lesson_updated": lesson_updated,
+                            "lesson_note": lesson_note,
+                        }),
+                        true,
+                    )
+                    .await;
 
                     // 0-Token hard pre-checks before spending Guardian (B) tokens!
-                    if let Some(pre_fault) = self.zero_token_proposal_precheck(&agent.id, repo_dir, &prop) {
+                    if let Some(pre_fault) =
+                        self.zero_token_proposal_precheck(&agent.id, repo_dir, &prop)
+                    {
                         step_seq += 1;
                         self.record_step(
                             run_id,
@@ -1417,6 +1933,24 @@ impl TriadService {
                             "",
                         );
                         if a_revisions < MAX_A_REVISIONS {
+                            self.publish_triad_step_message(
+                                agent,
+                                run_id,
+                                "zero_token_precheck",
+                                TriadRole::Guardian,
+                                "reject_to_a",
+                                format!(
+                                    "0-Token 预检拦截提案「**{}**」退回 **审校官 (A)** 修订：{pre_fault}",
+                                    prop.title
+                                ),
+                                json!({
+                                    "proposal_kind": prop.kind,
+                                    "proposal_title": prop.title,
+                                    "upstream_fault": pre_fault,
+                                }),
+                                true,
+                            )
+                            .await;
                             a_revisions += 1;
                             a_prompt = self.build_a_reflect_prompt(
                                 &agent.id,
@@ -1429,19 +1963,31 @@ impl TriadService {
                             );
                             continue;
                         }
-                        return self.finish_dropped(
-                            &agent.id,
-                            run_id,
-                            "zero_token_precheck",
-                            &pre_fault,
-                            false,
-                            Some((&prop.topic_key, &pre_fault)),
-                        );
+                        return self
+                            .finish_dropped_and_notify(
+                                agent,
+                                run_id,
+                                "zero_token_precheck",
+                                TriadRole::Guardian,
+                                &pre_fault,
+                                false,
+                                Some((&prop.topic_key, &pre_fault)),
+                                Some(&prop),
+                            )
+                            .await;
                     }
 
                     // ==================== STAGE 2: B (守门) Guard Gate ====================
-                    self.set_active_phase(&agent.id, run_id, "b_guarding", TriadRole::Guardian, false);
-                    let b_lessons = self.lessons.render_prompt_block(&agent.id, TriadRole::Guardian);
+                    self.set_active_phase(
+                        &agent.id,
+                        run_id,
+                        "b_guarding",
+                        TriadRole::Guardian,
+                        false,
+                    );
+                    let b_lessons = self
+                        .lessons
+                        .render_prompt_block(&agent.id, TriadRole::Guardian);
                     let b_prompt = format!(
                         "[守门 · B 阶段：默认否决审核与上游审校质检 · run `{run_id}`]\n\
                          {cwd_hint}\n\n\
@@ -1467,18 +2013,30 @@ impl TriadService {
                         prop.draft_content
                     );
 
-                    if let Err(err) = self
-                        .run_role_turn(agent, TriadRole::Guardian, b_prompt, is_auto)
-                        .await
-                    {
-                        return self.finish_dropped(
-                            &agent.id,
-                            run_id,
-                            "b_guarding",
-                            &format!("guardian failed/timed out (fail-closed): {err}"),
-                            true,
-                            Some((&prop.topic_key, "guardian timeout")),
-                        );
+                    self.set_triad_typing(&agent.id, TriadRole::Guardian, true);
+                    let b_res = self
+                        .run_role_turn(
+                            agent,
+                            TriadRole::Guardian,
+                            b_prompt,
+                            is_auto,
+                            step_timeout_ctx.clone(),
+                        )
+                        .await;
+                    self.set_triad_typing(&agent.id, TriadRole::Guardian, false);
+                    if let Err(err) = b_res {
+                        return self
+                            .finish_dropped_and_notify(
+                                agent,
+                                run_id,
+                                "b_guarding",
+                                TriadRole::Guardian,
+                                &format!("guardian failed/timed out (fail-closed): {err}"),
+                                true,
+                                Some((&prop.topic_key, "guardian timeout")),
+                                Some(&prop),
+                            )
+                            .await;
                     }
 
                     let guard_dec = {
@@ -1486,14 +2044,18 @@ impl TriadService {
                         map.get(&agent.id).and_then(|s| s.guard_decision.clone())
                     };
                     let Some(gd) = guard_dec else {
-                        return self.finish_dropped(
-                            &agent.id,
-                            run_id,
-                            "b_guarding",
-                            "guardian exited without casting triad_guard_vote (fail-closed)",
-                            true,
-                            Some((&prop.topic_key, "guardian missing vote")),
-                        );
+                        return self
+                            .finish_dropped_and_notify(
+                                agent,
+                                run_id,
+                                "b_guarding",
+                                TriadRole::Guardian,
+                                "guardian exited without casting triad_guard_vote (fail-closed)",
+                                true,
+                                Some((&prop.topic_key, "guardian missing vote")),
+                                Some(&prop),
+                            )
+                            .await;
                     };
 
                     step_seq += 1;
@@ -1510,11 +2072,46 @@ impl TriadService {
                     );
 
                     if gd.decision == "approve" {
+                        self.publish_triad_step_message(
+                            agent,
+                            run_id,
+                            "b_guarding",
+                            TriadRole::Guardian,
+                            "approve",
+                            format!(
+                                "放行提案「**{}**」→ 移交 **实作官 (C)**\n\n{}",
+                                prop.title, gd.reason
+                            ),
+                            json!({
+                                "proposal_kind": prop.kind,
+                                "proposal_title": prop.title,
+                            }),
+                            true,
+                        )
+                        .await;
                         break prop;
                     }
 
                     // B rejected A -> Upstream Backpropagation to A!
                     if a_revisions < MAX_A_REVISIONS {
+                        self.publish_triad_step_message(
+                            agent,
+                            run_id,
+                            "b_guarding",
+                            TriadRole::Guardian,
+                            "reject_to_a",
+                            format!(
+                                "驳回提案「**{}**」退回 **审校官 (A)** 自省修订：\n\n{}",
+                                prop.title, gd.reason
+                            ),
+                            json!({
+                                "proposal_kind": prop.kind,
+                                "proposal_title": prop.title,
+                                "upstream_fault": gd.upstream_fault,
+                            }),
+                            true,
+                        )
+                        .await;
                         a_revisions += 1;
                         a_prompt = self.build_a_reflect_prompt(
                             &agent.id,
@@ -1527,24 +2124,64 @@ impl TriadService {
                         );
                         continue;
                     }
-                    return self.finish_dropped(
-                        &agent.id,
-                        run_id,
-                        "b_guarding",
-                        &format!("guardian rejected after max revisions: {}", gd.reason),
-                        false,
-                        Some((&prop.topic_key, &gd.reason)),
-                    );
+                    return self
+                        .finish_dropped_and_notify(
+                            agent,
+                            run_id,
+                            "b_guarding",
+                            TriadRole::Guardian,
+                            &format!("guardian rejected after max revisions: {}", gd.reason),
+                            false,
+                            Some((&prop.topic_key, &gd.reason)),
+                            Some(&prop),
+                        )
+                        .await;
                 }
                 _ => {
-                    return self.finish_dropped(
-                        &agent.id,
-                        run_id,
-                        phase,
-                        "reviewer exited without calling triad_propose (fail-closed)",
-                        true,
-                        None,
-                    );
+                    // Task #5: reviewer exited without calling `triad_propose`.
+                    // Give exactly one protocol-remediation turn (explicit
+                    // corrective prompt) before fail-closed dropping the run.
+                    if a_revisions == 0 && !protocol_remediated {
+                        protocol_remediated = true;
+                        step_seq += 1;
+                        self.record_step(
+                            run_id,
+                            step_seq,
+                            phase,
+                            TriadRole::Reviewer,
+                            "protocol_remind",
+                            "reviewer exited without calling triad_propose; issuing one remediation reminder",
+                            "",
+                            false,
+                            "",
+                        );
+                        tracing::warn!(
+                            agent_id = &agent.id,
+                            run_id,
+                            "reviewer protocol violation (no triad_propose); retrying once with explicit reminder"
+                        );
+                        a_prompt = format!(
+                            "[协议提醒 · run `{run_id}` · 第 2 次机会]\n\
+                             你上一轮在未调用 `triad_propose` 工具的情况下直接结束了审校回合，这违反了三方状态机协议。\
+                             本轮必须以工具调用收尾：若确无高杠杆价值，调用 `triad_propose(action=\"noop\", summary=...)`；\
+                             若有提案，调用 `triad_propose(action=\"propose\", kind=..., ...)`。\
+                             不允许不调用任何工具就结束。\n\n\
+                             上一轮原始任务：\n{a_prompt}"
+                        );
+                        continue;
+                    }
+                    return self
+                        .finish_dropped_and_notify(
+                            agent,
+                            run_id,
+                            phase,
+                            TriadRole::Reviewer,
+                            "reviewer exited without calling triad_propose (fail-closed)",
+                            true,
+                            None,
+                            None,
+                        )
+                        .await;
                 }
             }
         };
@@ -1558,21 +2195,39 @@ impl TriadService {
             } else {
                 "c_reflect_rework"
             };
-            self.set_active_phase(&agent.id, run_id, c_phase, TriadRole::Builder, c_reworks > 0);
+            self.set_active_phase(
+                &agent.id,
+                run_id,
+                c_phase,
+                TriadRole::Builder,
+                c_reworks > 0,
+            );
 
-            if let Err(err) = self
-                .run_role_turn(agent, TriadRole::Builder, c_prompt, is_auto)
-                .await
-            {
+            self.set_triad_typing(&agent.id, TriadRole::Builder, true);
+            let c_res = self
+                .run_role_turn(
+                    agent,
+                    TriadRole::Builder,
+                    c_prompt,
+                    is_auto,
+                    step_timeout_ctx.clone(),
+                )
+                .await;
+            self.set_triad_typing(&agent.id, TriadRole::Builder, false);
+            if let Err(err) = c_res {
                 self.cleanup_active_worktree(&agent.id);
-                return self.finish_dropped(
-                    &agent.id,
-                    run_id,
-                    c_phase,
-                    &format!("builder failed/timed out (fail-closed): {err}"),
-                    true,
-                    Some((&proposal.topic_key, "builder timeout")),
-                );
+                return self
+                    .finish_dropped_and_notify(
+                        agent,
+                        run_id,
+                        c_phase,
+                        TriadRole::Builder,
+                        &format!("builder failed/timed out (fail-closed): {err}"),
+                        true,
+                        Some((&proposal.topic_key, "builder timeout")),
+                        Some(&proposal),
+                    )
+                    .await;
             }
 
             let (build_sub, build_rej, lesson_updated, lesson_note) = {
@@ -1601,10 +2256,38 @@ impl TriadService {
                     &lesson_note,
                 );
                 self.cleanup_active_worktree(&agent.id);
+                self.publish_triad_step_message(
+                    agent,
+                    run_id,
+                    c_phase,
+                    TriadRole::Builder,
+                    "reject_upstream_b",
+                    format!(
+                        "实测推翻提案「**{}**」并追责 **守门官 (B)**：\n\n```\n{}\n```",
+                        proposal.title, rej.evidence
+                    ),
+                    json!({
+                        "proposal_kind": proposal.kind,
+                        "proposal_title": proposal.title,
+                        "upstream_fault": rej.upstream_fault,
+                        "lesson_updated": lesson_updated,
+                        "lesson_note": lesson_note,
+                    }),
+                    true,
+                )
+                .await;
 
                 // Hand baton back to Guardian (B) for upstream self-reflection!
-                self.set_active_phase(&agent.id, run_id, "b_reflect_drop", TriadRole::Guardian, true);
-                let b_lessons = self.lessons.render_prompt_block(&agent.id, TriadRole::Guardian);
+                self.set_active_phase(
+                    &agent.id,
+                    run_id,
+                    "b_reflect_drop",
+                    TriadRole::Guardian,
+                    true,
+                );
+                let b_lessons = self
+                    .lessons
+                    .render_prompt_block(&agent.id, TriadRole::Guardian);
                 let b_reflect_prompt = format!(
                     "[守门 · B 上游反向自省 · run `{run_id}`]\n\
                      你此前放行的提案「{}」（`{}`）在下游**实作（C）**隔离验证时被实证推翻！\n\n\
@@ -1615,13 +2298,26 @@ impl TriadService {
                      请立刻反思你为何漏审了这个缺陷，并调用 `update_role_lesson`（≤5 条，满额时用 `replace` 或 `merge`）更新你的守门经验；完成后简短总结即可，本轮将标记为 `dropped`。",
                     proposal.title, proposal.kind, rej.upstream_fault, rej.evidence
                 );
+                self.set_triad_typing(&agent.id, TriadRole::Guardian, true);
                 let _ = self
-                    .run_role_turn(agent, TriadRole::Guardian, b_reflect_prompt, is_auto)
+                    .run_role_turn(
+                        agent,
+                        TriadRole::Guardian,
+                        b_reflect_prompt,
+                        is_auto,
+                        step_timeout_ctx.clone(),
+                    )
                     .await;
+                self.set_triad_typing(&agent.id, TriadRole::Guardian, false);
                 let (b_updated, b_note) = {
                     let map = self.active_runs.lock().expect("active_runs poisoned");
                     map.get(&agent.id)
-                        .map(|s| (s.lesson_updated_in_step, s.last_lesson_mutation.clone().unwrap_or_default()))
+                        .map(|s| {
+                            (
+                                s.lesson_updated_in_step,
+                                s.last_lesson_mutation.clone().unwrap_or_default(),
+                            )
+                        })
                         .unwrap_or((false, String::new()))
                 };
                 step_seq += 1;
@@ -1636,26 +2332,55 @@ impl TriadService {
                     b_updated,
                     &b_note,
                 );
-                return self.finish_dropped(
+                let res = self.finish_dropped(
                     &agent.id,
                     run_id,
                     "b_reflect_drop",
-                    &format!("builder empirically refuted proposal: {}", rej.upstream_fault),
+                    &format!(
+                        "builder empirically refuted proposal: {}",
+                        rej.upstream_fault
+                    ),
                     false,
                     Some((&proposal.topic_key, &rej.upstream_fault)),
                 );
+                self.publish_triad_step_message(
+                    agent,
+                    run_id,
+                    "b_reflect_drop",
+                    TriadRole::Guardian,
+                    "reflected",
+                    format!(
+                        "守门官 (B) 已完成上游追责自省，本轮结束（目标：**{}**）：{}",
+                        agent_display_name(agent),
+                        rej.upstream_fault
+                    ),
+                    json!({
+                        "proposal_kind": proposal.kind,
+                        "proposal_title": proposal.title,
+                        "upstream_fault": rej.upstream_fault,
+                        "lesson_updated": b_updated,
+                        "lesson_note": b_note,
+                    }),
+                    false,
+                )
+                .await;
+                return res;
             }
 
             let Some(sub) = build_sub else {
                 self.cleanup_active_worktree(&agent.id);
-                return self.finish_dropped(
-                    &agent.id,
-                    run_id,
-                    c_phase,
-                    "builder exited without build submission or upstream rejection (fail-closed)",
-                    true,
-                    Some((&proposal.topic_key, "builder missing submit")),
-                );
+                return self
+                    .finish_dropped_and_notify(
+                        agent,
+                        run_id,
+                        c_phase,
+                        TriadRole::Builder,
+                        "builder exited without build submission or upstream rejection (fail-closed)",
+                        true,
+                        Some((&proposal.topic_key, "builder missing submit")),
+                        Some(&proposal),
+                    )
+                    .await;
             };
 
             step_seq += 1;
@@ -1671,35 +2396,102 @@ impl TriadService {
                 &lesson_note,
             );
             self.update_run_build_meta(run_id, &sub, c_reworks as i64);
+            let sub_test_code = sub
+                .test_result
+                .as_ref()
+                .map(|t| t.exit_code)
+                .or_else(|| sub.plugin_verify.as_ref().map(|p| p.test_exit_code));
+            let sub_branch = sub
+                .worktree
+                .as_ref()
+                .map(|w| w.branch_name.clone())
+                .unwrap_or_default();
+            self.publish_triad_step_message(
+                agent,
+                run_id,
+                c_phase,
+                TriadRole::Builder,
+                "submitted",
+                format!(
+                    "完成隔离实作「**{}**」→ 移交 **审校官 (A)** 终审\n\n{}",
+                    proposal.title, sub.artifact_summary
+                ),
+                json!({
+                    "proposal_kind": proposal.kind,
+                    "proposal_title": proposal.title,
+                    "lesson_updated": lesson_updated,
+                    "lesson_note": lesson_note,
+                    "worktree_branch": sub_branch,
+                    "test_exit_code": sub_test_code,
+                }),
+                true,
+            )
+            .await;
 
             // 0-Token hard verification gate before Reviewer (A) wakes for final verify!
             if proposal.kind == "project_patch" {
                 let current_head = git_head_sha(repo_dir).unwrap_or_default();
-                if !base_head_sha.is_empty() && !current_head.is_empty() && current_head != base_head_sha {
+                if !base_head_sha.is_empty()
+                    && !current_head.is_empty()
+                    && current_head != base_head_sha
+                {
                     self.cleanup_active_worktree(&agent.id);
                     let msg = format!(
                         "main repo HEAD drifted during triad run ({base_head_sha} -> {current_head}); patch marked stale_superseded"
                     );
                     self.record_run_health(&agent.id, false, "");
-                    self.update_run_terminal(run_id, "a_verifying", "stale_superseded", &msg, "", "", "");
-                    return self.get_run(run_id);
-                }
-                if sub.test_result.as_ref().map(|t| t.exit_code == 0 && !t.timed_out) != Some(true) {
-                    self.cleanup_active_worktree(&agent.id);
-                    return self.finish_dropped(
-                        &agent.id,
+                    self.update_run_terminal(
                         run_id,
                         "a_verifying",
-                        "0-Token gate rejected patch: isolated test exit_code != 0",
-                        true,
-                        Some((&proposal.topic_key, "test exit_code != 0")),
+                        "stale_superseded",
+                        &msg,
+                        "",
+                        "",
+                        "",
                     );
+                    self.publish_triad_step_message(
+                        agent,
+                        run_id,
+                        "a_verifying",
+                        TriadRole::Reviewer,
+                        "stale_superseded",
+                        format!("主仓 HEAD 已漂移，本轮隔离补丁标记为 `stale_superseded`：{msg}"),
+                        json!({
+                            "proposal_kind": proposal.kind,
+                            "proposal_title": proposal.title,
+                        }),
+                        false,
+                    )
+                    .await;
+                    return self.get_run(run_id);
+                }
+                if sub
+                    .test_result
+                    .as_ref()
+                    .map(|t| t.exit_code == 0 && !t.timed_out)
+                    != Some(true)
+                {
+                    self.cleanup_active_worktree(&agent.id);
+                    return self
+                        .finish_dropped_and_notify(
+                            agent,
+                            run_id,
+                            "a_verifying",
+                            TriadRole::Builder,
+                            "0-Token gate rejected patch: isolated test exit_code != 0",
+                            true,
+                            Some((&proposal.topic_key, "test exit_code != 0")),
+                            Some(&proposal),
+                        )
+                        .await;
                 }
             }
 
             // ==================== STAGE 4: A (审校) Final Verify ====================
             self.set_active_phase(&agent.id, run_id, "a_verifying", TriadRole::Reviewer, false);
-            let a_lessons_v = self.lessons.render_prompt_block(&agent.id, TriadRole::Reviewer);
+            let a_lessons_v = self
+                .lessons
+                .render_prompt_block(&agent.id, TriadRole::Reviewer);
             let diff_block = sub
                 .worktree
                 .as_ref()
@@ -1774,19 +2566,31 @@ impl TriadService {
                 plugin_block
             );
 
-            if let Err(err) = self
-                .run_role_turn(agent, TriadRole::Reviewer, verify_prompt, is_auto)
-                .await
-            {
+            self.set_triad_typing(&agent.id, TriadRole::Reviewer, true);
+            let v_res = self
+                .run_role_turn(
+                    agent,
+                    TriadRole::Reviewer,
+                    verify_prompt,
+                    is_auto,
+                    step_timeout_ctx.clone(),
+                )
+                .await;
+            self.set_triad_typing(&agent.id, TriadRole::Reviewer, false);
+            if let Err(err) = v_res {
                 self.cleanup_active_worktree(&agent.id);
-                return self.finish_dropped(
-                    &agent.id,
-                    run_id,
-                    "a_verifying",
-                    &format!("reviewer verify failed/timed out (fail-closed): {err}"),
-                    true,
-                    Some((&proposal.topic_key, "verify timeout")),
-                );
+                return self
+                    .finish_dropped_and_notify(
+                        agent,
+                        run_id,
+                        "a_verifying",
+                        TriadRole::Reviewer,
+                        &format!("reviewer verify failed/timed out (fail-closed): {err}"),
+                        true,
+                        Some((&proposal.topic_key, "verify timeout")),
+                        Some(&proposal),
+                    )
+                    .await;
             }
 
             let verify_dec = {
@@ -1795,14 +2599,18 @@ impl TriadService {
             };
             let Some(vd) = verify_dec else {
                 self.cleanup_active_worktree(&agent.id);
-                return self.finish_dropped(
-                    &agent.id,
-                    run_id,
-                    "a_verifying",
-                    "reviewer exited without triad_verify_submit (fail-closed)",
-                    true,
-                    Some((&proposal.topic_key, "verify missing submit")),
-                );
+                return self
+                    .finish_dropped_and_notify(
+                        agent,
+                        run_id,
+                        "a_verifying",
+                        TriadRole::Reviewer,
+                        "reviewer exited without triad_verify_submit (fail-closed)",
+                        true,
+                        Some((&proposal.topic_key, "verify missing submit")),
+                        Some(&proposal),
+                    )
+                    .await;
             };
 
             step_seq += 1;
@@ -1821,8 +2629,25 @@ impl TriadService {
             match vd.decision.as_str() {
                 "promote" => break (sub, vd.reason),
                 "rework_c" if c_reworks < MAX_C_REWORKS => {
+                    self.publish_triad_step_message(
+                        agent,
+                        run_id,
+                        "a_verifying",
+                        TriadRole::Reviewer,
+                        "rework_c",
+                        format!("终审打回 **实作官 (C)** 自省返工：\n\n{}", vd.reason),
+                        json!({
+                            "proposal_kind": proposal.kind,
+                            "proposal_title": proposal.title,
+                            "upstream_fault": vd.upstream_fault,
+                        }),
+                        true,
+                    )
+                    .await;
                     c_reworks += 1;
-                    let c_lessons = self.lessons.render_prompt_block(&agent.id, TriadRole::Builder);
+                    let c_lessons = self
+                        .lessons
+                        .render_prompt_block(&agent.id, TriadRole::Builder);
                     c_prompt = format!(
                         "[实作 · C 上游反向自省与返工（第 {c_reworks}/{MAX_C_REWORKS} 次）· run `{run_id}`]\n\
                          {cwd_hint}\n\n\
@@ -1839,14 +2664,18 @@ impl TriadService {
                 }
                 _ => {
                     self.cleanup_active_worktree(&agent.id);
-                    return self.finish_dropped(
-                        &agent.id,
-                        run_id,
-                        "a_verifying",
-                        &format!("verify did not promote ({}): {}", vd.decision, vd.reason),
-                        false,
-                        Some((&proposal.topic_key, &vd.reason)),
-                    );
+                    return self
+                        .finish_dropped_and_notify(
+                            agent,
+                            run_id,
+                            "a_verifying",
+                            TriadRole::Reviewer,
+                            &format!("verify did not promote ({}): {}", vd.decision, vd.reason),
+                            false,
+                            Some((&proposal.topic_key, &vd.reason)),
+                            Some(&proposal),
+                        )
+                        .await;
                 }
             }
         };
@@ -1865,18 +2694,47 @@ impl TriadService {
                     &target_id,
                     &snap_json,
                 );
-                self.get_run(run_id)
+                let run_rec = self.get_run(run_id)?;
+                self.publish_triad_step_message(
+                    agent,
+                    run_id,
+                    "promoted",
+                    TriadRole::Reviewer,
+                    "promote",
+                    format!(
+                        "✅ 终审晋升「**{}**」（`{}` → `{}`）\n\n{}",
+                        proposal.title,
+                        run_rec.promoted_target_kind,
+                        run_rec.promoted_target_id,
+                        promote_reason
+                    ),
+                    json!({
+                        "proposal_kind": proposal.kind,
+                        "proposal_title": proposal.title,
+                        "promoted_target_kind": run_rec.promoted_target_kind,
+                        "promoted_target_id": run_rec.promoted_target_id,
+                        "worktree_branch": run_rec.worktree_branch,
+                        "test_exit_code": run_rec.test_exit_code,
+                        "can_rollback": run_rec.can_rollback,
+                    }),
+                    false,
+                )
+                .await;
+                Ok(run_rec)
             }
             Err(err) => {
                 self.cleanup_active_worktree(&agent.id);
-                self.finish_dropped(
-                    &agent.id,
+                self.finish_dropped_and_notify(
+                    agent,
                     run_id,
                     "promoted",
+                    TriadRole::Reviewer,
                     &format!("promotion write failed: {err}"),
                     true,
                     None,
+                    Some(&proposal),
                 )
+                .await
             }
         }
     }
@@ -1889,10 +2747,12 @@ impl TriadService {
         sub: &BuildSubmission,
     ) -> Result<(String, String, String), String> {
         let project = agent.owned_projects.first().cloned().or_else(|| {
-            agent
-                .workspace
-                .as_deref()
-                .and_then(|w| PathBuf::from(w).file_name().and_then(|s| s.to_str()).map(ToOwned::to_owned))
+            agent.workspace.as_deref().and_then(|w| {
+                PathBuf::from(w)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(ToOwned::to_owned)
+            })
         });
 
         match proposal.kind.as_str() {
@@ -1929,10 +2789,9 @@ impl TriadService {
                 ))
             }
             "plugin_evolve" => {
-                let staging = sub
-                    .plugin_staging
-                    .as_ref()
-                    .ok_or_else(|| "missing plugin_staging handle on plugin_evolve promote".to_owned())?;
+                let staging = sub.plugin_staging.as_ref().ok_or_else(|| {
+                    "missing plugin_staging handle on plugin_evolve promote".to_owned()
+                })?;
                 let plugins_dir = self.runtime.capabilities().plugins_dir();
                 let data_dir = self.runtime.agents().paths().data_dir();
                 let rel = publish_plugin_release(
@@ -2000,26 +2859,36 @@ impl TriadService {
                     "来源智能体：`{}`（异步三方自优化环 · run `{run_id}`）\n摘要：{}\n\n### 核验复现与证据\n{}",
                     agent.id, sub.artifact_summary, sub.staged_content
                 );
-                let issue = self
-                    .issues
-                    .create(NewWorkIssue {
-                        kind: "bug".to_owned(),
+                let default_handler =
+                    crate::http::issues::resolve_project_owner_agent(&self.runtime, "astmora");
+                let task = self
+                    .projects
+                    .create_task_global(CreateGlobalTaskInput {
+                        kind: "problem".to_owned(),
                         title,
-                        detail,
+                        description: detail,
                         project: "astmora".to_owned(),
                         source: "triad".to_owned(),
                         window_id: format!("{}:review", agent.id),
-                        handler: String::new(),
+                        handler: default_handler,
+                        ..Default::default()
                     })
-                    .map_err(|e| format!("create platform issue: {e}"))?;
+                    .map_err(|e| format!("create platform task: {e}"))?;
+                crate::http::issues::spawn_task_handoff_if_needed(
+                    &self.runtime,
+                    &self.workspace_root,
+                    &self.projects,
+                    &task,
+                    "triad",
+                );
                 let snap = RollbackSnapshot {
                     kind: "platform_issue".to_owned(),
-                    issue_id: Some(issue.id),
+                    issue_id: Some(task.seq),
                     ..empty_rollback_snapshot()
                 };
                 Ok((
                     "platform_issue".to_owned(),
-                    issue.id.to_string(),
+                    task.seq.to_string(),
                     serde_json::to_string(&snap).unwrap_or_default(),
                 ))
             }
@@ -2087,7 +2956,13 @@ impl TriadService {
                 "SELECT status, rolled_back, rollback_snapshot_json
                  FROM triad_runs WHERE id = ?1 AND agent_id = ?2",
                 params![run_id, agent_id],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
             )
             .optional()
             .map_err(|e| e.to_string())?
@@ -2132,7 +3007,10 @@ impl TriadService {
                     rollback_plugin_release(
                         pid,
                         &PathBuf::from(live),
-                        snap.plugin_backup_dir.as_deref().map(PathBuf::from).as_deref(),
+                        snap.plugin_backup_dir
+                            .as_deref()
+                            .map(PathBuf::from)
+                            .as_deref(),
                         &PathBuf::from(repo),
                         br,
                         sha,
@@ -2155,16 +3033,16 @@ impl TriadService {
             }
             "platform_issue" => {
                 if let Some(iid) = snap.issue_id {
-                    let _ = self.issues.revise(
-                        iid,
-                        ReviseWorkIssue {
-                            status: Some("closed".to_owned()),
+                    let _ = self.projects.update_task(
+                        &iid.to_string(),
+                        UpdateTaskInput {
+                            workflow_status: Some("done".to_owned()),
                             note: Some(format!("Rolled back by user from triad run {run_id}")),
                             actor: Some(format!("{agent_id}:triad_rollback")),
                             ..Default::default()
                         },
                     );
-                    format!("closed promoted platform issue #{iid}")
+                    format!("closed promoted platform task #{iid}")
                 } else {
                     "no issue_id in snapshot".to_owned()
                 }
@@ -2216,12 +3094,18 @@ impl TriadService {
             }
         }
         let plugins_dir = self.runtime.capabilities().plugins_dir();
-        let plugin_sub_dir = prop
-            .plugin_id
-            .as_deref()
-            .map(|pid| plugins_dir.join(pid));
-        let is_plugin_create = prop.kind == "plugin_evolve"
-            && prop.plugin_mode.as_deref() == Some("create");
+        let plugin_sub_dir = prop.plugin_id.as_deref().map(|pid| plugins_dir.join(pid));
+        let is_plugin_create =
+            prop.kind == "plugin_evolve" && prop.plugin_mode.as_deref() == Some("create");
+        // Task #21: `project_patch` executability precheck — every target path
+        // must be tracked in the baseline HEAD of a real git repo, otherwise
+        // Builder (C)'s isolated worktree would not contain it and the run dies
+        // as "builder empirically refuted proposal" after burning a whole turn.
+        if prop.kind == "project_patch" {
+            if let Some(pre) = worktree::project_patch_preconditions(repo_dir, &prop.target_paths) {
+                return Some(pre.fault_message());
+            }
+        }
         for rel in &prop.target_paths {
             let trimmed = rel.trim();
             if trimmed.is_empty() || is_plugin_create {
@@ -2260,7 +3144,9 @@ impl TriadService {
         required_changes: &str,
         revision: u32,
     ) -> String {
-        let a_lessons = self.lessons.render_prompt_block(agent_id, TriadRole::Reviewer);
+        let a_lessons = self
+            .lessons
+            .render_prompt_block(agent_id, TriadRole::Reviewer);
         format!(
             "[审校 · A 上游反向自省与修订（第 {revision}/{MAX_A_REVISIONS} 次）· run `{run_id}`]\n\
              你的提案「{}」（`{}`）被下游**守门（B）**驳回！\n\n\
@@ -2283,7 +3169,9 @@ impl TriadService {
         proposal: &ProposalDraft,
         cwd_hint: &str,
     ) -> String {
-        let c_lessons = self.lessons.render_prompt_block(agent_id, TriadRole::Builder);
+        let c_lessons = self
+            .lessons
+            .render_prompt_block(agent_id, TriadRole::Builder);
         let mode_instructions = match proposal.kind.as_str() {
             "plugin_evolve" => {
                 "1. 先调用 `triad_plugin_prepare(plugin_id=..., mode=\"improve\"|\"create\")` 在隔离暂存区准备插件目录（绝不直接修改线上 `_ai/plugins/`）；\n\
@@ -2329,12 +3217,13 @@ impl TriadService {
         role: TriadRole,
         prompt: String,
         is_auto: bool,
+        context: StepTimeoutContext,
     ) -> Result<TurnOutcome, String> {
-        let sid = role.session_id();
+        let sid = role.session_id().to_owned();
         let mut sess = self
             .runtime
             .sessions()
-            .load_or_create_triad(&agent.id, sid)
+            .load_or_create_triad(&agent.id, &sid)
             .await
             .map_err(|e| e.to_string())?;
         if sess.cwd.is_none() {
@@ -2353,33 +3242,43 @@ impl TriadService {
 
         let req = TurnRequest {
             agent_id: agent.id.clone(),
-            session_id: sid.to_owned(),
+            session_id: sid,
             message: prompt,
             images: Vec::new(),
-            model_override: agent.model_for_triad_session(sid).map(ToOwned::to_owned),
+            model_override: agent
+                .model_for_triad_session(role.session_id())
+                .map(ToOwned::to_owned),
         };
-        if is_auto {
-            tokio::time::timeout(
-                Duration::from_secs(STEP_TIMEOUT_SECS),
-                self.runtime.run_turn(req, None),
-            )
-            .await
-            .map_err(|_| format!("{} step timed out after {STEP_TIMEOUT_SECS}s", role.as_str()))?
-            .map_err(|e| e.to_string())
-        } else {
-            tokio::time::timeout(
-                Duration::from_secs(STEP_TIMEOUT_SECS * 2),
-                self.runtime.run_turn(req, None),
-            )
-            .await
-            .map_err(|_| {
-                format!(
-                    "{} step timed out after {}s",
-                    role.as_str(),
-                    STEP_TIMEOUT_SECS * 2
-                )
-            })?
-            .map_err(|e| e.to_string())
+        let budget = context.effective_timeout_secs(is_auto);
+        let execute = |req: TurnRequest| {
+            let fut = self.runtime.run_turn(req, None);
+            async move {
+                tokio::time::timeout(Duration::from_secs(budget), fut)
+                    .await
+                    .map_err(|_| format!("{} step timed out after {budget}s", role.as_str()))
+                    .and_then(|outcome| outcome.map_err(|e| e.to_string()))
+            }
+        };
+        let first = execute(req.clone()).await;
+        match first {
+            Ok(outcome) => Ok(outcome),
+            Err(err) => {
+                // Task #5: `request cancelled` / `turn cancelled` bubbles up as a
+                // transient turn-level race (session restart window, lock
+                // preemption). Retry exactly once — idempotent & bounded — so a
+                // cancellation no longer silently fail-closed-drops the whole run.
+                let kind = classify_triad_failure(&err);
+                if kind != TriadFailureKind::Recoverable {
+                    return Err(err);
+                }
+                tracing::warn!(
+                    agent = %agent.id,
+                    role = role.as_str(),
+                    err,
+                    "triad role turn hit a transient cancellation; retrying once"
+                );
+                execute(req).await
+            }
         }
     }
 
@@ -2446,6 +3345,44 @@ impl TriadService {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_dropped_and_notify(
+        &self,
+        agent: &AgentConfig,
+        run_id: &str,
+        phase: &str,
+        role: TriadRole,
+        reason: &str,
+        count_as_failure: bool,
+        cooldown: Option<(&str, &str)>,
+        proposal: Option<&ProposalDraft>,
+    ) -> Result<TriadRunRecord, String> {
+        let res = self.finish_dropped(&agent.id, run_id, phase, reason, count_as_failure, cooldown);
+        self.clear_all_triad_typing(&agent.id);
+        let extra = match proposal {
+            Some(p) => json!({
+                "proposal_kind": p.kind,
+                "proposal_title": p.title,
+            }),
+            None => json!({}),
+        };
+        let title_prefix = proposal
+            .map(|p| format!("「**{}**」", p.title))
+            .unwrap_or_else(|| format!("目标 **{}**（`{}`）", agent_display_name(agent), agent.id));
+        self.publish_triad_step_message(
+            agent,
+            run_id,
+            phase,
+            role,
+            "dropped",
+            format!("本轮状态机结束（{title_prefix}）：{reason}"),
+            extra,
+            false,
+        )
+        .await;
+        res
+    }
+
     fn finish_dropped(
         &self,
         agent_id: &str,
@@ -2455,12 +3392,172 @@ impl TriadService {
         count_as_failure: bool,
         cooldown: Option<(&str, &str)>,
     ) -> Result<TriadRunRecord, String> {
+        // classify first (raw reason), then annotate the persisted outcome_reason
+        // with the marker. Circuit accounting happens inside record_run_health.
+        let kind = classify_triad_failure(reason);
+        let raw_reason = reason.to_owned();
+        let reason = &mark_failure_reason(reason);
         if let Some((topic, why)) = cooldown {
             self.record_topic_cooldown(agent_id, topic, why);
         }
         self.record_run_health(agent_id, count_as_failure, reason);
+        if !count_as_failure && !kind.counts_toward_circuit() {
+            tracing::warn!(
+                agent_id,
+                kind = ?kind,
+                reason,
+                "triad run dropped with recoverable failure (not counted toward circuit breaker)"
+            );
+        }
+        // Non-timeout, non-network dropped runs escalate to an L2 notice once the
+        // 24h count crosses the threshold (task #5: stop silent fail-closed drops).
+        // Quota/billing drops (task #62) get their own dedicated escalation below.
+        if !matches!(
+            kind,
+            TriadFailureKind::Timeout
+                | TriadFailureKind::Network
+                | TriadFailureKind::PreconditionUnmet
+                | TriadFailureKind::QuotaBilling
+        ) {
+            if let Err(err) = self.escalate_non_timeout_drop(agent_id, run_id, kind, &raw_reason) {
+                tracing::warn!(agent_id, run_id, err, "triad drop escalation notice failed");
+            }
+        }
+        // Task #62: quota/billing exhaustion must never be silent — emit a
+        // dedicated L2 notice with switch-model guidance on the very first hit.
+        if kind == TriadFailureKind::QuotaBilling {
+            if let Err(err) =
+                self.escalate_quota_billing_drop(agent_id, run_id, &raw_reason)
+            {
+                tracing::warn!(
+                    agent_id,
+                    run_id,
+                    err,
+                    "quota/billing drop escalation notice failed"
+                );
+            }
+        }
         self.update_run_terminal(run_id, phase, "dropped", reason, "", "", "");
         self.get_run(run_id)
+    }
+
+    /// Count non-timeout/non-network dropped runs in the trailing 24h window and
+    /// publish an L2 escalation notice when the threshold is reached. Idempotent
+    /// per 24h window via notice deduplication.
+    fn escalate_non_timeout_drop(
+        &self,
+        agent_id: &str,
+        run_id: &str,
+        kind: TriadFailureKind,
+        raw_reason: &str,
+    ) -> Result<(), String> {
+        let bus = {
+            let guard = self.bus.lock().expect("triad bus mutex poisoned");
+            guard.clone()
+        };
+        let Some(bus) = bus else {
+            return Ok(());
+        };
+        let cutoff = (Utc::now() - chrono::Duration::hours(24)).to_rfc3339();
+        let dropped_in_window: i64 = {
+            let conn = self.db.lock().expect("triad sqlite mutex poisoned");
+            conn.query_row(
+                "SELECT COUNT(*) FROM triad_runs
+                 WHERE agent_id = ?1
+                   AND status = 'dropped'
+                   AND updated_at >= ?2
+                  AND (outcome_reason LIKE '%[failure:protocol]%'
+                       OR outcome_reason LIKE '%[failure:storage]%'
+                       OR outcome_reason LIKE '%[failure:quota_billing]%'
+                       OR outcome_reason LIKE '%[failure:recoverable]%'
+                       OR outcome_reason LIKE '%[failure:other]%')
+                   AND outcome_reason NOT LIKE '%[failure:precondition_unmet]%'",
+                params![agent_id, cutoff],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?
+        };
+        if dropped_in_window < NON_TIMEOUT_DROP_ALERT_THRESHOLD {
+            return Ok(());
+        }
+        let title = format!("Triad 非超时丢弃达到阈值（{agent_id}）");
+        let detail = format!(
+            "近 24h 内该智能体非超时/非网络类 dropped 运行已达 {dropped_in_window} 次（阈值 {NON_TIMEOUT_DROP_ALERT_THRESHOLD}）。\
+             最新：run `{run_id}` 归类 {kind:?}，原因：{raw_reason}。\
+             详见 /api/triad/overview 与守门看板，需人工核查协议违规或存储层竞态。"
+        );
+        let _ = bus.publish_notice(NewNotice {
+            level: ServiceNoticeLevel::Warning,
+            attention_level: AttentionLevel::L2,
+            category: "triad_drop_escalation".into(),
+            title,
+            detail,
+            agent_id: agent_id.to_owned(),
+            agent_name: agent_id.to_owned(),
+            session_id: format!("triad:{run_id}"),
+            // Raising the same title for the same agent within the 24h window
+            // dedupes (count/max escalation) instead of spamming new cards.
+            deduplicate: true,
+        });
+        Ok(())
+    }
+
+    /// Task #62: quota/billing-class dropped runs (MiniMax 2056 Token Plan cap,
+    /// insufficient_quota, ...) get their own L2 escalation with actionable
+    /// remediation guidance (switch role model to a backup / top up the plan).
+    /// The provider breaker deliberately stays closed for these (account-level
+    /// condition, not gateway health), so this notice is the primary alert.
+    fn escalate_quota_billing_drop(
+        &self,
+        agent_id: &str,
+        run_id: &str,
+        raw_reason: &str,
+    ) -> Result<(), String> {
+        let bus = {
+            let guard = self.bus.lock().expect("triad bus mutex poisoned");
+            guard.clone()
+        };
+        let Some(bus) = bus else {
+            return Ok(());
+        };
+        let cutoff = (Utc::now() - chrono::Duration::hours(24)).to_rfc3339();
+        let quota_drops: i64 = {
+            let conn = self.db.lock().expect("triad sqlite mutex poisoned");
+            conn.query_row(
+                "SELECT COUNT(*) FROM triad_runs
+                 WHERE agent_id = ?1
+                   AND status = 'dropped'
+                   AND updated_at >= ?2
+                   AND outcome_reason LIKE '%[failure:quota_billing]%'",
+                params![agent_id, cutoff],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?
+        };
+        if quota_drops < 1 {
+            return Ok(());
+        }
+        let title = format!("LLM 配额/计费类错误致 Triad 进化失败（{agent_id}）");
+        let detail = format!(
+            "近 24h 内该智能体已有 {quota_drops} 次 dropped 运行归因 [failure:quota_billing]。\
+             最新：run `{run_id}`，原因：{}。\
+             处置建议：该模型当前套餐用量已耗尽（如 MiniMax 2056 Token Plan 上限），重试无法恢复；\
+             请将该智能体 Triad 角色模型（reviewer/guardian/builder）切换到可用备用模型，或升级/充值套餐。\
+             注意：该类错误不计入 LLM 网关健康统计，网关本身可能正常。",
+            raw_reason.chars().take(300).collect::<String>()
+        );
+        let _ = bus.publish_notice(NewNotice {
+            level: ServiceNoticeLevel::Warning,
+            attention_level: AttentionLevel::L2,
+            category: "llm_quota_billing".into(),
+            title,
+            detail,
+            agent_id: agent_id.to_owned(),
+            agent_name: agent_id.to_owned(),
+            session_id: format!("triad:{run_id}"),
+            deduplicate: true,
+        });
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2475,7 +3572,8 @@ impl TriadService {
         base_head_sha: &str,
     ) -> Result<(), String> {
         let now = Utc::now().to_rfc3339();
-        let reasons_json = serde_json::to_string(trigger_reasons).unwrap_or_else(|_| "[]".to_owned());
+        let reasons_json =
+            serde_json::to_string(trigger_reasons).unwrap_or_else(|_| "[]".to_owned());
         let conn = self.db.lock().expect("triad sqlite mutex poisoned");
         conn.execute(
             "INSERT INTO triad_runs
@@ -2559,24 +3657,41 @@ impl TriadService {
         rollback_snapshot_json: &str,
     ) {
         let now = Utc::now().to_rfc3339();
-        let conn = self.db.lock().expect("triad sqlite mutex poisoned");
-        let _ = conn.execute(
-            "UPDATE triad_runs
-             SET phase = ?1, status = ?2, outcome_reason = ?3,
-                 promoted_target_kind = ?4, promoted_target_id = ?5,
-                 rollback_snapshot_json = ?6, updated_at = ?7
-             WHERE id = ?8",
-            params![
-                phase,
-                status,
-                outcome_reason,
-                target_kind,
-                target_id,
-                rollback_snapshot_json,
-                now,
-                run_id
-            ],
-        );
+        let target_agent_id: Option<String> = {
+            let conn = self.db.lock().expect("triad sqlite mutex poisoned");
+            let aid: Option<String> = conn
+                .query_row(
+                    "SELECT agent_id FROM triad_runs WHERE id = ?1",
+                    params![run_id],
+                    |r| r.get(0),
+                )
+                .ok();
+            let _ = conn.execute(
+                "UPDATE triad_runs
+                 SET phase = ?1, status = ?2, outcome_reason = ?3,
+                     promoted_target_kind = ?4, promoted_target_id = ?5,
+                     rollback_snapshot_json = ?6, updated_at = ?7
+                 WHERE id = ?8",
+                params![
+                    phase,
+                    status,
+                    outcome_reason,
+                    target_kind,
+                    target_id,
+                    rollback_snapshot_json,
+                    now,
+                    run_id
+                ],
+            );
+            aid
+        };
+        if let Some(aid) = target_agent_id {
+            let cb = self.decision_recorder.lock().ok().and_then(|g| g.clone());
+            if let Some(recorder) = cb {
+                let summary = format!("三方进化 ({aid}) [{status}]: {outcome_reason}");
+                recorder(&aid, run_id, status, &summary);
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2626,43 +3741,7 @@ impl TriadService {
                         promoted_target_id, rollback_snapshot_json, rolled_back, created_at, updated_at
                  FROM triad_runs WHERE id = ?1",
                 params![run_id],
-                |r| {
-                    let reasons_raw: String = r.get(5)?;
-                    let snap_raw: String = r.get(22)?;
-                    let rolled_back: i64 = r.get(23)?;
-                    let status: String = r.get(7)?;
-                    Ok(TriadRunRecord {
-                        id: r.get(0)?,
-                        agent_id: r.get(1)?,
-                        source_session_id: r.get(2)?,
-                        from_seq: r.get(3)?,
-                        to_seq: r.get(4)?,
-                        trigger_reasons: serde_json::from_str(&reasons_raw).unwrap_or_default(),
-                        phase: r.get(6)?,
-                        status: status.clone(),
-                        proposal_kind: r.get(8)?,
-                        proposal_title: r.get(9)?,
-                        topic_key: r.get(10)?,
-                        proposal_summary: r.get(11)?,
-                        base_head_sha: r.get(12)?,
-                        worktree_path: r.get(13)?,
-                        worktree_branch: r.get(14)?,
-                        test_command: r.get(15)?,
-                        test_exit_code: r.get(16)?,
-                        a_revisions: r.get(17)?,
-                        c_reworks: r.get(18)?,
-                        outcome_reason: r.get(19)?,
-                        promoted_target_kind: r.get(20)?,
-                        promoted_target_id: r.get(21)?,
-                        can_rollback: status == "promoted"
-                            && rolled_back == 0
-                            && !snap_raw.trim().is_empty(),
-                        rolled_back: rolled_back != 0,
-                        created_at: r.get(24)?,
-                        updated_at: r.get(25)?,
-                        steps: Vec::new(),
-                    })
-                },
+                map_triad_run_row,
             )
             .map_err(|e| e.to_string())?;
         run.steps = list_steps_with_conn(&conn, &run.id).unwrap_or_default();
@@ -2681,12 +3760,15 @@ impl RuntimeHook for TriadRuntimeHook {
     }
 
     async fn on_turn_complete(&self, agent: &AgentConfig, outcome: &TurnOutcome) {
-        if is_triad_session_id(&outcome.session_id) || outcome.session_id.starts_with("compact-") {
+        if is_triad_session_id(&outcome.session_id)
+            || outcome.session_id.starts_with("compact-")
+            || outcome.session_id.starts_with("group-smgrp_")
+        {
             return;
         }
-        let decision = self
-            .service
-            .evaluate_wake_gate(agent, &outcome.session_id, &outcome.content);
+        let decision =
+            self.service
+                .evaluate_wake_gate(agent, &outcome.session_id, &outcome.content);
         if !decision.should_wake {
             return;
         }
@@ -2730,6 +3812,46 @@ fn daily_auto_budget() -> i64 {
         .and_then(|v| v.trim().parse::<i64>().ok())
         .map(|n| n.clamp(1, 50))
         .unwrap_or(DEFAULT_DAILY_AUTO_BUDGET)
+}
+
+fn agent_display_name(agent: &AgentConfig) -> String {
+    agent.display_name().to_owned()
+}
+
+fn map_triad_run_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TriadRunRecord> {
+    let reasons_raw: String = r.get(5)?;
+    let snap_raw: String = r.get(22)?;
+    let rolled_back: i64 = r.get(23)?;
+    let status: String = r.get(7)?;
+    Ok(TriadRunRecord {
+        id: r.get(0)?,
+        agent_id: r.get(1)?,
+        source_session_id: r.get(2)?,
+        from_seq: r.get(3)?,
+        to_seq: r.get(4)?,
+        trigger_reasons: serde_json::from_str(&reasons_raw).unwrap_or_default(),
+        phase: r.get(6)?,
+        status: status.clone(),
+        proposal_kind: r.get(8)?,
+        proposal_title: r.get(9)?,
+        topic_key: r.get(10)?,
+        proposal_summary: r.get(11)?,
+        base_head_sha: r.get(12)?,
+        worktree_path: r.get(13)?,
+        worktree_branch: r.get(14)?,
+        test_command: r.get(15)?,
+        test_exit_code: r.get(16)?,
+        a_revisions: r.get(17)?,
+        c_reworks: r.get(18)?,
+        outcome_reason: r.get(19)?,
+        promoted_target_kind: r.get(20)?,
+        promoted_target_id: r.get(21)?,
+        can_rollback: status == "promoted" && rolled_back == 0 && !snap_raw.trim().is_empty(),
+        rolled_back: rolled_back != 0,
+        created_at: r.get(24)?,
+        updated_at: r.get(25)?,
+        steps: Vec::new(),
+    })
 }
 
 fn list_steps_with_conn(
@@ -2887,7 +4009,788 @@ fn scrub_secrets(raw: &str) -> String {
     astmora_core::domain::redact_secrets_in_text(raw, &[])
 }
 
+/// Persist one run-health outcome into `triad_agent_guards`.
+///
+/// Callers must pre-filter recoverable failures (timeout / network / flake) via
+/// `classify_triad_failure(reason).counts_toward_circuit()` — those never bump
+/// `consecutive_failures` and cannot trip the circuit breaker by themselves
+/// (task #9: three pure 240s reviewer timeouts on a healthy LLM must not open
+/// the breaker the same way an unrecoverable protocol/storage failure would).
+fn apply_run_health(
+    conn: &rusqlite::Connection,
+    agent_id: &str,
+    today: &str,
+    now: &str,
+    failed: bool,
+    reason: &str,
+) {
+    if !failed {
+        let _ = conn.execute(
+            "INSERT INTO triad_agent_guards (agent_id, budget_day, auto_runs_today, consecutive_failures, circuit_open, circuit_reason, updated_at)
+             VALUES (?1, ?2, 0, 0, 0, '', ?3)
+             ON CONFLICT(agent_id) DO UPDATE SET
+               consecutive_failures = 0,
+               circuit_open = 0,
+               circuit_reason = '',
+               updated_at = excluded.updated_at",
+            params![agent_id, today, now],
+        );
+        return;
+    }
+    let prev_fails: i64 = conn
+        .query_row(
+            "SELECT consecutive_failures FROM triad_agent_guards WHERE agent_id = ?1",
+            params![agent_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap_or(None)
+        .unwrap_or(0);
+    let next_fails = prev_fails + 1;
+    let open = if next_fails >= CIRCUIT_BREAKER_FAIL_LIMIT {
+        1
+    } else {
+        0
+    };
+    let open_reason = if open == 1 {
+        format!(
+            "连续 {} 轮失败已自动熔断（最近原因：{}）",
+            next_fails,
+            reason.chars().take(120).collect::<String>()
+        )
+    } else {
+        String::new()
+    };
+    let _ = conn.execute(
+        "INSERT INTO triad_agent_guards (agent_id, budget_day, auto_runs_today, consecutive_failures, circuit_open, circuit_reason, updated_at)
+         VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6)
+         ON CONFLICT(agent_id) DO UPDATE SET
+           consecutive_failures = excluded.consecutive_failures,
+           circuit_open = excluded.circuit_open,
+           circuit_reason = excluded.circuit_reason,
+           updated_at = excluded.updated_at",
+        params![agent_id, today, next_fails, open, open_reason, now],
+    );
+}
+
 #[allow(dead_code)]
 fn _keep_worktree_diff_stat_imported() {
     let _ = worktree_diff_stat;
+}
+
+#[cfg(test)]
+mod step_budget_tests {
+    use super::*;
+
+    fn ctx(source: &str, from: i64, to: i64, reasons: &[&str]) -> StepTimeoutContext {
+        StepTimeoutContext {
+            source_session_id: source.to_owned(),
+            from_seq: from,
+            to_seq: to,
+            trigger_reasons: reasons.iter().map(|s| s.to_string()).collect(),
+            is_manual: false,
+        }
+    }
+
+    #[test]
+    fn hub_mind_source_gets_double_budget() {
+        let c = ctx("bg-hub-mind-self_reflect-ab12cd34", 10, 40, &[]);
+        assert!(c.is_hub_mind_source());
+        assert_eq!(
+            c.effective_timeout_secs(true),
+            HEAVY_CONTEXT_STEP_TIMEOUT_SECS
+        );
+        assert_eq!(HEAVY_CONTEXT_STEP_TIMEOUT_SECS, STEP_TIMEOUT_SECS * 2);
+    }
+
+    #[test]
+    fn wide_review_window_gets_double_budget() {
+        let c = ctx("main", 0, 120, &[]);
+        assert!(c.is_heavy_context());
+        assert_eq!(c.effective_timeout_secs(true), STEP_TIMEOUT_SECS * 2);
+        // boundary: exactly below the span threshold stays on the base budget
+        let narrow = ctx("main", 0, HEAVY_CONTEXT_SEQ_SPAN - 1, &[]);
+        assert_eq!(narrow.effective_timeout_secs(true), STEP_TIMEOUT_SECS);
+    }
+
+    #[test]
+    fn heavy_turn_trigger_gets_double_budget() {
+        let c = ctx(
+            "main",
+            0,
+            5,
+            &["heavy_turn:tool_calls=23", "heavy_turn:duration_ms=108000"],
+        );
+        assert!(c.is_heavy_context());
+        assert_eq!(c.effective_timeout_secs(true), STEP_TIMEOUT_SECS * 2);
+    }
+
+    #[test]
+    fn ordinary_auto_cycle_keeps_base_budget() {
+        let c = ctx("main", 0, 30, &["user_correction"]);
+        assert!(!c.is_heavy_context());
+        assert_eq!(c.effective_timeout_secs(true), STEP_TIMEOUT_SECS);
+    }
+
+    #[test]
+    fn manual_cycle_gets_double_budget_regardless() {
+        let c = ctx("main", 0, 3, &[]);
+        assert_eq!(c.effective_timeout_secs(false), STEP_TIMEOUT_SECS * 2);
+    }
+}
+
+#[cfg(test)]
+mod failure_kind_tests {
+    use super::*;
+
+    #[test]
+    fn classifies_step_timeouts() {
+        assert_eq!(
+            classify_triad_failure("reviewer step timed out after 240s"),
+            TriadFailureKind::Timeout
+        );
+        assert_eq!(
+            classify_triad_failure(
+                "reviewer failed/timed out (fail-closed): guardian step timed out after 480s"
+            ),
+            TriadFailureKind::Timeout
+        );
+        // timeout detection wins over generic fail-closed wording
+        assert_ne!(
+            classify_triad_failure("guardian step timed out after 240s"),
+            TriadFailureKind::Protocol
+        );
+    }
+
+    #[test]
+    fn classifies_network_errors() {
+        for r in [
+            "No route to host (os error 113)",
+            "stream stalled while awaiting gateway response",
+            "error sending request for url (http://gw:8317/v1): connection refused",
+        ] {
+            assert_eq!(classify_triad_failure(r), TriadFailureKind::Network, "{r}");
+        }
+    }
+
+    #[test]
+    fn classifies_protocol_violations() {
+        assert_eq!(
+            classify_triad_failure("reviewer exited without calling triad_propose (fail-closed)"),
+            TriadFailureKind::Protocol
+        );
+        assert_eq!(
+            classify_triad_failure("reviewer submitted empty proposal (fail-closed)"),
+            TriadFailureKind::Protocol
+        );
+        assert_eq!(
+            classify_triad_failure(
+                "guardian exited without casting triad_guard_vote (fail-closed)"
+            ),
+            TriadFailureKind::Protocol
+        );
+    }
+
+    #[test]
+    fn classifies_storage_and_cancellation() {
+        assert_eq!(
+            classify_triad_failure("promotion write failed: sqlite locked"),
+            TriadFailureKind::Storage
+        );
+        assert_eq!(
+            classify_triad_failure("request cancelled"),
+            TriadFailureKind::Recoverable
+        );
+    }
+
+    #[test]
+    fn classifies_quota_billing_errors_across_wrappers() {
+        // Task #62 (2026-12-08 MiniMax 2056 incident): the exact production drop
+        // reason string — timeout wording + fail-closed prefix + storage-error
+        // wrapper around an HTTP 500 Token Plan cap body. Quota detection must
+        // win over ALL of those hijack prefixes (previously classified Timeout
+        // → never counted → silent 100% self-evolution failure).
+        let prod = r#"[failure:timeout] reviewer failed/timed out (fail-closed): storage error: upstream http 500: {"error":{"message":"已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。 (2056)","code":"server_error"}}"#;
+        assert_eq!(classify_triad_failure(prod), TriadFailureKind::QuotaBilling);
+
+        // Bare upstream body (no wrappers).
+        assert_eq!(
+            classify_triad_failure(
+                r#"upstream http 500: {"error":{"message":"已达到 Token Plan 用量上限 (2056)","code":"server_error"}}"#
+            ),
+            TriadFailureKind::QuotaBilling
+        );
+        // Anthropic/OpenAI-style quota wording.
+        assert_eq!(
+            classify_triad_failure(
+                "upstream http 400: You exceeded your current quota, please check your plan and billing details."
+            ),
+            TriadFailureKind::QuotaBilling
+        );
+        assert_eq!(
+            classify_triad_failure("upstream http 429: insufficient_quota"),
+            TriadFailureKind::QuotaBilling
+        );
+        // Marker-only string (persisted outcome_reason re-classification path).
+        assert_eq!(
+            classify_triad_failure("[failure:quota_billing] upstream http 500: 2056"),
+            TriadFailureKind::QuotaBilling
+        );
+
+        // Storage wording WITHOUT quota keywords stays Storage.
+        assert_eq!(
+            classify_triad_failure("storage error: sqlite locked"),
+            TriadFailureKind::Storage
+        );
+        // Timeout wording WITHOUT quota keywords stays Timeout.
+        assert_eq!(
+            classify_triad_failure("reviewer failed/timed out (fail-closed): reviewer step timed out after 240s"),
+            TriadFailureKind::Timeout
+        );
+    }
+
+    #[test]
+    fn quota_billing_counts_toward_circuit_and_marks_reason() {
+        assert!(
+            TriadFailureKind::QuotaBilling.counts_toward_circuit(),
+            "quota/billing exhaustion must trip the Triad breaker (task #62)"
+        );
+        let marked = mark_failure_reason(
+            r#"reviewer failed/timed out (fail-closed): upstream http 500: {"error":{"message":"已达到 Token Plan 用量上限 (2056)","code":"server_error"}}"#,
+        );
+        assert!(marked.starts_with("[failure:quota_billing]"), "{marked}");
+        assert_eq!(mark_failure_reason(&marked), marked, "idempotent re-marking");
+    }
+
+    #[test]
+    fn three_quota_billing_failures_trip_the_circuit_breaker() {
+        // The exact 2026-12-08 incident shape reproduced: three consecutive
+        // role-turn drops carrying the MiniMax 2056 body must open the Triad
+        // circuit breaker (previously they classified as Timeout and were
+        // silently exempted, leaving open_triad_circuits empty for hours).
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(TRIAD_SCHEMA_SQL).unwrap();
+        let now = Utc::now().to_rfc3339();
+        let today = Utc::now().format("%Y-%m-%d").to_string();
+        let prod = r#"storage error: upstream http 500: {"error":{"message":"已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。 (2056)","code":"server_error"}}"#;
+        for _ in 0..3 {
+            let reason = mark_failure_reason(&format!(
+                "reviewer failed/timed out (fail-closed): {prod}"
+            ));
+            let failed = classify_triad_failure(&reason).counts_toward_circuit();
+            apply_run_health(&conn, "agent-quota", &today, &now, failed, &reason);
+        }
+        let (fails, open, circuit_reason): (i64, i64, String) = conn
+            .query_row(
+                "SELECT consecutive_failures, circuit_open, circuit_reason FROM triad_agent_guards WHERE agent_id = 'agent-quota'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(fails, 3);
+        assert_eq!(open, 1, "three 2056 drops must open the breaker");
+        assert!(
+            circuit_reason.contains("[failure:quota_billing]"),
+            "circuit_reason must carry the quota/billing classification marker: {circuit_reason}"
+        );
+    }
+
+    #[test]
+    fn recoverable_kinds_do_not_count_toward_circuit() {
+        assert!(!TriadFailureKind::Timeout.counts_toward_circuit());
+        assert!(!TriadFailureKind::Network.counts_toward_circuit());
+        assert!(!TriadFailureKind::Recoverable.counts_toward_circuit());
+        assert!(TriadFailureKind::Protocol.counts_toward_circuit());
+        assert!(TriadFailureKind::Storage.counts_toward_circuit());
+        assert!(TriadFailureKind::Other.counts_toward_circuit());
+    }
+
+    #[test]
+    fn marks_reason_with_failure_kind() {
+        let marked = mark_failure_reason("reviewer step timed out after 240s");
+        assert!(marked.starts_with("[failure:timeout]"));
+        assert!(marked.contains("240s"));
+        // idempotent: re-marking does not double the marker
+        assert_eq!(mark_failure_reason(&marked), marked);
+        // empty reason stays empty
+        assert_eq!(mark_failure_reason(""), "");
+    }
+
+    #[test]
+    fn three_pure_reviewer_timeouts_do_not_trip_the_circuit_breaker() {
+        // Reproduces task #9: trun_da1963c0f3 / trun_36fe2e8aff / trun_6f6df8c8c2
+        // all dropped with "reviewer step timed out after 240s" while the LLM
+        // gateway was healthy (error_1h=0). These must NOT open the breaker.
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(TRIAD_SCHEMA_SQL).unwrap();
+        let now = Utc::now().to_rfc3339();
+        let today = Utc::now().format("%Y-%m-%d").to_string();
+        for reason in [
+            "[failure:timeout] reviewer failed/timed out (fail-closed): reviewer step timed out after 240s",
+            "[failure:timeout] reviewer failed/timed out (fail-closed): reviewer step timed out after 240s",
+            "[failure:timeout] reviewer failed/timed out (fail-closed): reviewer step timed out after 240s",
+        ] {
+            // simulate exactly what record_run_health does now
+            let failed = classify_triad_failure(reason).counts_toward_circuit();
+            apply_run_health(&conn, "hub-intelligence", &today, &now, failed, reason);
+        }
+        let (fails, open): (i64, i64) = conn
+            .query_row(
+                "SELECT consecutive_failures, circuit_open FROM triad_agent_guards WHERE agent_id = 'hub-intelligence'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(fails, 0, "recoverable timeouts must not count");
+        assert_eq!(open, 0, "three pure timeouts must NOT open the breaker");
+    }
+
+    #[test]
+    fn three_protocol_failures_still_trip_the_circuit_breaker() {
+        // Unrecoverable failures keep the legacy behavior.
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(TRIAD_SCHEMA_SQL).unwrap();
+        let now = Utc::now().to_rfc3339();
+        let today = Utc::now().format("%Y-%m-%d").to_string();
+        for reason in [
+            "[failure:protocol] reviewer exited without calling triad_propose (fail-closed)",
+            "[failure:protocol] guardian exited without casting triad_guard_vote (fail-closed)",
+            "[failure:storage] promotion write failed: sqlite locked",
+        ] {
+            let failed = classify_triad_failure(reason).counts_toward_circuit();
+            apply_run_health(&conn, "agent-x", &today, &now, failed, reason);
+        }
+        let (fails, open): (i64, i64) = conn
+            .query_row(
+                "SELECT consecutive_failures, circuit_open FROM triad_agent_guards WHERE agent_id = 'agent-x'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(fails, 3);
+        assert_eq!(open, 1, "unrecoverable failures still trip the breaker");
+    }
+
+    #[test]
+    fn non_timeout_drop_window_counts_exclude_timeout_and_network() {
+        // Task #5: the escalation SQL window must count only non-timeout /
+        // non-network dropped runs (protocol / storage / recoverable / other).
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(TRIAD_SCHEMA_SQL).unwrap();
+        let now = Utc::now();
+        let cutoff = (now - chrono::Duration::hours(24)).to_rfc3339();
+        let now_s = now.to_rfc3339();
+        let insert = |id: &str, reason: &str, updated_at: &str| {
+            conn.execute(
+                "INSERT INTO triad_runs
+                 (id, agent_id, source_session_id, from_seq, to_seq, trigger_reasons_json, phase, status, base_head_sha, created_at, updated_at, outcome_reason)
+                 VALUES (?1, 'agent-esc', 'sess', 0, 1, '[]', 'a_proposing', 'dropped', '', ?2, ?3, ?4)",
+                params![id, updated_at, updated_at, reason],
+            )
+            .unwrap();
+        };
+        // 3 non-timeout drops in window -> escalates (>= threshold 2)
+        insert(
+            "r1",
+            "[failure:protocol] reviewer exited without calling triad_propose (fail-closed)",
+            &now_s,
+        );
+        insert(
+            "r2",
+            "[failure:storage] storage error: request cancelled",
+            &now_s,
+        );
+        // timeout + network drops must be excluded from the escalation count
+        insert(
+            "r3",
+            "[failure:timeout] reviewer step timed out after 240s",
+            &now_s,
+        );
+        insert(
+            "r4",
+            "[failure:network] error sending request: connection refused",
+            &now_s,
+        );
+        // dropped before the 24h window must not count
+        let old = (now - chrono::Duration::hours(25)).to_rfc3339();
+        insert(
+            "r5",
+            "[failure:protocol] guardian exited without casting triad_guard_vote (fail-closed)",
+            &old,
+        );
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM triad_runs
+                 WHERE agent_id = 'agent-esc'
+                   AND status = 'dropped'
+                   AND updated_at >= ?1
+                   AND (outcome_reason LIKE '%[failure:protocol]%'
+                        OR outcome_reason LIKE '%[failure:storage]%'
+                        OR outcome_reason LIKE '%[failure:recoverable]%'
+                        OR outcome_reason LIKE '%[failure:other]%')",
+                params![cutoff],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 2, "only in-window non-timeout drops count");
+        assert!(
+            count >= NON_TIMEOUT_DROP_ALERT_THRESHOLD,
+            "two non-timeout drops reach the escalation threshold"
+        );
+    }
+
+    #[test]
+    fn cancelled_turn_errors_are_recoverable_for_one_retry() {
+        // Task #5: cancellation must classify as Recoverable so `run_role_turn`
+        // retries exactly once instead of fail-closed-dropping the run.
+        for r in [
+            "storage error: request cancelled",
+            "turn cancelled",
+            "request cancelled",
+        ] {
+            assert_eq!(
+                classify_triad_failure(r),
+                TriadFailureKind::Recoverable,
+                "{r}"
+            );
+        }
+        // genuine storage failures stay Storage (not retried as cancellations)
+        assert_eq!(
+            classify_triad_failure("storage error: sqlite locked"),
+            TriadFailureKind::Storage
+        );
+    }
+}
+
+#[cfg(test)]
+mod project_patch_precheck_tests {
+    use super::*;
+    use crate::triad::worktree::{project_patch_preconditions, ProjectPatchPrecondition};
+    use std::path::PathBuf;
+    use tempfile::TempDir;
+
+    /// Build a throwaway git repo with one tracked committed file and one
+    /// untracked working-tree-only file (the exact shape that burned two
+    /// builder turns in task #21).
+    fn fixture_repo() -> TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(dir.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "triad@test"]);
+        run(&["config", "user.name", "triad-test"]);
+        std::fs::write(dir.path().join("tracked_file.txt"), "baseline\n").unwrap();
+        // staged-but-uncommitted must ALSO fail (worktrees are created from HEAD)
+        std::fs::write(dir.path().join("staged_only.txt"), "staged\n").unwrap();
+        run(&["add", "tracked_file.txt"]);
+        run(&["commit", "-q", "-m", "base"]);
+        run(&["add", "staged_only.txt"]);
+        std::fs::write(dir.path().join("untracked_only.txt"), "wip\n").unwrap();
+        dir
+    }
+
+    #[test]
+    fn tracked_path_passes_precheck() {
+        let dir = fixture_repo();
+        let paths = vec!["tracked_file.txt".to_owned()];
+        assert_eq!(
+            project_patch_preconditions(&PathBuf::from(dir.path()), &paths),
+            None,
+            "HEAD-tracked path must be executable from baseline"
+        );
+    }
+
+    #[test]
+    fn untracked_only_path_is_rejected() {
+        let dir = fixture_repo();
+        let paths = vec!["untracked_only.txt".to_owned()];
+        let pre = project_patch_preconditions(&PathBuf::from(dir.path()), &paths);
+        assert_eq!(
+            pre,
+            Some(ProjectPatchPrecondition::UntrackedInHead {
+                rel_path: "untracked_only.txt".into()
+            }),
+            "disk-readable but untracked path must be rejected"
+        );
+        let msg = pre.unwrap().fault_message();
+        assert!(msg.contains("precondition_unmet"), "{msg}");
+        assert!(msg.contains("not tracked in the baseline HEAD"), "{msg}");
+    }
+
+    #[test]
+    fn staged_but_uncommitted_path_is_rejected() {
+        // Task #21 scope: worktrees are created from the HEAD commit, so a
+        // staged-but-uncommitted file is still invisible to Builder (C).
+        let dir = fixture_repo();
+        let paths = vec!["staged_only.txt".to_owned()];
+        assert_eq!(
+            project_patch_preconditions(&PathBuf::from(dir.path()), &paths),
+            Some(ProjectPatchPrecondition::UntrackedInHead {
+                rel_path: "staged_only.txt".into()
+            })
+        );
+    }
+
+    #[test]
+    fn missing_path_is_rejected() {
+        let dir = fixture_repo();
+        let paths = vec!["does_not_exist.py".to_owned()];
+        let pre = project_patch_preconditions(&PathBuf::from(dir.path()), &paths);
+        assert_eq!(
+            pre,
+            Some(ProjectPatchPrecondition::PathMissing {
+                rel_path: "does_not_exist.py".into()
+            })
+        );
+    }
+
+    #[test]
+    fn non_git_repo_is_rejected() {
+        let dir = tempfile::tempdir().unwrap(); // no git init
+        let paths = vec!["whatever.md".to_owned()];
+        let pre = project_patch_preconditions(&PathBuf::from(dir.path()), &paths);
+        assert!(matches!(
+            pre,
+            Some(ProjectPatchPrecondition::NotAGitRepo { .. })
+        ));
+        let msg = pre.unwrap().fault_message();
+        assert!(msg.contains("not inside a git repository"), "{msg}");
+        assert!(msg.contains("precondition_unmet"), "{msg}");
+    }
+
+    #[test]
+    fn any_untracked_target_fails_the_whole_proposal() {
+        let dir = fixture_repo();
+        let paths = vec![
+            "tracked_file.txt".to_owned(),
+            "untracked_only.txt".to_owned(),
+        ];
+        // replay of run 1 shape: mixed tracked + untracked-only paths
+        assert_eq!(
+            project_patch_preconditions(&PathBuf::from(dir.path()), &paths),
+            Some(ProjectPatchPrecondition::UntrackedInHead {
+                rel_path: "untracked_only.txt".into()
+            })
+        );
+    }
+
+    #[test]
+    fn replay_of_real_run1_uncommitted_only_paths() {
+        // Replay of trun_* (intelligence-hub, e2e-staleness-cargo-lock-build-script):
+        // target paths existed ONLY in the main working tree, none in HEAD.
+        let dir = fixture_repo();
+        let nested = dir.path().join("astmora-app/clients/app/e2e");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("server_proc.py"), b"def main(): pass\n").unwrap();
+        let paths = vec![
+            "astmora-app/clients/app/e2e/server_proc.py".to_owned(),
+            "test_server_proc_staleness.py".to_owned(),
+            "README.md".to_owned(),
+        ];
+        let pre = project_patch_preconditions(&PathBuf::from(dir.path()), &paths);
+        assert_eq!(
+            pre,
+            Some(ProjectPatchPrecondition::UntrackedInHead {
+                rel_path: "astmora-app/clients/app/e2e/server_proc.py".into()
+            }),
+            "first uncommitted-only path must be reported"
+        );
+    }
+
+    #[test]
+    fn replay_of_real_run2_non_git_workspace() {
+        // Replay of trun_* (nabe-analyst): neither projects/astmora nor the
+        // session cwd is a git repository — the whole chain cannot start.
+        let dir = tempfile::tempdir().unwrap();
+        let paths = vec!["projects/nabe/analysis.md".to_owned()];
+        let pre = project_patch_preconditions(&PathBuf::from(dir.path()), &paths);
+        assert!(matches!(
+            pre,
+            Some(ProjectPatchPrecondition::NotAGitRepo { .. })
+        ));
+    }
+
+    #[test]
+    fn precondition_unmet_classifies_and_never_trips_circuit() {
+        let kind = TriadFailureKind::PreconditionUnmet;
+        assert!(!kind.counts_toward_circuit());
+        assert_eq!(kind.as_marker(), "[failure:precondition_unmet]");
+        let fault = ProjectPatchPrecondition::UntrackedInHead {
+            rel_path: "x.py".into(),
+        }
+        .fault_message();
+        assert_eq!(classify_triad_failure(&fault), kind);
+        let marked = mark_failure_reason(&fault);
+        assert!(
+            marked.starts_with("[failure:precondition_unmet]"),
+            "{marked}"
+        );
+        assert_eq!(mark_failure_reason(&marked), marked, "idempotent marker");
+    }
+
+    #[test]
+    fn precondition_unmet_drops_do_not_count_in_non_timeout_alert_window() {
+        // Task #5 window must stay silent for precheck rejections (they are
+        // upstream-input problems, not protocol/storage incidents).
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(TRIAD_SCHEMA_SQL).unwrap();
+        let now = Utc::now().to_rfc3339();
+        let insert = |id: &str, reason: &str| {
+            conn.execute(
+                "INSERT INTO triad_runs
+                 (id, agent_id, source_session_id, from_seq, to_seq, trigger_reasons_json, phase, status, base_head_sha, created_at, updated_at, outcome_reason)
+                 VALUES (?1, 'agent-pc', 's', 0, 1, '[]', 'zero_token_precheck', 'dropped', '', ?2, ?2, ?3)",
+                params![id, now, reason],
+            )
+            .unwrap();
+        };
+        insert(
+            "p1",
+            "[failure:precondition_unmet] precheck executability failed: target path 'a.py' is not tracked in the baseline HEAD",
+        );
+        insert(
+            "p2",
+            "[failure:precondition_unmet] precheck executability failed: target directory is not inside a git repository",
+        );
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM triad_runs
+                 WHERE agent_id = 'agent-pc'
+                   AND status = 'dropped'
+                   AND updated_at >= ?1
+                   AND (outcome_reason LIKE '%[failure:protocol]%'
+                        OR outcome_reason LIKE '%[failure:storage]%'
+                        OR outcome_reason LIKE '%[failure:recoverable]%'
+                        OR outcome_reason LIKE '%[failure:other]%')",
+                params![(Utc::now() - chrono::Duration::hours(24)).to_rfc3339()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0, "precondition_unmet drops must not escalate");
+    }
+
+    #[tokio::test]
+    async fn evaluate_wake_gate_suppresses_when_hub_only_orchestration_is_enabled() {
+        use astmora_core::{
+            capability::CapabilityRegistry,
+            domain::{
+                open_shared_sqlite, AgentStore, ArchiveStore, DataPaths, HubTaskStore,
+                NewFrictionEvent, NewHistoryEntry, SessionKind, SessionStore, MAIN_SESSION_ID,
+            },
+            llm::{AcpRuntime, ApiLlmClient, LlmStore},
+            memory::MemoryStore,
+            runtime::CompactPolicy,
+        };
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let paths = DataPaths::from_data_dir(dir.path().join("data"));
+        let agents = AgentStore::new(paths.clone());
+        let mut specialist = agents.ensure_hub_bootstrapped().unwrap();
+        specialist.id = "specialist-triad".to_owned();
+        specialist.is_hub = false;
+        specialist.review_enabled = true;
+        agents.save(&specialist).unwrap();
+
+        let archive = ArchiveStore::open(paths.db_path()).unwrap();
+        archive
+            .append(&NewHistoryEntry {
+                agent_id: &specialist.id,
+                session_id: MAIN_SESSION_ID,
+                session_kind: SessionKind::Main,
+                role: astmora_core::llm::MessageRole::Assistant,
+                content: "encountered repeated failure",
+                thinking: None,
+                tool_calls: &[],
+                tool_call_id: None,
+                tool_name: None,
+                tool_path: None,
+                created_at: Utc::now(),
+            })
+            .unwrap();
+        archive
+            .record_friction_event(&NewFrictionEvent {
+                agent_id: specialist.id.clone(),
+                session_id: MAIN_SESSION_ID.to_owned(),
+                turn_span_id: "span_1".to_owned(),
+                kind: "tool_error".to_owned(),
+                severity: "warn".to_owned(),
+                count: 1,
+                detail: json!({ "summary": "test friction" }),
+            })
+            .unwrap();
+
+        // 用无 IO 的 Noop LLM 客户端替代 from_env 构造：ApiLlmClient::new 内部
+        // tokio::spawn 写调用日志，无法在 tokio::test 之外的当前线程运行时构造。
+        struct WakeGateNoopLlm;
+        #[async_trait]
+        impl astmora_core::llm::LlmClient for WakeGateNoopLlm {
+            async fn complete(
+                &self,
+                req: astmora_core::llm::CompletionRequest,
+                _events: Option<astmora_core::llm::EventSink>,
+                _cancel: Option<&mut tokio::sync::watch::Receiver<bool>>,
+            ) -> Result<astmora_core::llm::CompletionResponse, astmora_core::llm::LlmError> {
+                Ok(astmora_core::llm::CompletionResponse {
+                    id: "noop".into(),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    content: "done".into(),
+                    ..Default::default()
+                })
+            }
+        }
+        let rt = Runtime::with_custom_client(
+            Arc::new(WakeGateNoopLlm),
+            AcpRuntime::default(),
+            "mock",
+            agents,
+            SessionStore::new(paths.clone()),
+            archive,
+            MemoryStore::open(paths.clone()).unwrap(),
+            HubTaskStore::open(paths).unwrap(),
+            CapabilityRegistry::new(dir.path().join("caps")),
+            CompactPolicy::default(),
+            dir.path().join("ws"),
+        );
+
+        let shared_db = open_shared_sqlite(&dir.path().join("triad.db")).unwrap();
+        let embedder = crate::library::Embedder::from_env();
+        let mind_store =
+            crate::library::LibraryStore::open(&dir.path().join("library.db"), embedder).unwrap();
+        let exp = ExperienceService::new(mind_store, dir.path(), dir.path().join("ws")).unwrap();
+        let store = ProjectStore::from_shared(shared_db.clone(), None).unwrap();
+        let triad = TriadService::open(
+            shared_db,
+            rt,
+            exp,
+            store,
+            dir.path().join("ws"),
+            "dev".to_owned(),
+        )
+        .unwrap();
+
+        let enabled_decision = triad.evaluate_wake_gate(&specialist, MAIN_SESSION_ID, "reply");
+        assert!(
+            enabled_decision.should_wake,
+            "fresh friction must trigger wake gate when hub_only_orchestration is off"
+        );
+
+        triad.set_hub_only_orchestration(true);
+        let suppressed_decision = triad.evaluate_wake_gate(&specialist, MAIN_SESSION_ID, "reply");
+        assert!(
+            !suppressed_decision.should_wake,
+            "hub_only_orchestration must globally suppress automatic Triad wakeups"
+        );
+    }
 }

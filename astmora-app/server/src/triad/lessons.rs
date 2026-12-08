@@ -63,12 +63,32 @@ impl TriadRole {
         }
     }
 
+    pub fn agent_id(self) -> &'static str {
+        match self {
+            Self::Reviewer => astmora_core::domain::AUDIT_OFFICER_ID,
+            Self::Guardian => astmora_core::domain::GATE_OFFICER_ID,
+            Self::Builder => astmora_core::domain::BUILD_OFFICER_ID,
+        }
+    }
+
     pub fn session_id(self) -> &'static str {
         match self {
             Self::Reviewer => astmora_core::domain::REVIEW_SESSION_ID,
             Self::Guardian => astmora_core::domain::GUARDIAN_SESSION_ID,
             Self::Builder => astmora_core::domain::BUILDER_SESSION_ID,
         }
+    }
+
+    pub fn from_agent_and_session(agent_id: &str, session_id: &str) -> Option<Self> {
+        if let Some(canon) = astmora_core::domain::canonical_governance_agent_id(agent_id) {
+            return match canon {
+                astmora_core::domain::AUDIT_OFFICER_ID => Some(Self::Reviewer),
+                astmora_core::domain::GATE_OFFICER_ID => Some(Self::Guardian),
+                astmora_core::domain::BUILD_OFFICER_ID => Some(Self::Builder),
+                _ => None,
+            };
+        }
+        Self::from_session_id(session_id)
     }
 
     pub fn from_session_id(session_id: &str) -> Option<Self> {
@@ -262,7 +282,8 @@ impl RoleLessonStore {
                         return Err("update_role_lesson(add) requires non-empty `text`".to_owned());
                     }
                     if current.len() >= MAX_ROLE_LESSONS {
-                        let existing_ids: Vec<&str> = current.iter().map(|l| l.id.as_str()).collect();
+                        let existing_ids: Vec<&str> =
+                            current.iter().map(|l| l.id.as_str()).collect();
                         return Err(format!(
                             "role lesson cap reached ({}/{} for {}): adding a 6th rule is forbidden to prevent prompt bloat. Use op='replace' or op='merge' against an existing rule_id ({:?}) instead.",
                             current.len(),
@@ -273,41 +294,64 @@ impl RoleLessonStore {
                     }
                 }
                 "replace" => {
-                    let target = rule_id.map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
-                        "update_role_lesson(replace) requires `rule_id`".to_owned()
-                    })?;
+                    let target = rule_id
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            "update_role_lesson(replace) requires `rule_id`".to_owned()
+                        })?;
                     if clean_text.is_empty() {
-                        return Err("update_role_lesson(replace) requires non-empty `text`".to_owned());
+                        return Err(
+                            "update_role_lesson(replace) requires non-empty `text`".to_owned()
+                        );
                     }
                     if !current.iter().any(|l| l.id == target) {
-                        return Err(format!("rule_id '{target}' not found for role '{}'", role.as_str()));
+                        return Err(format!(
+                            "rule_id '{target}' not found for role '{}'",
+                            role.as_str()
+                        ));
                     }
                 }
                 "merge" => {
-                    let target = rule_id.map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
-                        "update_role_lesson(merge) requires `rule_id`".to_owned()
-                    })?;
+                    let target = rule_id
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| "update_role_lesson(merge) requires `rule_id`".to_owned())?;
                     if clean_text.is_empty() {
-                        return Err("update_role_lesson(merge) requires non-empty `text`".to_owned());
+                        return Err(
+                            "update_role_lesson(merge) requires non-empty `text`".to_owned()
+                        );
                     }
                     if !current.iter().any(|l| l.id == target) {
-                        return Err(format!("rule_id '{target}' not found for role '{}'", role.as_str()));
+                        return Err(format!(
+                            "rule_id '{target}' not found for role '{}'",
+                            role.as_str()
+                        ));
                     }
                     if let Some(other) = merge_with_id.map(str::trim).filter(|s| !s.is_empty()) {
                         if other == target {
                             return Err("merge_with_id must differ from rule_id".to_owned());
                         }
                         if !current.iter().any(|l| l.id == other) {
-                            return Err(format!("merge_with_id '{other}' not found for role '{}'", role.as_str()));
+                            return Err(format!(
+                                "merge_with_id '{other}' not found for role '{}'",
+                                role.as_str()
+                            ));
                         }
                     }
                 }
                 "delete" => {
-                    let target = rule_id.map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
-                        "update_role_lesson(delete) requires `rule_id`".to_owned()
-                    })?;
+                    let target = rule_id
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            "update_role_lesson(delete) requires `rule_id`".to_owned()
+                        })?;
                     if !current.iter().any(|l| l.id == target) {
-                        return Err(format!("rule_id '{target}' not found for role '{}'", role.as_str()));
+                        return Err(format!(
+                            "rule_id '{target}' not found for role '{}'",
+                            role.as_str()
+                        ));
                     }
                 }
                 other => {
@@ -462,28 +506,27 @@ impl RoleLessonStore {
     ) -> Result<Vec<RoleLesson>, String> {
         let restored = {
             let conn = self.db.lock().expect("triad lessons sqlite mutex poisoned");
-            let row: Option<(String, String)> = if let Some(sid) =
-                snapshot_id.map(str::trim).filter(|s| !s.is_empty())
-            {
-                conn.query_row(
-                    "SELECT id, lessons_json FROM triad_lesson_snapshots
+            let row: Option<(String, String)> =
+                if let Some(sid) = snapshot_id.map(str::trim).filter(|s| !s.is_empty()) {
+                    conn.query_row(
+                        "SELECT id, lessons_json FROM triad_lesson_snapshots
                      WHERE id = ?1 AND agent_id = ?2 AND role = ?3",
-                    params![sid, agent_id, role.as_str()],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()
-                .map_err(|e| e.to_string())?
-            } else {
-                conn.query_row(
-                    "SELECT id, lessons_json FROM triad_lesson_snapshots
+                        params![sid, agent_id, role.as_str()],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?
+                } else {
+                    conn.query_row(
+                        "SELECT id, lessons_json FROM triad_lesson_snapshots
                      WHERE agent_id = ?1 AND role = ?2
                      ORDER BY created_at DESC LIMIT 1",
-                    params![agent_id, role.as_str()],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()
-                .map_err(|e| e.to_string())?
-            };
+                        params![agent_id, role.as_str()],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?
+                };
 
             let (chosen_id, raw_json) = row.ok_or_else(|| {
                 format!(

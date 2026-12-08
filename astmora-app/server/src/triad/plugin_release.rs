@@ -168,7 +168,8 @@ pub fn write_plugin_staging_file(
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("create parent dir: {e}"))?;
     }
-    std::fs::write(&target, content).map_err(|e| format!("write staging file '{rel_path}': {e}"))?;
+    std::fs::write(&target, content)
+        .map_err(|e| format!("write staging file '{rel_path}': {e}"))?;
     Ok(format!("wrote {} ({} bytes)", rel_path, content.len()))
 }
 
@@ -221,8 +222,8 @@ pub async fn verify_plugin_staging(
     if !manifest_path.is_file() {
         return Err("staging plugin is missing required `PLUGIN.yaml`".to_owned());
     }
-    let raw_yaml = std::fs::read_to_string(&manifest_path)
-        .map_err(|e| format!("read PLUGIN.yaml: {e}"))?;
+    let raw_yaml =
+        std::fs::read_to_string(&manifest_path).map_err(|e| format!("read PLUGIN.yaml: {e}"))?;
     let parsed: serde_yaml_ng::Value = serde_yaml_ng::from_str(&raw_yaml)
         .map_err(|e| format!("invalid PLUGIN.yaml syntax: {e}"))?;
     let yaml_id = parsed
@@ -245,8 +246,7 @@ pub async fn verify_plugin_staging(
     let _ = parse_semver(&version)?;
 
     // 2. Zero-Trust static security scan (native Astmora scanner)
-    let scan = static_scan_pack(&stage_dir)
-        .map_err(|e| format!("static_scan_pack failed: {e}"))?;
+    let scan = static_scan_pack(&stage_dir).map_err(|e| format!("static_scan_pack failed: {e}"))?;
     let scan_passed = !scan.blocked;
     let scan_findings: Vec<String> = scan
         .findings
@@ -322,8 +322,8 @@ pub async fn verify_plugin_staging(
     // Clean any __pycache__ created during py_compile / unittest before hashing!
     strip_pycache(&stage_dir);
 
-    let tree_sha256 = compute_tree_sha256(&stage_dir)
-        .map_err(|e| format!("compute_tree_sha256 failed: {e}"))?;
+    let tree_sha256 =
+        compute_tree_sha256(&stage_dir).map_err(|e| format!("compute_tree_sha256 failed: {e}"))?;
     let diff_summary = compute_dir_diff_summary(&live_dir, &stage_dir);
     let all_passed = scan_passed && py_compile_ok && test_exit_code == 0;
 
@@ -361,7 +361,10 @@ pub fn publish_plugin_release(
 ) -> Result<PluginReleaseRecord, String> {
     let stage_dir = PathBuf::from(&handle.staging_dir);
     if !stage_dir.is_dir() {
-        return Err(format!("plugin staging dir missing: {}", stage_dir.display()));
+        return Err(format!(
+            "plugin staging dir missing: {}",
+            stage_dir.display()
+        ));
     }
 
     // Re-verify static security scan right before publish (defense in depth).
@@ -486,7 +489,11 @@ pub fn publish_plugin_release(
         None
     };
 
-    let tmp_live = plugins_dir.join(format!(".{}.triad-tmp-{}", handle.plugin_id, sanitize_slug(run_id)));
+    let tmp_live = plugins_dir.join(format!(
+        ".{}.triad-tmp-{}",
+        handle.plugin_id,
+        sanitize_slug(run_id)
+    ));
     if tmp_live.exists() {
         let _ = std::fs::remove_dir_all(&tmp_live);
     }
@@ -549,7 +556,11 @@ pub fn rollback_plugin_release(
             .expect("plugin release repo mutex poisoned");
         if run_git(release_repo_dir, &["checkout", branch]).is_ok() {
             if run_git(release_repo_dir, &["revert", "--no-edit", commit_sha]).is_ok() {
-                git_note = format!(" and reverted {} on branch {}", &commit_sha[..commit_sha.len().min(8)], branch);
+                git_note = format!(
+                    " and reverted {} on branch {}",
+                    &commit_sha[..commit_sha.len().min(8)],
+                    branch
+                );
             }
         }
     }
@@ -586,14 +597,17 @@ fn ensure_release_repo_initialized(repo_dir: &Path) -> Result<(), String> {
     if repo_dir.join(".git").exists() {
         return Ok(());
     }
-    std::fs::create_dir_all(repo_dir).map_err(|e| format!("create plugin release repo dir: {e}"))?;
+    std::fs::create_dir_all(repo_dir)
+        .map_err(|e| format!("create plugin release repo dir: {e}"))?;
     run_git(repo_dir, &["init", "-b", "main"])?;
-    run_git(repo_dir, &["config", "user.name", "Astmora Triad Release Bot"])?;
+    run_git(
+        repo_dir,
+        &["config", "user.name", "Astmora Triad Release Bot"],
+    )?;
     run_git(repo_dir, &["config", "user.email", "triad@astmora.local"])?;
     let init_registry = json!({
         "schema_version": 2,
         "plugins": {},
-        "sops": {},
         "blueprints": {}
     });
     std::fs::write(
@@ -603,14 +617,26 @@ fn ensure_release_repo_initialized(repo_dir: &Path) -> Result<(), String> {
     .map_err(|e| format!("write initial registry.json: {e}"))?;
     std::fs::create_dir_all(repo_dir.join("plugins")).ok();
     run_git(repo_dir, &["add", "registry.json"])?;
-    run_git(repo_dir, &["commit", "-m", "chore: initialize multi-branch plugin release registry"])?;
+    run_git(
+        repo_dir,
+        &[
+            "commit",
+            "-m",
+            "chore: initialize multi-branch plugin release registry",
+        ],
+    )?;
     Ok(())
 }
 
 fn checkout_or_create_device_branch(repo_dir: &Path, branch: &str) -> Result<(), String> {
     let exists = Command::new("git")
         .current_dir(repo_dir)
-        .args(["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")])
+        .args([
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}"),
+        ])
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
@@ -657,7 +683,6 @@ fn update_registry_json(
     }
     let root = reg.as_object_mut().unwrap();
     root.insert("schema_version".to_owned(), json!(2));
-    root.entry("sops").or_insert_with(|| json!({}));
     root.entry("blueprints").or_insert_with(|| json!({}));
 
     let manifest_val: serde_yaml_ng::Value = std::fs::read_to_string(manifest_path)
@@ -757,7 +782,9 @@ async fn run_plugin_test_cmd(
     args: &[String],
 ) -> Result<(String, i32, String, String), String> {
     let prog = program.trim();
-    const ALLOWED: &[&str] = &["pytest", "python", "python3", "cargo", "npm", "pnpm", "node", "go"];
+    const ALLOWED: &[&str] = &[
+        "pytest", "python", "python3", "cargo", "npm", "pnpm", "node", "go",
+    ];
     let base = Path::new(prog)
         .file_name()
         .and_then(|s| s.to_str())
@@ -927,13 +954,15 @@ fn resolve_confined_staging_target(
     } else if allow_create {
         Ok(target)
     } else {
-        Err(format!("file '{rel_path}' does not exist in plugin staging"))
+        Err(format!(
+            "file '{rel_path}' does not exist in plugin staging"
+        ))
     }
 }
 
 fn copy_plugin_tree_clean(src: &Path, dst: &Path) -> Result<(), String> {
-    let entries = std::fs::read_dir(src)
-        .map_err(|e| format!("read plugin dir '{}': {e}", src.display()))?;
+    let entries =
+        std::fs::read_dir(src).map_err(|e| format!("read plugin dir '{}': {e}", src.display()))?;
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
@@ -945,8 +974,8 @@ fn copy_plugin_tree_clean(src: &Path, dst: &Path) -> Result<(), String> {
             continue;
         }
         let sp = entry.path();
-        let meta = std::fs::symlink_metadata(&sp)
-            .map_err(|e| format!("stat '{}': {e}", sp.display()))?;
+        let meta =
+            std::fs::symlink_metadata(&sp).map_err(|e| format!("stat '{}': {e}", sp.display()))?;
         if meta.file_type().is_symlink() {
             continue;
         }
@@ -1037,9 +1066,11 @@ fn compute_dir_diff_summary(live_dir: &Path, stage_dir: &Path) -> String {
     for (k, v) in &stage_map {
         match live_map.get(k) {
             None => lines.push(format!("+ {k} (new, {} bytes)", v.len())),
-            Some(old) if old != v => {
-                lines.push(format!("~ {k} (modified, {} -> {} bytes)", old.len(), v.len()))
-            }
+            Some(old) if old != v => lines.push(format!(
+                "~ {k} (modified, {} -> {} bytes)",
+                old.len(),
+                v.len()
+            )),
             _ => {}
         }
     }
