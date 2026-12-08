@@ -6,7 +6,8 @@ use astmora_mesh::proto::{
     GroupAgentView, GroupCatchupResponse, GroupEventView, GroupMemberView, GroupSummaryView,
     GroupTaskView, GroupView, JoinRequestView, PairInviteMode, PostGroupEventRequest,
     PostGroupSummaryRequest, ReviewGroupTaskRequest, ReviewJoinRequestBody,
-    SubmitGroupTaskResultRequest, UpdateGroupMemberBody, UpdateGroupRequest,
+    SubmitGroupTaskResultRequest, UpdateGroupAgentRequest, UpdateGroupMemberBody,
+    UpdateGroupRequest,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -314,6 +315,16 @@ pub trait HubStore: Send + Sync {
         now: DateTime<Utc>,
     ) -> Result<GroupAgentView, StoreError>;
 
+    async fn update_group_agent(
+        &self,
+        group_id: &str,
+        target_node_id: &str,
+        agent_id: &str,
+        actor_node_id: &str,
+        req: &UpdateGroupAgentRequest,
+        now: DateTime<Utc>,
+    ) -> Result<GroupAgentView, StoreError>;
+
     async fn remove_group_agent(
         &self,
         group_id: &str,
@@ -388,6 +399,7 @@ pub trait HubStore: Send + Sync {
         group_id: &str,
         requester_node_id: &str,
         after_seq: i64,
+        before_seq: Option<i64>,
         limit: u32,
         now: DateTime<Utc>,
     ) -> Result<GroupCatchupResponse, StoreError>;

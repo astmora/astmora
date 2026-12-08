@@ -1,6 +1,7 @@
 fn main() {
     println!("cargo:rerun-if-env-changed=ASTMORA_DESKTOP_VERSION_NAME");
     println!("cargo:rerun-if-env-changed=ASTMORA_DESKTOP_VERSION_CODE");
+    println!("cargo:rerun-if-env-changed=ASTMORA_BUILD_RELEASES_URL");
     let version_name = std::env::var("ASTMORA_DESKTOP_VERSION_NAME")
         .ok()
         .map(|s| s.trim().to_string())
@@ -11,8 +12,13 @@ fn main() {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
         .unwrap_or_else(|| "2026120406".to_string());
+    let releases_url = std::env::var("ASTMORA_BUILD_RELEASES_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .unwrap_or_default();
     println!("cargo:rustc-env=ASTMORA_DESKTOP_VERSION_NAME={version_name}");
     println!("cargo:rustc-env=ASTMORA_DESKTOP_VERSION_CODE={version_code}");
+    println!("cargo:rustc-env=ASTMORA_BUILD_RELEASES_URL={releases_url}");
 
     if std::env::var("PROFILE").as_deref() == Ok("release")
         && std::env::var_os("CARGO_FEATURE_CUSTOM_PROTOCOL").is_none()

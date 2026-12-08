@@ -5,7 +5,8 @@ use astmora_mesh::proto::{
     HubInfoResponse, MeshPairUri, NodeAddrResponse, NodeListResponse, NodeSummary,
     PairInviteMode, PatchDeviceRequest, PeerGrantView, PeerGrantsResponse, PeerRelation,
     RedeemPairInviteRequest, RegisterDeviceRequest, RevokeDeviceResponse,
-    UpdateEndpointAddrRequest, HEADER_HUB_KEY, SCOPE_GROUP, SCOPE_WORKBENCH, SCOPE_XFER,
+    UpdateEndpointAddrRequest, HEADER_HUB_KEY, SCOPE_COMPUTE, SCOPE_GROUP, SCOPE_WORKBENCH,
+    SCOPE_XFER,
 };
 use axum::{
     extract::{DefaultBodyLimit, Path, Request, State},
@@ -36,7 +37,7 @@ use crate::{
 };
 
 const SESSION_TTL_DAYS: i64 = 30;
-const ALLOWED_SCOPES: &[&str] = &[SCOPE_WORKBENCH, SCOPE_XFER, SCOPE_GROUP];
+const ALLOWED_SCOPES: &[&str] = &[SCOPE_WORKBENCH, SCOPE_XFER, SCOPE_GROUP, SCOPE_COMPUTE];
 
 #[derive(Clone)]
 pub struct AppState {
@@ -147,7 +148,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/v1/groups/{group_id}/agents/{node_id}/{agent_id}",
-            delete(groups_http::remove_group_agent),
+            patch(groups_http::update_group_agent).delete(groups_http::remove_group_agent),
         )
         .route(
             "/api/v1/groups/{group_id}/files",
@@ -170,6 +171,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/groups/{group_id}/events",
             get(groups_http::pull_group_events).post(groups_http::post_group_event),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/typing",
+            post(groups_http::post_group_typing),
         )
         .route(
             "/api/v1/groups/{group_id}/summaries",

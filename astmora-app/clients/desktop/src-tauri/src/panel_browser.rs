@@ -23,12 +23,23 @@ use tauri::{
 const PREFIX: &str = "panel-";
 const MAX_ALIVE_WEBVIEWS: usize = 4;
 const HIDDEN_IDLE_TTL: Duration = Duration::from_secs(300);
+/// Broadcast whenever a panel tab's lifecycle really ends — eviction over the alive cap,
+/// idle reclaim, or a user close — so the frontend tab strip can reconcile (dormant card
+/// with one-click restore) instead of silently drifting (#34).
+const TAB_CLOSED_EVENT: &str = "panel-browser:tab_closed";
+/// Bounded backoff for the "tab was just opened / just reclaimed" readiness race.
+/// Each attempt re-checks the registry without holding the gate, so a concurrent
+/// `show`/`navigate` that is about to create the view can still win the race.
+const WEBVIEW_READY_ATTEMPTS: u32 = 3;
+const WEBVIEW_READY_STEP: Duration = Duration::from_millis(80);
 #[cfg(target_os = "linux")]
 const SCRIPT_HANDLER_NAME: &str = "__astmora_panel";
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PanelNavigatedEvent {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_id: Option<String>,
     tab_id: String,
     url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -42,6 +53,8 @@ struct PanelNavigatedEvent {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PanelLoadEvent {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_id: Option<String>,
     tab_id: String,
     loading: bool,
     progress: f64,
@@ -56,10 +69,34 @@ struct PanelLoadEvent {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PanelBridgeEvent {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_id: Option<String>,
     tab_id: String,
     #[serde(rename = "type")]
     kind: String,
     payload: Value,
+}
+
+/// Why a panel tab was closed. Passive closes (`evicted_over_limit` / `idle_reclaim`)
+/// must keep the frontend card restorable; `user_close` removes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PanelTabClosedReason {
+    EvictedOverLimit,
+    IdleReclaim,
+    UserClose,
+}
+
+/// `panel-browser:tab_closed` payload: `{agentId, tabId, label, url, reason}`.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PanelTabClosedEvent {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_id: Option<String>,
+    tab_id: String,
+    label: String,
+    url: String,
+    reason: PanelTabClosedReason,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
@@ -81,6 +118,144 @@ pub enum PanelAction {
     AgentAction,
 }
 
+/// Distinguishable failure codes for panel-browser actions that could not be executed.
+/// `webview_not_ready`: the tab is still tracked but its native view is missing (being
+/// created, or reclaimed by the idle reaper / MAX_ALIVE_WEBVIEWS eviction).
+/// `tab_gone`: neither the view nor the lifecycle record exists — the tab is really gone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PanelErrorCode {
+    WebviewNotReady,
+    TabGone,
+}
+
+/// Structured, machine-readable failure for a panel-browser action.
+/// Serialized as `{"ok": false, "code": ..., "action": ..., "label": ..., "hint": ...}`
+/// so the frontend never has to treat "nothing happened" as success.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PanelError {
+    pub code: PanelErrorCode,
+    pub action: String,
+    pub label: String,
+    pub hint: String,
+    pub attempts: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+pub fn panel_action_name(action: PanelAction) -> &'static str {
+    match action {
+        PanelAction::Show => "show",
+        PanelAction::Navigate => "navigate",
+        PanelAction::Reload => "reload",
+        PanelAction::Stop => "stop",
+        PanelAction::Back => "back",
+        PanelAction::Forward => "forward",
+        PanelAction::Zoom => "zoom",
+        PanelAction::Hide => "hide",
+        PanelAction::Close => "close",
+        PanelAction::Place => "place",
+        PanelAction::PickStart => "pick_start",
+        PanelAction::PickStop => "pick_stop",
+        PanelAction::Snapshot => "snapshot",
+        PanelAction::AgentAction => "agent_action",
+    }
+}
+
+impl PanelError {
+    pub fn new(code: PanelErrorCode, action: PanelAction, label: &str, hint: &str) -> Self {
+        Self {
+            code,
+            action: panel_action_name(action).to_owned(),
+            label: label.to_owned(),
+            hint: hint.to_owned(),
+            attempts: 0,
+            detail: None,
+        }
+    }
+
+    pub fn with_attempts(mut self, attempts: u32) -> Self {
+        self.attempts = attempts;
+        self
+    }
+
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+
+    /// `{"ok": false, "code": ..., ...}` — never `ok: true` for an action that did not run.
+    pub fn to_value(&self) -> Value {
+        let mut value = serde_json::to_value(self).unwrap_or_else(|_| json!({}));
+        if let Value::Object(map) = &mut value {
+            map.insert("ok".to_owned(), Value::Bool(false));
+        }
+        value
+    }
+}
+
+/// Pure classifier for the "target view is missing" branch: a tracked tab that lost its
+/// view is a readiness race (`webview_not_ready`), an untracked one is really gone.
+pub fn missing_view_error(
+    action: PanelAction,
+    label: &str,
+    tracked: bool,
+    attempts: u32,
+) -> PanelError {
+    let (code, hint) = if tracked {
+        (
+            PanelErrorCode::WebviewNotReady,
+            "标签页视图尚未就绪或已回收，请重试",
+        )
+    } else {
+        (PanelErrorCode::TabGone, "标签页视图已关闭或被回收，请重新打开")
+    };
+    PanelError::new(code, action, label, hint).with_attempts(attempts)
+}
+
+/// Short-lived hidden-tab reclaim TTL used ONLY by the debug readiness harness
+/// (`scripts/panel_browser_readiness_probe.sh`): lets a tester produce the
+/// "hidden webview got reclaimed → next action must fail loudly" scenario in ~3s
+/// instead of waiting 5 minutes for the production reaper. Zero overhead when absent.
+/// Read from the runtime env first (so the documented `VAR=... ./binary` usage works),
+/// with the compile-time `option_env!` as fallback.
+#[cfg(debug_assertions)]
+fn hidden_idle_ttl() -> Option<Duration> {
+    let raw = std::env::var("ASTMORA_DEBUG_HIDDEN_TTL_SECS")
+        .ok()
+        .or_else(|| option_env!("ASTMORA_DEBUG_HIDDEN_TTL_SECS").map(str::to_owned))
+        .unwrap_or_default();
+    let secs: u64 = raw
+        .trim()
+        .parse()
+        .unwrap_or(0);
+    (secs > 0).then(|| Duration::from_secs(secs))
+}
+
+/// Debug-only alive-cap override for the #34 lifecycle harness: shrink MAX_ALIVE_WEBVIEWS
+/// (e.g. `ASTMORA_DEBUG_MAX_ALIVE_WEBVIEWS=2`) to reproduce the eviction path without
+/// opening 5 real tabs. Zero overhead when absent.
+#[cfg(debug_assertions)]
+fn debug_max_alive_webviews() -> Option<usize> {
+    let raw = std::env::var("ASTMORA_DEBUG_MAX_ALIVE_WEBVIEWS")
+        .ok()
+        .or_else(|| option_env!("ASTMORA_DEBUG_MAX_ALIVE_WEBVIEWS").map(str::to_owned))
+        .unwrap_or_default();
+    let cap: usize = raw.trim().parse().unwrap_or(0);
+    (cap > 0).then_some(cap)
+}
+
+fn max_alive_webviews() -> usize {
+    #[cfg(debug_assertions)]
+    {
+        if let Some(cap) = debug_max_alive_webviews() {
+            return cap.max(1);
+        }
+    }
+    MAX_ALIVE_WEBVIEWS
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PanelBounds {
@@ -99,6 +274,8 @@ struct TabLifecycle {
     last_used: Instant,
     hidden_since: Option<Instant>,
     last_margins: Option<(i32, i32, i32, i32)>,
+    /// Last URL this tab navigated to, so a passive close broadcast can carry a restorable URL.
+    last_url: Option<String>,
 }
 
 pub struct PanelBrowser {
@@ -122,6 +299,7 @@ impl PanelBrowser {
                 last_used: Instant::now(),
                 hidden_since: None,
                 last_margins: None,
+                last_url: None,
             });
             entry.last_used = Instant::now();
             entry.hidden_since = None;
@@ -134,6 +312,7 @@ impl PanelBrowser {
                 last_used: Instant::now(),
                 hidden_since: Some(Instant::now()),
                 last_margins: None,
+                last_url: None,
             });
             if entry.hidden_since.is_none() {
                 entry.hidden_since = Some(Instant::now());
@@ -147,12 +326,46 @@ impl PanelBrowser {
         }
     }
 
+    /// Records the latest URL seen for a tab (used by the tab_closed payload for restore).
+    fn note_url(&self, label: &str, url: &str) {
+        if url.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.lifecycle.lock() {
+            let entry = map.entry(label.to_owned()).or_insert(TabLifecycle {
+                last_used: Instant::now(),
+                hidden_since: None,
+                last_margins: None,
+                last_url: None,
+            });
+            entry.last_url = Some(url.to_owned());
+        }
+    }
+
+    /// Last URL the lifecycle record knows about (fallback when the view is already gone).
+    fn last_known_url(&self, label: &str) -> String {
+        self.lifecycle
+            .lock()
+            .ok()
+            .and_then(|map| map.get(label).and_then(|t| t.last_url.clone()))
+            .unwrap_or_default()
+    }
+
+    /// Whether this tab still has a lifecycle record (i.e. it was opened and not reclaimed).
+    fn has_tab(&self, label: &str) -> bool {
+        self.lifecycle
+            .lock()
+            .map(|map| map.contains_key(label))
+            .unwrap_or(false)
+    }
+
     fn update_margins(&self, label: &str, margins: (i32, i32, i32, i32)) -> bool {
         if let Ok(mut map) = self.lifecycle.lock() {
             let entry = map.entry(label.to_owned()).or_insert(TabLifecycle {
                 last_used: Instant::now(),
                 hidden_since: None,
                 last_margins: None,
+                last_url: None,
             });
             if entry.last_margins == Some(margins) {
                 return false;
@@ -164,20 +377,23 @@ impl PanelBrowser {
         }
     }
 
+    /// Enforces the alive-view cap before a new child webview is created. Evicted tabs
+    /// are broadcast via `panel-browser:tab_closed` (`evicted_over_limit`) so the frontend
+    /// flips the card to a restorable dormant state instead of silently drifting (#34).
     fn evict_excess_hidden(&self, app: &AppHandle, keep_label: &str) {
+        let cap = max_alive_webviews();
         let alive: Vec<String> = app
             .webviews()
             .into_keys()
             .filter(|label| label.starts_with(PREFIX))
             .collect();
-        if alive.len() <= MAX_ALIVE_WEBVIEWS {
-            return;
-        }
-        let mut candidates: Vec<(String, Instant)> = {
+        // open_site runs this BEFORE add_child: the keep label is about to be created, so
+        // project it into the count and enforce the cap the moment the 5th tab opens.
+        let pending_new = !alive.iter().any(|label| label == keep_label);
+        let alive: Vec<(String, Instant)> = {
             let map = self.lifecycle.lock().ok();
             alive
                 .into_iter()
-                .filter(|label| label != keep_label)
                 .map(|label| {
                     let ts = map
                         .as_ref()
@@ -188,44 +404,124 @@ impl PanelBrowser {
                 })
                 .collect()
         };
-        candidates.sort_by_key(|(_, ts)| *ts);
-        let to_close = candidates.len().saturating_sub(MAX_ALIVE_WEBVIEWS.saturating_sub(1));
-        for (label, _) in candidates.into_iter().take(to_close) {
+        for label in eviction_plan(alive, keep_label, cap, pending_new) {
+            let url = tab_close_url(self, app, &label);
             if let Some(view) = app.get_webview(&label) {
                 let _ = view.close();
             }
             self.remove_tab(&label);
+            emit_tab_closed(app, &label, &url, PanelTabClosedReason::EvictedOverLimit);
         }
     }
 
     fn sweep_idle_hidden(&self, app: &AppHandle) {
         let now = Instant::now();
-        let expired: Vec<String> = {
+        // Debug-only readiness harness: allow an artificially short hidden-tab TTL so the
+        // "reclaimed webview" failure path is reproducible in seconds (#20 acceptance).
+        #[cfg(debug_assertions)]
+        let ttl = hidden_idle_ttl().unwrap_or(HIDDEN_IDLE_TTL);
+        #[cfg(not(debug_assertions))]
+        let ttl = HIDDEN_IDLE_TTL;
+        let expired = {
             let Ok(map) = self.lifecycle.lock() else {
                 return;
             };
-            map.iter()
-                .filter_map(|(label, meta)| {
-                    meta.hidden_since
-                        .filter(|since| now.duration_since(*since) >= HIDDEN_IDLE_TTL)
-                        .map(|_| label.clone())
-                })
-                .collect()
+            expired_hidden_tabs(&map, now, ttl)
         };
         for label in expired {
+            let url = tab_close_url(self, app, &label);
             if let Some(view) = app.get_webview(&label) {
                 let _ = view.close();
             }
             self.remove_tab(&label);
+            // Idle reclaim is passive: the frontend keeps the card (URL intact) as a
+            // dormant, one-click-restorable tab instead of hitting a dead `tab_gone` card.
+            emit_tab_closed(app, &label, &url, PanelTabClosedReason::IdleReclaim);
         }
     }
+}
+
+/// Pure selection: which alive panel labels must be closed so at most `cap` views stay
+/// alive after `pending_new` counts the keep label that is about to be created.
+/// `keep_label` itself is never selected; oldest `last_used` hibernates first.
+fn eviction_plan(
+    alive: Vec<(String, Instant)>,
+    keep_label: &str,
+    cap: usize,
+    pending_new: bool,
+) -> Vec<String> {
+    let projected = alive.len() + usize::from(pending_new);
+    if projected <= cap {
+        return Vec::new();
+    }
+    let mut candidates: Vec<(String, Instant)> = alive
+        .into_iter()
+        .filter(|(label, _)| label != keep_label)
+        .collect();
+    candidates.sort_by_key(|(_, ts)| *ts);
+    let to_close = projected.saturating_sub(cap);
+    candidates
+        .into_iter()
+        .take(to_close)
+        .map(|(label, _)| label)
+        .collect()
+}
+
+/// Pure selection: hidden tabs whose `hidden_since` age has reached `ttl`.
+fn expired_hidden_tabs(
+    map: &HashMap<String, TabLifecycle>,
+    now: Instant,
+    ttl: Duration,
+) -> Vec<String> {
+    map.iter()
+        .filter_map(|(label, meta)| {
+            meta.hidden_since
+                .filter(|since| now.duration_since(*since) >= ttl)
+                .map(|_| label.clone())
+        })
+        .collect()
+}
+
+/// Best-effort URL for a tab being closed: live view URL first, then the last URL the
+/// lifecycle record saw, so the `tab_closed` payload can restore the tab later.
+fn tab_close_url(state: &PanelBrowser, app: &AppHandle, label: &str) -> String {
+    if let Some(view) = app.get_webview(label) {
+        if let Ok(url) = view.url() {
+            let s = url.to_string();
+            if !s.is_empty() && s != "about:blank" {
+                return s;
+            }
+        }
+    }
+    state.last_known_url(label)
+}
+
+/// Broadcasts the close of a panel tab so the frontend tab strip can reconcile (#34).
+fn emit_tab_closed(app: &AppHandle, label: &str, url: &str, reason: PanelTabClosedReason) {
+    let (agent_opt, tab_id) = parse_scoped_label(label);
+    let _ = app.emit_to(
+        "main",
+        TAB_CLOSED_EVENT,
+        PanelTabClosedEvent {
+            agent_id: agent_opt,
+            tab_id,
+            label: label.to_owned(),
+            url: url.to_owned(),
+            reason,
+        },
+    );
 }
 
 /// Spawns a low-frequency background task that reclaims hidden child WebViews idle for >5 min.
 /// Frontend tab metadata (URL/title) stays intact and transparently restores on tab re-selection.
 pub fn start_idle_reaper(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        // Debug readiness harness: reclaim every ~1s when an artificial TTL is set.
+        #[cfg(debug_assertions)]
+        let period = hidden_idle_ttl().unwrap_or(Duration::from_secs(60)).max(Duration::from_secs(1));
+        #[cfg(not(debug_assertions))]
+        let period = Duration::from_secs(60);
+        let mut interval = tokio::time::interval(period);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         interval.tick().await; // skip immediate first tick
         loop {
@@ -264,6 +560,79 @@ pub fn tab_label(tab_id: &str) -> Result<String, String> {
         return Err("标签无效".into());
     }
     Ok(format!("{PREFIX}{tab_id}"))
+}
+
+/// Sanitizes an optional agent ID for Tauri child WebView labels and profile directories.
+/// Collapses consecutive `_` so `"__"` is strictly reserved as the `<agent>__<tab_id>` delimiter.
+pub fn sanitize_agent_id(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw.map(str::trim).unwrap_or("");
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("default")
+        || trimmed.eq_ignore_ascii_case("intelligence-hub")
+    {
+        return None;
+    }
+    let mut out = String::with_capacity(trimmed.len().min(48));
+    let mut prev_underscore = false;
+    for ch in trimmed.chars() {
+        let mapped = if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            ch
+        } else {
+            '_'
+        };
+        if mapped == '_' {
+            if prev_underscore {
+                continue;
+            }
+            prev_underscore = true;
+        } else {
+            prev_underscore = false;
+        }
+        out.push(mapped);
+        if out.len() >= 48 {
+            break;
+        }
+    }
+    let cleaned = out.trim_matches('_').to_owned();
+    if cleaned.is_empty()
+        || cleaned.eq_ignore_ascii_case("default")
+        || cleaned.eq_ignore_ascii_case("intelligence-hub")
+    {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+/// Builds a child WebView label namespaced by `agent_id` so each agent owns isolated tabs & storage.
+pub fn scoped_tab_label(agent_id: Option<&str>, tab_id: &str) -> Result<String, String> {
+    let base = tab_label(tab_id)?;
+    match sanitize_agent_id(agent_id) {
+        None => Ok(base),
+        Some(agent) => Ok(format!("{PREFIX}{agent}__{tab_id}")),
+    }
+}
+
+/// Extracts `(agent_id, tab_id)` from a panel WebView label.
+pub fn parse_scoped_label(label: &str) -> (Option<String>, String) {
+    let stripped = label.strip_prefix(PREFIX).unwrap_or(label);
+    if let Some((agent, tid)) = stripped.split_once("__") {
+        if !agent.is_empty() && !tid.is_empty() {
+            return (Some(agent.to_owned()), tid.to_owned());
+        }
+    }
+    (None, stripped.to_owned())
+}
+
+fn agent_webview_data_dir(
+    app: &AppHandle,
+    agent_id: Option<&str>,
+) -> Option<std::path::PathBuf> {
+    let base = app.path().app_data_dir().ok()?;
+    let bucket = agent_id.unwrap_or("intelligence-hub");
+    let dir = base.join("browser-profiles").join(bucket).join("webview");
+    let _ = std::fs::create_dir_all(&dir);
+    Some(dir)
 }
 
 pub fn fit_bounds(window_w: f64, window_h: f64, bounds: PanelBounds) -> Option<PanelBounds> {
@@ -534,10 +903,11 @@ fn apply_bounds(
 /// smooth desktop browser WebKit settings, AND connects native `title`/`uri`/`load`/`progress`
 /// notifications so fast loads, redirects, popups, and SPA navigation stay 100% synced.
 #[cfg(target_os = "linux")]
-fn attach_native_bridge(app: &AppHandle, view: &Webview, tab_id: &str) {
+fn attach_native_bridge(app: &AppHandle, view: &Webview, agent_id: Option<&str>, tab_id: &str) {
     use webkit2gtk::{LoadEvent, SettingsExt, UserContentManagerExt, WebViewExt};
 
     let app_handle = app.clone();
+    let agent_owned = agent_id.map(ToOwned::to_owned);
     let tab_owned = tab_id.to_owned();
     let _ = view.with_webview(move |platform_wv| {
         let wv = platform_wv.inner();
@@ -558,6 +928,7 @@ fn attach_native_bridge(app: &AppHandle, view: &Webview, tab_id: &str) {
 
         // Native WebKit2GTK title & URI notifications (race-free even on 1ms localhost pages).
         let h_title = app_handle.clone();
+        let a_title = agent_owned.clone();
         let t_title = tab_owned.clone();
         wv.connect_title_notify(move |web| {
             let url = web.uri().map(|u| u.to_string()).unwrap_or_default();
@@ -567,6 +938,7 @@ fn attach_native_bridge(app: &AppHandle, view: &Webview, tab_id: &str) {
                     "main",
                     "panel-browser:navigated",
                     PanelNavigatedEvent {
+                        agent_id: a_title.clone(),
                         tab_id: t_title.clone(),
                         url,
                         title,
@@ -577,6 +949,7 @@ fn attach_native_bridge(app: &AppHandle, view: &Webview, tab_id: &str) {
             }
         });
         let h_uri = app_handle.clone();
+        let a_uri = agent_owned.clone();
         let t_uri = tab_owned.clone();
         wv.connect_uri_notify(move |web| {
             let url = web.uri().map(|u| u.to_string()).unwrap_or_default();
@@ -586,6 +959,7 @@ fn attach_native_bridge(app: &AppHandle, view: &Webview, tab_id: &str) {
                     "main",
                     "panel-browser:navigated",
                     PanelNavigatedEvent {
+                        agent_id: a_uri.clone(),
                         tab_id: t_uri.clone(),
                         url,
                         title,
@@ -598,6 +972,7 @@ fn attach_native_bridge(app: &AppHandle, view: &Webview, tab_id: &str) {
 
         // Native loading state & progress bar updates.
         let h_load = app_handle.clone();
+        let a_load = agent_owned.clone();
         let t_load = tab_owned.clone();
         wv.connect_load_changed(move |web, ev| {
             let (loading, progress) = match ev {
@@ -611,6 +986,7 @@ fn attach_native_bridge(app: &AppHandle, view: &Webview, tab_id: &str) {
                 "main",
                 "panel-browser:load",
                 PanelLoadEvent {
+                    agent_id: a_load.clone(),
                     tab_id: t_load.clone(),
                     loading,
                     progress,
@@ -622,6 +998,7 @@ fn attach_native_bridge(app: &AppHandle, view: &Webview, tab_id: &str) {
         });
 
         let h_prog = app_handle.clone();
+        let a_prog = agent_owned.clone();
         let t_prog = tab_owned.clone();
         wv.connect_estimated_load_progress_notify(move |web| {
             let progress = web.estimated_load_progress().clamp(0.0, 1.0);
@@ -630,6 +1007,7 @@ fn attach_native_bridge(app: &AppHandle, view: &Webview, tab_id: &str) {
                 "main",
                 "panel-browser:load",
                 PanelLoadEvent {
+                    agent_id: a_prog.clone(),
                     tab_id: t_prog.clone(),
                     loading,
                     progress,
@@ -641,6 +1019,7 @@ fn attach_native_bridge(app: &AppHandle, view: &Webview, tab_id: &str) {
         });
 
         let h_fail = app_handle.clone();
+        let a_fail = agent_owned.clone();
         let t_fail = tab_owned.clone();
         wv.connect_load_failed(move |web, _ev, failing_uri, err| {
             let msg = err.message().to_string();
@@ -653,6 +1032,7 @@ fn attach_native_bridge(app: &AppHandle, view: &Webview, tab_id: &str) {
                 "main",
                 "panel-browser:load",
                 PanelLoadEvent {
+                    agent_id: a_fail.clone(),
                     tab_id: t_fail.clone(),
                     loading: false,
                     progress: 0.0,
@@ -672,6 +1052,7 @@ fn attach_native_bridge(app: &AppHandle, view: &Webview, tab_id: &str) {
             return;
         }
         let handle = app_handle.clone();
+        let agent_msg = agent_owned.clone();
         let tab = tab_owned.clone();
         ucm.connect_script_message_received(Some(SCRIPT_HANDLER_NAME), move |_mgr, js_res| {
             let Some(val) = js_res.js_value() else {
@@ -703,6 +1084,7 @@ fn attach_native_bridge(app: &AppHandle, view: &Webview, tab_id: &str) {
                         "main",
                         "panel-browser:new_tab",
                         PanelNavigatedEvent {
+                            agent_id: agent_msg.clone(),
                             tab_id: tab.clone(),
                             url: valid_url.to_string(),
                             title: None,
@@ -728,6 +1110,7 @@ fn attach_native_bridge(app: &AppHandle, view: &Webview, tab_id: &str) {
                         "main",
                         "panel-browser:navigated",
                         PanelNavigatedEvent {
+                            agent_id: agent_msg.clone(),
                             tab_id: tab.clone(),
                             url,
                             title,
@@ -742,6 +1125,7 @@ fn attach_native_bridge(app: &AppHandle, view: &Webview, tab_id: &str) {
                 "main",
                 "panel-browser:bridge",
                 PanelBridgeEvent {
+                    agent_id: agent_msg.clone(),
                     tab_id: tab.clone(),
                     kind,
                     payload: parsed,
@@ -752,7 +1136,7 @@ fn attach_native_bridge(app: &AppHandle, view: &Webview, tab_id: &str) {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn attach_native_bridge(_app: &AppHandle, _view: &Webview, _tab_id: &str) {}
+fn attach_native_bridge(_app: &AppHandle, _view: &Webview, _agent_id: Option<&str>, _tab_id: &str) {}
 
 /// Captures a crisp lossless PNG snapshot of the visible native WebKit2GTK viewport directly
 /// from the compositor surface (no OS screenshot prompt required on Wayland/X11).
@@ -869,23 +1253,32 @@ fn open_site(
     window_size: (f64, f64),
 ) -> Result<(), String> {
     state.evict_excess_hidden(app, label);
-    let tab_id = label.strip_prefix(PREFIX).unwrap_or(label).to_string();
+    let (agent_opt, tab_id) = parse_scoped_label(label);
+    state.note_url(label, url.as_str());
     let app_for_nav = app.clone();
+    let agent_for_nav = agent_opt.clone();
     let tab_for_nav = tab_id.clone();
+    let label_for_nav = label.to_owned();
     let app_for_load = app.clone();
+    let agent_for_load = agent_opt.clone();
     let tab_for_load = tab_id.clone();
     let app_handle = app.clone();
+    let agent_for_new = agent_opt.clone();
     let tab_for_new = tab_id.clone();
-    let builder = WebviewBuilder::new(label, WebviewUrl::External(url))
+    let mut builder = WebviewBuilder::new(label, WebviewUrl::External(url))
         .initialization_script(NATIVE_BRIDGE_JS)
         .on_navigation(move |next| {
             if !public_site(next) {
                 return false;
             }
+            if let Some(nav_state) = app_for_nav.try_state::<PanelBrowser>() {
+                nav_state.note_url(&label_for_nav, &next.to_string());
+            }
             let _ = app_for_nav.emit_to(
                 "main",
                 "panel-browser:navigated",
                 PanelNavigatedEvent {
+                    agent_id: agent_for_nav.clone(),
                     tab_id: tab_for_nav.clone(),
                     url: next.to_string(),
                     title: None,
@@ -904,6 +1297,7 @@ fn open_site(
                 "main",
                 "panel-browser:load",
                 PanelLoadEvent {
+                    agent_id: agent_for_load.clone(),
                     tab_id: tab_for_load.clone(),
                     loading,
                     progress,
@@ -916,6 +1310,7 @@ fn open_site(
         .on_new_window(move |next, _features| {
             if public_site(&next) {
                 let handle = app_handle.clone();
+                let agent_emit = agent_for_new.clone();
                 let tab_emit = tab_for_new.clone();
                 let url_str = next.to_string();
                 let _ = app_handle.run_on_main_thread(move || {
@@ -923,6 +1318,7 @@ fn open_site(
                         "main",
                         "panel-browser:new_tab",
                         PanelNavigatedEvent {
+                            agent_id: agent_emit,
                             tab_id: tab_emit,
                             url: url_str,
                             title: None,
@@ -934,6 +1330,9 @@ fn open_site(
             }
             NewWindowResponse::Deny
         });
+    if let Some(data_dir) = agent_webview_data_dir(app, agent_opt.as_deref()) {
+        builder = builder.data_directory(data_dir);
+    }
     let view = main
         .add_child(
             builder,
@@ -941,7 +1340,7 @@ fn open_site(
             LogicalSize::new(bounds.width, bounds.height),
         )
         .map_err(|error| error.to_string())?;
-    attach_native_bridge(app, &view, &tab_id);
+    attach_native_bridge(app, &view, agent_opt.as_deref(), &tab_id);
     apply_bounds(app, main, &view, bounds, window_size, true)?;
     set_webview_muted(&view, false);
     view.show().map_err(|error| error.to_string())?;
@@ -992,6 +1391,7 @@ pub async fn desktop_panel_browser(
     webview: Webview,
     state: tauri::State<'_, PanelBrowser>,
     action: PanelAction,
+    agent_id: Option<String>,
     tab_id: Option<String>,
     url: Option<String>,
     bounds: Option<PanelBounds>,
@@ -1004,6 +1404,35 @@ pub async fn desktop_panel_browser(
     if !workbench_caller(webview.label(), &caller) {
         return Err("导航浏览器命令来源不匹配".into());
     }
+    // View-dependent actions resolve their target WebView *before* taking the gate:
+    // the readiness backoff must never sleep while holding it, otherwise the concurrent
+    // `show`/`navigate` that is about to create the view could never win the race.
+    let resolved = if matches!(
+        action,
+        PanelAction::Close
+            | PanelAction::Show
+            | PanelAction::Navigate
+            | PanelAction::Reload
+            | PanelAction::Stop
+            | PanelAction::Back
+            | PanelAction::Forward
+            | PanelAction::Zoom
+            | PanelAction::PickStart
+            | PanelAction::PickStop
+            | PanelAction::Place
+    ) {
+        let label = scoped_tab_label(agent_id.as_deref(), tab_id.as_deref().unwrap_or(""))?;
+        // `place` is a layout sync fired on every resize: never make it wait.
+        let attempts = if matches!(action, PanelAction::Place) {
+            1
+        } else {
+            WEBVIEW_READY_ATTEMPTS
+        };
+        let view = require_webview(&app, &state, &label, action, attempts).await;
+        Some((label, view))
+    } else {
+        None
+    };
     let _gate = state.gate.lock().await;
     match action {
         PanelAction::Hide => {
@@ -1017,96 +1446,155 @@ pub async fn desktop_panel_browser(
             Ok(json!({ "ok": true }))
         }
         PanelAction::Close => {
-            let label = tab_label(tab_id.as_deref().unwrap_or(""))?;
-            if let Some(view) = app.get_webview(&label) {
-                view.close().map_err(|error| error.to_string())?;
-            }
+            let (label, view) = match resolved.expect("close resolves a view") {
+                (label, Ok(view)) => (label, view),
+                // The view is already gone: keep the lifecycle record untouched so backend
+                // state never silently diverges from the frontend tab list, and let the
+                // frontend decide what to do with `tab_gone` / `webview_not_ready`.
+                (_, Err(error)) => return Ok(error.to_value()),
+            };
+            let url = tab_close_url(&state, &app, &label);
+            view.close().map_err(|error| error.to_string())?;
             state.remove_tab(&label);
+            // User-initiated close: broadcast so every surface holding this tab (strip,
+            // remote bridge viewers) drops it instead of keeping a dead card (#34).
+            emit_tab_closed(&app, &label, &url, PanelTabClosedReason::UserClose);
             Ok(json!({ "ok": true }))
         }
         PanelAction::Place => {
-            place(&app, tab_id.as_deref().unwrap_or(""), bounds)?;
+            let (_, view) = match resolved.expect("place resolves a view") {
+                (label, Ok(view)) => (label, view),
+                (_, Err(error)) => return Ok(error.to_value()),
+            };
+            let raw = bounds.ok_or("位置无效")?;
+            let Some(main) = app.get_window("main") else {
+                return Err("没有主窗口".into());
+            };
+            let (bounds, win_size) = fitted(&main, raw)?;
+            apply_bounds(&app, &main, &view, bounds, win_size, false)?;
             Ok(json!({ "ok": true }))
         }
         PanelAction::Show => {
-            let label = tab_label(tab_id.as_deref().unwrap_or(""))?;
+            let (label, view) = match resolved.expect("show resolves a view") {
+                (label, Ok(view)) => (label, Some(view)),
+                (_, Err(error)) => (error.label.clone(), None),
+            };
             let target = parse_site(url.as_deref().unwrap_or(""))?;
             let raw = bounds.ok_or("位置无效")?;
             let Some(main) = app.get_window("main") else {
                 return Err("没有主窗口".into());
             };
             let (bounds, win_size) = fitted(&main, raw)?;
-            if let Some(view) = app.get_webview(&label) {
-                apply_bounds(&app, &main, &view, bounds, win_size, true)?;
-                set_webview_muted(&view, false);
-                view.show().map_err(|error| error.to_string())?;
-                let _ = view.set_focus();
-                state.mark_active(&label);
-            } else {
-                open_site(&app, &main, &state, &label, target, bounds, win_size)?;
-            }
+            let recreated = match view {
+                Some(view) => {
+                    apply_bounds(&app, &main, &view, bounds, win_size, true)?;
+                    set_webview_muted(&view, false);
+                    view.show().map_err(|error| error.to_string())?;
+                    let _ = view.set_focus();
+                    state.mark_active(&label);
+                    false
+                }
+                None => {
+                    // View was reclaimed (or is still registering): transparently rebuild it
+                    // instead of returning a silent no-op success. A failed rebuild is a
+                    // structured failure.
+                    if let Err(error) =
+                        open_site(&app, &main, &state, &label, target, bounds, win_size)
+                    {
+                        return Ok(PanelError::new(
+                            PanelErrorCode::WebviewNotReady,
+                            action,
+                            &label,
+                            "标签页视图重建失败，请重试",
+                        )
+                        .with_detail(error)
+                        .to_value());
+                    }
+                    true
+                }
+            };
             hide_others(&app, &state, &label);
-            Ok(json!({ "ok": true }))
+            Ok(json!({ "ok": true, "recreated": recreated }))
         }
         PanelAction::Navigate => {
-            let label = tab_label(tab_id.as_deref().unwrap_or(""))?;
+            let (label, view) = match resolved.expect("navigate resolves a view") {
+                (label, Ok(view)) => (label, Some(view)),
+                (_, Err(error)) => (error.label.clone(), None),
+            };
             let target = parse_site(url.as_deref().unwrap_or(""))?;
             let raw = bounds.ok_or("位置无效")?;
             let Some(main) = app.get_window("main") else {
                 return Err("没有主窗口".into());
             };
             let (bounds, win_size) = fitted(&main, raw)?;
-            if let Some(view) = app.get_webview(&label) {
-                view.navigate(target).map_err(|error| error.to_string())?;
-                apply_bounds(&app, &main, &view, bounds, win_size, true)?;
-                set_webview_muted(&view, false);
-                view.show().map_err(|error| error.to_string())?;
-                let _ = view.set_focus();
-                state.mark_active(&label);
-            } else {
-                open_site(&app, &main, &state, &label, target, bounds, win_size)?;
-            }
+            let recreated = match view {
+                Some(view) => {
+                    view.navigate(target).map_err(|error| error.to_string())?;
+                    apply_bounds(&app, &main, &view, bounds, win_size, true)?;
+                    set_webview_muted(&view, false);
+                    view.show().map_err(|error| error.to_string())?;
+                    let _ = view.set_focus();
+                    state.mark_active(&label);
+                    false
+                }
+                None => {
+                    if let Err(error) =
+                        open_site(&app, &main, &state, &label, target, bounds, win_size)
+                    {
+                        return Ok(PanelError::new(
+                            PanelErrorCode::WebviewNotReady,
+                            action,
+                            &label,
+                            "标签页视图重建失败，请重试",
+                        )
+                        .with_detail(error)
+                        .to_value());
+                    }
+                    true
+                }
+            };
             hide_others(&app, &state, &label);
-            Ok(json!({ "ok": true }))
+            Ok(json!({ "ok": true, "recreated": recreated }))
         }
         PanelAction::Reload | PanelAction::Stop | PanelAction::Back | PanelAction::Forward => {
-            let label = tab_label(tab_id.as_deref().unwrap_or(""))?;
-            if let Some(view) = app.get_webview(&label) {
-                native_nav_cmd(&view, action)?;
-            }
+            let (_, view) = match resolved.expect("nav action resolves a view") {
+                (label, Ok(view)) => (label, view),
+                (_, Err(error)) => return Ok(error.to_value()),
+            };
+            native_nav_cmd(&view, action)?;
             Ok(json!({ "ok": true }))
         }
         PanelAction::Zoom => {
-            let label = tab_label(tab_id.as_deref().unwrap_or(""))?;
+            let (_, view) = match resolved.expect("zoom resolves a view") {
+                (label, Ok(view)) => (label, view),
+                (_, Err(error)) => return Ok(error.to_value()),
+            };
             let scale = zoom.unwrap_or(1.0).clamp(0.5, 2.5);
-            if let Some(view) = app.get_webview(&label) {
-                view.set_zoom(scale).map_err(|error| error.to_string())?;
-            }
+            view.set_zoom(scale).map_err(|error| error.to_string())?;
             Ok(json!({ "ok": true, "zoom": scale }))
         }
         PanelAction::PickStart | PanelAction::PickStop => {
-            let label = tab_label(tab_id.as_deref().unwrap_or(""))?;
+            let (_, view) = match resolved.expect("pick action resolves a view") {
+                (label, Ok(view)) => (label, view),
+                (_, Err(error)) => return Ok(error.to_value()),
+            };
             let enabled = matches!(action, PanelAction::PickStart);
-            if let Some(view) = app.get_webview(&label) {
-                let js = format!(
-                    "window.__astmoraPanel && window.__astmoraPanel.setPickMode({enabled});"
-                );
-                view.eval(&js).map_err(|error| error.to_string())?;
-                if enabled {
-                    let _ = view.set_focus();
-                }
+            let js = format!("window.__astmoraPanel && window.__astmoraPanel.setPickMode({enabled});");
+            view.eval(&js).map_err(|error| error.to_string())?;
+            if enabled {
+                let _ = view.set_focus();
             }
             Ok(json!({ "ok": true }))
         }
         PanelAction::Snapshot => {
-            let label = tab_label(tab_id.as_deref().unwrap_or(""))?;
+            let label = scoped_tab_label(agent_id.as_deref(), tab_id.as_deref().unwrap_or(""))?;
             let Some(view) = app.get_webview(&label) else {
                 return Err("当前没有打开的原生浏览器视图".into());
             };
             capture_native_snapshot(&view).await
         }
         PanelAction::AgentAction => {
-            let label = tab_label(tab_id.as_deref().unwrap_or(""))?;
+            let label = scoped_tab_label(agent_id.as_deref(), tab_id.as_deref().unwrap_or(""))?;
             let Some(view) = app.get_webview(&label) else {
                 return Err("当前没有打开的原生浏览器视图".into());
             };
@@ -1125,17 +1613,38 @@ pub async fn desktop_panel_browser(
     }
 }
 
-fn place(app: &AppHandle, tab_id: &str, bounds: Option<PanelBounds>) -> Result<(), String> {
-    let label = tab_label(tab_id)?;
-    let raw = bounds.ok_or("位置无效")?;
-    let Some(main) = app.get_window("main") else {
-        return Err("没有主窗口".into());
-    };
-    let (bounds, win_size) = fitted(&main, raw)?;
-    if let Some(view) = app.get_webview(&label) {
-        apply_bounds(app, &main, &view, bounds, win_size, false)?;
+/// Resolves the native child WebView for `label`, waiting out the readiness race window.
+///
+/// A tab that was just opened may not be registered yet, and the idle reaper /
+/// `MAX_ALIVE_WEBVIEWS` eviction may be closing it concurrently. The gate is released
+/// between attempts so a concurrent `show`/`navigate` that is about to create the view
+/// can still win the race. When the view never shows up the caller gets a structured
+/// [`PanelError`] — never a silent `ok: true`.
+async fn require_webview(
+    app: &AppHandle,
+    state: &PanelBrowser,
+    label: &str,
+    action: PanelAction,
+    attempts: u32,
+) -> Result<Webview, PanelError> {
+    let attempts = attempts.max(1);
+    for attempt in 1..=attempts {
+        {
+            let _gate = state.gate.lock().await;
+            if let Some(view) = app.get_webview(label) {
+                return Ok(view);
+            }
+        }
+        if attempt < attempts {
+            tokio::time::sleep(WEBVIEW_READY_STEP).await;
+        }
     }
-    Ok(())
+    Err(missing_view_error(
+        action,
+        label,
+        state.has_tab(label),
+        attempts,
+    ))
 }
 
 /// Self-contained in-page runtime injected into every native child WebView:
@@ -1325,17 +1834,26 @@ const NATIVE_BRIDGE_JS: &str = r#"(() => {
     if (a instanceof Error) return a.stack || a.message || String(a);
     try { return JSON.stringify(a); } catch (_) { return String(a); }
   };
+  // wry 用 `connect_script_message_received(None)` 接管**所有** script message，因此本桥经
+  // `window.webkit.messageHandlers.__astmora_panel.postMessage` 发送的遥测也会被丢进 Tauri 的
+  // IPC 解析器；解析失败时 Tauri 会 `eval("console.error('JSON error: missing field `cmd` …')")`，
+  // 而本桥又把这条 console error 回传 → 再次解析失败 → 自激循环（一次页面加载可产生数十条
+  // 假 console error）。这类条目是本桥与 wry catch-all 处理器冲突产生的假阳性，不是页面真实
+  // 报错：不回传、不再打印，直接丢弃以阻断循环。
+  const TAURI_IPC_PARSE_NOISE = /^\s*JSON error: missing field `cmd`/;
   for (const level of ['error', 'warn', 'log', 'info']) {
     const orig = console[level];
     if (typeof orig !== 'function') continue;
     console[level] = function(...args) {
+      const text = args.map(fmtArg).join(' ').slice(0, 800);
+      if (TAURI_IPC_PARSE_NOISE.test(text)) return;
       try {
         post({
           type: 'console',
           entry: {
             ts_ms: Date.now(),
             level: level === 'warn' ? 'warning' : level,
-            text: args.map(fmtArg).join(' ').slice(0, 800),
+            text,
             source: 'console',
             url: location.href,
             line: null,
@@ -2036,6 +2554,31 @@ mod tests {
     }
 
     #[test]
+    fn scoped_tab_labels_isolate_agents_and_roundtrip() {
+        assert_eq!(scoped_tab_label(None, "t1").unwrap(), "panel-t1");
+        assert_eq!(
+            scoped_tab_label(Some("intelligence-hub"), "t1").unwrap(),
+            "panel-t1"
+        );
+        assert_eq!(
+            scoped_tab_label(Some("proj-astmora"), "t1").unwrap(),
+            "panel-proj-astmora__t1"
+        );
+        assert_eq!(
+            scoped_tab_label(Some("product-experience-officer"), "t2").unwrap(),
+            "panel-product-experience-officer__t2"
+        );
+        // Double underscores / traversal chars collapse so delimiter parsing stays unambiguous.
+        let tricky = scoped_tab_label(Some("../evil__agent"), "t3").unwrap();
+        assert_eq!(tricky, "panel-evil_agent__t3");
+        assert_eq!(
+            parse_scoped_label(&tricky),
+            (Some("evil_agent".to_owned()), "t3".to_owned())
+        );
+        assert_eq!(parse_scoped_label("panel-t1"), (None, "t1".to_owned()));
+    }
+
+    #[test]
     fn bounds_stay_inside_the_window() {
         let fitted = fit_bounds(
             1000.0,
@@ -2101,6 +2644,188 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn missing_view_is_never_reported_as_success() {
+        // Tracked tab whose view vanished (readiness race / eviction) -> retryable.
+        let racing = missing_view_error(PanelAction::Back, "panel-t1", true, WEBVIEW_READY_ATTEMPTS);
+        assert_eq!(racing.code, PanelErrorCode::WebviewNotReady);
+        assert_eq!(racing.action, "back");
+        assert_eq!(racing.label, "panel-t1");
+        assert_eq!(racing.attempts, WEBVIEW_READY_ATTEMPTS);
+
+        // Neither view nor lifecycle record -> the tab is really gone.
+        let gone = missing_view_error(PanelAction::Close, "panel-t2", false, WEBVIEW_READY_ATTEMPTS);
+        assert_eq!(gone.code, PanelErrorCode::TabGone);
+        assert_eq!(gone.action, "close");
+
+        for error in [racing, gone] {
+            let value = error.to_value();
+            assert_eq!(value.get("ok"), Some(&Value::Bool(false)));
+            let code = value.get("code").and_then(Value::as_str).unwrap_or_default();
+            assert!(matches!(code, "webview_not_ready" | "tab_gone"));
+            assert!(value
+                .get("hint")
+                .and_then(Value::as_str)
+                .is_some_and(|hint| !hint.is_empty()));
+            assert!(value.get("label").and_then(Value::as_str).is_some());
+        }
+    }
+
+    #[test]
+    fn panel_error_detail_and_action_names_are_stable() {
+        let error = PanelError::new(
+            PanelErrorCode::WebviewNotReady,
+            PanelAction::Navigate,
+            "panel-t3",
+            "标签页视图重建失败，请重试",
+        )
+        .with_attempts(1)
+        .with_detail("boom");
+        let value = error.to_value();
+        assert_eq!(value.get("ok"), Some(&Value::Bool(false)));
+        assert_eq!(value.get("code").and_then(Value::as_str), Some("webview_not_ready"));
+        assert_eq!(value.get("action").and_then(Value::as_str), Some("navigate"));
+        assert_eq!(value.get("detail").and_then(Value::as_str), Some("boom"));
+        assert_eq!(panel_action_name(PanelAction::PickStart), "pick_start");
+        assert_eq!(panel_action_name(PanelAction::AgentAction), "agent_action");
+    }
+
+    #[test]
+    fn tab_closed_reasons_and_event_payload_are_stable() {
+        assert_eq!(TAB_CLOSED_EVENT, "panel-browser:tab_closed");
+        let event = PanelTabClosedEvent {
+            agent_id: Some("proj-astmora".to_owned()),
+            tab_id: "t2".to_owned(),
+            label: "panel-proj-astmora__t2".to_owned(),
+            url: "https://example.com/".to_owned(),
+            reason: PanelTabClosedReason::EvictedOverLimit,
+        };
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(
+            value.get("agentId").and_then(Value::as_str),
+            Some("proj-astmora")
+        );
+        assert_eq!(value.get("tabId").and_then(Value::as_str), Some("t2"));
+        assert_eq!(
+            value.get("label").and_then(Value::as_str),
+            Some("panel-proj-astmora__t2")
+        );
+        assert_eq!(
+            value.get("url").and_then(Value::as_str),
+            Some("https://example.com/")
+        );
+        assert_eq!(
+            value.get("reason").and_then(Value::as_str),
+            Some("evicted_over_limit")
+        );
+
+        let unscoped = PanelTabClosedEvent {
+            agent_id: None,
+            tab_id: "t1".to_owned(),
+            label: "panel-t1".to_owned(),
+            url: String::new(),
+            reason: PanelTabClosedReason::UserClose,
+        };
+        let value = serde_json::to_value(&unscoped).unwrap();
+        assert!(value.get("agentId").is_none());
+        assert_eq!(
+            value.get("reason").and_then(Value::as_str),
+            Some("user_close")
+        );
+        assert_eq!(
+            serde_json::to_value(PanelTabClosedReason::IdleReclaim).unwrap(),
+            json!("idle_reclaim")
+        );
+    }
+
+    #[test]
+    fn eviction_plan_enforces_the_cap_at_open_time_and_never_evicts_keep() {
+        let base = Instant::now();
+        let tab = |label: &str, age: u64| (label.to_owned(), base - Duration::from_secs(age));
+        // Opening the 5th tab (cap 4): the pending view counts, the oldest tab hibernates.
+        let alive = vec![
+            tab("panel-t1", 400),
+            tab("panel-t2", 300),
+            tab("panel-t3", 200),
+            tab("panel-t4", 100),
+        ];
+        assert_eq!(
+            eviction_plan(alive.clone(), "panel-t5", 4, true),
+            vec!["panel-t1".to_owned()]
+        );
+        // 4 alive, nothing pending: the cap is satisfied, nobody is evicted.
+        assert!(eviction_plan(alive, "panel-t1", 4, false).is_empty());
+        // The keep tab is never selected even when it is the oldest.
+        let keep_oldest = vec![
+            tab("panel-t1", 500),
+            tab("panel-t2", 30),
+            tab("panel-t3", 20),
+            tab("panel-t4", 10),
+        ];
+        assert_eq!(
+            eviction_plan(keep_oldest, "panel-t1", 4, true),
+            vec!["panel-t2".to_owned()]
+        );
+        // Debug cap 2: opening the 3rd evicts exactly the oldest one.
+        let two = vec![tab("panel-t1", 90), tab("panel-t2", 10)];
+        assert_eq!(
+            eviction_plan(two, "panel-t3", 2, true),
+            vec!["panel-t1".to_owned()]
+        );
+        // Cap already exceeded with no pending view: evict down to the cap.
+        let five = vec![
+            tab("panel-t1", 500),
+            tab("panel-t2", 400),
+            tab("panel-t3", 300),
+            tab("panel-t4", 200),
+            tab("panel-t5", 100),
+        ];
+        assert_eq!(
+            eviction_plan(five, "panel-t5", 4, false),
+            vec!["panel-t1".to_owned()]
+        );
+    }
+
+    #[test]
+    fn expired_hidden_tabs_only_selects_ttl_elapsed_hidden_tabs() {
+        let now = Instant::now();
+        let mut map = HashMap::new();
+        map.insert(
+            "panel-t1".to_owned(),
+            TabLifecycle {
+                last_used: now,
+                hidden_since: Some(now - Duration::from_secs(301)),
+                last_margins: None,
+                last_url: Some("https://a.example/".to_owned()),
+            },
+        );
+        map.insert(
+            "panel-t2".to_owned(),
+            TabLifecycle {
+                last_used: now,
+                hidden_since: Some(now - Duration::from_secs(299)),
+                last_margins: None,
+                last_url: None,
+            },
+        );
+        map.insert(
+            "panel-t3".to_owned(),
+            TabLifecycle {
+                last_used: now,
+                hidden_since: None,
+                last_margins: None,
+                last_url: None,
+            },
+        );
+        let expired = expired_hidden_tabs(&map, now, Duration::from_secs(300));
+        assert_eq!(expired, vec!["panel-t1".to_owned()]);
+        // TTL 0 (debug harness): every hidden tab is reclaimable, active tabs never.
+        let all_hidden = expired_hidden_tabs(&map, now, Duration::from_secs(0));
+        assert!(all_hidden.contains(&"panel-t1".to_owned()));
+        assert!(all_hidden.contains(&"panel-t2".to_owned()));
+        assert!(!all_hidden.contains(&"panel-t3".to_owned()));
     }
 
     #[test]

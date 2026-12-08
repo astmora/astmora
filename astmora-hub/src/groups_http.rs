@@ -6,9 +6,9 @@ use astmora_mesh::proto::{
     GroupMemberRole, GroupMemberView, GroupMembersResponse, GroupSummaryView,
     GroupTaskListResponse, GroupTaskView, GroupView, GroupVisibility, HubBellEvent,
     JoinGroupRequestBody, JoinRequestListResponse, JoinRequestView, PostGroupEventRequest,
-    PostGroupSummaryRequest, ReviewGroupTaskRequest, ReviewJoinRequestBody,
-    SubmitGroupTaskResultRequest, UpdateGroupMemberBody, UpdateGroupRequest, UploadGroupFileMeta,
-    HEADER_FILE_META,
+    PostGroupSummaryRequest, PostGroupTypingRequest, ReviewGroupTaskRequest, ReviewJoinRequestBody,
+    SubmitGroupTaskResultRequest, UpdateGroupAgentRequest, UpdateGroupMemberBody,
+    UpdateGroupRequest, UploadGroupFileMeta, EVENT_MESSAGE, HEADER_FILE_META,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64_URL, Engine as _};
 use sha2::{Digest, Sha256};
@@ -43,6 +43,8 @@ pub(crate) struct ListGroupsQuery {
 pub(crate) struct PullEventsQuery {
     #[serde(default)]
     pub after_seq: Option<i64>,
+    #[serde(default)]
+    pub before_seq: Option<i64>,
     #[serde(default)]
     pub limit: Option<u32>,
 }
@@ -390,6 +392,21 @@ pub(crate) async fn add_group_agent(
     Ok(Json(added))
 }
 
+pub(crate) async fn update_group_agent(
+    State(state): State<AppState>,
+    Path((group_id, node_id, agent_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Result<Json<GroupAgentView>, ApiError> {
+    let (actor, body): (DeviceRecord, UpdateGroupAgentRequest) =
+        auth_device_with_body(&state, req, 16 * 1024).await?;
+    let updated = state
+        .store
+        .update_group_agent(&group_id, &node_id, &agent_id, &actor.node_id, &body, Utc::now())
+        .await?;
+    fanout_group_activity(&state, &group_id, "agent.updated").await;
+    Ok(Json(updated))
+}
+
 pub(crate) async fn remove_group_agent(
     State(state): State<AppState>,
     Path((group_id, node_id, agent_id)): Path<(String, String, String)>,
@@ -499,16 +516,19 @@ pub(crate) async fn pull_group_events(
     req: Request,
 ) -> Result<Json<astmora_mesh::proto::GroupCatchupResponse>, ApiError> {
     let dev = auth_device_no_body(&state, req).await?;
-    let catchup = state
+    let now = Utc::now();
+    let mut catchup = state
         .store
         .pull_group_catchup(
             &group_id,
             &dev.node_id,
             query.after_seq.unwrap_or(0),
+            query.before_seq,
             query.limit.unwrap_or(100),
-            Utc::now(),
+            now,
         )
         .await?;
+    catchup.typing_agents = state.bell_hub.list_group_typing(&group_id, now);
     Ok(Json(catchup))
 }
 
@@ -523,8 +543,104 @@ pub(crate) async fn post_group_event(
         .store
         .append_group_event(&group_id, &sender, &body)
         .await?;
+    if ev.kind == EVENT_MESSAGE
+        && ev.payload.get("sender_type").and_then(Value::as_str) == Some("agent")
+    {
+        if let Some(agent_id) = ev
+            .payload
+            .get("sender_agent_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            state
+                .bell_hub
+                .clear_agent_typing(&group_id, &sender.node_id, agent_id);
+        }
+    }
     fanout_event_bells(&state, &ev).await;
     Ok(Json(ev))
+}
+
+pub(crate) async fn post_group_typing(
+    State(state): State<AppState>,
+    Path(group_id): Path<String>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    let (dev, body): (DeviceRecord, PostGroupTypingRequest) =
+        auth_device_with_body(&state, req, 4 * 1024).await?;
+    let agent_id = body.agent_id.trim();
+    if agent_id.is_empty() || agent_id.chars().count() > 128 {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "agent_id must be 1..=128 characters",
+        ));
+    }
+    let agent_name: String = body.agent_name.trim().chars().take(128).collect();
+    let now = Utc::now();
+    if state
+        .store
+        .get_group_member(&group_id, &dev.node_id, now)
+        .await?
+        .is_none()
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "not a member of this group",
+        ));
+    }
+
+    let active_tool = body
+        .active_tool
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(64).collect::<String>());
+    let started_at = body
+        .started_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(64).collect::<String>());
+    let expires_at = state.bell_hub.set_group_typing(
+        &group_id,
+        &dev.node_id,
+        agent_id,
+        &agent_name,
+        body.seq,
+        body.typing,
+        body.ttl_secs.unwrap_or(60),
+        crate::events::GroupTypingActivity {
+            search_count: body.search_count,
+            tool_count: body.tool_count,
+            active_tool: active_tool.clone(),
+            started_at: started_at.clone(),
+        },
+        now,
+    );
+    let expires_at_str = expires_at.map(|ts| ts.to_rfc3339());
+    let bell = HubBellEvent::AgentTyping {
+        group_id: group_id.clone(),
+        node_id: dev.node_id.clone(),
+        agent_id: agent_id.to_owned(),
+        agent_name,
+        seq: body.seq,
+        typing: body.typing,
+        expires_at: expires_at_str,
+        search_count: body.search_count,
+        tool_count: body.tool_count,
+        active_tool,
+        started_at,
+    };
+    if let Ok(members) = state.store.list_active_group_member_ids(&group_id).await {
+        for mid in members {
+            if mid == dev.node_id {
+                continue;
+            }
+            state.bell_hub.notify_node(&mid, bell.clone());
+        }
+    }
+    Ok(Json(json!({ "ok": true })))
 }
 
 pub(crate) async fn post_group_summary(

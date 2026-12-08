@@ -73,7 +73,14 @@ impl UpdateConfig {
             .ok()
             .map(|s| s.trim().trim_end_matches('/').to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| DEFAULT_RELEASES_URL.to_string());
+            .unwrap_or_else(|| {
+                let compiled = env!("ASTMORA_BUILD_RELEASES_URL").trim().trim_end_matches('/');
+                if !compiled.is_empty() {
+                    compiled.to_string()
+                } else {
+                    DEFAULT_RELEASES_URL.to_string()
+                }
+            });
         let app_slug = std::env::var("ASTMORA_RELEASES_APP_SLUG")
             .ok()
             .map(|s| s.trim().to_string())

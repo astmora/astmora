@@ -4,13 +4,14 @@ use astmora_hub::{HubConfig, HubServer};
 use astmora_mesh::{
     identity::DeviceKeypair,
     proto::{
-        CreateGroupRequest, CreateGroupTaskRequest, DeviceCapabilitiesDto, GroupMemberRole,
-        GroupMention, GroupSpeakPolicy, GroupTaskStatus, GroupVisibility, HubBellEvent,
-        JoinRequestStatus, PeerRelation, PostGroupEventRequest, PostGroupSummaryRequest,
-        RegisterDeviceRequest, ReviewGroupTaskRequest, ReviewJoinRequestBody,
-        SubmitGroupTaskResultRequest, UpdateEndpointAddrRequest, EVENT_MESSAGE, HEADER_NODE_ID,
-        HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP, SCOPE_GROUP, SCOPE_WORKBENCH,
-        SCOPE_XFER,
+        AddGroupAgentRequest, CreateGroupRequest, CreateGroupTaskRequest, DeviceCapabilitiesDto,
+        GroupMemberRole, GroupMention, GroupSpeakPolicy, GroupTaskStatus, GroupVisibility,
+        HubBellEvent, JoinRequestStatus, PeerRelation, PostGroupEventRequest,
+        PostGroupSummaryRequest, PostGroupTypingRequest, RegisterDeviceRequest,
+        ReviewGroupTaskRequest, ReviewJoinRequestBody, SubmitGroupTaskResultRequest,
+        UpdateEndpointAddrRequest,
+        UpdateGroupAgentRequest, EVENT_MESSAGE, HEADER_NODE_ID, HEADER_NONCE, HEADER_SIGNATURE,
+        HEADER_TIMESTAMP, SCOPE_GROUP, SCOPE_WORKBENCH, SCOPE_XFER,
     },
     HubClient,
 };
@@ -661,6 +662,473 @@ async fn default_group_auto_enrolls_existing_and_new_users_and_respects_opt_out(
     assert_eq!(jr.status, JoinRequestStatus::Approved);
     let after_rejoin = newcomer.list_groups(None).await.unwrap().groups;
     assert!(after_rejoin.iter().any(|g| g.id == grp.id));
+
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn group_agent_nickname_multi_mention_and_pagination_e2e() {
+    let hub = start_test_hub().await;
+    let owner = register_user_device(&hub, "nick_owner", "OwnerHost").await;
+    let peer = register_user_device(&hub, "nick_peer", "PeerHost").await;
+    let peer_node = peer.node_id().to_string();
+
+    let grp = owner
+        .create_group(&CreateGroupRequest {
+            name: "Nickname & Paging".into(),
+            description: "".into(),
+            visibility: GroupVisibility::Public,
+            require_approval: false,
+        })
+        .await
+        .unwrap();
+    peer.request_join_group(&grp.id, "join").await.unwrap();
+
+    // 1. Add two agents on peer host and test nickname update + bell broadcast.
+    let a1 = peer
+        .add_group_agent(
+            &grp.id,
+            &AddGroupAgentRequest {
+                agent_id: "coder".into(),
+                agent_name: "开发助手".into(),
+                nickname: Some("小码".into()),
+                role: "代码评审".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(a1.nickname.as_deref(), Some("小码"));
+    assert_eq!(a1.display_name(), "小码");
+
+    peer.add_group_agent(
+        &grp.id,
+        &AddGroupAgentRequest {
+            agent_id: "ops".into(),
+            agent_name: "运维助手".into(),
+            nickname: None,
+            role: "巡检".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut owner_ws = connect_bell_ws(&owner).await;
+    let updated = peer
+        .update_group_agent(
+            &grp.id,
+            &peer_node,
+            "coder",
+            &UpdateGroupAgentRequest {
+                nickname: Some("值班架构师".into()),
+                role: Some("后端架构".into()),
+                agent_name: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.nickname.as_deref(), Some("值班架构师"));
+    assert_eq!(updated.role, "后端架构");
+
+    let mut saw_agent_updated = false;
+    for _ in 0..6 {
+        if let Ok(Some(Ok(WsMsg::Text(raw)))) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), owner_ws.next()).await
+        {
+            if let Ok(HubBellEvent::GroupActivity { kind, .. }) =
+                serde_json::from_str::<HubBellEvent>(&raw)
+            {
+                if kind == "agent.updated" {
+                    saw_agent_updated = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(saw_agent_updated, "expected agent.updated bell event");
+
+    // 2. Mention TWO agents on the SAME node in a single message — both must survive PK.
+    let multi = owner
+        .post_group_event(
+            &grp.id,
+            &PostGroupEventRequest {
+                kind: EVENT_MESSAGE.into(),
+                task_id: None,
+                body: "@值班架构师 @运维助手 一起看下".into(),
+                payload: serde_json::json!({}),
+                mentions: vec![
+                    GroupMention {
+                        node_id: peer_node.clone(),
+                        agent_id: Some("coder".into()),
+                    },
+                    GroupMention {
+                        node_id: peer_node.clone(),
+                        agent_id: Some("ops".into()),
+                    },
+                ],
+                artifact: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(multi.mentions.len(), 2);
+
+    // 3. Post 6 more messages and verify after_seq=0 returns latest N, and before_seq pages older.
+    let mut seqs = Vec::new();
+    for i in 1..=6 {
+        let ev = owner
+            .post_group_event(
+                &grp.id,
+                &PostGroupEventRequest {
+                    kind: EVENT_MESSAGE.into(),
+                    task_id: None,
+                    body: format!("msg-{i}"),
+                    payload: serde_json::json!({}),
+                    mentions: vec![],
+                    artifact: None,
+                },
+            )
+            .await
+            .unwrap();
+        seqs.push(ev.seq);
+    }
+
+    let latest_3 = peer
+        .pull_group_events_page(&grp.id, 0, None, 3)
+        .await
+        .unwrap();
+    assert!(latest_3.has_more);
+    let latest_bodies: Vec<&str> = latest_3.events.iter().map(|e| e.body.as_str()).collect();
+    assert_eq!(latest_bodies, vec!["msg-4", "msg-5", "msg-6"]);
+
+    let oldest_before = latest_3.events.first().unwrap().seq;
+    let prev_3 = peer
+        .pull_group_events_page(&grp.id, 0, Some(oldest_before), 3)
+        .await
+        .unwrap();
+    let prev_bodies: Vec<&str> = prev_3.events.iter().map(|e| e.body.as_str()).collect();
+    assert_eq!(prev_bodies, vec!["msg-1", "msg-2", "msg-3"]);
+
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn default_group_dedups_offline_same_machine_and_respects_admin_removal() {
+    let hub = start_test_hub().await;
+    let owner = register_user_device(&hub, "def_dedup_owner", "OwnerHost").await;
+
+    let grp = owner
+        .create_group(&CreateGroupRequest {
+            name: "默认体验群".into(),
+            description: "同机去重与踢人防回弹测试".into(),
+            visibility: GroupVisibility::Public,
+            require_approval: false,
+        })
+        .await
+        .unwrap();
+    hub.store()
+        .set_group_default(&grp.id, true, chrono::Utc::now())
+        .await
+        .unwrap();
+
+    let shared_mid = "mid_def_reinstall_00000001".to_owned();
+
+    // 1. Node A enrolls anonymously with machine_id -> auto-enrolled into default group (2 members).
+    let kp_a = DeviceKeypair::generate("anon-a");
+    let client_a = HubClient::new(hub.http_url().clone(), kp_a.secret_key).unwrap();
+    let dev_a = client_a
+        .enroll_device(&RegisterDeviceRequest {
+            name: "anon-a".into(),
+            legacy_device_id: None,
+            machine_id: Some(shared_mid.clone()),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            app_version: "1.0.0".into(),
+            capabilities: DeviceCapabilitiesDto::default(),
+        })
+        .await
+        .unwrap();
+    let members_1 = owner.list_group_members(&grp.id).await.unwrap().members;
+    assert_eq!(members_1.len(), 2);
+    assert!(members_1.iter().any(|m| m.node_id == dev_a.node_id));
+
+    // 2. While A is offline (no unexpired endpoint), Node B enrolls with SAME machine_id -> replaces A (still 2).
+    let kp_b = DeviceKeypair::generate("anon-b");
+    let client_b = HubClient::new(hub.http_url().clone(), kp_b.secret_key).unwrap();
+    let dev_b = client_b
+        .enroll_device(&RegisterDeviceRequest {
+            name: "anon-b".into(),
+            legacy_device_id: None,
+            machine_id: Some(shared_mid.clone()),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            app_version: "1.0.0".into(),
+            capabilities: DeviceCapabilitiesDto::default(),
+        })
+        .await
+        .unwrap();
+    let members_2 = owner.list_group_members(&grp.id).await.unwrap().members;
+    assert_eq!(members_2.len(), 2);
+    assert!(members_2.iter().any(|m| m.node_id == dev_b.node_id));
+    assert!(!members_2.iter().any(|m| m.node_id == dev_a.node_id));
+
+    // 3. While B is ONLINE, Node C enrolls with SAME machine_id -> online guard keeps B (3 members).
+    client_b
+        .publish_addr(&UpdateEndpointAddrRequest {
+            relay_url: "http://127.0.0.1:16991".into(),
+            direct_addrs: vec![],
+            capabilities: None,
+        })
+        .await
+        .unwrap();
+    let kp_c = DeviceKeypair::generate("anon-c");
+    let client_c = HubClient::new(hub.http_url().clone(), kp_c.secret_key).unwrap();
+    let dev_c = client_c
+        .enroll_device(&RegisterDeviceRequest {
+            name: "anon-c".into(),
+            legacy_device_id: None,
+            machine_id: Some(shared_mid.clone()),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            app_version: "1.0.0".into(),
+            capabilities: DeviceCapabilitiesDto::default(),
+        })
+        .await
+        .unwrap();
+    let members_3 = owner.list_group_members(&grp.id).await.unwrap().members;
+    assert_eq!(members_3.len(), 3);
+    assert!(members_3.iter().any(|m| m.node_id == dev_b.node_id));
+    assert!(members_3.iter().any(|m| m.node_id == dev_c.node_id));
+
+    // 4. Owner removes C -> C records opt-out and is NOT silently re-enrolled on list_groups.
+    owner
+        .remove_group_member(&grp.id, &dev_c.node_id)
+        .await
+        .unwrap();
+    let c_groups = client_c.list_groups(None).await.unwrap().groups;
+    assert!(!c_groups.iter().any(|g| g.id == grp.id));
+
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn group_typing_relays_over_bell_ws_and_catchup_snapshot() {
+    let hub = start_test_hub().await;
+    let owner = register_user_device(&hub, "typing-owner", "Workstation").await;
+    let peer = register_user_device(&hub, "typing-peer", "HomeServer").await;
+    let outsider = register_user_device(&hub, "typing-outsider", "Outsider").await;
+
+    let peer_node_id = peer.node_id().to_string();
+
+    let grp = owner
+        .create_group(&CreateGroupRequest {
+            name: "跨节点 Typing 协作群".into(),
+            description: "测试 AgentTyping WS 中继与 catchup 快照".into(),
+            visibility: GroupVisibility::Public,
+            require_approval: false,
+        })
+        .await
+        .unwrap();
+    peer.request_join_group(&grp.id, "join").await.unwrap();
+
+    // 1. Non-member posting typing is rejected with 403.
+    let outsider_err = outsider
+        .post_group_typing(
+            &grp.id,
+            &PostGroupTypingRequest {
+                agent_id: "rogue".into(),
+                agent_name: "Rogue".into(),
+                seq: Some(1),
+                typing: true,
+                ttl_secs: Some(60),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        outsider_err.contains("403"),
+        "expected 403 for non-member typing post, got: {outsider_err}"
+    );
+
+    let mut owner_ws = connect_bell_ws(&owner).await;
+    let mut peer_ws = connect_bell_ws(&peer).await;
+
+    // 2. Peer posts typing=true -> Owner receives AgentTyping bell, Peer does NOT echo.
+    peer.post_group_typing(
+        &grp.id,
+        &PostGroupTypingRequest {
+            agent_id: "nabe-analyst".into(),
+            agent_name: "纳贝数据查询专家".into(),
+            seq: Some(49),
+            typing: true,
+            ttl_secs: Some(60),
+            search_count: Some(2),
+            tool_count: Some(4),
+            active_tool: Some("read_file".into()),
+            started_at: Some("2026-12-08T10:00:00Z".into()),
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut saw_typing_true = false;
+    for _ in 0..8 {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(3), owner_ws.next())
+            .await
+            .expect("owner bell ws timeout")
+            .expect("owner bell stream open")
+            .expect("owner bell frame");
+        let WsMsg::Text(raw) = frame else { continue };
+        if let Ok(HubBellEvent::AgentTyping {
+            group_id,
+            node_id,
+            agent_id,
+            agent_name,
+            seq,
+            typing,
+            expires_at,
+            search_count,
+            tool_count,
+            active_tool,
+            started_at,
+        }) = serde_json::from_str::<HubBellEvent>(&raw)
+        {
+            assert_eq!(group_id, grp.id);
+            assert_eq!(node_id, peer_node_id);
+            assert_eq!(agent_id, "nabe-analyst");
+            assert_eq!(agent_name, "纳贝数据查询专家");
+            assert_eq!(seq, Some(49));
+            assert!(typing);
+            assert!(expires_at.is_some());
+            assert_eq!(search_count, Some(2));
+            assert_eq!(tool_count, Some(4));
+            assert_eq!(active_tool.as_deref(), Some("read_file"));
+            assert_eq!(started_at.as_deref(), Some("2026-12-08T10:00:00Z"));
+            saw_typing_true = true;
+            break;
+        }
+    }
+    assert!(saw_typing_true, "expected AgentTyping(true) on owner WS");
+
+    let peer_echo = tokio::time::timeout(std::time::Duration::from_millis(200), peer_ws.next()).await;
+    if let Ok(Some(Ok(WsMsg::Text(raw)))) = peer_echo {
+        assert!(
+            !matches!(
+                serde_json::from_str::<HubBellEvent>(&raw),
+                Ok(HubBellEvent::AgentTyping { .. })
+            ),
+            "sender node must not receive own AgentTyping echo: {raw}"
+        );
+    }
+
+    // 3. Owner pulls catchup -> typing_agents includes active remote agent.
+    let catchup = owner.pull_group_events(&grp.id, 0, 20).await.unwrap();
+    assert_eq!(catchup.typing_agents.len(), 1);
+    assert_eq!(catchup.typing_agents[0].node_id, peer_node_id);
+    assert_eq!(catchup.typing_agents[0].agent_id, "nabe-analyst");
+    assert_eq!(catchup.typing_agents[0].agent_name, "纳贝数据查询专家");
+    assert_eq!(catchup.typing_agents[0].seq, Some(49));
+    assert_eq!(catchup.typing_agents[0].search_count, Some(2));
+    assert_eq!(catchup.typing_agents[0].tool_count, Some(4));
+    assert_eq!(
+        catchup.typing_agents[0].active_tool.as_deref(),
+        Some("read_file")
+    );
+
+    // 4. Peer posts typing=false -> Owner receives AgentTyping(false) and catchup is empty.
+    peer.post_group_typing(
+        &grp.id,
+        &PostGroupTypingRequest {
+            agent_id: "nabe-analyst".into(),
+            agent_name: "纳贝数据查询专家".into(),
+            seq: Some(49),
+            typing: false,
+            ttl_secs: None,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut saw_typing_false = false;
+    for _ in 0..8 {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(3), owner_ws.next())
+            .await
+            .expect("owner bell ws timeout")
+            .expect("owner bell stream open")
+            .expect("owner bell frame");
+        let WsMsg::Text(raw) = frame else { continue };
+        if let Ok(HubBellEvent::AgentTyping {
+            group_id,
+            node_id,
+            agent_id,
+            typing,
+            ..
+        }) = serde_json::from_str::<HubBellEvent>(&raw)
+        {
+            if group_id == grp.id && node_id == peer_node_id && agent_id == "nabe-analyst" && !typing {
+                saw_typing_false = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_typing_false, "expected AgentTyping(false) on owner WS");
+    let catchup_after_false = owner.pull_group_events(&grp.id, 0, 20).await.unwrap();
+    assert!(catchup_after_false.typing_agents.is_empty());
+
+    // 5. Peer posts typing=true then posts an agent message -> Hub clears typing_agents automatically.
+    peer.post_group_typing(
+        &grp.id,
+        &PostGroupTypingRequest {
+            agent_id: "nabe-analyst".into(),
+            agent_name: "纳贝数据查询专家".into(),
+            seq: Some(50),
+            typing: true,
+            ttl_secs: Some(60),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        owner
+            .pull_group_events(&grp.id, 0, 20)
+            .await
+            .unwrap()
+            .typing_agents
+            .len(),
+        1
+    );
+
+    peer.post_group_event(
+        &grp.id,
+        &PostGroupEventRequest {
+            kind: EVENT_MESSAGE.into(),
+            task_id: None,
+            body: "今日流水汇总如下".into(),
+            payload: serde_json::json!({
+                "sender_type": "agent",
+                "sender_agent_id": "nabe-analyst",
+                "sender_agent_name": "纳贝数据查询专家",
+                "reply_to_seq": 50
+            }),
+            mentions: vec![],
+            artifact: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        owner
+            .pull_group_events(&grp.id, 0, 20)
+            .await
+            .unwrap()
+            .typing_agents
+            .is_empty(),
+        "posting agent message should clear Hub typing state"
+    );
 
     hub.shutdown().await;
 }

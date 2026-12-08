@@ -264,6 +264,9 @@ pub enum Command {
         workspace: Option<PathBuf>,
         no_pair: bool,
     },
+    Doctor {
+        deep_llm: bool,
+    },
     Pair {
         base: String,
         action: PairAction,
@@ -341,6 +344,8 @@ pub(crate) const HELP: &str = "\
                           管理本地 Daemon 守护进程、开机自启与日志
   astmora onboard [--home 目录] [--bind ADDR] [--workspace 目录] [--no-pair]
                           一键初始化检测环境、启动本地 Daemon 并生成多端配对二维码
+  astmora doctor [--llm]
+                          环境自检：Rust/Node 版本、server.env 关键项（不打印密钥）、端口占用、服务健康与 LLM 连通性
   astmora pair [list | revoke <设备ID> | auth <on|off>] [--json] [--base URL]
                           生成跨端扫码/粘贴配对二维码，管理已配对设备与跨网 Token 鉴权
   astmora host <ls | add <pair_uri|URL> [--name 别名] | use <主机> | probe [主机] | discover | rm <主机>>
@@ -406,6 +411,17 @@ where
         Some("onboard") => {
             args.next();
             parse_onboard(&mut args, leading_home)
+        }
+        Some("doctor") => {
+            args.next();
+            let mut deep_llm = false;
+            while let Some(flag) = args.next() {
+                match flag.as_str() {
+                    "--llm" => deep_llm = true,
+                    other => return Err(format!("未知参数 {other}（astmora doctor [--llm]）")),
+                }
+            }
+            Ok(Command::Doctor { deep_llm })
         }
         Some("pair") => {
             args.next();

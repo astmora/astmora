@@ -23,8 +23,8 @@ pub mod xfer;
 pub use identity::{compute_machine_id, DeviceKeypair, IdentityError};
 pub use iroh_base::{EndpointId, RelayUrl, SecretKey};
 pub use proto::{
-    MeshPairUri, PairInviteMode, ProtoError, SignedRequestHeaders, HEADER_HUB_KEY, SCOPE_GROUP,
-    SCOPE_WORKBENCH, SCOPE_XFER,
+    MeshPairUri, PairInviteMode, ProtoError, SignedRequestHeaders, HEADER_HUB_KEY, SCOPE_COMPUTE,
+    SCOPE_GROUP, SCOPE_WORKBENCH, SCOPE_XFER,
 };
 
 #[cfg(feature = "endpoint")]

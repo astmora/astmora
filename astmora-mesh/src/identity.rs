@@ -121,12 +121,80 @@ pub fn xdg_legacy_device_json_path() -> Option<PathBuf> {
     Some(home.join(".config").join("astmora").join("device.json"))
 }
 
+fn sanitize_hostname(raw: &str) -> Option<String> {
+    let first_line = raw.lines().next().unwrap_or(raw).trim();
+    if first_line.is_empty()
+        || first_line.eq_ignore_ascii_case("localhost")
+        || first_line.eq_ignore_ascii_case("(none)")
+    {
+        return None;
+    }
+    Some(first_line.chars().take(64).collect())
+}
+
+fn read_os_hostname() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        for path in ["/proc/sys/kernel/hostname", "/etc/hostname"] {
+            if let Ok(raw) = fs::read_to_string(path) {
+                if let Some(clean) = sanitize_hostname(&raw) {
+                    return Some(clean);
+                }
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::Command;
+        for args in [
+            ["--get", "ComputerName"].as_slice(),
+            ["--get", "LocalHostName"].as_slice(),
+        ] {
+            if let Ok(out) = Command::new("scutil").args(args).output() {
+                if out.status.success() {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    if let Some(clean) = sanitize_hostname(&text) {
+                        return Some(clean);
+                    }
+                }
+            }
+        }
+        if let Ok(out) = Command::new("hostname").arg("-s").output() {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if let Some(clean) = sanitize_hostname(&text) {
+                    return Some(clean);
+                }
+            }
+        }
+        None
+    }
+    #[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
+    {
+        use std::process::Command;
+        if let Ok(out) = Command::new("hostname").output() {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if let Some(clean) = sanitize_hostname(&text) {
+                    return Some(clean);
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 pub fn default_host_label() -> String {
     env::var("HOSTNAME")
         .or_else(|_| env::var("COMPUTERNAME"))
         .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+        .and_then(|s| sanitize_hostname(&s))
+        .or_else(read_os_hostname)
         .unwrap_or_else(|| "Astmora".to_owned())
 }
 
@@ -497,5 +565,29 @@ mod tests {
         assert_eq!(kp.stable_device_id(), "dev-xdg987654");
         assert_eq!(kp.name, "XDG Legacy Host");
         assert!(device_key_path(&migrated_home).is_file());
+    }
+
+    #[test]
+    fn sanitize_hostname_filters_empty_and_generic_names() {
+        assert_eq!(sanitize_hostname(""), None);
+        assert_eq!(sanitize_hostname("  \n"), None);
+        assert_eq!(sanitize_hostname("localhost"), None);
+        assert_eq!(sanitize_hostname("LOCALHOST\n"), None);
+        assert_eq!(sanitize_hostname("(none)"), None);
+        assert_eq!(sanitize_hostname("(NONE)\n"), None);
+        assert_eq!(
+            sanitize_hostname("home-server\nextra-line\n"),
+            Some("home-server".to_owned())
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn read_os_hostname_matches_proc_kernel_hostname_on_linux() {
+        if let Ok(raw) = fs::read_to_string("/proc/sys/kernel/hostname") {
+            if let Some(expected) = sanitize_hostname(&raw) {
+                assert_eq!(read_os_hostname(), Some(expected));
+            }
+        }
     }
 }

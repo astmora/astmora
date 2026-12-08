@@ -166,6 +166,53 @@ fn run_migrations(conn: &Connection) -> Result<(), StoreError> {
         [],
     )
     .map_err(map_sqlite_err)?;
+
+    let mut gastmt = conn
+        .prepare("PRAGMA table_info(group_agents)")
+        .map_err(map_sqlite_err)?;
+    let gacols: Vec<String> = gastmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(map_sqlite_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(map_sqlite_err)?;
+    if !gacols.is_empty() && !gacols.iter().any(|c| c == "nickname") {
+        conn.execute(
+            "ALTER TABLE group_agents ADD COLUMN nickname TEXT NOT NULL DEFAULT ''",
+            [],
+        )
+        .map_err(map_sqlite_err)?;
+    }
+
+    let mut mstmt = conn
+        .prepare("PRAGMA table_info(group_event_mentions)")
+        .map_err(map_sqlite_err)?;
+    let mpks: Vec<i64> = mstmt
+        .query_map([], |r| r.get::<_, i64>(5))
+        .map_err(map_sqlite_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(map_sqlite_err)?;
+    let pk_count = mpks.iter().filter(|&&pk| pk > 0).count();
+    if !mpks.is_empty() && pk_count < 4 {
+        conn.execute_batch(
+            "BEGIN IMMEDIATE;
+             CREATE TABLE group_event_mentions_new (
+                 group_id          TEXT NOT NULL,
+                 seq               INTEGER NOT NULL,
+                 mentioned_node_id TEXT NOT NULL,
+                 mentioned_agent   TEXT NOT NULL DEFAULT '',
+                 PRIMARY KEY (group_id, seq, mentioned_node_id, mentioned_agent),
+                 FOREIGN KEY (group_id, seq) REFERENCES group_events(group_id, seq) ON DELETE CASCADE
+             );
+             INSERT OR IGNORE INTO group_event_mentions_new (group_id, seq, mentioned_node_id, mentioned_agent)
+             SELECT group_id, seq, mentioned_node_id, COALESCE(mentioned_agent, '') FROM group_event_mentions;
+             DROP TABLE group_event_mentions;
+             ALTER TABLE group_event_mentions_new RENAME TO group_event_mentions;
+             CREATE INDEX IF NOT EXISTS idx_group_event_mentions_node
+                 ON group_event_mentions(mentioned_node_id, group_id, seq);
+             COMMIT;",
+        )
+        .map_err(map_sqlite_err)?;
+    }
     Ok(())
 }
 
@@ -1481,6 +1528,19 @@ impl HubStore for SqliteHubStore {
         self.add_group_agent_impl(group_id, host, req, now).await
     }
 
+    async fn update_group_agent(
+        &self,
+        group_id: &str,
+        target_node_id: &str,
+        agent_id: &str,
+        actor_node_id: &str,
+        req: &astmora_mesh::proto::UpdateGroupAgentRequest,
+        now: DateTime<Utc>,
+    ) -> Result<astmora_mesh::proto::GroupAgentView, StoreError> {
+        self.update_group_agent_impl(group_id, target_node_id, agent_id, actor_node_id, req, now)
+            .await
+    }
+
     async fn remove_group_agent(
         &self,
         group_id: &str,
@@ -1591,11 +1651,19 @@ impl HubStore for SqliteHubStore {
         group_id: &str,
         requester_node_id: &str,
         after_seq: i64,
+        before_seq: Option<i64>,
         limit: u32,
         now: DateTime<Utc>,
     ) -> Result<GroupCatchupResponse, StoreError> {
-        self.pull_group_catchup_impl(group_id, requester_node_id, after_seq, limit, now)
-            .await
+        self.pull_group_catchup_impl(
+            group_id,
+            requester_node_id,
+            after_seq,
+            before_seq,
+            limit,
+            now,
+        )
+        .await
     }
 
     async fn write_group_summary(

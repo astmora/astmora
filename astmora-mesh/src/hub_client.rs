@@ -18,12 +18,11 @@ use crate::proto::{
     GroupSummaryView, GroupTaskListResponse, GroupTaskView, GroupView, HubInfoResponse,
     JoinGroupRequestBody, JoinRequestListResponse, JoinRequestView, NodeAddrResponse,
     NodeListResponse, PatchDeviceRequest, PeerGrantsResponse, PostGroupEventRequest,
-    PostGroupSummaryRequest, RedeemPairInviteRequest, RegisterDeviceRequest,
+    PostGroupSummaryRequest, PostGroupTypingRequest, RedeemPairInviteRequest, RegisterDeviceRequest,
     ReviewGroupTaskRequest, ReviewJoinRequestBody, RevokeDeviceResponse, SignedRequestHeaders,
-    SubmitGroupTaskResultRequest, UpdateEndpointAddrRequest, UpdateGroupMemberBody,
-    UpdateGroupRequest, UploadGroupFileMeta, HEADER_FILE_META, HEADER_HUB_KEY, HEADER_NODE_ID,
-    HEADER_NONCE,
-    HEADER_SIGNATURE, HEADER_TIMESTAMP,
+    SubmitGroupTaskResultRequest, UpdateEndpointAddrRequest, UpdateGroupAgentRequest,
+    UpdateGroupMemberBody, UpdateGroupRequest, UploadGroupFileMeta, HEADER_FILE_META,
+    HEADER_HUB_KEY, HEADER_NODE_ID, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP,
 };
 
 #[derive(Debug, Error)]
@@ -496,6 +495,18 @@ impl HubClient {
             .await
     }
 
+    pub async fn update_group_agent(
+        &self,
+        group_id: &str,
+        node_id: &str,
+        agent_id: &str,
+        body: &UpdateGroupAgentRequest,
+    ) -> Result<GroupAgentView, HubClientError> {
+        let path = format!("/api/v1/groups/{group_id}/agents/{node_id}/{agent_id}");
+        self.send_signed(Method::PATCH, &path, Some(body), false)
+            .await
+    }
+
     pub async fn remove_group_agent(
         &self,
         group_id: &str,
@@ -548,7 +559,22 @@ impl HubClient {
         after_seq: i64,
         limit: u32,
     ) -> Result<GroupCatchupResponse, HubClientError> {
-        let path = format!("/api/v1/groups/{group_id}/events?after_seq={after_seq}&limit={limit}");
+        self.pull_group_events_page(group_id, after_seq, None, limit)
+            .await
+    }
+
+    pub async fn pull_group_events_page(
+        &self,
+        group_id: &str,
+        after_seq: i64,
+        before_seq: Option<i64>,
+        limit: u32,
+    ) -> Result<GroupCatchupResponse, HubClientError> {
+        let mut path =
+            format!("/api/v1/groups/{group_id}/events?after_seq={after_seq}&limit={limit}");
+        if let Some(before) = before_seq {
+            path.push_str(&format!("&before_seq={before}"));
+        }
         self.send_signed::<(), GroupCatchupResponse>(Method::GET, &path, None, false)
             .await
     }
@@ -561,6 +587,18 @@ impl HubClient {
         let path = format!("/api/v1/groups/{group_id}/events");
         self.send_signed(Method::POST, &path, Some(body), false)
             .await
+    }
+
+    pub async fn post_group_typing(
+        &self,
+        group_id: &str,
+        body: &PostGroupTypingRequest,
+    ) -> Result<(), HubClientError> {
+        let path = format!("/api/v1/groups/{group_id}/typing");
+        let _: serde_json::Value = self
+            .send_signed(Method::POST, &path, Some(body), false)
+            .await?;
+        Ok(())
     }
 
     pub async fn post_group_summary(

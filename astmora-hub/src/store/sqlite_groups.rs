@@ -1,10 +1,11 @@
 use astmora_mesh::proto::{
     AddGroupAgentRequest, ArtifactRef, CreateGroupRequest, CreateGroupTaskRequest, GroupAgentView,
-    GroupCatchupResponse, GroupEventView, GroupFileView, GroupMemberRole, GroupMemberView,
-    GroupMention, GroupSpeakPolicy, GroupSummaryView, GroupTaskStatus, GroupTaskView, GroupView,
-    GroupVisibility, JoinRequestStatus, JoinRequestView, PostGroupEventRequest,
-    PostGroupSummaryRequest, ReviewGroupTaskRequest, ReviewJoinRequestBody,
-    SubmitGroupTaskResultRequest, UpdateGroupMemberBody, UpdateGroupRequest, EVENT_MEMBER_JOINED,
+    GroupCatchupResponse, GroupEventView, GroupFileView, GroupKind, GroupMemberRole,
+    GroupMemberView, GroupMention, GroupSpeakPolicy, GroupSummaryView, GroupTaskStatus,
+    GroupTaskView, GroupView, GroupVisibility, JoinRequestStatus, JoinRequestView,
+    PostGroupEventRequest, PostGroupSummaryRequest, ReviewGroupTaskRequest, ReviewJoinRequestBody,
+    SubmitGroupTaskResultRequest, UpdateGroupAgentRequest, UpdateGroupMemberBody,
+    UpdateGroupRequest, EVENT_MEMBER_JOINED,
     EVENT_MEMBER_REMOVED,
     EVENT_RESULT_SUBMIT, EVENT_SUMMARY_CHECKPOINT, EVENT_TASK_ACCEPT, EVENT_TASK_CLAIM,
     EVENT_TASK_CREATE, EVENT_TASK_RECLAIM, EVENT_TASK_REJECT,
@@ -57,6 +58,7 @@ CREATE TABLE IF NOT EXISTS group_agents (
     node_id          TEXT NOT NULL REFERENCES devices(node_id) ON DELETE CASCADE,
     agent_id         TEXT NOT NULL,
     agent_name       TEXT NOT NULL,
+    nickname         TEXT NOT NULL DEFAULT '',
     role             TEXT NOT NULL DEFAULT '',
     added_by_node_id TEXT NOT NULL,
     created_at       TEXT NOT NULL,
@@ -116,8 +118,8 @@ CREATE TABLE IF NOT EXISTS group_event_mentions (
     group_id          TEXT NOT NULL,
     seq               INTEGER NOT NULL,
     mentioned_node_id TEXT NOT NULL,
-    mentioned_agent   TEXT,
-    PRIMARY KEY (group_id, seq, mentioned_node_id),
+    mentioned_agent   TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (group_id, seq, mentioned_node_id, mentioned_agent),
     FOREIGN KEY (group_id, seq) REFERENCES group_events(group_id, seq) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_group_event_mentions_node
@@ -252,6 +254,9 @@ fn read_group_row(r: &rusqlite::Row<'_>) -> Result<GroupView, rusqlite::Error> {
         id: r.get(0)?,
         name: r.get(1)?,
         description: r.get(2)?,
+        group_kind: GroupKind::MeshE2ee,
+        state_machine_kind: None,
+        target_agent_id: None,
         visibility: parse_visibility(&vis_s),
         require_approval: req_app != 0,
         is_default: is_def != 0,
@@ -308,6 +313,28 @@ pub(super) fn ensure_default_groups_for_node_sync(
             params![node_id, now_str],
         )
         .map_err(map_sqlite_err)?;
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT g.id
+             FROM groups g
+             JOIN group_members gm ON gm.group_id = g.id AND gm.node_id = ?1
+             WHERE g.is_default = 1
+               AND g.visibility = 'public'
+               AND g.require_approval = 0",
+        )
+        .map_err(map_sqlite_err)?;
+    let default_group_ids: Vec<String> = stmt
+        .query_map(params![node_id], |r| r.get(0))
+        .map_err(map_sqlite_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(map_sqlite_err)?;
+    drop(stmt);
+
+    for gid in default_group_ids {
+        replace_stale_same_machine_members_tx(conn, &gid, node_id, now_str)?;
+    }
+
     Ok(inserted)
 }
 
@@ -501,7 +528,12 @@ fn append_event_tx(
         tx.execute(
             "INSERT OR IGNORE INTO group_event_mentions (group_id, seq, mentioned_node_id, mentioned_agent)
              VALUES (?1, ?2, ?3, ?4)",
-            params![group_id, next_seq, m.node_id, m.agent_id],
+            params![
+                group_id,
+                next_seq,
+                m.node_id,
+                m.agent_id.as_deref().unwrap_or("")
+            ],
         )
         .map_err(map_sqlite_err)?;
     }
@@ -844,10 +876,28 @@ impl SqliteHubStore {
                     "INSERT OR IGNORE INTO group_members (group_id, node_id, role, speak_policy, joined_at)
                      SELECT ?1, d.node_id, 'member', 'mention_only', ?2
                      FROM devices d
+                     LEFT JOIN device_endpoints e ON e.node_id = d.node_id
                      WHERE d.revoked_at IS NULL
                        AND NOT EXISTS (
                            SELECT 1 FROM group_default_opt_outs o
                            WHERE o.group_id = ?1 AND o.node_id = d.node_id
+                       )
+                       AND (
+                           TRIM(COALESCE(d.machine_id, '')) = ''
+                           OR (e.expires_at IS NOT NULL AND e.expires_at > ?2)
+                           OR NOT EXISTS (
+                               SELECT 1
+                               FROM devices d2
+                               LEFT JOIN device_endpoints e2 ON e2.node_id = d2.node_id
+                               WHERE d2.revoked_at IS NULL
+                                 AND d2.machine_id = d.machine_id
+                                 AND d2.node_id != d.node_id
+                                 AND (
+                                     (e2.expires_at IS NOT NULL AND e2.expires_at > ?2)
+                                     OR (d2.last_seen_at > d.last_seen_at)
+                                     OR (d2.last_seen_at = d.last_seen_at AND d2.node_id > d.node_id)
+                                 )
+                           )
                        )",
                     params![group_id, now_str],
                 )
@@ -1114,7 +1164,7 @@ impl SqliteHubStore {
                 params![group_id, target_node_id],
             )
             .map_err(map_sqlite_err)?;
-            if is_default_group && actor_node_id == target_node_id {
+            if is_default_group {
                 tx.execute(
                     "INSERT OR REPLACE INTO group_default_opt_outs (group_id, node_id, opted_out_at)
                      VALUES (?1, ?2, ?3)",
@@ -1504,6 +1554,7 @@ impl SqliteHubStore {
         group_id: &str,
         requester_node_id: &str,
         after_seq: i64,
+        before_seq: Option<i64>,
         limit: u32,
         now: DateTime<Utc>,
     ) -> Result<GroupCatchupResponse, StoreError> {
@@ -1522,7 +1573,7 @@ impl SqliteHubStore {
             let s = group.last_summary_seq;
             let l = group.latest_seq;
 
-            let summary = if w < s && s > 0 {
+            let summary = if before_seq.is_none() && w < s && s > 0 {
                 conn.query_row(
                     "SELECT group_id, from_seq, to_seq, summary_text, author_node_id, created_at
                      FROM group_summaries
@@ -1545,28 +1596,78 @@ impl SqliteHubStore {
                 None
             };
 
-            let tail_after = w.max(s);
-            let mut ev_stmt = conn
-                .prepare(
-                    "SELECT group_id, seq, kind, sender_node_id, sender_name, task_id, body,
-                            payload_json, mentions_json, artifact_json, created_at
-                     FROM group_events
-                     WHERE group_id = ?1 AND seq > ?2
-                     ORDER BY seq ASC
-                     LIMIT ?3",
-                )
-                .map_err(map_sqlite_err)?;
-            let mut events: Vec<GroupEventView> = ev_stmt
-                .query_map(params![group_id, tail_after, lim + 1], read_event_row)
-                .map_err(map_sqlite_err)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(map_sqlite_err)?;
-            drop(ev_stmt);
-
-            let has_more = events.len() > lim as usize;
-            if has_more {
-                events.truncate(lim as usize);
-            }
+            let (events, has_more) = if let Some(b) = before_seq {
+                let b_clean = b.max(0);
+                let mut ev_stmt = conn
+                    .prepare(
+                        "SELECT group_id, seq, kind, sender_node_id, sender_name, task_id, body,
+                                payload_json, mentions_json, artifact_json, created_at
+                         FROM group_events
+                         WHERE group_id = ?1 AND seq > ?2 AND seq < ?3
+                         ORDER BY seq DESC
+                         LIMIT ?4",
+                    )
+                    .map_err(map_sqlite_err)?;
+                let mut rows: Vec<GroupEventView> = ev_stmt
+                    .query_map(params![group_id, w, b_clean, lim + 1], read_event_row)
+                    .map_err(map_sqlite_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(map_sqlite_err)?;
+                drop(ev_stmt);
+                let more = rows.len() > lim as usize;
+                if more {
+                    rows.truncate(lim as usize);
+                }
+                rows.reverse();
+                (rows, more)
+            } else if w <= 0 {
+                let tail_after = w.max(s);
+                let mut ev_stmt = conn
+                    .prepare(
+                        "SELECT group_id, seq, kind, sender_node_id, sender_name, task_id, body,
+                                payload_json, mentions_json, artifact_json, created_at
+                         FROM group_events
+                         WHERE group_id = ?1 AND seq > ?2
+                         ORDER BY seq DESC
+                         LIMIT ?3",
+                    )
+                    .map_err(map_sqlite_err)?;
+                let mut rows: Vec<GroupEventView> = ev_stmt
+                    .query_map(params![group_id, tail_after, lim + 1], read_event_row)
+                    .map_err(map_sqlite_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(map_sqlite_err)?;
+                drop(ev_stmt);
+                let more = rows.len() > lim as usize;
+                if more {
+                    rows.truncate(lim as usize);
+                }
+                rows.reverse();
+                (rows, more)
+            } else {
+                let tail_after = w.max(s);
+                let mut ev_stmt = conn
+                    .prepare(
+                        "SELECT group_id, seq, kind, sender_node_id, sender_name, task_id, body,
+                                payload_json, mentions_json, artifact_json, created_at
+                         FROM group_events
+                         WHERE group_id = ?1 AND seq > ?2
+                         ORDER BY seq ASC
+                         LIMIT ?3",
+                    )
+                    .map_err(map_sqlite_err)?;
+                let mut rows: Vec<GroupEventView> = ev_stmt
+                    .query_map(params![group_id, tail_after, lim + 1], read_event_row)
+                    .map_err(map_sqlite_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(map_sqlite_err)?;
+                drop(ev_stmt);
+                let more = rows.len() > lim as usize;
+                if more {
+                    rows.truncate(lim as usize);
+                }
+                (rows, more)
+            };
 
             let mut m_stmt = conn
                 .prepare(
@@ -1631,6 +1732,7 @@ impl SqliteHubStore {
                 events,
                 mention_events,
                 has_more,
+                typing_agents: Vec::new(),
             })
         })
         .await
@@ -2139,7 +2241,7 @@ impl SqliteHubStore {
         self.run(move |conn| {
             let mut stmt = conn
                 .prepare(
-                    "SELECT ga.group_id, ga.node_id, ga.agent_id, ga.agent_name, ga.role,
+                    "SELECT ga.group_id, ga.node_id, ga.agent_id, ga.agent_name, ga.nickname, ga.role,
                             d.name,
                             CASE WHEN e.expires_at IS NOT NULL AND e.expires_at > ?2 THEN 1 ELSE 0 END AS online,
                             ga.added_by_node_id, ga.created_at
@@ -2153,17 +2255,24 @@ impl SqliteHubStore {
                 .map_err(map_sqlite_err)?;
             let rows = stmt
                 .query_map(params![group_id, now_str], |r| {
-                    let online_i: i64 = r.get(6)?;
+                    let online_i: i64 = r.get(7)?;
+                    let nick_raw: String = r.get(4)?;
+                    let nickname = if nick_raw.trim().is_empty() {
+                        None
+                    } else {
+                        Some(nick_raw.trim().to_owned())
+                    };
                     Ok(GroupAgentView {
                         group_id: r.get(0)?,
                         node_id: r.get(1)?,
                         agent_id: r.get(2)?,
                         agent_name: r.get(3)?,
-                        role: r.get(4)?,
-                        device_name: r.get(5)?,
+                        nickname,
+                        role: r.get(5)?,
+                        device_name: r.get(6)?,
                         online: online_i != 0,
-                        added_by_node_id: r.get(7)?,
-                        created_at: r.get(8)?,
+                        added_by_node_id: r.get(8)?,
+                        created_at: r.get(9)?,
                     })
                 })
                 .map_err(map_sqlite_err)?;
@@ -2193,6 +2302,13 @@ impl SqliteHubStore {
                 trimmed.chars().take(80).collect()
             }
         };
+        let nickname_str: String = req
+            .nickname
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(60).collect())
+            .unwrap_or_default();
         let role: String = req.role.trim().chars().take(120).collect();
         let now_str = now.to_rfc3339();
 
@@ -2202,15 +2318,18 @@ impl SqliteHubStore {
             }
             conn.execute(
                 "INSERT INTO group_agents
-                    (group_id, node_id, agent_id, agent_name, role, added_by_node_id, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                    (group_id, node_id, agent_id, agent_name, nickname, role, added_by_node_id, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT(group_id, node_id, agent_id)
-                 DO UPDATE SET agent_name = excluded.agent_name, role = excluded.role",
+                 DO UPDATE SET agent_name = excluded.agent_name,
+                               nickname = CASE WHEN excluded.nickname != '' THEN excluded.nickname ELSE group_agents.nickname END,
+                               role = excluded.role",
                 params![
                     group_id,
                     host.node_id,
                     agent_id,
                     agent_name,
+                    nickname_str,
                     role,
                     host.node_id,
                     now_str
@@ -2218,29 +2337,139 @@ impl SqliteHubStore {
             )
             .map_err(map_sqlite_err)?;
 
-            let online = conn
-                .query_row(
-                    "SELECT CASE WHEN e.expires_at IS NOT NULL AND e.expires_at > ?2 THEN 1 ELSE 0 END
-                     FROM devices d
-                     LEFT JOIN device_endpoints e ON e.node_id = d.node_id
-                     WHERE d.node_id = ?1",
-                    params![host.node_id, now_str],
-                    |r| r.get::<_, i64>(0),
-                )
-                .unwrap_or(1)
-                != 0;
+            conn.query_row(
+                "SELECT ga.group_id, ga.node_id, ga.agent_id, ga.agent_name, ga.nickname, ga.role,
+                        d.name,
+                        CASE WHEN e.expires_at IS NOT NULL AND e.expires_at > ?4 THEN 1 ELSE 0 END AS online,
+                        ga.added_by_node_id, ga.created_at
+                 FROM group_agents ga
+                 JOIN devices d ON d.node_id = ga.node_id
+                 LEFT JOIN device_endpoints e ON e.node_id = d.node_id
+                 WHERE ga.group_id = ?1 AND ga.node_id = ?2 AND ga.agent_id = ?3",
+                params![group_id, host.node_id, agent_id, now_str],
+                |r| {
+                    let online_i: i64 = r.get(7)?;
+                    let nick_raw: String = r.get(4)?;
+                    let nickname = if nick_raw.trim().is_empty() {
+                        None
+                    } else {
+                        Some(nick_raw.trim().to_owned())
+                    };
+                    Ok(GroupAgentView {
+                        group_id: r.get(0)?,
+                        node_id: r.get(1)?,
+                        agent_id: r.get(2)?,
+                        agent_name: r.get(3)?,
+                        nickname,
+                        role: r.get(5)?,
+                        device_name: r.get(6)?,
+                        online: online_i != 0,
+                        added_by_node_id: r.get(8)?,
+                        created_at: r.get(9)?,
+                    })
+                },
+            )
+            .map_err(map_sqlite_err)
+        })
+        .await
+    }
 
-            Ok(GroupAgentView {
-                group_id,
-                node_id: host.node_id.clone(),
-                agent_id,
-                agent_name,
-                role,
-                device_name: host.name,
-                online,
-                added_by_node_id: host.node_id,
-                created_at: now_str,
-            })
+    pub(super) async fn update_group_agent_impl(
+        &self,
+        group_id: &str,
+        target_node_id: &str,
+        agent_id: &str,
+        actor_node_id: &str,
+        req: &UpdateGroupAgentRequest,
+        now: DateTime<Utc>,
+    ) -> Result<GroupAgentView, StoreError> {
+        let group_id = group_id.to_owned();
+        let target_node_id = target_node_id.to_owned();
+        let agent_id = agent_id.to_owned();
+        let actor_node_id = actor_node_id.to_owned();
+        let req = req.clone();
+        let now_str = now.to_rfc3339();
+        self.run(move |conn| {
+            let actor = fetch_member_sync(conn, &group_id, &actor_node_id, &now_str)?
+                .ok_or_else(|| StoreError::Forbidden("not a member of this group".into()))?;
+            let is_admin = matches!(actor.role, GroupMemberRole::Owner | GroupMemberRole::Admin);
+            if !is_admin && actor_node_id != target_node_id {
+                return Err(StoreError::Forbidden(
+                    "only the owning host or group owner/admin can update an agent".into(),
+                ));
+            }
+            let current: Option<(String, String, String)> = conn
+                .query_row(
+                    "SELECT agent_name, nickname, role
+                     FROM group_agents
+                     WHERE group_id = ?1 AND node_id = ?2 AND agent_id = ?3",
+                    params![group_id, target_node_id, agent_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(map_sqlite_err)?;
+            let Some((cur_name, cur_nick, cur_role)) = current else {
+                return Err(StoreError::NotFound("group agent not found".into()));
+            };
+            let next_name = match req.agent_name.as_deref() {
+                Some(raw) if !raw.trim().is_empty() => raw.trim().chars().take(80).collect(),
+                _ => cur_name,
+            };
+            let next_nick = match req.nickname.as_deref() {
+                Some(raw) => raw.trim().chars().take(60).collect(),
+                None => cur_nick,
+            };
+            let next_role = match req.role.as_deref() {
+                Some(raw) => raw.trim().chars().take(120).collect(),
+                None => cur_role,
+            };
+            conn.execute(
+                "UPDATE group_agents
+                 SET agent_name = ?4, nickname = ?5, role = ?6
+                 WHERE group_id = ?1 AND node_id = ?2 AND agent_id = ?3",
+                params![
+                    group_id,
+                    target_node_id,
+                    agent_id,
+                    next_name,
+                    next_nick,
+                    next_role
+                ],
+            )
+            .map_err(map_sqlite_err)?;
+            conn.query_row(
+                "SELECT ga.group_id, ga.node_id, ga.agent_id, ga.agent_name, ga.nickname, ga.role,
+                        d.name,
+                        CASE WHEN e.expires_at IS NOT NULL AND e.expires_at > ?4 THEN 1 ELSE 0 END AS online,
+                        ga.added_by_node_id, ga.created_at
+                 FROM group_agents ga
+                 JOIN devices d ON d.node_id = ga.node_id
+                 LEFT JOIN device_endpoints e ON e.node_id = d.node_id
+                 WHERE ga.group_id = ?1 AND ga.node_id = ?2 AND ga.agent_id = ?3",
+                params![group_id, target_node_id, agent_id, now_str],
+                |r| {
+                    let online_i: i64 = r.get(7)?;
+                    let nick_raw: String = r.get(4)?;
+                    let nickname = if nick_raw.trim().is_empty() {
+                        None
+                    } else {
+                        Some(nick_raw.trim().to_owned())
+                    };
+                    Ok(GroupAgentView {
+                        group_id: r.get(0)?,
+                        node_id: r.get(1)?,
+                        agent_id: r.get(2)?,
+                        agent_name: r.get(3)?,
+                        nickname,
+                        role: r.get(5)?,
+                        device_name: r.get(6)?,
+                        online: online_i != 0,
+                        added_by_node_id: r.get(8)?,
+                        created_at: r.get(9)?,
+                    })
+                },
+            )
+            .map_err(map_sqlite_err)
         })
         .await
     }

@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     hub_client::{HubClient, HubClientError},
-    proto::{PeerRelation, SCOPE_GROUP, SCOPE_WORKBENCH, SCOPE_XFER},
+    proto::{PeerRelation, SCOPE_COMPUTE, SCOPE_GROUP, SCOPE_WORKBENCH, SCOPE_XFER},
 };
 
 pub const ALPN_PING: &[u8] = b"/astmora/ping/1";
@@ -28,7 +28,12 @@ impl PeerAuthInfo {
         }
         match alpn {
             ALPN_PING => true,
-            ALPN_WORKBENCH => self.scopes.iter().any(|s| s == SCOPE_WORKBENCH),
+            // `compute` may open the workbench tunnel so catalog / ACP / LLM proxy RPCs
+            // can flow. HTTP handlers still reject disk, shell, and every other route.
+            ALPN_WORKBENCH => self
+                .scopes
+                .iter()
+                .any(|s| s == SCOPE_WORKBENCH || s == SCOPE_COMPUTE),
             ALPN_XFER => self.scopes.iter().any(|s| s == SCOPE_XFER),
             ALPN_GROUP => self.scopes.iter().any(|s| s == SCOPE_GROUP),
             _ => false,
@@ -138,5 +143,19 @@ mod tests {
             !group_peer.allows_alpn(ALPN_WORKBENCH),
             "group_peer must not gain /astmora/workbench/1 without an explicit workbench grant"
         );
+    }
+
+    #[test]
+    fn compute_scope_opens_workbench_tunnel_but_not_xfer_or_group() {
+        let compute_peer = PeerAuthInfo {
+            remote_node_id: "peer_ext".into(),
+            account_id: "acc_ext".into(),
+            is_same_account: false,
+            scopes: vec![SCOPE_COMPUTE.into()],
+        };
+        assert!(compute_peer.allows_alpn(ALPN_PING));
+        assert!(compute_peer.allows_alpn(ALPN_WORKBENCH));
+        assert!(!compute_peer.allows_alpn(ALPN_XFER));
+        assert!(!compute_peer.allows_alpn(ALPN_GROUP));
     }
 }

@@ -1,5 +1,6 @@
 mod cli;
 mod daemon_ctl;
+mod doctor;
 mod editor;
 mod group_ctl;
 mod hands;
@@ -74,6 +75,9 @@ async fn main() {
             daemon_ctl::run_onboard(&resolved, &base, bind, workspace, no_pair).await
         }
         cli::Command::Pair { base, action } => daemon_ctl::run_pair(&base, action).await,
+        cli::Command::Doctor { deep_llm } => {
+            doctor::run_doctor(doctor::DoctorOptions { deep_llm }).await
+        }
         cli::Command::Host { home, base, action } => {
             let resolved = daemon_ctl::resolve_home(home.as_deref());
             daemon_ctl::run_host(&resolved, &base, action).await

@@ -17,6 +17,8 @@ pub const HEADER_FILE_META: &str = "x-astmora-file-meta";
 pub const SCOPE_WORKBENCH: &str = "workbench";
 pub const SCOPE_XFER: &str = "xfer";
 pub const SCOPE_GROUP: &str = "group";
+/// Remote catalog + API/ACP proxy only. Does not grant disk, shell, or workbench APIs.
+pub const SCOPE_COMPUTE: &str = "compute";
 
 pub const MESH_PAIR_SCHEME: &str = "astmora://mesh-pair?";
 
@@ -409,6 +411,15 @@ fn default_true() -> bool {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum GroupKind {
+    #[default]
+    MeshE2ee,
+    LocalChat,
+    StateMachine,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum GroupVisibility {
     Public,
     #[default]
@@ -504,6 +515,12 @@ pub struct GroupView {
     pub name: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default)]
+    pub group_kind: GroupKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_machine_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_agent_id: Option<String>,
     pub visibility: GroupVisibility,
     pub require_approval: bool,
     #[serde(default)]
@@ -550,6 +567,8 @@ pub struct GroupAgentView {
     pub node_id: String,
     pub agent_id: String,
     pub agent_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nickname: Option<String>,
     #[serde(default)]
     pub role: String,
     pub device_name: String,
@@ -559,13 +578,38 @@ pub struct GroupAgentView {
     pub created_at: String,
 }
 
+impl GroupAgentView {
+    pub fn display_name(&self) -> &str {
+        if let Some(nick) = self.nickname.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return nick;
+        }
+        let name = self.agent_name.trim();
+        if !name.is_empty() {
+            return name;
+        }
+        &self.agent_id
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AddGroupAgentRequest {
     pub agent_id: String,
     #[serde(default)]
     pub agent_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nickname: Option<String>,
     #[serde(default)]
     pub role: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct UpdateGroupAgentRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nickname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -670,6 +714,47 @@ pub struct PostGroupSummaryRequest {
     pub summary_text: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostGroupTypingRequest {
+    pub agent_id: String,
+    #[serde(default)]
+    pub agent_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<i64>,
+    pub typing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupTypingState {
+    pub group_id: String,
+    pub node_id: String,
+    pub agent_id: String,
+    #[serde(default)]
+    pub agent_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<i64>,
+    pub updated_at: String,
+    pub expires_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GroupCatchupResponse {
     pub group_id: String,
@@ -686,6 +771,8 @@ pub struct GroupCatchupResponse {
     pub mention_events: Vec<GroupEventView>,
     #[serde(default)]
     pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub typing_agents: Vec<GroupTypingState>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -773,6 +860,26 @@ pub enum HubBellEvent {
         group_id: String,
         seq: i64,
         kind: String,
+    },
+    AgentTyping {
+        group_id: String,
+        node_id: String,
+        agent_id: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        agent_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<i64>,
+        typing: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        search_count: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_count: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_tool: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        started_at: Option<String>,
     },
     DeviceRevoked {
         node_id: String,
@@ -886,5 +993,73 @@ mod tests {
         assert_eq!(parsed.name, "Studio Mac");
 
         assert!(MeshPairUri::parse("astmora://pair?id=1").is_err());
+    }
+
+    #[test]
+    fn group_typing_proto_roundtrip_and_backcompat() {
+        let req = PostGroupTypingRequest {
+            agent_id: "nabe-analyst".into(),
+            agent_name: "纳贝数据查询专家".into(),
+            seq: Some(49),
+            typing: true,
+            ttl_secs: Some(60),
+            search_count: Some(3),
+            tool_count: Some(5),
+            active_tool: Some("read_file".into()),
+            started_at: Some("2026-12-07T08:59:00Z".into()),
+        };
+        let req_json = serde_json::to_string(&req).unwrap();
+        let decoded_req: PostGroupTypingRequest = serde_json::from_str(&req_json).unwrap();
+        assert_eq!(decoded_req, req);
+
+        let bell = HubBellEvent::AgentTyping {
+            group_id: "grp_123".into(),
+            node_id: "node_b".into(),
+            agent_id: "nabe-analyst".into(),
+            agent_name: "纳贝数据查询专家".into(),
+            seq: Some(49),
+            typing: true,
+            expires_at: Some("2026-12-07T09:00:00Z".into()),
+            search_count: Some(3),
+            tool_count: Some(5),
+            active_tool: Some("read_file".into()),
+            started_at: Some("2026-12-07T08:59:00Z".into()),
+        };
+        let bell_json = serde_json::to_string(&bell).unwrap();
+        let decoded_bell: HubBellEvent = serde_json::from_str(&bell_json).unwrap();
+        assert_eq!(decoded_bell, bell);
+
+        // Older peers/Hubs omit live activity fields.
+        let legacy_bell = r#"{
+            "type": "agent_typing",
+            "group_id": "grp_123",
+            "node_id": "node_b",
+            "agent_id": "nabe-analyst",
+            "typing": true
+        }"#;
+        let parsed_bell: HubBellEvent = serde_json::from_str(legacy_bell).unwrap();
+        assert!(matches!(
+            parsed_bell,
+            HubBellEvent::AgentTyping {
+                search_count: None,
+                tool_count: None,
+                active_tool: None,
+                started_at: None,
+                ..
+            }
+        ));
+
+        // Older Hubs omit `typing_agents` in catchup responses.
+        let legacy_catchup = r#"{
+            "group_id": "grp_123",
+            "watermark_w": 0,
+            "summary_seq_s": 0,
+            "latest_seq_l": 10,
+            "events": [],
+            "mention_events": [],
+            "has_more": false
+        }"#;
+        let parsed: GroupCatchupResponse = serde_json::from_str(legacy_catchup).unwrap();
+        assert!(parsed.typing_agents.is_empty());
     }
 }
