@@ -18,6 +18,7 @@ use super::{
     models::*,
     owner::derive_project_slug,
     router::{resolve_project_root_path, resolve_safe_subpath},
+    testcases::*,
     ProjectEngine,
 };
 
@@ -43,7 +44,11 @@ impl ProjectToolProvider {
         {
             return Ok(pid.to_owned());
         }
-        if let Some(proj) = self.engine.store.find_project_by_owner_agent(&ctx.agent.id)? {
+        if let Some(proj) = self
+            .engine
+            .store
+            .find_project_by_owner_agent(&ctx.agent.id)?
+        {
             return Ok(proj.id);
         }
         let active = self.engine.store.list_active_projects()?;
@@ -269,6 +274,9 @@ impl ProjectToolProvider {
                                 "knowledge_context".to_owned(),
                                 self.build_project_knowledge_context(&snap.project),
                             );
+                            if let Ok(test_ov) = self.engine.store.get_test_overview(&pid, false) {
+                                obj.insert("test_summary".to_owned(), json!(test_ov.summary));
+                            }
                         }
                         ok_json(val)
                     }
@@ -322,8 +330,7 @@ impl ProjectToolProvider {
                     }
                 }
                 if let Some(props_val) = args.get("custom_props") {
-                    if let Ok(props) =
-                        serde_json::from_value::<Vec<CustomProp>>(props_val.clone())
+                    if let Ok(props) = serde_json::from_value::<Vec<CustomProp>>(props_val.clone())
                     {
                         next_meta.custom_props = props;
                         meta_changed = true;
@@ -354,6 +361,10 @@ impl ProjectToolProvider {
                     workspace_dir: opt_str(args, "workspace_dir"),
                     git_url,
                     cover: opt_str(args, "cover"),
+                    chat_group_id: args
+                        .get("chat_group_id")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_owned()),
                     meta: if meta_changed { Some(next_meta) } else { None },
                     ..Default::default()
                 };
@@ -367,11 +378,14 @@ impl ProjectToolProvider {
                     return ToolOutput::err("action='create_list' requires 'name'");
                 };
                 let color = opt_str(args, "color").unwrap_or_else(|| "blue".to_owned());
-                match self
-                    .engine
-                    .store
-                    .create_list(&pid, CreateListInput { name, color })
-                {
+                match self.engine.store.create_list(
+                    &pid,
+                    CreateListInput {
+                        name,
+                        color,
+                        workflow_stage: opt_str(args, "workflow_stage"),
+                    },
+                ) {
                     Ok(list) => ok_json(json!({ "ok": true, "list": list })),
                     Err(e) => ToolOutput::err(e),
                 }
@@ -383,6 +397,7 @@ impl ProjectToolProvider {
                 let input = UpdateListInput {
                     name: opt_str(args, "name"),
                     color: opt_str(args, "color"),
+                    workflow_stage: opt_str(args, "workflow_stage"),
                     collapsed: args.get("collapsed").and_then(Value::as_bool),
                     status: opt_str(args, "status"),
                 };
@@ -421,9 +436,45 @@ impl ProjectToolProvider {
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or("");
-        let actor = ctx.agent.name.clone();
+        let actor = ctx.agent.display_name().to_owned();
 
         match action {
+            "list" => {
+                let project_id = opt_str(args, "project_id")
+                    .or_else(|| ctx.agent.owned_projects.first().cloned())
+                    .filter(|_| opt_str(args, "project").is_none());
+                let filter = GlobalTaskFilter {
+                    project_id,
+                    project_slug: opt_str(args, "project"),
+                    workflow_status: opt_str(args, "workflow_status")
+                        .or_else(|| opt_str(args, "status")),
+                    kind: opt_str(args, "kind"),
+                    handler: opt_str(args, "handler"),
+                    include_subtasks: args
+                        .get("include_subtasks")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    limit: args
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize),
+                };
+                match self.engine.store.list_tasks_global(filter) {
+                    Ok(tasks) => {
+                        ok_json(json!({ "ok": true, "tasks": tasks, "total": tasks.len() }))
+                    }
+                    Err(e) => ToolOutput::err(e),
+                }
+            }
+            "get" => {
+                let Some(task_id) = opt_str(args, "task_id") else {
+                    return ToolOutput::err("action='get' requires 'task_id'");
+                };
+                match self.engine.store.get_task_detail(&task_id) {
+                    Ok(detail) => ok_json(json!({ "ok": true, "detail": detail })),
+                    Err(e) => ToolOutput::err(e),
+                }
+            }
             "create" => {
                 let pid = match self.resolve_project_id(ctx, args) {
                     Ok(id) => id,
@@ -456,6 +507,13 @@ impl ProjectToolProvider {
                     .get("custom_values")
                     .and_then(|v| serde_json::from_value::<BTreeMap<String, Value>>(v.clone()).ok())
                     .unwrap_or_default();
+                let wf_status = opt_str(args, "workflow_status")
+                    .or_else(|| {
+                        opt_str(args, "status")
+                            .filter(|s| crate::issues::normalize_status(s).is_some())
+                    })
+                    .unwrap_or_default();
+                let handler = opt_str(args, "handler").unwrap_or_default();
                 let input = CreateTaskInput {
                     list_id,
                     parent_id: opt_str(args, "parent_id").unwrap_or_default(),
@@ -466,13 +524,21 @@ impl ProjectToolProvider {
                     participants: opt_str_vec(args, "participants"),
                     start_date: opt_str(args, "start_date").unwrap_or_default(),
                     due_date: opt_str(args, "due_date").unwrap_or_default(),
-                    plan_hours: args.get("plan_hours").and_then(Value::as_f64).unwrap_or(0.0),
+                    plan_hours: args
+                        .get("plan_hours")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0),
                     tags: opt_str_vec(args, "tags"),
                     custom_values,
-                    linked_issue_id: args.get("linked_issue_id").and_then(Value::as_i64),
                     linked_agent_id: opt_str(args, "linked_agent_id")
                         .unwrap_or_else(|| ctx.agent.id.clone()),
-                    from_issue_id: None,
+                    kind: opt_str(args, "kind").unwrap_or_default(),
+                    workflow_status: wf_status,
+                    source: opt_str(args, "source")
+                        .unwrap_or_else(|| format!("agent:{}", ctx.agent.id)),
+                    handler,
+                    window_id: String::new(),
+                    note: opt_str(args, "note").unwrap_or_default(),
                 };
                 match self.engine.store.create_task(&pid, input) {
                     Ok(mut task) => {
@@ -481,12 +547,15 @@ impl ProjectToolProvider {
                                 &task.id,
                                 UpdateTaskInput {
                                     linked_session_id: Some(sid),
-                                    actor: Some(actor),
+                                    actor: Some(actor.clone()),
                                     ..Default::default()
                                 },
                             ) {
                                 task = updated;
                             }
+                        }
+                        if !task.handler.trim().is_empty() {
+                            self.engine.notify_autonomy(&task, &actor, true);
                         }
                         ok_json(json!({ "ok": true, "task": task }))
                     }
@@ -501,7 +570,11 @@ impl ProjectToolProvider {
                 if list_id.is_none() {
                     if let Some(lname) = opt_str(args, "list_name") {
                         if let Ok(detail) = self.engine.store.get_task_detail(&task_id) {
-                            if let Ok(snap) = self.engine.store.get_snapshot(&detail.task.project_id, false) {
+                            if let Ok(snap) = self
+                                .engine
+                                .store
+                                .get_snapshot(&detail.task.project_id, false)
+                            {
                                 list_id = snap
                                     .lists
                                     .iter()
@@ -511,17 +584,38 @@ impl ProjectToolProvider {
                         }
                     }
                 }
+                let raw_status = opt_str(args, "status");
+                let mut status_lifecycle = None;
+                let mut workflow_status = opt_str(args, "workflow_status");
+                if let Some(s) = raw_status {
+                    if matches!(s.as_str(), "active" | "archived" | "recycle") {
+                        status_lifecycle = Some(s);
+                    } else if workflow_status.is_none()
+                        && crate::issues::normalize_status(&s).is_some()
+                    {
+                        workflow_status = Some(s);
+                    } else {
+                        status_lifecycle = Some(s);
+                    }
+                }
                 let input = UpdateTaskInput {
+                    project_id: None,
                     list_id,
                     parent_id: opt_str(args, "parent_id"),
                     title: opt_str(args, "title"),
                     description: opt_str(args, "description"),
-                    status: opt_str(args, "status"),
+                    status: status_lifecycle,
+                    kind: opt_str(args, "kind"),
+                    workflow_status,
+                    handler: opt_str(args, "handler"),
+                    note: opt_str(args, "note"),
                     completed: args.get("completed").and_then(Value::as_bool),
                     finish_status: opt_str(args, "finish_status"),
                     priority: opt_str(args, "priority"),
                     owner: opt_str(args, "owner"),
-                    participants: args.get("participants").map(|_| opt_str_vec(args, "participants")),
+                    participants: args
+                        .get("participants")
+                        .map(|_| opt_str_vec(args, "participants")),
                     start_date: opt_str(args, "start_date"),
                     due_date: opt_str(args, "due_date"),
                     plan_hours: args.get("plan_hours").and_then(Value::as_f64),
@@ -535,10 +629,20 @@ impl ProjectToolProvider {
                         serde_json::from_value::<BTreeMap<String, Value>>(v.clone()).ok()
                     }),
                     cover_file: opt_str(args, "cover_file"),
-                    linked_issue_id: args.get("linked_issue_id").map(|v| v.as_i64()),
                     linked_agent_id: opt_str(args, "linked_agent_id"),
                     linked_session_id: opt_str(args, "linked_session_id"),
-                    actor: Some(actor),
+                    actor: Some(actor.clone()),
+                    board_reopen: args
+                        .get("board_reopen")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    // #72 裁决⑤：智能体内部降级调用须显式传 allow_demote=true，
+                    // 否则会静默撞写侧活跃态降级闸门（返回 400 + update_skipped_stale
+                    // 审计留痕），且拒绝前必须先实时复核任务状态。
+                    allow_demote: args
+                        .get("allow_demote")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
                 };
                 let prev_completed = self
                     .engine
@@ -558,12 +662,47 @@ impl ProjectToolProvider {
                         } else {
                             false
                         };
+                        self.engine.notify_autonomy(&task, &actor, true);
                         ok_json(json!({
                             "ok": true,
                             "task": task,
                             "distill_triggered": distill_triggered,
                         }))
                     }
+                    Err(e) => ToolOutput::err(e),
+                }
+            }
+            "relate" => {
+                let Some(task_id) = opt_str(args, "task_id") else {
+                    return ToolOutput::err("action='relate' requires 'task_id'");
+                };
+                let Some(relate_action) = opt_str(args, "relate_action") else {
+                    return ToolOutput::err(
+                        "action='relate' requires 'relate_action' (duplicate|block|unblock|done|reopen|comment)",
+                    );
+                };
+                let related_seq = args.get("related_seq").and_then(Value::as_i64);
+                let note = opt_str(args, "note");
+                match self.engine.store.relate_task(
+                    &task_id,
+                    &relate_action,
+                    related_seq,
+                    note.as_deref(),
+                    Some(&actor),
+                ) {
+                    Ok(Some(task)) => {
+                        if task.completed {
+                            let _ = super::spawn_task_completion_distill(
+                                &self.engine,
+                                &task,
+                                Some(&ctx.agent.id),
+                                Some(&ctx.session_id),
+                            );
+                        }
+                        self.engine.notify_autonomy(&task, &actor, true);
+                        ok_json(json!({ "ok": true, "task": task }))
+                    }
+                    Ok(None) => ToolOutput::err(format!("task '{task_id}' not found")),
                     Err(e) => ToolOutput::err(e),
                 }
             }
@@ -595,12 +734,22 @@ impl ProjectToolProvider {
                 let input = BatchTasksInput {
                     task_ids: task_ids.clone(),
                     action: batch_action,
-                    target_list_id: opt_str(args, "target_list_id").or_else(|| opt_str(args, "list_id")),
+                    target_list_id: opt_str(args, "target_list_id")
+                        .or_else(|| opt_str(args, "list_id")),
                     priority: opt_str(args, "priority"),
                     owner: opt_str(args, "owner"),
                     tag_id: opt_str(args, "tag_id"),
-                    actor: Some(actor),
+                    actor: Some(actor.clone()),
+                    // #72 裁决①：批量移动与拖拽同口径接入降级闸门，工具层透传 opt-in。
+                    allow_demote: args
+                        .get("allow_demote")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
                 };
+                let should_notify = matches!(
+                    input.action.trim().to_ascii_lowercase().as_str(),
+                    "complete" | "uncomplete" | "move"
+                );
                 match self.engine.store.batch_tasks(&pid, input) {
                     Ok(affected) => {
                         let mut distill_triggered = false;
@@ -613,6 +762,13 @@ impl ProjectToolProvider {
                                         Some(&ctx.agent.id),
                                         Some(&ctx.session_id),
                                     );
+                                }
+                            }
+                        }
+                        if should_notify && affected > 0 {
+                            for tid in &task_ids {
+                                if let Ok(detail) = self.engine.store.get_task_detail(tid) {
+                                    self.engine.notify_autonomy(&detail.task, &actor, false);
                                 }
                             }
                         }
@@ -634,12 +790,33 @@ impl ProjectToolProvider {
                     return ToolOutput::err("action='reorder' requires 'list_id'");
                 };
                 let task_ids = opt_str_vec(args, "task_ids");
-                match self
-                    .engine
-                    .store
-                    .reorder_tasks(&pid, &list_id, &task_ids)
-                {
-                    Ok(()) => ok_json(json!({ "ok": true, "list_id": list_id, "count": task_ids.len() })),
+                let allow_demote = args
+                    .get("allow_demote")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                match self.engine.store.reorder_tasks(
+                    &pid,
+                    &list_id,
+                    &task_ids,
+                    &actor,
+                    allow_demote,
+                ) {
+                    Ok(changed) => {
+                        for task in &changed {
+                            if task.completed {
+                                let _ = super::spawn_task_completion_distill(
+                                    &self.engine,
+                                    task,
+                                    Some(&ctx.agent.id),
+                                    Some(&ctx.session_id),
+                                );
+                            }
+                            self.engine.notify_autonomy(task, &actor, false);
+                        }
+                        ok_json(
+                            json!({ "ok": true, "list_id": list_id, "count": task_ids.len(), "tasks": changed }),
+                        )
+                    }
                     Err(e) => ToolOutput::err(e),
                 }
             }
@@ -773,10 +950,7 @@ impl ProjectToolProvider {
                 let Some(rel) = opt_str(args, "path") else {
                     return ToolOutput::err("action='write_file' requires 'path'");
                 };
-                let content = args
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+                let content = args.get("content").and_then(Value::as_str).unwrap_or("");
                 let (target, _) = match resolve_safe_subpath(&root, &rel) {
                     Ok(p) => p,
                     Err(e) => return ToolOutput::err(e),
@@ -814,31 +988,6 @@ impl ProjectToolProvider {
                         .as_deref()
                         .is_none_or(|q| haystack.to_ascii_lowercase().contains(q))
                 };
-                let packs: Vec<Value> = runtime
-                    .capabilities()
-                    .list_packs()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|p| {
-                        matches_q(&format!(
-                            "{} {} {} {}",
-                            p.id,
-                            p.name,
-                            p.category,
-                            p.description
-                        ))
-                    })
-                    .take(40)
-                    .map(|p| {
-                        json!({
-                            "id": p.id,
-                            "name": p.name,
-                            "category": p.category,
-                            "description": p.description,
-                            "skill_count": p.skill_count,
-                        })
-                    })
-                    .collect();
                 let global_skills: Vec<Value> = runtime
                     .capabilities()
                     .list_global_skills()
@@ -876,11 +1025,9 @@ impl ProjectToolProvider {
                 ok_json(json!({
                     "agent_id": current.id,
                     "equipped": {
-                        "capability_packs": current.capability_packs,
                         "extra_skills": current.extra_skills,
                         "plugins": current.plugins,
                     },
-                    "available_packs": packs,
                     "available_global_skills": global_skills,
                     "available_plugin_skills": plugin_skills,
                 }))
@@ -893,20 +1040,12 @@ impl ProjectToolProvider {
                     Ok(a) => a,
                     Err(e) => return ToolOutput::err(format!("加载智能体配置失败: {e}")),
                 };
-                let packs = opt_str_vec(args, "capability_packs");
                 let skills = opt_str_vec(args, "extra_skills");
                 let plugins = opt_str_vec(args, "plugins");
-                if packs.is_empty() && skills.is_empty() && plugins.is_empty() {
-                    return ToolOutput::err(
-                        "请至少传入 capability_packs、extra_skills 或 plugins 之一",
-                    );
+                if skills.is_empty() && plugins.is_empty() {
+                    return ToolOutput::err("请至少传入 extra_skills 或 plugins 之一");
                 }
                 if action == "equip" {
-                    for p in packs {
-                        if !agent.capability_packs.contains(&p) {
-                            agent.capability_packs.push(p);
-                        }
-                    }
                     for s in skills {
                         if !agent.extra_skills.contains(&s) {
                             agent.extra_skills.push(s);
@@ -918,7 +1057,6 @@ impl ProjectToolProvider {
                         }
                     }
                 } else {
-                    agent.capability_packs.retain(|p| !packs.contains(p));
                     agent.extra_skills.retain(|s| !skills.contains(s));
                     agent.plugins.retain(|pl| !plugins.contains(pl));
                 }
@@ -931,7 +1069,6 @@ impl ProjectToolProvider {
                     "action": action,
                     "agent_id": agent.id,
                     "equipped": {
-                        "capability_packs": agent.capability_packs,
                         "extra_skills": agent.extra_skills,
                         "plugins": agent.plugins,
                     }
@@ -1114,6 +1251,235 @@ impl ProjectToolProvider {
             other => ToolOutput::err(format!("unsupported project_equip action: '{other}'")),
         }
     }
+
+    fn exec_testcase(&self, ctx: &ToolContext, args: &Value) -> ToolOutput {
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("overview");
+        let pid = match self.resolve_project_id(ctx, args) {
+            Ok(id) => id,
+            Err(e) => return ToolOutput::err(e),
+        };
+        let actor = ctx.agent.display_name().to_owned();
+
+        match action {
+            "overview" => {
+                let include_archived = args
+                    .get("include_archived")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                match self.engine.store.get_test_overview(&pid, include_archived) {
+                    Ok(ov) => ok_json(json!(ov)),
+                    Err(e) => ToolOutput::err(e),
+                }
+            }
+            "create_case" => {
+                let Some(title) = opt_str(args, "title") else {
+                    return ToolOutput::err("action='create_case' requires 'title'");
+                };
+                let steps = args
+                    .get("steps")
+                    .and_then(|v| serde_json::from_value::<Vec<TestCaseStep>>(v.clone()).ok())
+                    .unwrap_or_default();
+                let input = CreateTestCaseInput {
+                    module: opt_str(args, "module").unwrap_or_default(),
+                    title,
+                    priority: opt_str(args, "priority").unwrap_or_else(|| "P1".to_owned()),
+                    case_type: opt_str(args, "case_type")
+                        .unwrap_or_else(|| "functional".to_owned()),
+                    automation: opt_str(args, "automation").unwrap_or_else(|| "manual".to_owned()),
+                    automation_cmd: opt_str(args, "automation_cmd").unwrap_or_default(),
+                    preconditions: opt_str(args, "preconditions").unwrap_or_default(),
+                    steps,
+                    tags: opt_str_vec(args, "tags"),
+                    linked_task_id: opt_str(args, "linked_task_id").unwrap_or_default(),
+                    created_by: actor,
+                };
+                match self.engine.store.create_test_case(&pid, input) {
+                    Ok(tc) => ok_json(json!({ "ok": true, "case": tc })),
+                    Err(e) => ToolOutput::err(e),
+                }
+            }
+            "batch_create" => {
+                let Some(arr) = args.get("cases") else {
+                    return ToolOutput::err("action='batch_create' requires 'cases' array");
+                };
+                let parsed: Vec<CreateTestCaseInput> = match serde_json::from_value(arr.clone()) {
+                    Ok(v) => v,
+                    Err(e) => return ToolOutput::err(format!("invalid 'cases' array: {e}")),
+                };
+                match self
+                    .engine
+                    .store
+                    .batch_create_test_cases(&pid, parsed, &actor)
+                {
+                    Ok(created) => ok_json(json!({
+                        "ok": true,
+                        "count": created.len(),
+                        "cases": created,
+                    })),
+                    Err(e) => ToolOutput::err(e),
+                }
+            }
+            "update_case" => {
+                let Some(case_id) = opt_str(args, "case_id") else {
+                    return ToolOutput::err("action='update_case' requires 'case_id'");
+                };
+                let steps = args
+                    .get("steps")
+                    .and_then(|v| serde_json::from_value::<Vec<TestCaseStep>>(v.clone()).ok());
+                let tags = args.get("tags").map(|_| opt_str_vec(args, "tags"));
+                let input = UpdateTestCaseInput {
+                    module: opt_str(args, "module"),
+                    title: opt_str(args, "title"),
+                    priority: opt_str(args, "priority"),
+                    case_type: opt_str(args, "case_type"),
+                    automation: opt_str(args, "automation"),
+                    automation_cmd: args
+                        .get("automation_cmd")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    preconditions: args
+                        .get("preconditions")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    steps,
+                    tags,
+                    linked_task_id: args
+                        .get("linked_task_id")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    last_status: opt_str(args, "last_status"),
+                    status: opt_str(args, "status"),
+                    sort_order: args.get("sort_order").and_then(Value::as_i64),
+                };
+                match self.engine.store.update_test_case(&pid, &case_id, input) {
+                    Ok(tc) => ok_json(json!({ "ok": true, "case": tc })),
+                    Err(e) => ToolOutput::err(e),
+                }
+            }
+            "delete_case" => {
+                let Some(case_id) = opt_str(args, "case_id") else {
+                    return ToolOutput::err("action='delete_case' requires 'case_id'");
+                };
+                let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+                match self
+                    .engine
+                    .store
+                    .delete_test_case(&pid, &case_id, force, &actor)
+                {
+                    Ok(()) => ok_json(json!({ "ok": true, "case_id": case_id })),
+                    Err(e) => ToolOutput::err(e),
+                }
+            }
+            "create_run" => {
+                let Some(name) = opt_str(args, "name") else {
+                    return ToolOutput::err("action='create_run' requires 'name'");
+                };
+                let input = CreateTestRunInput {
+                    name,
+                    description: opt_str(args, "description").unwrap_or_default(),
+                    environment: opt_str(args, "environment").unwrap_or_else(|| "dev".to_owned()),
+                    owner: opt_str(args, "owner").unwrap_or(actor),
+                    case_ids: opt_str_vec(args, "case_ids"),
+                    module: opt_str(args, "module"),
+                    priorities: opt_str_vec(args, "priorities"),
+                    only_failed_or_untested: args
+                        .get("only_failed_or_untested")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                };
+                match self.engine.store.create_test_run(&pid, input) {
+                    Ok(detail) => ok_json(json!({ "ok": true, "run_detail": detail })),
+                    Err(e) => ToolOutput::err(e),
+                }
+            }
+            "run_detail" => {
+                let Some(run_id) = opt_str(args, "run_id") else {
+                    return ToolOutput::err("action='run_detail' requires 'run_id'");
+                };
+                match self.engine.store.get_test_run_detail(&pid, &run_id) {
+                    Ok(detail) => ok_json(json!(detail)),
+                    Err(e) => ToolOutput::err(e),
+                }
+            }
+            "record_result" => {
+                let Some(run_id) = opt_str(args, "run_id") else {
+                    return ToolOutput::err("action='record_result' requires 'run_id'");
+                };
+                let Some(case_id) = opt_str(args, "case_id") else {
+                    return ToolOutput::err("action='record_result' requires 'case_id'");
+                };
+                let Some(result) = opt_str(args, "result") else {
+                    return ToolOutput::err("action='record_result' requires 'result'");
+                };
+                let input = RecordRunItemInput {
+                    result,
+                    actual_result: opt_str(args, "actual_result"),
+                    evidence: opt_str(args, "evidence"),
+                    executed_by: Some(actor),
+                    bug_task_id: opt_str(args, "bug_task_id"),
+                };
+                match self
+                    .engine
+                    .store
+                    .record_test_run_item(&pid, &run_id, &case_id, input)
+                {
+                    Ok(item) => ok_json(json!({ "ok": true, "item": item })),
+                    Err(e) => ToolOutput::err(e),
+                }
+            }
+            "create_bug" => {
+                let Some(case_id) = opt_str(args, "case_id") else {
+                    return ToolOutput::err("action='create_bug' requires 'case_id'");
+                };
+                let run_id = opt_str(args, "run_id");
+                let actual = opt_str(args, "actual_result");
+                let evidence = opt_str(args, "evidence");
+                match self.engine.store.create_bug_from_test_case(
+                    &pid,
+                    &case_id,
+                    run_id.as_deref(),
+                    actual.as_deref(),
+                    evidence.as_deref(),
+                    &actor,
+                ) {
+                    Ok(task) => {
+                        self.engine.notify_autonomy(&task, &actor, false);
+                        ok_json(json!({ "ok": true, "bug_task": task }))
+                    }
+                    Err(e) => ToolOutput::err(e),
+                }
+            }
+            "complete_run" => {
+                let Some(run_id) = opt_str(args, "run_id") else {
+                    return ToolOutput::err("action='complete_run' requires 'run_id'");
+                };
+                match self.engine.store.update_test_run(
+                    &pid,
+                    &run_id,
+                    UpdateTestRunInput {
+                        status: Some("completed".to_owned()),
+                        ..Default::default()
+                    },
+                ) {
+                    Ok(run) => ok_json(json!({ "ok": true, "run": run })),
+                    Err(e) => ToolOutput::err(e),
+                }
+            }
+            "export" => {
+                let fmt = opt_str(args, "format").unwrap_or_else(|| "markdown".to_owned());
+                match self.engine.store.export_test_cases(&pid, &fmt) {
+                    Ok(data) => ok_json(json!({ "format": fmt, "data": data })),
+                    Err(e) => ToolOutput::err(e),
+                }
+            }
+            other => ToolOutput::err(format!("unsupported project_testcase action: '{other}'")),
+        }
+    }
 }
 
 #[async_trait]
@@ -1123,7 +1489,10 @@ impl ToolProvider for ProjectToolProvider {
     }
 
     fn tools_for_session(&self, _agent: &AgentConfig, kind: SessionKind) -> Vec<ToolDefinition> {
-        if matches!(kind, SessionKind::Compact | SessionKind::Fork | SessionKind::Review) {
+        if matches!(
+            kind,
+            SessionKind::Compact | SessionKind::Fork | SessionKind::Review
+        ) {
             return Vec::new();
         }
         vec![
@@ -1164,6 +1533,7 @@ impl ToolProvider for ProjectToolProvider {
                         "custom_props": { "type": "array", "items": { "type": "object" } },
                         "list_id": { "type": "string" },
                         "color": { "type": "string" },
+                        "workflow_stage": { "type": "string", "enum": ["backlog", "open", "handling", "reviewing", "done"] },
                         "collapsed": { "type": "boolean" },
                         "force": { "type": "boolean" },
                         "list_ids": { "type": "array", "items": { "type": "string" } }
@@ -1173,18 +1543,32 @@ impl ToolProvider for ProjectToolProvider {
             },
             ToolDefinition {
                 name: "project_task".into(),
-                description: "Create/update/delete/reorder/batch tasks & subtasks, add comments, or manage dependencies.".into(),
-                parameters: json!({
-                    "type": "object",
-                    "properties": {
-                        "action": { "type": "string", "enum": ["create", "update", "delete", "batch_update", "reorder", "add_comment", "add_link", "delete_link", "convert_to_subtask"] },
+                description: "List/get/create/update/relate/delete/reorder/batch tasks & subtasks, add comments, or manage dependencies.".into(),
+                parameters: {
+                    let mut props = serde_json::Map::new();
+                    if let Value::Object(m) = json!({
+                        "action": { "type": "string", "enum": ["list", "get", "create", "update", "relate", "delete", "batch_update", "reorder", "add_comment", "add_link", "delete_link", "convert_to_subtask"] },
                         "project_id": { "type": "string" },
-                        "task_id": { "type": "string" },
+                        "project": { "type": "string", "description": "Optional project slug or name filter" },
+                        "task_id": { "type": "string", "description": "Task ID (task_xxx) or #seq / seq number" },
                         "list_id": { "type": "string" },
                         "list_name": { "type": "string" },
                         "parent_id": { "type": "string" },
                         "title": { "type": "string" },
                         "description": { "type": "string" },
+                        "kind": { "type": "string", "enum": ["task", "feature", "problem", "bug", "improvement", "ux", "tech"] },
+                        "workflow_status": { "type": "string", "enum": ["backlog", "open", "handling", "reviewing", "blocked", "duplicate", "done", "fixed", "dismissed", "closed"] },
+                        "handler": { "type": "string" },
+                        "source": { "type": "string" },
+                        "note": { "type": "string" },
+                        "board_reopen": { "type": "boolean" },
+                        "allow_demote": { "type": "boolean", "description": "写侧降级复核闸门 opt-in（update/batch move/reorder 通用，#72 裁决①）：把 handling/review 任务降级回 open/backlog/blocked 前（含拖拽换列与批量移动）须先 project_task(get) 实时复核，确认后显式传 true" },
+                        "relate_action": { "type": "string", "enum": ["duplicate", "block", "unblock", "done", "fixed", "close", "reopen", "comment"] },
+                        "related_seq": { "type": "integer" }
+                    }) {
+                        props.extend(m);
+                    }
+                    if let Value::Object(m) = json!({
                         "status": { "type": "string" },
                         "completed": { "type": "boolean" },
                         "finish_status": { "type": "string" },
@@ -1200,7 +1584,8 @@ impl ToolProvider for ProjectToolProvider {
                         "custom_values": { "type": "object" },
                         "linked_agent_id": { "type": "string" },
                         "linked_session_id": { "type": "string" },
-                        "linked_issue_id": { "type": "integer" },
+                        "include_subtasks": { "type": "boolean" },
+                        "limit": { "type": "integer" },
                         "task_ids": { "type": "array", "items": { "type": "string" } },
                         "batch_action": { "type": "string" },
                         "target_list_id": { "type": "string" },
@@ -1211,9 +1596,15 @@ impl ToolProvider for ProjectToolProvider {
                         "link_type": { "type": "string", "enum": ["FS", "SS", "FF", "SF"] },
                         "link_id": { "type": "string" },
                         "force": { "type": "boolean" }
-                    },
-                    "required": ["action"]
-                }),
+                    }) {
+                        props.extend(m);
+                    }
+                    json!({
+                        "type": "object",
+                        "properties": Value::Object(props),
+                        "required": ["action"]
+                    })
+                },
             },
             ToolDefinition {
                 name: "project_workspace".into(),
@@ -1231,14 +1622,13 @@ impl ToolProvider for ProjectToolProvider {
             },
             ToolDefinition {
                 name: "project_equip".into(),
-                description: "Discover/equip/unequip packs/skills/plugins on yourself, or write/list project SOPs.".into(),
+                description: "Discover/equip/unequip skills/plugins on yourself, or write/list project SOPs.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
                         "action": { "type": "string", "enum": ["discover", "equip", "unequip", "write_sop", "list_sops"], "default": "discover" },
                         "project_id": { "type": "string" },
                         "query": { "type": "string" },
-                        "capability_packs": { "type": "array", "items": { "type": "string" } },
                         "extra_skills": { "type": "array", "items": { "type": "string" } },
                         "plugins": { "type": "array", "items": { "type": "string" } },
                         "sop_id": { "type": "string" },
@@ -1250,12 +1640,74 @@ impl ToolProvider for ProjectToolProvider {
                     "required": ["action"]
                 }),
             },
+            ToolDefinition {
+                name: "project_testcase".into(),
+                description: "Manage project test cases and test runs: overview, create_case, batch_create, update_case, delete_case, create_run, run_detail, record_result, create_bug, complete_run, export.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["overview", "create_case", "batch_create", "update_case", "delete_case", "create_run", "run_detail", "record_result", "create_bug", "complete_run", "export"],
+                            "default": "overview"
+                        },
+                        "project_id": { "type": "string" },
+                        "case_id": { "type": "string", "description": "Test case ID or code (e.g. 'TC-1')" },
+                        "run_id": { "type": "string" },
+                        "module": { "type": "string", "description": "Module path, e.g. '交易结算/储值'" },
+                        "title": { "type": "string" },
+                        "priority": { "type": "string", "enum": ["P0", "P1", "P2", "P3"] },
+                        "case_type": { "type": "string", "enum": ["functional", "api", "e2e", "unit", "security", "performance"] },
+                        "automation": { "type": "string", "enum": ["manual", "agent", "command"] },
+                        "automation_cmd": { "type": "string" },
+                        "preconditions": { "type": "string" },
+                        "steps": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "step": { "type": "string" },
+                                    "expected": { "type": "string" }
+                                },
+                                "required": ["step"]
+                            }
+                        },
+                        "cases": { "type": "array", "items": { "type": "object" } },
+                        "tags": { "type": "array", "items": { "type": "string" } },
+                        "linked_task_id": { "type": "string" },
+                        "name": { "type": "string", "description": "Test run name" },
+                        "description": { "type": "string" },
+                        "environment": { "type": "string" },
+                        "case_ids": { "type": "array", "items": { "type": "string" } },
+                        "priorities": { "type": "array", "items": { "type": "string" } },
+                        "only_failed_or_untested": { "type": "boolean" },
+                        "result": { "type": "string", "enum": ["pending", "passed", "failed", "blocked", "skipped"] },
+                        "actual_result": { "type": "string" },
+                        "evidence": { "type": "string" },
+                        "format": { "type": "string", "enum": ["markdown", "json"] },
+                        "force": { "type": "boolean" },
+                        "include_archived": { "type": "boolean" }
+                    },
+                    "required": ["action"]
+                }),
+            },
         ]
     }
 
     fn classify_safety(&self, name: &str, arguments: &Value) -> ToolSafetyClass {
         match name {
             "project_overview" => ToolSafetyClass::ReadOnlySpeculative,
+            "project_task" => {
+                let action = arguments
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if matches!(action, "list" | "get") {
+                    ToolSafetyClass::ReadOnlySpeculative
+                } else {
+                    ToolSafetyClass::ExclusiveSerial
+                }
+            }
             "project_workspace" => {
                 let action = arguments
                     .get("action")
@@ -1278,6 +1730,17 @@ impl ToolProvider for ProjectToolProvider {
                     ToolSafetyClass::ExclusiveSerial
                 }
             }
+            "project_testcase" => {
+                let action = arguments
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("overview");
+                if matches!(action, "overview" | "run_detail" | "export") {
+                    ToolSafetyClass::ReadOnlySpeculative
+                } else {
+                    ToolSafetyClass::ExclusiveSerial
+                }
+            }
             _ => ToolSafetyClass::ExclusiveSerial,
         }
     }
@@ -1294,6 +1757,7 @@ impl ToolProvider for ProjectToolProvider {
             "project_task" => self.exec_task(ctx, arguments),
             "project_workspace" => self.exec_workspace(ctx, arguments),
             "project_equip" => self.exec_equip(ctx, arguments).await,
+            "project_testcase" => self.exec_testcase(ctx, arguments),
             _ => return None,
         };
         Some(out)

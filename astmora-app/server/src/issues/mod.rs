@@ -1,391 +1,280 @@
-use chrono::Utc;
-use rusqlite::{params, OptionalExtension};
-use serde::{Deserialize, Serialize};
+pub mod autonomy;
 
-use crate::domain::{open_shared_in_memory, DomainError, SharedSqlite};
+/// 仍在流转中的工作项状态；除此之外的状态归入已收口/归档桶。
+pub const ACTIVE_STATUSES: [&str; 3] = ["open", "handling", "review"];
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct WorkIssue {
-    pub id: i64,
-    pub kind: String,
-    pub status: String,
-    pub title: String,
-    pub detail: String,
-    pub project: String,
-    pub source: String,
-    pub window_id: String,
-    pub handler: String,
-    pub note: String,
-    pub blocked_by: Option<i64>,
-    pub duplicate_of: Option<i64>,
-    pub created_at: String,
-    pub updated_at: String,
+pub fn is_active_status(status: &str) -> bool {
+    ACTIVE_STATUSES.contains(&status.trim().to_ascii_lowercase().as_str())
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct WorkIssueEvent {
-    pub id: i64,
-    pub issue_id: i64,
-    pub actor: String,
-    pub verb: String,
-    pub from_status: String,
-    pub to_status: String,
-    pub note: String,
-    pub related_id: Option<i64>,
-    pub created_at: String,
-}
-
-#[derive(Clone, Debug)]
-pub struct NewWorkIssue {
-    pub kind: String,
-    pub title: String,
-    pub detail: String,
-    pub project: String,
-    pub source: String,
-    pub window_id: String,
-    pub handler: String,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct ReviseWorkIssue {
-    pub title: Option<String>,
-    pub detail: Option<String>,
-    pub kind: Option<String>,
-    pub status: Option<String>,
-    pub project: Option<String>,
-    pub handler: Option<String>,
-    pub note: Option<String>,
-    pub actor: Option<String>,
-}
-
-#[derive(Clone)]
-pub struct WorkIssueStore {
-    db: SharedSqlite,
-}
-
-impl WorkIssueStore {
-    pub fn from_shared(db: SharedSqlite) -> Result<Self, DomainError> {
-        let store = Self { db };
-        store.init_schema()?;
-        Ok(store)
-    }
-
-    pub fn in_memory() -> Result<Self, DomainError> {
-        Self::from_shared(open_shared_in_memory()?)
-    }
-
-    pub fn shared_db(&self) -> SharedSqlite {
-        self.db.clone()
-    }
-
-    fn init_schema(&self) -> Result<(), DomainError> {
-        let conn = self.db.lock().expect("issues sqlite mutex poisoned");
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS work_issues (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                kind TEXT NOT NULL DEFAULT 'bug',
-                status TEXT NOT NULL DEFAULT 'open',
-                title TEXT NOT NULL,
-                detail TEXT NOT NULL DEFAULT '',
-                project TEXT NOT NULL DEFAULT '',
-                source TEXT NOT NULL DEFAULT 'user',
-                window_id TEXT NOT NULL DEFAULT '',
-                handler TEXT NOT NULL DEFAULT '',
-                note TEXT NOT NULL DEFAULT '',
-                blocked_by INTEGER,
-                duplicate_of INTEGER,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS work_issue_events (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                issue_id INTEGER NOT NULL,
-                actor TEXT NOT NULL DEFAULT 'user',
-                verb TEXT NOT NULL,
-                from_status TEXT NOT NULL DEFAULT '',
-                to_status TEXT NOT NULL DEFAULT '',
-                note TEXT NOT NULL DEFAULT '',
-                related_id INTEGER,
-                created_at TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_work_issues_updated
-                ON work_issues(updated_at DESC);
-            CREATE INDEX IF NOT EXISTS idx_work_issue_events_issue
-                ON work_issue_events(issue_id, id ASC);",
-        )
-        .map_err(|e| DomainError::Storage(e.to_string()))?;
-        Ok(())
-    }
-
-    pub fn list(
-        &self,
-        status: Option<&str>,
-        kind: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<WorkIssue>, DomainError> {
-        let status_filter = status.map(str::trim).filter(|s| !s.is_empty());
-        let kind_filter = kind.map(str::trim).filter(|s| !s.is_empty());
-        let lim = limit.clamp(1, 500) as i64;
-
-        let conn = self.db.lock().expect("issues sqlite mutex poisoned");
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, kind, status, title, detail, project, source, window_id, handler, note,
-                        blocked_by, duplicate_of, created_at, updated_at
-                 FROM work_issues
-                 WHERE (?1 IS NULL OR status = ?1)
-                   AND (?2 IS NULL OR kind = ?2)
-                 ORDER BY id DESC
-                 LIMIT ?3",
-            )
-            .map_err(|e| DomainError::Storage(e.to_string()))?;
-        let rows = stmt
-            .query_map(params![status_filter, kind_filter, lim], row_to_issue)
-            .map_err(|e| DomainError::Storage(e.to_string()))?;
-        let mut out = Vec::new();
-        for item in rows {
-            out.push(item.map_err(|e| DomainError::Storage(e.to_string()))?);
-        }
-        Ok(out)
-    }
-
-    pub fn create(&self, input: NewWorkIssue) -> Result<WorkIssue, DomainError> {
-        let title = input.title.trim();
-        if title.is_empty() {
-            return Err(DomainError::InvalidInput("title cannot be empty".into()));
-        }
-        let kind = normalize_kind(&input.kind);
-        let source = if input.source.trim().is_empty() {
-            "user".to_owned()
-        } else {
-            input.source.trim().to_owned()
-        };
-        let now = Utc::now().to_rfc3339();
-        let conn = self.db.lock().expect("issues sqlite mutex poisoned");
-        conn.execute(
-            "INSERT INTO work_issues
-             (kind, status, title, detail, project, source, window_id, handler, note, created_at, updated_at)
-             VALUES (?1, 'open', ?2, ?3, ?4, ?5, ?6, ?7, '', ?8, ?8)",
-            params![
-                kind,
-                title,
-                input.detail.trim(),
-                input.project.trim(),
-                source,
-                input.window_id.trim(),
-                input.handler.trim(),
-                now
-            ],
-        )
-        .map_err(|e| DomainError::Storage(e.to_string()))?;
-        let id = conn.last_insert_rowid();
-        let _ = conn.execute(
-            "INSERT INTO work_issue_events (issue_id, actor, verb, from_status, to_status, note, related_id, created_at)
-             VALUES (?1, ?2, 'opened', '', 'open', '', NULL, ?3)",
-            params![id, source, now],
-        );
-        fetch_issue_conn(&conn, id)?.ok_or_else(|| DomainError::Storage("inserted issue missing".into()))
-    }
-
-    pub fn get(&self, id: i64) -> Result<Option<(WorkIssue, Vec<WorkIssueEvent>)>, DomainError> {
-        let conn = self.db.lock().expect("issues sqlite mutex poisoned");
-        let Some(item) = fetch_issue_conn(&conn, id)? else {
-            return Ok(None);
-        };
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, issue_id, actor, verb, from_status, to_status, note, related_id, created_at
-                 FROM work_issue_events
-                 WHERE issue_id = ?1
-                 ORDER BY id ASC",
-            )
-            .map_err(|e| DomainError::Storage(e.to_string()))?;
-        let rows = stmt
-            .query_map(params![id], |row| {
-                Ok(WorkIssueEvent {
-                    id: row.get(0)?,
-                    issue_id: row.get(1)?,
-                    actor: row.get(2)?,
-                    verb: row.get(3)?,
-                    from_status: row.get(4)?,
-                    to_status: row.get(5)?,
-                    note: row.get(6)?,
-                    related_id: row.get(7)?,
-                    created_at: row.get(8)?,
-                })
-            })
-            .map_err(|e| DomainError::Storage(e.to_string()))?;
-        let mut events = Vec::new();
-        for ev in rows {
-            events.push(ev.map_err(|e| DomainError::Storage(e.to_string()))?);
-        }
-        Ok(Some((item, events)))
-    }
-
-    pub fn revise(&self, id: i64, patch: ReviseWorkIssue) -> Result<Option<WorkIssue>, DomainError> {
-        let conn = self.db.lock().expect("issues sqlite mutex poisoned");
-        let Some(existing) = fetch_issue_conn(&conn, id)? else {
-            return Ok(None);
-        };
-        let title = patch
-            .title
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&existing.title)
-            .to_owned();
-        let detail = patch
-            .detail
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or(&existing.detail)
-            .to_owned();
-        let kind = patch
-            .kind
-            .as_deref()
-            .map(normalize_kind)
-            .unwrap_or_else(|| existing.kind.clone());
-        let status = patch
-            .status
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&existing.status)
-            .to_owned();
-        let project = patch
-            .project
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or(&existing.project)
-            .to_owned();
-        let handler = patch
-            .handler
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or(&existing.handler)
-            .to_owned();
-        let note = patch
-            .note
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or(&existing.note)
-            .to_owned();
-        let actor = patch
-            .actor
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("user");
-        let now = Utc::now().to_rfc3339();
-
-        conn.execute(
-            "UPDATE work_issues
-             SET kind = ?2, status = ?3, title = ?4, detail = ?5, project = ?6, handler = ?7, note = ?8, updated_at = ?9
-             WHERE id = ?1",
-            params![id, kind, status, title, detail, project, handler, note, now],
-        )
-        .map_err(|e| DomainError::Storage(e.to_string()))?;
-
-        let verb = if status != existing.status {
-            status.as_str()
-        } else {
-            "revised"
-        };
-        let _ = conn.execute(
-            "INSERT INTO work_issue_events (issue_id, actor, verb, from_status, to_status, note, related_id, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)",
-            params![id, actor, verb, existing.status, status, note, now],
-        );
-
-        fetch_issue_conn(&conn, id)
-    }
-
-    pub fn relate(
-        &self,
-        id: i64,
-        action: &str,
-        related_id: Option<i64>,
-        note: Option<&str>,
-    ) -> Result<Option<WorkIssue>, DomainError> {
-        let conn = self.db.lock().expect("issues sqlite mutex poisoned");
-        let Some(existing) = fetch_issue_conn(&conn, id)? else {
-            return Ok(None);
-        };
-        let now = Utc::now().to_rfc3339();
-        let clean_note = note.map(str::trim).unwrap_or("");
-        let (next_status, next_blocked, next_dup, verb) = match action.trim() {
-            "duplicate" => ("duplicate", existing.blocked_by, related_id, "duplicated"),
-            "block" => ("blocked", related_id, existing.duplicate_of, "blocked"),
-            "unblock" => ("open", None, existing.duplicate_of, "unblocked"),
-            "close" | "fixed" => ("fixed", existing.blocked_by, existing.duplicate_of, "fixed"),
-            "reopen" => ("open", None, None, "reopened"),
-            "comment" => (
-                existing.status.as_str(),
-                existing.blocked_by,
-                existing.duplicate_of,
-                "commented",
-            ),
-            other => {
-                return Err(DomainError::InvalidInput(format!(
-                    "unsupported issue action: {other}"
-                )));
-            }
-        };
-
-        conn.execute(
-            "UPDATE work_issues
-             SET status = ?2, blocked_by = ?3, duplicate_of = ?4, note = CASE WHEN ?5 != '' THEN ?5 ELSE note END, updated_at = ?6
-             WHERE id = ?1",
-            params![id, next_status, next_blocked, next_dup, clean_note, now],
-        )
-        .map_err(|e| DomainError::Storage(e.to_string()))?;
-
-        let _ = conn.execute(
-            "INSERT INTO work_issue_events (issue_id, actor, verb, from_status, to_status, note, related_id, created_at)
-             VALUES (?1, 'user', ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![id, verb, existing.status, next_status, clean_note, related_id, now],
-        );
-
-        fetch_issue_conn(&conn, id)
-    }
-}
-
-fn normalize_kind(raw: &str) -> String {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "optimization" | "improve" | "enhancement" => "optimization".to_owned(),
-        "feature" | "task" => "feature".to_owned(),
-        _ => "bug".to_owned(),
-    }
-}
-
-fn row_to_issue(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkIssue> {
-    Ok(WorkIssue {
-        id: row.get(0)?,
-        kind: row.get(1)?,
-        status: row.get(2)?,
-        title: row.get(3)?,
-        detail: row.get(4)?,
-        project: row.get(5)?,
-        source: row.get(6)?,
-        window_id: row.get(7)?,
-        handler: row.get(8)?,
-        note: row.get(9)?,
-        blocked_by: row.get(10)?,
-        duplicate_of: row.get(11)?,
-        created_at: row.get(12)?,
-        updated_at: row.get(13)?,
-    })
-}
-
-fn fetch_issue_conn(conn: &rusqlite::Connection, id: i64) -> Result<Option<WorkIssue>, DomainError> {
-    conn.query_row(
-        "SELECT id, kind, status, title, detail, project, source, window_id, handler, note,
-                blocked_by, duplicate_of, created_at, updated_at
-         FROM work_issues
-         WHERE id = ?1",
-        params![id],
-        row_to_issue,
+pub fn is_terminal_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "done" | "fixed" | "dismissed" | "duplicate"
     )
-    .optional()
-    .map_err(|e| DomainError::Storage(e.to_string()))
+}
+
+/// 归一化工作项种类，保留调用方所选语义。
+pub fn normalize_kind(raw: &str) -> String {
+    let token = raw.trim().to_ascii_lowercase();
+    match token.as_str() {
+        "" => "problem".to_owned(),
+        "requirement" | "req" | "request" | "需求" => "requirement".to_owned(),
+        "problem" | "issue" | "defect" | "问题" => "problem".to_owned(),
+        "optimization" | "optimisation" | "improve" | "improvement" | "enhancement" | "ux"
+        | "优化" => "optimization".to_owned(),
+        "feature" | "task" | "功能" => "feature".to_owned(),
+        "bug" | "缺陷" => "bug".to_owned(),
+        other => sanitize_token(other),
+    }
+}
+
+/// 归一化工作流状态：已知别名收敛到规范值，未知取值原样清洗保留。
+pub fn normalize_status(raw: &str) -> Option<String> {
+    let token = raw.trim().to_ascii_lowercase();
+    if token.is_empty() {
+        return None;
+    }
+    Some(
+        match token.as_str() {
+            "backlog" | "planned" | "plan" | "规划池" | "需求池" => "backlog",
+            "open" | "reopen" | "reopened" | "todo" | "new" | "pending" | "待办" | "待分派" => {
+                "open"
+            }
+            "handling" | "in_progress" | "in-progress" | "processing" | "wip" | "doing"
+            | "开发中" | "进行中" | "执行中" => "handling",
+            "review" | "in_review" | "in-review" | "verify" | "verifying" | "qa" | "待验收"
+            | "待复测" | "测试验收" | "待回归" => "review",
+            "done" | "closed" | "close" | "resolved" | "resolve" | "complete" | "completed"
+            | "已上线" | "已完成" | "已关闭" => "done",
+            "dismissed" | "dismiss" | "wontfix" | "won't_fix" | "invalid" | "dropped"
+            | "archived" => "dismissed",
+            "duplicate" | "duplicated" | "dup" => "duplicate",
+            "blocked" | "block" => "blocked",
+            "fixed" => "fixed",
+            other => return Some(sanitize_token(other)),
+        }
+        .to_owned(),
+    )
+}
+
+fn sanitize_token(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
+        .take(32)
+        .collect();
+    if cleaned.is_empty() {
+        "other".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+/// 种类归组：与 Web 端 `kindGroup` 一致，保证 `problem` 同时命中存量 `bug`，
+/// `requirement` 同时命中存量 `feature`。
+pub fn kind_group(kind: &str) -> &'static str {
+    match normalize_kind(kind).as_str() {
+        "requirement" | "feature" => "requirement",
+        "problem" | "bug" => "problem",
+        "optimization" => "optimization",
+        _ => "other",
+    }
+}
+
+/// 将标准工作流状态映射到看板列的 `workflow_stage`。
+pub fn workflow_stage_for_status(status: &str) -> &'static str {
+    match normalize_status(status).as_deref() {
+        Some("backlog") => "backlog",
+        Some("open" | "blocked") => "open",
+        Some("handling") => "handling",
+        Some("review") => "review",
+        Some("done" | "fixed" | "dismissed" | "duplicate") => "done",
+        _ => "open",
+    }
+}
+
+/// 根据看板分栏名称推断默认的 `workflow_stage`。
+pub fn infer_workflow_stage_from_list_name(name: &str) -> &'static str {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.contains("需求池")
+        || lower.contains("规划")
+        || lower.contains("backlog")
+        || lower.contains("选题")
+        || lower.contains("调研")
+        || lower.contains("立项")
+    {
+        return "backlog";
+    }
+    if lower.contains("验收")
+        || lower.contains("复测")
+        || lower.contains("回归")
+        || lower.contains("审核")
+        || lower.contains("review")
+        || lower.contains("uat")
+    {
+        return "review";
+    }
+    if lower.contains("开发")
+        || lower.contains("进行")
+        || lower.contains("修复")
+        || lower.contains("制作")
+        || lower.contains("实施")
+        || lower.contains("处理")
+        || lower.contains("doing")
+        || lower.contains("progress")
+    {
+        return "handling";
+    }
+    if lower.contains("上线")
+        || lower.contains("完成")
+        || lower.contains("关闭")
+        || lower.contains("发布")
+        || lower.contains("复盘")
+        || lower.contains("移交")
+        || lower.contains("done")
+        || lower.contains("closed")
+    {
+        return "done";
+    }
+    "open"
+}
+
+const KIND_GROUP_MEMBERS: [(&str, &[&str]); 3] = [
+    ("requirement", &["requirement", "feature"]),
+    ("problem", &["problem", "bug"]),
+    ("optimization", &["optimization"]),
+];
+
+fn known_kinds() -> Vec<String> {
+    KIND_GROUP_MEMBERS
+        .iter()
+        .flat_map(|(_, members)| members.iter().map(|m| (*m).to_owned()))
+        .collect()
+}
+
+/// 种类过滤子句：支持精确值、别名、逗号分隔多值，以及聚合桶 `problem`/`requirement`/`optimization`/`other`。
+pub fn kind_clause(raw: Option<&str>, col: &str) -> Option<(String, Vec<String>)> {
+    let raw = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    let mut includes: Vec<String> = Vec::new();
+    let mut excludes: Vec<String> = Vec::new();
+    let mut any = false;
+    for part in raw.split(',') {
+        let token = part.trim();
+        match token.to_ascii_lowercase().as_str() {
+            "" | "all" | "*" => any = true,
+            "other" => excludes.extend(known_kinds()),
+            group => {
+                let canonical = normalize_kind(group);
+                match KIND_GROUP_MEMBERS
+                    .iter()
+                    .find(|(name, _)| *name == canonical)
+                {
+                    Some((_, members)) => includes.extend(members.iter().map(|m| (*m).to_owned())),
+                    None => includes.push(canonical),
+                }
+            }
+        }
+    }
+    if any || (includes.is_empty() && excludes.is_empty()) {
+        return None;
+    }
+    includes.sort();
+    includes.dedup();
+    excludes.sort();
+    excludes.dedup();
+    let mut parts: Vec<String> = Vec::new();
+    let mut args: Vec<String> = Vec::new();
+    if !includes.is_empty() {
+        let holes = vec!["?"; includes.len()].join(", ");
+        parts.push(format!("{col} IN ({holes})"));
+        args.extend(includes);
+    }
+    if !excludes.is_empty() {
+        let holes = vec!["?"; excludes.len()].join(", ");
+        parts.push(format!("{col} NOT IN ({holes})"));
+        args.extend(excludes);
+    }
+    Some((parts.join(" AND "), args))
+}
+
+/// 状态过滤子句：支持精确值、逗号分隔多值，以及聚合桶 `closed` 和 `active`/`queue`。
+pub fn status_clause(raw: Option<&str>, col: &str) -> Option<(String, Vec<String>)> {
+    let raw = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    let mut includes: Vec<String> = Vec::new();
+    let mut excludes: Vec<String> = Vec::new();
+    let mut any = false;
+    for part in raw.split(',') {
+        match part.trim().to_ascii_lowercase().as_str() {
+            "" | "all" | "*" => any = true,
+            "closed" | "close" => {
+                excludes.extend(ACTIVE_STATUSES.iter().map(|s| (*s).to_owned()));
+            }
+            "active" | "queue" => {
+                includes.extend(ACTIVE_STATUSES.iter().map(|s| (*s).to_owned()));
+            }
+            other => includes.push(normalize_status(other).unwrap_or_else(|| other.to_owned())),
+        }
+    }
+    if any || (includes.is_empty() && excludes.is_empty()) {
+        return None;
+    }
+    includes.sort();
+    includes.dedup();
+    excludes.sort();
+    excludes.dedup();
+    let mut parts: Vec<String> = Vec::new();
+    let mut args: Vec<String> = Vec::new();
+    if !includes.is_empty() {
+        let holes = vec!["?"; includes.len()].join(", ");
+        parts.push(format!("{col} IN ({holes})"));
+        args.extend(includes);
+    }
+    if !excludes.is_empty() {
+        let holes = vec!["?"; excludes.len()].join(", ");
+        parts.push(format!("{col} NOT IN ({holes})"));
+        args.extend(excludes);
+    }
+    Some((parts.join(" AND "), args))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workflow_helpers_normalize_kinds_and_stages() {
+        assert_eq!(normalize_kind(""), "problem");
+        assert_eq!(normalize_kind("需求"), "requirement");
+        assert_eq!(normalize_kind("Chore"), "chore");
+        assert_eq!(kind_group("bug"), "problem");
+        assert_eq!(kind_group("feature"), "requirement");
+        assert_eq!(kind_group("chore"), "other");
+
+        assert_eq!(normalize_status("in_progress"), Some("handling".to_owned()));
+        assert_eq!(normalize_status("待验收"), Some("review".to_owned()));
+        assert_eq!(workflow_stage_for_status("backlog"), "backlog");
+        assert_eq!(workflow_stage_for_status("review"), "review");
+        assert_eq!(workflow_stage_for_status("dismissed"), "done");
+
+        assert_eq!(infer_workflow_stage_from_list_name("需求池"), "backlog");
+        assert_eq!(infer_workflow_stage_from_list_name("开发中"), "handling");
+        assert_eq!(infer_workflow_stage_from_list_name("测试验收"), "review");
+        assert_eq!(infer_workflow_stage_from_list_name("已上线"), "done");
+        assert_eq!(infer_workflow_stage_from_list_name("待办"), "open");
+
+        assert!(is_active_status("open"));
+        assert!(is_active_status("review"));
+        assert!(!is_active_status("done"));
+        assert!(is_terminal_status("dismissed"));
+        assert!(!is_terminal_status("blocked"));
+
+        let (k_sql, k_args) = kind_clause(Some("problem,optimization"), "t.kind").unwrap();
+        assert!(k_sql.contains("t.kind IN"));
+        assert_eq!(k_args, vec!["bug", "optimization", "problem"]);
+
+        let (s_sql, s_args) = status_clause(Some("closed"), "t.workflow_status").unwrap();
+        assert!(s_sql.contains("t.workflow_status NOT IN"));
+        assert_eq!(s_args, vec!["handling", "open", "review"]);
+    }
 }

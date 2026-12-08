@@ -19,7 +19,9 @@ use crate::http::{
     ApiError,
 };
 
-use super::{models::*, ProjectEngine};
+use super::{models::*, roadmap, ProjectEngine};
+
+use crate::{http::issues::resolve_project_owner_agent, issues::is_active_status};
 
 fn bad_req(msg: impl Into<String>) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, msg)
@@ -38,7 +40,10 @@ fn expand_local_path(raw: &str) -> PathBuf {
         if let Some(home) = std::env::var_os("HOME") {
             return PathBuf::from(home);
         }
-    } else if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+    } else if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
         if let Some(home) = std::env::var_os("HOME") {
             return PathBuf::from(home).join(rest);
         }
@@ -230,10 +235,7 @@ async fn clone_git_repo_into_workspace(
 
     if target_abs.exists() {
         if !target_abs.is_dir() {
-            return Err(bad_req(format!(
-                "目标路径已存在且不是目录：{}",
-                stored_dir
-            )));
+            return Err(bad_req(format!("目标路径已存在且不是目录：{}", stored_dir)));
         }
         let is_empty = std::fs::read_dir(&target_abs)
             .map(|mut rd| rd.next().is_none())
@@ -252,18 +254,17 @@ async fn clone_git_repo_into_workspace(
     }
 
     let mut cmd = tokio::process::Command::new("git");
-    cmd.env("GIT_TERMINAL_PROMPT", "0")
-        .args([
-            "-c",
-            "protocol.ext.allow=never",
-            "-c",
-            "protocol.file.allow=never",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.symlinks=false",
-            "clone",
-        ]);
+    cmd.env("GIT_TERMINAL_PROMPT", "0").args([
+        "-c",
+        "protocol.ext.allow=never",
+        "-c",
+        "protocol.file.allow=never",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.symlinks=false",
+        "clone",
+    ]);
     if !git_branch.is_empty() {
         cmd.args(["--branch", git_branch]);
     }
@@ -346,7 +347,10 @@ fn ensure_project_workspace_dir(
     Ok(rel_path)
 }
 
-fn resolve_project_root(engine: &ProjectEngine, project_id: &str) -> Result<(PathBuf, bool), ApiError> {
+fn resolve_project_root(
+    engine: &ProjectEngine,
+    project_id: &str,
+) -> Result<(PathBuf, bool), ApiError> {
     let snap = engine
         .store
         .get_snapshot(project_id, true)
@@ -381,56 +385,69 @@ pub(crate) fn resolve_project_root_path(
     resolve_project_root(engine, project_id).map_err(|e| e.message)
 }
 
-pub(crate) fn resolve_safe_subpath(
-    root: &FsPath,
-    rel: &str,
-) -> Result<(PathBuf, String), String> {
+pub(crate) fn resolve_safe_subpath(root: &FsPath, rel: &str) -> Result<(PathBuf, String), String> {
     resolve_jailed_path(root, rel).map_err(|e| e.message)
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct CreateProjectReq {
-    name: String,
+pub(crate) struct CreateProjectReq {
+    pub(crate) name: String,
     #[serde(default)]
-    workspace_id: String,
+    pub(crate) workspace_id: String,
     #[serde(default)]
-    description: String,
+    pub(crate) description: String,
     #[serde(default)]
-    group_id: String,
+    pub(crate) group_id: String,
     #[serde(default)]
-    workspace_dir: String,
+    pub(crate) workspace_dir: String,
     #[serde(default)]
-    git_url: String,
+    pub(crate) git_url: String,
     #[serde(default)]
-    git_branch: String,
+    pub(crate) git_branch: String,
     #[serde(default)]
-    clone_git_repo: bool,
+    pub(crate) clone_git_repo: bool,
     #[serde(default)]
-    init_workspace_dir: bool,
+    pub(crate) init_workspace_dir: bool,
     #[serde(default)]
-    cover: String,
+    pub(crate) cover: String,
     #[serde(default)]
-    from_template_id: String,
+    pub(crate) from_template_id: String,
     #[serde(default)]
-    is_template: bool,
+    pub(crate) is_template: bool,
     #[serde(default)]
-    template_category: String,
+    pub(crate) template_category: String,
     #[serde(default)]
-    owner_agent_id: String,
+    pub(crate) owner_agent_id: String,
+    #[serde(default, alias = "experience_officer_id")]
+    pub(crate) reviewer_agent_id: String,
     #[serde(default)]
-    auto_create_owner: bool,
+    pub(crate) chat_group_id: String,
     #[serde(default)]
-    auto_init_owner: bool,
+    pub(crate) auto_create_owner: bool,
     #[serde(default)]
-    owner_name: Option<String>,
+    pub(crate) auto_init_owner: bool,
     #[serde(default)]
-    owner_model: Option<String>,
+    pub(crate) owner_name: Option<String>,
     #[serde(default)]
-    owner_engine: Option<String>,
+    pub(crate) owner_model: Option<String>,
     #[serde(default)]
-    skip_template_tasks: Option<bool>,
+    pub(crate) owner_engine: Option<String>,
+    #[serde(default, alias = "auto_create_experience_officer")]
+    pub(crate) auto_create_reviewer: bool,
+    #[serde(default, alias = "experience_officer_name")]
+    pub(crate) reviewer_name: Option<String>,
     #[serde(default)]
-    meta: Option<ProjectMeta>,
+    pub(crate) reviewer_model: Option<String>,
+    #[serde(default)]
+    pub(crate) reviewer_engine: Option<String>,
+    #[serde(default)]
+    pub(crate) auto_create_group: bool,
+    #[serde(default)]
+    pub(crate) chat_group_name: Option<String>,
+    #[serde(default)]
+    pub(crate) skip_template_tasks: Option<bool>,
+    #[serde(default)]
+    pub(crate) meta: Option<ProjectMeta>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -463,6 +480,10 @@ struct UpdateProjectReq {
     background: Option<String>,
     #[serde(default)]
     owner_agent_id: Option<String>,
+    #[serde(default, alias = "experience_officer_id")]
+    reviewer_agent_id: Option<String>,
+    #[serde(default)]
+    chat_group_id: Option<String>,
     #[serde(default)]
     meta: Option<ProjectMeta>,
 }
@@ -478,9 +499,25 @@ struct BootstrapOwnerReq {
     #[serde(default)]
     owner_engine: Option<String>,
     #[serde(default)]
-    capability_packs: Vec<String>,
-    #[serde(default)]
     auto_init: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct BootstrapReviewerReq {
+    #[serde(default, alias = "existing_experience_officer_id")]
+    existing_reviewer_id: Option<String>,
+    #[serde(default, alias = "experience_officer_name")]
+    reviewer_name: Option<String>,
+    #[serde(default)]
+    reviewer_model: Option<String>,
+    #[serde(default)]
+    reviewer_engine: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct BootstrapGroupReq {
+    #[serde(default)]
+    group_name: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -585,6 +622,12 @@ struct ReorderIdsReq {
     target_list_id: String,
     #[serde(default)]
     task_ids: Vec<String>,
+    /// 写侧降级复核闸门（#72 裁决①）：拖拽换列涉及活跃态降级时的显式确认；
+    /// 与 update_task / batch move 的 allow_demote 同语义。
+    #[serde(default)]
+    allow_demote: bool,
+    #[serde(default)]
+    actor: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -694,21 +737,94 @@ struct ProjectFileRenameReq {
     to: String,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct GlobalTasksQuery {
+    project_id: Option<String>,
+    project: Option<String>,
+    status: Option<String>,
+    workflow_status: Option<String>,
+    kind: Option<String>,
+    handler: Option<String>,
+    include_subtasks: Option<bool>,
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CreateGlobalTaskReq {
+    #[serde(default)]
+    project_id: String,
+    #[serde(default)]
+    project: String,
+    #[serde(default)]
+    list_id: String,
+    title: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    detail: Option<String>,
+    #[serde(default)]
+    priority: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    workflow_status: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    source: String,
+    #[serde(default)]
+    handler: String,
+    #[serde(default)]
+    owner: String,
+    #[serde(default)]
+    window_id: String,
+    #[serde(default)]
+    note: String,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RelateTaskReq {
+    action: String,
+    #[serde(default)]
+    related_seq: Option<i64>,
+    #[serde(default)]
+    note: Option<String>,
+    #[serde(default)]
+    actor: Option<String>,
+}
+
 pub fn project_router(engine: ProjectEngine) -> Router {
     Router::new()
         .route("/", get(list_hub).post(create_project))
         .route("/probe-dir", post(probe_dir))
         .route("/workspaces", get(list_workspaces).post(create_workspace))
-        .route("/workspaces/{id}", put(update_workspace).delete(delete_workspace))
+        .route(
+            "/workspaces/{id}",
+            put(update_workspace).delete(delete_workspace),
+        )
         .route("/groups", get(list_groups).post(create_group))
         .route("/groups/{id}", put(update_group).delete(delete_group))
         .route("/my-tasks", get(my_tasks))
         .route("/calendar", get(calendar_tasks))
+        .route("/tasks", get(list_global_tasks).post(create_global_task))
+        .route(
+            "/tasks/{task_id}",
+            get(get_task_detail).put(update_task).delete(delete_task),
+        )
+        .route("/tasks/{task_id}/relate", post(relate_task))
+        .route("/tasks/{task_id}/convert", post(convert_task))
+        .route(
+            "/tasks/{task_id}/desc-versions/{ver_id}/restore",
+            post(restore_desc_version),
+        )
+        .route("/tasks/{task_id}/attachments", post(add_attachment))
+        .route("/tasks/{task_id}/comments", post(add_comment))
+        .route("/lists/{list_id}", put(update_list).delete(delete_list))
         .route(
             "/{id}",
-            get(get_snapshot)
-                .put(update_project)
-                .delete(delete_project),
+            get(get_snapshot).put(update_project).delete(delete_project),
         )
         .route("/{id}/files", get(list_project_files))
         .route("/{id}/files/content", get(read_project_file_content))
@@ -720,40 +836,33 @@ pub fn project_router(engine: ProjectEngine) -> Router {
         .route("/{id}/owner/bootstrap", post(bootstrap_project_owner))
         .route("/{id}/owner/init", post(init_project_owner))
         .route("/{id}/owner/window", post(create_owner_window))
+        .route("/{id}/reviewer/bootstrap", post(bootstrap_project_reviewer))
+        .route("/{id}/group/bootstrap", post(bootstrap_project_group))
         .route("/{id}/analytics", get(get_analytics))
         .route("/{id}/activities", get(list_activities))
+        .route("/{id}/roadmap", get(roadmap::get_project_roadmap))
         .route("/{id}/export", get(export_project))
         .route("/{id}/import", post(import_project))
         .route("/{id}/lists", post(create_list))
         .route("/{id}/lists/reorder", post(reorder_lists))
-        .route("/lists/{list_id}", put(update_list).delete(delete_list))
         .route("/{id}/tasks", post(create_task))
-        .route("/{id}/tasks/{task_id}/dispatch", post(dispatch_project_task))
+        .route(
+            "/{id}/tasks/{task_id}/dispatch",
+            post(dispatch_project_task),
+        )
         .route("/{id}/tasks/reorder", post(reorder_tasks))
         .route("/{id}/tasks/batch", post(batch_tasks))
-        .route(
-            "/tasks/{task_id}",
-            get(get_task_detail)
-                .put(update_task)
-                .delete(delete_task),
-        )
-        .route("/tasks/{task_id}/convert", post(convert_task))
-        .route(
-            "/tasks/{task_id}/desc-versions/{ver_id}/restore",
-            post(restore_desc_version),
-        )
         .route("/{id}/links", post(add_link))
         .route("/links/{link_id}", delete(delete_link))
-        .route("/tasks/{task_id}/attachments", post(add_attachment))
         .route(
             "/attachments/{att_id}",
             put(update_attachment).delete(delete_attachment),
         )
-        .route("/tasks/{task_id}/comments", post(add_comment))
         .route(
             "/comments/{comment_id}",
             put(update_comment).delete(delete_comment),
         )
+        .merge(super::testcases::testcase_router())
         .with_state(engine)
 }
 
@@ -765,7 +874,9 @@ async fn list_hub(
         .store
         .list_hub(q.workspace_id.as_deref())
         .map_err(bad_req)?;
-    Ok(Json(serde_json::to_value(hub).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(hub).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 async fn list_workspaces(State(engine): State<ProjectEngine>) -> Result<Json<Value>, ApiError> {
@@ -814,15 +925,22 @@ async fn create_project(
     State(engine): State<ProjectEngine>,
     Json(req): Json<CreateProjectReq>,
 ) -> Result<Json<Value>, ApiError> {
+    create_project_internal(&engine, req).await.map(Json)
+}
+
+pub(crate) async fn create_project_internal(
+    engine: &ProjectEngine,
+    req: CreateProjectReq,
+) -> Result<Value, ApiError> {
     let git_url = validate_git_url(&req.git_url)?;
     let git_branch = validate_git_branch(&req.git_branch)?;
     let ws = if req.is_template {
         String::new()
     } else if req.clone_git_repo && !git_url.is_empty() {
-        clone_git_repo_into_workspace(&engine, &git_url, &git_branch, &req.workspace_dir, &req.name)
+        clone_git_repo_into_workspace(engine, &git_url, &git_branch, &req.workspace_dir, &req.name)
             .await?
     } else if !req.workspace_dir.trim().is_empty() || req.init_workspace_dir {
-        ensure_project_workspace_dir(&engine, &req.workspace_dir, &req.name, true)?
+        ensure_project_workspace_dir(engine, &req.workspace_dir, &req.name, true)?
     } else {
         String::new()
     };
@@ -845,12 +963,26 @@ async fn create_project(
             meta: req.meta,
         })
         .map_err(bad_req)?;
+    if !req.chat_group_id.trim().is_empty() {
+        created = engine
+            .store
+            .update_project(
+                &created.id,
+                UpdateProjectInput {
+                    chat_group_id: Some(req.chat_group_id.trim().to_owned()),
+                    ..Default::default()
+                },
+            )
+            .map_err(bad_req)?;
+    }
 
     let mut owner_agent_val: Option<Value> = None;
+    let mut reviewer_agent_val: Option<Value> = None;
+    let mut chat_group_val: Option<Value> = None;
     let mut init_session_id: Option<String> = None;
     if !req.is_template && (req.auto_create_owner || !req.owner_agent_id.trim().is_empty()) {
         let outcome = super::owner::provision_project_owner(
-            &engine,
+            engine,
             &created,
             super::owner::ProvisionOwnerOptions {
                 existing_owner_id: if req.owner_agent_id.trim().is_empty() {
@@ -861,17 +993,52 @@ async fn create_project(
                 owner_name: req.owner_name,
                 owner_model: req.owner_model,
                 owner_engine: req.owner_engine,
-                capability_packs: Vec::new(),
             },
         )
         .await
         .map_err(bad_req)?;
         created = outcome.project;
         owner_agent_val = serde_json::to_value(&outcome.owner_agent).ok();
-        if req.auto_init_owner {
-            if let Ok(sid) = super::owner::trigger_project_initialization(&engine, &created).await {
-                init_session_id = Some(sid);
-            }
+    }
+
+    if !req.is_template && (req.auto_create_reviewer || !req.reviewer_agent_id.trim().is_empty()) {
+        let outcome = super::owner::provision_project_reviewer(
+            engine,
+            &created,
+            super::owner::ProvisionReviewerOptions {
+                existing_reviewer_id: if req.reviewer_agent_id.trim().is_empty() {
+                    None
+                } else {
+                    Some(req.reviewer_agent_id)
+                },
+                reviewer_name: req.reviewer_name,
+                reviewer_model: req.reviewer_model,
+                reviewer_engine: req.reviewer_engine,
+            },
+        )
+        .await
+        .map_err(bad_req)?;
+        created = outcome.project;
+        reviewer_agent_val = serde_json::to_value(&outcome.reviewer_agent).ok();
+    }
+
+    if !req.is_template && req.auto_create_group && created.chat_group_id.trim().is_empty() {
+        if engine.groups.is_some() {
+            let outcome = super::owner::provision_project_group(
+                engine,
+                &created,
+                req.chat_group_name.as_deref(),
+            )
+            .await
+            .map_err(bad_req)?;
+            created = outcome.project;
+            chat_group_val = serde_json::to_value(&outcome.group).ok();
+        }
+    }
+
+    if !req.is_template && req.auto_init_owner && !created.owner_agent_id.trim().is_empty() {
+        if let Ok(sid) = super::owner::trigger_project_initialization(engine, &created).await {
+            init_session_id = Some(sid);
         }
     }
 
@@ -880,11 +1047,17 @@ async fn create_project(
         if let Some(agent_v) = owner_agent_val {
             obj.insert("owner_agent".to_owned(), agent_v);
         }
+        if let Some(rev_v) = reviewer_agent_val {
+            obj.insert("reviewer_agent".to_owned(), rev_v);
+        }
+        if let Some(grp_v) = chat_group_val {
+            obj.insert("chat_group".to_owned(), grp_v);
+        }
         if let Some(sid) = init_session_id {
             obj.insert("init_session_id".to_owned(), Value::String(sid));
         }
     }
-    Ok(Json(out))
+    Ok(out)
 }
 
 async fn update_project(
@@ -936,12 +1109,16 @@ async fn update_project(
                 cover: req.cover,
                 background: req.background,
                 owner_agent_id: req.owner_agent_id,
+                reviewer_agent_id: req.reviewer_agent_id,
+                chat_group_id: req.chat_group_id,
                 meta: req.meta,
             },
         )
         .map_err(bad_req)?;
     super::owner::sync_bound_owner_metadata(&engine, &updated);
-    Ok(Json(serde_json::to_value(updated).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(updated).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 async fn bootstrap_project_owner(
@@ -961,7 +1138,6 @@ async fn bootstrap_project_owner(
             owner_name: req.owner_name,
             owner_model: req.owner_model,
             owner_engine: req.owner_engine,
-            capability_packs: req.capability_packs,
         },
     )
     .await
@@ -980,6 +1156,54 @@ async fn bootstrap_project_owner(
         "owner_agent": outcome.owner_agent,
         "created_new": outcome.created_new,
         "init_session_id": init_session_id,
+    })))
+}
+
+async fn bootstrap_project_reviewer(
+    State(engine): State<ProjectEngine>,
+    Path(id): Path<String>,
+    Json(req): Json<BootstrapReviewerReq>,
+) -> Result<Json<Value>, ApiError> {
+    let snap = engine
+        .store
+        .get_snapshot(&id, true)
+        .map_err(|e| ApiError::new(StatusCode::NOT_FOUND, e))?;
+    let outcome = super::owner::provision_project_reviewer(
+        &engine,
+        &snap.project,
+        super::owner::ProvisionReviewerOptions {
+            existing_reviewer_id: req.existing_reviewer_id,
+            reviewer_name: req.reviewer_name,
+            reviewer_model: req.reviewer_model,
+            reviewer_engine: req.reviewer_engine,
+        },
+    )
+    .await
+    .map_err(bad_req)?;
+    Ok(Json(json!({
+        "project": outcome.project,
+        "reviewer_agent": outcome.reviewer_agent,
+        "created_new": outcome.created_new,
+    })))
+}
+
+async fn bootstrap_project_group(
+    State(engine): State<ProjectEngine>,
+    Path(id): Path<String>,
+    Json(req): Json<BootstrapGroupReq>,
+) -> Result<Json<Value>, ApiError> {
+    let snap = engine
+        .store
+        .get_snapshot(&id, true)
+        .map_err(|e| ApiError::new(StatusCode::NOT_FOUND, e))?;
+    let outcome =
+        super::owner::provision_project_group(&engine, &snap.project, req.group_name.as_deref())
+            .await
+            .map_err(bad_req)?;
+    Ok(Json(json!({
+        "project": outcome.project,
+        "chat_group": outcome.group,
+        "created_new": outcome.created_new,
     })))
 }
 
@@ -1037,7 +1261,9 @@ async fn dispatch_project_task(
     let outcome = super::owner::dispatch_task_to_owner_window(&engine, &id, &task_id, req)
         .await
         .map_err(bad_req)?;
-    Ok(Json(serde_json::to_value(outcome).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(outcome).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 async fn delete_project(
@@ -1126,7 +1352,12 @@ async fn copy_project(
 ) -> Result<Json<Value>, ApiError> {
     let ws = if let Some(ref w) = req.workspace_dir {
         if !w.trim().is_empty() && !req.as_template {
-            Some(ensure_project_workspace_dir(&engine, w, req.name.as_deref().unwrap_or("project"), true)?)
+            Some(ensure_project_workspace_dir(
+                &engine,
+                w,
+                req.name.as_deref().unwrap_or("project"),
+                true,
+            )?)
         } else {
             Some(String::new())
         }
@@ -1151,7 +1382,9 @@ async fn copy_project(
             req.template_category,
         )
         .map_err(bad_req)?;
-    Ok(Json(serde_json::to_value(copied).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(copied).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 async fn get_snapshot(
@@ -1163,7 +1396,9 @@ async fn get_snapshot(
         .store
         .get_snapshot(&id, q.include_inactive)
         .map_err(|e| ApiError::new(StatusCode::NOT_FOUND, e))?;
-    Ok(Json(serde_json::to_value(snap).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(snap).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 async fn list_groups(
@@ -1183,9 +1418,16 @@ async fn create_group(
 ) -> Result<Json<Value>, ApiError> {
     let group = engine
         .store
-        .create_group(&req.name, &req.description, &req.parent_id, &req.workspace_id)
+        .create_group(
+            &req.name,
+            &req.description,
+            &req.parent_id,
+            &req.workspace_id,
+        )
         .map_err(bad_req)?;
-    Ok(Json(serde_json::to_value(group).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(group).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 async fn update_group(
@@ -1202,7 +1444,9 @@ async fn update_group(
             req.parent_id.as_deref(),
         )
         .map_err(bad_req)?;
-    Ok(Json(serde_json::to_value(group).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(group).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 async fn delete_group(
@@ -1219,7 +1463,9 @@ async fn create_list(
     Json(req): Json<CreateListInput>,
 ) -> Result<Json<Value>, ApiError> {
     let list = engine.store.create_list(&id, req).map_err(bad_req)?;
-    Ok(Json(serde_json::to_value(list).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(list).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 async fn reorder_lists(
@@ -1240,7 +1486,9 @@ async fn update_list(
     Json(req): Json<UpdateListInput>,
 ) -> Result<Json<Value>, ApiError> {
     let list = engine.store.update_list(&list_id, req).map_err(bad_req)?;
-    Ok(Json(serde_json::to_value(list).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(list).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 async fn delete_list(
@@ -1258,21 +1506,109 @@ async fn delete_list(
 async fn create_task(
     State(engine): State<ProjectEngine>,
     Path(id): Path<String>,
-    Json(mut req): Json<CreateTaskInput>,
+    Json(req): Json<CreateTaskInput>,
 ) -> Result<Json<Value>, ApiError> {
-    if let Some(issue_id) = req.from_issue_id {
-        if let Ok(Some((issue, _))) = engine.issues.get(issue_id) {
-            if req.title.trim().is_empty() {
-                req.title = issue.title;
+    let actor = if !req.owner.trim().is_empty() {
+        req.owner.trim().to_owned()
+    } else {
+        "user".to_owned()
+    };
+    let task = engine.store.create_task(&id, req).map_err(bad_req)?;
+    if !task.handler.trim().is_empty() {
+        engine.notify_autonomy(&task, &actor, true);
+    }
+    Ok(Json(
+        serde_json::to_value(task).unwrap_or_else(|_| json!({})),
+    ))
+}
+
+async fn list_global_tasks(
+    State(engine): State<ProjectEngine>,
+    Query(q): Query<GlobalTasksQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let tasks = engine
+        .store
+        .list_tasks_global(GlobalTaskFilter {
+            project_id: q.project_id,
+            project_slug: q.project,
+            workflow_status: q.workflow_status.or(q.status),
+            kind: q.kind,
+            handler: q.handler,
+            include_subtasks: q.include_subtasks.unwrap_or(false),
+            limit: q.limit,
+        })
+        .map_err(bad_req)?;
+    let total = tasks.len();
+    Ok(Json(json!({
+        "ok": true,
+        "tasks": tasks,
+        "total": total,
+    })))
+}
+
+async fn create_global_task(
+    State(engine): State<ProjectEngine>,
+    Json(req): Json<CreateGlobalTaskReq>,
+) -> Result<Json<Value>, ApiError> {
+    let wf_status = req
+        .workflow_status
+        .clone()
+        .or_else(|| req.status.clone())
+        .unwrap_or_else(|| "open".to_owned());
+    let description = req.description.or(req.detail).unwrap_or_default();
+    let mut handler = req.handler.trim().to_owned();
+    if handler.is_empty() && is_active_status(&wf_status) {
+        if let Some(rt) = engine.runtime.as_ref() {
+            let project_hint = if !req.project.trim().is_empty() {
+                req.project.trim().to_owned()
+            } else if !req.project_id.trim().is_empty() {
+                engine
+                    .store
+                    .get_snapshot(&req.project_id, true)
+                    .ok()
+                    .map(|s| super::owner::derive_project_slug(&s.project))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            if !project_hint.is_empty() {
+                handler = resolve_project_owner_agent(rt, &project_hint);
             }
-            if req.description.trim().is_empty() {
-                req.description = issue.detail;
-            }
-            req.linked_issue_id = Some(issue.id);
         }
     }
-    let task = engine.store.create_task(&id, req).map_err(bad_req)?;
-    Ok(Json(serde_json::to_value(task).unwrap_or_else(|_| json!({}))))
+    let actor = if !req.source.trim().is_empty() {
+        req.source.trim().to_owned()
+    } else if !req.owner.trim().is_empty() {
+        req.owner.trim().to_owned()
+    } else {
+        "user".to_owned()
+    };
+    let task = engine
+        .store
+        .create_task_global(CreateGlobalTaskInput {
+            project_id: req.project_id,
+            project: req.project,
+            list_id: req.list_id,
+            title: req.title,
+            description,
+            priority: req.priority,
+            kind: req.kind,
+            workflow_status: wf_status,
+            source: req.source,
+            handler,
+            owner: req.owner,
+            window_id: req.window_id,
+            note: req.note,
+            tags: req.tags,
+        })
+        .map_err(bad_req)?;
+    if !task.handler.trim().is_empty() {
+        engine.notify_autonomy(&task, &actor, true);
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "task": task,
+    })))
 }
 
 async fn reorder_tasks(
@@ -1280,11 +1616,24 @@ async fn reorder_tasks(
     Path(id): Path<String>,
     Json(req): Json<ReorderIdsReq>,
 ) -> Result<Json<Value>, ApiError> {
-    engine
+    let actor = req.actor.clone().unwrap_or_else(|| "user".to_owned());
+    let changed = engine
         .store
-        .reorder_tasks(&id, &req.target_list_id, &req.task_ids)
+        .reorder_tasks(
+            &id,
+            &req.target_list_id,
+            &req.task_ids,
+            &actor,
+            req.allow_demote,
+        )
         .map_err(bad_req)?;
-    Ok(Json(json!({ "ok": true })))
+    for task in &changed {
+        if task.completed {
+            let _ = super::spawn_task_completion_distill(&engine, task, None, None);
+        }
+        engine.notify_autonomy(task, "board", false);
+    }
+    Ok(Json(json!({ "ok": true, "tasks": changed })))
 }
 
 async fn batch_tasks(
@@ -1292,7 +1641,23 @@ async fn batch_tasks(
     Path(id): Path<String>,
     Json(req): Json<BatchTasksInput>,
 ) -> Result<Json<Value>, ApiError> {
+    let actor = req.actor.clone().unwrap_or_else(|| "user".to_owned());
+    let should_notify = matches!(
+        req.action.trim().to_ascii_lowercase().as_str(),
+        "complete" | "uncomplete" | "move"
+    );
+    let task_ids = req.task_ids.clone();
     let updated = engine.store.batch_tasks(&id, req).map_err(bad_req)?;
+    if should_notify && updated > 0 {
+        for tid in task_ids {
+            if let Ok(detail) = engine.store.get_task_detail(&tid) {
+                if detail.task.completed {
+                    let _ = super::spawn_task_completion_distill(&engine, &detail.task, None, None);
+                }
+                engine.notify_autonomy(&detail.task, &actor, false);
+            }
+        }
+    }
     Ok(Json(json!({ "ok": true, "updated": updated })))
 }
 
@@ -1304,7 +1669,9 @@ async fn get_task_detail(
         .store
         .get_task_detail(&task_id)
         .map_err(|e| ApiError::new(StatusCode::NOT_FOUND, e))?;
-    Ok(Json(serde_json::to_value(detail).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(detail).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 async fn update_task(
@@ -1317,11 +1684,50 @@ async fn update_task(
         .get_task_detail(&task_id)
         .map(|d| d.task.completed)
         .unwrap_or(false);
+    let actor = req.actor.clone().unwrap_or_else(|| "user".to_owned());
     let task = engine.store.update_task(&task_id, req).map_err(bad_req)?;
     if !prev_completed && task.completed {
         let _ = super::spawn_task_completion_distill(&engine, &task, None, None);
     }
-    Ok(Json(serde_json::to_value(task).unwrap_or_else(|_| json!({}))))
+    engine.notify_autonomy(&task, &actor, true);
+    Ok(Json(
+        serde_json::to_value(task).unwrap_or_else(|_| json!({})),
+    ))
+}
+
+async fn relate_task(
+    State(engine): State<ProjectEngine>,
+    Path(task_id): Path<String>,
+    Json(req): Json<RelateTaskReq>,
+) -> Result<Json<Value>, ApiError> {
+    let actor = req
+        .actor
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("user")
+        .to_owned();
+    let Some(task) = engine
+        .store
+        .relate_task(
+            &task_id,
+            &req.action,
+            req.related_seq,
+            req.note.as_deref(),
+            Some(&actor),
+        )
+        .map_err(bad_req)?
+    else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("task '{task_id}' not found"),
+        ));
+    };
+    if task.completed {
+        let _ = super::spawn_task_completion_distill(&engine, &task, None, None);
+    }
+    engine.notify_autonomy(&task, &actor, true);
+    Ok(Json(json!({ "ok": true, "task": task })))
 }
 
 async fn delete_task(
@@ -1345,7 +1751,9 @@ async fn convert_task(
         .store
         .convert_task(&task_id, req.parent_id.as_deref())
         .map_err(bad_req)?;
-    Ok(Json(serde_json::to_value(task).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(task).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 async fn restore_desc_version(
@@ -1356,7 +1764,9 @@ async fn restore_desc_version(
         .store
         .restore_desc_version(&task_id, &ver_id)
         .map_err(bad_req)?;
-    Ok(Json(serde_json::to_value(task).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(task).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 async fn add_link(
@@ -1366,9 +1776,16 @@ async fn add_link(
 ) -> Result<Json<Value>, ApiError> {
     let link = engine
         .store
-        .add_link(&id, &req.source_task_id, &req.target_task_id, &req.link_type)
+        .add_link(
+            &id,
+            &req.source_task_id,
+            &req.target_task_id,
+            &req.link_type,
+        )
         .map_err(bad_req)?;
-    Ok(Json(serde_json::to_value(link).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(link).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 async fn delete_link(
@@ -1394,7 +1811,9 @@ async fn add_attachment(
             req.is_cover,
         )
         .map_err(bad_req)?;
-    Ok(Json(serde_json::to_value(att).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(att).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 async fn update_attachment(
@@ -1406,7 +1825,9 @@ async fn update_attachment(
         .store
         .update_attachment(&att_id, req.is_cover)
         .map_err(bad_req)?;
-    Ok(Json(serde_json::to_value(att).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(att).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 async fn delete_attachment(
@@ -1426,7 +1847,9 @@ async fn add_comment(
         .store
         .add_comment(&task_id, &req.author, &req.content)
         .map_err(bad_req)?;
-    Ok(Json(serde_json::to_value(cmt).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(cmt).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 async fn update_comment(
@@ -1438,7 +1861,9 @@ async fn update_comment(
         .store
         .update_comment(&comment_id, &req.content)
         .map_err(bad_req)?;
-    Ok(Json(serde_json::to_value(cmt).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(cmt).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 async fn delete_comment(
@@ -1457,7 +1882,9 @@ async fn my_tasks(
         .store
         .my_tasks(q.workspace_id.as_deref())
         .map_err(bad_req)?;
-    Ok(Json(serde_json::to_value(res).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(res).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 async fn calendar_tasks(
@@ -1476,7 +1903,9 @@ async fn get_analytics(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let res = engine.store.analytics(&id).map_err(bad_req)?;
-    Ok(Json(serde_json::to_value(res).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(res).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 async fn list_activities(
@@ -1484,7 +1913,10 @@ async fn list_activities(
     Path(id): Path<String>,
     Query(q): Query<ActivitiesQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let items = engine.store.list_activities(&id, q.limit).map_err(bad_req)?;
+    let items = engine
+        .store
+        .list_activities(&id, q.limit)
+        .map_err(bad_req)?;
     Ok(Json(json!({ "items": items })))
 }
 
@@ -1501,9 +1933,8 @@ async fn export_project(
             header::CONTENT_TYPE,
             header::HeaderValue::from_static("text/csv; charset=utf-8"),
         );
-        if let Ok(val) = header::HeaderValue::from_str(&format!(
-            "attachment; filename=\"{fname}\""
-        )) {
+        if let Ok(val) = header::HeaderValue::from_str(&format!("attachment; filename=\"{fname}\""))
+        {
             res.headers_mut().insert(header::CONTENT_DISPOSITION, val);
         }
         Ok(res)
@@ -1516,9 +1947,8 @@ async fn export_project(
             header::CONTENT_TYPE,
             header::HeaderValue::from_static("application/json; charset=utf-8"),
         );
-        if let Ok(val) = header::HeaderValue::from_str(&format!(
-            "attachment; filename=\"{fname}\""
-        )) {
+        if let Ok(val) = header::HeaderValue::from_str(&format!("attachment; filename=\"{fname}\""))
+        {
             res.headers_mut().insert(header::CONTENT_DISPOSITION, val);
         }
         Ok(res)
@@ -1534,7 +1964,9 @@ async fn import_project(
         .store
         .import_tasks(&id, &req.format, &req.data)
         .map_err(bad_req)?;
-    Ok(Json(serde_json::to_value(result).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(result).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 fn is_doc_ext(p: &FsPath) -> bool {
@@ -1595,7 +2027,10 @@ async fn probe_dir(Json(req): Json<ProbeDirReq>) -> Result<Json<Value>, ApiError
         for entry in rd.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
             if name.starts_with('.')
-                || matches!(name.as_str(), "node_modules" | "target" | "__pycache__" | "dist")
+                || matches!(
+                    name.as_str(),
+                    "node_modules" | "target" | "__pycache__" | "dist"
+                )
             {
                 continue;
             }
@@ -1715,13 +2150,26 @@ async fn list_project_files(
             "size" => a.3.cmp(&b.3),
             "modified" | "mtime" => a.5.cmp(&b.5),
             "kind" | "ext" => {
-                let ext_a = FsPath::new(&a.0).extension().and_then(|e| e.to_str()).unwrap_or("");
-                let ext_b = FsPath::new(&b.0).extension().and_then(|e| e.to_str()).unwrap_or("");
-                ext_a.to_lowercase().cmp(&ext_b.to_lowercase()).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+                let ext_a = FsPath::new(&a.0)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("");
+                let ext_b = FsPath::new(&b.0)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("");
+                ext_a
+                    .to_lowercase()
+                    .cmp(&ext_b.to_lowercase())
+                    .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
             }
             _ => a.0.to_lowercase().cmp(&b.0.to_lowercase()),
         };
-        if desc { cmp.reverse() } else { cmp }
+        if desc {
+            cmp.reverse()
+        } else {
+            cmp
+        }
     });
 
     let items: Vec<Value> = rows
@@ -1988,5 +2436,404 @@ mod tests {
             sanitize_remote_git_url("git@github.com:astmora/demo.git"),
             "git@github.com:astmora/demo.git"
         );
+    }
+
+    /// #35 · 写侧活跃态降级实时复核闸门（store 层单点，覆盖 tools/HTTP/hub 全调用面）。
+    /// 竞态形状：B 窗口持滞后队列快照（task 仍是 handling），update→open 必须被拒并留痕。
+    #[test]
+    fn update_skips_stale_demotion_of_active_task() {
+        let store = crate::projects::ProjectStore::in_memory().unwrap();
+        let created = store
+            .create_task_global(crate::projects::CreateGlobalTaskInput {
+                kind: "bug".to_owned(),
+                title: "写侧降级闸门：滞后快照不得把 handling 拉回 open".to_owned(),
+                description: "server/src/projects/store.rs update_task".to_owned(),
+                project: "astmora".to_owned(),
+                source: "product-experience-officer".to_owned(),
+                handler: "proj-astmora".to_owned(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // A 窗口接单：open → handling（handler=proj-astmora）。
+        store
+            .update_task(
+                &created.id,
+                crate::projects::UpdateTaskInput {
+                    workflow_status: Some("handling".to_owned()),
+                    actor: Some("proj-astmora".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // B 窗口（体验官）持滞后快照 update→open：必须被拒。
+        let err = store
+            .update_task(
+                &created.id,
+                crate::projects::UpdateTaskInput {
+                    workflow_status: Some("open".to_owned()),
+                    actor: Some("product-experience-officer".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("实时复核"),
+            "guard message must guide re-verify: {err}"
+        );
+        assert!(
+            err.contains("allow_demote"),
+            "guard message must mention opt-in: {err}"
+        );
+
+        // 状态未被改动，且事件流出现 update_skipped_stale 审计留痕。
+        let after = store.get_task_detail(&created.id).unwrap().task;
+        assert_eq!(after.workflow_status, "handling");
+        assert_eq!(after.handler, "proj-astmora");
+        let (_, events) = store
+            .get_task_with_events(&created.id)
+            .unwrap()
+            .expect("task with events");
+        assert!(
+            events.iter().any(|ev| ev.verb == "update_skipped_stale"),
+            "stale demotion attempt must be audited: {:?}",
+            events.iter().map(|ev| ev.verb.as_str()).collect::<Vec<_>>()
+        );
+    }
+
+    /// #35 · 显式 allow_demote 放行合法降级；handler 本人降级不受限（不误伤回归）。
+    #[test]
+    fn update_allows_explicit_demote_optin_and_handler_self_demotion() {
+        let store = crate::projects::ProjectStore::in_memory().unwrap();
+        let created = store
+            .create_task_global(crate::projects::CreateGlobalTaskInput {
+                kind: "bug".to_owned(),
+                title: "allow_demote 显式放行回归".to_owned(),
+                description: "server/src/projects/store.rs update_task".to_owned(),
+                project: "astmora".to_owned(),
+                source: "product-experience-officer".to_owned(),
+                handler: "proj-astmora".to_owned(),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .update_task(
+                &created.id,
+                crate::projects::UpdateTaskInput {
+                    workflow_status: Some("handling".to_owned()),
+                    actor: Some("proj-astmora".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // 1) 合法打回：体验官带 allow_demote=true 显式降级 → 放行。
+        let demoted = store
+            .update_task(
+                &created.id,
+                crate::projects::UpdateTaskInput {
+                    workflow_status: Some("open".to_owned()),
+                    actor: Some("product-experience-officer".to_owned()),
+                    allow_demote: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(demoted.workflow_status, "open");
+
+        // 2) handler 本人降级不受闸门限制。
+        store
+            .update_task(
+                &created.id,
+                crate::projects::UpdateTaskInput {
+                    workflow_status: Some("handling".to_owned()),
+                    actor: Some("proj-astmora".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let self_demoted = store
+            .update_task(
+                &created.id,
+                crate::projects::UpdateTaskInput {
+                    workflow_status: Some("backlog".to_owned()),
+                    actor: Some("proj-astmora".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(self_demoted.workflow_status, "backlog");
+    }
+
+    /// #35 补充：Web UI / 工具枚举会下发 `reviewing` 字面值，而 normalize_status
+    /// 不把它归一到 `review`（真值归一仅覆盖 in_review/verifying 等）——存量库里可能
+    /// 残留该字面状态，闸门对「实时 reviewing → 非本人降级」同样必须拒绝。
+    #[test]
+    fn update_guard_covers_reviewing_literal_status() {
+        let store = crate::projects::ProjectStore::in_memory().unwrap();
+        let created = store
+            .create_task_global(crate::projects::CreateGlobalTaskInput {
+                kind: "bug".to_owned(),
+                title: "reviewing 字面态同样受降级闸门保护".to_owned(),
+                description: "server/src/projects/store.rs update_task".to_owned(),
+                project: "astmora".to_owned(),
+                source: "product-experience-officer".to_owned(),
+                handler: "proj-astmora".to_owned(),
+                ..Default::default()
+            })
+            .unwrap();
+        // normalize_status("reviewing") 原样保留该字面值，直接落库。
+        store
+            .update_task(
+                &created.id,
+                crate::projects::UpdateTaskInput {
+                    workflow_status: Some("reviewing".to_owned()),
+                    actor: Some("proj-astmora".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let err = store
+            .update_task(
+                &created.id,
+                crate::projects::UpdateTaskInput {
+                    workflow_status: Some("open".to_owned()),
+                    actor: Some("product-experience-officer".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("实时复核"),
+            "reviewing literal must be guarded: {err}"
+        );
+        let after = store.get_task_detail(&created.id).unwrap().task;
+        assert_eq!(after.workflow_status, "reviewing");
+    }
+
+    /// #72 裁决①：拖拽换列（reorder）与批量移动（batch move）必须与 update_task
+    /// 同口径过活跃态降级闸门——非 handler 凭滞后快照把 handling 卡拖回 open 列
+    /// 必须被拒并留痕；带 allow_demote=true 重发后放行。防护目标由此从「只拦一半」
+    /// 收敛为全路径一致。
+    #[test]
+    fn reorder_and_batch_move_respect_active_demotion_gate() {
+        let store = crate::projects::ProjectStore::in_memory().unwrap();
+        let proj = store
+            .create_project(crate::projects::CreateProjectInput {
+                name: "gate-reorder-fixture".to_owned(),
+                skip_template_tasks: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let created = store
+            .create_task_global(crate::projects::CreateGlobalTaskInput {
+                kind: "bug".to_owned(),
+                title: "#72 拖拽/批量移动统一接入降级闸门".to_owned(),
+                description: "server/src/projects/store.rs reorder_tasks/batch_tasks".to_owned(),
+                project_id: proj.id.clone(),
+                source: "product-experience-officer".to_owned(),
+                handler: "proj-astmora".to_owned(),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .update_task(
+                &created.id,
+                crate::projects::UpdateTaskInput {
+                    workflow_status: Some("handling".to_owned()),
+                    actor: Some("proj-astmora".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // 1) 拖拽路径：非 handler（体验官）把 handling 卡拖回 open 列 → 必须被拒。
+        let project_id = proj.id.clone();
+        let snap = store.get_snapshot(&project_id, false).unwrap();
+        let open_list = snap
+            .lists
+            .iter()
+            .find(|l| l.workflow_stage == "open")
+            .map(|l| l.id.clone())
+            .expect("open stage list exists");
+        let err = store
+            .reorder_tasks(
+                &project_id,
+                &open_list,
+                &[created.id.clone()],
+                "product-experience-officer",
+                false,
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("allow_demote"),
+            "reorder guard must guide opt-in: {err}"
+        );
+        let after = store.get_task_detail(&created.id).unwrap().task;
+        assert_eq!(
+            after.workflow_status, "handling",
+            "rejected drag must not mutate status"
+        );
+        let (_, events) = store
+            .get_task_with_events(&created.id)
+            .unwrap()
+            .expect("task with events");
+        assert!(
+            events
+                .iter()
+                .any(|ev| ev.verb == "update_skipped_stale" && ev.note.contains("reorder")),
+            "rejected drag must audit via reorder: {:?}",
+            events
+                .iter()
+                .map(|ev| (&ev.verb, &ev.note))
+                .collect::<Vec<_>>()
+        );
+
+        // 2) 确认后带 allow_demote=true 重发 → 放行并落位 open 列。
+        let changed = store
+            .reorder_tasks(
+                &project_id,
+                &open_list,
+                &[created.id.clone()],
+                "product-experience-officer",
+                true,
+            )
+            .unwrap();
+        assert_eq!(changed.len(), 1);
+        let after = store.get_task_detail(&created.id).unwrap().task;
+        assert_eq!(after.workflow_status, "open");
+        assert_eq!(after.list_id, open_list);
+
+        // 3) 批量移动路径：重新置 handling 后，非 handler 批量 move 回 open → 被拒；
+        //    确认后 allow_demote → 放行。
+        store
+            .update_task(
+                &created.id,
+                crate::projects::UpdateTaskInput {
+                    workflow_status: Some("handling".to_owned()),
+                    actor: Some("proj-astmora".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let err = store
+            .batch_tasks(
+                &project_id,
+                crate::projects::BatchTasksInput {
+                    task_ids: vec![created.id.clone()],
+                    action: "move".to_owned(),
+                    target_list_id: Some(open_list.clone()),
+                    allow_demote: false,
+                    actor: Some("product-experience-officer".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("allow_demote"),
+            "batch move guard must guide opt-in: {err}"
+        );
+        let after = store.get_task_detail(&created.id).unwrap().task;
+        assert_eq!(after.workflow_status, "handling");
+        let (_, events) = store
+            .get_task_with_events(&created.id)
+            .unwrap()
+            .expect("task with events");
+        assert!(
+            events
+                .iter()
+                .any(|ev| ev.verb == "update_skipped_stale" && ev.note.contains("batch")),
+            "rejected batch move must audit via batch: {:?}",
+            events
+                .iter()
+                .map(|ev| (&ev.verb, &ev.note))
+                .collect::<Vec<_>>()
+        );
+        store
+            .batch_tasks(
+                &project_id,
+                crate::projects::BatchTasksInput {
+                    task_ids: vec![created.id.clone()],
+                    action: "move".to_owned(),
+                    target_list_id: Some(open_list.clone()),
+                    allow_demote: true,
+                    actor: Some("product-experience-officer".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let after = store.get_task_detail(&created.id).unwrap().task;
+        assert_eq!(after.workflow_status, "open");
+
+        // 4) handler 本人拖拽降级不受限（不误伤回归）。
+        store
+            .update_task(
+                &created.id,
+                crate::projects::UpdateTaskInput {
+                    workflow_status: Some("handling".to_owned()),
+                    actor: Some("proj-astmora".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let changed = store
+            .reorder_tasks(
+                &project_id,
+                &open_list,
+                &[created.id.clone()],
+                "proj-astmora",
+                false,
+            )
+            .unwrap();
+        assert_eq!(changed.len(), 1);
+        assert_eq!(
+            store
+                .get_task_detail(&created.id)
+                .unwrap()
+                .task
+                .workflow_status,
+            "open"
+        );
+    }
+
+    /// #72 裁决④：handler 为空的活跃卡放行降级——「本人豁免」无法匹配时不应把
+    /// 人工/任意调用方死锁在闸门外（滞后快照场景下 handler 空卡也无在途执行者）。
+    #[test]
+    fn unassigned_active_task_allows_demotion() {
+        let store = crate::projects::ProjectStore::in_memory().unwrap();
+        let created = store
+            .create_task_global(crate::projects::CreateGlobalTaskInput {
+                kind: "bug".to_owned(),
+                title: "#72 空 handler 活跃卡放行降级".to_owned(),
+                description: "server/src/projects/store.rs guard_active_demotion".to_owned(),
+                project: "astmora".to_owned(),
+                source: "product-experience-officer".to_owned(),
+                handler: String::new(),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .update_task(
+                &created.id,
+                crate::projects::UpdateTaskInput {
+                    workflow_status: Some("handling".to_owned()),
+                    actor: Some("product-experience-officer".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let demoted = store
+            .update_task(
+                &created.id,
+                crate::projects::UpdateTaskInput {
+                    workflow_status: Some("open".to_owned()),
+                    actor: Some("product-experience-officer".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(demoted.workflow_status, "open");
     }
 }

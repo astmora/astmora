@@ -17,9 +17,9 @@ use astmora_server::{
         HUB_AGENT_ID, MAIN_SESSION_ID,
     },
     http::{router, AppState},
-    issues::WorkIssueStore,
     llm::{AcpRuntime, ApiLlmClient, LlmHub, LlmStore},
     memory::MemoryStore,
+    projects::ProjectStore,
     runtime::{CompactPolicy, Runtime},
 };
 
@@ -40,7 +40,7 @@ async fn board_http_attention_lifo_and_dag_auto_archive_roundtrip() {
     let tasks = HubTaskStore::from_shared(paths.clone(), shared.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared.clone()).unwrap();
-    let issues = WorkIssueStore::from_shared(shared).unwrap();
+    let projects = ProjectStore::from_shared(shared, None).unwrap();
 
     let core_caps =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../astmora-core/capabilities");
@@ -69,7 +69,7 @@ async fn board_http_attention_lifo_and_dag_auto_archive_roundtrip() {
         workspace_root: ws,
         bus,
         devices,
-        issues,
+        projects,
         config: astmora_server::config::ConfigStore::in_memory().unwrap(),
     });
 
@@ -161,10 +161,7 @@ async fn board_http_attention_lifo_and_dag_auto_archive_roundtrip() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(
-        complete_json["resumed_next"]["title"],
-        "重构 DAG 拓扑看板"
-    );
+    assert_eq!(complete_json["resumed_next"]["title"], "重构 DAG 拓扑看板");
     assert_eq!(
         complete_json["attention"]["current_focus"]["title"],
         "重构 DAG 拓扑看板"
@@ -254,7 +251,10 @@ async fn board_http_attention_lifo_and_dag_auto_archive_roundtrip() {
     .unwrap();
     assert_eq!(snap["counts"]["active_dags"], 1);
     assert_eq!(snap["counts"]["running_nodes"], 1);
-    assert_eq!(snap["active_dags"][0]["nodes"][0]["window_session_id"], "fork-bld1");
+    assert_eq!(
+        snap["active_dags"][0]["nodes"][0]["window_session_id"],
+        "fork-bld1"
+    );
     assert!(snap["windows"].is_array());
     assert!(snap["schedules"].is_array());
     assert!(snap.get("llm_telemetry").is_none());
@@ -267,7 +267,9 @@ async fn board_http_attention_lifo_and_dag_auto_archive_roundtrip() {
                 .method("POST")
                 .uri("/api/board/dags/dag-deploy/nodes/build/complete")
                 .header("content-type", "application/json")
-                .body(Body::from(json!({ "result_summary": "build green" }).to_string()))
+                .body(Body::from(
+                    json!({ "result_summary": "build green" }).to_string(),
+                ))
                 .unwrap(),
         )
         .await
@@ -289,7 +291,9 @@ async fn board_http_attention_lifo_and_dag_auto_archive_roundtrip() {
                 .method("POST")
                 .uri("/api/board/dags/dag-deploy/nodes/restart/complete")
                 .header("content-type", "application/json")
-                .body(Body::from(json!({ "result_summary": "live ok" }).to_string()))
+                .body(Body::from(
+                    json!({ "result_summary": "live ok" }).to_string(),
+                ))
                 .unwrap(),
         )
         .await

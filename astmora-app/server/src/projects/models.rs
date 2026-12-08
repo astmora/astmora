@@ -152,11 +152,44 @@ pub fn default_apps() -> Vec<ProjectAppConfig> {
             app_type: "analysis".to_owned(),
             label: "概况".to_owned(),
         },
+        // 工单 #45 · M2-E1：路线图视图（解析项目工作区 ROADMAP.md 的
+        // 里程碑 / Epic 收口进度 / Exit Criteria，与工单库实时聚合）。
+        ProjectAppConfig {
+            app_type: "roadmap".to_owned(),
+            label: "路线图".to_owned(),
+        },
         ProjectAppConfig {
             app_type: "activity".to_owned(),
             label: "动态".to_owned(),
         },
     ]
+}
+
+/// 为软件研发/QA 类项目幂等开启「测试」（`testcase`）视图（插在「文件」页签之后），
+/// 非研发项目（如日常 TODO、内容运营）不主动开启，也可在项目设置里自由开关。
+pub fn ensure_testcase_app(meta: &mut ProjectMeta) {
+    if meta.apps.is_empty() || meta.apps.iter().any(|a| a.app_type == "testcase") {
+        return;
+    }
+    let pos = meta
+        .apps
+        .iter()
+        .position(|a| a.app_type == "file")
+        .map(|p| p + 1)
+        .or_else(|| {
+            meta.apps
+                .iter()
+                .position(|a| a.app_type == "list")
+                .map(|p| p + 1)
+        })
+        .unwrap_or(meta.apps.len());
+    meta.apps.insert(
+        pos,
+        ProjectAppConfig {
+            app_type: "testcase".to_owned(),
+            label: "测试".to_owned(),
+        },
+    );
 }
 
 fn default_finish_type() -> String {
@@ -194,6 +227,29 @@ impl Default for ProjectMeta {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectAutonomyConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub auto_plan_deduction: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_pipeline_depth: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+}
+
+impl Default for ProjectAutonomyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto_plan_deduction: true,
+            target_pipeline_depth: None,
+            notes: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Project {
     pub id: String,
@@ -212,6 +268,10 @@ pub struct Project {
     pub git_url: String,
     #[serde(default)]
     pub owner_agent_id: String,
+    #[serde(default)]
+    pub reviewer_agent_id: String,
+    #[serde(default)]
+    pub chat_group_id: String,
     pub cover: String,
     pub background: String,
     pub meta: ProjectMeta,
@@ -227,6 +287,8 @@ pub struct ProjectList {
     pub project_id: String,
     pub name: String,
     pub color: String,
+    #[serde(default = "default_list_workflow_stage")]
+    pub workflow_stage: String,
     pub sort_order: i64,
     pub collapsed: bool,
     pub status: String,
@@ -234,15 +296,32 @@ pub struct ProjectList {
     pub updated_at: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+fn default_list_workflow_stage() -> String {
+    "open".to_owned()
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ProjectTask {
     pub id: String,
+    pub seq: i64,
     pub project_id: String,
+    #[serde(default)]
+    pub project_name: String,
+    #[serde(default)]
+    pub project_slug: String,
     pub list_id: String,
     pub parent_id: String,
     pub title: String,
     pub description: String,
     pub status: String,
+    pub kind: String,
+    pub workflow_status: String,
+    pub source: String,
+    pub handler: String,
+    pub window_id: String,
+    pub note: String,
+    pub blocked_by: Option<i64>,
+    pub duplicate_of: Option<i64>,
     pub completed: bool,
     pub finish_status: String,
     pub priority: String,
@@ -257,7 +336,6 @@ pub struct ProjectTask {
     pub custom_values: BTreeMap<String, Value>,
     pub cover_file: String,
     pub sort_order: i64,
-    pub linked_issue_id: Option<i64>,
     pub linked_agent_id: String,
     pub linked_session_id: String,
     pub created_at: String,
@@ -267,6 +345,20 @@ pub struct ProjectTask {
     pub subtask_done: i64,
     pub attachment_count: i64,
     pub comment_count: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProjectTaskEvent {
+    pub id: i64,
+    pub task_id: String,
+    pub task_seq: i64,
+    pub actor: String,
+    pub verb: String,
+    pub from_status: String,
+    pub to_status: String,
+    pub note: String,
+    pub related_seq: Option<i64>,
+    pub created_at: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -354,6 +446,7 @@ pub struct TaskDetailResponse {
     pub desc_versions: Vec<TaskDescVersion>,
     pub activities: Vec<ProjectActivity>,
     pub links: Vec<TaskLink>,
+    pub events: Vec<ProjectTaskEvent>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -369,7 +462,6 @@ pub struct MyTaskStats {
 pub struct MyTaskItem {
     #[serde(flatten)]
     pub task: ProjectTask,
-    pub project_name: String,
     pub list_name: String,
     pub project_is_todo: bool,
 }
@@ -421,7 +513,7 @@ pub struct ProjectAnalytics {
     pub daily_trend: Vec<DailyTrendPoint>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct CreateProjectInput {
     pub name: String,
     #[serde(default)]
@@ -463,6 +555,8 @@ pub struct UpdateProjectInput {
     pub workspace_dir: Option<String>,
     pub git_url: Option<String>,
     pub owner_agent_id: Option<String>,
+    pub reviewer_agent_id: Option<String>,
+    pub chat_group_id: Option<String>,
     pub cover: Option<String>,
     pub background: Option<String>,
     pub meta: Option<ProjectMeta>,
@@ -473,18 +567,22 @@ pub struct CreateListInput {
     pub name: String,
     #[serde(default)]
     pub color: String,
+    #[serde(default)]
+    pub workflow_stage: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct UpdateListInput {
     pub name: Option<String>,
     pub color: Option<String>,
+    pub workflow_stage: Option<String>,
     pub collapsed: Option<bool>,
     pub status: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CreateTaskInput {
+    #[serde(default)]
     pub list_id: String,
     #[serde(default)]
     pub parent_id: String,
@@ -508,11 +606,81 @@ pub struct CreateTaskInput {
     #[serde(default)]
     pub custom_values: BTreeMap<String, Value>,
     #[serde(default)]
-    pub linked_issue_id: Option<i64>,
-    #[serde(default)]
     pub linked_agent_id: String,
     #[serde(default)]
-    pub from_issue_id: Option<i64>,
+    pub kind: String,
+    #[serde(default)]
+    pub workflow_status: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub handler: String,
+    #[serde(default)]
+    pub window_id: String,
+    #[serde(default)]
+    pub note: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CreateGlobalTaskInput {
+    #[serde(default)]
+    pub project_id: String,
+    /// 支持项目 slug / workspace_dir / 名称或空值（无归属收件箱任务）
+    #[serde(default)]
+    pub project: String,
+    #[serde(default)]
+    pub list_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_priority")]
+    pub priority: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub workflow_status: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub handler: String,
+    #[serde(default)]
+    pub owner: String,
+    #[serde(default)]
+    pub window_id: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct GlobalTaskFilter {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub project_slug: Option<String>,
+    #[serde(default)]
+    pub workflow_status: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub handler: Option<String>,
+    #[serde(default)]
+    pub include_subtasks: bool,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PlanDeductionTask {
+    pub project_id: String,
+    pub project_slug: String,
+    pub task_id: String,
+    pub task_seq: i64,
+    pub title: String,
+    pub priority: String,
+    pub list_name: String,
+    pub workflow_status: String,
 }
 
 fn default_priority() -> String {
@@ -521,11 +689,16 @@ fn default_priority() -> String {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct UpdateTaskInput {
+    pub project_id: Option<String>,
     pub list_id: Option<String>,
     pub parent_id: Option<String>,
     pub title: Option<String>,
     pub description: Option<String>,
     pub status: Option<String>,
+    pub kind: Option<String>,
+    pub workflow_status: Option<String>,
+    pub handler: Option<String>,
+    pub note: Option<String>,
     pub completed: Option<bool>,
     pub finish_status: Option<String>,
     pub priority: Option<String>,
@@ -539,13 +712,19 @@ pub struct UpdateTaskInput {
     pub tags: Option<Vec<String>>,
     pub custom_values: Option<BTreeMap<String, Value>>,
     pub cover_file: Option<String>,
-    pub linked_issue_id: Option<Option<i64>>,
     pub linked_agent_id: Option<String>,
     pub linked_session_id: Option<String>,
     pub actor: Option<String>,
+    #[serde(default)]
+    pub board_reopen: bool,
+    /// 写侧活跃态降级复核闸门（#35）：默认拒绝「非 handler 本人把 handling/review
+    /// 任务降级回 open/backlog」（防滞后队列快照误流转）；显式传 true 表示调用方
+    /// 已完成实时复核并确认要降级。
+    #[serde(default)]
+    pub allow_demote: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct BatchTasksInput {
     pub task_ids: Vec<String>,
     /// "move" | "complete" | "uncomplete" | "priority" | "owner" | "tag" | "archive" | "recycle" | "restore" | "delete"
@@ -560,6 +739,10 @@ pub struct BatchTasksInput {
     pub tag_id: Option<String>,
     #[serde(default)]
     pub actor: Option<String>,
+    /// #72 裁决①：批量移动（move）与拖拽换列统一接入写侧活跃态降级复核闸门；
+    /// 语义与 update_task 的 allow_demote 一致（确认后显式放行降级）。
+    #[serde(default)]
+    pub allow_demote: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

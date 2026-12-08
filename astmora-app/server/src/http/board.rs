@@ -98,7 +98,9 @@ pub async fn get_board(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let snap = state.runtime.board_snapshot(agent_filter)?;
-    Ok(Json(serde_json::to_value(snap).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(snap).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 /// `POST /api/board/attention`
@@ -177,7 +179,9 @@ pub async fn mutate_attention(
         }
         other => Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            format!("invalid attention action '{other}' (expected focus|switch|complete|clear_all)"),
+            format!(
+                "invalid attention action '{other}' (expected focus|switch|complete|clear_all)"
+            ),
         )),
     }
 }
