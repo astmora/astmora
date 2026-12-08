@@ -19,12 +19,12 @@ use astmora_server::{
         SessionStore,
     },
     http::{router_with_daemon_and_web_access, AppState},
-    issues::WorkIssueStore,
     llm::{
         AcpRuntime, ApiLlmClient, CompletionRequest, CompletionResponse, EventSink, LlmClient,
         LlmError, LlmHub, LlmStore, LlmStreamEvent,
     },
     memory::MemoryStore,
+    projects::ProjectStore,
     runtime::{CompactPolicy, Runtime, RuntimeMode},
     web_access::ServerWebAccess,
 };
@@ -63,9 +63,7 @@ async fn attach_and_resume_discover_daemon_runtime_stream_chat_and_trace() {
     let shared_db = open_shared_sqlite(paths.db_path()).unwrap();
     let config = ConfigStore::from_shared(shared_db.clone()).unwrap();
     let llm_hub = LlmHub::new(
-        Arc::new(
-            ApiLlmClient::new(Some(LlmStore::open_in_memory().unwrap()), "mock").unwrap(),
-        ),
+        Arc::new(ApiLlmClient::new(Some(LlmStore::open_in_memory().unwrap()), "mock").unwrap()),
         AcpRuntime::default(),
     );
     let agents = AgentStore::new(paths.clone());
@@ -76,7 +74,7 @@ async fn attach_and_resume_discover_daemon_runtime_stream_chat_and_trace() {
     let tasks = HubTaskStore::from_shared(paths.clone(), shared_db.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared_db.clone()).unwrap();
-    let issues = WorkIssueStore::from_shared(shared_db.clone()).unwrap();
+    let projects = ProjectStore::from_shared(shared_db.clone(), None).unwrap();
     let credentials = CredentialStore::from_shared(paths.data_dir(), shared_db).unwrap();
     let capabilities = CapabilityRegistry::discover(dir.path());
 
@@ -117,7 +115,7 @@ async fn attach_and_resume_discover_daemon_runtime_stream_chat_and_trace() {
             workspace_root: dir.path().to_path_buf(),
             bus,
             devices,
-            issues,
+            projects,
             config,
         },
         browser,
@@ -160,7 +158,10 @@ async fn attach_and_resume_discover_daemon_runtime_stream_chat_and_trace() {
 
     // Simulate attach chat SSE turn.
     let chat_resp = client
-        .post(format!("{}/api/agent/intelligence-hub/chat", discovered.origin))
+        .post(format!(
+            "{}/api/agent/intelligence-hub/chat",
+            discovered.origin
+        ))
         .json(&json!({ "message": "hello daemon", "session_id": "main" }))
         .send()
         .await
@@ -173,7 +174,10 @@ async fn attach_and_resume_discover_daemon_runtime_stream_chat_and_trace() {
 
     // Simulate resume fetching prior entries.
     let sess_val: Value = client
-        .get(format!("{}/api/agent/intelligence-hub/sessions/main", discovered.origin))
+        .get(format!(
+            "{}/api/agent/intelligence-hub/sessions/main",
+            discovered.origin
+        ))
         .send()
         .await
         .unwrap()
@@ -188,7 +192,10 @@ async fn attach_and_resume_discover_daemon_runtime_stream_chat_and_trace() {
 
     // Simulate /trace, /steer, and /stop.
     let trace_val: Value = client
-        .get(format!("{}/api/agent/intelligence-hub/sessions/main/trace?limit=20", discovered.origin))
+        .get(format!(
+            "{}/api/agent/intelligence-hub/sessions/main/trace?limit=20",
+            discovered.origin
+        ))
         .send()
         .await
         .unwrap()
@@ -199,7 +206,10 @@ async fn attach_and_resume_discover_daemon_runtime_stream_chat_and_trace() {
     assert!(trace_val["summary"]["turn_count"].as_u64().unwrap_or(0) >= 1);
 
     let steer_resp = client
-        .post(format!("{}/api/agent/intelligence-hub/steer", discovered.origin))
+        .post(format!(
+            "{}/api/agent/intelligence-hub/steer",
+            discovered.origin
+        ))
         .json(&json!({ "message": "keep concise", "session_id": "main" }))
         .send()
         .await
@@ -207,7 +217,10 @@ async fn attach_and_resume_discover_daemon_runtime_stream_chat_and_trace() {
     assert!(steer_resp.status().is_success());
 
     let stop_resp = client
-        .post(format!("{}/api/agent/intelligence-hub/stop", discovered.origin))
+        .post(format!(
+            "{}/api/agent/intelligence-hub/stop",
+            discovered.origin
+        ))
         .json(&json!({ "session_id": "main" }))
         .send()
         .await

@@ -21,9 +21,9 @@ use astmora_server::{
         HubTaskStore, ScheduleStore, SessionStore,
     },
     http::{router_with_daemon_and_web_access, AppState},
-    issues::WorkIssueStore,
     llm::{LlmHub, LlmStore},
     memory::MemoryStore,
+    projects::ProjectStore,
     runtime::{CompactPolicy, Runtime, RuntimeMode},
     web_access::ServerWebAccess,
 };
@@ -46,7 +46,7 @@ async fn spawn_test_daemon() -> (SocketAddr, axum::Router, tempfile::TempDir) {
     let collab = CollabStore::from_shared(shared_db.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared_db.clone()).unwrap();
-    let issues = WorkIssueStore::from_shared(shared_db.clone()).unwrap();
+    let projects = ProjectStore::from_shared(shared_db.clone(), None).unwrap();
     let credentials = CredentialStore::from_shared(paths.data_dir(), shared_db).unwrap();
     let capabilities = CapabilityRegistry::discover(dir.path());
 
@@ -86,7 +86,7 @@ async fn spawn_test_daemon() -> (SocketAddr, axum::Router, tempfile::TempDir) {
             workspace_root: dir.path().to_path_buf(),
             bus,
             devices,
-            issues,
+            projects,
             config,
         },
         browser,
@@ -123,9 +123,9 @@ async fn daemon_info_pairing_ticket_exchange_and_remote_auth_work_end_to_end() {
     assert!(info["daemon_id"].as_str().unwrap().starts_with("dm_"));
     assert_eq!(info["port"], addr.port());
     let endpoints = info["endpoints"].as_array().unwrap();
-    assert!(endpoints
-        .iter()
-        .any(|e| e["kind"] == "loopback" && e["url"] == format!("http://127.0.0.1:{}", addr.port())));
+    assert!(endpoints.iter().any(
+        |e| e["kind"] == "loopback" && e["url"] == format!("http://127.0.0.1:{}", addr.port())
+    ));
 
     // 2. POST /api/pair/create generates URI + SVG + ASCII QR
     let ticket: Value = client
@@ -138,7 +138,10 @@ async fn daemon_info_pairing_ticket_exchange_and_remote_auth_work_end_to_end() {
         .unwrap();
     let code = ticket["code"].as_str().unwrap().to_owned();
     assert_eq!(code.len(), 8);
-    assert!(ticket["pair_uri"].as_str().unwrap().starts_with("astmora://pair?"));
+    assert!(ticket["pair_uri"]
+        .as_str()
+        .unwrap()
+        .starts_with("astmora://pair?"));
     assert!(ticket["qr_svg"].as_str().unwrap().contains("<svg"));
     assert!(!ticket["qr_ascii"].as_str().unwrap().trim().is_empty());
 
@@ -194,7 +197,10 @@ async fn daemon_info_pairing_ticket_exchange_and_remote_auth_work_end_to_end() {
     assert_eq!(local_agents.status(), reqwest::StatusCode::OK);
 
     // Simulated non-loopback TCP peer without token -> 401
-    let remote_peer = ConnectInfo(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 31, 55)), 54321));
+    let remote_peer = ConnectInfo(SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::new(192, 168, 31, 55)),
+        54321,
+    ));
     let mut req_no_tok = Request::builder()
         .uri("/api/agent")
         .body(Body::empty())
@@ -328,23 +334,28 @@ async fn remote_node_pairs_registers_acp_and_binds_agent_session_end_to_end() {
     let mut registered = false;
     for _ in 0..20 {
         let resp: Value = client
-            .get(format!("http://{addr}/api/llm/acp/agents?device_id=dev-pc-b"))
+            .get(format!(
+                "http://{addr}/api/llm/acp/agents?device_id=dev-pc-b"
+            ))
             .send()
             .await
             .unwrap()
             .json()
             .await
             .unwrap();
-        if resp["agents"]
-            .as_array()
-            .is_some_and(|arr| arr.iter().any(|a| a["id"] == "claude" && a["available"] == true))
-        {
+        if resp["agents"].as_array().is_some_and(|arr| {
+            arr.iter()
+                .any(|a| a["id"] == "claude" && a["available"] == true)
+        }) {
             registered = true;
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    assert!(registered, "Computer B claude ACP should register with Computer A");
+    assert!(
+        registered,
+        "Computer B claude ACP should register with Computer A"
+    );
 
     // 4. Create Agent 'coder-b' bound to dev-pc-b with engine acp:claude
     let create_res = client

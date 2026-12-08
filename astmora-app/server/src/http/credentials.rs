@@ -54,7 +54,12 @@ pub async fn list_credentials(
     State(state): State<AppState>,
     Query(query): Query<ListCredentialsQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let kind = match query.kind.as_deref().map(str::trim).filter(|s| !s.is_empty() && *s != "all") {
+    let kind = match query
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all")
+    {
         Some(raw) => Some(CredentialKind::parse(raw)?),
         None => None,
     };
@@ -100,7 +105,13 @@ pub async fn create_credential(
     State(state): State<AppState>,
     Json(mut body): Json<UpsertCredentialRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    if body.created_by.as_deref().map(str::trim).unwrap_or("").is_empty() {
+    if body
+        .created_by
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty()
+    {
         body.created_by = Some("user".to_owned());
     }
     let view = state.runtime.credentials().upsert(body)?;
@@ -126,7 +137,13 @@ pub async fn update_credential(
     Json(mut body): Json<UpsertCredentialRequest>,
 ) -> Result<Json<Value>, ApiError> {
     body.id = id;
-    if body.created_by.as_deref().map(str::trim).unwrap_or("").is_empty() {
+    if body
+        .created_by
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty()
+    {
         body.created_by = Some("user".to_owned());
     }
     let view = state.runtime.credentials().upsert(body)?;
@@ -137,7 +154,10 @@ pub async fn update_credential(
         "update",
         &view.system,
         true,
-        &format!("updated via Web UI ({} secret fields)", view.field_keys.len()),
+        &format!(
+            "updated via Web UI ({} secret fields)",
+            view.field_keys.len()
+        ),
         false,
     );
     Ok(Json(json!({
@@ -217,7 +237,10 @@ pub async fn list_all_audit_logs(
     State(state): State<AppState>,
     Query(query): Query<AuditLogsQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let logs = state.runtime.credentials().list_audit_logs(None, query.limit)?;
+    let logs = state
+        .runtime
+        .credentials()
+        .list_audit_logs(None, query.limit)?;
     Ok(Json(json!({
         "count": logs.len(),
         "items": logs,

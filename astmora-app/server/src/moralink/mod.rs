@@ -89,9 +89,7 @@ fn validate_moralink_asset_id<'a>(raw: &'a str) -> Result<&'a str, String> {
         ));
     }
     if id.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(format!(
-            "MoraLink 资产 ID 非法（禁止空白与控制字符）: {id}"
-        ));
+        return Err(format!("MoraLink 资产 ID 非法（禁止空白与控制字符）: {id}"));
     }
     Ok(id)
 }
@@ -144,8 +142,7 @@ fn validate_moralink_url(raw: &str, label: &str) -> Result<String, String> {
     if trimmed.chars().any(char::is_control) {
         return Err(format!("{label} 包含控制字符"));
     }
-    let parsed =
-        reqwest::Url::parse(trimmed).map_err(|e| format!("{label} 不是合法 URL: {e}"))?;
+    let parsed = reqwest::Url::parse(trimmed).map_err(|e| format!("{label} 不是合法 URL: {e}"))?;
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return Err(format!("{label} 必须以 http:// 或 https:// 开头"));
     }
@@ -173,9 +170,7 @@ fn validate_moralink_url(raw: &str, label: &str) -> Result<String, String> {
 /// Reject Base64 payloads whose encoded size cannot fit inside `MAX_REMOTE_FILE_BYTES`.
 fn check_remote_b64_len(b64_len: usize) -> Result<(), String> {
     if b64_len > (MAX_REMOTE_FILE_BYTES / 3 + 2) * 4 {
-        return Err(format!(
-            "远程文件超过 {MAX_REMOTE_FILE_BYTES} 字节上限"
-        ));
+        return Err(format!("远程文件超过 {MAX_REMOTE_FILE_BYTES} 字节上限"));
     }
     Ok(())
 }
@@ -452,7 +447,8 @@ struct CachedAssets {
     assets: Vec<MoraLinkAsset>,
 }
 
-type ReplPendingMap = Arc<std::sync::Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>>;
+type ReplPendingMap =
+    Arc<std::sync::Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>>;
 
 struct ReplSession {
     fingerprint: String,
@@ -743,7 +739,10 @@ impl MoraLinkBridge {
 
     fn resolve_vault_connection(&self) -> Option<ResolvedConnection> {
         // 1. Direct lookup by canonical id `moralink`
-        let direct = self.credentials.resolve_unscoped(CREDENTIAL_ID_MORALINK).ok();
+        let direct = self
+            .credentials
+            .resolve_unscoped(CREDENTIAL_ID_MORALINK)
+            .ok();
         let resolved = direct.or_else(|| {
             let filter = CredentialFilter {
                 system: Some("moralink".to_owned()),
@@ -885,10 +884,7 @@ impl MoraLinkBridge {
         let server = validate_moralink_url(server_url, "MoraLink 服务端地址")?;
         let mut public_fields = BTreeMap::new();
         public_fields.insert("server".to_owned(), server.clone());
-        if let Some(rel) = releases_url
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(rel) = releases_url.map(str::trim).filter(|s| !s.is_empty()) {
             public_fields.insert(
                 "releases_url".to_owned(),
                 validate_moralink_url(rel, "MoraLink 发布源地址")?,
@@ -901,7 +897,10 @@ impl MoraLinkBridge {
         let mut env_mapping = BTreeMap::new();
         env_mapping.insert("server".to_owned(), "ASTMORA_SERVER".to_owned());
         env_mapping.insert("access_key".to_owned(), "ASTMORA_KEY".to_owned());
-        env_mapping.insert("releases_url".to_owned(), "MORALINK_RELEASES_URL".to_owned());
+        env_mapping.insert(
+            "releases_url".to_owned(),
+            "MORALINK_RELEASES_URL".to_owned(),
+        );
 
         let req = UpsertCredentialRequest {
             id: CREDENTIAL_ID_MORALINK.to_owned(),
@@ -1233,7 +1232,13 @@ impl MoraLinkBridge {
         }
 
         let raw = self
-            .call_repl(&cli_path, &conn, "assets", json!({}), Duration::from_secs(10))
+            .call_repl(
+                &cli_path,
+                &conn,
+                "assets",
+                json!({}),
+                Duration::from_secs(10),
+            )
             .await?;
         let assets: Vec<MoraLinkAsset> = if raw.is_array() {
             serde_json::from_value(raw).map_err(|e| format!("资产结构解析失败: {e}"))?
@@ -1271,11 +1276,7 @@ impl MoraLinkBridge {
     pub fn cached_asset(&self, asset_id: &str) -> Option<MoraLinkAsset> {
         let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
         let cached = guard.as_ref()?;
-        cached
-            .assets
-            .iter()
-            .find(|a| a.id == asset_id)
-            .cloned()
+        cached.assets.iter().find(|a| a.id == asset_id).cloned()
     }
 
     /// Synchronously read the latest cached ACP agent list for a MoraLink asset.
@@ -1323,7 +1324,10 @@ impl MoraLinkBridge {
                 timeout,
             )
             .await?;
-        let online = parsed.get("online").and_then(Value::as_bool).unwrap_or(true);
+        let online = parsed
+            .get("online")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         let agents: Vec<AcpAgentInfo> = if online {
             parsed
                 .get("agents")
@@ -1446,8 +1450,7 @@ impl MoraLinkBridge {
         events: Option<mpsc::UnboundedSender<AcpEvent>>,
         mut cancel: Option<&mut watch::Receiver<bool>>,
     ) -> Result<AcpTurnOutcome, AcpError> {
-        let safe_asset_id =
-            validate_moralink_asset_id(asset_id).map_err(AcpError::Unavailable)?;
+        let safe_asset_id = validate_moralink_asset_id(asset_id).map_err(AcpError::Unavailable)?;
         let cli_path = self.resolve_cli_binary().map_err(AcpError::Unavailable)?;
         if !self.is_enabled() {
             return Err(AcpError::Unavailable(
@@ -1579,7 +1582,9 @@ impl MoraLinkBridge {
                     break Err(AcpError::Unavailable(msg));
                 }
                 Err(e) => {
-                    break Err(AcpError::Process(format!("读取 MoraLink 远程 ACP 流失败: {e}")));
+                    break Err(AcpError::Process(format!(
+                        "读取 MoraLink 远程 ACP 流失败: {e}"
+                    )));
                 }
             };
 
@@ -1804,9 +1809,15 @@ impl MoraLinkBridge {
                         }
                         let mut lines: Vec<String> = matches
                             .iter()
-                            .filter_map(|m| m.get("path").and_then(Value::as_str).map(ToOwned::to_owned))
+                            .filter_map(|m| {
+                                m.get("path").and_then(Value::as_str).map(ToOwned::to_owned)
+                            })
                             .collect();
-                        if res.get("truncated").and_then(Value::as_bool).unwrap_or(false) {
+                        if res
+                            .get("truncated")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                        {
                             lines.push("[truncated]".to_owned());
                         }
                         ok_text(lines.join("\n"))
@@ -1850,7 +1861,11 @@ impl MoraLinkBridge {
                                 )
                             })
                             .collect();
-                        if res.get("truncated").and_then(Value::as_bool).unwrap_or(false) {
+                        if res
+                            .get("truncated")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                        {
                             lines.push("[truncated]".to_owned());
                         }
                         ok_text(lines.join("\n"))
@@ -1878,7 +1893,9 @@ impl MoraLinkBridge {
                     Ok(res) => ok_text(format!(
                         "wrote {} ({} bytes)",
                         res.get("path").and_then(Value::as_str).unwrap_or(path),
-                        res.get("size").and_then(Value::as_u64).unwrap_or(content.len() as u64)
+                        res.get("size")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(content.len() as u64)
                     )),
                     Err(err) => ToolExecutionOutput::err(format!(
                         "MoraLink 节点 `{asset_id}` write 失败: {err}"
@@ -1971,8 +1988,10 @@ impl MoraLinkBridge {
                         let exit_code = val.get("exit_code").and_then(Value::as_i64).unwrap_or(0);
                         let stdout = val.get("stdout").and_then(Value::as_str).unwrap_or("");
                         let stderr = val.get("stderr").and_then(Value::as_str).unwrap_or("");
-                        let timed_out =
-                            val.get("timed_out").and_then(Value::as_bool).unwrap_or(false);
+                        let timed_out = val
+                            .get("timed_out")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
                         let mut text = String::new();
                         if !stdout.is_empty() {
                             text.push_str(stdout);
@@ -2008,7 +2027,9 @@ impl MoraLinkBridge {
                     )),
                 }
             }
-            other => ToolExecutionOutput::err(format!("unsupported remote workspace tool: {other}")),
+            other => {
+                ToolExecutionOutput::err(format!("unsupported remote workspace tool: {other}"))
+            }
         }
     }
 
@@ -2174,7 +2195,11 @@ fn candidate_local_node_state_paths() -> Vec<PathBuf> {
         }
     }
     if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-        out.push(PathBuf::from(local_app_data).join("MoraLink").join("node.json"));
+        out.push(
+            PathBuf::from(local_app_data)
+                .join("MoraLink")
+                .join("node.json"),
+        );
     }
     out
 }
@@ -2316,13 +2341,21 @@ mod tests {
 
     #[test]
     fn mcp_server_rejects_non_http_userinfo_and_empty_host() {
-        assert!(!is_remote_reachable_mcp_server(&http_mcp("ftp", "ftp://10.0.0.5/api")));
+        assert!(!is_remote_reachable_mcp_server(&http_mcp(
+            "ftp",
+            "ftp://10.0.0.5/api"
+        )));
         assert!(!is_remote_reachable_mcp_server(&http_mcp(
             "userinfo",
             "http://user:pw@10.0.0.5:8000/api"
         )));
-        assert!(!is_remote_reachable_mcp_server(&http_mcp("nohost", "http://")));
-        assert!(!is_remote_reachable_mcp_server(&http_mcp("bad", "not a url")));
+        assert!(!is_remote_reachable_mcp_server(&http_mcp(
+            "nohost", "http://"
+        )));
+        assert!(!is_remote_reachable_mcp_server(&http_mcp(
+            "bad",
+            "not a url"
+        )));
     }
 
     #[test]
@@ -2371,7 +2404,16 @@ mod tests {
 
     #[test]
     fn asset_id_rejects_flag_and_path_injection() {
-        for bad in ["--ai", "-flag", "../etc/passwd", "a/b", "a\\b", "a b", "a\u{0}b", "   "] {
+        for bad in [
+            "--ai",
+            "-flag",
+            "../etc/passwd",
+            "a/b",
+            "a\\b",
+            "a b",
+            "a\u{0}b",
+            "   ",
+        ] {
             assert!(
                 validate_moralink_asset_id(bad).is_err(),
                 "should reject {bad:?}"
@@ -2455,7 +2497,10 @@ mod tests {
             read_bounded_line(&mut reader, 1024).await.unwrap().unwrap(),
             "{\"b\":2}"
         );
-        assert!(read_bounded_line(&mut reader, 1024).await.unwrap().is_none());
+        assert!(read_bounded_line(&mut reader, 1024)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
@@ -2470,7 +2515,10 @@ mod tests {
             read_bounded_line(&mut reader, 1024).await.unwrap().unwrap(),
             "tail"
         );
-        assert!(read_bounded_line(&mut reader, 1024).await.unwrap().is_none());
+        assert!(read_bounded_line(&mut reader, 1024)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
@@ -2488,7 +2536,11 @@ mod tests {
         data.push(b'\n');
         let mut reader = &data[..];
         assert_eq!(
-            read_bounded_line(&mut reader, 512).await.unwrap().unwrap().len(),
+            read_bounded_line(&mut reader, 512)
+                .await
+                .unwrap()
+                .unwrap()
+                .len(),
             512
         );
     }
@@ -2553,11 +2605,7 @@ mod tests {
         };
         let session = ReplSession::spawn(Path::new("sleep"), &conn, "fp".to_owned(), 1).unwrap();
         let (tx, rx) = oneshot::channel();
-        session
-            .pending
-            .lock()
-            .unwrap()
-            .insert("req".to_owned(), tx);
+        session.pending.lock().unwrap().insert("req".to_owned(), tx);
         drop(session);
         let res = tokio::time::timeout(Duration::from_secs(1), rx)
             .await
@@ -2608,4 +2656,3 @@ mod tests {
         assert!(bridge.acp_cache.read().unwrap().is_empty());
     }
 }
-

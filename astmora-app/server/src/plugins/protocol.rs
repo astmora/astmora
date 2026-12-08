@@ -104,9 +104,6 @@ pub struct PluginManifest {
     /// `"builtin"` | `"custom"` | `"market"` | `"external"`
     #[serde(default = "default_origin")]
     pub origin: String,
-    /// SOP pack IDs that compose this atomic plugin.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub sops: Vec<String>,
     /// Declared tools (`allowed-tools` / `required_tools`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<String>,
@@ -251,8 +248,13 @@ pub struct PluginMarketSource {
     pub builtin: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_synced_at: Option<String>,
+    /// User-facing, path-free Chinese message (raw git stderr never reaches the UI).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// Stable failure class: `not_synced` / `stale_lock` / `network` / `auth` /
+    /// `parse` / `config` / `unknown`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_code: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -283,30 +285,10 @@ pub struct MarketPluginEntry {
     pub installed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_version: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct MarketSopEntry {
-    pub id: String,
-    pub source_id: String,
-    pub source_name: String,
-    pub name: String,
-    pub version: String,
-    pub category: String,
-    #[serde(default)]
-    pub tags: Vec<String>,
-    #[serde(default)]
-    pub description: String,
-    #[serde(default)]
-    pub main_plugins: Vec<String>,
-    #[serde(default)]
-    pub fork_plugins: Vec<String>,
-    #[serde(default)]
-    pub requires_plugins: Vec<String>,
-    #[serde(default)]
-    pub missing_plugins: Vec<String>,
-    #[serde(default)]
-    pub installed: bool,
+    /// All published versions for this entry, sorted ascending (semver-ish).
+    /// Absent when the source registry has no version map (backwards compatible).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_versions: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -320,8 +302,6 @@ pub struct MarketBlueprintEntry {
     #[serde(default)]
     pub description: String,
     #[serde(default)]
-    pub requires_sops: Vec<String>,
-    #[serde(default)]
     pub requires_plugins: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<String>,
@@ -333,7 +313,6 @@ pub struct MarketBlueprintEntry {
 pub struct PluginMarketResponse {
     pub sources: Vec<PluginMarketSource>,
     pub plugins: Vec<MarketPluginEntry>,
-    pub sops: Vec<MarketSopEntry>,
     pub blueprints: Vec<MarketBlueprintEntry>,
 }
 
@@ -342,6 +321,10 @@ pub struct InstallMarketItemRequest {
     #[serde(default)]
     pub source_id: Option<String>,
     pub id: String,
+    /// Optional pin to a specific published version (defaults to `latest`).
+    /// Used by upgrade / rollback which simply re-install with another version.
+    #[serde(default)]
+    pub version: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

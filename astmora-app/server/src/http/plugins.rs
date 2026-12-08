@@ -159,7 +159,6 @@ pub async fn list_market(Extension(registry): Extension<PluginRegistry>) -> Json
         "ok": true,
         "sources": market.sources,
         "plugins": market.plugins,
-        "sops": market.sops,
         "blueprints": market.blueprints,
     }))
 }
@@ -170,7 +169,6 @@ pub async fn sync_market(Extension(registry): Extension<PluginRegistry>) -> Json
         "ok": true,
         "sources": market.sources,
         "plugins": market.plugins,
-        "sops": market.sops,
         "blueprints": market.blueprints,
     }))
 }
@@ -209,7 +207,7 @@ pub async fn install_market_plugin(
     Json(body): Json<InstallMarketItemRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let plugin = registry
-        .install_market_plugin(body.source_id.as_deref(), &body.id)
+        .install_market_plugin(body.source_id.as_deref(), &body.id, body.version.as_deref())
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(json!({
@@ -218,18 +216,24 @@ pub async fn install_market_plugin(
     })))
 }
 
-pub async fn install_market_sop(
+pub async fn uninstall_market_plugin(
     Extension(registry): Extension<PluginRegistry>,
     Json(body): Json<InstallMarketItemRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let (pack, installed_plugins) = registry
-        .install_market_sop(body.source_id.as_deref(), &body.id)
+    registry
+        .uninstall_market_plugin(&body.id)
         .await
-        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+        .map_err(|e| {
+            let code = if e.contains("依赖") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            ApiError::new(code, e)
+        })?;
     Ok(Json(json!({
         "ok": true,
-        "pack": pack,
-        "installed_plugins": installed_plugins,
+        "uninstalled_id": body.id,
     })))
 }
 
@@ -237,14 +241,13 @@ pub async fn install_market_blueprint(
     Extension(registry): Extension<PluginRegistry>,
     Json(body): Json<InstallMarketItemRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let (blueprint, installed_sops, installed_plugins) = registry
+    let (blueprint, installed_plugins) = registry
         .install_market_blueprint(body.source_id.as_deref(), &body.id)
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(json!({
         "ok": true,
         "blueprint": blueprint,
-        "installed_sops": installed_sops,
         "installed_plugins": installed_plugins,
     })))
 }

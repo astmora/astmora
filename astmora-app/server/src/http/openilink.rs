@@ -53,9 +53,7 @@ fn store(state: &AppState) -> Result<OpeniLinkStore, ApiError> {
     OpeniLinkStore::from_path(&path).map_err(ApiError::from)
 }
 
-pub async fn list_bindings(
-    State(state): State<AppState>,
-) -> Result<Json<Value>, ApiError> {
+pub async fn list_bindings(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let store = store(&state)?;
     let bindings = store.list()?;
     Ok(Json(json!({ "bindings": bindings })))
@@ -73,7 +71,9 @@ pub async fn upsert_binding(
         user_alias: body.user_alias,
         ..Default::default()
     })?;
-    Ok(Json(serde_json::to_value(binding).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(binding).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 pub async fn get_binding(

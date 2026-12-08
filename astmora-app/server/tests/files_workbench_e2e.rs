@@ -1,8 +1,4 @@
-use std::{
-    io::Write as _,
-    path::PathBuf,
-    sync::Arc,
-};
+use std::{io::Write as _, path::PathBuf, sync::Arc};
 
 use axum::{
     body::Body,
@@ -24,9 +20,12 @@ use astmora_server::{
         HUB_AGENT_ID,
     },
     http::{router, AppState},
-    issues::WorkIssueStore,
-    llm::{AcpRuntime, ApiLlmClient, CompletionRequest, CompletionResponse, EventSink, LlmClient, LlmError, LlmHub, LlmStore},
+    llm::{
+        AcpRuntime, ApiLlmClient, CompletionRequest, CompletionResponse, EventSink, LlmClient,
+        LlmError, LlmHub, LlmStore,
+    },
     memory::MemoryStore,
+    projects::ProjectStore,
     runtime::{CompactPolicy, Runtime},
 };
 use async_trait::async_trait;
@@ -70,7 +69,7 @@ fn build_test_app(dir: &std::path::Path) -> axum::Router {
     let tasks = HubTaskStore::from_shared(paths.clone(), shared_db.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared_db.clone()).unwrap();
-    let issues = WorkIssueStore::from_shared(shared_db).unwrap();
+    let projects = ProjectStore::from_shared(shared_db, None).unwrap();
     let caps = CapabilityRegistry::discover(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
 
     let llm = LlmHub::new(
@@ -96,7 +95,7 @@ fn build_test_app(dir: &std::path::Path) -> axum::Router {
         workspace_root: dir.to_path_buf(),
         bus,
         devices,
-        issues,
+        projects,
         config: ConfigStore::in_memory().unwrap(),
     })
 }
@@ -227,7 +226,10 @@ async fn files_workbench_metadata_locks_versions_trash_search_and_batch() {
 
     // 1. Create files & test sorting + metadata badges
     for (p, content) in [
-        ("docs/alpha.md", "# Alpha\nAstmora file workbench keyword: WorkbenchSearchHit\n"),
+        (
+            "docs/alpha.md",
+            "# Alpha\nAstmora file workbench keyword: WorkbenchSearchHit\n",
+        ),
         ("docs/zeta.txt", "small"),
     ] {
         let r = app
@@ -235,7 +237,9 @@ async fn files_workbench_metadata_locks_versions_trash_search_and_batch() {
             .oneshot(
                 Request::post("/api/files/create")
                     .header("content-type", "application/json")
-                    .body(Body::from(json!({ "path": p, "content": content }).to_string()))
+                    .body(Body::from(
+                        json!({ "path": p, "content": content }).to_string(),
+                    ))
                     .unwrap(),
             )
             .await
@@ -455,7 +459,11 @@ async fn files_workbench_metadata_locks_versions_trash_search_and_batch() {
 
     let trash_list = read_json(
         app.clone()
-            .oneshot(Request::get("/api/files/trash").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::get("/api/files/trash")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap(),
     )

@@ -12,17 +12,17 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast;
 
 use crate::{
-    domain::{AgentConfig, DomainError, SessionKind, SharedSqlite},
+    domain::{AgentConfig, DomainError, SessionKind, SharedSqlite, HUB_AGENT_ID},
     llm::ToolDefinition,
     runtime::{
-        BroadcastEvent, Runtime, RuntimeEvent, ToolContext, ToolExecutionOutput, ToolProvider,
-        ToolSafetyClass,
+        BroadcastEvent, RiskLevel, Runtime, RuntimeEvent, ToolContext, ToolExecutionOutput,
+        ToolProvider, ToolSafetyClass,
     },
 };
 
 pub use choices::{
     ChoiceBroker, ChoiceCard, ChoiceDelivery, ChoiceError, ChoiceListResponse, ChoiceMode,
-    ChoiceOption, ChoiceStatus, NewChoiceCard,
+    ChoiceOption, ChoiceStatus, GatekeeperState, NewChoiceCard,
 };
 pub use notices::{
     AttentionLevel, NewNotice, ServiceNotice, ServiceNoticeLevel, ServiceNoticeList,
@@ -46,6 +46,38 @@ pub enum BusSignal {
     ServiceNotices {
         unread_count: usize,
     },
+    ApprovalEscalated {
+        agent_id: String,
+        approval: Value,
+    },
+    HubGatekeeperUpdated,
+}
+
+/// Optional gatekeeper bridge attached by `HubControlService` to intercept specialist choices,
+/// low/medium approvals, and background incidents before bothering the user.
+pub trait BusGatekeeperBridge: Send + Sync {
+    fn try_intercept_choice(&self, card: &ChoiceCard, timeout_secs: u64) -> bool;
+    fn should_intercept_approval(
+        &self,
+        agent_id: &str,
+        risk: RiskLevel,
+        category: Option<&str>,
+        source: Option<&str>,
+    ) -> bool;
+    fn on_system_incident(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+        category: &str,
+        title: &str,
+        detail: &str,
+    ) -> bool;
+    fn approval_gatekeeper_meta(
+        &self,
+        _approval_id: &str,
+    ) -> Option<(String, Option<String>, Option<String>)> {
+        None
+    }
 }
 
 /// Multi-client Workbench Attention Bus uniting:
@@ -60,6 +92,7 @@ pub struct AttentionBus {
     signals: broadcast::Sender<BusSignal>,
     approval_notices: Arc<Mutex<HashMap<String, String>>>,
     credential_notices: Arc<Mutex<HashMap<String, String>>>,
+    gatekeeper: Arc<Mutex<Option<Arc<dyn BusGatekeeperBridge>>>>,
 }
 
 impl AttentionBus {
@@ -72,6 +105,7 @@ impl AttentionBus {
             signals,
             approval_notices: Arc::new(Mutex::new(HashMap::new())),
             credential_notices: Arc::new(Mutex::new(HashMap::new())),
+            gatekeeper: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -84,7 +118,47 @@ impl AttentionBus {
             signals,
             approval_notices: Arc::new(Mutex::new(HashMap::new())),
             credential_notices: Arc::new(Mutex::new(HashMap::new())),
+            gatekeeper: Arc::new(Mutex::new(None)),
         })
+    }
+
+    pub fn attach_gatekeeper(&self, bridge: Arc<dyn BusGatekeeperBridge>) {
+        if let Ok(mut guard) = self.gatekeeper.lock() {
+            *guard = Some(bridge);
+        }
+    }
+
+    fn attached_gatekeeper(&self) -> Option<Arc<dyn BusGatekeeperBridge>> {
+        self.gatekeeper.lock().ok().and_then(|guard| guard.clone())
+    }
+
+    pub fn emit_approval_escalated(&self, agent_id: String, approval: Value) {
+        let _ = self
+            .signals
+            .send(BusSignal::ApprovalEscalated { agent_id, approval });
+    }
+
+    pub fn emit_gatekeeper_updated(&self) {
+        let _ = self.signals.send(BusSignal::HubGatekeeperUpdated);
+    }
+
+    pub fn should_intercept_approval(
+        &self,
+        agent_id: &str,
+        risk: RiskLevel,
+        category: Option<&str>,
+        source: Option<&str>,
+    ) -> bool {
+        self.attached_gatekeeper()
+            .is_some_and(|gk| gk.should_intercept_approval(agent_id, risk, category, source))
+    }
+
+    pub fn approval_gatekeeper_meta(
+        &self,
+        approval_id: &str,
+    ) -> Option<(String, Option<String>, Option<String>)> {
+        self.attached_gatekeeper()
+            .and_then(|gk| gk.approval_gatekeeper_meta(approval_id))
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<BusSignal> {
@@ -147,7 +221,23 @@ impl AttentionBus {
         session: Option<&str>,
         pending_only: bool,
     ) -> ChoiceListResponse {
-        self.choices.list(agent, session, pending_only)
+        self.choices
+            .list_with_options(agent, session, pending_only, false)
+    }
+
+    pub fn list_choices_with_options(
+        &self,
+        agent: Option<&str>,
+        session: Option<&str>,
+        pending_only: bool,
+        include_hub_reviewing: bool,
+    ) -> ChoiceListResponse {
+        self.choices
+            .list_with_options(agent, session, pending_only, include_hub_reviewing)
+    }
+
+    pub fn get_choice(&self, id: &str) -> Option<ChoiceCard> {
+        self.choices.get(id)
     }
 
     pub fn answer_choice(
@@ -156,7 +246,19 @@ impl AttentionBus {
         selected_ids: Vec<String>,
         custom_text: Option<String>,
     ) -> Result<ChoiceCard, ChoiceError> {
-        let (card, linked_notice_id) = self.choices.answer(id, selected_ids, custom_text)?;
+        self.answer_choice_by(id, selected_ids, custom_text, "user")
+    }
+
+    pub fn answer_choice_by(
+        &self,
+        id: &str,
+        selected_ids: Vec<String>,
+        custom_text: Option<String>,
+        resolved_by: &str,
+    ) -> Result<ChoiceCard, ChoiceError> {
+        let (card, linked_notice_id) =
+            self.choices
+                .answer_by(id, selected_ids, custom_text, resolved_by)?;
         self.resolve_linked_notice(linked_notice_id);
         let _ = self.signals.send(BusSignal::Choice {
             event: "updated",
@@ -164,7 +266,114 @@ impl AttentionBus {
             status: card.status,
             choice: Box::new(card.clone()),
         });
+        if resolved_by == HUB_AGENT_ID {
+            let _ = self.signals.send(BusSignal::HubGatekeeperUpdated);
+        }
         Ok(card)
+    }
+
+    pub fn escalate_choice_to_user(
+        &self,
+        id: &str,
+        hub_summary: Option<String>,
+        hub_recommendation: Option<String>,
+    ) -> Result<ChoiceCard, ChoiceError> {
+        let Some(existing) = self.choices.get(id) else {
+            return Err(ChoiceError::NotFound(format!(
+                "choice card not found: {id}"
+            )));
+        };
+        if existing.status != ChoiceStatus::Pending {
+            return Err(ChoiceError::AlreadyResolved(format!(
+                "choice card {id} is already {:?}",
+                existing.status
+            )));
+        }
+
+        let clean_summary = hub_summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let clean_rec = hub_recommendation
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let mut detail_parts = Vec::new();
+        if let Some(s) = clean_summary {
+            detail_parts.push(s.to_owned());
+        } else if let Some(p) = existing.prompt.as_deref().filter(|s| !s.trim().is_empty()) {
+            detail_parts.push(p.trim().to_owned());
+        }
+        if let Some(r) = clean_rec {
+            detail_parts.push(format!("中枢建议：{r}"));
+        }
+        let notice_detail = if detail_parts.is_empty() {
+            existing
+                .options
+                .iter()
+                .map(|o| o.label.as_str())
+                .collect::<Vec<_>>()
+                .join(" / ")
+        } else {
+            detail_parts.join("\n")
+        };
+
+        let linked_notice_id = self
+            .publish_notice(NewNotice {
+                level: ServiceNoticeLevel::Info,
+                attention_level: AttentionLevel::L3,
+                category: "choice".into(),
+                title: format!("智能中枢转交决策：{}", existing.title),
+                detail: notice_detail,
+                agent_id: existing.agent_id.clone(),
+                agent_name: existing.agent_name.clone().unwrap_or_default(),
+                session_id: existing.session_id.clone(),
+                deduplicate: false,
+            })
+            .ok()
+            .map(|n| n.id);
+
+        let card =
+            self.choices
+                .escalate_to_user(id, hub_summary, hub_recommendation, linked_notice_id)?;
+        let _ = self.signals.send(BusSignal::Choice {
+            event: "created",
+            id: card.id.clone(),
+            status: ChoiceStatus::Pending,
+            choice: Box::new(card.clone()),
+        });
+        let _ = self.signals.send(BusSignal::HubGatekeeperUpdated);
+        Ok(card)
+    }
+
+    pub fn publish_approval_notice(
+        &self,
+        approval_id: &str,
+        title: &str,
+        detail: &str,
+        agent_id: &str,
+        agent_name: &str,
+        session_id: &str,
+    ) {
+        if let Ok(saved) = self.publish_notice(NewNotice {
+            level: ServiceNoticeLevel::Warning,
+            attention_level: AttentionLevel::L3,
+            category: "approval".into(),
+            title: title.to_owned(),
+            detail: detail.to_owned(),
+            agent_id: agent_id.to_owned(),
+            agent_name: agent_name.to_owned(),
+            session_id: session_id.to_owned(),
+            deduplicate: false,
+        }) {
+            if let Ok(mut map) = self.approval_notices.lock() {
+                if map.len() > 256 {
+                    map.clear();
+                }
+                map.insert(approval_id.to_owned(), saved.id);
+            }
+        }
     }
 
     pub fn cancel_choice(&self, id: &str) -> Result<ChoiceCard, ChoiceError> {
@@ -196,29 +405,72 @@ impl AttentionBus {
                     .join(" / ")
             });
 
-        let linked_notice_id = self
-            .publish_notice(NewNotice {
-                level: ServiceNoticeLevel::Info,
-                attention_level: AttentionLevel::L3,
-                category: "choice".into(),
-                title: format!("待你决策：{}", spec.title),
-                detail: notice_detail,
-                agent_id: spec.agent_id.clone(),
-                agent_name: spec.agent_name.clone().unwrap_or_default(),
-                session_id: spec.session_id.clone(),
-                deduplicate: false,
-            })
-            .ok()
-            .map(|n| n.id);
+        let gatekeeper = self.attached_gatekeeper();
+        let may_intercept =
+            !spec.skip_hub_gatekeeper && spec.agent_id != HUB_AGENT_ID && gatekeeper.is_some();
 
-        let (card, rx) = self.choices.create_pending(spec, linked_notice_id);
+        let (card, rx) = if may_intercept {
+            let (card, rx) =
+                self.choices
+                    .create_pending_with_state(spec, None, GatekeeperState::HubReviewing);
+            let intercepted = gatekeeper
+                .as_ref()
+                .is_some_and(|gk| gk.try_intercept_choice(&card, timeout.as_secs()));
+            if !intercepted {
+                let linked_notice_id = self
+                    .publish_notice(NewNotice {
+                        level: ServiceNoticeLevel::Info,
+                        attention_level: AttentionLevel::L3,
+                        category: "choice".into(),
+                        title: format!("待你决策：{}", card.title),
+                        detail: notice_detail,
+                        agent_id: card.agent_id.clone(),
+                        agent_name: card.agent_name.clone().unwrap_or_default(),
+                        session_id: card.session_id.clone(),
+                        deduplicate: false,
+                    })
+                    .ok()
+                    .map(|n| n.id);
+                let promoted = self
+                    .choices
+                    .promote_direct_to_user(&card.id, linked_notice_id)
+                    .unwrap_or(card);
+                let _ = self.signals.send(BusSignal::Choice {
+                    event: "created",
+                    id: promoted.id.clone(),
+                    status: ChoiceStatus::Pending,
+                    choice: Box::new(promoted.clone()),
+                });
+                (promoted, rx)
+            } else {
+                (card, rx)
+            }
+        } else {
+            let linked_notice_id = self
+                .publish_notice(NewNotice {
+                    level: ServiceNoticeLevel::Info,
+                    attention_level: AttentionLevel::L3,
+                    category: "choice".into(),
+                    title: format!("待你决策：{}", spec.title),
+                    detail: notice_detail,
+                    agent_id: spec.agent_id.clone(),
+                    agent_name: spec.agent_name.clone().unwrap_or_default(),
+                    session_id: spec.session_id.clone(),
+                    deduplicate: false,
+                })
+                .ok()
+                .map(|n| n.id);
+
+            let (card, rx) = self.choices.create_pending(spec, linked_notice_id);
+            let _ = self.signals.send(BusSignal::Choice {
+                event: "created",
+                id: card.id.clone(),
+                status: ChoiceStatus::Pending,
+                choice: Box::new(card.clone()),
+            });
+            (card, rx)
+        };
         let card_id = card.id.clone();
-        let _ = self.signals.send(BusSignal::Choice {
-            event: "created",
-            id: card_id.clone(),
-            status: ChoiceStatus::Pending,
-            choice: Box::new(card.clone()),
-        });
 
         // Guard ensures dropping the future (e.g. session stop/abort) never leaves a zombie card.
         let mut guard = PendingChoiceGuard {
@@ -299,6 +551,17 @@ impl AttentionBus {
                 .unwrap_or_else(|_| agent_id.to_owned())
         };
 
+        let gatekeeper = self.attached_gatekeeper();
+        let digest_incident =
+            |category: &str, title: &str, detail: &str, target_aid: &str, target_sid: &str| {
+                if target_aid == HUB_AGENT_ID {
+                    return false;
+                }
+                gatekeeper.as_ref().is_some_and(|gk| {
+                    gk.on_system_incident(target_aid, target_sid, category, title, detail)
+                })
+            };
+
         let maybe_notice = match event {
             RuntimeEvent::Error {
                 session_id,
@@ -308,11 +571,18 @@ impl AttentionBus {
                 if message.to_ascii_lowercase().contains("cancel") {
                     None
                 } else {
+                    let title = format!("{agent_name} 执行出错");
+                    let silenced =
+                        digest_incident("runtime", &title, message, agent_id, session_id);
                     Some(NewNotice {
                         level: ServiceNoticeLevel::Error,
-                        attention_level: AttentionLevel::L3,
+                        attention_level: if silenced {
+                            AttentionLevel::L0
+                        } else {
+                            AttentionLevel::L3
+                        },
                         category: "runtime".into(),
-                        title: format!("{agent_name} 执行出错"),
+                        title,
                         detail: message.clone(),
                         agent_id: agent_id.to_owned(),
                         agent_name,
@@ -332,12 +602,66 @@ impl AttentionBus {
                     .get(target_agent_id)
                     .map(|a| a.name)
                     .unwrap_or_else(|_| target_agent_id.clone());
+                let title = format!("{target_name} 后台上下文整理失败");
+                let detail = format!(
+                    "窗口 {target_session_id} 的异步整理任务未成功应用，将保留当前上下文继续运行。"
+                );
+                let silenced = digest_incident(
+                    "compact",
+                    &title,
+                    &detail,
+                    target_agent_id,
+                    target_session_id,
+                );
                 Some(NewNotice {
                     level: ServiceNoticeLevel::Warning,
-                    attention_level: AttentionLevel::L2,
+                    attention_level: if silenced {
+                        AttentionLevel::L0
+                    } else {
+                        AttentionLevel::L2
+                    },
                     category: "compact".into(),
-                    title: format!("{target_name} 后台上下文整理失败"),
-                    detail: format!("窗口 {target_session_id} 的异步整理任务未成功应用，将保留当前上下文继续运行。"),
+                    title,
+                    detail,
+                    agent_id: target_agent_id.clone(),
+                    agent_name: target_name,
+                    session_id: target_session_id.clone(),
+                    deduplicate: true,
+                })
+            }
+            RuntimeEvent::CompactCooldown {
+                target_agent_id,
+                target_session_id,
+                consecutive_failures,
+                cooldown_until,
+                last_error,
+            } => {
+                let target_name = runtime
+                    .agents()
+                    .get(target_agent_id)
+                    .map(|a| a.name)
+                    .unwrap_or_else(|_| target_agent_id.clone());
+                let title = format!("{target_name} 会话已进入压缩熔断冷却，建议人工切换会话");
+                let detail = format!(
+                    "窗口 {target_session_id} 连续 {consecutive_failures} 次上下文整理失败，已暂停自动整理直到 {cooldown_until}。该会话体积可能超出自动整理能力，建议人工切换新会话继续业务（旧会话可退役），失败详情：{last_error}"
+                );
+                let silenced = digest_incident(
+                    "compact",
+                    &title,
+                    &detail,
+                    target_agent_id,
+                    target_session_id,
+                );
+                Some(NewNotice {
+                    level: ServiceNoticeLevel::Warning,
+                    attention_level: if silenced {
+                        AttentionLevel::L0
+                    } else {
+                        AttentionLevel::L2
+                    },
+                    category: "compact".into(),
+                    title,
+                    detail,
                     agent_id: target_agent_id.clone(),
                     agent_name: target_name,
                     session_id: target_session_id.clone(),
@@ -384,12 +708,20 @@ impl AttentionBus {
                     .get(target_agent_id)
                     .map(|a| a.name)
                     .unwrap_or_else(|_| target_agent_id.clone());
+                let title = format!("委派给 {target_name} 的任务失败");
+                let detail: String = deliverable.chars().take(240).collect();
+                let silenced =
+                    digest_incident("delegation", &title, &detail, target_agent_id, session_id);
                 Some(NewNotice {
                     level: ServiceNoticeLevel::Warning,
-                    attention_level: AttentionLevel::L2,
+                    attention_level: if silenced {
+                        AttentionLevel::L0
+                    } else {
+                        AttentionLevel::L2
+                    },
                     category: "delegation".into(),
-                    title: format!("委派给 {target_name} 的任务失败"),
-                    detail: deliverable.chars().take(240).collect(),
+                    title,
+                    detail,
                     agent_id: target_agent_id.clone(),
                     agent_name: target_name,
                     session_id: session_id.clone(),
@@ -400,41 +732,45 @@ impl AttentionBus {
                 session_id,
                 approval_id,
                 tool_name,
+                risk,
                 reason,
                 summary,
                 title,
+                category,
+                source,
                 ..
             } => {
-                let notice_title = title
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| format!("待你审批：{tool_name}"));
-                let detail = if !summary.trim().is_empty() {
-                    summary.clone()
-                } else {
-                    reason.clone()
-                };
-                if let Ok(saved) = self.publish_notice(NewNotice {
-                    level: ServiceNoticeLevel::Warning,
-                    attention_level: AttentionLevel::L3,
-                    category: "approval".into(),
-                    title: notice_title,
-                    detail,
-                    agent_id: agent_id.to_owned(),
-                    agent_name,
-                    session_id: session_id.clone(),
-                    deduplicate: false,
+                if gatekeeper.as_ref().is_some_and(|gk| {
+                    gk.should_intercept_approval(
+                        agent_id,
+                        *risk,
+                        category.as_deref(),
+                        source.as_deref(),
+                    )
                 }) {
-                    if let Ok(mut map) = self.approval_notices.lock() {
-                        if map.len() > 256 {
-                            map.clear();
-                        }
-                        map.insert(approval_id.clone(), saved.id);
-                    }
+                    None
+                } else {
+                    let notice_title = title
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| format!("待你审批：{tool_name}"));
+                    let detail = if !summary.trim().is_empty() {
+                        summary.clone()
+                    } else {
+                        reason.clone()
+                    };
+                    self.publish_approval_notice(
+                        approval_id,
+                        &notice_title,
+                        &detail,
+                        agent_id,
+                        &agent_name,
+                        session_id,
+                    );
+                    None
                 }
-                None
             }
             RuntimeEvent::ApprovalResolved { approval_id, .. } => {
                 let linked_id = self
@@ -493,17 +829,25 @@ impl AttentionBus {
                 risk,
                 reason,
                 ..
-            } => Some(NewNotice {
-                level: ServiceNoticeLevel::Warning,
-                attention_level: AttentionLevel::L2,
-                category: "security".into(),
-                title: format!("{agent_name} 触发安全策略拦截 ({tool_name} · {risk})"),
-                detail: reason.clone(),
-                agent_id: agent_id.to_owned(),
-                agent_name,
-                session_id: session_id.clone(),
-                deduplicate: true,
-            }),
+            } => {
+                let title = format!("{agent_name} 触发安全策略拦截 ({tool_name} · {risk})");
+                let silenced = digest_incident("security", &title, reason, agent_id, session_id);
+                Some(NewNotice {
+                    level: ServiceNoticeLevel::Warning,
+                    attention_level: if silenced {
+                        AttentionLevel::L0
+                    } else {
+                        AttentionLevel::L2
+                    },
+                    category: "security".into(),
+                    title,
+                    detail: reason.clone(),
+                    agent_id: agent_id.to_owned(),
+                    agent_name,
+                    session_id: session_id.clone(),
+                    deduplicate: true,
+                })
+            }
             RuntimeEvent::ScheduleFired {
                 session_id,
                 content,
@@ -688,6 +1032,7 @@ impl WorkbenchToolProvider {
                     options,
                     allow_custom,
                     delivery,
+                    skip_hub_gatekeeper: false,
                 },
                 Duration::from_secs(timeout_secs),
             )
@@ -701,6 +1046,7 @@ impl WorkbenchToolProvider {
             "selected_ids": resolved.selected_ids.unwrap_or_default(),
             "selected_labels": resolved.selected_labels.unwrap_or_default(),
             "custom_text": resolved.custom_text,
+            "resolved_by": resolved.resolved_by,
         }))
     }
 

@@ -4,7 +4,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use astmora_mesh::{
@@ -14,8 +14,8 @@ use astmora_mesh::{
         PeerRelation, RegisterDeviceRequest,
     },
     EndpointId, HubClient, LoopbackTunnel, MeshNode, MeshNodeConfig, MeshPairUri, PingReport,
-    QuicBiIo, Url, WorkbenchStreamHandler, DEFAULT_MAX_XFER_BYTES, SCOPE_GROUP, SCOPE_WORKBENCH,
-    SCOPE_XFER,
+    QuicBiIo, Url, WorkbenchStreamHandler, DEFAULT_MAX_XFER_BYTES, SCOPE_COMPUTE, SCOPE_GROUP,
+    SCOPE_WORKBENCH, SCOPE_XFER,
 };
 use axum::{extract::ConnectInfo, http::Extensions, response::IntoResponse, Router};
 use futures::{Sink, SinkExt, StreamExt};
@@ -209,6 +209,22 @@ pub fn is_authorized_mesh_rpc_peer(extensions: &Extensions) -> Option<MeshPeerCo
     }
 }
 
+/// Same-account devices, workbench peers, and compute-share peers.
+/// Disk and shell routes must keep using [`is_authorized_mesh_rpc_peer`].
+pub fn is_authorized_compute_share_peer(extensions: &Extensions) -> Option<MeshPeerContext> {
+    let ctx = extensions.get::<MeshPeerContext>()?;
+    if ctx.is_same_account
+        || ctx
+            .scopes
+            .iter()
+            .any(|s| s == SCOPE_WORKBENCH || s == SCOPE_COMPUTE)
+    {
+        Some(ctx.clone())
+    } else {
+        None
+    }
+}
+
 fn is_remote_reachable_mcp_server(server: &AcpMcpServer) -> bool {
     let Some((url, _)) = server.http_endpoint() else {
         return false;
@@ -359,6 +375,8 @@ struct MeshPeerCache {
     nodes: Vec<NodeSummary>,
     acp_agents: HashMap<String, Vec<AcpAgentInfo>>,
     workspaces: HashMap<String, String>,
+    compute_catalogs: Vec<Value>,
+    compute_catalogs_at: Option<Instant>,
 }
 
 #[derive(Clone)]
@@ -380,6 +398,28 @@ pub fn resolve_default_hub_url() -> String {
         .map(|s| s.trim().trim_end_matches('/').to_owned())
         .filter(|s| validate_mesh_hub_url(s).is_ok())
         .unwrap_or_else(|| DEFAULT_HUB_URL.to_owned())
+}
+
+fn is_ephemeral_home(home: &Path) -> bool {
+    home.starts_with(std::env::temp_dir())
+        || home.starts_with(Path::new("/tmp"))
+        || home
+            .components()
+            .any(|c| c.as_os_str() == std::ffi::OsStr::new(".fixture"))
+}
+
+fn is_loopback_hub_url(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let clean = host.trim().trim_matches(|c| c == '[' || c == ']');
+    if clean.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    clean.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 impl MeshManager {
@@ -549,9 +589,22 @@ impl MeshManager {
                     return;
                 }
             } else if guard.persisted.session_token.is_none() {
-                BootAction::AutoEnroll {
-                    hub_url: guard.persisted.hub_url.clone(),
+                let hub_url = guard.persisted.hub_url.trim().to_owned();
+                if hub_url.is_empty() {
+                    return;
                 }
+                if is_ephemeral_home(&self.home)
+                    && !is_loopback_hub_url(&hub_url)
+                    && std::env::var("ASTMORA_MESH_ALLOW_TEMP_AUTO_ENROLL").as_deref() != Ok("1")
+                {
+                    tracing::info!(
+                        home = %self.home.display(),
+                        hub = %hub_url,
+                        "skipping astmora-mesh auto-enroll for ephemeral home against non-loopback hub"
+                    );
+                    return;
+                }
+                BootAction::AutoEnroll { hub_url }
             } else {
                 return;
             }
@@ -758,7 +811,11 @@ impl MeshManager {
             let key = access_key
                 .and_then(|k| {
                     let t = k.trim().to_owned();
-                    if t.is_empty() { None } else { Some(t) }
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some(t)
+                    }
                 })
                 .or_else(|| guard.persisted.access_key.clone())
                 .or_else(|| {
@@ -770,12 +827,7 @@ impl MeshManager {
 
             guard.status = "connecting".to_owned();
             guard.last_error = None;
-            (
-                hub,
-                key,
-                guard.identity.clone(),
-                guard.capabilities.clone(),
-            )
+            (hub, key, guard.identity.clone(), guard.capabilities.clone())
         };
 
         let parsed_hub = validate_mesh_hub_url(&clean_hub)?;
@@ -998,6 +1050,40 @@ impl MeshManager {
             .collect()
     }
 
+    /// Same-account machines and external peers granted only (or also) `compute`.
+    pub fn cached_compute_share_nodes(&self) -> Vec<NodeSummary> {
+        let Ok(cache) = self.peer_cache.read() else {
+            return Vec::new();
+        };
+        cache
+            .nodes
+            .iter()
+            .filter(|n| {
+                n.node_id != cache.self_node_id
+                    && (n.relation == PeerRelation::SelfAccount
+                        || n.scopes.iter().any(|s| s == SCOPE_COMPUTE))
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub fn compute_catalogs(&self) -> Option<(Instant, Vec<Value>)> {
+        let cache = self.peer_cache.read().ok()?;
+        let fetched_at = cache.compute_catalogs_at?;
+        Some((fetched_at, cache.compute_catalogs.clone()))
+    }
+
+    pub fn set_compute_catalogs(&self, peers: Vec<Value>) {
+        if let Ok(mut cache) = self.peer_cache.write() {
+            cache.compute_catalogs = peers;
+            cache.compute_catalogs_at = Some(Instant::now());
+        }
+    }
+
+    pub async fn has_node(&self) -> bool {
+        self.node.read().await.is_some()
+    }
+
     pub fn cached_node(&self, node_id: &str) -> Option<NodeSummary> {
         let clean = node_id.trim();
         let cache = self.peer_cache.read().ok()?;
@@ -1100,7 +1186,14 @@ impl MeshManager {
         for attempt in 0..2 {
             let tunnel = self.open_tunnel(node_id).await?;
             let url = format!("{}{}", tunnel.local_url.trim_end_matches('/'), path);
-            match self.http.post(&url).json(body).timeout(timeout).send().await {
+            match self
+                .http
+                .post(&url)
+                .json(body)
+                .timeout(timeout)
+                .send()
+                .await
+            {
                 Ok(resp) => {
                     let status = resp.status();
                     let text =
@@ -1111,7 +1204,11 @@ impl MeshManager {
                     }
                     let msg = serde_json::from_str::<Value>(&text)
                         .ok()
-                        .and_then(|v| v.get("error").and_then(Value::as_str).map(ToOwned::to_owned))
+                        .and_then(|v| {
+                            v.get("error")
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned)
+                        })
                         .unwrap_or_else(|| text.chars().take(240).collect());
                     return Err(format!("Mesh RPC HTTP {status}: {msg}"));
                 }
@@ -1148,7 +1245,11 @@ impl MeshManager {
                     }
                     let msg = serde_json::from_str::<Value>(&text)
                         .ok()
-                        .and_then(|v| v.get("error").and_then(Value::as_str).map(ToOwned::to_owned))
+                        .and_then(|v| {
+                            v.get("error")
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned)
+                        })
                         .unwrap_or_else(|| text.chars().take(240).collect());
                     return Err(format!("Mesh RPC HTTP {status}: {msg}"));
                 }
@@ -1260,7 +1361,9 @@ impl MeshManager {
         } else {
             "/api/mesh/rpc/acp/agents"
         };
-        let val = self.rpc_get_json(clean, path, Duration::from_secs(15)).await?;
+        let val = self
+            .rpc_get_json(clean, path, Duration::from_secs(15))
+            .await?;
         let agents_val = val.get("agents").cloned().unwrap_or_else(|| json!([]));
         let agents: Vec<AcpAgentInfo> = serde_json::from_value(agents_val)
             .map_err(|e| format!("解析远端 ACP 列表失败：{e}"))?;
@@ -1288,8 +1391,8 @@ impl MeshManager {
         let val = self
             .rpc_post_json(clean, &path, &json!({}), Duration::from_secs(25))
             .await?;
-        let info: AcpAgentInfo = serde_json::from_value(val)
-            .map_err(|e| format!("解析远端 ACP 探测结果失败：{e}"))?;
+        let info: AcpAgentInfo =
+            serde_json::from_value(val).map_err(|e| format!("解析远端 ACP 探测结果失败：{e}"))?;
         let mut cache = self.peer_cache.write().unwrap_or_else(|e| e.into_inner());
         let entry = cache.acp_agents.entry(clean.to_owned()).or_default();
         if let Some(slot) = entry.iter_mut().find(|a| a.id == info.id) {
@@ -1310,6 +1413,17 @@ impl MeshManager {
         if cancel.as_deref().is_some_and(|rx| *rx.borrow()) {
             return Err(AcpError::Stopped);
         }
+        // Preserve the local loopback `astmora-core` HTTP MCP bridge locally so we can
+        // serve reverse `mcp_request` frames over the Mesh ACP WebSocket without exposing
+        // our local bearer token or loopback URL to the remote peer.
+        let local_mcp_bridge: Option<(String, Option<String>)> = request
+            .mcp_servers
+            .iter()
+            .find(|srv| srv.name == "astmora-core" && !is_remote_reachable_mcp_server(srv))
+            .and_then(|srv| {
+                srv.http_endpoint()
+                    .map(|(url, tok)| (url.to_owned(), tok.map(ToOwned::to_owned)))
+            });
         request.mcp_servers.retain(is_remote_reachable_mcp_server);
 
         let clean = node_id.trim();
@@ -1383,6 +1497,7 @@ impl MeshManager {
         let start_frame = json!({
             "type": "start",
             "request": request,
+            "mcp_tunnel": local_mcp_bridge.is_some(),
         })
         .to_string();
         tokio::time::timeout(
@@ -1393,9 +1508,13 @@ impl MeshManager {
         .map_err(|_| AcpError::Unavailable("发送 Mesh ACP 请求超时".to_owned()))?
         .map_err(|e| AcpError::Unavailable(format!("发送 Mesh ACP 请求失败：{e}")))?;
 
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<WsMessage>();
+        let mut mcp_tasks = tokio::task::JoinSet::new();
+
         loop {
             let next_msg = if let Some(rx) = cancel.as_deref_mut() {
                 if *rx.borrow() {
+                    mcp_tasks.abort_all();
                     let _ = send_control_frame(
                         &mut ws_tx,
                         WsMessage::Text(json!({ "type": "cancel" }).to_string().into()),
@@ -1408,6 +1527,7 @@ impl MeshManager {
                     biased;
                     changed = rx.changed() => {
                         if changed.is_ok() && *rx.borrow() {
+                            mcp_tasks.abort_all();
                             let _ = send_control_frame(
                                 &mut ws_tx,
                                 WsMessage::Text(json!({ "type": "cancel" }).to_string().into()),
@@ -1418,16 +1538,31 @@ impl MeshManager {
                         }
                         continue;
                     }
+                    Some(outbound) = out_rx.recv() => {
+                        let _ = send_control_frame(&mut ws_tx, outbound).await;
+                        continue;
+                    }
                     msg = ws_rx.next() => msg,
                 }
             } else {
-                ws_rx.next().await
+                tokio::select! {
+                    biased;
+                    Some(outbound) = out_rx.recv() => {
+                        let _ = send_control_frame(&mut ws_tx, outbound).await;
+                        continue;
+                    }
+                    msg = ws_rx.next() => msg,
+                }
             };
 
             let Some(msg) = next_msg else {
+                mcp_tasks.abort_all();
                 return Err(AcpError::Process("远端 Mesh ACP 流提前关闭".into()));
             };
-            let msg = msg.map_err(|e| AcpError::Process(format!("Mesh ACP 流读取失败：{e}")))?;
+            let msg = msg.map_err(|e| {
+                mcp_tasks.abort_all();
+                AcpError::Process(format!("Mesh ACP 流读取失败：{e}"))
+            })?;
             match msg {
                 WsMessage::Text(text) => {
                     let Ok(val) = serde_json::from_str::<Value>(&text) else {
@@ -1443,7 +1578,80 @@ impl MeshManager {
                                 }
                             }
                         }
+                        "mcp_request" => {
+                            let req_id = val
+                                .get("requestId")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned();
+                            let payload = val.get("payload").cloned().unwrap_or(Value::Null);
+                            let Some((bridge_url, bridge_token)) = local_mcp_bridge.clone() else {
+                                let _ = out_tx.send(WsMessage::Text(
+                                    json!({
+                                        "type": "mcp_response",
+                                        "requestId": req_id,
+                                        "status": 404,
+                                        "body": { "error": "no local MCP bridge attached" },
+                                    })
+                                    .to_string()
+                                    .into(),
+                                ));
+                                continue;
+                            };
+                            let http = self.http.clone();
+                            let reply_tx = out_tx.clone();
+                            mcp_tasks.spawn(async move {
+                                let mut req = http
+                                    .post(&bridge_url)
+                                    .timeout(Duration::from_secs(320))
+                                    .json(&payload);
+                                if let Some(tok) = bridge_token
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|t| !t.is_empty())
+                                {
+                                    req = req.bearer_auth(tok);
+                                }
+                                let (status, body) = match req.send().await {
+                                    Ok(resp) => {
+                                        let code = resp.status().as_u16();
+                                        let text = resp.text().await.unwrap_or_default();
+                                        let body = if code == 202 || text.trim().is_empty() {
+                                            None
+                                        } else {
+                                            Some(
+                                                serde_json::from_str::<Value>(&text)
+                                                    .unwrap_or_else(|_| json!({ "error": text })),
+                                            )
+                                        };
+                                        (code, body)
+                                    }
+                                    Err(err) => (
+                                        502,
+                                        Some(json!({
+                                            "jsonrpc": "2.0",
+                                            "id": payload.get("id").cloned().unwrap_or(Value::Null),
+                                            "error": {
+                                                "code": -32000,
+                                                "message": format!("local MCP bridge unreachable: {err}")
+                                            }
+                                        })),
+                                    ),
+                                };
+                                let _ = reply_tx.send(WsMessage::Text(
+                                    json!({
+                                        "type": "mcp_response",
+                                        "requestId": req_id,
+                                        "status": status,
+                                        "body": body,
+                                    })
+                                    .to_string()
+                                    .into(),
+                                ));
+                            });
+                        }
                         "done" => {
+                            mcp_tasks.abort_all();
                             let out_val = val.get("outcome").cloned().unwrap_or(Value::Null);
                             let outcome: AcpTurnOutcome =
                                 serde_json::from_value(out_val).map_err(|e| {
@@ -1453,6 +1661,7 @@ impl MeshManager {
                             return Ok(outcome);
                         }
                         "error" => {
+                            mcp_tasks.abort_all();
                             let err_msg = val
                                 .get("error")
                                 .and_then(Value::as_str)
@@ -1471,6 +1680,7 @@ impl MeshManager {
                     let _ = send_control_frame(&mut ws_tx, WsMessage::Pong(payload)).await;
                 }
                 WsMessage::Close(_) => {
+                    mcp_tasks.abort_all();
                     return Err(AcpError::Process("远端 Mesh ACP 连接已关闭".into()));
                 }
                 _ => {}
@@ -1535,8 +1745,8 @@ impl MeshManager {
             })
             .await
             .map_err(|e| format!("生成 Mesh 配对码失败：{e}"))?;
-        let qr = QrCode::new(created.pair_uri.as_bytes())
-            .map_err(|e| format!("生成二维码失败：{e}"))?;
+        let qr =
+            QrCode::new(created.pair_uri.as_bytes()).map_err(|e| format!("生成二维码失败：{e}"))?;
         let qr_svg = qr
             .render::<svg::Color<'_>>()
             .min_dimensions(220, 220)
@@ -1715,8 +1925,7 @@ impl MeshManager {
     pub async fn shutdown(&self) {
         let tunnels = {
             let mut guard = self.inner.lock().await;
-            let tunnels: Vec<OpenTunnelEntry> =
-                guard.tunnels.drain().map(|(_, v)| v).collect();
+            let tunnels: Vec<OpenTunnelEntry> = guard.tunnels.drain().map(|(_, v)| v).collect();
             guard.status = "disabled".to_owned();
             tunnels
         };
@@ -1730,7 +1939,13 @@ impl MeshManager {
     }
 
     /// Test / embedded helper: directly install a pre-built `MeshNode` attached to `router_slot`.
-    pub async fn attach_started_node(&self, node: MeshNode, hub_url: String, account_id: String, account_handle: String) {
+    pub async fn attach_started_node(
+        &self,
+        node: MeshNode,
+        hub_url: String,
+        account_id: String,
+        account_handle: String,
+    ) {
         node.set_workbench_handler(Some(in_process_axum_handler(self.router_slot.clone())));
         let relay_url = node.relay_url().to_string();
         {
@@ -1754,9 +1969,7 @@ impl MeshManager {
 ///
 /// Traffic never touches local TCP `127.0.0.1:8000`, so `is_true_local_request` cleanly rejects
 /// any remote attempt to spoof loopback privileges.
-pub fn in_process_axum_handler(
-    router_slot: Arc<RwLock<Option<Router>>>,
-) -> WorkbenchStreamHandler {
+pub fn in_process_axum_handler(router_slot: Arc<RwLock<Option<Router>>>) -> WorkbenchStreamHandler {
     Arc::new(move |peer_auth, mut send, recv| {
         let router_slot = router_slot.clone();
         Box::pin(async move {
@@ -1979,7 +2192,10 @@ mod tests {
             "http://[::ffff:169.254.169.254]/latest",
         ] {
             let srv = AcpMcpServer::http("mcp", url, None);
-            assert!(!is_remote_reachable_mcp_server(&srv), "expected reject: {url}");
+            assert!(
+                !is_remote_reachable_mcp_server(&srv),
+                "expected reject: {url}"
+            );
         }
     }
 
@@ -1994,7 +2210,10 @@ mod tests {
             "not a url",
         ] {
             let srv = AcpMcpServer::http("mcp", url, None);
-            assert!(!is_remote_reachable_mcp_server(&srv), "expected reject: {url}");
+            assert!(
+                !is_remote_reachable_mcp_server(&srv),
+                "expected reject: {url}"
+            );
         }
     }
 
@@ -2008,7 +2227,10 @@ mod tests {
             "http://[fd00::1]:8000/api/mcp",
         ] {
             let srv = AcpMcpServer::http("mcp", url, Some("tok".into()));
-            assert!(is_remote_reachable_mcp_server(&srv), "expected allow: {url}");
+            assert!(
+                is_remote_reachable_mcp_server(&srv),
+                "expected allow: {url}"
+            );
         }
     }
 
@@ -2035,7 +2257,10 @@ mod tests {
             "http://[::ffff:0.0.0.0]:16990",
             "http://[::ffff:169.254.169.254]:16990",
         ] {
-            assert!(validate_mesh_hub_url(url).is_err(), "expected reject: {url}");
+            assert!(
+                validate_mesh_hub_url(url).is_err(),
+                "expected reject: {url}"
+            );
         }
     }
 
@@ -2050,7 +2275,10 @@ mod tests {
             "http://hub.example.com#frag",
             "http://hub.example.com/\n/",
         ] {
-            assert!(validate_mesh_hub_url(url).is_err(), "expected reject: {url:?}");
+            assert!(
+                validate_mesh_hub_url(url).is_err(),
+                "expected reject: {url:?}"
+            );
         }
         let long = format!("http://{}.example.com", "a".repeat(600));
         assert!(validate_mesh_hub_url(&long).is_err());
@@ -2063,7 +2291,10 @@ mod tests {
         )
         .await;
         let resp = reqwest::Client::new().get(&base).send().await.unwrap();
-        assert_eq!(read_bounded_response_text(resp, 1024).await.unwrap(), "hello");
+        assert_eq!(
+            read_bounded_response_text(resp, 1024).await.unwrap(),
+            "hello"
+        );
     }
 
     #[tokio::test]
@@ -2074,7 +2305,10 @@ mod tests {
         .await;
         let resp = reqwest::Client::new().get(&base).send().await.unwrap();
         let err = read_bounded_response_text(resp, 16).await.unwrap_err();
-        assert!(err.contains("过大") || err.contains("上限"), "unexpected: {err}");
+        assert!(
+            err.contains("过大") || err.contains("上限"),
+            "unexpected: {err}"
+        );
     }
 
     #[tokio::test]
@@ -2093,8 +2327,7 @@ mod tests {
     async fn mesh_http_client_does_not_follow_redirects() {
         let (manager, _dir) = test_manager();
         let followed = spawn_stub_http(
-            "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nfollowed"
-                .to_owned(),
+            "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nfollowed".to_owned(),
         )
         .await;
         let redirect = spawn_stub_http(format!(
@@ -2124,7 +2357,10 @@ mod tests {
             .connect_anonymous(Some("http://169.254.169.254".to_owned()), None, None)
             .await
             .unwrap_err();
-        assert!(err.contains("受限") || err.contains("Hub"), "unexpected: {err}");
+        assert!(
+            err.contains("受限") || err.contains("Hub"),
+            "unexpected: {err}"
+        );
         let guard = manager.inner.lock().await;
         assert_eq!(guard.persisted.session_token.as_deref(), Some("tok"));
         assert!(!guard.persisted.anonymous);
@@ -2168,7 +2404,9 @@ mod tests {
         {
             let mut cache = manager.peer_cache.write().unwrap();
             cache.nodes.push(node_summary("node-a", Some("/ws")));
-            cache.workspaces.insert("node-a".to_owned(), "/ws".to_owned());
+            cache
+                .workspaces
+                .insert("node-a".to_owned(), "/ws".to_owned());
             cache.acp_agents.insert(
                 "node-a".to_owned(),
                 vec![AcpAgentInfo {
@@ -2195,7 +2433,9 @@ mod tests {
         let (manager, _dir) = test_manager();
         {
             let mut cache = manager.peer_cache.write().unwrap();
-            cache.workspaces.insert("ghost".to_owned(), "/old".to_owned());
+            cache
+                .workspaces
+                .insert("ghost".to_owned(), "/old".to_owned());
             cache.acp_agents.insert("ghost".to_owned(), Vec::new());
             cache
                 .workspaces
@@ -2206,7 +2446,10 @@ mod tests {
         assert_eq!(cache.nodes.len(), 1);
         assert!(!cache.workspaces.contains_key("ghost"));
         assert!(!cache.acp_agents.contains_key("ghost"));
-        assert_eq!(cache.workspaces.get("node-a").map(String::as_str), Some("/stale"));
+        assert_eq!(
+            cache.workspaces.get("node-a").map(String::as_str),
+            Some("/stale")
+        );
     }
 
     #[tokio::test]
@@ -2245,7 +2488,10 @@ mod tests {
         let (manager, _dir) = test_manager();
         let _slot = manager.node.read().await;
         let view = tokio::time::timeout(Duration::from_secs(2), manager.status_view()).await;
-        assert!(view.is_ok(), "status_view must not wait on the Mesh node lock");
+        assert!(
+            view.is_ok(),
+            "status_view must not wait on the Mesh node lock"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -2271,6 +2517,22 @@ mod tests {
             tokio_tungstenite::connect_async(&url),
         )
         .await;
-        assert!(res.is_err(), "stalled WS upgrade must hit the connect timeout");
+        assert!(
+            res.is_err(),
+            "stalled WS upgrade must hit the connect timeout"
+        );
+    }
+
+    #[test]
+    fn ephemeral_home_and_loopback_hub_guards_classify_correctly() {
+        assert!(is_ephemeral_home(Path::new("/tmp/ast70-home")));
+        assert!(is_ephemeral_home(Path::new("/a/b/e2e/.fixture/home")));
+        assert!(!is_ephemeral_home(Path::new("/home/maxen/.astmora")));
+
+        assert!(is_loopback_hub_url("http://127.0.0.1:16990"));
+        assert!(is_loopback_hub_url("http://localhost:16990"));
+        assert!(is_loopback_hub_url("http://[::1]:16990"));
+        assert!(!is_loopback_hub_url("http://144.225.124.184:16990"));
+        assert!(!is_loopback_hub_url(""));
     }
 }

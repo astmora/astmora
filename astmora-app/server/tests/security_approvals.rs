@@ -28,12 +28,12 @@ use astmora_server::{
         HUB_AGENT_ID, MAIN_SESSION_ID,
     },
     http::{router, AppState},
-    issues::WorkIssueStore,
     llm::{
         AcpRuntime, ApiLlmClient, CompletionRequest, CompletionResponse, EventSink, LlmClient,
         LlmError, LlmHub, LlmStore, ToolCall,
     },
     memory::MemoryStore,
+    projects::ProjectStore,
     runtime::{CompactPolicy, Runtime, SecurityPolicy, TurnRequest},
 };
 
@@ -97,24 +97,24 @@ async fn security_policy_and_interactive_approval_http_endpoints_roundtrip() {
     let tasks = HubTaskStore::from_shared(paths.clone(), shared.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared.clone()).unwrap();
-    let issues = WorkIssueStore::from_shared(shared).unwrap();
+    let projects = ProjectStore::from_shared(shared, None).unwrap();
 
     let cap_root: PathBuf = tmp.path().join("caps");
-    std::fs::create_dir_all(cap_root.join("packs/coding")).unwrap();
+    std::fs::create_dir_all(cap_root.join("plugins/coding")).unwrap();
     std::fs::create_dir_all(cap_root.join("blueprints")).unwrap();
     std::fs::write(
-        cap_root.join("packs/coding/SOP.yaml"),
+        cap_root.join("plugins/coding/PLUGIN.yaml"),
         "schema_version: 2\nid: coding\nname: Coding\nversion: \"1.0.0\"\nrequired_tools: [read, write, edit, apply_patch, bash]\n",
     )
     .unwrap();
     std::fs::write(
-        cap_root.join("packs/coding/SOP.md"),
+        cap_root.join("plugins/coding/SKILL.md"),
         "Coding fixture for security approval tests.\n",
     )
     .unwrap();
     std::fs::write(
         cap_root.join("blueprints/software-lead.yaml"),
-        "id: software-lead\nname: 软件项目负责人\nversion: \"1.0.0\"\npermission_mode: workspace_write\ncapability_packs: [coding]\ntrigger: event_only\n",
+        "id: software-lead\nname: 软件项目负责人\nversion: \"1.0.0\"\npermission_mode: workspace_write\nplugins: [coding]\ntrigger: event_only\n",
     )
     .unwrap();
     let caps = CapabilityRegistry::new(&cap_root);
@@ -154,7 +154,7 @@ async fn security_policy_and_interactive_approval_http_endpoints_roundtrip() {
         workspace_root: ws.clone(),
         bus,
         devices,
-        issues,
+        projects,
         config: astmora_server::config::ConfigStore::in_memory().unwrap(),
     });
 
@@ -343,7 +343,7 @@ async fn plugin_review_http_endpoints_support_downgrade_allowed_decisions_and_ti
     let tasks = HubTaskStore::from_shared(paths.clone(), shared.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared.clone()).unwrap();
-    let issues = WorkIssueStore::from_shared(shared).unwrap();
+    let projects = ProjectStore::from_shared(shared, None).unwrap();
 
     let cap_root = tmp.path().join("caps");
     let plugin_dir = cap_root.join("plugins/http-guard");
@@ -367,7 +367,11 @@ hooks:
 "#,
     )
     .unwrap();
-    std::fs::write(plugin_dir.join("SKILL.md"), "---\nname: http-guard\n---\nGuard.\n").unwrap();
+    std::fs::write(
+        plugin_dir.join("SKILL.md"),
+        "---\nname: http-guard\n---\nGuard.\n",
+    )
+    .unwrap();
     std::fs::write(
         plugin_dir.join("scripts/before.py"),
         r#"#!/usr/bin/env python3
@@ -428,7 +432,7 @@ print(json.dumps({
         workspace_root: ws,
         bus,
         devices,
-        issues,
+        projects,
         config: astmora_server::config::ConfigStore::in_memory().unwrap(),
     });
 
@@ -483,7 +487,9 @@ print(json.dumps({
                 .method("POST")
                 .uri(format!("/api/security/approvals/{approval_id}/resolve"))
                 .header("content-type", "application/json")
-                .body(Body::from(json!({ "decision": "allow_project" }).to_string()))
+                .body(Body::from(
+                    json!({ "decision": "allow_project" }).to_string(),
+                ))
                 .unwrap(),
         )
         .await
@@ -594,20 +600,20 @@ async fn focus_aware_decision_routing_over_websocket_and_notice_auto_clear() {
     let tasks = HubTaskStore::from_shared(paths.clone(), shared.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared.clone()).unwrap();
-    let issues = WorkIssueStore::from_shared(shared).unwrap();
+    let projects = ProjectStore::from_shared(shared, None).unwrap();
 
     let cap_root = tmp.path().join("caps");
-    std::fs::create_dir_all(cap_root.join("packs/coding")).unwrap();
+    std::fs::create_dir_all(cap_root.join("plugins/coding")).unwrap();
     std::fs::create_dir_all(cap_root.join("blueprints")).unwrap();
     std::fs::write(
-        cap_root.join("packs/coding/SOP.yaml"),
+        cap_root.join("plugins/coding/PLUGIN.yaml"),
         "schema_version: 2\nid: coding\nname: Coding\nversion: \"1.0.0\"\nrequired_tools: [read, write, bash]\n",
     )
     .unwrap();
-    std::fs::write(cap_root.join("packs/coding/SOP.md"), "Coding pack.\n").unwrap();
+    std::fs::write(cap_root.join("plugins/coding/SKILL.md"), "Coding plugin.\n").unwrap();
     std::fs::write(
         cap_root.join("blueprints/software-lead.yaml"),
-        "id: software-lead\nname: 测试负责\nversion: \"1.0.0\"\npermission_mode: workspace_write\ncapability_packs: [coding]\ntrigger: event_only\n",
+        "id: software-lead\nname: 测试负责\nversion: \"1.0.0\"\npermission_mode: workspace_write\nplugins: [coding]\ntrigger: event_only\n",
     )
     .unwrap();
 
@@ -644,7 +650,7 @@ async fn focus_aware_decision_routing_over_websocket_and_notice_auto_clear() {
         workspace_root: ws_root,
         bus: bus.clone(),
         devices,
-        issues,
+        projects,
         config: astmora_server::config::ConfigStore::in_memory().unwrap(),
     });
 
@@ -715,6 +721,7 @@ async fn focus_aware_decision_routing_over_websocket_and_notice_auto_clear() {
                     }],
                     allow_custom: false,
                     delivery: astmora_server::bus::ChoiceDelivery::Auto,
+                    skip_hub_gatekeeper: false,
                 },
                 Duration::from_secs(10),
             )
@@ -811,11 +818,17 @@ async fn focus_aware_decision_routing_over_websocket_and_notice_auto_clear() {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(saw_unread_approval_notice, "expected L3 approval service notice");
+    assert!(
+        saw_unread_approval_notice,
+        "expected L3 approval service notice"
+    );
 
     let approval_id = desk_appr["event"]["approval_id"].as_str().unwrap();
     assert!(runtime
-        .resolve_approval_checked(approval_id, astmora_server::runtime::ApprovalDecision::AllowOnce)
+        .resolve_approval_checked(
+            approval_id,
+            astmora_server::runtime::ApprovalDecision::AllowOnce
+        )
         .unwrap());
 
     next_ws_json(&mut desk_ws, |v| {
@@ -835,7 +848,10 @@ async fn focus_aware_decision_routing_over_websocket_and_notice_auto_clear() {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(cleared, "expected L3 approval notice to auto-clear on resolution");
+    assert!(
+        cleared,
+        "expected L3 approval notice to auto-clear on resolution"
+    );
 
     let _ = tokio::time::timeout(Duration::from_secs(5), turn_handle)
         .await

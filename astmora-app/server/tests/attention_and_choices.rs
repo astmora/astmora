@@ -26,12 +26,12 @@ use astmora_server::{
         HUB_AGENT_ID, MAIN_SESSION_ID,
     },
     http::{router, AppState},
-    issues::WorkIssueStore,
     llm::{
         AcpRuntime, ApiLlmClient, CompletionRequest, CompletionResponse, EventSink, LlmClient,
         LlmError, LlmHub, LlmStore, MessageRole, ToolCall,
     },
     memory::MemoryStore,
+    projects::ProjectStore,
     runtime::{CompactPolicy, Runtime, TurnRequest},
 };
 
@@ -128,7 +128,10 @@ impl LlmClient for FailingLlm {
         _events: Option<EventSink>,
         _cancel: Option<&mut watch::Receiver<bool>>,
     ) -> Result<CompletionResponse, LlmError> {
-        Err(LlmError::UpstreamHttp(503, "upstream 503 overloaded".into()))
+        Err(LlmError::UpstreamHttp(
+            503,
+            "upstream 503 overloaded".into(),
+        ))
     }
 }
 
@@ -214,7 +217,7 @@ fn build_test_harness(
         workspace_root: dir.path().to_path_buf(),
         bus: bus.clone(),
         devices: DeviceHub::in_memory().unwrap(),
-        issues: WorkIssueStore::in_memory().unwrap(),
+        projects: ProjectStore::in_memory().unwrap(),
         config: astmora_server::config::ConfigStore::in_memory().unwrap(),
     });
     (dir, runtime, bus, app)
@@ -352,7 +355,9 @@ async fn ask_choice_tool_provider_end_to_end_answer_and_notice_lifecycle() {
         .oneshot(
             Request::post(format!("/api/choices/{choice_id}/answer"))
                 .header("content-type", "application/json")
-                .body(Body::from(json!({ "selected_ids": ["sqlite"] }).to_string()))
+                .body(Body::from(
+                    json!({ "selected_ids": ["sqlite"] }).to_string(),
+                ))
                 .unwrap(),
         )
         .await

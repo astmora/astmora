@@ -37,6 +37,7 @@ const RESERVED_PLUGIN_IDS: &[&str] = &[
     "local",
     "moralink-device",
     "moralink-ops",
+    "wecom-aibot",
 ];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -60,7 +61,9 @@ fn validate_plugin_id(id: &str) -> Result<String, String> {
         .next()
         .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
     if !valid_chars || !starts_alnum {
-        return Err("插件 ID 仅允许小写字母、数字、连字符和下划线，且须以字母或数字开头".to_owned());
+        return Err(
+            "插件 ID 仅允许小写字母、数字、连字符和下划线，且须以字母或数字开头".to_owned(),
+        );
     }
     if RESERVED_PLUGIN_IDS.contains(&trimmed.as_str()) {
         return Err(format!("插件 ID `{trimmed}` 为内置保留标识"));
@@ -115,8 +118,7 @@ fn normalize_http_url(raw: &str) -> Result<String, String> {
     if trimmed.is_empty() || has_forbidden_url_bytes(trimmed) {
         return Err("外部插件服务地址为空或含非法控制字符/空白".to_owned());
     }
-    let url = reqwest::Url::parse(trimmed)
-        .map_err(|e| format!("外部插件服务地址无法解析: {e}"))?;
+    let url = reqwest::Url::parse(trimmed).map_err(|e| format!("外部插件服务地址无法解析: {e}"))?;
     if url.scheme() != "http" && url.scheme() != "https" {
         return Err("外部插件服务地址必须使用 http:// 或 https:// 协议".to_owned());
     }
@@ -132,8 +134,7 @@ fn normalize_http_url(raw: &str) -> Result<String, String> {
 
 fn parse_normalized_url(raw: &str) -> Result<reqwest::Url, String> {
     let normalized = normalize_http_url(raw)?;
-    reqwest::Url::parse(&normalized)
-        .map_err(|e| format!("外部插件服务地址无法解析: {e}"))
+    reqwest::Url::parse(&normalized).map_err(|e| format!("外部插件服务地址无法解析: {e}"))
 }
 
 fn same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
@@ -142,13 +143,18 @@ fn same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
         && a.port_or_known_default() == b.port_or_known_default()
 }
 
-fn resolve_same_origin_endpoint(base_url: &str, path_or_url: &str) -> Result<Option<String>, String> {
+fn resolve_same_origin_endpoint(
+    base_url: &str,
+    path_or_url: &str,
+) -> Result<Option<String>, String> {
     let trimmed = path_or_url.trim();
     if trimmed.is_empty() {
         return Ok(None);
     }
     if trimmed.contains('#') || has_forbidden_url_bytes(trimmed) {
-        return Err(format!("插件端点地址 `{trimmed}` 含非法控制字符、空白或片段"));
+        return Err(format!(
+            "插件端点地址 `{trimmed}` 含非法控制字符、空白或片段"
+        ));
     }
     let base = parse_normalized_url(base_url)?;
     if trimmed.starts_with("//") {
@@ -194,8 +200,7 @@ fn validate_homepage_url(raw: &str) -> Result<String, String> {
     if trimmed.is_empty() || has_forbidden_url_bytes(trimmed) {
         return Err("插件主页地址为空或含非法控制字符/空白".to_owned());
     }
-    let url = reqwest::Url::parse(trimmed)
-        .map_err(|e| format!("插件主页地址无法解析: {e}"))?;
+    let url = reqwest::Url::parse(trimmed).map_err(|e| format!("插件主页地址无法解析: {e}"))?;
     if url.scheme() != "http" && url.scheme() != "https" {
         return Err("插件主页地址必须使用 http:// 或 https:// 协议".to_owned());
     }
@@ -247,7 +252,13 @@ fn external_mcp_id(plugin_id: &str) -> String {
 fn external_token_env_key(plugin_id: &str) -> String {
     let upper: String = plugin_id
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
         .collect();
     format!("ASTMORA_PLUGIN_{upper}_TOKEN")
 }
@@ -342,10 +353,7 @@ impl ExternalPluginManager {
             base_url: Some(stored.base_url.clone()),
             allowed_hosts: None,
             tags: Some(vec!["plugin".to_owned(), stored.id.clone()]),
-            description: Some(format!(
-                "Astmora 外部热插拔插件 `{}` 访问令牌",
-                stored.id
-            )),
+            description: Some(format!("Astmora 外部热插拔插件 `{}` 访问令牌", stored.id)),
             scope: Some(CredentialScope::Global),
             public_fields: Some(public_fields),
             secrets: Some(secrets),
@@ -370,7 +378,12 @@ impl ExternalPluginManager {
             return Ok(());
         };
         let mcp_id = external_mcp_id(&stored.id);
-        let env_keys = if stored.manifest.auth_type.as_deref().is_some_and(|a| !a.eq_ignore_ascii_case("none")) {
+        let env_keys = if stored
+            .manifest
+            .auth_type
+            .as_deref()
+            .is_some_and(|a| !a.eq_ignore_ascii_case("none"))
+        {
             vec![external_token_env_key(&stored.id)]
         } else {
             Vec::new()
@@ -378,17 +391,24 @@ impl ExternalPluginManager {
         let spec = McpServerSpec {
             id: mcp_id,
             transport: McpTransport::Http,
-            description: format!("[Plugin: {}] {}", stored.manifest.name, stored.manifest.description),
+            description: format!(
+                "[Plugin: {}] {}",
+                stored.manifest.name, stored.manifest.description
+            ),
             command: None,
             args: Vec::new(),
             url: Some(mcp_url),
             env_keys,
-            pack_id: None,
+            plugin_id: Some(stored.id.clone()),
             enabled: stored.enabled,
             updated_at: Utc::now(),
         };
-        connect_mcp_server(self.runtime.agents().paths(), self.runtime.capabilities(), spec)
-            .map_err(|e| e.to_string())?;
+        connect_mcp_server(
+            self.runtime.agents().paths(),
+            self.runtime.capabilities(),
+            spec,
+        )
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -414,7 +434,10 @@ impl ExternalPluginManager {
         }
     }
 
-    pub async fn fetch_manifest(&self, raw_base_url: &str) -> Result<(String, ExternalServiceManifest), String> {
+    pub async fn fetch_manifest(
+        &self,
+        raw_base_url: &str,
+    ) -> Result<(String, ExternalServiceManifest), String> {
         let base_url = normalize_http_url(raw_base_url)?;
         let manifest_url = if base_url.ends_with(".json") {
             base_url.clone()
@@ -434,12 +457,8 @@ impl ExternalPluginManager {
                 resp.status().as_u16()
             ));
         }
-        let bytes = read_bounded_body(
-            resp,
-            MAX_MANIFEST_BYTES,
-            "插件清单体积超过 64 KB 安全上限",
-        )
-        .await?;
+        let bytes =
+            read_bounded_body(resp, MAX_MANIFEST_BYTES, "插件清单体积超过 64 KB 安全上限").await?;
         let mut parsed: ExternalServiceManifest = serde_json::from_slice(&bytes)
             .map_err(|e| format!("解析 /.well-known/astmora-plugin.json 失败: {e}"))?;
         if parsed.schema_version != PLUGIN_PROTOCOL_SCHEMA_VERSION {
@@ -453,14 +472,10 @@ impl ExternalPluginManager {
             parsed.name = parsed.id.clone();
         }
         if parsed.name.trim().chars().count() > MAX_PLUGIN_NAME_CHARS {
-            return Err(format!(
-                "插件名称超过 {MAX_PLUGIN_NAME_CHARS} 字符安全上限"
-            ));
+            return Err(format!("插件名称超过 {MAX_PLUGIN_NAME_CHARS} 字符安全上限"));
         }
         if parsed.description.trim().chars().count() > MAX_PLUGIN_DESC_CHARS {
-            return Err(format!(
-                "插件描述超过 {MAX_PLUGIN_DESC_CHARS} 字符安全上限"
-            ));
+            return Err(format!("插件描述超过 {MAX_PLUGIN_DESC_CHARS} 字符安全上限"));
         }
         if let Some(hint) = parsed.prompt_hint.as_deref() {
             if hint.chars().count() > MAX_PROMPT_HINT_CHARS {
@@ -588,7 +603,12 @@ impl ExternalPluginManager {
         }
 
         let needs_auth = !matches!(
-            stored.manifest.auth_type.as_deref().map(str::to_ascii_lowercase).as_deref(),
+            stored
+                .manifest
+                .auth_type
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
             Some("none")
         );
         let mut config_schema = vec![PluginConfigField {
@@ -637,7 +657,6 @@ impl ExternalPluginManager {
             removable: true,
             config_schema,
             origin: "external".to_owned(),
-            sops: Vec::new(),
             tools: Vec::new(),
             scripts: Vec::new(),
             has_skill_doc: false,
@@ -869,16 +888,14 @@ impl RuntimeHook for ExternalPluginsPromptHook {
                     .chars()
                     .take(MAX_PROMPT_HINT_CHARS)
                     .collect();
-                (!hint.is_empty()).then(|| format!("- **{} (`{}`)**: {}", p.manifest.name, p.id, hint))
+                (!hint.is_empty())
+                    .then(|| format!("- **{} (`{}`)**: {}", p.manifest.name, p.id, hint))
             })
             .collect();
         if hints.is_empty() {
             return None;
         }
-        Some(format!(
-            "## 已启用外部插件指引\n{}",
-            hints.join("\n")
-        ))
+        Some(format!("## 已启用外部插件指引\n{}", hints.join("\n")))
     }
 }
 
@@ -1034,10 +1051,7 @@ mod tests {
     #[test]
     fn resolve_same_origin_endpoint_allows_relative_and_same_origin_absolute() {
         let base = "http://127.0.0.1:9000/sub";
-        assert_eq!(
-            resolve_same_origin_endpoint(base, "  ").unwrap(),
-            None
-        );
+        assert_eq!(resolve_same_origin_endpoint(base, "  ").unwrap(), None);
         assert_eq!(
             resolve_same_origin_endpoint(base, "/health").unwrap(),
             Some("http://127.0.0.1:9000/sub/health".to_owned())
@@ -1109,7 +1123,11 @@ mod tests {
         let mgr = test_manager(&tmp);
         let err = mgr.fetch_manifest(&base_url).await.unwrap_err();
         assert!(err.contains("HTTP 302"), "unexpected error: {err}");
-        assert_eq!(hits.load(Ordering::SeqCst), 0, "redirect target must not be requested");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "redirect target must not be requested"
+        );
         handle.abort();
         steal_handle.abort();
     }
@@ -1119,9 +1137,8 @@ mod tests {
         let router = Router::new().route(
             "/.well-known/astmora-plugin.json",
             get(|| async {
-                let chunks: Vec<Result<Vec<u8>, std::io::Error>> = (0..10)
-                    .map(|_| Ok(vec![b'a'; 16 * 1024]))
-                    .collect();
+                let chunks: Vec<Result<Vec<u8>, std::io::Error>> =
+                    (0..10).map(|_| Ok(vec![b'a'; 16 * 1024])).collect();
                 Body::from_stream(stream::iter(chunks))
             }),
         );
@@ -1214,8 +1231,16 @@ mod tests {
         let rec = mgr.record_for(&record).await;
         assert!(!rec.status.connected);
         assert!(rec.status.error.as_deref().unwrap_or("").contains("302"));
-        assert_eq!(leak_hits.load(Ordering::SeqCst), 0, "redirect target must never be contacted");
-        assert_eq!(auth_seen.load(Ordering::SeqCst), 0, "bearer token must never leak");
+        assert_eq!(
+            leak_hits.load(Ordering::SeqCst),
+            0,
+            "redirect target must never be contacted"
+        );
+        assert_eq!(
+            auth_seen.load(Ordering::SeqCst),
+            0,
+            "bearer token must never leak"
+        );
         handle.abort();
         steal_handle.abort();
     }
@@ -1244,7 +1269,11 @@ mod tests {
         let rec = mgr.record_for(&record).await;
         assert!(!rec.status.connected);
         assert!(rec.status.error.is_some());
-        assert_eq!(hits.load(Ordering::SeqCst), 0, "no HTTP request may be issued");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "no HTTP request may be issued"
+        );
         handle.abort();
     }
 
@@ -1253,9 +1282,8 @@ mod tests {
         let router = Router::new().route(
             "/health",
             get(|| async {
-                let chunks: Vec<Result<Vec<u8>, std::io::Error>> = (0..8)
-                    .map(|_| Ok(vec![b'x'; 4 * 1024]))
-                    .collect();
+                let chunks: Vec<Result<Vec<u8>, std::io::Error>> =
+                    (0..8).map(|_| Ok(vec![b'x'; 4 * 1024])).collect();
                 Body::from_stream(stream::iter(chunks))
             }),
         );
@@ -1273,9 +1301,7 @@ mod tests {
     async fn record_for_sanitizes_and_truncates_health_summary() {
         let router = Router::new().route(
             "/health",
-            get(|| async {
-                Json(json!({ "summary": format!("ok\u{0007}{}", "y".repeat(400)) }))
-            }),
+            get(|| async { Json(json!({ "summary": format!("ok\u{0007}{}", "y".repeat(400)) })) }),
         );
         let (base_url, handle) = spawn(router).await;
         let tmp = tempdir().unwrap();
@@ -1323,7 +1349,10 @@ mod tests {
         req.values
             .insert("base_url".to_owned(), json!("http://127.0.0.1:9/other"));
         let err = mgr.update_config("demo-plugin", req).await.unwrap_err();
-        assert!(err.contains("必须同时提供新的访问令牌"), "unexpected error: {err}");
+        assert!(
+            err.contains("必须同时提供新的访问令牌"),
+            "unexpected error: {err}"
+        );
         assert_eq!(mgr.load_stored()[0].base_url, origin_a);
         handle_a.abort();
     }
@@ -1334,7 +1363,10 @@ mod tests {
         let mgr = test_manager(&tmp);
         for bad in ["x", "bad id", "-abc", "system"] {
             assert!(mgr.remove(bad).is_err(), "remove must reject {bad:?}");
-            assert!(mgr.refresh(bad).await.is_err(), "refresh must reject {bad:?}");
+            assert!(
+                mgr.refresh(bad).await.is_err(),
+                "refresh must reject {bad:?}"
+            );
             let req = UpdatePluginConfigRequest {
                 enabled: None,
                 values: BTreeMap::new(),

@@ -123,8 +123,8 @@ impl FileMetaStore {
             .map_err(|e| format!("create file_uploads dir: {e}"))?;
 
         let db_path = data_dir.join("file_workbench.db");
-        let conn = Connection::open(&db_path)
-            .map_err(|e| format!("open {}: {e}", db_path.display()))?;
+        let conn =
+            Connection::open(&db_path).map_err(|e| format!("open {}: {e}", db_path.display()))?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
@@ -454,7 +454,10 @@ impl FileMetaStore {
     pub fn get_active_lock(&self, path: &str) -> Result<Option<FileLockRecord>, String> {
         let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock().expect("file_workbench sqlite poisoned");
-        let _ = conn.execute("DELETE FROM file_locks WHERE expires_at <= ?1", params![now]);
+        let _ = conn.execute(
+            "DELETE FROM file_locks WHERE expires_at <= ?1",
+            params![now],
+        );
         conn.query_row(
             "SELECT path, owner, reason, locked_at, expires_at FROM file_locks WHERE path = ?1",
             params![path],
@@ -482,7 +485,10 @@ impl FileMetaStore {
         }
         let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock().expect("file_workbench sqlite poisoned");
-        let _ = conn.execute("DELETE FROM file_locks WHERE expires_at <= ?1", params![now]);
+        let _ = conn.execute(
+            "DELETE FROM file_locks WHERE expires_at <= ?1",
+            params![now],
+        );
         let mut stmt = conn
             .prepare(
                 "SELECT path, owner, reason, locked_at, expires_at FROM file_locks WHERE path = ?1",
@@ -516,7 +522,11 @@ impl FileMetaStore {
         ttl_secs: Option<i64>,
     ) -> Result<FileLockRecord, String> {
         let owner_clean = owner.trim();
-        let owner_val = if owner_clean.is_empty() { "user" } else { owner_clean };
+        let owner_val = if owner_clean.is_empty() {
+            "user"
+        } else {
+            owner_clean
+        };
         if let Some(existing) = self.get_active_lock(path)? {
             if existing.owner != owner_val {
                 return Err(format!("file_locked:{}", existing.owner));
@@ -562,7 +572,11 @@ impl FileMetaStore {
         Ok(n > 0)
     }
 
-    pub fn check_lock_conflict(&self, path: &str, actor: &str) -> Result<Option<FileLockRecord>, String> {
+    pub fn check_lock_conflict(
+        &self,
+        path: &str,
+        actor: &str,
+    ) -> Result<Option<FileLockRecord>, String> {
         let Some(lock) = self.get_active_lock(path)? else {
             return Ok(None);
         };
@@ -758,9 +772,7 @@ impl FileMetaStore {
     pub fn list_trash_records(&self) -> Result<HashMap<String, TrashRecord>, String> {
         let conn = self.conn.lock().expect("file_workbench sqlite poisoned");
         let mut stmt = conn
-            .prepare(
-                "SELECT trash_name, original_path, kind, size, trashed_at FROM trash_records",
-            )
+            .prepare("SELECT trash_name, original_path, kind, size, trashed_at FROM trash_records")
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |r| {
@@ -972,7 +984,10 @@ impl FileMetaStore {
         })
     }
 
-    pub fn get_upload_session(&self, upload_id: &str) -> Result<Option<UploadSessionRecord>, String> {
+    pub fn get_upload_session(
+        &self,
+        upload_id: &str,
+    ) -> Result<Option<UploadSessionRecord>, String> {
         let conn = self.conn.lock().expect("file_workbench sqlite poisoned");
         conn.query_row(
             "SELECT upload_id, target_dir, filename, total_size, chunk_size, total_chunks,
@@ -999,7 +1014,11 @@ impl FileMetaStore {
         .map_err(|e| e.to_string())
     }
 
-    pub fn mark_upload_chunk(&self, upload_id: &str, chunk_idx: usize) -> Result<Vec<usize>, String> {
+    pub fn mark_upload_chunk(
+        &self,
+        upload_id: &str,
+        chunk_idx: usize,
+    ) -> Result<Vec<usize>, String> {
         let conn = self.conn.lock().expect("file_workbench sqlite poisoned");
         let existing: String = conn
             .query_row(

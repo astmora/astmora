@@ -114,7 +114,13 @@ impl SelfUpdateConfig {
         let download_token = non_empty_config_or_env(config, "ASTMORA_RELEASES_DOWNLOAD_TOKEN");
         let slots_dir = non_empty_config_or_env(config, "ASTMORA_APP_SLOTS_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| user_home_dir().join(".local").join("lib").join("astmora").join("app"));
+            .unwrap_or_else(|| {
+                user_home_dir()
+                    .join(".local")
+                    .join("lib")
+                    .join("astmora")
+                    .join("app")
+            });
         let bin_name = non_empty_config_or_env(config, "ASTMORA_APP_BIN_NAME")
             .unwrap_or_else(|| "astmora".to_owned());
         let restart_cmd = non_empty_config_or_env(config, "ASTMORA_APP_RESTART_CMD");
@@ -308,7 +314,8 @@ fn atomic_swap_symlink(link_path: &Path, target: &Path) -> Result<(), String> {
     let parent = link_path
         .parent()
         .ok_or_else(|| "symlink path has no parent directory".to_owned())?;
-    fs::create_dir_all(parent).map_err(|e| format!("create slots dir {}: {e}", parent.display()))?;
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("create slots dir {}: {e}", parent.display()))?;
     let tmp_name = format!(
         ".{}.swap-{}",
         link_path
@@ -405,8 +412,7 @@ fn set_executable_mode(path: &Path) -> Result<(), String> {
             .map_err(|e| format!("stat {}: {e}", path.display()))?
             .permissions();
         perms.set_mode(0o755);
-        fs::set_permissions(path, perms)
-            .map_err(|e| format!("chmod {}: {e}", path.display()))?;
+        fs::set_permissions(path, perms).map_err(|e| format!("chmod {}: {e}", path.display()))?;
     }
     #[cfg(not(unix))]
     let _ = path;
@@ -913,8 +919,7 @@ pub fn spawn_auto_updater(
     config: ConfigStore,
     app_db_path: PathBuf,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    let interval_secs =
-        config_u64(&config, "ASTMORA_AUTO_UPDATE_INTERVAL_SECS").filter(|&s| s > 0);
+    let interval_secs = config_u64(&config, "ASTMORA_AUTO_UPDATE_INTERVAL_SECS").filter(|&s| s > 0);
     let enabled = config_bool(&config, "ASTMORA_AUTO_UPDATE_ENABLED").unwrap_or(false);
     if !enabled && interval_secs.is_none() {
         return None;
@@ -930,8 +935,7 @@ pub fn spawn_auto_updater(
 
             let cfg = SelfUpdateConfig::resolve(&config);
             let auto_apply = config_bool(&config, "ASTMORA_AUTO_UPDATE_APPLY").unwrap_or(false);
-            let auto_restart =
-                config_bool(&config, "ASTMORA_AUTO_UPDATE_RESTART").unwrap_or(false);
+            let auto_restart = config_bool(&config, "ASTMORA_AUTO_UPDATE_RESTART").unwrap_or(false);
 
             match auto_update_tick(&cfg, &app_db_path, auto_apply, auto_restart).await {
                 Ok(AutoUpdateTickOutcome::UpToDate { .. }) => {
@@ -1033,12 +1037,7 @@ mod tests {
                 .expect("bind mock http");
             let addr = listener.local_addr().expect("mock http addr");
             let routes: std::sync::Arc<std::collections::HashMap<String, MockResp>> =
-                std::sync::Arc::new(
-                    routes
-                        .into_iter()
-                        .map(|(p, r)| (p.to_owned(), r))
-                        .collect(),
-                );
+                std::sync::Arc::new(routes.into_iter().map(|(p, r)| (p.to_owned(), r)).collect());
             let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let seen_bg = seen.clone();
             tokio::spawn(async move {
@@ -1247,8 +1246,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn apply_update_rejects_oversized_artifact_and_invalid_bin_name_without_leaving_temp_file()
-    {
+    async fn apply_update_rejects_oversized_artifact_and_invalid_bin_name_without_leaving_temp_file(
+    ) {
         let artifact = vec![b'x'; 4096];
         let sha = sha_of(&artifact);
         let server = MockHttp::start(vec![
@@ -1266,7 +1265,10 @@ mod tests {
         let err = apply_update_with_limit(&cfg, &tmp.path().join("missing.db"), false, true, 1024)
             .await
             .expect_err("oversized artifact must be rejected");
-        assert!(err.contains("exceeded maximum size limit"), "unexpected: {err}");
+        assert!(
+            err.contains("exceeded maximum size limit"),
+            "unexpected: {err}"
+        );
         assert!(
             find_temp_files(&slots_dir).is_empty(),
             "temp artifact leaked after oversize rejection"

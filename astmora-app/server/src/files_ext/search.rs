@@ -1,9 +1,4 @@
-use std::{
-    fs::File,
-    io::Read,
-    path::Path,
-    time::UNIX_EPOCH,
-};
+use std::{fs::File, io::Read, path::Path, time::UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -72,19 +67,18 @@ pub fn file_category(name: &str, is_dir: bool) -> &'static str {
         .map(|(_, e)| e)
         .unwrap_or(lower.as_str());
     match ext {
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "ico" | "avif" | "heic" | "psd" => {
-            "image"
-        }
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "ico" | "avif" | "heic"
+        | "psd" => "image",
         "mp4" | "webm" | "mov" | "mkv" | "avi" | "m4v" | "flv" => "video",
         "mp3" | "wav" | "ogg" | "flac" | "m4a" | "aac" | "opus" | "wma" => "audio",
         "zip" | "tar" | "gz" | "tgz" | "bz2" | "7z" | "rar" | "xz" | "apk" | "ipa" => "archive",
         "excalidraw" | "drawio" | "smm" | "mind" | "xmind" | "vsdu" => "diagram",
-        "md" | "mdx" | "txt" | "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx"
-        | "csv" | "tsv" | "epub" | "rst" | "adoc" | "rtf" => "doc",
-        "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "go" | "java" | "c"
-        | "h" | "cpp" | "hpp" | "cs" | "php" | "rb" | "swift" | "kt" | "vue" | "svelte"
-        | "sql" | "sh" | "bash" | "zsh" | "html" | "htm" | "css" | "scss" | "json"
-        | "yaml" | "yml" | "toml" | "xml" | "ini" | "conf" | "env" => "code",
+        "md" | "mdx" | "txt" | "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "csv"
+        | "tsv" | "epub" | "rst" | "adoc" | "rtf" => "doc",
+        "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "go" | "java" | "c" | "h"
+        | "cpp" | "hpp" | "cs" | "php" | "rb" | "swift" | "kt" | "vue" | "svelte" | "sql"
+        | "sh" | "bash" | "zsh" | "html" | "htm" | "css" | "scss" | "json" | "yaml" | "yml"
+        | "toml" | "xml" | "ini" | "conf" | "env" => "code",
         _ => "other",
     }
 }
@@ -137,7 +131,9 @@ fn scan_content_matches(abs_path: &Path, needle_lower: &str) -> Vec<ContentMatch
     };
     let mut out = Vec::new();
     for (idx, line) in text.lines().enumerate() {
-        if line.to_ascii_lowercase().contains(needle_lower) || line.to_lowercase().contains(needle_lower) {
+        if line.to_ascii_lowercase().contains(needle_lower)
+            || line.to_lowercase().contains(needle_lower)
+        {
             let trimmed = line.trim();
             let snippet: String = trimmed.chars().take(180).collect();
             out.push(ContentMatchSnippet {
@@ -169,8 +165,16 @@ pub fn search_workspace(
     let mut queue = Vec::new();
     queue.push((start_dir.to_path_buf(), start_rel.to_owned()));
 
-    let mut candidates: Vec<(String, String, bool, &'static str, u64, String, String, std::path::PathBuf)> =
-        Vec::new();
+    let mut candidates: Vec<(
+        String,
+        String,
+        bool,
+        &'static str,
+        u64,
+        String,
+        String,
+        std::path::PathBuf,
+    )> = Vec::new();
 
     while let Some((dir, rel_dir)) = queue.pop() {
         let Ok(rd) = std::fs::read_dir(&dir) else {
@@ -230,7 +234,16 @@ pub fn search_workspace(
                 .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339())
                 .unwrap_or_default();
             let revision = format_revision(&meta);
-            candidates.push((name, rel_path, is_dir, cat, size, modified_at, revision, abs));
+            candidates.push((
+                name,
+                rel_path,
+                is_dir,
+                cat,
+                size,
+                modified_at,
+                revision,
+                abs,
+            ));
         }
         if visited > MAX_WALK_ENTRIES {
             break;
@@ -239,7 +252,9 @@ pub fn search_workspace(
 
     let _ = workspace_root;
     let rel_paths: Vec<String> = candidates.iter().map(|c| c.1.clone()).collect();
-    let meta_map = store.batch_metadata_for_paths(&rel_paths).unwrap_or_default();
+    let meta_map = store
+        .batch_metadata_for_paths(&rel_paths)
+        .unwrap_or_default();
 
     let mut hits = Vec::new();
     for (name, rel_path, is_dir, cat, size, modified_at, revision, abs) in candidates {
@@ -274,7 +289,9 @@ pub fn search_workspace(
                 score = 60;
             } else if path_low.contains(&needle) {
                 score = 45;
-            } else if tags.iter().any(|t| t.to_lowercase().contains(&needle)) || note_low.contains(&needle) {
+            } else if tags.iter().any(|t| t.to_lowercase().contains(&needle))
+                || note_low.contains(&needle)
+            {
                 score = 40;
             } else if fuzzy_subseq_match(&name_low, &needle) {
                 score = 25;

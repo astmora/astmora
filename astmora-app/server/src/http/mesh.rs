@@ -1,22 +1,34 @@
 use astmora_mesh::PairInviteMode;
-use std::{net::IpAddr, time::Duration};
 use axum::{
+    body::Bytes,
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Extension, Path, Query, Request, State,
+        DefaultBodyLimit, Extension, Path, Query, Request, State,
     },
-    http::StatusCode,
-    response::Response,
-    Json,
+    http::{header::AUTHORIZATION, HeaderMap, Method, StatusCode},
+    response::{IntoResponse, Response},
+    routing::any,
+    Json, Router,
 };
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, watch};
+use std::{
+    collections::HashMap,
+    net::IpAddr,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    net::TcpListener,
+    sync::{mpsc, oneshot, watch},
+};
+use uuid::Uuid;
 
 use crate::{
-    llm::{AcpEvent, AcpTurnRequest},
-    mesh::{is_authorized_mesh_rpc_peer, is_true_local_request, MeshManager},
+    llm::{AcpEvent, AcpMcpServer, AcpTurnRequest},
+    mesh::{is_authorized_mesh_rpc_peer, is_true_local_request, MeshManager, MeshPeerContext},
     runtime::{
         patch::{commit_apply_patch, prepare_apply_patch},
         tools::{
@@ -32,6 +44,8 @@ const ACP_WS_START_TIMEOUT: Duration = Duration::from_secs(15);
 const ACP_WS_CANCEL_GRACE: Duration = Duration::from_secs(5);
 const ACP_WS_MAX_PRE_START_FRAMES: usize = 16;
 const MAX_ACP_PROMPT_BYTES: usize = 512 * 1024;
+const MESH_MCP_TUNNEL_TIMEOUT: Duration = Duration::from_secs(330);
+const MESH_MCP_TUNNEL_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 const HUB_URL_METADATA_HOSTS: [&str; 2] = ["metadata.google.internal", "metadata.goog"];
 
@@ -117,8 +131,8 @@ pub fn validate_hub_url(raw: &str) -> Result<String, ApiError> {
     {
         return Err(bad_request("hub_url 含有控制字符或空白"));
     }
-    let url = reqwest::Url::parse(trimmed)
-        .map_err(|e| bad_request(format!("hub_url 无法解析: {e}")))?;
+    let url =
+        reqwest::Url::parse(trimmed).map_err(|e| bad_request(format!("hub_url 无法解析: {e}")))?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err(bad_request("hub_url 仅支持 http/https 协议"));
     }
@@ -163,7 +177,9 @@ fn validate_mesh_id(raw: &str, field: &str, max_len: usize) -> Result<String, Ap
         return Err(bad_request(format!("{field} 不能为空")));
     }
     if trimmed.chars().count() > max_len {
-        return Err(bad_request(format!("{field} 长度不能超过 {max_len} 个字符")));
+        return Err(bad_request(format!(
+            "{field} 长度不能超过 {max_len} 个字符"
+        )));
     }
     if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(bad_request(format!("{field} 含有控制字符或空白")));
@@ -290,7 +306,9 @@ pub async fn hub_connect(
         )
         .await
         .map_err(|msg| ApiError::new(StatusCode::BAD_GATEWAY, msg))?;
-    Ok(Json(serde_json::to_value(view).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(view).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 pub async fn hub_register(
@@ -315,7 +333,9 @@ pub async fn hub_register(
         .hub_auth(true, hub_url, handle, password, device_name)
         .await
         .map_err(|msg| ApiError::new(StatusCode::BAD_GATEWAY, msg))?;
-    Ok(Json(serde_json::to_value(view).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(view).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 pub async fn hub_login(
@@ -340,7 +360,9 @@ pub async fn hub_login(
         .hub_auth(false, hub_url, handle, password, device_name)
         .await
         .map_err(|msg| ApiError::new(StatusCode::UNAUTHORIZED, msg))?;
-    Ok(Json(serde_json::to_value(view).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(view).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 pub async fn hub_logout(
@@ -357,7 +379,9 @@ pub async fn hub_logout(
         .hub_logout()
         .await
         .map_err(|msg| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, msg))?;
-    Ok(Json(serde_json::to_value(view).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(view).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 pub async fn list_mesh_nodes(
@@ -393,7 +417,9 @@ pub async fn ping_mesh_node(
         .ping_node(&node_id)
         .await
         .map_err(|msg| ApiError::new(StatusCode::BAD_GATEWAY, msg))?;
-    Ok(Json(serde_json::to_value(report).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(report).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 pub async fn create_mesh_pair_invite(
@@ -420,10 +446,13 @@ pub async fn create_mesh_pair_invite(
         .create_pair_invite(scopes, ttl_secs, mode)
         .await
         .map_err(|msg| ApiError::new(StatusCode::BAD_GATEWAY, msg))?;
-    Ok(Json(serde_json::to_value(invite).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(invite).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 pub async fn redeem_mesh_pair_invite(
+    State(state): State<AppState>,
     Extension(mesh): Extension<MeshManager>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
@@ -443,7 +472,16 @@ pub async fn redeem_mesh_pair_invite(
         .redeem_pair_invite(&code_or_uri)
         .await
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?;
-    Ok(Json(serde_json::to_value(grant).unwrap_or_else(|_| json!({}))))
+    crate::compute_share::handle_redeemed_share_claim(
+        &state.config,
+        &mesh,
+        &code_or_uri,
+        &grant.owner_node_id,
+    )
+    .await;
+    Ok(Json(
+        serde_json::to_value(grant).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 pub async fn list_mesh_grants(
@@ -501,7 +539,9 @@ pub async fn open_mesh_tunnel(
         .open_tunnel(&node_id)
         .await
         .map_err(|msg| ApiError::new(StatusCode::BAD_GATEWAY, msg))?;
-    Ok(Json(serde_json::to_value(tunnel).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(tunnel).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 pub async fn close_mesh_tunnel(
@@ -517,7 +557,9 @@ pub async fn close_mesh_tunnel(
     }
     let node_id = validate_mesh_id(&node_id, "node_id", 128)?;
     let closed = mesh.close_tunnel(&node_id).await;
-    Ok(Json(json!({ "ok": true, "closed": closed, "node_id": node_id })))
+    Ok(Json(
+        json!({ "ok": true, "closed": closed, "node_id": node_id }),
+    ))
 }
 
 // ============================================================================
@@ -631,21 +673,46 @@ pub async fn rpc_exec_tool(
     })))
 }
 
+fn authorize_acp_peer(extensions: &axum::http::Extensions) -> Result<MeshPeerContext, ApiError> {
+    crate::mesh::is_authorized_compute_share_peer(extensions).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许已授权的 Astmora Mesh 节点使用远端 ACP",
+        )
+    })
+}
+
+fn ensure_opened_acp(
+    state: &AppState,
+    peer: &MeshPeerContext,
+    agent_id: &str,
+) -> Result<(), ApiError> {
+    if crate::compute_share::is_compute_only(peer)
+        && !crate::compute_share::acp_is_open_for_peer(&state.config, peer, agent_id)
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "该 ACP 引擎没有开放或该分享已停用",
+        ));
+    }
+    Ok(())
+}
+
 pub async fn rpc_list_acp_agents(
     State(state): State<AppState>,
     Query(query): Query<MeshRpcRefreshQuery>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    if is_authorized_mesh_rpc_peer(req.extensions()).is_none() {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "仅允许已授权的 Astmora Mesh 节点查询远端 ACP 列表",
-        ));
-    }
+    let peer = authorize_acp_peer(req.extensions())?;
     if query.refresh {
         state.llm.acp().refresh_catalog();
     }
-    let agents = state.llm.acp().list_agents();
+    let mut agents = state.llm.acp().list_agents();
+    if crate::compute_share::is_compute_only(&peer) {
+        agents.retain(|agent| {
+            crate::compute_share::acp_is_open_for_peer(&state.config, &peer, &agent.id)
+        });
+    }
     Ok(Json(json!({ "agents": agents })))
 }
 
@@ -655,23 +722,21 @@ pub async fn rpc_probe_acp_agent(
     Query(query): Query<MeshRpcRefreshQuery>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    if is_authorized_mesh_rpc_peer(req.extensions()).is_none() {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "仅允许已授权的 Astmora Mesh 节点探测远端 ACP",
-        ));
-    }
+    let peer = authorize_acp_peer(req.extensions())?;
     if query.refresh {
         state.llm.acp().clear_probe_cooldown();
     }
     let id = validate_mesh_id(&id, "agent_id", 128)?;
+    ensure_opened_acp(&state, &peer, &id)?;
     match state
         .llm
         .acp()
         .probe_agent(&id, &state.workspace_root)
         .await
     {
-        Some(info) => Ok(Json(serde_json::to_value(info).unwrap_or_else(|_| json!({})))),
+        Some(info) => Ok(Json(
+            serde_json::to_value(info).unwrap_or_else(|_| json!({})),
+        )),
         None => Err(ApiError::new(
             StatusCode::NOT_FOUND,
             format!("acp agent '{id}' not found"),
@@ -683,12 +748,7 @@ pub async fn rpc_close_acp_window(
     State(state): State<AppState>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    if is_authorized_mesh_rpc_peer(req.extensions()).is_none() {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "仅允许已授权的 Astmora Mesh 节点关闭远端 ACP 窗口",
-        ));
-    }
+    let peer = authorize_acp_peer(req.extensions())?;
     let bytes = axum::body::to_bytes(req.into_body(), 16 * 1024)
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid body: {e}")))?;
@@ -696,11 +756,8 @@ pub async fn rpc_close_acp_window(
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid json: {e}")))?;
     let agent_id = validate_mesh_id(&body.agent_id, "agent_id", 128)?;
     let window_id = validate_mesh_id(&body.window_id, "window_id", 128)?;
-    state
-        .llm
-        .acp()
-        .close_window(&agent_id, &window_id)
-        .await;
+    ensure_opened_acp(&state, &peer, &agent_id)?;
+    state.llm.acp().close_window(&agent_id, &window_id).await;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -709,13 +766,14 @@ pub async fn rpc_acp_turn_ws(
     ws: WebSocketUpgrade,
     req: Request,
 ) -> Result<Response, ApiError> {
-    if is_authorized_mesh_rpc_peer(req.extensions()).is_none() {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "仅允许已授权的 Astmora Mesh 节点执行远端 ACP 回合",
-        ));
-    }
-    Ok(ws.on_upgrade(move |socket| handle_mesh_acp_turn_socket(state, socket)))
+    let peer = authorize_acp_peer(req.extensions())?;
+    Ok(ws.on_upgrade(move |socket| handle_mesh_acp_turn_socket(state, socket, peer)))
+}
+
+fn acp_remote_scratch_dir() -> PathBuf {
+    let dir = std::env::temp_dir().join("astmora-acp-scratch");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
 }
 
 pub fn validate_acp_start_request(
@@ -738,12 +796,14 @@ pub fn validate_acp_start_request(
         return Err("prompt 不能为空".to_owned());
     }
     if req.prompt.len() > MAX_ACP_PROMPT_BYTES {
-        return Err(format!(
-            "prompt 长度不能超过 {MAX_ACP_PROMPT_BYTES} 字节"
-        ));
+        return Err(format!("prompt 长度不能超过 {MAX_ACP_PROMPT_BYTES} 字节"));
     }
 
-    if req.cwd.as_os_str().is_empty() {
+    if req.remote_hands_only {
+        // Brain/Hands split & compute-share isolation: never expose host `workspace_root`
+        // or probe caller-supplied host paths on the compute machine.
+        req.cwd = acp_remote_scratch_dir();
+    } else if req.cwd.as_os_str().is_empty() {
         req.cwd = workspace_root.to_path_buf();
     } else {
         let cwd_str = req
@@ -761,7 +821,10 @@ pub fn validate_acp_start_request(
 }
 
 enum AcpHandshake {
-    Start(AcpTurnRequest),
+    Start {
+        req: AcpTurnRequest,
+        mcp_tunnel: bool,
+    },
     Error(String),
     Closed,
 }
@@ -774,7 +837,8 @@ async fn read_acp_start_request(
     ws_rx: &mut futures::stream::SplitStream<WebSocket>,
     start_timeout: Duration,
     workspace_root: &std::path::Path,
-) -> Option<AcpTurnRequest> {
+    force_remote_hands: bool,
+) -> Option<(AcpTurnRequest, bool)> {
     let mut pre_start_frames = 0usize;
     let handshake = async {
         loop {
@@ -790,6 +854,10 @@ async fn read_acp_start_request(
                         }
                         continue;
                     }
+                    let mcp_tunnel = val
+                        .get("mcp_tunnel")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
                     let decoded = val
                         .get("request")
                         .cloned()
@@ -798,13 +866,16 @@ async fn read_acp_start_request(
                             serde_json::from_value::<AcpTurnRequest>(v).map_err(|e| e.to_string())
                         });
                     return match decoded {
-                        Ok(req) => match validate_acp_start_request(req, workspace_root) {
-                            Ok(req) => AcpHandshake::Start(req),
-                            Err(err) => AcpHandshake::Error(err),
-                        },
-                        Err(err) => {
-                            AcpHandshake::Error(format!("invalid AcpTurnRequest: {err}"))
+                        Ok(mut req) => {
+                            if force_remote_hands {
+                                req.remote_hands_only = true;
+                            }
+                            match validate_acp_start_request(req, workspace_root) {
+                                Ok(req) => AcpHandshake::Start { req, mcp_tunnel },
+                                Err(err) => AcpHandshake::Error(err),
+                            }
                         }
+                        Err(err) => AcpHandshake::Error(format!("invalid AcpTurnRequest: {err}")),
                     };
                 }
                 Some(Ok(Message::Ping(p))) => {
@@ -822,7 +893,7 @@ async fn read_acp_start_request(
     };
 
     match outcome {
-        AcpHandshake::Start(req) => Some(req),
+        AcpHandshake::Start { req, mcp_tunnel } => Some((req, mcp_tunnel)),
         AcpHandshake::Error(err) => {
             let _ = ws_tx
                 .send(Message::Text(
@@ -839,10 +910,168 @@ async fn read_acp_start_request(
     }
 }
 
-async fn handle_mesh_acp_turn_socket(state: AppState, socket: WebSocket) {
+type PendingMcpMap = Arc<Mutex<HashMap<String, oneshot::Sender<(u16, Option<Value>)>>>>;
+
+#[derive(Clone)]
+struct MeshMcpProxyState {
+    ws_out_tx: mpsc::UnboundedSender<Message>,
+    pending: PendingMcpMap,
+    expected_token: Arc<String>,
+}
+
+async fn spawn_mesh_mcp_tunnel_proxy(
+    ws_out_tx: mpsc::UnboundedSender<Message>,
+    pending: PendingMcpMap,
+) -> Result<(AcpMcpServer, tokio::task::JoinHandle<()>), String> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("bind mesh MCP tunnel proxy: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("mesh MCP tunnel proxy addr: {e}"))?
+        .port();
+    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let proxy_state = MeshMcpProxyState {
+        ws_out_tx,
+        pending,
+        expected_token: Arc::new(token.clone()),
+    };
+
+    let app = Router::new()
+        .route("/api/mcp", any(handle_mesh_mcp_proxy_http))
+        .layer(DefaultBodyLimit::max(MESH_MCP_TUNNEL_MAX_BODY_BYTES))
+        .with_state(proxy_state);
+
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let server = AcpMcpServer::http(
+        "astmora-core",
+        format!("http://127.0.0.1:{port}/api/mcp"),
+        Some(token),
+    );
+    Ok((server, handle))
+}
+
+async fn handle_mesh_mcp_proxy_http(
+    State(proxy): State<MeshMcpProxyState>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let provided_token = headers
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|val| {
+            val.strip_prefix("Bearer ")
+                .or_else(|| val.strip_prefix("bearer "))
+        })
+        .map(str::trim);
+
+    if provided_token != Some(proxy.expected_token.as_str()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32001, "message": "unauthorized MCP tunnel token" }
+            })),
+        )
+            .into_response();
+    }
+    if method == Method::GET {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    if method == Method::DELETE {
+        return StatusCode::OK.into_response();
+    }
+    if method != Method::POST {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    if body.len() > MESH_MCP_TUNNEL_MAX_BODY_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({ "error": "payload too large" })),
+        )
+            .into_response();
+    }
+
+    let payload: Value = match serde_json::from_slice(&body) {
+        Ok(val) => val,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": "invalid JSON" }
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    let request_id = format!("mesh-mcp-{}", Uuid::new_v4().simple());
+    let (done_tx, done_rx) = oneshot::channel();
+    proxy
+        .pending
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(request_id.clone(), done_tx);
+
+    let frame = json!({
+        "type": "mcp_request",
+        "requestId": request_id,
+        "payload": payload,
+    })
+    .to_string();
+    if proxy.ws_out_tx.send(Message::Text(frame.into())).is_err() {
+        proxy
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&request_id);
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "mesh ACP tunnel closed" })),
+        )
+            .into_response();
+    }
+
+    match tokio::time::timeout(MESH_MCP_TUNNEL_TIMEOUT, done_rx).await {
+        Ok(Ok((status, resp_body))) => {
+            let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            match resp_body {
+                Some(val) => (code, Json(val)).into_response(),
+                None => code.into_response(),
+            }
+        }
+        Ok(Err(_)) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "mesh ACP tunnel closed" })),
+        )
+            .into_response(),
+        Err(_) => {
+            proxy
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&request_id);
+            (
+                StatusCode::GATEWAY_TIMEOUT,
+                Json(json!({ "error": "mesh MCP tunnel timed out" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn handle_mesh_acp_turn_socket(state: AppState, socket: WebSocket, peer: MeshPeerContext) {
     handle_mesh_acp_turn_socket_with_timeouts(
         state,
         socket,
+        peer,
         ACP_WS_START_TIMEOUT,
         ACP_WS_CANCEL_GRACE,
     )
@@ -852,29 +1081,88 @@ async fn handle_mesh_acp_turn_socket(state: AppState, socket: WebSocket) {
 async fn handle_mesh_acp_turn_socket_with_timeouts(
     state: AppState,
     socket: WebSocket,
+    peer: MeshPeerContext,
     start_timeout: Duration,
     cancel_grace: Duration,
 ) {
     let (mut ws_tx, mut ws_rx) = socket.split();
+    let force_remote_hands = crate::compute_share::is_compute_only(&peer);
 
-    let Some(start_req) =
-        read_acp_start_request(&mut ws_tx, &mut ws_rx, start_timeout, &state.workspace_root).await
+    let Some((mut start_req, mcp_tunnel)) = read_acp_start_request(
+        &mut ws_tx,
+        &mut ws_rx,
+        start_timeout,
+        &state.workspace_root,
+        force_remote_hands,
+    )
+    .await
     else {
         return;
     };
+    if force_remote_hands
+        && !crate::compute_share::acp_is_open_for_peer(&state.config, &peer, &start_req.acp_agent)
+    {
+        let _ = ws_tx
+            .send(Message::Text(
+                json!({ "type": "error", "error": "该 ACP 引擎没有开放或该分享已停用" })
+                    .to_string()
+                    .into(),
+            ))
+            .await;
+        let _ = ws_tx.close().await;
+        return;
+    }
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AcpEvent>();
+    let (ws_out_tx, mut ws_out_rx) = mpsc::unbounded_channel::<Message>();
     let (cancel_tx, mut cancel_rx) = watch::channel(false);
+    let pending_mcp: PendingMcpMap = Arc::new(Mutex::new(HashMap::new()));
+
+    let mut mcp_proxy_handle: Option<tokio::task::JoinHandle<()>> = None;
+    if mcp_tunnel && !start_req.mcp_servers.iter().any(|s| s.name == "astmora-core") {
+        match spawn_mesh_mcp_tunnel_proxy(ws_out_tx.clone(), pending_mcp.clone()).await {
+            Ok((server, handle)) => {
+                start_req.mcp_servers.insert(0, server);
+                mcp_proxy_handle = Some(handle);
+            }
+            Err(err) => {
+                tracing::warn!(%err, "failed starting per-turn mesh MCP tunnel proxy");
+            }
+        }
+    }
 
     let cancel_tx_for_rx = cancel_tx.clone();
+    let pending_for_rx = pending_mcp.clone();
     let cancel_task = tokio::spawn(async move {
         while let Some(Ok(msg)) = ws_rx.next().await {
             match msg {
                 Message::Text(text) => {
                     if let Ok(val) = serde_json::from_str::<Value>(&text) {
-                        if val.get("type").and_then(Value::as_str) == Some("cancel") {
-                            let _ = cancel_tx_for_rx.send(true);
-                            break;
+                        match val.get("type").and_then(Value::as_str) {
+                            Some("cancel") => {
+                                let _ = cancel_tx_for_rx.send(true);
+                                break;
+                            }
+                            Some("mcp_response") => {
+                                if let Some(req_id) =
+                                    val.get("requestId").and_then(Value::as_str)
+                                {
+                                    let status = val
+                                        .get("status")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(502)
+                                        as u16;
+                                    let body = val.get("body").filter(|v| !v.is_null()).cloned();
+                                    let tx = pending_for_rx
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .remove(req_id);
+                                    if let Some(tx) = tx {
+                                        let _ = tx.send((status, body));
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -885,6 +1173,10 @@ async fn handle_mesh_acp_turn_socket_with_timeouts(
                 _ => {}
             }
         }
+        pending_for_rx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         let _ = cancel_tx_for_rx.send(true);
     });
 
@@ -895,17 +1187,38 @@ async fn handle_mesh_acp_turn_socket_with_timeouts(
     });
 
     let mut peer_disconnected = false;
-    while let Some(ev) = ev_rx.recv().await {
-        let frame = json!({ "type": "event", "event": ev }).to_string();
-        if ws_tx.send(Message::Text(frame.into())).await.is_err() {
-            // The peer is gone: cancel the ACP turn immediately instead of leaving an orphan
-            // turn running behind a half-open socket.
-            let _ = cancel_tx.send(true);
-            peer_disconnected = true;
-            break;
+    loop {
+        tokio::select! {
+            ev = ev_rx.recv() => {
+                match ev {
+                    Some(ev) => {
+                        let frame = json!({ "type": "event", "event": ev }).to_string();
+                        if ws_tx.send(Message::Text(frame.into())).await.is_err() {
+                            let _ = cancel_tx.send(true);
+                            peer_disconnected = true;
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+            Some(msg) = ws_out_rx.recv() => {
+                if ws_tx.send(msg).await.is_err() {
+                    let _ = cancel_tx.send(true);
+                    peer_disconnected = true;
+                    break;
+                }
+            }
         }
     }
     drop(ev_rx);
+    if let Some(handle) = mcp_proxy_handle.take() {
+        handle.abort();
+    }
+    pending_mcp
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 
     if peer_disconnected {
         if tokio::time::timeout(cancel_grace, &mut run_handle)
@@ -954,14 +1267,15 @@ async fn handle_mesh_acp_turn_socket_with_timeouts(
 mod tests {
     use std::path::PathBuf;
 
-    use axum::{routing::get, Router};
+    use axum::routing::get;
     use tokio::net::TcpListener;
     use tokio_tungstenite::{connect_async, tungstenite::Message as WsMsg};
 
     use super::*;
 
-    type WsClient =
-        tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+    type WsClient = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
 
     trait ResultExt<T> {
         fn unwrap_ok(self) -> T;
@@ -999,8 +1313,14 @@ mod tests {
                 async move {
                     ws.on_upgrade(move |socket| async move {
                         let (mut tx, mut rx) = socket.split();
-                        let _ =
-                            read_acp_start_request(&mut tx, &mut rx, start_timeout, &root).await;
+                        let _ = read_acp_start_request(
+                            &mut tx,
+                            &mut rx,
+                            start_timeout,
+                            &root,
+                            false,
+                        )
+                        .await;
                     })
                 }
             }),
@@ -1175,12 +1495,7 @@ mod tests {
         assert!(validate_auth_fields("handle", "", None).is_err());
         assert!(validate_auth_fields("handle", "pw\u{0}", None).is_err());
         assert!(validate_auth_fields("handle", &"p".repeat(513), None).is_err());
-        assert!(validate_auth_fields(
-            "handle",
-            "pw",
-            Some("dev\u{7f}ice".to_owned())
-        )
-        .is_err());
+        assert!(validate_auth_fields("handle", "pw", Some("dev\u{7f}ice".to_owned())).is_err());
         let (handle, password, device) =
             validate_auth_fields(" handle ", "pw", Some(" My PC ".to_owned())).unwrap_ok();
         assert_eq!(handle, "handle");
@@ -1223,11 +1538,9 @@ mod tests {
             &root
         )
         .is_err());
-        assert!(validate_acp_start_request(
-            acp_req("/tmp\u{0}/evil", "claude", "hi"),
-            &root
-        )
-        .is_err());
+        assert!(
+            validate_acp_start_request(acp_req("/tmp\u{0}/evil", "claude", "hi"), &root).is_err()
+        );
     }
 
     #[test]
@@ -1291,10 +1604,224 @@ mod tests {
                 "prompt": "hello",
             }
         });
-        ws.send(WsMsg::Text(frame.to_string().into())).await.unwrap();
+        ws.send(WsMsg::Text(frame.to_string().into()))
+            .await
+            .unwrap();
         let err = next_error_frame(&mut ws).await;
         assert!(err.contains("cwd"), "unexpected error: {err}");
         expect_closed(&mut ws).await;
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn remote_hands_only_and_compute_only_force_isolated_scratch_cwd() {
+        let root = tempfile::tempdir().unwrap();
+        let host_dir = tempfile::tempdir().unwrap();
+
+        // `remote_hands_only = true` must NEVER fall back to `workspace_root` or accept a host dir.
+        let mut req_empty = acp_req("", "claude", "hi");
+        req_empty.remote_hands_only = true;
+        let validated_empty = validate_acp_start_request(req_empty, root.path()).unwrap();
+        assert_eq!(validated_empty.cwd, acp_remote_scratch_dir());
+        assert_ne!(validated_empty.cwd, root.path());
+
+        let mut req_host = acp_req(host_dir.path().to_str().unwrap(), "claude", "hi");
+        req_host.remote_hands_only = true;
+        let validated_host = validate_acp_start_request(req_host, root.path()).unwrap();
+        assert_eq!(validated_host.cwd, acp_remote_scratch_dir());
+        assert_ne!(validated_host.cwd, host_dir.path());
+
+        // Compute-only peer handshake MUST override `remote_hands_only: false` and host `cwd`.
+        let captured = Arc::new(Mutex::new(None::<(AcpTurnRequest, bool)>));
+        let captured_ref = captured.clone();
+        let ws_root = root.path().to_path_buf();
+        let app = Router::new().route(
+            "/ws",
+            get(move |ws: WebSocketUpgrade| {
+                let ws_root = ws_root.clone();
+                let captured_ref = captured_ref.clone();
+                async move {
+                    ws.on_upgrade(move |socket| async move {
+                        let (mut tx, mut rx) = socket.split();
+                        let res = read_acp_start_request(
+                            &mut tx,
+                            &mut rx,
+                            Duration::from_secs(5),
+                            &ws_root,
+                            true,
+                        )
+                        .await;
+                        *captured_ref.lock().unwrap() = res;
+                        let _ = tx.close().await;
+                    })
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (mut ws, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
+        ws.send(WsMsg::Text(
+            json!({
+                "type": "start",
+                "mcp_tunnel": true,
+                "request": {
+                    "agent_id": "agent",
+                    "window_id": "window",
+                    "acp_agent": "claude",
+                    "cwd": host_dir.path().to_str().unwrap(),
+                    "prompt": "hello",
+                    "remote_hands_only": false,
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        expect_closed(&mut ws).await;
+        server.abort();
+
+        let (req, mcp_tunnel) = captured.lock().unwrap().clone().expect("start captured");
+        assert!(req.remote_hands_only);
+        assert!(mcp_tunnel);
+        assert_eq!(req.cwd, acp_remote_scratch_dir());
+    }
+
+    #[tokio::test]
+    async fn mesh_mcp_tunnel_proxy_enforces_auth_and_roundtrips_jsonrpc() {
+        let (ws_out_tx, mut ws_out_rx) = mpsc::unbounded_channel::<Message>();
+        let pending: PendingMcpMap = Arc::new(Mutex::new(HashMap::new()));
+        let (server, proxy_handle) =
+            spawn_mesh_mcp_tunnel_proxy(ws_out_tx, pending.clone())
+                .await
+                .unwrap();
+        let (url, token) = server.http_endpoint().unwrap();
+        let token = token.unwrap().to_owned();
+
+        // Responder simulating Machine B answering `mcp_request` over the Mesh WS.
+        let pending_responder = pending.clone();
+        let responder = tokio::spawn(async move {
+            if let Some(Message::Text(text)) = ws_out_rx.recv().await {
+                let frame: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(frame["type"], "mcp_request");
+                assert_eq!(frame["payload"]["method"], "tools/list");
+                let req_id = frame["requestId"].as_str().unwrap().to_owned();
+                let tx = pending_responder.lock().unwrap().remove(&req_id).unwrap();
+                let _ = tx.send((
+                    200,
+                    Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": { "tools": [{ "name": "mcp_call" }] }
+                    })),
+                ));
+            }
+        });
+
+        let http = reqwest::Client::new();
+        // Wrong bearer token must be rejected locally with 401.
+        let unauth = http
+            .post(url)
+            .bearer_auth("wrong-token")
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Valid bearer token round-trips over the WS channel and returns Machine B's reply.
+        let ok = http
+            .post(url)
+            .bearer_auth(&token)
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), reqwest::StatusCode::OK);
+        let body: Value = ok.json().await.unwrap();
+        assert_eq!(body["result"]["tools"][0]["name"], "mcp_call");
+
+        // GET -> 405 Method Not Allowed, DELETE -> 200 OK (MCP HTTP transport lifecycle).
+        let get_res = http.get(url).bearer_auth(&token).send().await.unwrap();
+        assert_eq!(get_res.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
+        let del_res = http.delete(url).bearer_auth(&token).send().await.unwrap();
+        assert_eq!(del_res.status(), reqwest::StatusCode::OK);
+
+        responder.await.unwrap();
+        proxy_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn mesh_mcp_tunnel_proxy_supports_chunked_transfer_encoding_and_keepalive() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (ws_out_tx, mut ws_out_rx) = mpsc::unbounded_channel::<Message>();
+        let pending: PendingMcpMap = Arc::new(Mutex::new(HashMap::new()));
+        let (server, proxy_handle) =
+            spawn_mesh_mcp_tunnel_proxy(ws_out_tx, pending.clone())
+                .await
+                .unwrap();
+        let (url, token) = server.http_endpoint().unwrap();
+        let token = token.unwrap().to_owned();
+        let addr = url
+            .strip_prefix("http://")
+            .unwrap()
+            .strip_suffix("/api/mcp")
+            .unwrap()
+            .to_owned();
+
+        let pending_responder = pending.clone();
+        let responder = tokio::spawn(async move {
+            for seq in 1..=2 {
+                if let Some(Message::Text(text)) = ws_out_rx.recv().await {
+                    let frame: Value = serde_json::from_str(&text).unwrap();
+                    let req_id = frame["requestId"].as_str().unwrap().to_owned();
+                    let tx = pending_responder.lock().unwrap().remove(&req_id).unwrap();
+                    let _ = tx.send((
+                        200,
+                        Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": frame["payload"]["id"],
+                            "result": { "seq": seq }
+                        })),
+                    ));
+                }
+            }
+        });
+
+        let mut stream = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        // Send two pipelined/keep-alive chunked POSTs on the same TCP connection.
+        let body1 = r#"{"jsonrpc":"2.0","id":11,"method":"tools/list"}"#;
+        let req1 = format!(
+            "POST /api/mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n{:x}\r\n{body1}\r\n0\r\n\r\n",
+            body1.len()
+        );
+        stream.write_all(req1.as_bytes()).await.unwrap();
+
+        let mut buf1 = vec![0u8; 4096];
+        let n1 = stream.read(&mut buf1).await.unwrap();
+        let resp1 = String::from_utf8_lossy(&buf1[..n1]);
+        assert!(resp1.contains("200 OK"), "unexpected resp1: {resp1}");
+        assert!(resp1.contains(r#""seq":1"#), "unexpected resp1: {resp1}");
+
+        let body2 = r#"{"jsonrpc":"2.0","id":12,"method":"tools/list"}"#;
+        let req2 = format!(
+            "POST /api/mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{body2}\r\n0\r\n\r\n",
+            body2.len()
+        );
+        stream.write_all(req2.as_bytes()).await.unwrap();
+
+        let mut buf2 = Vec::new();
+        stream.read_to_end(&mut buf2).await.unwrap();
+        let resp2 = String::from_utf8_lossy(&buf2);
+        assert!(resp2.contains("200 OK"), "unexpected resp2: {resp2}");
+        assert!(resp2.contains(r#""seq":2"#), "unexpected resp2: {resp2}");
+
+        responder.await.unwrap();
+        proxy_handle.abort();
     }
 }

@@ -1,3 +1,4 @@
+pub mod bookmarks;
 pub mod local;
 pub mod router;
 pub mod store;
@@ -7,6 +8,10 @@ use std::path::PathBuf;
 use axum::Router;
 use serde::{Deserialize, Serialize};
 
+pub use bookmarks::{
+    discover_local_browser_bookmarks, parse_bookmark_file_content, DiscoveredBookmark,
+    DiscoveredBookmarkSource,
+};
 pub use local::{discover_local_apps, launch_local_target, DiscoveredLocalApp};
 pub use store::AppsStore;
 
@@ -149,6 +154,44 @@ pub struct ReorderItemEntry {
     pub id: String,
     pub group_id: String,
     pub sort_order: i64,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ImportBookmarkEntry {
+    pub title: String,
+    pub url: String,
+    #[serde(default)]
+    pub folder: String,
+    #[serde(default)]
+    pub folder_path: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ImportBookmarksRequest {
+    #[serde(default)]
+    pub items: Vec<ImportBookmarkEntry>,
+    #[serde(default)]
+    pub group_mode: String,
+    #[serde(default)]
+    pub target_group_id: Option<String>,
+    #[serde(default)]
+    pub fallback_group_name: Option<String>,
+    #[serde(default)]
+    pub open_mode: Option<String>,
+    #[serde(default = "default_true")]
+    pub skip_duplicates: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ImportBookmarksResult {
+    pub imported_count: usize,
+    pub skipped_count: usize,
+    pub created_groups: Vec<AppGroup>,
+    pub state: AppsStateSnapshot,
 }
 
 #[derive(Clone)]

@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -15,8 +15,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::{
-    discover_local_apps, launch_local_target, AppsEngine, ReorderItemEntry, UpdatePrefsInput,
-    UpsertAppItemInput, UpsertGroupInput,
+    discover_local_apps, discover_local_browser_bookmarks, launch_local_target,
+    parse_bookmark_file_content, AppsEngine, ImportBookmarksRequest, ReorderItemEntry,
+    UpdatePrefsInput, UpsertAppItemInput, UpsertGroupInput,
 };
 
 #[derive(Clone)]
@@ -53,6 +54,13 @@ struct LocalLaunchBody {
     target: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct ParseBookmarkFileBody {
+    content: String,
+    #[serde(default)]
+    filename: Option<String>,
+}
+
 fn api_err(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<Value>) {
     (status, Json(json!({ "error": msg.into() })))
 }
@@ -85,6 +93,9 @@ pub fn apps_router(engine: AppsEngine) -> Router {
         .route("/favicon", get(get_favicon))
         .route("/local/discover", get(local_discover))
         .route("/local/launch", post(local_launch))
+        .route("/bookmarks/discover", get(bookmarks_discover))
+        .route("/bookmarks/parse-file", post(bookmarks_parse_file))
+        .route("/bookmarks/import", post(bookmarks_import))
         .with_state(state)
 }
 
@@ -96,7 +107,9 @@ async fn get_state(
         .store
         .snapshot()
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    Ok(Json(serde_json::to_value(snap).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(snap).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 async fn update_prefs(
@@ -230,7 +243,12 @@ async fn local_discover(req: Request) -> Result<Json<Value>, (StatusCode, Json<V
     }
     let apps = tokio::task::spawn_blocking(discover_local_apps)
         .await
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, format!("scan task failed: {e}")))?;
+        .map_err(|e| {
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("scan task failed: {e}"),
+            )
+        })?;
     Ok(Json(json!({ "apps": apps })))
 }
 
@@ -249,9 +267,90 @@ async fn local_launch(req: Request) -> Result<Json<Value>, (StatusCode, Json<Val
     let target = body.target;
     let message = tokio::task::spawn_blocking(move || launch_local_target(&target))
         .await
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, format!("launch task failed: {e}")))?
+        .map_err(|e| {
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("launch task failed: {e}"),
+            )
+        })?
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(json!({ "ok": true, "message": message })))
+}
+
+async fn bookmarks_discover(req: Request) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if !crate::mesh::is_true_local_request(req.extensions()) {
+        return Err(api_err(
+            StatusCode::FORBIDDEN,
+            "仅允许本机回环连接自动读取本机浏览器书签；远程访问请直接上传导出的 HTML/JSON 书签文件",
+        ));
+    }
+    let sources = tokio::task::spawn_blocking(discover_local_browser_bookmarks)
+        .await
+        .map_err(|e| {
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("scan bookmarks task failed: {e}"),
+            )
+        })?;
+    Ok(Json(json!({ "sources": sources })))
+}
+
+async fn bookmarks_parse_file(req: Request) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let bytes = axum::body::to_bytes(req.into_body(), 8 * 1024 * 1024)
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("读取书签文件失败: {e}")))?;
+    let body: ParseBookmarkFileBody = serde_json::from_slice(&bytes)
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("解析请求体失败: {e}")))?;
+    let content = body.content;
+    let filename = body.filename;
+    let bookmarks = tokio::task::spawn_blocking(move || parse_bookmark_file_content(&content))
+        .await
+        .map_err(|e| {
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("parse bookmarks task failed: {e}"),
+            )
+        })?
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+
+    let mut folders = Vec::new();
+    let mut seen_folders = HashSet::new();
+    for bm in &bookmarks {
+        if seen_folders.insert(bm.folder.clone()) {
+            folders.push(bm.folder.clone());
+        }
+    }
+    let bookmark_count = bookmarks.len();
+    Ok(Json(json!({
+        "ok": true,
+        "filename": filename,
+        "bookmark_count": bookmark_count,
+        "folders": folders,
+        "bookmarks": bookmarks,
+    })))
+}
+
+async fn bookmarks_import(
+    State(state): State<AppsRouterState>,
+    req: Request,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let bytes = axum::body::to_bytes(req.into_body(), 4 * 1024 * 1024)
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("读取导入数据失败: {e}")))?;
+    let body: ImportBookmarksRequest = serde_json::from_slice(&bytes)
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("导入参数格式错误: {e}")))?;
+    let result = state
+        .engine
+        .store
+        .import_bookmarks(body)
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({
+        "ok": true,
+        "imported_count": result.imported_count,
+        "skipped_count": result.skipped_count,
+        "created_groups": result.created_groups,
+        "state": result.state,
+    })))
 }
 
 fn origin_of(raw_url: &str) -> Option<String> {

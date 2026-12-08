@@ -24,7 +24,15 @@ const MAX_PROXY_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const PREVIEW_PROXY_HOP_HEADER: &str = "x-astmora-preview-proxy";
 
 #[derive(Debug, Default, Deserialize)]
+pub struct AgentBrowserQuery {
+    #[serde(default)]
+    pub agent_id: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
 pub struct OpenBrowserBody {
+    #[serde(default)]
+    pub agent_id: Option<String>,
     #[serde(default)]
     pub url: Option<String>,
     #[serde(default)]
@@ -37,6 +45,8 @@ pub struct OpenBrowserBody {
 
 #[derive(Debug, Deserialize)]
 pub struct NavigateBody {
+    #[serde(default)]
+    pub agent_id: Option<String>,
     pub action: String,
     #[serde(default)]
     pub tab_id: Option<String>,
@@ -44,6 +54,8 @@ pub struct NavigateBody {
 
 #[derive(Debug, Deserialize)]
 pub struct ResizeBody {
+    #[serde(default)]
+    pub agent_id: Option<String>,
     pub width: u32,
     pub height: u32,
     #[serde(default = "default_dpr")]
@@ -61,6 +73,8 @@ fn default_dpr() -> f64 {
 #[derive(Debug, Default, Deserialize)]
 pub struct InspectBody {
     #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
     pub x: Option<f64>,
     #[serde(default)]
     pub y: Option<f64>,
@@ -73,6 +87,8 @@ pub struct InspectBody {
 #[derive(Debug, Default, Deserialize)]
 pub struct LogsQuery {
     #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
     pub tab_id: Option<String>,
     #[serde(default)]
     pub clear: bool,
@@ -80,6 +96,8 @@ pub struct LogsQuery {
 
 #[derive(Debug, Deserialize)]
 pub struct ControlBody {
+    #[serde(default)]
+    pub agent_id: Option<String>,
     pub mode: String,
     #[serde(default)]
     pub reason: String,
@@ -87,6 +105,8 @@ pub struct ControlBody {
 
 #[derive(Debug, Deserialize)]
 pub struct BackendBody {
+    #[serde(default)]
+    pub agent_id: Option<String>,
     pub mode: String,
     #[serde(default)]
     pub cdp_url: Option<String>,
@@ -94,11 +114,22 @@ pub struct BackendBody {
 
 #[derive(Debug, Deserialize)]
 pub struct PolicyBody {
+    #[serde(default)]
+    pub agent_id: Option<String>,
     pub mode: String,
 }
 
+/// `GET /api/browser/profiles`
+pub async fn list_browser_profiles(Extension(browser): Extension<BrowserManager>) -> Json<Value> {
+    Json(browser.list_profiles())
+}
+
 /// `GET /api/browser/state`
-pub async fn get_browser_state(Extension(browser): Extension<BrowserManager>) -> Json<Value> {
+pub async fn get_browser_state(
+    Extension(browser): Extension<BrowserManager>,
+    Query(query): Query<AgentBrowserQuery>,
+) -> Json<Value> {
+    let browser = browser.for_agent(query.agent_id.as_deref());
     Json(browser.state_snapshot())
 }
 
@@ -106,18 +137,16 @@ pub async fn get_browser_state(Extension(browser): Extension<BrowserManager>) ->
 pub async fn open_browser_url(
     State(state): State<AppState>,
     Extension(browser): Extension<BrowserManager>,
+    Query(query): Query<AgentBrowserQuery>,
     Json(body): Json<OpenBrowserBody>,
 ) -> Result<Json<Value>, ApiError> {
+    let browser = browser.for_agent(query.agent_id.as_deref().or(body.agent_id.as_deref()));
     let raw_path = body
         .path
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let raw_url = body
-        .url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let raw_url = body.url.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
     let local_candidate = raw_path.or_else(|| {
         raw_url.and_then(|u| {
@@ -179,7 +208,9 @@ pub async fn open_browser_url(
 pub async fn activate_browser_tab(
     Extension(browser): Extension<BrowserManager>,
     AxumPath(id): AxumPath<String>,
+    Query(query): Query<AgentBrowserQuery>,
 ) -> Result<Json<Value>, ApiError> {
+    let browser = browser.for_agent(query.agent_id.as_deref());
     browser
         .activate_tab(&id)
         .await
@@ -191,7 +222,9 @@ pub async fn activate_browser_tab(
 pub async fn close_browser_tab(
     Extension(browser): Extension<BrowserManager>,
     AxumPath(id): AxumPath<String>,
+    Query(query): Query<AgentBrowserQuery>,
 ) -> Result<Json<Value>, ApiError> {
+    let browser = browser.for_agent(query.agent_id.as_deref());
     browser
         .close_tab(&id)
         .await
@@ -202,8 +235,10 @@ pub async fn close_browser_tab(
 /// `POST /api/browser/navigate`
 pub async fn navigate_browser(
     Extension(browser): Extension<BrowserManager>,
+    Query(query): Query<AgentBrowserQuery>,
     Json(body): Json<NavigateBody>,
 ) -> Result<Json<Value>, ApiError> {
+    let browser = browser.for_agent(query.agent_id.as_deref().or(body.agent_id.as_deref()));
     browser
         .navigate(body.action.trim(), body.tab_id.as_deref())
         .await
@@ -214,8 +249,10 @@ pub async fn navigate_browser(
 /// `POST /api/browser/resize`
 pub async fn resize_browser(
     Extension(browser): Extension<BrowserManager>,
+    Query(query): Query<AgentBrowserQuery>,
     Json(body): Json<ResizeBody>,
 ) -> Result<Json<Value>, ApiError> {
+    let browser = browser.for_agent(query.agent_id.as_deref().or(body.agent_id.as_deref()));
     validate_viewport_resize(body.width, body.height, body.dpr)?;
     let vp = browser
         .resize(
@@ -233,8 +270,10 @@ pub async fn resize_browser(
 /// `POST /api/browser/inspect`
 pub async fn inspect_browser_element(
     Extension(browser): Extension<BrowserManager>,
+    Query(query): Query<AgentBrowserQuery>,
     Json(body): Json<InspectBody>,
 ) -> Result<Json<Value>, ApiError> {
+    let browser = browser.for_agent(query.agent_id.as_deref().or(body.agent_id.as_deref()));
     let selector = body
         .selector
         .as_deref()
@@ -258,14 +297,17 @@ pub async fn get_browser_logs(
     Extension(browser): Extension<BrowserManager>,
     Query(query): Query<LogsQuery>,
 ) -> Json<Value> {
+    let browser = browser.for_agent(query.agent_id.as_deref());
     Json(browser.get_logs(query.tab_id.as_deref(), query.clear))
 }
 
 /// `POST /api/browser/control`
 pub async fn set_browser_control(
     Extension(browser): Extension<BrowserManager>,
+    Query(query): Query<AgentBrowserQuery>,
     Json(body): Json<ControlBody>,
 ) -> Result<Json<Value>, ApiError> {
+    let browser = browser.for_agent(query.agent_id.as_deref().or(body.agent_id.as_deref()));
     let (mode, owner) = match body.mode.trim().to_ascii_lowercase().as_str() {
         "human" => (ControlMode::Human, "user"),
         "agent" => (ControlMode::Agent, ""),
@@ -278,14 +320,18 @@ pub async fn set_browser_control(
         }
     };
     let control = browser.set_control_mode(mode, owner, body.reason.trim());
-    Ok(Json(json!({ "ok": true, "control": control })))
+    Ok(Json(
+        json!({ "ok": true, "agent_id": browser.agent_id(), "control": control }),
+    ))
 }
 
 /// `POST /api/browser/backend`
 pub async fn set_browser_backend(
     Extension(browser): Extension<BrowserManager>,
+    Query(query): Query<AgentBrowserQuery>,
     Json(body): Json<BackendBody>,
 ) -> Result<Json<Value>, ApiError> {
+    let browser = browser.for_agent(query.agent_id.as_deref().or(body.agent_id.as_deref()));
     let mode = match body.mode.trim().to_ascii_lowercase().as_str() {
         "managed" => BackendMode::Managed,
         "external" => BackendMode::External,
@@ -300,14 +346,18 @@ pub async fn set_browser_backend(
         .switch_backend(mode, body.cdp_url.as_deref())
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e))?;
-    Ok(Json(json!({ "ok": true, "backend": backend })))
+    Ok(Json(
+        json!({ "ok": true, "agent_id": browser.agent_id(), "backend": backend }),
+    ))
 }
 
 /// `POST /api/browser/policy`
 pub async fn set_browser_policy(
     Extension(browser): Extension<BrowserManager>,
+    Query(query): Query<AgentBrowserQuery>,
     Json(body): Json<PolicyBody>,
 ) -> Result<Json<Value>, ApiError> {
+    let browser = browser.for_agent(query.agent_id.as_deref().or(body.agent_id.as_deref()));
     let Some(mode) = PolicyMode::parse(&body.mode) else {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -315,7 +365,9 @@ pub async fn set_browser_policy(
         ));
     };
     let saved = browser.set_policy_mode(mode);
-    Ok(Json(json!({ "ok": true, "policy": { "mode": saved } })))
+    Ok(Json(
+        json!({ "ok": true, "agent_id": browser.agent_id(), "policy": { "mode": saved } }),
+    ))
 }
 
 /// `GET /api/browser/stream` (WebSocket)
@@ -324,7 +376,9 @@ pub async fn set_browser_policy(
 pub async fn browser_stream_ws(
     ws: WebSocketUpgrade,
     Extension(browser): Extension<BrowserManager>,
+    Query(query): Query<AgentBrowserQuery>,
 ) -> impl IntoResponse {
+    let browser = browser.for_agent(query.agent_id.as_deref());
     ws.on_upgrade(move |socket| handle_browser_stream(socket, browser))
 }
 
@@ -347,35 +401,35 @@ async fn handle_browser_stream(socket: WebSocket, browser: BrowserManager) {
     let vp = browser.current_viewport();
     let _ = out_tx
         .send(Message::Text(
-        json!({
-            "type": "viewport",
-            "width": vp.width,
-            "height": vp.height,
-            "dpr": vp.dpr,
-            "target": vp.target,
-        })
-        .to_string()
-        .into(),
+            json!({
+                "type": "viewport",
+                "width": vp.width,
+                "height": vp.height,
+                "dpr": vp.dpr,
+                "target": vp.target,
+            })
+            .to_string()
+            .into(),
         ))
         .await;
     let _ = out_tx
         .send(Message::Text(
-        json!({
-            "type": "control",
-            "control": browser.current_control(),
-        })
-        .to_string()
-        .into(),
+            json!({
+                "type": "control",
+                "control": browser.current_control(),
+            })
+            .to_string()
+            .into(),
         ))
         .await;
     let _ = out_tx
         .send(Message::Text(
-        json!({
-            "type": "telemetry",
-            "telemetry": browser.current_telemetry(),
-        })
-        .to_string()
-        .into(),
+            json!({
+                "type": "telemetry",
+                "telemetry": browser.current_telemetry(),
+            })
+            .to_string()
+            .into(),
         ))
         .await;
     if let Some(frame) = browser.last_frame() {
@@ -387,7 +441,9 @@ async fn handle_browser_stream(socket: WebSocket, browser: BrowserManager) {
     if let Err(err) = browser.start_screencast_on_active().await {
         let _ = out_tx
             .send(Message::Text(
-            json!({ "type": "error", "message": err }).to_string().into(),
+                json!({ "type": "error", "message": err })
+                    .to_string()
+                    .into(),
             ))
             .await;
     }
@@ -430,7 +486,9 @@ async fn handle_browser_stream(socket: WebSocket, browser: BrowserManager) {
                 }
                 Ok(StreamEvent::Resync) => {
                     if fwd_tx
-                        .send(Message::Text(json!({ "type": "resync" }).to_string().into()))
+                        .send(Message::Text(
+                            json!({ "type": "resync" }).to_string().into(),
+                        ))
                         .await
                         .is_err()
                     {
@@ -439,7 +497,9 @@ async fn handle_browser_stream(socket: WebSocket, browser: BrowserManager) {
                 }
                 Ok(StreamEvent::AgentOpened { .. }) => {
                     if fwd_tx
-                        .send(Message::Text(json!({ "type": "resync" }).to_string().into()))
+                        .send(Message::Text(
+                            json!({ "type": "resync" }).to_string().into(),
+                        ))
                         .await
                         .is_err()
                     {
@@ -470,9 +530,9 @@ async fn handle_browser_stream(socket: WebSocket, browser: BrowserManager) {
                     if let Err(err) = browser.dispatch_input(&val).await {
                         let _ = out_tx
                             .send(Message::Text(
-                            json!({ "type": "input_error", "message": err })
-                                .to_string()
-                                .into(),
+                                json!({ "type": "input_error", "message": err })
+                                    .to_string()
+                                    .into(),
                             ))
                             .await;
                     }
@@ -500,7 +560,9 @@ async fn handle_browser_stream(socket: WebSocket, browser: BrowserManager) {
 pub async fn browser_native_bridge_ws(
     ws: WebSocketUpgrade,
     Extension(browser): Extension<BrowserManager>,
+    Query(query): Query<AgentBrowserQuery>,
 ) -> impl IntoResponse {
+    let browser = browser.for_agent(query.agent_id.as_deref());
     ws.on_upgrade(move |socket| handle_native_bridge(socket, browser))
 }
 
@@ -554,17 +616,15 @@ async fn handle_native_bridge(socket: WebSocket, browser: BrowserManager) {
                             }
                         }
                         "result" => {
-                            let req_id = val
-                                .get("req_id")
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
+                            let req_id = val.get("req_id").and_then(Value::as_str).unwrap_or("");
                             let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
                             let result = val.get("result").cloned().unwrap_or_else(|| json!({}));
                             let error = val
                                 .get("error")
                                 .and_then(Value::as_str)
                                 .map(ToOwned::to_owned);
-                            browser.resolve_native_bridge_result(bridge_id, req_id, ok, result, error);
+                            browser
+                                .resolve_native_bridge_result(bridge_id, req_id, ok, result, error);
                         }
                         _ => {}
                     }
@@ -660,7 +720,11 @@ pub async fn proxy_localhost_path(
     proxy_localhost_inner(port, rest, req).await
 }
 
-async fn proxy_localhost_inner(port: u16, rest: String, req: Request) -> Result<Response, ApiError> {
+async fn proxy_localhost_inner(
+    port: u16,
+    rest: String,
+    req: Request,
+) -> Result<Response, ApiError> {
     // Recursive self-proxy loop guard: a proxied upstream that points back at this endpoint must not recurse.
     if req.headers().contains_key(PREVIEW_PROXY_HOP_HEADER) {
         return Err(ApiError::new(
@@ -1138,7 +1202,13 @@ mod tests {
         ] {
             assert!(is_stripped_proxy_response_header(h), "{h} must be stripped");
         }
-        for h in ["content-type", "x-multi", "cache-control", "etag", "location"] {
+        for h in [
+            "content-type",
+            "x-multi",
+            "cache-control",
+            "etag",
+            "location",
+        ] {
             assert!(
                 !is_stripped_proxy_response_header(h),
                 "{h} must be preserved"

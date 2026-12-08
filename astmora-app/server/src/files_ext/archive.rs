@@ -156,7 +156,11 @@ fn parse_zip_central_directory(file: &mut File) -> Result<Vec<ZipCdEntry>, Strin
     Ok(entries)
 }
 
-fn read_zip_entry_bytes(file: &mut File, entry: &ZipCdEntry, max_bytes: usize) -> Result<Vec<u8>, String> {
+fn read_zip_entry_bytes(
+    file: &mut File,
+    entry: &ZipCdEntry,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
     if entry.is_dir {
         return Ok(Vec::new());
     }
@@ -164,11 +168,17 @@ fn read_zip_entry_bytes(file: &mut File, entry: &ZipCdEntry, max_bytes: usize) -
         return Err(format!("archive entry '{}' exceeds size limit", entry.path));
     }
     if entry.compressed_size > MAX_ZIP_COMPRESSED_READ {
-        return Err(format!("archive entry '{}' compressed size exceeds limit", entry.path));
+        return Err(format!(
+            "archive entry '{}' compressed size exceeds limit",
+            entry.path
+        ));
     }
     // Store mode has no decompression stage: the compressed bytes *are* the output.
     if entry.method == 0 && entry.compressed_size > max_bytes as u64 {
-        return Err(format!("archive entry '{}' stored size exceeds size limit", entry.path));
+        return Err(format!(
+            "archive entry '{}' stored size exceeds size limit",
+            entry.path
+        ));
     }
     let file_len = file.metadata().map_err(|e| e.to_string())?.len();
     if entry
@@ -217,7 +227,10 @@ fn read_zip_entry_bytes(file: &mut File, entry: &ZipCdEntry, max_bytes: usize) -
             let mut limited = dec.by_ref().take((max_bytes as u64).saturating_add(1));
             limited.read_to_end(&mut out).map_err(|e| e.to_string())?;
             if out.len() > max_bytes {
-                return Err(format!("archive entry '{}' exceeded max decompressed size", entry.path));
+                return Err(format!(
+                    "archive entry '{}' exceeded max decompressed size",
+                    entry.path
+                ));
             }
             Ok(out)
         }
@@ -265,7 +278,9 @@ impl<R: Read> Read for BoundedTarReader<R> {
                 "tar stream exceeded maximum decompressed byte limit",
             ));
         }
-        let cap = buf.len().min(self.remaining.min(usize::MAX as u64) as usize);
+        let cap = buf
+            .len()
+            .min(self.remaining.min(usize::MAX as u64) as usize);
         let n = self.inner.read(&mut buf[..cap])?;
         self.remaining = self.remaining.saturating_sub(n as u64);
         Ok(n)
@@ -292,7 +307,9 @@ fn read_tar_blocks_with_limit<R: Read>(
     while count < MAX_ARCHIVE_ENTRIES {
         let mut read = 0usize;
         while read < 512 {
-            let n = reader.read(&mut header[read..]).map_err(|e| e.to_string())?;
+            let n = reader
+                .read(&mut header[read..])
+                .map_err(|e| e.to_string())?;
             if n == 0 {
                 return Ok(());
             }
@@ -304,17 +321,14 @@ fn read_tar_blocks_with_limit<R: Read>(
 
         let size = parse_tar_octal(&header[124..136]);
         let typeflag = header[156];
-        let name_raw = String::from_utf8_lossy(
-            header[0..100].split(|&b| b == 0).next().unwrap_or(&[]),
-        )
-        .into_owned();
+        let name_raw =
+            String::from_utf8_lossy(header[0..100].split(|&b| b == 0).next().unwrap_or(&[]))
+                .into_owned();
         // Only a real ustar header carries a meaningful `prefix` field; anything else
         // must not have arbitrary bytes spliced into the entry path.
         let prefix_raw = if &header[257..262] == b"ustar" {
-            String::from_utf8_lossy(
-                header[345..500].split(|&b| b == 0).next().unwrap_or(&[]),
-            )
-            .into_owned()
+            String::from_utf8_lossy(header[345..500].split(|&b| b == 0).next().unwrap_or(&[]))
+                .into_owned()
         } else {
             String::new()
         };
@@ -344,8 +358,7 @@ fn read_tar_blocks_with_limit<R: Read>(
                     .map_err(|e| e.to_string())?;
             }
             long_name_override = Some(
-                String::from_utf8_lossy(buf.split(|&b| b == 0).next().unwrap_or(&[]))
-                    .into_owned(),
+                String::from_utf8_lossy(buf.split(|&b| b == 0).next().unwrap_or(&[])).into_owned(),
             );
             continue;
         }
@@ -380,17 +393,18 @@ pub fn list_archive_entries(path: &Path) -> Result<Vec<ArchiveEntryInfo>, String
     if is_tar_path(path) {
         let file = File::open(path).map_err(|e| e.to_string())?;
         let mut out = Vec::new();
-        let mut collect = |clean: &str, is_dir: bool, size: u64, _r: &mut dyn Read| -> Result<bool, String> {
-            let name = clean.rsplit('/').next().unwrap_or(clean).to_owned();
-            out.push(ArchiveEntryInfo {
-                path: clean.to_owned(),
-                name,
-                is_dir,
-                size,
-                compressed_size: size,
-            });
-            Ok(true)
-        };
+        let mut collect =
+            |clean: &str, is_dir: bool, size: u64, _r: &mut dyn Read| -> Result<bool, String> {
+                let name = clean.rsplit('/').next().unwrap_or(clean).to_owned();
+                out.push(ArchiveEntryInfo {
+                    path: clean.to_owned(),
+                    name,
+                    is_dir,
+                    size,
+                    compressed_size: size,
+                });
+                Ok(true)
+            };
         if is_tar_gz_path(path) {
             read_tar_blocks(GzDecoder::new(file), &mut collect)?;
         } else {
@@ -416,27 +430,32 @@ pub fn list_archive_entries(path: &Path) -> Result<Vec<ArchiveEntryInfo>, String
         .collect())
 }
 
-pub fn read_archive_entry(path: &Path, inner_path: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+pub fn read_archive_entry(
+    path: &Path,
+    inner_path: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
     let target = sanitize_archive_rel(inner_path)?;
     let cap = max_bytes.min(MAX_SINGLE_ENTRY_READ);
     if is_tar_path(path) {
         let file = File::open(path).map_err(|e| e.to_string())?;
         let mut found: Option<Vec<u8>> = None;
-        let mut finder = |clean: &str, is_dir: bool, size: u64, r: &mut dyn Read| -> Result<bool, String> {
-            if clean == target {
-                if is_dir {
-                    return Err("entry is a directory".into());
+        let mut finder =
+            |clean: &str, is_dir: bool, size: u64, r: &mut dyn Read| -> Result<bool, String> {
+                if clean == target {
+                    if is_dir {
+                        return Err("entry is a directory".into());
+                    }
+                    if size > cap as u64 {
+                        return Err("archive entry too large to preview".into());
+                    }
+                    let mut buf = Vec::with_capacity((size as usize).min(PROGRESSIVE_ALLOC_CAP));
+                    r.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+                    found = Some(buf);
+                    return Ok(false);
                 }
-                if size > cap as u64 {
-                    return Err("archive entry too large to preview".into());
-                }
-                let mut buf = Vec::with_capacity((size as usize).min(PROGRESSIVE_ALLOC_CAP));
-                r.read_to_end(&mut buf).map_err(|e| e.to_string())?;
-                found = Some(buf);
-                return Ok(false);
-            }
-            Ok(true)
-        };
+                Ok(true)
+            };
         if is_tar_gz_path(path) {
             read_tar_blocks(GzDecoder::new(file), &mut finder)?;
         } else {
@@ -539,7 +558,9 @@ fn extract_archive_to_dir_with_limits(
     let should_extract = |clean: &str| -> bool {
         match &filter_set {
             None => true,
-            Some(sel) => sel.iter().any(|s| clean == s || clean.starts_with(&format!("{s}/"))),
+            Some(sel) => sel
+                .iter()
+                .any(|s| clean == s || clean.starts_with(&format!("{s}/"))),
         }
     };
 
@@ -548,34 +569,35 @@ fn extract_archive_to_dir_with_limits(
 
     if is_tar_path(archive_path) {
         let file = File::open(archive_path).map_err(|e| e.to_string())?;
-        let mut handler = |clean: &str, is_dir: bool, size: u64, r: &mut dyn Read| -> Result<bool, String> {
-            if !should_extract(clean) {
-                return Ok(true);
-            }
-            if extracted >= MAX_ARCHIVE_ENTRIES {
-                return Err("archive exceeds max extracted entries limit".into());
-            }
-            let out_path = resolve_safe_extract_path(&canonical_dest, clean, is_dir)?;
-            if is_dir {
-                std::fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
-                return Ok(true);
-            }
-            let remaining = max_total_bytes.saturating_sub(total_written);
-            if size > MAX_SINGLE_EXTRACT_ENTRY as u64 || size > remaining {
-                return Err("archive exceeds max extracted size limit".into());
-            }
-            let mut buf = Vec::with_capacity((size as usize).min(PROGRESSIVE_ALLOC_CAP));
-            r.read_to_end(&mut buf).map_err(|e| e.to_string())?;
-            if buf.len() as u64 > MAX_SINGLE_EXTRACT_ENTRY as u64
-                || total_written.saturating_add(buf.len() as u64) > max_total_bytes
-            {
-                return Err("archive exceeds max extracted size limit".into());
-            }
-            total_written = total_written.saturating_add(buf.len() as u64);
-            atomic_write_bytes(&out_path, &buf).map_err(|e| e.to_string())?;
-            extracted += 1;
-            Ok(true)
-        };
+        let mut handler =
+            |clean: &str, is_dir: bool, size: u64, r: &mut dyn Read| -> Result<bool, String> {
+                if !should_extract(clean) {
+                    return Ok(true);
+                }
+                if extracted >= MAX_ARCHIVE_ENTRIES {
+                    return Err("archive exceeds max extracted entries limit".into());
+                }
+                let out_path = resolve_safe_extract_path(&canonical_dest, clean, is_dir)?;
+                if is_dir {
+                    std::fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
+                    return Ok(true);
+                }
+                let remaining = max_total_bytes.saturating_sub(total_written);
+                if size > MAX_SINGLE_EXTRACT_ENTRY as u64 || size > remaining {
+                    return Err("archive exceeds max extracted size limit".into());
+                }
+                let mut buf = Vec::with_capacity((size as usize).min(PROGRESSIVE_ALLOC_CAP));
+                r.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+                if buf.len() as u64 > MAX_SINGLE_EXTRACT_ENTRY as u64
+                    || total_written.saturating_add(buf.len() as u64) > max_total_bytes
+                {
+                    return Err("archive exceeds max extracted size limit".into());
+                }
+                total_written = total_written.saturating_add(buf.len() as u64);
+                atomic_write_bytes(&out_path, &buf).map_err(|e| e.to_string())?;
+                extracted += 1;
+                Ok(true)
+            };
         if is_tar_gz_path(archive_path) {
             read_tar_blocks(GzDecoder::new(file), &mut handler)?;
         } else {
@@ -783,13 +805,18 @@ pub fn preview_office_file(path: &Path) -> Result<Value, String> {
                                 .into_iter()
                                 .find_map(|(a, _)| extract_attr(a, "w:val"))
                                 .unwrap_or_default();
-                            let level = if style.starts_with("Heading") || style.starts_with("heading") {
-                                style.chars().last().and_then(|c| c.to_digit(10)).unwrap_or(1)
-                            } else if style == "Title" {
-                                1
-                            } else {
-                                0
-                            };
+                            let level =
+                                if style.starts_with("Heading") || style.starts_with("heading") {
+                                    style
+                                        .chars()
+                                        .last()
+                                        .and_then(|c| c.to_digit(10))
+                                        .unwrap_or(1)
+                                } else if style == "Title" {
+                                    1
+                                } else {
+                                    0
+                                };
                             let text: String = find_tag_blocks(p_xml, "w:t")
                                 .into_iter()
                                 .map(|(_, t)| decode_xml_entities(t))
@@ -1004,7 +1031,10 @@ pub fn preview_office_file(path: &Path) -> Result<Value, String> {
                         lines.push(trimmed.to_owned());
                     }
                 }
-                let title = lines.first().cloned().unwrap_or_else(|| format!("Slide {idx}"));
+                let title = lines
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| format!("Slide {idx}"));
                 let body = if lines.len() > 1 {
                     lines[1..].to_vec()
                 } else {
@@ -1164,7 +1194,11 @@ mod tests {
             cd.extend_from_slice(&0u16.to_le_bytes());
             cd.extend_from_slice(&0u32.to_le_bytes());
             cd.extend_from_slice(&e.cd_compressed.unwrap_or(e.data.len() as u32).to_le_bytes());
-            cd.extend_from_slice(&e.cd_uncompressed.unwrap_or(e.data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(
+                &e.cd_uncompressed
+                    .unwrap_or(e.data.len() as u32)
+                    .to_le_bytes(),
+            );
             cd.extend_from_slice(&(e.name.len() as u16).to_le_bytes());
             cd.extend_from_slice(&0u16.to_le_bytes());
             cd.extend_from_slice(&0u16.to_le_bytes());
@@ -1338,7 +1372,15 @@ mod tests {
 
         // forged gigantic size must not panic / overflow
         let mut huge = Vec::new();
-        push_tar_entry(&mut huge, "big.bin", b'0', true, "", b"x", Some(0o777_777_777_777));
+        push_tar_entry(
+            &mut huge,
+            "big.bin",
+            b'0',
+            true,
+            "",
+            b"x",
+            Some(0o777_777_777_777),
+        );
         let hp = dir.path().join("huge.tar");
         std::fs::write(&hp, &huge).unwrap();
         let err = extract_archive_to_dir(&hp, &dir.path().join("huge_out"), None).unwrap_err();
@@ -1356,7 +1398,15 @@ mod tests {
 
         // real ustar header still honours prefix
         let mut with_prefix = Vec::new();
-        push_tar_entry(&mut with_prefix, "ok.txt", b'0', true, "realdir", b"ok", None);
+        push_tar_entry(
+            &mut with_prefix,
+            "ok.txt",
+            b'0',
+            true,
+            "realdir",
+            b"ok",
+            None,
+        );
         let wp = dir.path().join("prefix.tar");
         std::fs::write(&wp, &with_prefix).unwrap();
         let listed = list_archive_entries(&wp).unwrap();

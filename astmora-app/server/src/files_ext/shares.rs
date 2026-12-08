@@ -100,7 +100,11 @@ pub async fn list_shares(
     let filter = query.path.trim();
     let shares = wb
         .store
-        .list_shares(if filter.is_empty() { None } else { Some(filter) })
+        .list_shares(if filter.is_empty() {
+            None
+        } else {
+            Some(filter)
+        })
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     Ok(Json(json!({ "shares": shares })))
 }
@@ -119,7 +123,11 @@ pub async fn create_share(
         _ => "view",
     };
     let allow_upload = mode == "drop" || body.allow_upload;
-    let allow_download = if mode == "drop" { false } else { body.allow_download };
+    let allow_download = if mode == "drop" {
+        false
+    } else {
+        body.allow_download
+    };
     if allow_upload && !target_path.is_dir() {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -256,7 +264,10 @@ fn resolve_share_target(
 ) -> Result<(PathBuf, String, bool), ApiError> {
     let (base_abs, base_rel) = resolve_jailed_path(&wb.workspace_root, &share.path)?;
     if !base_abs.exists() {
-        return Err(ApiError::new(StatusCode::NOT_FOUND, "shared_target_missing"));
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "shared_target_missing",
+        ));
     }
     let canonical_base = canonical_share_base(wb, share)?;
     let clean_sub = subpath.trim().trim_matches('/');
@@ -494,7 +505,9 @@ pub async fn public_share_preview(
             "size": size,
         })));
     }
-    Ok(Json(json!({ "kind": "binary", "mime": mime, "size": size })))
+    Ok(Json(
+        json!({ "kind": "binary", "mime": mime, "size": size }),
+    ))
 }
 
 /// Decode a (possibly truncated) preview slice. When our own 512 KiB cap split a multi-byte
@@ -554,7 +567,11 @@ fn safe_content_disposition(name: &str) -> String {
         .filter(|c| !c.is_control() && *c != '"' && *c != '\\')
         .collect();
     let cleaned = cleaned.trim();
-    let cleaned = if cleaned.is_empty() { "download" } else { cleaned };
+    let cleaned = if cleaned.is_empty() {
+        "download"
+    } else {
+        cleaned
+    };
     format!("attachment; filename=\"{cleaned}\"")
 }
 
@@ -717,7 +734,10 @@ pub async fn public_share_upload(
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
     if body.len() > MAX_SHARE_UPLOAD_BYTES {
-        return Err(ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "file_too_large"));
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "file_too_large",
+        ));
     }
     let share = load_valid_share(&wb, &token)?;
     if !is_share_authorized(&wb, &share, &headers, &query.password) {
@@ -1113,8 +1133,10 @@ mod tests {
             assert_eq!(err.message, "path_escaped_share", "case {bad}");
         }
 
-        let (abs, rel, is_dir) =
-            must_ok(resolve_share_target(&fx.wb, &rec, "ok.txt"), "legit child allowed");
+        let (abs, rel, is_dir) = must_ok(
+            resolve_share_target(&fx.wb, &rec, "ok.txt"),
+            "legit child allowed",
+        );
         assert!(!is_dir);
         assert_eq!(rel, "shared/ok.txt");
         assert!(abs.ends_with("ok.txt"));

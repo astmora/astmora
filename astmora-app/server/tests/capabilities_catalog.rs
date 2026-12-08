@@ -1,57 +1,22 @@
 use std::{collections::HashSet, path::PathBuf};
 
 use astmora_server::{
-    capability::{static_scan_blueprint_yaml, static_scan_pack, verify_pack, CapabilityRegistry},
+    capability::{static_scan_blueprint_yaml, static_scan_pack, CapabilityRegistry},
     domain::AgentConfig,
 };
 
 #[tokio::test]
-async fn loads_and_verifies_app_business_packs_blueprints_and_core_session_compact_overlay() {
+async fn loads_and_verifies_app_blueprints_and_plugins() {
     let app_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("server/ parent is astmora-app root")
         .to_path_buf();
     let reg = CapabilityRegistry::discover(&app_root);
 
-    // Minimal kernel keeps ONLY `session-compact` (from `astmora-core` fallback);
-    // all business SOPs/plugins/blueprints live cleanly in `astmora-plugins` marketplace.
-    let expected_packs = ["session-compact"];
-    let listed: Vec<String> = reg
-        .list_packs()
-        .unwrap()
-        .into_iter()
-        .map(|p| p.id)
-        .collect();
-    for id in expected_packs {
-        assert!(
-            listed.iter().any(|x| x == id),
-            "expected pack '{id}' in layered registry {listed:?}"
-        );
-        let report = verify_pack(&reg, id, None, None, None, None).await.unwrap();
-        assert!(
-            report.passed,
-            "pack '{id}' failed verification: {:?}",
-            report.issues
-        );
-        assert!(
-            report.missing_skills.is_empty(),
-            "pack '{id}' has missing skills: {:?}",
-            report.missing_skills
-        );
-        assert!(
-            report.script_checks.iter().all(|c| c.ok),
-            "pack '{id}' had script syntax failure: {:?}",
-            report.script_checks
-        );
+    let plugins = reg.list_plugins().unwrap();
+    for p in &plugins {
+        assert!(reg.load_plugin(&p.id).unwrap().is_some());
     }
-
-    // Verify `session-compact` actually comes from `astmora-core`, not duplicated in `astmora-app`.
-    let compact_pack = reg.load_pack("session-compact").unwrap().unwrap();
-    assert!(
-        compact_pack.root_dir.contains("astmora-core"),
-        "expected session-compact to resolve from astmora-core fallback root, got {}",
-        compact_pack.root_dir
-    );
 
     let blueprints = reg.list_blueprints().unwrap();
     for bp in blueprints {
@@ -109,8 +74,16 @@ compatibility:
         "---\nname: Demo Review Plugin\ndescription: Test skill\ntools:\n  - read\n  - bash\n---\nBody\n",
     )
     .unwrap();
-    std::fs::write(scripts_dir.join("before.py"), "print('{\"decision\":\"allow\"}')\n").unwrap();
-    std::fs::write(scripts_dir.join("after.py"), "print('{\"decision\":\"allow\"}')\n").unwrap();
+    std::fs::write(
+        scripts_dir.join("before.py"),
+        "print('{\"decision\":\"allow\"}')\n",
+    )
+    .unwrap();
+    std::fs::write(
+        scripts_dir.join("after.py"),
+        "print('{\"decision\":\"allow\"}')\n",
+    )
+    .unwrap();
 
     let bp_raw = r#"id: demo-analyst
 name: Demo Analyst
@@ -119,7 +92,7 @@ category: data
 description: Demo analyst blueprint under workspace/_ai/blueprints
 default_engine: api
 permission_mode: workspace_write
-capability_packs: []
+plugins: []
 extra_skills:
   - demo-review-plugin
 trigger: event_only
@@ -146,7 +119,7 @@ system_prompt: Read only analyst
     assert!(!ws.path().join("capabilities").exists());
 
     let loaded_plugin = reg
-        .load_plugin_as_pack_for_model("demo-review-plugin", None)
+        .load_plugin_for_model("demo-review-plugin", None)
         .unwrap()
         .expect("demo-review-plugin should load from _ai/plugins");
     assert_eq!(loaded_plugin.manifest.hooks.len(), 2);
@@ -162,6 +135,10 @@ system_prompt: Read only analyst
     agent.extra_skills = bp.extra_skills.clone();
     let hooks = reg.collect_agent_hooks(&agent, &HashSet::new());
     assert_eq!(hooks.len(), 2);
-    assert!(hooks.iter().any(|h| h.spec.event == "before_tool" && h.spec.action == "run_script"));
-    assert!(hooks.iter().any(|h| h.spec.event == "after_tool" && h.spec.action == "run_script"));
+    assert!(hooks
+        .iter()
+        .any(|h| h.spec.event == "before_tool" && h.spec.action == "run_script"));
+    assert!(hooks
+        .iter()
+        .any(|h| h.spec.event == "after_tool" && h.spec.action == "run_script"));
 }

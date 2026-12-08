@@ -29,6 +29,8 @@ pub struct ListChoicesQuery {
     pub session: Option<String>,
     #[serde(default)]
     pub pending: Option<bool>,
+    #[serde(default)]
+    pub include_hub_reviewing: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -67,10 +69,11 @@ pub async fn list_choices(
     State(state): State<AppState>,
     Query(query): Query<ListChoicesQuery>,
 ) -> Json<ChoiceListResponse> {
-    Json(state.bus.list_choices(
+    Json(state.bus.list_choices_with_options(
         query.agent.as_deref(),
         query.session.as_deref(),
         query.pending.unwrap_or(false),
+        query.include_hub_reviewing.unwrap_or(false),
     ))
 }
 

@@ -22,12 +22,12 @@ use astmora_server::{
         HUB_AGENT_ID,
     },
     http::{router, AppState},
-    issues::WorkIssueStore,
     llm::{
         AcpRuntime, ApiLlmClient, CompletionRequest, CompletionResponse, EventSink,
         ImageAttachment, LlmClient, LlmError, LlmHub, LlmStore,
     },
     memory::MemoryStore,
+    projects::ProjectStore,
     runtime::{CompactPolicy, Runtime},
 };
 
@@ -79,7 +79,7 @@ async fn native_sessions_lifecycle_multimodal_images_and_file_trash() {
     let tasks = HubTaskStore::from_shared(paths.clone(), shared_db.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared_db.clone()).unwrap();
-    let issues = WorkIssueStore::from_shared(shared_db).unwrap();
+    let projects = ProjectStore::from_shared(shared_db, None).unwrap();
     let caps = CapabilityRegistry::discover(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
 
     let captured_images = Arc::new(Mutex::new(Vec::new()));
@@ -108,7 +108,7 @@ async fn native_sessions_lifecycle_multimodal_images_and_file_trash() {
         workspace_root: dir.path().to_path_buf(),
         bus,
         devices,
-        issues,
+        projects,
         config: astmora_server::config::ConfigStore::in_memory().unwrap(),
     });
 
@@ -142,7 +142,10 @@ async fn native_sessions_lifecycle_multimodal_images_and_file_trash() {
     assert_eq!(upload_resp.status(), StatusCode::OK);
     let upload_json = read_json(upload_resp).await;
     let stored_path = upload_json["entry"]["path"].as_str().unwrap().to_owned();
-    let stored_rev = upload_json["entry"]["revision"].as_str().unwrap().to_owned();
+    let stored_rev = upload_json["entry"]["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
     let chat_resp = app
         .clone()
@@ -297,7 +300,11 @@ async fn native_sessions_lifecycle_multimodal_images_and_file_trash() {
     // GET /api/agent/models exposes real ACP modes (no longer hardcoded empty).
     let models_json = read_json(
         app.clone()
-            .oneshot(Request::get("/api/agent/models").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::get("/api/agent/models")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap(),
     )
@@ -591,7 +598,9 @@ async fn native_sessions_lifecycle_multimodal_images_and_file_trash() {
         .oneshot(
             Request::post("/api/files/mkdir")
                 .header("content-type", "application/json")
-                .body(Body::from(json!({ "path": "projects/crud-demo" }).to_string()))
+                .body(Body::from(
+                    json!({ "path": "projects/crud-demo" }).to_string(),
+                ))
                 .unwrap(),
         )
         .await
@@ -605,7 +614,9 @@ async fn native_sessions_lifecycle_multimodal_images_and_file_trash() {
         .oneshot(
             Request::post("/api/files/mkdir")
                 .header("content-type", "application/json")
-                .body(Body::from(json!({ "path": "projects/crud-demo" }).to_string()))
+                .body(Body::from(
+                    json!({ "path": "projects/crud-demo" }).to_string(),
+                ))
                 .unwrap(),
         )
         .await
@@ -686,7 +697,10 @@ async fn native_sessions_lifecycle_multimodal_images_and_file_trash() {
         .await
         .unwrap();
     assert_eq!(rename_resp.status(), StatusCode::OK);
-    assert!(!dir.path().join("projects/crud-demo/hello-copy.txt").exists());
+    assert!(!dir
+        .path()
+        .join("projects/crud-demo/hello-copy.txt")
+        .exists());
     assert!(dir.path().join("projects/crud-demo/renamed.txt").is_file());
 
     let self_move = app
@@ -723,7 +737,7 @@ async fn steer_endpoint_queues_instruction_without_interrupting() {
     let tasks = HubTaskStore::from_shared(paths.clone(), shared_db.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared_db.clone()).unwrap();
-    let issues = WorkIssueStore::from_shared(shared_db).unwrap();
+    let projects = ProjectStore::from_shared(shared_db, None).unwrap();
     let caps = CapabilityRegistry::discover(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
 
     let llm = LlmHub::new(
@@ -751,7 +765,7 @@ async fn steer_endpoint_queues_instruction_without_interrupting() {
         workspace_root: dir.path().to_path_buf(),
         bus,
         devices,
-        issues,
+        projects,
         config: astmora_server::config::ConfigStore::in_memory().unwrap(),
     });
 
@@ -808,7 +822,7 @@ async fn worktree_and_checkpoint_http_routes_lifecycle() {
     let tasks = HubTaskStore::from_shared(paths.clone(), shared_db.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared_db.clone()).unwrap();
-    let issues = WorkIssueStore::from_shared(shared_db).unwrap();
+    let projects = ProjectStore::from_shared(shared_db, None).unwrap();
     let caps = CapabilityRegistry::discover(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
 
     let llm = LlmHub::new(
@@ -836,7 +850,7 @@ async fn worktree_and_checkpoint_http_routes_lifecycle() {
         workspace_root: dir.path().to_path_buf(),
         bus,
         devices,
-        issues,
+        projects,
         config: astmora_server::config::ConfigStore::in_memory().unwrap(),
     });
 
@@ -855,7 +869,10 @@ async fn worktree_and_checkpoint_http_routes_lifecycle() {
         .unwrap();
     assert_eq!(create_resp.status(), StatusCode::OK);
     let created = read_json(create_resp).await;
-    let wt_id = created["worktree"]["id"].as_str().expect("worktree id").to_owned();
+    let wt_id = created["worktree"]["id"]
+        .as_str()
+        .expect("worktree id")
+        .to_owned();
     let wt_path = PathBuf::from(created["worktree"]["path"].as_str().expect("worktree path"));
     assert!(wt_path.is_dir());
 
@@ -923,9 +940,11 @@ async fn worktree_and_checkpoint_http_routes_lifecycle() {
     let cp_list = app
         .clone()
         .oneshot(
-            Request::get(format!("/api/agent/{HUB_AGENT_ID}/checkpoints?session_id=main"))
-                .body(Body::empty())
-                .unwrap(),
+            Request::get(format!(
+                "/api/agent/{HUB_AGENT_ID}/checkpoints?session_id=main"
+            ))
+            .body(Body::empty())
+            .unwrap(),
         )
         .await
         .unwrap();

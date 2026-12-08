@@ -25,7 +25,9 @@ use uuid::Uuid;
 use crate::{
     domain::atomic_write_bytes,
     files_ext::{
-        archive::{extract_archive_to_dir, list_archive_entries, preview_office_file, read_archive_entry},
+        archive::{
+            extract_archive_to_dir, list_archive_entries, preview_office_file, read_archive_entry,
+        },
         search::{file_category, search_workspace, WorkspaceSearchQuery},
         shares::serve_file_with_range,
         store::sha256_file_bounded,
@@ -74,9 +76,12 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, ApiError> + Send + 'static,
 {
-    tokio::task::spawn_blocking(f)
-        .await
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("file io task failed: {e}")))?
+    tokio::task::spawn_blocking(f).await.map_err(|e| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("file io task failed: {e}"),
+        )
+    })?
 }
 
 #[derive(Debug, Deserialize)]
@@ -300,7 +305,10 @@ fn verify_file_sha256(path: &Path, expected: &str) -> Result<bool, ApiError> {
 /// Total chunk count for a resumable upload, rejecting sizes beyond `MAX_CHUNKED_UPLOAD_BYTES`.
 fn compute_total_chunks(total_size: u64, chunk_size: usize) -> Result<usize, ApiError> {
     if total_size > MAX_CHUNKED_UPLOAD_BYTES {
-        return Err(ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "file_too_large"));
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "file_too_large",
+        ));
     }
     if total_size == 0 {
         return Ok(1);
@@ -317,16 +325,23 @@ fn validate_chunk_bounds(
     len: usize,
 ) -> Result<u64, ApiError> {
     if len > chunk_size {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "chunk_exceeds_bounds"));
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "chunk_exceeds_bounds",
+        ));
     }
     let Some(offset) = (index as u64).checked_mul(chunk_size as u64) else {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "chunk_exceeds_bounds"));
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "chunk_exceeds_bounds",
+        ));
     };
-    let expected_max = total_size
-        .saturating_sub(offset)
-        .min(chunk_size as u64);
+    let expected_max = total_size.saturating_sub(offset).min(chunk_size as u64);
     if (len as u64) > expected_max {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "chunk_exceeds_bounds"));
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "chunk_exceeds_bounds",
+        ));
     }
     Ok(offset)
 }
@@ -341,7 +356,10 @@ fn remove_trash_entry(path: &Path) -> std::io::Result<()> {
     }
 }
 
-pub(crate) fn resolve_jailed_path(workspace_root: &Path, raw_rel: &str) -> Result<(PathBuf, String), ApiError> {
+pub(crate) fn resolve_jailed_path(
+    workspace_root: &Path,
+    raw_rel: &str,
+) -> Result<(PathBuf, String), ApiError> {
     let canonical_root = workspace_root
         .canonicalize()
         .unwrap_or_else(|_| workspace_root.to_path_buf());
@@ -417,7 +435,10 @@ pub(crate) fn resolve_jailed_path(workspace_root: &Path, raw_rel: &str) -> Resul
 }
 
 fn is_windows_drive_root(raw: &str) -> bool {
-    let trimmed = raw.trim().trim_start_matches('/').trim_end_matches(['/', '\\']);
+    let trimmed = raw
+        .trim()
+        .trim_start_matches('/')
+        .trim_end_matches(['/', '\\']);
     let bytes = trimmed.as_bytes();
     bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
@@ -451,7 +472,10 @@ fn copy_dir_recursive_jailed(
 ) -> Result<(), ApiError> {
     *count += 1;
     if *count > max_entries {
-        return Err(ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "file_too_large"));
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "file_too_large",
+        ));
     }
     let meta = std::fs::symlink_metadata(src)
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -469,7 +493,12 @@ fn copy_dir_recursive_jailed(
         for entry in rd {
             let entry = entry
                 .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            copy_dir_recursive_jailed(&entry.path(), &dst.join(entry.file_name()), count, max_entries)?;
+            copy_dir_recursive_jailed(
+                &entry.path(),
+                &dst.join(entry.file_name()),
+                count,
+                max_entries,
+            )?;
         }
     } else {
         std::fs::copy(src, dst)
@@ -501,7 +530,10 @@ pub async fn list_files(
             return Err(ApiError::new(StatusCode::NOT_FOUND, "path not found"));
         }
         if !dir_path.is_dir() {
-            return Err(ApiError::new(StatusCode::BAD_REQUEST, "path is not a directory"));
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "path is not a directory",
+            ));
         }
 
         let needle = query.q.trim().to_ascii_lowercase();
@@ -581,7 +613,9 @@ pub async fn list_files(
         let page = &raw_rows[start..end];
 
         let rel_paths: Vec<String> = page.iter().map(|r| r.1.clone()).collect();
-        let meta_map = store.batch_metadata_for_paths(&rel_paths).unwrap_or_default();
+        let meta_map = store
+            .batch_metadata_for_paths(&rel_paths)
+            .unwrap_or_default();
         let lock_map = store.batch_active_locks(&rel_paths).unwrap_or_default();
 
         let items: Vec<Value> = page
@@ -733,7 +767,10 @@ pub async fn save_text_file(
             if let Ok(meta) = std::fs::metadata(&file_path) {
                 let current = file_revision(&meta);
                 if current != expected {
-                    return Err(ApiError::new(StatusCode::CONFLICT, "file_revision_conflict"));
+                    return Err(ApiError::new(
+                        StatusCode::CONFLICT,
+                        "file_revision_conflict",
+                    ));
                 }
             }
         }
@@ -766,15 +803,15 @@ pub async fn upload_file(
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
     if body.len() > MAX_UPLOAD_BYTES {
-        return Err(ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "file_too_large"));
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "file_too_large",
+        ));
     }
     let workspace_root = state.workspace_root.clone();
     let store = wb.store.clone();
     let payload = run_blocking_io(move || {
-        let clean_name = query
-            .name
-            .trim()
-            .replace(['/', '\\', '\0'], "_");
+        let clean_name = query.name.trim().replace(['/', '\\', '\0'], "_");
         if clean_name.is_empty() || clean_name == "." || clean_name == ".." {
             return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid file name"));
         }
@@ -785,7 +822,10 @@ pub async fn upload_file(
         };
         let (file_path, rel_path) = resolve_jailed_path(&workspace_root, &rel)?;
         if is_reserved_trash_rel(&rel_path) {
-            return Err(ApiError::new(StatusCode::BAD_REQUEST, "cannot write into .trash"));
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "cannot write into .trash",
+            ));
         }
         if let Ok(Some(lock)) = store.check_lock_conflict(&rel_path, "user") {
             return Err(ApiError::new(
@@ -795,7 +835,8 @@ pub async fn upload_file(
         }
         if let Ok(meta) = std::fs::metadata(&file_path) {
             let cur_rev = file_revision(&meta);
-            let _ = store.capture_snapshot(&file_path, &rel_path, &cur_rev, "upload", "上传覆盖前快照");
+            let _ =
+                store.capture_snapshot(&file_path, &rel_path, &cur_rev, "upload", "上传覆盖前快照");
         }
         atomic_write_bytes(&file_path, &body)?;
         store.record_recent(&rel_path, "upload");
@@ -912,7 +953,10 @@ pub async fn create_file(
     Json(body): Json<CreateFileBody>,
 ) -> Result<Json<Value>, ApiError> {
     if body.content.len() > MAX_UPLOAD_BYTES {
-        return Err(ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "file_too_large"));
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "file_too_large",
+        ));
     }
     let workspace_root = state.workspace_root.clone();
     let store = wb.store.clone();
@@ -992,7 +1036,8 @@ pub async fn rename_file(
                 }
             }));
         }
-        if src_path.is_dir() && (dst_rel == src_rel || dst_rel.starts_with(&format!("{src_rel}/"))) {
+        if src_path.is_dir() && (dst_rel == src_rel || dst_rel.starts_with(&format!("{src_rel}/")))
+        {
             return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_move"));
         }
         if dst_path.exists() {
@@ -1053,7 +1098,8 @@ pub async fn copy_file(
         if dst_path.exists() {
             return Err(ApiError::new(StatusCode::CONFLICT, "already_exists"));
         }
-        if src_path.is_dir() && (dst_rel == src_rel || dst_rel.starts_with(&format!("{src_rel}/"))) {
+        if src_path.is_dir() && (dst_rel == src_rel || dst_rel.starts_with(&format!("{src_rel}/")))
+        {
             return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_move"));
         }
         if let Some(parent) = dst_path.parent() {
@@ -1117,7 +1163,10 @@ pub async fn trash_file(
         {
             let current = file_revision(&meta);
             if current != expected {
-                return Err(ApiError::new(StatusCode::CONFLICT, "file_revision_conflict"));
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "file_revision_conflict",
+                ));
             }
         }
 
@@ -1235,7 +1284,10 @@ fn map_remote_fs_err(err: String) -> ApiError {
     if lower.contains("unknown action") || lower.contains("command_unknown") {
         return ApiError::new(StatusCode::NOT_IMPLEMENTED, "client_needs_update");
     }
-    ApiError::new(StatusCode::BAD_GATEWAY, format!("client_command_failed: {err}"))
+    ApiError::new(
+        StatusCode::BAD_GATEWAY,
+        format!("client_command_failed: {err}"),
+    )
 }
 
 pub async fn list_client_files(
@@ -1264,7 +1316,10 @@ pub async fn list_client_files(
     }
 
     if !state.devices.device_has_hands(&client_id) {
-        return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "client_offline"));
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "client_offline",
+        ));
     }
     let rel_path = if query.path.trim().is_empty() {
         ".".to_owned()
@@ -1369,7 +1424,10 @@ pub async fn preview_client_file(
     }
 
     if !state.devices.device_has_hands(&client_id) {
-        return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "client_offline"));
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "client_offline",
+        ));
     }
     let mime = guess_mime(Path::new(&query.path));
     if mime.starts_with("image/") {
@@ -1439,7 +1497,11 @@ pub async fn save_client_text_file(
             "path": body.path,
             "content": body.content,
         });
-        if let Some(rev) = body.expected_revision.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Some(rev) = body
+            .expected_revision
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
             params["expected_revision"] = json!(rev);
         }
         let res = moralink
@@ -1457,7 +1519,10 @@ pub async fn save_client_text_file(
     }
 
     if !state.devices.device_has_hands(&client_id) {
-        return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "client_offline"));
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "client_offline",
+        ));
     }
     let raw = state
         .devices
@@ -1504,7 +1569,10 @@ pub async fn download_client_file(
     }
 
     if !state.devices.device_has_hands(&client_id) {
-        return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "client_offline"));
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "client_offline",
+        ));
     }
     let raw = state
         .devices
@@ -1541,7 +1609,10 @@ pub async fn upload_client_file(
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
     if body.len() > MAX_UPLOAD_BYTES {
-        return Err(ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "file_too_large"));
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "file_too_large",
+        ));
     }
     let clean_name = query.name.trim().replace(['/', '\\', '\0'], "_");
     if clean_name.is_empty() || clean_name == "." || clean_name == ".." {
@@ -1583,7 +1654,10 @@ pub async fn upload_client_file(
     }
 
     if !state.devices.device_has_hands(&client_id) {
-        return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "client_offline"));
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "client_offline",
+        ));
     }
     let res = state
         .devices
@@ -1626,18 +1700,31 @@ pub async fn trash_client_file(
     }
     if let Some(asset_id) = parse_moralink_asset_id(&client_id) {
         let mut params = json!({ "path": target });
-        if let Some(rev) = body.expected_revision.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Some(rev) = body
+            .expected_revision
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
             params["expected_revision"] = json!(rev);
         }
         let res = moralink
-            .invoke_action(asset_id, "fs.delete", params, false, Duration::from_secs(20))
+            .invoke_action(
+                asset_id,
+                "fs.delete",
+                params,
+                false,
+                Duration::from_secs(20),
+            )
             .await
             .map_err(map_remote_fs_err)?;
         return Ok(Json(res));
     }
 
     if !state.devices.device_has_hands(&client_id) {
-        return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "client_offline"));
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "client_offline",
+        ));
     }
     let res = state
         .devices
@@ -1797,7 +1884,10 @@ pub async fn mkdir_client_file(
     }
 
     if !state.devices.device_has_hands(&client_id) {
-        return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "client_offline"));
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "client_offline",
+        ));
     }
     if check_remote_sibling_exists(&state, &moralink, &client_id, &target).await? {
         return Err(ApiError::new(StatusCode::CONFLICT, "already_exists"));
@@ -1841,7 +1931,9 @@ pub async fn mkdir_client_file(
                     Duration::from_secs(20),
                 )
                 .await;
-            Ok(Json(json!({ "ok": true, "path": target, "kind": "directory" })))
+            Ok(Json(
+                json!({ "ok": true, "path": target, "kind": "directory" }),
+            ))
         }
         Err(err) => Err(map_remote_fs_err(err)),
     }
@@ -1854,7 +1946,10 @@ pub async fn create_client_file(
     Json(body): Json<CreateFileBody>,
 ) -> Result<Json<Value>, ApiError> {
     if body.content.len() > MAX_UPLOAD_BYTES {
-        return Err(ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "file_too_large"));
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "file_too_large",
+        ));
     }
     let target = normalize_remote_path(&body.path);
     if target.is_empty() || target == "/" || is_windows_drive_root(&target) {
@@ -1885,7 +1980,10 @@ pub async fn create_client_file(
     }
 
     if !state.devices.device_has_hands(&client_id) {
-        return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "client_offline"));
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "client_offline",
+        ));
     }
     if check_remote_sibling_exists(&state, &moralink, &client_id, &target).await? {
         return Err(ApiError::new(StatusCode::CONFLICT, "already_exists"));
@@ -1970,7 +2068,10 @@ pub async fn rename_client_file(
     }
 
     if !state.devices.device_has_hands(&client_id) {
-        return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "client_offline"));
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "client_offline",
+        ));
     }
     match state
         .devices
@@ -2003,7 +2104,8 @@ pub async fn rename_client_file(
                 return Ok(Json(json!({ "ok": true, "from": from, "to": to })));
             }
             // Secondary fallback when bash is unavailable on Windows: single-file read+write+delete.
-            if !case_only && check_remote_sibling_exists(&state, &moralink, &client_id, &to).await? {
+            if !case_only && check_remote_sibling_exists(&state, &moralink, &client_id, &to).await?
+            {
                 return Err(ApiError::new(StatusCode::CONFLICT, "already_exists"));
             }
             let read_raw = state
@@ -2099,7 +2201,10 @@ pub async fn copy_client_file(
     }
 
     if !state.devices.device_has_hands(&client_id) {
-        return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "client_offline"));
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "client_offline",
+        ));
     }
     match state
         .devices
@@ -2215,14 +2320,12 @@ pub async fn list_trash(
             let original_path = rec
                 .map(|r| r.original_path.clone())
                 .unwrap_or_else(|| display_name.clone());
-            let trashed_at = rec
-                .map(|r| r.trashed_at.clone())
-                .unwrap_or_else(|| {
-                    meta.modified()
-                        .ok()
-                        .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339())
-                        .unwrap_or_default()
-                });
+            let trashed_at = rec.map(|r| r.trashed_at.clone()).unwrap_or_else(|| {
+                meta.modified()
+                    .ok()
+                    .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339())
+                    .unwrap_or_default()
+            });
             items.push(json!({
                 "trash_name": trash_name,
                 "name": display_name,
@@ -2253,7 +2356,10 @@ fn validate_trash_entry_name(name: &str) -> Result<String, ApiError> {
         || trimmed.contains('\\')
         || trimmed.contains('\0')
     {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid trash entry name"));
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid trash entry name",
+        ));
     }
     Ok(trimmed.to_owned())
 }
@@ -2437,7 +2543,10 @@ pub async fn init_chunked_upload(
     };
     let (_, clean_rel) = resolve_jailed_path(&state.workspace_root, &rel)?;
     if is_reserved_trash_rel(&clean_rel) {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "cannot write into .trash"));
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "cannot write into .trash",
+        ));
     }
     if let Ok(Some(lock)) = wb.store.check_lock_conflict(&clean_rel, "user") {
         return Err(ApiError::new(
@@ -2491,7 +2600,10 @@ pub async fn put_upload_chunk(
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
     if body.len() > MAX_CHUNK_BYTES {
-        return Err(ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "chunk_too_large"));
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "chunk_too_large",
+        ));
     }
     let store = wb.store.clone();
     let payload = run_blocking_io(move || {
@@ -2500,7 +2612,10 @@ pub async fn put_upload_chunk(
             .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?
             .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "upload_session_not_found"))?;
         if query.index >= session.total_chunks {
-            return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_chunk_index"));
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_chunk_index",
+            ));
         }
         let offset = validate_chunk_bounds(
             session.total_size,
@@ -2564,7 +2679,10 @@ pub async fn complete_chunked_upload(
         };
         let (dest_path, rel_path) = resolve_jailed_path(&workspace_root, &rel)?;
         if is_reserved_trash_rel(&rel_path) {
-            return Err(ApiError::new(StatusCode::BAD_REQUEST, "cannot write into .trash"));
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "cannot write into .trash",
+            ));
         }
         if let Ok(Some(lock)) = store.check_lock_conflict(&rel_path, "user") {
             return Err(ApiError::new(
@@ -2588,14 +2706,20 @@ pub async fn complete_chunked_upload(
         }
         if let Ok(meta) = std::fs::metadata(&dest_path) {
             let cur_rev = file_revision(&meta);
-            let _ = store.capture_snapshot(&dest_path, &rel_path, &cur_rev, "upload", "分片上传覆盖前快照");
+            let _ = store.capture_snapshot(
+                &dest_path,
+                &rel_path,
+                &cur_rev,
+                "upload",
+                "分片上传覆盖前快照",
+            );
         }
         if std::fs::rename(&temp_path, &dest_path).is_err() {
             // Cross-device fallback: copy into a sibling temp file, fsync, then atomically rename
             // so a failure can never leave a half-written destination or follow a symlink.
-            let parent = dest_path
-                .parent()
-                .ok_or_else(|| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "invalid destination"))?;
+            let parent = dest_path.parent().ok_or_else(|| {
+                ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "invalid destination")
+            })?;
             let tmp = parent.join(format!(
                 ".{}.upload-{}",
                 session.filename.replace(['/', '\\', '\0'], "_"),
@@ -2674,11 +2798,9 @@ where
             .resolve_to_addrs(&host, &addrs)
             .build()
             .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        let resp = client
-            .get(url.clone())
-            .send()
-            .await
-            .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, format!("离线下载请求失败：{e}")))?;
+        let resp = client.get(url.clone()).send().await.map_err(|e| {
+            ApiError::new(StatusCode::BAD_GATEWAY, format!("离线下载请求失败：{e}"))
+        })?;
         if matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
             let Some(location) = resp
                 .headers()
@@ -2686,15 +2808,18 @@ where
                 .and_then(|v| v.to_str().ok())
                 .map(|s| s.to_owned())
             else {
-                return Err(ApiError::new(StatusCode::BAD_GATEWAY, "重定向缺少 Location"));
+                return Err(ApiError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "重定向缺少 Location",
+                ));
             };
             hops += 1;
             if hops > MAX_FETCH_REDIRECTS {
                 return Err(ApiError::new(StatusCode::BAD_GATEWAY, "重定向次数过多"));
             }
-            url = url
-                .join(&location)
-                .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("无效重定向地址：{e}")))?;
+            url = url.join(&location).map_err(|e| {
+                ApiError::new(StatusCode::BAD_REQUEST, format!("无效重定向地址：{e}"))
+            })?;
             continue;
         }
         break resp;
@@ -2708,7 +2833,10 @@ where
     }
     if let Some(len) = resp.content_length() {
         if len > max_bytes {
-            return Err(ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "file_too_large"));
+            return Err(ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "file_too_large",
+            ));
         }
     }
 
@@ -2734,7 +2862,10 @@ where
         written = written.saturating_add(chunk.len() as u64);
         if written > max_bytes {
             // `guard` drops here and unlinks the partial temp file.
-            return Err(ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "file_too_large"));
+            return Err(ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "file_too_large",
+            ));
         }
         file.write_all(&chunk)
             .await
@@ -2791,7 +2922,10 @@ pub async fn fetch_url_to_workspace(
     };
     let (dest_path, rel_path) = resolve_jailed_path(&state.workspace_root, &rel)?;
     if is_reserved_trash_rel(&rel_path) {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "cannot write into .trash"));
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "cannot write into .trash",
+        ));
     }
     if let Ok(Some(lock)) = wb.store.check_lock_conflict(&rel_path, "user") {
         return Err(ApiError::new(
@@ -2888,7 +3022,10 @@ pub async fn batch_file_ops(
                     let trash_dir = canonical_root.join(".trash");
                     let _ = std::fs::create_dir_all(&trash_dir);
                     let meta = std::fs::metadata(&src_path).ok();
-                    let base_name = src_path.file_name().and_then(|n| n.to_str()).unwrap_or("item");
+                    let base_name = src_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("item");
                     let dest_name = format!(
                         "{}-{}-{base_name}",
                         Utc::now().timestamp_millis(),
@@ -2897,7 +3034,9 @@ pub async fn batch_file_ops(
                     match std::fs::rename(&src_path, trash_dir.join(&dest_name)) {
                         Ok(()) => {
                             let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
-                            let sz = meta.map(|m| if m.is_dir() { 0 } else { m.len() }).unwrap_or(0);
+                            let sz = meta
+                                .map(|m| if m.is_dir() { 0 } else { m.len() })
+                                .unwrap_or(0);
                             store.record_trash(
                                 &dest_name,
                                 &src_rel,
@@ -2919,7 +3058,9 @@ pub async fn batch_file_ops(
                     } else {
                         format!("{}/{}", body.target_dir.trim().trim_matches('/'), base_name)
                     };
-                    let Ok((dst_path, dst_rel)) = resolve_jailed_path(&workspace_root, &dst_rel_raw) else {
+                    let Ok((dst_path, dst_rel)) =
+                        resolve_jailed_path(&workspace_root, &dst_rel_raw)
+                    else {
                         errors.push(json!({ "path": src_rel, "error": "invalid_target" }));
                         continue;
                     };
@@ -2942,13 +3083,17 @@ pub async fn batch_file_ops(
                                 store.rename_path_refs(&src_rel, &dst_rel);
                                 succeeded.push(dst_rel);
                             }
-                            Err(e) => errors.push(json!({ "path": src_rel, "error": e.to_string() })),
+                            Err(e) => {
+                                errors.push(json!({ "path": src_rel, "error": e.to_string() }))
+                            }
                         }
                     } else {
                         let mut count = 0usize;
                         match copy_dir_recursive_jailed(&src_path, &dst_path, &mut count, 5_000) {
                             Ok(()) => succeeded.push(dst_rel),
-                            Err(_) => errors.push(json!({ "path": src_rel, "error": "copy_failed" })),
+                            Err(_) => {
+                                errors.push(json!({ "path": src_rel, "error": "copy_failed" }))
+                            }
                         }
                     }
                 }
@@ -2963,7 +3108,10 @@ pub async fn batch_file_ops(
                     succeeded.push(src_rel);
                 }
                 "tag" => {
-                    let mut existing = store.get_metadata(&src_rel).map(|m| m.tags).unwrap_or_default();
+                    let mut existing = store
+                        .get_metadata(&src_rel)
+                        .map(|m| m.tags)
+                        .unwrap_or_default();
                     if let Some(new_tags) = &body.tags {
                         for t in new_tags {
                             let clean = t.trim().to_owned();
@@ -2976,7 +3124,10 @@ pub async fn batch_file_ops(
                     succeeded.push(src_rel);
                 }
                 _ => {
-                    return Err(ApiError::new(StatusCode::BAD_REQUEST, "unsupported_batch_op"));
+                    return Err(ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "unsupported_batch_op",
+                    ));
                 }
             }
         }
@@ -3213,7 +3364,7 @@ pub async fn get_file_meta(
 ) -> Result<Json<Value>, ApiError> {
     let workspace_root = state.workspace_root.clone();
     let store = wb.store.clone();
-    let issues_store = state.issues.clone();
+    let projects_store = state.projects.clone();
     let lib_store = lib.store.clone();
     let payload = run_blocking_io(move || {
         let (abs, rel) = resolve_jailed_path(&workspace_root, &query.path)?;
@@ -3249,21 +3400,33 @@ pub async fn get_file_meta(
             .and_then(|n| n.to_str())
             .unwrap_or(&rel)
             .to_lowercase();
-        let related_issues: Vec<Value> = issues_store
-            .list(None, None, 200)
+        let related_issues: Vec<Value> = projects_store
+            .list_tasks_global(crate::projects::GlobalTaskFilter {
+                limit: Some(200),
+                ..Default::default()
+            })
             .unwrap_or_default()
             .into_iter()
-            .filter(|iss| {
-                let hay = format!("{} {} {}", iss.title, iss.detail, iss.project).to_lowercase();
-                hay.contains(&needle) || (!base_name.is_empty() && base_name.len() > 3 && hay.contains(&base_name))
+            .filter(|t| {
+                let hay = format!(
+                    "{} {} {} {}",
+                    t.title, t.description, t.project_slug, t.project_name
+                )
+                .to_lowercase();
+                hay.contains(&needle)
+                    || (!base_name.is_empty() && base_name.len() > 3 && hay.contains(&base_name))
             })
             .take(10)
-            .map(|iss| {
+            .map(|t| {
                 json!({
-                    "id": iss.id,
-                    "title": iss.title,
-                    "status": iss.status,
-                    "kind": iss.kind,
+                    "id": t.seq,
+                    "task_id": t.id,
+                    "seq": t.seq,
+                    "project_id": t.project_id,
+                    "project_slug": t.project_slug,
+                    "title": t.title,
+                    "status": t.workflow_status,
+                    "kind": t.kind,
                 })
             })
             .collect();
@@ -3275,7 +3438,10 @@ pub async fn get_file_meta(
             .filter(|doc| {
                 let sp = doc.source_path.to_lowercase();
                 let title = doc.title.to_lowercase();
-                sp.contains(&needle) || (!base_name.is_empty() && base_name.len() > 3 && (sp.contains(&base_name) || title.contains(&base_name)))
+                sp.contains(&needle)
+                    || (!base_name.is_empty()
+                        && base_name.len() > 3
+                        && (sp.contains(&base_name) || title.contains(&base_name)))
             })
             .take(10)
             .map(|doc| {
@@ -3337,7 +3503,10 @@ pub async fn acquire_file_lock(
     } else {
         body.owner.trim()
     };
-    match wb.store.acquire_lock(&rel, owner, &body.reason, body.ttl_secs) {
+    match wb
+        .store
+        .acquire_lock(&rel, owner, &body.reason, body.ttl_secs)
+    {
         Ok(lock) => Ok(Json(json!({ "ok": true, "lock": lock }))),
         Err(e) if e.starts_with("file_locked:") => Err(ApiError::new(StatusCode::LOCKED, e)),
         Err(e) => Err(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e)),
@@ -3538,8 +3707,8 @@ pub async fn list_archive_file(
         if !abs.is_file() {
             return Err(ApiError::new(StatusCode::NOT_FOUND, "file_not_found"));
         }
-        let entries = list_archive_entries(&abs)
-            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+        let entries =
+            list_archive_entries(&abs).map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
         Ok(json!({ "path": rel, "entries": entries }))
     })
     .await?;
@@ -3671,9 +3840,9 @@ pub(crate) fn guess_mime(path: &Path) -> &'static str {
         Some("mkv") => "video/x-matroska",
         Some("json" | "excalidraw" | "smm" | "mind") => "application/json; charset=utf-8",
         Some(
-            "md" | "mdx" | "txt" | "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py"
-            | "go" | "java" | "c" | "h" | "cpp" | "hpp" | "css" | "scss" | "yaml" | "yml"
-            | "toml" | "xml" | "drawio" | "csv" | "tsv" | "sh" | "sql" | "ini" | "conf",
+            "md" | "mdx" | "txt" | "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "go"
+            | "java" | "c" | "h" | "cpp" | "hpp" | "css" | "scss" | "yaml" | "yml" | "toml" | "xml"
+            | "drawio" | "csv" | "tsv" | "sh" | "sql" | "ini" | "conf",
         ) => "text/plain; charset=utf-8",
         Some("html" | "htm") => "text/html; charset=utf-8",
         Some("pdf") => "application/pdf",
@@ -3822,7 +3991,10 @@ mod tests {
 
         for ip in ["8.8.8.8", "1.1.1.1", "93.184.216.34", "2606:4700::1111"] {
             let parsed: IpAddr = ip.parse().unwrap();
-            assert!(!is_disallowed_ssrf_ip(parsed), "expected {ip} to be allowed");
+            assert!(
+                !is_disallowed_ssrf_ip(parsed),
+                "expected {ip} to be allowed"
+            );
         }
     }
 
@@ -3916,7 +4088,8 @@ mod tests {
         srv.abort();
 
         // Under the cap -> atomic write succeeds, no residue.
-        let mut ok_resp = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n".to_vec();
+        let mut ok_resp =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n".to_vec();
         ok_resp.extend_from_slice(b"hello");
         let (port2, srv2) = spawn_mock_http(vec![ok_resp]).await;
         let url2 = reqwest::Url::parse(&format!("http://127.0.0.1:{port2}/ok.bin")).unwrap();
@@ -3956,7 +4129,10 @@ mod tests {
         assert!(compute_total_chunks(u64::MAX, 4 * 1024 * 1024).is_err());
         assert_eq!(ok_or_panic(compute_total_chunks(0, 4 * 1024 * 1024)), 1);
         assert_eq!(ok_or_panic(compute_total_chunks(1, 4 * 1024 * 1024)), 1);
-        assert_eq!(ok_or_panic(compute_total_chunks(8 * 1024 * 1024 + 1, 4 * 1024 * 1024)), 3);
+        assert_eq!(
+            ok_or_panic(compute_total_chunks(8 * 1024 * 1024 + 1, 4 * 1024 * 1024)),
+            3
+        );
 
         // Chunk bounds.
         let chunk = 4 * 1024 * 1024usize;

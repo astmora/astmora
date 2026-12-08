@@ -1,17 +1,20 @@
 use std::{
     collections::{BTreeMap, HashSet},
+    io::Write as _,
     path::{Path, PathBuf},
+    sync::OnceLock,
     time::Duration,
 };
 
 use chrono::Utc;
 use futures::StreamExt;
 use serde::Deserialize;
+use tokio::sync::Mutex as TokioMutex;
 
 use crate::{
     capability::{
-        blueprint::AgentBlueprint,
-        compute_tree_sha256, static_scan_blueprint_yaml, static_scan_pack, LoadedPack,
+        blueprint::AgentBlueprint, compute_tree_sha256, static_scan_blueprint_yaml,
+        static_scan_pack,
     },
     config::{ConfigStore, UpsertConfigItem},
     domain::{atomic_write_bytes, atomic_write_json, validate_id},
@@ -20,8 +23,8 @@ use crate::{
 
 use super::{
     protocol::{
-        AddMarketSourceRequest, MarketBlueprintEntry, MarketPluginEntry, MarketSopEntry,
-        PluginCapability, PluginConfigField, PluginMarketResponse, PluginMarketSource,
+        AddMarketSourceRequest, MarketBlueprintEntry, MarketPluginEntry, PluginCapability,
+        PluginConfigField, PluginMarketResponse, PluginMarketSource,
     },
     skill_plugins::MarketInstalledMeta,
 };
@@ -34,6 +37,332 @@ const MAX_SINGLE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_TOTAL_COPY_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_REGISTRY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BLUEPRINT_YAML_BYTES: usize = 1024 * 1024;
+/// Kernel-provided capabilities that must never be managed by the market lifecycle.
+const INTERNAL_KERNEL_PLUGIN_IDS: &[&str] = &["session-compact", "moralink"];
+
+/// A git lock file (or our own sync lock) older than this is treated as abandoned.
+const LOCK_STALE_SECS: u64 = 60;
+/// How long we wait for another process to release the repository sync lock.
+const SYNC_LOCK_WAIT: Duration = Duration::from_secs(10);
+/// Max depth when scanning `.git` for abandoned `*.lock` files.
+const MAX_GIT_LOCK_SCAN_DEPTH: usize = 4;
+
+/// Machine-readable failure classes surfaced to the UI (never raw git stderr).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarketErrorCode {
+    /// Never synced yet — the cache is empty and no failure occurred.
+    NotSynced,
+    /// Repository is locked by a stale lock file or by a concurrent sync.
+    StaleLock,
+    /// DNS / TCP / TLS / timeout failure while talking to the remote.
+    Network,
+    /// Remote rejected our credentials (or requires auth we do not have).
+    Auth,
+    /// `registry.json` missing, oversized or malformed.
+    Parse,
+    /// Market source location / branch configuration is invalid.
+    Config,
+    Unknown,
+}
+
+impl MarketErrorCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotSynced => "not_synced",
+            Self::StaleLock => "stale_lock",
+            Self::Network => "network",
+            Self::Auth => "auth",
+            Self::Parse => "parse",
+            Self::Config => "config",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// A sync failure split into a user-facing message (path-free, Chinese) and a
+/// raw detail string that is only ever written to the server log.
+#[derive(Clone, Debug)]
+pub struct MarketSyncError {
+    pub code: MarketErrorCode,
+    pub message: String,
+    pub detail: String,
+}
+
+impl MarketSyncError {
+    pub fn new(
+        code: MarketErrorCode,
+        message: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            detail: detail.into(),
+        }
+    }
+
+    /// Classifies a failed git invocation from its (raw, possibly localized) stderr.
+    pub fn from_git_failure(context: &str, stderr: &str) -> Self {
+        let detail = format!("{context}: {}", stderr.trim());
+        let code = classify_git_stderr(stderr);
+        Self::new(code, user_message_for(code), detail)
+    }
+}
+
+fn user_message_for(code: MarketErrorCode) -> &'static str {
+    match code {
+        MarketErrorCode::NotSynced => "远程仓库尚未同步，请点击「同步市场索引」拉取",
+        MarketErrorCode::StaleLock => {
+            "市场仓库正被占用或存在残留锁文件，已尝试自动清理，请稍后重试"
+        }
+        MarketErrorCode::Network => "无法连接插件市场仓库，请检查网络后重试",
+        MarketErrorCode::Auth => "插件市场仓库需要访问凭证，请检查市场源地址或凭证配置",
+        MarketErrorCode::Parse => "市场索引文件格式不正确，请联系市场源维护者",
+        MarketErrorCode::Config => "市场源地址或分支配置无效，请检查市场源设置",
+        MarketErrorCode::Unknown => "同步插件市场失败，请稍后重试",
+    }
+}
+
+/// Maps git stderr (English or localized) onto a stable error class.
+fn classify_git_stderr(stderr: &str) -> MarketErrorCode {
+    let s = stderr.to_lowercase();
+    if s.contains(".lock")
+        && (s.contains("file exists")
+            || s.contains("already exists")
+            || s.contains("unable to create")
+            || s.contains("another git process")
+            || s.contains("文件已存在")
+            || s.contains("无法创建")
+            || s.contains("另一 git 进程"))
+    {
+        return MarketErrorCode::StaleLock;
+    }
+    if s.contains("authentication failed")
+        || s.contains("could not read username")
+        || s.contains("could not read password")
+        || s.contains("terminal prompts disabled")
+        || s.contains("permission denied (publickey)")
+        || s.contains("invalid username or password")
+        || s.contains("认证失败")
+        || s.contains("鉴权失败")
+        || s.contains("没有权限")
+    {
+        return MarketErrorCode::Auth;
+    }
+    if s.contains("could not resolve host")
+        || s.contains("connection refused")
+        || s.contains("connection timed out")
+        || s.contains("operation timed out")
+        || s.contains("timed out")
+        || s.contains("network is unreachable")
+        || s.contains("failed to connect")
+        || s.contains("unable to access")
+        || s.contains("empty reply from server")
+        || s.contains("无法解析主机")
+        || s.contains("连接被拒绝")
+        || s.contains("连接超时")
+        || s.contains("网络不可达")
+        || s.contains("无法访问")
+    {
+        return MarketErrorCode::Network;
+    }
+    MarketErrorCode::Unknown
+}
+
+/// Process-wide mutex serializing every market git sync (in-process互斥).
+fn market_sync_mutex() -> &'static TokioMutex<()> {
+    static MUTEX: OnceLock<TokioMutex<()>> = OnceLock::new();
+    MUTEX.get_or_init(|| TokioMutex::new(()))
+}
+
+fn file_age_secs(path: &Path) -> Option<u64> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    modified.elapsed().ok().map(|d| d.as_secs())
+}
+
+fn is_stale_file(path: &Path, threshold_secs: u64) -> bool {
+    match file_age_secs(path) {
+        Some(age) => age >= threshold_secs,
+        // Unreadable timestamps are treated as stale so we never deadlock forever.
+        None => true,
+    }
+}
+
+/// Cross-process repository lock guarding `git fetch`/`clone` on a cache dir.
+/// Removed on drop; abandoned locks older than [`LOCK_STALE_SECS`] are taken over.
+struct RepoSyncLock {
+    path: PathBuf,
+}
+
+impl RepoSyncLock {
+    async fn acquire(cache_dir: &Path) -> Result<Self, MarketSyncError> {
+        Self::acquire_with_wait(cache_dir, SYNC_LOCK_WAIT).await
+    }
+
+    async fn acquire_with_wait(cache_dir: &Path, wait: Duration) -> Result<Self, MarketSyncError> {
+        let lock_path = match (cache_dir.parent(), cache_dir.file_name()) {
+            (Some(parent), Some(name)) => {
+                parent.join(format!(".{}.astmora-sync.lock", name.to_string_lossy()))
+            }
+            _ => cache_dir.join(".astmora-sync.lock"),
+        };
+        if let Some(parent) = lock_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                MarketSyncError::new(
+                    MarketErrorCode::Unknown,
+                    user_message_for(MarketErrorCode::Unknown),
+                    format!("创建市场缓存目录失败: {e}"),
+                )
+            })?;
+        }
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut file) => {
+                    let _ = file.write_all(
+                        format!("{}\n{}\n", std::process::id(), Utc::now().to_rfc3339()).as_bytes(),
+                    );
+                    return Ok(Self { path: lock_path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if is_stale_file(&lock_path, LOCK_STALE_SECS) {
+                        tracing::warn!(
+                            path = %lock_path.display(),
+                            "taking over abandoned plugin market sync lock"
+                        );
+                        let _ = std::fs::remove_file(&lock_path);
+                        continue;
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(MarketSyncError::new(
+                            MarketErrorCode::StaleLock,
+                            "另一个同步任务正在进行，请稍后重试",
+                            format!("sync lock busy: {}", lock_path.display()),
+                        ));
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                Err(e) => {
+                    return Err(MarketSyncError::new(
+                        MarketErrorCode::Unknown,
+                        user_message_for(MarketErrorCode::Unknown),
+                        format!("创建同步锁失败 `{}`: {e}", lock_path.display()),
+                    ))
+                }
+            }
+        }
+    }
+}
+
+impl Drop for RepoSyncLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Linux-only best-effort probe: is any other live `git` process working inside `cache_dir`?
+#[cfg(target_os = "linux")]
+fn has_active_git_process(cache_dir: &Path) -> bool {
+    let needle = cache_dir.to_string_lossy().to_string();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    let my_pid = std::process::id();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid_str) = name.to_str() else {
+            continue;
+        };
+        if !pid_str.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if pid_str.parse::<u32>() == Ok(my_pid) {
+            continue;
+        }
+        let Ok(raw) = std::fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        let cmd = String::from_utf8_lossy(&raw).replace('\0', " ");
+        if cmd.contains("git") && cmd.contains(&needle) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(target_os = "linux"))]
+fn has_active_git_process(_cache_dir: &Path) -> bool {
+    false
+}
+
+fn collect_git_lock_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > MAX_GIT_LOCK_SCAN_DEPTH {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            collect_git_lock_files(&path, depth + 1, out);
+        } else if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".lock"))
+        {
+            out.push(path);
+        }
+    }
+}
+
+/// Removes abandoned `*.lock` files left behind by a crashed `git fetch`.
+/// A lock is only removed when no other live git process is using the repository,
+/// or when it is older than [`LOCK_STALE_SECS`]. Returns the number of removed files.
+fn clear_stale_git_locks(cache_dir: &Path) -> Result<usize, MarketSyncError> {
+    let git_dir = cache_dir.join(".git");
+    if !git_dir.is_dir() {
+        return Ok(0);
+    }
+    let mut locks = Vec::new();
+    collect_git_lock_files(&git_dir, 0, &mut locks);
+    if locks.is_empty() {
+        return Ok(0);
+    }
+    let active = has_active_git_process(cache_dir);
+    let mut removed = 0usize;
+    for lock in locks {
+        if active && !is_stale_file(&lock, LOCK_STALE_SECS) {
+            tracing::warn!(
+                path = %lock.display(),
+                "skipping fresh git lock owned by a live git process"
+            );
+            continue;
+        }
+        match std::fs::remove_file(&lock) {
+            Ok(()) => {
+                removed += 1;
+                tracing::warn!(path = %lock.display(), "removed abandoned git lock file");
+            }
+            Err(e) => {
+                return Err(MarketSyncError::new(
+                    MarketErrorCode::StaleLock,
+                    "市场仓库存在残留锁文件且无法自动清理，请稍后重试",
+                    format!("清理锁文件失败 `{}`: {e}", lock.display()),
+                ))
+            }
+        }
+    }
+    Ok(removed)
+}
 
 /// Hardened git configuration injected before every sub-command.
 const GIT_SAFE_ARGS: &[&str] = &[
@@ -55,8 +384,6 @@ struct RegistryFile {
     schema_version: u32,
     #[serde(default)]
     plugins: BTreeMap<String, RegistryPluginEntry>,
-    #[serde(default)]
-    sops: BTreeMap<String, RegistrySopEntry>,
     #[serde(default)]
     blueprints: BTreeMap<String, RegistryBlueprintEntry>,
 }
@@ -103,28 +430,6 @@ struct RegistryPluginEntry {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-struct RegistrySopEntry {
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    latest: String,
-    #[serde(default)]
-    category: String,
-    #[serde(default)]
-    tags: Vec<String>,
-    #[serde(default)]
-    description: String,
-    #[serde(default)]
-    main_plugins: Vec<String>,
-    #[serde(default)]
-    fork_plugins: Vec<String>,
-    #[serde(default)]
-    requires_plugins: Vec<String>,
-    #[serde(default)]
-    versions: BTreeMap<String, RegistryVersionEntry>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
 struct RegistryBlueprintEntry {
     #[serde(default)]
     name: String,
@@ -136,8 +441,6 @@ struct RegistryBlueprintEntry {
     description: String,
     #[serde(default)]
     path: String,
-    #[serde(default)]
-    requires_sops: Vec<String>,
     #[serde(default)]
     requires_plugins: Vec<String>,
     #[serde(default)]
@@ -202,8 +505,11 @@ fn copy_dir_filtered_with(
     if !src.is_dir() {
         return Err(format!("源目录不存在: {}", src.display()));
     }
-    std::fs::create_dir_all(dst).map_err(|e| format!("创建目标目录失败 `{}`: {e}", dst.display()))?;
-    for entry in std::fs::read_dir(src).map_err(|e| format!("读取目录失败 `{}`: {e}", src.display()))? {
+    std::fs::create_dir_all(dst)
+        .map_err(|e| format!("创建目标目录失败 `{}`: {e}", dst.display()))?;
+    for entry in
+        std::fs::read_dir(src).map_err(|e| format!("读取目录失败 `{}`: {e}", src.display()))?
+    {
         let entry = entry.map_err(|e| e.to_string())?;
         let path = entry.path();
         let file_name = entry.file_name();
@@ -231,7 +537,10 @@ fn copy_dir_filtered_with(
                 ));
             }
             if budget.total_bytes.saturating_add(meta.len()) > budget.max_total_bytes {
-                return Err(format!("复制总字节超过上限 {} 字节", budget.max_total_bytes));
+                return Err(format!(
+                    "复制总字节超过上限 {} 字节",
+                    budget.max_total_bytes
+                ));
             }
             budget.files += 1;
             let bytes = std::fs::read(&path)
@@ -340,9 +649,67 @@ fn parse_registry_bytes(raw: &[u8]) -> Result<RegistryFile, String> {
     let reg: RegistryFile =
         serde_json::from_slice(raw).map_err(|e| format!("解析 registry.json 失败: {e}"))?;
     if reg.schema_version != 2 {
-        return Err(format!("不支持的仓库 schema_version={}", reg.schema_version));
+        return Err(format!(
+            "不支持的仓库 schema_version={}",
+            reg.schema_version
+        ));
     }
     Ok(reg)
+}
+
+/// Collects the version keys of a registry entry sorted ascending with a
+/// semver-ish comparison (numeric segments first, then pre-release/other).
+fn sorted_version_keys(versions: &BTreeMap<String, RegistryVersionEntry>) -> Vec<String> {
+    let mut keys: Vec<String> = versions.keys().cloned().collect();
+    keys.sort_by(|a, b| compare_version_keys(a, b));
+    keys
+}
+
+fn version_core_segments(v: &str) -> Vec<u64> {
+    v.split('.')
+        .map(|seg| {
+            seg.chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .parse::<u64>()
+                .unwrap_or(0)
+        })
+        .collect()
+}
+
+/// Lenient version comparison: compares numeric dot segments, then falls back
+/// to plain string comparison for the tail (covers `1.0.2` vs `1.0.2-beta`).
+fn compare_version_keys(a: &str, b: &str) -> std::cmp::Ordering {
+    let (sa, sb) = (version_core_segments(a), version_core_segments(b));
+    for i in 0..sa.len().max(sb.len()) {
+        let na = sa.get(i).copied().unwrap_or(0);
+        let nb = sb.get(i).copied().unwrap_or(0);
+        if na != nb {
+            return na.cmp(&nb);
+        }
+    }
+    a.cmp(b)
+}
+
+/// Resolves the concrete `RegistryVersionEntry` for a requested version:
+/// `None` (or empty) maps to `entry.latest`, otherwise the key must exist.
+fn resolve_version_entry<'a>(
+    item_kind: &str,
+    item_id: &str,
+    latest: &str,
+    versions: &'a BTreeMap<String, RegistryVersionEntry>,
+    requested: Option<&str>,
+) -> Result<(&'a RegistryVersionEntry, String), String> {
+    let wanted = requested.map(str::trim).filter(|s| !s.is_empty());
+    let version = match wanted {
+        Some(v) => v.to_owned(),
+        None => latest.to_owned(),
+    };
+    let ver_entry = versions.get(&version).ok_or_else(|| {
+        let known = sorted_version_keys(versions).join(", ");
+        format!("{item_kind} `{item_id}` 不存在版本 `{version}`（可用版本: {known}）")
+    })?;
+    Ok((ver_entry, version))
 }
 
 async fn read_bounded_http_bytes(resp: reqwest::Response, cap: usize) -> Result<Vec<u8>, String> {
@@ -379,8 +746,8 @@ fn read_bounded_file_to_string(path: &Path, cap: usize) -> Result<String, String
             meta.len()
         ));
     }
-    let raw =
-        std::fs::read_to_string(path).map_err(|e| format!("读取 `{}` 失败: {e}", path.display()))?;
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("读取 `{}` 失败: {e}", path.display()))?;
     if raw.len() > cap {
         return Err(format!(
             "文件过大 `{}`: {} 字节 > 上限 {cap} 字节",
@@ -451,6 +818,37 @@ fn replace_dir_atomically(
     Ok(())
 }
 
+/// Transactional directory removal: move the target aside to a sibling
+/// `.rm-<name>-<uid>` directory first, then delete; if anything fails after
+/// the move, restore the original directory so the install stays usable.
+fn remove_dir_transactionally(dest_dir: &Path) -> Result<(), String> {
+    let parent = dest_dir
+        .parent()
+        .ok_or_else(|| format!("无法解析目录父路径: {}", dest_dir.display()))?;
+    let name = dest_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("非法目录名: {}", dest_dir.display()))?
+        .to_owned();
+    let uid = uuid::Uuid::new_v4().simple().to_string();
+    let aside = parent.join(format!(".rm-{name}-{uid}"));
+
+    std::fs::rename(dest_dir, &aside)
+        .map_err(|e| format!("移除插件目录失败 `{}`: {e}", dest_dir.display()))?;
+    if let Err(e) = std::fs::remove_dir_all(&aside) {
+        // Restore so the previous install remains usable.
+        let restored = std::fs::rename(&aside, dest_dir).is_ok();
+        if !restored {
+            return Err(format!(
+                "清理插件目录失败且无法恢复原目录 `{}`: {e}",
+                aside.display()
+            ));
+        }
+        return Err(format!("清理插件目录失败 `{}`: {e}", aside.display()));
+    }
+    Ok(())
+}
+
 fn detect_default_official_location(cap_root: &Path) -> String {
     if let Ok(env_url) = std::env::var("ASTMORA_PLUGINS_REPO_URL") {
         let trimmed = env_url.trim();
@@ -491,49 +889,164 @@ fn git_base_args() -> Vec<String> {
     GIT_SAFE_ARGS.iter().map(|s| (*s).to_owned()).collect()
 }
 
-async fn run_git_sync(location: &str, branch: &str, cache_dir: &Path) -> Result<(), String> {
-    let location = validate_http_market_url(location)?;
-    let branch = validate_git_branch(branch)?;
-    if let Some(parent) = cache_dir.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("创建市场缓存目录失败: {e}"))?;
-    }
-    let git_dir = cache_dir.join(".git");
-    let cache_str = cache_dir.to_string_lossy().to_string();
-    let status = if git_dir.is_dir() {
-        let mut args = git_base_args();
-        for s in ["-C", &cache_str, "fetch", "--depth", "1", "origin", "--", &branch] {
-            args.push(s.to_owned());
-        }
-        let fetch = run_git_command(&args).await?;
-        if !fetch.status.success() {
-            return Err(format!(
-                "git fetch 失败: {}",
-                String::from_utf8_lossy(&fetch.stderr).trim()
-            ));
-        }
-        let mut args = git_base_args();
-        for s in ["-C", &cache_str, "checkout", "-B", &branch, "FETCH_HEAD", "--"] {
-            args.push(s.to_owned());
-        }
-        run_git_command(&args).await?
-    } else {
-        if cache_dir.exists() {
-            let _ = std::fs::remove_dir_all(cache_dir);
-        }
-        let mut args = git_base_args();
-        for s in ["clone", "--depth", "1", "--branch", &branch, "--", &location, &cache_str] {
-            args.push(s.to_owned());
-        }
-        run_git_command(&args).await?
-    };
-
-    if !status.status.success() {
-        return Err(format!(
-            "同步仓库失败 `{location}`: {}",
-            String::from_utf8_lossy(&status.stderr).trim()
+async fn git_output_to_result(
+    context: &str,
+    output: Result<std::process::Output, String>,
+) -> Result<std::process::Output, MarketSyncError> {
+    let output = output.map_err(|e| {
+        // Timeouts / spawn failures are connectivity-class problems for the user.
+        let code = if e.contains("超时") || e.contains("timed out") {
+            MarketErrorCode::Network
+        } else {
+            MarketErrorCode::Unknown
+        };
+        MarketSyncError::new(code, user_message_for(code), format!("{context}: {e}"))
+    })?;
+    if !output.status.success() {
+        return Err(MarketSyncError::from_git_failure(
+            context,
+            &String::from_utf8_lossy(&output.stderr),
         ));
     }
+    Ok(output)
+}
+
+async fn git_fetch_and_checkout(
+    location: &str,
+    branch: &str,
+    cache_dir: &Path,
+) -> Result<(), MarketSyncError> {
+    let cache_str = cache_dir.to_string_lossy().to_string();
+    // Self-heal a stale cached remote (e.g. an old ssh URL after the source moved).
+    let mut args = git_base_args();
+    for s in ["-C", &cache_str, "remote", "set-url", "origin", location] {
+        args.push(s.to_owned());
+    }
+    if let Err(e) = run_git_command(&args).await {
+        tracing::warn!(detail = %e, "failed to align cached market remote url");
+    }
+
+    let mut args = git_base_args();
+    for s in [
+        "-C", &cache_str, "fetch", "--depth", "1", "origin", "--", &branch,
+    ] {
+        args.push(s.to_owned());
+    }
+    git_output_to_result("git fetch", run_git_command(&args).await).await?;
+
+    let mut args = git_base_args();
+    for s in [
+        "-C",
+        &cache_str,
+        "checkout",
+        "-B",
+        &branch,
+        "FETCH_HEAD",
+        "--",
+    ] {
+        args.push(s.to_owned());
+    }
+    git_output_to_result("git checkout", run_git_command(&args).await).await?;
     Ok(())
+}
+
+async fn git_clone_fresh(
+    location: &str,
+    branch: &str,
+    cache_dir: &Path,
+) -> Result<(), MarketSyncError> {
+    if cache_dir.exists() {
+        let _ = std::fs::remove_dir_all(cache_dir);
+    }
+    let cache_str = cache_dir.to_string_lossy().to_string();
+    let mut args = git_base_args();
+    for s in [
+        "clone", "--depth", "1", "--branch", &branch, "--", &location, &cache_str,
+    ] {
+        args.push(s.to_owned());
+    }
+    git_output_to_result("git clone", run_git_command(&args).await).await?;
+    Ok(())
+}
+
+/// Syncs the cached market repository, self-healing abandoned git locks:
+/// process-wide mutex + cross-process file lock, stale `*.lock` cleanup,
+/// one retry, then a disposable-cache fresh clone as last resort.
+async fn run_git_sync(
+    location: &str,
+    branch: &str,
+    cache_dir: &Path,
+) -> Result<(), MarketSyncError> {
+    let location = validate_http_market_url(location).map_err(|e| {
+        MarketSyncError::new(
+            MarketErrorCode::Config,
+            user_message_for(MarketErrorCode::Config),
+            e,
+        )
+    })?;
+    let branch = validate_git_branch(branch).map_err(|e| {
+        MarketSyncError::new(
+            MarketErrorCode::Config,
+            user_message_for(MarketErrorCode::Config),
+            e,
+        )
+    })?;
+    if let Some(parent) = cache_dir.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            MarketSyncError::new(
+                MarketErrorCode::Unknown,
+                user_message_for(MarketErrorCode::Unknown),
+                format!("创建市场缓存目录失败: {e}"),
+            )
+        })?;
+    }
+
+    let _process_guard = market_sync_mutex().lock().await;
+    let _file_guard = RepoSyncLock::acquire(cache_dir).await?;
+
+    if !cache_dir.join(".git").is_dir() {
+        return git_clone_fresh(&location, &branch, cache_dir).await;
+    }
+
+    // Proactively drop locks abandoned by a crashed git process.
+    if let Err(err) = clear_stale_git_locks(cache_dir) {
+        tracing::warn!(detail = %err.detail, "pre-flight stale git lock cleanup failed");
+    }
+
+    match git_fetch_and_checkout(&location, &branch, cache_dir).await {
+        Ok(()) => Ok(()),
+        Err(err) if err.code == MarketErrorCode::StaleLock => {
+            tracing::warn!(detail = %err.detail, "git sync hit a lock; cleaning and retrying once");
+            clear_stale_git_locks(cache_dir)?;
+            match git_fetch_and_checkout(&location, &branch, cache_dir).await {
+                Ok(()) => Ok(()),
+                Err(retry_err) if retry_err.code == MarketErrorCode::StaleLock => {
+                    // The cache is disposable: rebuild it from scratch instead of
+                    // leaving the market permanently broken.
+                    tracing::warn!(
+                        detail = %retry_err.detail,
+                        "git sync still locked after cleanup; re-cloning market cache"
+                    );
+                    git_clone_fresh(&location, &branch, cache_dir).await
+                }
+                Err(retry_err) => Err(retry_err),
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Applies a failure to a source: only the curated Chinese message reaches the
+/// API payload, while the raw detail (paths, git stderr) stays in the server log.
+fn apply_source_error(src: &mut PluginMarketSource, err: MarketSyncError) {
+    tracing::warn!(
+        source = %src.id,
+        code = err.code.as_str(),
+        detail = %err.detail,
+        "plugin market source unavailable"
+    );
+    src.last_error = Some(err.message);
+    src.last_error_code = Some(err.code.as_str().to_owned());
 }
 
 #[derive(Clone)]
@@ -557,7 +1070,10 @@ impl PluginMarketManager {
     }
 
     fn cache_root(&self) -> PathBuf {
-        self.runtime.capabilities().root().join(".plugin-market-cache")
+        self.runtime
+            .capabilities()
+            .root()
+            .join(".plugin-market-cache")
     }
 
     fn official_source(&self) -> PluginMarketSource {
@@ -569,6 +1085,7 @@ impl PluginMarketManager {
             builtin: true,
             last_synced_at: None,
             last_error: None,
+            last_error_code: None,
         }
     }
 
@@ -589,8 +1106,10 @@ impl PluginMarketManager {
         if let Ok(saved) = serde_json::from_str::<Vec<PluginMarketSource>>(&item.value) {
             for s in saved {
                 if s.id == "official" {
-                    sources[0].last_synced_at = s.last_synced_at.or(sources[0].last_synced_at.clone());
+                    sources[0].last_synced_at =
+                        s.last_synced_at.or(sources[0].last_synced_at.clone());
                     sources[0].last_error = s.last_error;
+                    sources[0].last_error_code = s.last_error_code;
                 } else {
                     sources.push(s);
                 }
@@ -600,8 +1119,8 @@ impl PluginMarketManager {
     }
 
     fn save_sources(&self, sources: &[PluginMarketSource]) -> Result<(), String> {
-        let json_str = serde_json::to_string(sources)
-            .map_err(|e| format!("序列化插件市场源失败: {e}"))?;
+        let json_str =
+            serde_json::to_string(sources).map_err(|e| format!("序列化插件市场源失败: {e}"))?;
         self.config
             .upsert_item(UpsertConfigItem {
                 key: CONFIG_KEY_PLUGIN_MARKET_SOURCES_JSON.to_owned(),
@@ -617,7 +1136,10 @@ impl PluginMarketManager {
         Ok(())
     }
 
-    pub fn add_source(&self, req: AddMarketSourceRequest) -> Result<Vec<PluginMarketSource>, String> {
+    pub fn add_source(
+        &self,
+        req: AddMarketSourceRequest,
+    ) -> Result<Vec<PluginMarketSource>, String> {
         let id = req.id.trim().to_owned();
         validate_id(&id).map_err(|e| format!("无效市场源 ID: {e}"))?;
         if id == "official" {
@@ -650,6 +1172,7 @@ impl PluginMarketManager {
             existing.location = location;
             existing.branch = branch;
             existing.last_error = None;
+            existing.last_error_code = None;
         } else {
             sources.push(PluginMarketSource {
                 id,
@@ -659,6 +1182,7 @@ impl PluginMarketManager {
                 builtin: false,
                 last_synced_at: None,
                 last_error: None,
+                last_error_code: None,
             });
         }
         self.save_sources(&sources)?;
@@ -684,7 +1208,11 @@ impl PluginMarketManager {
         Ok(sources)
     }
 
-    async fn read_source_registry(&self, mut src: PluginMarketSource, force_sync: bool) -> LoadedMarketSource {
+    async fn read_source_registry(
+        &self,
+        mut src: PluginMarketSource,
+        force_sync: bool,
+    ) -> LoadedMarketSource {
         let local_path = PathBuf::from(&src.location);
         if local_path.is_dir() {
             let reg_path = local_path.join("registry.json");
@@ -693,6 +1221,7 @@ impl PluginMarketManager {
             {
                 Ok(reg) => {
                     src.last_error = None;
+                    src.last_error_code = None;
                     if src.last_synced_at.is_none() || force_sync {
                         src.last_synced_at = Some(Utc::now().to_rfc3339());
                     }
@@ -703,7 +1232,14 @@ impl PluginMarketManager {
                     };
                 }
                 Err(e) => {
-                    src.last_error = Some(e);
+                    apply_source_error(
+                        &mut src,
+                        MarketSyncError::new(
+                            MarketErrorCode::Parse,
+                            user_message_for(MarketErrorCode::Parse),
+                            e,
+                        ),
+                    );
                     return LoadedMarketSource {
                         meta: src,
                         local_root: Some(local_path),
@@ -731,6 +1267,7 @@ impl PluginMarketManager {
                     {
                         Ok(reg) => {
                             src.last_error = None;
+                            src.last_error_code = None;
                             src.last_synced_at = Some(Utc::now().to_rfc3339());
                             return LoadedMarketSource {
                                 meta: src,
@@ -739,7 +1276,14 @@ impl PluginMarketManager {
                             };
                         }
                         Err(e) => {
-                            src.last_error = Some(e);
+                            apply_source_error(
+                                &mut src,
+                                MarketSyncError::new(
+                                    MarketErrorCode::Parse,
+                                    user_message_for(MarketErrorCode::Parse),
+                                    e,
+                                ),
+                            );
                         }
                     }
                 }
@@ -749,8 +1293,8 @@ impl PluginMarketManager {
         // Remote git repository cached locally
         let cache_dir = self.cache_root().join(&src.id);
         if force_sync {
-            if let Err(e) = run_git_sync(&src.location, &src.branch, &cache_dir).await {
-                src.last_error = Some(e);
+            if let Err(err) = run_git_sync(&src.location, &src.branch, &cache_dir).await {
+                apply_source_error(&mut src, err);
                 return LoadedMarketSource {
                     meta: src,
                     local_root: None,
@@ -766,6 +1310,7 @@ impl PluginMarketManager {
             {
                 Ok(reg) => {
                     src.last_error = None;
+                    src.last_error_code = None;
                     if src.last_synced_at.is_none() || force_sync {
                         src.last_synced_at = Some(Utc::now().to_rfc3339());
                     }
@@ -776,11 +1321,19 @@ impl PluginMarketManager {
                     };
                 }
                 Err(e) => {
-                    src.last_error = Some(format!("解析缓存索引失败: {e}"));
+                    apply_source_error(
+                        &mut src,
+                        MarketSyncError::new(
+                            MarketErrorCode::Parse,
+                            user_message_for(MarketErrorCode::Parse),
+                            format!("解析缓存索引失败: {e}"),
+                        ),
+                    );
                 }
             }
         } else if src.last_error.is_none() {
-            src.last_error = Some("远程仓库尚未同步，请点击「同步市场索引」拉取".to_owned());
+            src.last_error = Some(user_message_for(MarketErrorCode::NotSynced).to_owned());
+            src.last_error_code = Some(MarketErrorCode::NotSynced.as_str().to_owned());
         }
 
         LoadedMarketSource {
@@ -825,12 +1378,6 @@ impl PluginMarketManager {
                 installed_versions.insert(doc.id, ver);
             }
         }
-        let installed_packs: HashSet<String> = caps
-            .list_packs()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|p| p.id)
-            .collect();
         let installed_blueprints: HashSet<String> = caps
             .list_blueprints()
             .unwrap_or_default()
@@ -840,7 +1387,6 @@ impl PluginMarketManager {
 
         let mut sources = Vec::with_capacity(loaded.len());
         let mut plugins = Vec::new();
-        let mut sops = Vec::new();
         let mut blueprints = Vec::new();
 
         for src in loaded {
@@ -855,11 +1401,16 @@ impl PluginMarketManager {
                 let ver = entry.versions.get(&entry.latest);
                 let installed_version = installed_versions.get(&id).and_then(|v| v.clone());
                 let installed = caps.find_skill_anywhere(&id).ok().flatten().is_some();
+                let available_versions = sorted_version_keys(&entry.versions);
                 plugins.push(MarketPluginEntry {
                     id: id.clone(),
                     source_id: source_id.clone(),
                     source_name: source_name.clone(),
-                    name: if entry.name.trim().is_empty() { id } else { entry.name },
+                    name: if entry.name.trim().is_empty() {
+                        id
+                    } else {
+                        entry.name
+                    },
                     version: entry.latest,
                     category: entry.category,
                     tags: entry.tags,
@@ -872,32 +1423,7 @@ impl PluginMarketManager {
                     trained_target_count: ver.map(|v| v.trained_targets.len()).unwrap_or(0),
                     installed,
                     installed_version,
-                });
-            }
-
-            for (id, entry) in reg.sops {
-                let mut missing = Vec::new();
-                for req_pid in &entry.requires_plugins {
-                    if caps.find_skill_anywhere(req_pid).ok().flatten().is_none()
-                        && !missing.iter().any(|m| m == req_pid)
-                    {
-                        missing.push(req_pid.clone());
-                    }
-                }
-                sops.push(MarketSopEntry {
-                    id: id.clone(),
-                    source_id: source_id.clone(),
-                    source_name: source_name.clone(),
-                    name: if entry.name.trim().is_empty() { id.clone() } else { entry.name },
-                    version: entry.latest,
-                    category: entry.category,
-                    tags: entry.tags,
-                    description: entry.description,
-                    main_plugins: entry.main_plugins,
-                    fork_plugins: entry.fork_plugins,
-                    requires_plugins: entry.requires_plugins,
-                    missing_plugins: missing,
-                    installed: installed_packs.contains(&id),
+                    available_versions,
                 });
             }
 
@@ -906,11 +1432,14 @@ impl PluginMarketManager {
                     id: id.clone(),
                     source_id: source_id.clone(),
                     source_name: source_name.clone(),
-                    name: if entry.name.trim().is_empty() { id.clone() } else { entry.name },
+                    name: if entry.name.trim().is_empty() {
+                        id.clone()
+                    } else {
+                        entry.name
+                    },
                     version: entry.version,
                     category: entry.category,
                     description: entry.description,
-                    requires_sops: entry.requires_sops,
                     requires_plugins: entry.requires_plugins,
                     permission_mode: entry.permission_mode,
                     installed: installed_blueprints.contains(&id),
@@ -919,18 +1448,19 @@ impl PluginMarketManager {
         }
 
         plugins.sort_by(|a, b| a.id.cmp(&b.id));
-        sops.sort_by(|a, b| a.id.cmp(&b.id));
         blueprints.sort_by(|a, b| a.id.cmp(&b.id));
 
         PluginMarketResponse {
             sources,
             plugins,
-            sops,
             blueprints,
         }
     }
 
-    async fn resolve_local_source_for_install(&self, source_id: Option<&str>) -> Result<(PluginMarketSource, PathBuf, RegistryFile), String> {
+    async fn resolve_local_source_for_install(
+        &self,
+        source_id: Option<&str>,
+    ) -> Result<(PluginMarketSource, PathBuf, RegistryFile), String> {
         let sources = self.load_sources();
         let target_id = source_id.map(str::trim).filter(|s| !s.is_empty());
         let chosen = match target_id {
@@ -947,26 +1477,38 @@ impl PluginMarketManager {
         if loaded.local_root.is_none() || loaded.registry.is_none() {
             loaded = self.read_source_registry(chosen, true).await;
         }
-        let local_root = loaded
-            .local_root
-            .ok_or_else(|| loaded.meta.last_error.clone().unwrap_or_else(|| "市场源本地文件未就绪".to_owned()))?;
-        let registry = loaded
-            .registry
-            .ok_or_else(|| loaded.meta.last_error.clone().unwrap_or_else(|| "无法读取 registry.json".to_owned()))?;
+        let local_root = loaded.local_root.ok_or_else(|| {
+            loaded
+                .meta
+                .last_error
+                .clone()
+                .unwrap_or_else(|| "市场源本地文件未就绪".to_owned())
+        })?;
+        let registry = loaded.registry.ok_or_else(|| {
+            loaded
+                .meta
+                .last_error
+                .clone()
+                .unwrap_or_else(|| "无法读取 registry.json".to_owned())
+        })?;
         Ok((loaded.meta, local_root, registry))
     }
 
-    pub async fn install_plugin(&self, source_id: Option<&str>, plugin_id: &str) -> Result<String, String> {
+    pub async fn install_plugin(
+        &self,
+        source_id: Option<&str>,
+        plugin_id: &str,
+        version: Option<&str>,
+    ) -> Result<String, String> {
         validate_id(plugin_id).map_err(|e| format!("无效插件 ID: {e}"))?;
-        let (source_meta, repo_root, registry) = self.resolve_local_source_for_install(source_id).await?;
+        let (source_meta, repo_root, registry) =
+            self.resolve_local_source_for_install(source_id).await?;
         let entry = registry
             .plugins
             .get(plugin_id)
             .ok_or_else(|| format!("市场源 `{}` 中未找到插件 `{plugin_id}`", source_meta.id))?;
-        let ver_entry = entry
-            .versions
-            .get(&entry.latest)
-            .ok_or_else(|| format!("插件 `{plugin_id}` 缺少版本 `{}` 元数据", entry.latest))?;
+        let (ver_entry, version) =
+            resolve_version_entry("插件", plugin_id, &entry.latest, &entry.versions, version)?;
 
         let src_dir = safe_rel_path(&repo_root, &ver_entry.path)?;
         let stage = tempfile::tempdir().map_err(|e| format!("创建临时校验目录失败: {e}"))?;
@@ -982,8 +1524,8 @@ impl PluginMarketManager {
             }
         }
 
-        let scan = static_scan_pack(stage.path())
-            .map_err(|e| format!("执行插件安全扫描失败: {e}"))?;
+        let scan =
+            static_scan_pack(stage.path()).map_err(|e| format!("执行插件安全扫描失败: {e}"))?;
         if scan.blocked || !scan.passed {
             let reasons: Vec<String> = scan
                 .findings
@@ -1000,113 +1542,29 @@ impl PluginMarketManager {
         let meta = MarketInstalledMeta {
             source_id: source_meta.id,
             source_name: source_meta.name,
-            version: entry.latest.clone(),
+            version: version.clone(),
             tree_sha256: ver_entry.tree_sha256.clone(),
             installed_at: Utc::now().to_rfc3339(),
         };
         replace_dir_atomically(stage.path(), &dest_dir, &meta)?;
 
-        Ok(entry.latest.clone())
-    }
-
-    pub async fn install_sop(
-        &self,
-        source_id: Option<&str>,
-        sop_id: &str,
-    ) -> Result<(LoadedPack, Vec<String>), String> {
-        validate_id(sop_id).map_err(|e| format!("无效技能包 ID: {e}"))?;
-        if sop_id == "session-compact" {
-            return Err(format!("`{sop_id}` 为系统保留内核能力包，不能覆盖"));
-        }
-
-        let (source_meta, repo_root, registry) = self.resolve_local_source_for_install(source_id).await?;
-        let entry = registry
-            .sops
-            .get(sop_id)
-            .ok_or_else(|| format!("市场源 `{}` 中未找到 SOP `{sop_id}`", source_meta.id))?;
-        let ver_entry = entry
-            .versions
-            .get(&entry.latest)
-            .ok_or_else(|| format!("SOP `{sop_id}` 缺少版本 `{}` 元数据", entry.latest))?;
-
-        // Auto-install any missing required atomic plugins first.
-        let mut deps = Vec::new();
-        for pid in entry
-            .requires_plugins
-            .iter()
-            .chain(entry.main_plugins.iter())
-            .chain(entry.fork_plugins.iter())
-        {
-            if !deps.iter().any(|existing| existing == pid) {
-                deps.push(pid.clone());
-            }
-        }
-        let mut installed_deps = Vec::new();
-        let caps = self.runtime.capabilities();
-        for pid in deps {
-            if caps.find_skill_anywhere(&pid).ok().flatten().is_none() {
-                Box::pin(self.install_plugin(Some(&source_meta.id), &pid)).await?;
-                installed_deps.push(pid);
-            }
-        }
-
-        let src_dir = safe_rel_path(&repo_root, &ver_entry.path)?;
-        let stage = tempfile::tempdir().map_err(|e| format!("创建 SOP 临时校验目录失败: {e}"))?;
-        copy_dir_filtered(&src_dir, stage.path())?;
-
-        if let Some(expected_sha) = ver_entry.tree_sha256.as_deref() {
-            let actual_sha = compute_tree_sha256(stage.path())
-                .map_err(|e| format!("计算 SOP SHA-256 失败: {e}"))?;
-            if actual_sha != expected_sha {
-                return Err(format!(
-                    "SOP `{sop_id}` SHA-256 校验失败: 期望 {expected_sha}, 实际 {actual_sha}"
-                ));
-            }
-        }
-
-        let scan = static_scan_pack(stage.path())
-            .map_err(|e| format!("执行 SOP 安全扫描失败: {e}"))?;
-        if scan.blocked || !scan.passed {
-            let reasons: Vec<String> = scan
-                .findings
-                .into_iter()
-                .map(|f| format!("[{}] {}", f.rule, f.detail))
-                .collect();
-            return Err(format!(
-                "SOP `{sop_id}` 未通过零信任安全检查: {}",
-                reasons.join("; ")
-            ));
-        }
-
-        let dest_dir = caps.packs_dir().join(sop_id);
-        let meta = MarketInstalledMeta {
-            source_id: source_meta.id,
-            source_name: source_meta.name,
-            version: entry.latest.clone(),
-            tree_sha256: ver_entry.tree_sha256.clone(),
-            installed_at: Utc::now().to_rfc3339(),
-        };
-        replace_dir_atomically(stage.path(), &dest_dir, &meta)?;
-
-        let pack = caps
-            .load_pack(sop_id)
-            .map_err(|e| format!("重载已安装 SOP 失败: {e}"))?
-            .ok_or_else(|| format!("SOP `{sop_id}` 已写入但未能加载"))?;
-
-        Ok((pack, installed_deps))
+        Ok(version)
     }
 
     pub async fn install_blueprint(
         &self,
         source_id: Option<&str>,
         blueprint_id: &str,
-    ) -> Result<(AgentBlueprint, Vec<String>, Vec<String>), String> {
+    ) -> Result<(AgentBlueprint, Vec<String>), String> {
         validate_id(blueprint_id).map_err(|e| format!("无效角色模板 ID: {e}"))?;
-        let (source_meta, repo_root, registry) = self.resolve_local_source_for_install(source_id).await?;
-        let entry = registry
-            .blueprints
-            .get(blueprint_id)
-            .ok_or_else(|| format!("市场源 `{}` 中未找到角色模板 `{blueprint_id}`", source_meta.id))?;
+        let (source_meta, repo_root, registry) =
+            self.resolve_local_source_for_install(source_id).await?;
+        let entry = registry.blueprints.get(blueprint_id).ok_or_else(|| {
+            format!(
+                "市场源 `{}` 中未找到角色模板 `{blueprint_id}`",
+                source_meta.id
+            )
+        })?;
 
         let src_file = safe_rel_path(&repo_root, &entry.path)?;
         let raw_yaml = read_bounded_file_to_string(&src_file, MAX_BLUEPRINT_YAML_BYTES)?;
@@ -1124,23 +1582,11 @@ impl PluginMarketManager {
         }
 
         let caps = self.runtime.capabilities();
-        let mut installed_sops = Vec::new();
         let mut installed_plugins = Vec::new();
 
-        for sid in &entry.requires_sops {
-            if caps.load_pack(sid).ok().flatten().is_none() {
-                let (_, sop_deps) = Box::pin(self.install_sop(Some(&source_meta.id), sid)).await?;
-                installed_sops.push(sid.clone());
-                for dep in sop_deps {
-                    if !installed_plugins.contains(&dep) {
-                        installed_plugins.push(dep);
-                    }
-                }
-            }
-        }
         for pid in &entry.requires_plugins {
             if caps.find_skill_anywhere(pid).ok().flatten().is_none() {
-                Box::pin(self.install_plugin(Some(&source_meta.id), pid)).await?;
+                Box::pin(self.install_plugin(Some(&source_meta.id), pid, None)).await?;
                 if !installed_plugins.contains(pid) {
                     installed_plugins.push(pid.clone());
                 }
@@ -1148,17 +1594,43 @@ impl PluginMarketManager {
         }
 
         let dest_dir = caps.blueprints_dir();
-        std::fs::create_dir_all(&dest_dir)
-            .map_err(|e| format!("创建 blueprints 目录失败: {e}"))?;
-        atomic_write_bytes(&dest_dir.join(format!("{blueprint_id}.yaml")), raw_yaml.as_bytes())
-            .map_err(|e| format!("写入角色模板文件失败: {e}"))?;
+        std::fs::create_dir_all(&dest_dir).map_err(|e| format!("创建 blueprints 目录失败: {e}"))?;
+        atomic_write_bytes(
+            &dest_dir.join(format!("{blueprint_id}.yaml")),
+            raw_yaml.as_bytes(),
+        )
+        .map_err(|e| format!("写入角色模板文件失败: {e}"))?;
 
         let bp = caps
             .load_blueprint(blueprint_id)
             .map_err(|e| format!("重载角色模板失败: {e}"))?
             .ok_or_else(|| format!("角色模板 `{blueprint_id}` 已写入但未能加载"))?;
 
-        Ok((bp, installed_sops, installed_plugins))
+        Ok((bp, installed_plugins))
+    }
+
+    /// Uninstalls a market-installed plugin through the same transactional pattern used by installs.
+    pub async fn uninstall_plugin(&self, plugin_id: &str) -> Result<(), String> {
+        validate_id(plugin_id).map_err(|e| format!("无效插件 ID: {e}"))?;
+        if INTERNAL_KERNEL_PLUGIN_IDS.contains(&plugin_id) {
+            return Err(format!("插件 `{plugin_id}` 为内核能力，不能通过市场卸载"));
+        }
+
+        let caps = self.runtime.capabilities();
+        let dest_dir = caps.plugins_dir().join(plugin_id);
+        if !dest_dir.is_dir() {
+            return Err(format!("未找到市场安装的插件 `{plugin_id}`"));
+        }
+        let meta_path = dest_dir.join(".market-meta.json");
+        let market_installed = meta_path.is_file();
+        if !market_installed {
+            return Err(format!(
+                "插件 `{plugin_id}` 不是从市场安装的，请使用删除自定义插件能力"
+            ));
+        }
+
+        remove_dir_transactionally(&dest_dir)?;
+        Ok(())
     }
 }
 
@@ -1193,7 +1665,10 @@ mod tests {
             );
         }
         assert_eq!(validate_git_branch("main").unwrap(), "main");
-        assert_eq!(validate_git_branch("  release/v1.2  ").unwrap(), "release/v1.2");
+        assert_eq!(
+            validate_git_branch("  release/v1.2  ").unwrap(),
+            "release/v1.2"
+        );
         assert_eq!(validate_git_branch("feat_x-1").unwrap(), "feat_x-1");
     }
 
@@ -1241,7 +1716,10 @@ mod tests {
         std::fs::create_dir_all(root.path().join("real")).unwrap();
         std::fs::write(root.path().join("real/ok.txt"), b"ok").unwrap();
         for bad in ["", "   ", "..", "a/../../b", "a\\b", "a\0b"] {
-            assert!(safe_rel_path(root.path(), bad).is_err(), "rel should be rejected: {bad:?}");
+            assert!(
+                safe_rel_path(root.path(), bad).is_err(),
+                "rel should be rejected: {bad:?}"
+            );
         }
         assert!(safe_rel_path(root.path(), "real/ok.txt").is_ok());
         assert!(safe_rel_path(root.path(), "/real/ok.txt").is_ok());
@@ -1445,5 +1923,262 @@ mod tests {
             .filter(|n| n.starts_with(".tmp-") || n.starts_with(".bak-"))
             .collect();
         assert!(leftovers.is_empty(), "leftovers: {leftovers:?}");
+    }
+
+    #[test]
+    fn classify_git_stderr_detects_stale_lock_in_english_and_chinese() {
+        let en = "fatal: Unable to create '/tmp/repo/.git/shallow.lock': File exists.\n\
+                  Another git process seems to be running in this repository";
+        let zh = "致命错误：无法创建 '/home/maxen/ai-workbench/workspace/_ai/.plugin-market-cache/official/.git/shallow.lock'：文件已存在。 另一 git 进程似乎正在此仓库中运行";
+        assert_eq!(classify_git_stderr(en), MarketErrorCode::StaleLock);
+        assert_eq!(classify_git_stderr(zh), MarketErrorCode::StaleLock);
+    }
+
+    #[test]
+    fn classify_git_stderr_detects_network_auth_and_unknown() {
+        assert_eq!(
+            classify_git_stderr(
+                "fatal: unable to access 'https://x/': Could not resolve host: github.com"
+            ),
+            MarketErrorCode::Network
+        );
+        assert_eq!(
+            classify_git_stderr("fatal: Authentication failed for 'https://github.com/x'"),
+            MarketErrorCode::Auth
+        );
+        assert_eq!(
+            classify_git_stderr("fatal: could not read Username for 'https://github.com'"),
+            MarketErrorCode::Auth
+        );
+        assert_eq!(
+            classify_git_stderr("致命错误：无法解析主机 github.com"),
+            MarketErrorCode::Network
+        );
+        assert_eq!(
+            classify_git_stderr("something totally unexpected happened"),
+            MarketErrorCode::Unknown
+        );
+    }
+
+    #[test]
+    fn user_facing_messages_never_leak_paths_or_raw_git_output() {
+        for code in [
+            MarketErrorCode::NotSynced,
+            MarketErrorCode::StaleLock,
+            MarketErrorCode::Network,
+            MarketErrorCode::Auth,
+            MarketErrorCode::Parse,
+            MarketErrorCode::Config,
+            MarketErrorCode::Unknown,
+        ] {
+            let msg = user_message_for(code);
+            assert!(!msg.is_empty());
+            assert!(!msg.contains('/'), "message must not leak a path: {msg}");
+            assert!(
+                !msg.contains("git "),
+                "message must not leak raw git output: {msg}"
+            );
+            assert!(
+                !msg.contains(".lock"),
+                "message must not leak lock file names: {msg}"
+            );
+        }
+        let err = MarketSyncError::from_git_failure(
+            "git fetch",
+            "致命错误：无法创建 '/home/maxen/ai-workbench/workspace/_ai/.plugin-market-cache/official/.git/shallow.lock'：文件已存在。",
+        );
+        assert_eq!(err.code, MarketErrorCode::StaleLock);
+        assert!(!err.message.contains("/home/maxen"));
+        assert!(
+            err.detail.contains("shallow.lock"),
+            "raw detail kept for server logs"
+        );
+    }
+
+    #[test]
+    fn clear_stale_git_locks_removes_abandoned_locks_recursively() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("official");
+        std::fs::create_dir_all(cache.join(".git/refs/heads")).unwrap();
+        std::fs::write(cache.join(".git/shallow.lock"), b"lock").unwrap();
+        std::fs::write(cache.join(".git/index.lock"), b"lock").unwrap();
+        std::fs::write(cache.join(".git/refs/heads/main.lock"), b"lock").unwrap();
+        std::fs::write(cache.join(".git/config"), b"[core]").unwrap();
+
+        // No live git process is bound to this temp cache dir, so all locks are removable.
+        let removed = clear_stale_git_locks(&cache).unwrap();
+        assert_eq!(removed, 3);
+        assert!(!cache.join(".git/shallow.lock").exists());
+        assert!(!cache.join(".git/index.lock").exists());
+        assert!(!cache.join(".git/refs/heads/main.lock").exists());
+        assert!(
+            cache.join(".git/config").is_file(),
+            "non-lock files untouched"
+        );
+    }
+
+    #[test]
+    fn clear_stale_git_locks_is_noop_without_git_dir() {
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(clear_stale_git_locks(root.path()).unwrap(), 0);
+    }
+
+    #[test]
+    fn is_stale_file_honors_threshold() {
+        let root = tempfile::tempdir().unwrap();
+        let lock = root.path().join("a.lock");
+        std::fs::write(&lock, b"x").unwrap();
+        assert!(!is_stale_file(&lock, LOCK_STALE_SECS));
+        let old = std::fs::OpenOptions::new().write(true).open(&lock).unwrap();
+        let past = std::time::SystemTime::now() - Duration::from_secs(LOCK_STALE_SECS + 5);
+        old.set_modified(past).unwrap();
+        drop(old);
+        assert!(is_stale_file(&lock, LOCK_STALE_SECS));
+        assert!(is_stale_file(
+            &root.path().join("missing.lock"),
+            LOCK_STALE_SECS
+        ));
+    }
+
+    #[tokio::test]
+    async fn repo_sync_lock_takes_over_abandoned_lock_and_releases_on_drop() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("official");
+        let lock_path = root.path().join(".official.astmora-sync.lock");
+        std::fs::write(&lock_path, b"999999\n").unwrap();
+        let old = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        old.set_modified(std::time::SystemTime::now() - Duration::from_secs(LOCK_STALE_SECS + 5))
+            .unwrap();
+        drop(old);
+
+        let guard = RepoSyncLock::acquire(&cache).await.unwrap();
+        assert!(lock_path.is_file(), "lock file recreated after takeover");
+        drop(guard);
+        assert!(!lock_path.exists(), "lock released on drop");
+    }
+
+    #[tokio::test]
+    async fn repo_sync_lock_reports_stale_lock_when_busy() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("official");
+        let lock_path = root.path().join(".official.astmora-sync.lock");
+        let guard = RepoSyncLock::acquire(&cache).await.unwrap();
+        // Second acquisition of the same fresh lock must fail fast with a lock-class error.
+        let busy = RepoSyncLock::acquire_with_wait(&cache, Duration::from_millis(300))
+            .await
+            .err()
+            .expect("second acquire must fail while lock is held");
+        assert_eq!(busy.code, MarketErrorCode::StaleLock);
+        assert!(!busy.message.contains('/'));
+        drop(guard);
+        assert!(!lock_path.exists());
+    }
+
+    fn test_registry_entry(
+        versions: &[(&str, &str)],
+        latest: &str,
+    ) -> (RegistryPluginEntry, BTreeMap<String, RegistryVersionEntry>) {
+        let mut map = BTreeMap::new();
+        for (v, path) in versions {
+            map.insert(
+                v.to_string(),
+                RegistryVersionEntry {
+                    git_tag: None,
+                    path: path.to_string(),
+                    tree_sha256: None,
+                    trained_targets: Vec::new(),
+                },
+            );
+        }
+        (
+            RegistryPluginEntry {
+                name: "测试插件".to_owned(),
+                latest: latest.to_owned(),
+                category: "engineering".to_owned(),
+                tags: Vec::new(),
+                description: String::new(),
+                capabilities: Vec::new(),
+                required_tools: Vec::new(),
+                config_schema: Vec::new(),
+                has_adapter: false,
+                versions: map.clone(),
+            },
+            map,
+        )
+    }
+
+    #[test]
+    fn sorted_version_keys_orders_semver_ascending() {
+        let (_, map) = test_registry_entry(
+            &[
+                ("1.10.0", "p"),
+                ("1.2.0", "p"),
+                ("1.9.0", "p"),
+                ("0.9.0", "p"),
+                ("2.0.0-beta", "p"),
+                ("2.0.0", "p"),
+            ],
+            "2.0.0",
+        );
+        let keys = sorted_version_keys(&map);
+        assert_eq!(
+            keys,
+            // Pre-release suffix is larger than the bare core in this lenient
+            // comparison, which is sufficient for "newer/older" UI decisions.
+            vec!["0.9.0", "1.2.0", "1.9.0", "1.10.0", "2.0.0", "2.0.0-beta"]
+        );
+    }
+
+    #[test]
+    fn resolve_version_entry_defaults_to_latest_and_rejects_unknown() {
+        let (entry, map) = test_registry_entry(&[("1.0.0", "a"), ("1.1.0", "b")], "1.1.0");
+        // Defaults to latest.
+        let (ver, version) =
+            resolve_version_entry("插件", "demo", &entry.latest, &map, None).unwrap();
+        assert_eq!(version, "1.1.0");
+        assert_eq!(ver.path, "b");
+        // Explicit older version.
+        let (_, version) =
+            resolve_version_entry("插件", "demo", &entry.latest, &map, Some("1.0.0")).unwrap();
+        assert_eq!(version, "1.0.0");
+        // Unknown version must be rejected with Chinese message listing known versions.
+        let err =
+            resolve_version_entry("插件", "demo", &entry.latest, &map, Some("9.9.9")).unwrap_err();
+        assert!(err.contains("不存在版本 `9.9.9`"));
+        assert!(err.contains("1.0.0"));
+        // Blank version string falls back to latest.
+        let (_, version) =
+            resolve_version_entry("插件", "demo", &entry.latest, &map, Some("  ")).unwrap();
+        assert_eq!(version, "1.1.0");
+    }
+
+    #[test]
+    fn remove_dir_transactionally_removes_and_restores_on_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("plugins");
+        let dest = parent.join("demo");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("SKILL.md"), b"keep").unwrap();
+
+        remove_dir_transactionally(&dest).unwrap();
+        assert!(!dest.exists());
+        let leftovers: Vec<String> = std::fs::read_dir(&parent)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with(".rm-"))
+            .collect();
+        assert!(leftovers.is_empty(), "no .rm- residue: {leftovers:?}");
+
+        // Failure path with a plain file: rename succeeds but cleanup fails,
+        // and the original must be restored (file is back in place).
+        let file_path = parent.join("plain.txt");
+        std::fs::write(&file_path, b"x").unwrap();
+        let err = remove_dir_transactionally(&file_path).unwrap_err();
+        assert!(err.contains("清理插件目录失败"), "unexpected: {err}");
+        assert!(file_path.is_file(), "original file must be restored");
+        assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "x");
     }
 }

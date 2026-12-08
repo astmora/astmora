@@ -18,9 +18,9 @@ use astmora_server::{
         HUB_AGENT_ID,
     },
     http::{router, AppState},
-    issues::WorkIssueStore,
     llm::{AcpRuntime, ApiLlmClient, LlmHub, LlmStore},
     memory::MemoryStore,
+    projects::ProjectStore,
     runtime::{CompactPolicy, Runtime},
 };
 
@@ -44,12 +44,11 @@ async fn client_presence_registry_lists_renames_forgets_and_exposes_no_remote_co
     let archive = ArchiveStore::from_shared(shared_db.clone()).unwrap();
     let memory = MemoryStore::from_shared(paths.clone(), shared_db.clone()).unwrap();
     let tasks = HubTaskStore::from_shared(paths.clone(), shared_db.clone()).unwrap();
-    let schedules =
-        astmora_server::domain::ScheduleStore::from_shared(shared_db.clone()).unwrap();
+    let schedules = astmora_server::domain::ScheduleStore::from_shared(shared_db.clone()).unwrap();
     let collab = astmora_server::domain::CollabStore::from_shared(shared_db.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared_db.clone()).unwrap();
-    let issues = WorkIssueStore::from_shared(shared_db.clone()).unwrap();
+    let projects = ProjectStore::from_shared(shared_db.clone(), None).unwrap();
     let config = astmora_server::config::ConfigStore::from_shared(shared_db.clone()).unwrap();
     let llm_store = LlmStore::from_shared(shared_db).unwrap();
     let capabilities = CapabilityRegistry::discover(dir.path());
@@ -79,7 +78,7 @@ async fn client_presence_registry_lists_renames_forgets_and_exposes_no_remote_co
         config,
         bus,
         devices: devices.clone(),
-        issues,
+        projects,
     });
 
     // 1. Register a mobile client connection (chat/notification presence only).
@@ -114,7 +113,9 @@ async fn client_presence_registry_lists_renames_forgets_and_exposes_no_remote_co
         .oneshot(
             Request::post("/api/devices/android-native-oppo01/command")
                 .header("content-type", "application/json")
-                .body(Body::from(json!({ "command": "device.status" }).to_string()))
+                .body(Body::from(
+                    json!({ "command": "device.status" }).to_string(),
+                ))
                 .unwrap(),
         )
         .await

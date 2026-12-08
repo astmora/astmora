@@ -62,6 +62,16 @@ pub enum ChoiceStatus {
     Cancelled,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GatekeeperState {
+    #[default]
+    DirectToUser,
+    HubReviewing,
+    HubResolved,
+    EscalatedToUser,
+}
+
 /// Wire-compatible Choice Card matching `clients/app/src/api.ts` (`ChoiceCard`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChoiceCard {
@@ -78,6 +88,14 @@ pub struct ChoiceCard {
     pub allow_custom: bool,
     pub delivery: ChoiceDelivery,
     pub status: ChoiceStatus,
+    #[serde(default)]
+    pub gatekeeper_state: GatekeeperState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_recommendation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selected_ids: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -106,6 +124,7 @@ pub struct NewChoiceCard {
     pub options: Vec<ChoiceOption>,
     pub allow_custom: bool,
     pub delivery: ChoiceDelivery,
+    pub skip_hub_gatekeeper: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -149,6 +168,15 @@ impl ChoiceBroker {
         spec: NewChoiceCard,
         linked_notice_id: Option<String>,
     ) -> (ChoiceCard, oneshot::Receiver<ChoiceCard>) {
+        self.create_pending_with_state(spec, linked_notice_id, GatekeeperState::DirectToUser)
+    }
+
+    pub fn create_pending_with_state(
+        &self,
+        spec: NewChoiceCard,
+        linked_notice_id: Option<String>,
+        gatekeeper_state: GatekeeperState,
+    ) -> (ChoiceCard, oneshot::Receiver<ChoiceCard>) {
         let id = format!("choice_{}", Uuid::new_v4().simple());
         let card = ChoiceCard {
             id: id.clone(),
@@ -162,6 +190,10 @@ impl ChoiceBroker {
             allow_custom: spec.allow_custom,
             delivery: spec.delivery,
             status: ChoiceStatus::Pending,
+            gatekeeper_state,
+            hub_summary: None,
+            hub_recommendation: None,
+            resolved_by: None,
             selected_ids: None,
             selected_labels: None,
             custom_text: None,
@@ -179,11 +211,26 @@ impl ChoiceBroker {
         (card, rx)
     }
 
+    pub fn get(&self, id: &str) -> Option<ChoiceCard> {
+        let guard = self.inner.lock().expect("choice broker mutex poisoned");
+        guard.cards.iter().find(|c| c.id == id).cloned()
+    }
+
     pub fn list(
         &self,
         agent: Option<&str>,
         session: Option<&str>,
         pending_only: bool,
+    ) -> ChoiceListResponse {
+        self.list_with_options(agent, session, pending_only, false)
+    }
+
+    pub fn list_with_options(
+        &self,
+        agent: Option<&str>,
+        session: Option<&str>,
+        pending_only: bool,
+        include_hub_reviewing: bool,
     ) -> ChoiceListResponse {
         let guard = self.inner.lock().expect("choice broker mutex poisoned");
         let agent_filter = agent.map(str::trim).filter(|s| !s.is_empty());
@@ -193,6 +240,12 @@ impl ChoiceBroker {
             .cards
             .iter()
             .filter(|card| {
+                if !include_hub_reviewing
+                    && card.status == ChoiceStatus::Pending
+                    && card.gatekeeper_state == GatekeeperState::HubReviewing
+                {
+                    return false;
+                }
                 if let Some(a) = agent_filter {
                     if card.agent_id != a {
                         return false;
@@ -227,6 +280,10 @@ impl ChoiceBroker {
                 if card.status != ChoiceStatus::Pending {
                     return false;
                 }
+                if !include_hub_reviewing && card.gatekeeper_state == GatekeeperState::HubReviewing
+                {
+                    return false;
+                }
                 if let Some(a) = agent_filter {
                     if card.agent_id != a {
                         return false;
@@ -253,9 +310,21 @@ impl ChoiceBroker {
         selected_ids: Vec<String>,
         custom_text: Option<String>,
     ) -> Result<(ChoiceCard, Option<String>), ChoiceError> {
+        self.answer_by(id, selected_ids, custom_text, "user")
+    }
+
+    pub fn answer_by(
+        &self,
+        id: &str,
+        selected_ids: Vec<String>,
+        custom_text: Option<String>,
+        resolved_by: &str,
+    ) -> Result<(ChoiceCard, Option<String>), ChoiceError> {
         let mut guard = self.inner.lock().expect("choice broker mutex poisoned");
         let Some(card) = guard.cards.iter_mut().find(|c| c.id == id) else {
-            return Err(ChoiceError::NotFound(format!("choice card not found: {id}")));
+            return Err(ChoiceError::NotFound(format!(
+                "choice card not found: {id}"
+            )));
         };
         if card.status != ChoiceStatus::Pending {
             return Err(ChoiceError::AlreadyResolved(format!(
@@ -301,6 +370,10 @@ impl ChoiceBroker {
         }
 
         card.status = ChoiceStatus::Answered;
+        card.resolved_by = Some(resolved_by.to_owned());
+        if resolved_by == crate::domain::HUB_AGENT_ID {
+            card.gatekeeper_state = GatekeeperState::HubResolved;
+        }
         card.selected_ids = Some(deduped_ids);
         card.selected_labels = Some(selected_labels);
         card.custom_text = cleaned_custom;
@@ -314,10 +387,70 @@ impl ChoiceBroker {
         Ok((updated, notice_id))
     }
 
+    pub fn promote_direct_to_user(
+        &self,
+        id: &str,
+        linked_notice_id: Option<String>,
+    ) -> Result<ChoiceCard, ChoiceError> {
+        let mut guard = self.inner.lock().expect("choice broker mutex poisoned");
+        let Some(card) = guard.cards.iter_mut().find(|c| c.id == id) else {
+            return Err(ChoiceError::NotFound(format!(
+                "choice card not found: {id}"
+            )));
+        };
+        if card.status != ChoiceStatus::Pending {
+            return Err(ChoiceError::AlreadyResolved(format!(
+                "choice card {id} is already {:?}",
+                card.status
+            )));
+        }
+        card.gatekeeper_state = GatekeeperState::DirectToUser;
+        let updated = card.clone();
+        if let Some(notice_id) = linked_notice_id {
+            guard.notice_links.insert(id.to_owned(), notice_id);
+        }
+        Ok(updated)
+    }
+
+    pub fn escalate_to_user(
+        &self,
+        id: &str,
+        hub_summary: Option<String>,
+        hub_recommendation: Option<String>,
+        linked_notice_id: Option<String>,
+    ) -> Result<ChoiceCard, ChoiceError> {
+        let mut guard = self.inner.lock().expect("choice broker mutex poisoned");
+        let Some(card) = guard.cards.iter_mut().find(|c| c.id == id) else {
+            return Err(ChoiceError::NotFound(format!(
+                "choice card not found: {id}"
+            )));
+        };
+        if card.status != ChoiceStatus::Pending {
+            return Err(ChoiceError::AlreadyResolved(format!(
+                "choice card {id} is already {:?}",
+                card.status
+            )));
+        }
+        card.gatekeeper_state = GatekeeperState::EscalatedToUser;
+        card.hub_summary = hub_summary
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        card.hub_recommendation = hub_recommendation
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let updated = card.clone();
+        if let Some(notice_id) = linked_notice_id {
+            guard.notice_links.insert(id.to_owned(), notice_id);
+        }
+        Ok(updated)
+    }
+
     pub fn cancel(&self, id: &str) -> Result<(ChoiceCard, Option<String>), ChoiceError> {
         let mut guard = self.inner.lock().expect("choice broker mutex poisoned");
         let Some(card) = guard.cards.iter_mut().find(|c| c.id == id) else {
-            return Err(ChoiceError::NotFound(format!("choice card not found: {id}")));
+            return Err(ChoiceError::NotFound(format!(
+                "choice card not found: {id}"
+            )));
         };
         if card.status != ChoiceStatus::Pending {
             return Err(ChoiceError::AlreadyResolved(format!(

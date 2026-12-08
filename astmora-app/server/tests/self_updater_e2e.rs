@@ -25,10 +25,10 @@ use astmora_server::{
         SessionStore, HUB_AGENT_ID,
     },
     http::{router_with_extensions, AppState},
-    issues::WorkIssueStore,
     llm::{AcpRuntime, ApiLlmClient, LlmHub, LlmStore},
     memory::MemoryStore,
     moralink::MoraLinkBridge,
+    projects::ProjectStore,
     runtime::{CompactPolicy, Runtime, RuntimeMode},
 };
 
@@ -47,7 +47,9 @@ struct MockReleasesState {
     corrupt_sha: bool,
 }
 
-async fn spawn_mock_releases(artifact_bytes: Vec<u8>) -> (String, Arc<StdMutex<MockReleasesState>>) {
+async fn spawn_mock_releases(
+    artifact_bytes: Vec<u8>,
+) -> (String, Arc<StdMutex<MockReleasesState>>) {
     let state = Arc::new(StdMutex::new(MockReleasesState {
         artifact_bytes,
         corrupt_sha: false,
@@ -148,7 +150,7 @@ async fn setup_isolated_app(tmp: &Path, releases_url: &str, slots_dir: &Path) ->
     let collab = astmora_server::domain::CollabStore::from_shared(shared_db.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared_db.clone()).unwrap();
-    let issues = WorkIssueStore::from_shared(shared_db.clone()).unwrap();
+    let projects = ProjectStore::from_shared(shared_db.clone(), None).unwrap();
     let config = ConfigStore::from_shared(shared_db.clone()).unwrap();
     let credentials = CredentialStore::from_shared(paths.data_dir(), shared_db.clone()).unwrap();
     let _llm_store = LlmStore::from_shared(shared_db.clone()).unwrap();
@@ -158,7 +160,11 @@ async fn setup_isolated_app(tmp: &Path, releases_url: &str, slots_dir: &Path) ->
     upsert_cfg(&config, "ASTMORA_RELEASES_PLATFORM", "linux-x64");
     upsert_cfg(&config, "ASTMORA_APP_VERSION_CODE", "1");
     upsert_cfg(&config, "ASTMORA_APP_BIN_NAME", "astmora");
-    upsert_cfg(&config, "ASTMORA_APP_SLOTS_DIR", &slots_dir.display().to_string());
+    upsert_cfg(
+        &config,
+        "ASTMORA_APP_SLOTS_DIR",
+        &slots_dir.display().to_string(),
+    );
 
     let capabilities = CapabilityRegistry::discover(&ws);
     let llm = LlmHub::new(
@@ -190,7 +196,7 @@ async fn setup_isolated_app(tmp: &Path, releases_url: &str, slots_dir: &Path) ->
             workspace_root: ws,
             bus,
             devices,
-            issues,
+            projects,
             config,
         },
         browser,
@@ -269,7 +275,10 @@ async fn app_self_updater_verifies_sha256_backups_db_and_swaps_rollback_slots() 
 
     let new_slot = slots_dir.join("releases").join("v10-0.2.10");
     assert_eq!(fs::read_link(slots_dir.join("current")).unwrap(), new_slot);
-    assert_eq!(fs::read_link(slots_dir.join("previous")).unwrap(), init_slot);
+    assert_eq!(
+        fs::read_link(slots_dir.join("previous")).unwrap(),
+        init_slot
+    );
     assert_eq!(fs::read(new_slot.join("astmora")).unwrap(), artifact_bytes);
 
     // 4. Local rollback restores `v1-init`.

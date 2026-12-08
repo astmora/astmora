@@ -73,10 +73,7 @@ pub async fn acquire_device_lock(
         Err(err @ crate::devices::DeviceLockError::Conflict { .. }) => {
             if let crate::devices::DeviceLockError::Conflict { holder } = err {
                 let payload = json!({ "error": "device_locked", "holder": holder });
-                Ok((
-                    StatusCode::CONFLICT,
-                    Json(payload),
-                ).into_response())
+                Ok((StatusCode::CONFLICT, Json(payload)).into_response())
             } else {
                 unreachable!()
             }
@@ -142,7 +139,10 @@ pub async fn get_device_status(
 
     // 2. MoraLink asset: proxy remote status payload.
     let Some(asset_id) = parse_moralink_asset_id(&id) else {
-        return Err(ApiError::new(StatusCode::NOT_FOUND, "device_status_unsupported"));
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "device_status_unsupported",
+        ));
     };
     if !moralink.is_cli_available() {
         return Err(ApiError::new(
@@ -165,7 +165,10 @@ pub async fn get_device_status(
         })?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "device_not_found"))?;
     if !asset.online {
-        return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "device_offline"));
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "device_offline",
+        ));
     }
     let action = if asset.is_phone_or_tablet() {
         "device.status"

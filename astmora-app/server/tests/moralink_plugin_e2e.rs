@@ -34,13 +34,13 @@ use astmora_server::{
         SessionEngine, SessionStore, HUB_AGENT_ID, MAIN_SESSION_ID,
     },
     http::{router_with_extensions, AppState},
-    issues::WorkIssueStore,
     llm::{
         AcpEvent, AcpRuntime, AcpTurnOutcome, AcpTurnRequest, ApiLlmClient, CompletionRequest,
         CompletionResponse, EventSink, LlmClient, LlmError, LlmHub, LlmStreamEvent, ToolCall,
     },
     memory::MemoryStore,
     moralink::MoraLinkBridge,
+    projects::ProjectStore,
     runtime::{AssembleOptions, CompactPolicy, Runtime, RuntimeEvent, TurnRequest},
 };
 
@@ -241,7 +241,9 @@ async fn mock_ml_invoke(
                 }
             }
             let bytes = if let Some(b64) = params.get("content_base64").and_then(Value::as_str) {
-                base64::engine::general_purpose::STANDARD.decode(b64).unwrap()
+                base64::engine::general_purpose::STANDARD
+                    .decode(b64)
+                    .unwrap()
             } else {
                 params["content"].as_str().unwrap_or("").as_bytes().to_vec()
             };
@@ -446,7 +448,9 @@ async fn handle_mock_ml_acp_ws(socket: WebSocket, st: MockMoraLinkState) {
     let (mut tx, mut rx) = socket.split();
     let _ = tx
         .send(AxumWsMsg::Text(
-            json!({ "type": "ready", "online": true }).to_string().into(),
+            json!({ "type": "ready", "online": true })
+                .to_string()
+                .into(),
         ))
         .await;
     while let Some(Ok(AxumWsMsg::Text(raw))) = rx.next().await {
@@ -620,7 +624,7 @@ async fn moralink_core_external_plugin_powers_devices_files_and_agent_hands() {
     let tasks = HubTaskStore::from_shared(paths.clone(), shared_db.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared_db.clone()).unwrap();
-    let issues = WorkIssueStore::from_shared(shared_db.clone()).unwrap();
+    let projects = ProjectStore::from_shared(shared_db.clone(), None).unwrap();
     let config = ConfigStore::from_shared(shared_db.clone()).unwrap();
     let credentials = CredentialStore::from_shared(paths.data_dir(), shared_db.clone()).unwrap();
     let capabilities = CapabilityRegistry::discover(&ws);
@@ -695,14 +699,14 @@ async fn moralink_core_external_plugin_powers_devices_files_and_agent_hands() {
             workspace_root: ws,
             bus,
             devices,
-            issues,
+            projects,
             config,
         },
         browser,
         moralink,
     );
 
-    // 0. Built-in official plugins (`moralink-device`, `moralink-ops`), all non-removable.
+    // 0. Built-in official plugins (`moralink-device`, `moralink-ops`, `wecom-aibot`), all non-removable.
     let plugins_json = read_json(
         app.clone()
             .oneshot(Request::get("/api/plugins").body(Body::empty()).unwrap())
@@ -710,7 +714,7 @@ async fn moralink_core_external_plugin_powers_devices_files_and_agent_hands() {
             .unwrap(),
     )
     .await;
-    assert_eq!(plugins_json["summary"]["total"], 2);
+    assert_eq!(plugins_json["summary"]["total"], 3);
     assert_eq!(plugins_json["summary"]["enabled"], 0);
     let plugins_arr = plugins_json["plugins"].as_array().unwrap();
     let dev_plugin = plugins_arr
@@ -786,7 +790,11 @@ async fn moralink_core_external_plugin_powers_devices_files_and_agent_hands() {
     // 1. Before enabling, plugin is disabled and devices/clients remain clean.
     let st0 = read_json(
         app.clone()
-            .oneshot(Request::get("/api/moralink/status").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::get("/api/moralink/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap(),
     )
@@ -874,7 +882,11 @@ async fn moralink_core_external_plugin_powers_devices_files_and_agent_hands() {
 
     let ml_assets = read_json(
         app.clone()
-            .oneshot(Request::get("/api/moralink/assets").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::get("/api/moralink/assets")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap(),
     )
@@ -963,16 +975,14 @@ async fn moralink_core_external_plugin_powers_devices_files_and_agent_hands() {
         .await
         .unwrap();
     assert_eq!(dl.status(), StatusCode::OK);
-    let dl_bytes = axum::body::to_bytes(dl.into_body(), 64 * 1024).await.unwrap();
+    let dl_bytes = axum::body::to_bytes(dl.into_body(), 64 * 1024)
+        .await
+        .unwrap();
     assert_eq!(&dl_bytes[..], b"hello world");
 
     // 6. Agent Remote Workspace Hands: bind session to `ml:asset-pc-1` and run a real turn!
     runtime
-        .set_session_target_device(
-            HUB_AGENT_ID,
-            MAIN_SESSION_ID,
-            Some("ml:asset-pc-1".into()),
-        )
+        .set_session_target_device(HUB_AGENT_ID, MAIN_SESSION_ID, Some("ml:asset-pc-1".into()))
         .await
         .unwrap();
     let outcome = runtime
@@ -996,9 +1006,15 @@ async fn moralink_core_external_plugin_powers_devices_files_and_agent_hands() {
 
     // Every Agent workspace call must have sent `ai: true` to respect target node sovereignty!
     let calls = ai_calls.lock().unwrap();
-    assert!(calls.iter().any(|(id, act, ai)| id == "asset-pc-1" && act == "fs.read" && *ai));
-    assert!(calls.iter().any(|(id, act, ai)| id == "asset-pc-1" && act == "fs.edit" && *ai));
-    assert!(calls.iter().any(|(id, act, ai)| id == "asset-pc-1" && act == "sys.shell" && *ai));
+    assert!(calls
+        .iter()
+        .any(|(id, act, ai)| id == "asset-pc-1" && act == "fs.read" && *ai));
+    assert!(calls
+        .iter()
+        .any(|(id, act, ai)| id == "asset-pc-1" && act == "fs.edit" && *ai));
+    assert!(calls
+        .iter()
+        .any(|(id, act, ai)| id == "asset-pc-1" && act == "sys.shell" && *ai));
     drop(calls);
 
     // 7. Remote ACP over MoraLink: list, probe, switch engine, stream turn, and close on switch back.
@@ -1019,9 +1035,11 @@ async fn moralink_core_external_plugin_powers_devices_files_and_agent_hands() {
     let ml_acp_probe = read_json(
         app.clone()
             .oneshot(
-                Request::post("/api/llm/acp/agents/codex/probe?device_id=ml:asset-pc-1&refresh=true")
-                    .body(Body::empty())
-                    .unwrap(),
+                Request::post(
+                    "/api/llm/acp/agents/codex/probe?device_id=ml:asset-pc-1&refresh=true",
+                )
+                .body(Body::empty())
+                .unwrap(),
             )
             .await
             .unwrap(),
@@ -1069,9 +1087,18 @@ async fn moralink_core_external_plugin_powers_devices_files_and_agent_hands() {
             _ => {}
         }
     }
-    assert!(saw_think, "expected ThinkingDelta streamed from MoraLink ACP");
-    assert!(saw_tool_start, "expected ToolStart streamed from MoraLink ACP");
-    assert!(saw_tool_result, "expected ToolResult streamed from MoraLink ACP");
+    assert!(
+        saw_think,
+        "expected ThinkingDelta streamed from MoraLink ACP"
+    );
+    assert!(
+        saw_tool_start,
+        "expected ToolStart streamed from MoraLink ACP"
+    );
+    assert!(
+        saw_tool_result,
+        "expected ToolResult streamed from MoraLink ACP"
+    );
 
     let recorded_turns = acp_turns.lock().unwrap();
     assert_eq!(recorded_turns.len(), 1);
@@ -1091,10 +1118,7 @@ async fn moralink_core_external_plugin_powers_devices_files_and_agent_hands() {
         hot_after.acp_session_id.as_deref(),
         Some("ml-codex-sess-99")
     );
-    assert_eq!(
-        hot_after.acp_host_device.as_deref(),
-        Some("ml:asset-pc-1")
-    );
+    assert_eq!(hot_after.acp_host_device.as_deref(), Some("ml:asset-pc-1"));
 
     // Switching back to API must notify MoraLink node to close the remote ACP window.
     runtime
@@ -1116,7 +1140,9 @@ async fn moralink_core_external_plugin_powers_devices_files_and_agent_hands() {
         .oneshot(
             Request::put("/api/plugins/moralink-ops/config")
                 .header("content-type", "application/json")
-                .body(Body::from(json!({ "enabled": false, "values": {} }).to_string()))
+                .body(Body::from(
+                    json!({ "enabled": false, "values": {} }).to_string(),
+                ))
                 .unwrap(),
         )
         .await
@@ -1175,8 +1201,12 @@ async fn moralink_core_external_plugin_powers_devices_files_and_agent_hands() {
         .context()
         .assemble(&hub_mounted_both, &hub_session, AssembleOptions::default())
         .unwrap();
-    assert!(ctx_device_only.messages[0].content.contains("moralink phone"));
-    assert!(!ctx_device_only.messages[0].content.contains("moralink batch"));
+    assert!(ctx_device_only.messages[0]
+        .content
+        .contains("moralink phone"));
+    assert!(!ctx_device_only.messages[0]
+        .content
+        .contains("moralink batch"));
 
     // Re-enable `moralink-ops` -> both guides appear; unmount `moralink-device` -> only ops guide appears.
     let ops_on_resp = app
@@ -1184,7 +1214,9 @@ async fn moralink_core_external_plugin_powers_devices_files_and_agent_hands() {
         .oneshot(
             Request::put("/api/plugins/moralink-ops/config")
                 .header("content-type", "application/json")
-                .body(Body::from(json!({ "enabled": true, "values": {} }).to_string()))
+                .body(Body::from(
+                    json!({ "enabled": true, "values": {} }).to_string(),
+                ))
                 .unwrap(),
         )
         .await
@@ -1202,7 +1234,9 @@ async fn moralink_core_external_plugin_powers_devices_files_and_agent_hands() {
         .oneshot(
             Request::post(format!("/api/agent/{HUB_AGENT_ID}/empowerment"))
                 .header("content-type", "application/json")
-                .body(Body::from(json!({ "plugins": ["moralink-ops"] }).to_string()))
+                .body(Body::from(
+                    json!({ "plugins": ["moralink-ops"] }).to_string(),
+                ))
                 .unwrap(),
         )
         .await
@@ -1236,7 +1270,7 @@ async fn moralink_reports_unsupported_when_cli_is_missing() {
     let tasks = HubTaskStore::from_shared(paths.clone(), shared_db.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared_db.clone()).unwrap();
-    let issues = WorkIssueStore::from_shared(shared_db.clone()).unwrap();
+    let projects = ProjectStore::from_shared(shared_db.clone(), None).unwrap();
     let config = ConfigStore::from_shared(shared_db.clone()).unwrap();
     let credentials = CredentialStore::from_shared(paths.data_dir(), shared_db.clone()).unwrap();
     let capabilities = CapabilityRegistry::discover(&ws);
@@ -1291,7 +1325,7 @@ async fn moralink_reports_unsupported_when_cli_is_missing() {
             workspace_root: ws,
             bus,
             devices,
-            issues,
+            projects,
             config,
         },
         browser,
@@ -1301,7 +1335,11 @@ async fn moralink_reports_unsupported_when_cli_is_missing() {
     // 1. Status explicitly reports installed=false, supported=false, connected=false.
     let st = read_json(
         app.clone()
-            .oneshot(Request::get("/api/moralink/status").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::get("/api/moralink/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap(),
     )
@@ -1345,7 +1383,9 @@ async fn moralink_reports_unsupported_when_cli_is_missing() {
             .oneshot(
                 Request::put(format!("/api/plugins/{id}/config"))
                     .header("content-type", "application/json")
-                    .body(Body::from(json!({ "enabled": true, "values": {} }).to_string()))
+                    .body(Body::from(
+                        json!({ "enabled": true, "values": {} }).to_string(),
+                    ))
                     .unwrap(),
             )
             .await
@@ -1379,12 +1419,17 @@ async fn moralink_reports_unsupported_when_cli_is_missing() {
     assert_eq!(cfg_resp.status(), StatusCode::NOT_IMPLEMENTED);
 
     for req in [
-        Request::get("/api/moralink/assets").body(Body::empty()).unwrap(),
+        Request::get("/api/moralink/assets")
+            .body(Body::empty())
+            .unwrap(),
         Request::post("/api/moralink/assets/asset-pc-1/invoke")
             .header("content-type", "application/json")
             .body(Body::from(
                 json!({ "action": "node.status", "params": {} }).to_string(),
             ))
+            .unwrap(),
+        Request::get("/api/moralink/assets/asset-pc-1/screen/stream")
+            .body(Body::empty())
             .unwrap(),
         Request::get("/api/devices/ml:asset-pc-1/status")
             .body(Body::empty())
@@ -1444,11 +1489,7 @@ async fn moralink_reports_unsupported_when_cli_is_missing() {
 
     // 5. Agent Workspace Hands & Remote ACP on ml:asset-pc-1 cleanly return missing CLI error.
     runtime
-        .set_session_target_device(
-            HUB_AGENT_ID,
-            MAIN_SESSION_ID,
-            Some("ml:asset-pc-1".into()),
-        )
+        .set_session_target_device(HUB_AGENT_ID, MAIN_SESSION_ID, Some("ml:asset-pc-1".into()))
         .await
         .unwrap();
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<RuntimeEvent>();
@@ -1528,7 +1569,11 @@ async fn moralink_reports_unsupported_when_cli_is_missing() {
         .unwrap();
     let ctx_missing = runtime
         .context()
-        .assemble(&hub_missing, &hub_missing_session, AssembleOptions::default())
+        .assemble(
+            &hub_missing,
+            &hub_missing_session,
+            AssembleOptions::default(),
+        )
         .unwrap();
     assert!(!ctx_missing.messages[0].content.contains("moralink phone"));
     assert!(!ctx_missing.messages[0].content.contains("moralink batch"));

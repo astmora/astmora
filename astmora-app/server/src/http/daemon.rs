@@ -53,7 +53,9 @@ pub async fn create_pairing_ticket(
     let ticket = daemon
         .create_pairing_ticket(ttl_secs)
         .map_err(|msg| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, msg))?;
-    Ok(Json(serde_json::to_value(ticket).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(ticket).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 pub async fn exchange_pairing_code(
@@ -63,7 +65,9 @@ pub async fn exchange_pairing_code(
     let resp = daemon
         .exchange_pairing_code(body)
         .map_err(|msg| ApiError::new(StatusCode::UNAUTHORIZED, msg))?;
-    Ok(Json(serde_json::to_value(resp).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(resp).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 pub async fn list_paired_devices(
@@ -132,6 +136,16 @@ pub async fn update_daemon_auth(
     })))
 }
 
+fn is_compute_share_path(path: &str) -> bool {
+    path == "/api/mesh/rpc/compute-share/catalog"
+        || path == "/api/mesh/rpc/compute-share/claim"
+        || path.starts_with("/api/mesh/rpc/compute-share/forward/")
+        || path == "/api/mesh/rpc/acp/agents"
+        || path.starts_with("/api/mesh/rpc/acp/agents/")
+        || path == "/api/mesh/rpc/acp/close"
+        || path == "/api/mesh/rpc/acp/turn/ws"
+}
+
 fn is_remote_auth_exempt(path: &str) -> bool {
     path == "/health"
         || path == "/api/daemon/info"
@@ -143,6 +157,9 @@ fn is_remote_auth_exempt(path: &str) -> bool {
         || path.starts_with("/api/public/shares/")
         || path == "/dav"
         || path.starts_with("/dav/")
+        || (path.starts_with("/api/channels/wecom/") && path.ends_with("/webhook"))
+        || (path.starts_with("/api/channels/feishu/") && path.ends_with("/webhook"))
+        || (path.starts_with("/api/channels/webhook/") && path.ends_with("/inbound"))
 }
 
 pub async fn remote_auth_middleware(req: Request, next: Next) -> Response {
@@ -159,6 +176,14 @@ pub async fn remote_auth_middleware(req: Request, next: Next) -> Response {
                 .scopes
                 .iter()
                 .any(|s| s == astmora_mesh::SCOPE_WORKBENCH)
+        {
+            return next.run(req).await;
+        }
+        if mesh_peer
+            .scopes
+            .iter()
+            .any(|s| s == astmora_mesh::SCOPE_COMPUTE)
+            && is_compute_share_path(path)
         {
             return next.run(req).await;
         }

@@ -1,4 +1,5 @@
 use std::{
+    collections::{HashMap, HashSet},
     path::Path,
     sync::{Arc, Mutex},
 };
@@ -8,8 +9,9 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use uuid::Uuid;
 
 use super::{
-    current_host_os, AppGroup, AppItem, AppPrefs, AppsStateSnapshot, ReorderItemEntry,
-    UpdatePrefsInput, UpsertAppItemInput, UpsertGroupInput,
+    bookmarks, current_host_os, AppGroup, AppItem, AppPrefs, AppsStateSnapshot,
+    ImportBookmarksRequest, ImportBookmarksResult, ReorderItemEntry, UpdatePrefsInput,
+    UpsertAppItemInput, UpsertGroupInput,
 };
 
 #[derive(Clone)]
@@ -514,7 +516,12 @@ impl AppsStore {
         if !next_name.is_empty() {
             existing.name = next_name.to_owned();
         }
-        if let Some(icon) = input.icon.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(icon) = input
+            .icon
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             existing.icon = icon.to_owned();
         }
         if let Some(order) = input.sort_order {
@@ -581,7 +588,8 @@ impl AppsStore {
             )
             .map_err(|e| format!("update group order: {e}"))?;
         }
-        tx.commit().map_err(|e| format!("commit group order: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("commit group order: {e}"))?;
         Ok(())
     }
 
@@ -717,9 +725,11 @@ impl AppsStore {
         if !input.group_id.trim().is_empty() {
             let gid = input.group_id.trim().to_owned();
             let exists: Option<String> = conn
-                .query_row("SELECT id FROM app_groups WHERE id = ?1", params![gid], |r| {
-                    r.get(0)
-                })
+                .query_row(
+                    "SELECT id FROM app_groups WHERE id = ?1",
+                    params![gid],
+                    |r| r.get(0),
+                )
                 .optional()
                 .map_err(|e| format!("check group: {e}"))?;
             if exists.is_none() {
@@ -848,6 +858,232 @@ impl AppsStore {
         tx.commit().map_err(|e| format!("commit item order: {e}"))?;
         Ok(())
     }
+
+    pub fn import_bookmarks(
+        &self,
+        req: ImportBookmarksRequest,
+    ) -> Result<ImportBookmarksResult, String> {
+        if req.items.is_empty() {
+            return Err("请选择至少一条书签后再导入".to_owned());
+        }
+        if req.items.len() > 2000 {
+            return Err("单次最多支持导入 2000 条书签，请分批勾选导入".to_owned());
+        }
+
+        let single_mode = req.group_mode.trim().eq_ignore_ascii_case("single");
+        let open_mode = normalize_open_mode(req.open_mode.as_deref().unwrap_or("embed"));
+        let fallback_group_name = req
+            .fallback_group_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("浏览器书签")
+            .to_owned();
+
+        let mut imported_count = 0usize;
+        let mut skipped_count = 0usize;
+        let mut created_groups = Vec::new();
+
+        {
+            let mut conn = self.conn.lock().map_err(|e| format!("lock apps db: {e}"))?;
+            let tx = conn
+                .transaction()
+                .map_err(|e| format!("begin tx import bookmarks: {e}"))?;
+
+            let mut group_ids_by_name: HashMap<String, String> = HashMap::new();
+            let mut valid_group_ids: HashSet<String> = HashSet::new();
+            let mut first_group_id: Option<String> = None;
+            let mut next_group_order: i64 = 0;
+
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT id, name, sort_order FROM app_groups ORDER BY sort_order ASC, created_at ASC",
+                    )
+                    .map_err(|e| format!("prepare existing groups: {e}"))?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    })
+                    .map_err(|e| format!("query existing groups: {e}"))?;
+                for row in rows {
+                    let (id, name, sort_order) =
+                        row.map_err(|e| format!("read existing group: {e}"))?;
+                    if first_group_id.is_none() {
+                        first_group_id = Some(id.clone());
+                    }
+                    valid_group_ids.insert(id.clone());
+                    group_ids_by_name
+                        .entry(name.trim().to_ascii_lowercase())
+                        .or_insert(id);
+                    next_group_order = next_group_order.max(sort_order + 1);
+                }
+            }
+
+            let single_target_group_id = if single_mode {
+                let candidate = req
+                    .target_group_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| first_group_id.clone())
+                    .ok_or_else(|| "请先创建目标分组".to_owned())?;
+                if !valid_group_ids.contains(&candidate) {
+                    return Err("目标分组不存在".to_owned());
+                }
+                Some(candidate)
+            } else {
+                None
+            };
+
+            let mut existing_urls: HashSet<String> = HashSet::new();
+            {
+                let mut stmt = tx
+                    .prepare("SELECT target FROM app_items WHERE kind = 'web'")
+                    .map_err(|e| format!("prepare existing urls: {e}"))?;
+                let rows = stmt
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .map_err(|e| format!("query existing urls: {e}"))?;
+                for row in rows {
+                    let target = row.map_err(|e| format!("read existing url: {e}"))?;
+                    if let Some(norm) = bookmarks::normalize_bookmark_url(&target) {
+                        existing_urls.insert(bookmarks::bookmark_dedup_key(&norm));
+                    } else if !target.trim().is_empty() {
+                        existing_urls.insert(bookmarks::bookmark_dedup_key(&target));
+                    }
+                }
+            }
+
+            let mut next_item_order_by_group: HashMap<String, i64> = HashMap::new();
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT group_id, COALESCE(MAX(sort_order), -1) FROM app_items GROUP BY group_id",
+                    )
+                    .map_err(|e| format!("prepare group item order: {e}"))?;
+                let rows = stmt
+                    .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
+                    .map_err(|e| format!("query group item order: {e}"))?;
+                for row in rows {
+                    let (gid, max_ord) = row.map_err(|e| format!("read group item order: {e}"))?;
+                    next_item_order_by_group.insert(gid, max_ord + 1);
+                }
+            }
+
+            let now = now_ts();
+
+            for entry in req.items {
+                let Some(url) = bookmarks::normalize_bookmark_url(&entry.url) else {
+                    skipped_count += 1;
+                    continue;
+                };
+                let dedup_key = bookmarks::bookmark_dedup_key(&url);
+                if req.skip_duplicates && existing_urls.contains(&dedup_key) {
+                    skipped_count += 1;
+                    continue;
+                }
+
+                let group_id = if let Some(ref target_gid) = single_target_group_id {
+                    target_gid.clone()
+                } else {
+                    let folder_raw = entry.folder.trim();
+                    let group_name = if folder_raw.is_empty() {
+                        fallback_group_name.as_str()
+                    } else {
+                        folder_raw
+                    };
+                    let key = group_name.to_ascii_lowercase();
+                    if let Some(existing_gid) = group_ids_by_name.get(&key) {
+                        existing_gid.clone()
+                    } else {
+                        let gid = short_id("grp");
+                        let sort_order = next_group_order;
+                        next_group_order += 1;
+                        tx.execute(
+                            "INSERT INTO app_groups (id, name, icon, sort_order, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                            params![gid, group_name, "bookmark", sort_order, now, now],
+                        )
+                        .map_err(|e| format!("insert bookmark group '{}': {e}", group_name))?;
+                        let group = AppGroup {
+                            id: gid.clone(),
+                            name: group_name.to_owned(),
+                            icon: "bookmark".to_owned(),
+                            sort_order,
+                            created_at: now.clone(),
+                            updated_at: now.clone(),
+                        };
+                        created_groups.push(group);
+                        group_ids_by_name.insert(key, gid.clone());
+                        gid
+                    }
+                };
+
+                let host = bookmarks::extract_bookmark_host(&url);
+                let raw_title = entry.title.trim();
+                let title = if raw_title.is_empty() {
+                    host.clone()
+                } else {
+                    raw_title.to_owned()
+                };
+                let path_parts: Vec<&str> = entry
+                    .folder_path
+                    .split('/')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let subtitle = if path_parts.len() >= 3 {
+                    let leaf = path_parts.last().copied().unwrap_or("");
+                    if leaf.is_empty() {
+                        host
+                    } else {
+                        format!("{host} · {leaf}")
+                    }
+                } else {
+                    host
+                };
+
+                let order_slot = next_item_order_by_group.entry(group_id.clone()).or_insert(0);
+                let sort_order = *order_slot;
+                *order_slot += 1;
+
+                let id = short_id("app");
+                tx.execute(
+                    r#"
+                    INSERT INTO app_items (
+                        id, group_id, title, subtitle, kind, target, lan_url, open_mode,
+                        icon_kind, icon_value, accent_color, os_hint, pinned, sort_order,
+                        launch_count, last_launched_at, created_at, updated_at
+                    ) VALUES (
+                        ?1, ?2, ?3, ?4, 'web', ?5, '', ?6,
+                        'auto', '', '', 'all', 0, ?7,
+                        0, '', ?8, ?9
+                    )
+                    "#,
+                    params![id, group_id, title, subtitle, url, open_mode, sort_order, now, now],
+                )
+                .map_err(|e| format!("insert bookmark item '{}': {e}", title))?;
+
+                existing_urls.insert(dedup_key);
+                imported_count += 1;
+            }
+
+            tx.commit()
+                .map_err(|e| format!("commit imported bookmarks: {e}"))?;
+        }
+
+        let state = self.snapshot()?;
+        Ok(ImportBookmarksResult {
+            imported_count,
+            skipped_count,
+            created_groups,
+            state,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -897,8 +1133,102 @@ mod tests {
         assert_eq!(prefs.view_mode, "icon");
         assert_eq!(prefs.wallpaper, "aurora");
 
-        store.delete_group(&grp.id).expect("delete group moves items safely");
+        store
+            .delete_group(&grp.id)
+            .expect("delete group moves items safely");
         let after = store.snapshot().expect("snapshot after delete");
         assert!(after.items.iter().any(|item| item.id == created.id));
+    }
+
+    #[test]
+    fn import_bookmarks_creates_folder_groups_and_skips_duplicates() {
+        use super::super::ImportBookmarkEntry;
+
+        let store = AppsStore::open_in_memory().expect("open memory apps store");
+        let initial = store.snapshot().expect("initial");
+        let first_group_id = initial.groups[0].id.clone();
+
+        // Import in `by_folder` mode: skips existing GitHub URL, rejects javascript:,
+        // reuses matching group if same name, and creates new groups for new folders.
+        let res = store
+            .import_bookmarks(ImportBookmarksRequest {
+                items: vec![
+                    ImportBookmarkEntry {
+                        title: "GitHub Duplicate".into(),
+                        url: "https://github.com/".into(),
+                        folder: "研发工具".into(),
+                        folder_path: "书签栏 / 研发工具".into(),
+                    },
+                    ImportBookmarkEntry {
+                        title: "XSS".into(),
+                        url: "javascript:alert(1)".into(),
+                        folder: "研发工具".into(),
+                        folder_path: "书签栏 / 研发工具".into(),
+                    },
+                    ImportBookmarkEntry {
+                        title: "Rust 官网".into(),
+                        url: "https://www.rust-lang.org/".into(),
+                        folder: "研发工具".into(),
+                        folder_path: "书签栏 / 研发工具".into(),
+                    },
+                    ImportBookmarkEntry {
+                        title: "Docs".into(),
+                        url: "https://docs.rs/tokio".into(),
+                        folder: "研发工具".into(),
+                        folder_path: "书签栏 / 研发工具 / 异步".into(),
+                    },
+                    ImportBookmarkEntry {
+                        title: "Linear Duplicate In Same Batch".into(),
+                        url: "https://www.rust-lang.org".into(),
+                        folder: "研发工具".into(),
+                        folder_path: "书签栏 / 研发工具".into(),
+                    },
+                ],
+                group_mode: "by_folder".into(),
+                target_group_id: None,
+                fallback_group_name: Some("浏览器书签".into()),
+                open_mode: Some("embed".into()),
+                skip_duplicates: true,
+            })
+            .expect("import by folder");
+
+        assert_eq!(res.imported_count, 2);
+        assert_eq!(res.skipped_count, 3);
+        assert_eq!(res.created_groups.len(), 1);
+        assert_eq!(res.created_groups[0].name, "研发工具");
+        let docs_item = res
+            .state
+            .items
+            .iter()
+            .find(|i| i.title == "Docs")
+            .expect("Docs imported");
+        assert_eq!(docs_item.subtitle, "docs.rs · 异步");
+        assert_eq!(docs_item.open_mode, "embed");
+
+        // Import in `single` mode targeting existing group
+        let res_single = store
+            .import_bookmarks(ImportBookmarksRequest {
+                items: vec![ImportBookmarkEntry {
+                    title: "MDN".into(),
+                    url: "https://developer.mozilla.org/".into(),
+                    folder: "IgnoredFolder".into(),
+                    folder_path: "书签栏 / IgnoredFolder".into(),
+                }],
+                group_mode: "single".into(),
+                target_group_id: Some(first_group_id.clone()),
+                fallback_group_name: None,
+                open_mode: Some("embed".into()),
+                skip_duplicates: true,
+            })
+            .expect("import single");
+        assert_eq!(res_single.imported_count, 1);
+        assert!(res_single.created_groups.is_empty());
+        let mdn = res_single
+            .state
+            .items
+            .iter()
+            .find(|i| i.title == "MDN")
+            .expect("MDN imported");
+        assert_eq!(mdn.group_id, first_group_id);
     }
 }

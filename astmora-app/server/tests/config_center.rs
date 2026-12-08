@@ -20,12 +20,12 @@ use astmora_server::{
         HUB_AGENT_ID,
     },
     http::{router, AppState},
-    issues::WorkIssueStore,
     llm::{
         AcpRuntime, ApiLlmClient, CompletionRequest, CompletionResponse, EventSink, LlmClient,
         LlmError, LlmHub, LlmStore,
     },
     memory::MemoryStore,
+    projects::ProjectStore,
     runtime::{CompactPolicy, PermissionMode, Runtime},
 };
 
@@ -138,7 +138,7 @@ async fn config_center_http_crud_secret_masking_dotenv_and_security_persistence(
     let tasks = HubTaskStore::from_shared(paths.clone(), shared.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared.clone()).unwrap();
-    let issues = WorkIssueStore::from_shared(shared.clone()).unwrap();
+    let projects = ProjectStore::from_shared(shared.clone(), None).unwrap();
     let config = ConfigStore::from_shared(shared).unwrap();
 
     let core_caps =
@@ -168,7 +168,7 @@ async fn config_center_http_crud_secret_masking_dotenv_and_security_persistence(
         workspace_root: dir.path().to_path_buf(),
         bus,
         devices,
-        issues,
+        projects,
         config: config.clone(),
     });
 

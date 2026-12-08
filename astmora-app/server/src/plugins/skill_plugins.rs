@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::{
-    capability::{pack::infer_pack_category, LoadedPack, SkillDoc},
+    capability::{infer_capability_category, SkillDoc},
     config::{ConfigStore, UpsertConfigItem},
     domain::{
         atomic_write_bytes, validate_id, CredentialKind, CredentialScope, CredentialStore,
@@ -26,13 +26,13 @@ use super::protocol::{
 
 pub const CONFIG_KEY_DISABLED_PLUGINS_JSON: &str = "ASTMORA_DISABLED_PLUGINS_JSON";
 pub const CONFIG_KEY_SKILL_PLUGIN_VALUES_JSON: &str = "ASTMORA_SKILL_PLUGIN_VALUES_JSON";
-const INTERNAL_KERNEL_PACKS: &[&str] = &["session-compact", "moralink"];
 const RESERVED_SKILL_PLUGIN_IDS: &[&str] = &[
     "all",
     "system",
     "local",
     "moralink-device",
     "moralink-ops",
+    "wecom-aibot",
     "session-compact",
     "moralink",
 ];
@@ -99,7 +99,6 @@ struct DiscoveredSkillPlugin {
     config_schema: Vec<PluginConfigField>,
     origin: String,
     removable: bool,
-    sops: Vec<String>,
     tools: Vec<String>,
     scripts: Vec<String>,
     body: String,
@@ -295,8 +294,7 @@ fn render_skill_md(name: &str, description: &str, tools: &[String], body: &str) 
         description: (!trimmed_desc.is_empty()).then_some(trimmed_desc),
         allowed_tools: (!tools.is_empty()).then(|| tools.join(", ")),
     };
-    let serialized = serde_yaml_ng::to_string(&fm)
-        .unwrap_or_else(|_| format!("name: {name}\n"));
+    let serialized = serde_yaml_ng::to_string(&fm).unwrap_or_else(|_| format!("name: {name}\n"));
     let yaml = serialized.strip_prefix("---\n").unwrap_or(&serialized);
     let mut out = String::with_capacity(yaml.len() + body.len() + 16);
     out.push_str("---\n");
@@ -336,7 +334,10 @@ impl SkillPluginManager {
         let Ok((views, _)) = self.config.list_views(None) else {
             return HashSet::new();
         };
-        let Some(item) = views.into_iter().find(|v| v.key == CONFIG_KEY_DISABLED_PLUGINS_JSON) else {
+        let Some(item) = views
+            .into_iter()
+            .find(|v| v.key == CONFIG_KEY_DISABLED_PLUGINS_JSON)
+        else {
             return HashSet::new();
         };
         if !item.enabled || item.value.trim().is_empty() {
@@ -356,8 +357,8 @@ impl SkillPluginManager {
     fn save_disabled_set(&self, set: &HashSet<String>) -> Result<(), String> {
         let mut sorted: Vec<String> = set.iter().cloned().collect();
         sorted.sort();
-        let json_str = serde_json::to_string(&sorted)
-            .map_err(|e| format!("序列化停用插件列表失败: {e}"))?;
+        let json_str =
+            serde_json::to_string(&sorted).map_err(|e| format!("序列化停用插件列表失败: {e}"))?;
         self.config
             .upsert_item(UpsertConfigItem {
                 key: CONFIG_KEY_DISABLED_PLUGINS_JSON.to_owned(),
@@ -378,7 +379,10 @@ impl SkillPluginManager {
         let Ok((views, _)) = self.config.list_views(None) else {
             return BTreeMap::new();
         };
-        let Some(item) = views.into_iter().find(|v| v.key == CONFIG_KEY_SKILL_PLUGIN_VALUES_JSON) else {
+        let Some(item) = views
+            .into_iter()
+            .find(|v| v.key == CONFIG_KEY_SKILL_PLUGIN_VALUES_JSON)
+        else {
             return BTreeMap::new();
         };
         if !item.enabled || item.value.trim().is_empty() {
@@ -387,9 +391,12 @@ impl SkillPluginManager {
         serde_json::from_str(&item.value).unwrap_or_default()
     }
 
-    fn save_values_map(&self, map: &BTreeMap<String, BTreeMap<String, Value>>) -> Result<(), String> {
-        let json_str = serde_json::to_string(map)
-            .map_err(|e| format!("序列化插件参数失败: {e}"))?;
+    fn save_values_map(
+        &self,
+        map: &BTreeMap<String, BTreeMap<String, Value>>,
+    ) -> Result<(), String> {
+        let json_str =
+            serde_json::to_string(map).map_err(|e| format!("序列化插件参数失败: {e}"))?;
         self.config
             .upsert_item(UpsertConfigItem {
                 key: CONFIG_KEY_SKILL_PLUGIN_VALUES_JSON.to_owned(),
@@ -405,52 +412,12 @@ impl SkillPluginManager {
         Ok(())
     }
 
-    fn build_sop_index(&self) -> (BTreeMap<String, Vec<String>>, BTreeMap<String, String>, Vec<LoadedPack>) {
-        let mut sop_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        let mut cat_map: BTreeMap<String, String> = BTreeMap::new();
-        let mut loaded_packs = Vec::new();
-        let caps = self.runtime.capabilities();
-
-        let Ok(summaries) = caps.list_packs() else {
-            return (sop_map, cat_map, loaded_packs);
-        };
-        for summary in summaries {
-            if INTERNAL_KERNEL_PACKS.contains(&summary.id.as_str()) {
-                continue;
-            }
-            let Ok(Some(pack)) = caps.load_pack(&summary.id) else {
-                continue;
-            };
-            let pack_id = pack.manifest.id.clone();
-            let category = pack.manifest.category.clone();
-            for sid in pack
-                .manifest
-                .main_skills
-                .iter()
-                .chain(pack.manifest.fork_skills.iter())
-                .chain(pack.skills.iter().map(|s| &s.id))
-            {
-                let entry = sop_map.entry(sid.clone()).or_default();
-                if !entry.iter().any(|existing| existing == &pack_id) {
-                    entry.push(pack_id.clone());
-                }
-                cat_map.entry(sid.clone()).or_insert_with(|| category.clone());
-            }
-            loaded_packs.push(pack);
-        }
-        for sops in sop_map.values_mut() {
-            sops.sort();
-        }
-        (sop_map, cat_map, loaded_packs)
-    }
-
     fn discover_from_skill_doc(
         &self,
         doc: SkillDoc,
         is_plugin_dir: bool,
         fallback_category: Option<&str>,
         fallback_version: Option<&str>,
-        sops: Vec<String>,
     ) -> DiscoveredSkillPlugin {
         let caps = self.runtime.capabilities();
         let dir_path = Path::new(&doc.source_path).parent().map(Path::to_path_buf);
@@ -500,14 +467,22 @@ impl SkillPluginManager {
             .as_ref()
             .map(|y| y.category.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
-            .or_else(|| fallback_category.map(str::to_owned).filter(|s| !s.is_empty()))
-            .unwrap_or_else(|| infer_pack_category(&doc.id, &name, &description));
+            .or_else(|| {
+                fallback_category
+                    .map(str::to_owned)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| infer_capability_category(&doc.id, &name, &description));
 
         let version = plugin_yaml
             .as_ref()
             .map(|y| y.version.trim().to_owned())
             .filter(|s| !s.is_empty())
-            .or_else(|| fallback_version.map(str::to_owned).filter(|s| !s.is_empty()))
+            .or_else(|| {
+                fallback_version
+                    .map(str::to_owned)
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or_else(|| "1.0.0".to_owned());
 
         let icon = plugin_yaml
@@ -517,7 +492,9 @@ impl SkillPluginManager {
             .unwrap_or_else(|| category_icon(&category).to_owned());
 
         let tools = match &plugin_yaml {
-            Some(y) if !y.required_tools.is_empty() => merge_tools(doc.tools.clone(), &y.required_tools),
+            Some(y) if !y.required_tools.is_empty() => {
+                merge_tools(doc.tools.clone(), &y.required_tools)
+            }
             _ => doc.tools.clone(),
         };
 
@@ -534,9 +511,7 @@ impl SkillPluginManager {
             capabilities.push(PluginCapability::Prompt);
         }
 
-        let config_schema = plugin_yaml
-            .map(|y| y.config_schema)
-            .unwrap_or_default();
+        let config_schema = plugin_yaml.map(|y| y.config_schema).unwrap_or_default();
 
         DiscoveredSkillPlugin {
             id: doc.id,
@@ -549,7 +524,6 @@ impl SkillPluginManager {
             config_schema,
             origin,
             removable,
-            sops,
             tools,
             scripts: doc.scripts,
             body: doc.body,
@@ -560,41 +534,16 @@ impl SkillPluginManager {
 
     fn discover_all(&self) -> Vec<DiscoveredSkillPlugin> {
         let caps = self.runtime.capabilities();
-        let (mut sop_map, cat_map, loaded_packs) = self.build_sop_index();
         let mut seen = HashSet::new();
         let mut items = Vec::new();
 
-        // 1. Standalone plugins under <root>/plugins/<id>/ (highest priority)
+        // Standalone plugins under <root>/plugins/<id>/
         if let Ok(plugin_docs) = caps.list_plugin_skills() {
             for doc in plugin_docs {
                 if !seen.insert(doc.id.clone()) {
                     continue;
                 }
-                let sops = sop_map.remove(&doc.id).unwrap_or_default();
-                let fallback_cat = cat_map.get(&doc.id).map(String::as_str);
-                items.push(self.discover_from_skill_doc(doc, true, fallback_cat, None, sops));
-            }
-        }
-
-        // 2. Existing pack-local skills under non-internal packs/*/skills/<id>/
-        for pack in loaded_packs {
-            if INTERNAL_KERNEL_PACKS.contains(&pack.manifest.id.as_str()) {
-                continue;
-            }
-            let pack_cat = pack.manifest.category.as_str();
-            let pack_ver = pack.manifest.version.as_str();
-            for doc in pack.skills {
-                if !seen.insert(doc.id.clone()) {
-                    continue;
-                }
-                let sops = sop_map.remove(&doc.id).unwrap_or_else(|| vec![pack.manifest.id.clone()]);
-                items.push(self.discover_from_skill_doc(
-                    doc,
-                    false,
-                    Some(pack_cat),
-                    Some(pack_ver),
-                    sops,
-                ));
+                items.push(self.discover_from_skill_doc(doc, true, None, None));
             }
         }
 
@@ -651,7 +600,9 @@ impl SkillPluginManager {
         }
 
         let resolved_cred = if has_secret_field {
-            self.credentials.resolve_unscoped(&skill_credential_id(&item.id)).ok()
+            self.credentials
+                .resolve_unscoped(&skill_credential_id(&item.id))
+                .ok()
         } else {
             None
         };
@@ -672,16 +623,14 @@ impl SkillPluginManager {
         });
 
         let (tone, summary) = if !enabled {
-            (PluginTone::Idle, "已停用（不会注入智能体上下文）".to_owned())
+            (
+                PluginTone::Idle,
+                "已停用（不会注入智能体上下文）".to_owned(),
+            )
         } else if !configured {
             (PluginTone::Warning, "待补充必要参数".to_owned())
-        } else if item.sops.is_empty() {
-            (PluginTone::Online, "就绪 · 独立 Skill 插件".to_owned())
         } else {
-            (
-                PluginTone::Online,
-                format!("就绪 · 所属 SOP: {}", item.sops.join(", ")),
-            )
+            (PluginTone::Online, "就绪 · 独立 Skill 插件".to_owned())
         };
 
         let mut badges = Vec::new();
@@ -731,7 +680,6 @@ impl SkillPluginManager {
                 removable: item.removable,
                 config_schema: item.config_schema.clone(),
                 origin: item.origin.clone(),
-                sops: item.sops.clone(),
                 tools: item.tools.clone(),
                 scripts: item.scripts.clone(),
                 has_skill_doc: true,
@@ -745,11 +693,7 @@ impl SkillPluginManager {
                 detected: true,
                 tone,
                 summary,
-                subtitle: if item.sops.is_empty() {
-                    Some("原子 Skill 插件".to_owned())
-                } else {
-                    Some(format!("参与 {} 个 SOP 技能包", item.sops.len()))
-                },
+                subtitle: Some("原子 Skill 插件".to_owned()),
                 badges,
                 attention_count: if enabled && !configured { 1 } else { 0 },
                 quick_enable_supported: true,
@@ -790,7 +734,11 @@ impl SkillPluginManager {
         Ok(self.build_record(&item, &disabled, &values_map, include_body))
     }
 
-    pub fn update_config(&self, id: &str, req: UpdatePluginConfigRequest) -> Result<PluginRecord, String> {
+    pub fn update_config(
+        &self,
+        id: &str,
+        req: UpdatePluginConfigRequest,
+    ) -> Result<PluginRecord, String> {
         validate_id(id).map_err(|e| format!("无效插件 ID: {e}"))?;
         let item = self
             .discover_all()
@@ -850,9 +798,7 @@ impl SkillPluginManager {
                             return Err(format!("非法配置键 `{key}`"));
                         }
                         if !entry.contains_key(&key) && entry.len() >= MAX_FREEFORM_VALUES {
-                            return Err(format!(
-                                "自由配置键数量超过 {MAX_FREEFORM_VALUES} 上限"
-                            ));
+                            return Err(format!("自由配置键数量超过 {MAX_FREEFORM_VALUES} 上限"));
                         }
                         entry.insert(key, val);
                     } else if non_secret_keys.contains(key.as_str()) {
@@ -881,11 +827,7 @@ impl SkillPluginManager {
                 for key in secret_updates.keys() {
                     env_mapping.insert(
                         key.clone(),
-                        format!(
-                            "ASTMORA_PLUGIN_{}_{}",
-                            to_env_ident(id),
-                            to_env_ident(key)
-                        ),
+                        format!("ASTMORA_PLUGIN_{}_{}", to_env_ident(id), to_env_ident(key)),
                     );
                 }
                 self.credentials
@@ -917,7 +859,10 @@ impl SkillPluginManager {
         self.get_record(id, true)
     }
 
-    pub fn upsert_skill_plugin(&self, req: UpsertSkillPluginRequest) -> Result<PluginRecord, String> {
+    pub fn upsert_skill_plugin(
+        &self,
+        req: UpsertSkillPluginRequest,
+    ) -> Result<PluginRecord, String> {
         let id = req.id.trim().to_owned();
         validate_id(&id).map_err(|e| format!("无效插件 ID: {e}"))?;
         if RESERVED_SKILL_PLUGIN_IDS
@@ -948,7 +893,7 @@ impl SkillPluginManager {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_ascii_lowercase)
-            .unwrap_or_else(|| infer_pack_category(&id, &name, &description));
+            .unwrap_or_else(|| infer_capability_category(&id, &name, &description));
         let icon = req
             .icon
             .as_deref()
@@ -978,8 +923,7 @@ impl SkillPluginManager {
         validate_config_schema(&req.config_schema)?;
 
         let plugins_dir = self.runtime.capabilities().plugins_dir();
-        std::fs::create_dir_all(&plugins_dir)
-            .map_err(|e| format!("创建插件根目录失败: {e}"))?;
+        std::fs::create_dir_all(&plugins_dir).map_err(|e| format!("创建插件根目录失败: {e}"))?;
         let plugin_dir = plugins_dir.join(&id);
         match std::fs::symlink_metadata(&plugin_dir) {
             Ok(meta) => {
@@ -999,12 +943,11 @@ impl SkillPluginManager {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("读取插件目录状态失败: {e}")),
         }
-        std::fs::create_dir_all(&plugin_dir)
-            .map_err(|e| format!("创建插件目录失败: {e}"))?;
+        std::fs::create_dir_all(&plugin_dir).map_err(|e| format!("创建插件目录失败: {e}"))?;
         let canon_plugins = std::fs::canonicalize(&plugins_dir)
             .map_err(|e| format!("规范化插件根目录失败: {e}"))?;
-        let canon_dir = std::fs::canonicalize(&plugin_dir)
-            .map_err(|e| format!("规范化插件目录失败: {e}"))?;
+        let canon_dir =
+            std::fs::canonicalize(&plugin_dir).map_err(|e| format!("规范化插件目录失败: {e}"))?;
         if canon_dir.parent() != Some(canon_plugins.as_path()) {
             return Err(format!(
                 "插件目录 `{}` 不在插件根目录的直接子级下，拒绝写入",
@@ -1060,9 +1003,8 @@ impl SkillPluginManager {
         match std::fs::symlink_metadata(&dir) {
             Ok(_) => {
                 let canon_dir = validate_removable_plugin_dir(&plugins_dir, &dir)?;
-                std::fs::remove_dir_all(&canon_dir).map_err(|e| {
-                    format!("删除插件目录失败 `{}`: {e}", canon_dir.display())
-                })?;
+                std::fs::remove_dir_all(&canon_dir)
+                    .map_err(|e| format!("删除插件目录失败 `{}`: {e}", canon_dir.display()))?;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("读取插件目录状态失败 `{}`: {e}", dir.display())),
@@ -1093,6 +1035,39 @@ impl SkillPluginManager {
             }
         }
         Ok(())
+    }
+
+    /// Clears credential / disabled / values / agent-grant bookkeeping after a
+    /// market uninstall removed the plugin directory. Mirrors the tail of
+    /// [`Self::remove`] so market lifecycle and manual removal stay consistent.
+    pub fn cleanup_after_uninstall(&self, id: &str) {
+        if validate_id(id).is_err() {
+            return;
+        }
+        let _ = self.credentials.delete(&skill_credential_id(id));
+
+        let mut disabled = self.load_disabled_set();
+        if disabled.remove(id) {
+            let _ = self.save_disabled_set(&disabled);
+        }
+
+        let mut values_map = self.load_values_map();
+        if values_map.remove(id).is_some() {
+            let _ = self.save_values_map(&values_map);
+        }
+
+        if let Ok(all_agents) = self.runtime.agents().list() {
+            for mut agent in all_agents {
+                let prev_plugins = agent.plugins.len();
+                let prev_extra = agent.extra_skills.len();
+                agent.plugins.retain(|p| !p.eq_ignore_ascii_case(id));
+                agent.extra_skills.retain(|s| !s.eq_ignore_ascii_case(id));
+                if agent.plugins.len() != prev_plugins || agent.extra_skills.len() != prev_extra {
+                    agent.updated_at = Utc::now();
+                    let _ = self.runtime.agents().save(&agent);
+                }
+            }
+        }
     }
 }
 

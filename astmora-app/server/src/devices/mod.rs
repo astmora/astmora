@@ -20,7 +20,9 @@ use crate::{
     llm::{AcpAgentInfo, AcpError, AcpEvent, AcpTurnOutcome, AcpTurnRequest},
 };
 
-pub use locks::{DeviceLockError, DeviceLockInfo, DeviceLockRegistry, DEFAULT_DEVICE_LOCK_TTL_SECS};
+pub use locks::{
+    DeviceLockError, DeviceLockInfo, DeviceLockRegistry, DEFAULT_DEVICE_LOCK_TTL_SECS,
+};
 
 const MAX_DEVICE_NAME_CHARS: usize = 40;
 
@@ -647,10 +649,7 @@ impl DeviceHub {
     fn pick_sender_for_hands(&self, device_id: &str) -> Option<mpsc::UnboundedSender<String>> {
         let live = self.live.lock().expect("device live mutex poisoned");
         let list = live.connections.get(device_id)?;
-        list.iter()
-            .rev()
-            .find(|c| c.hands)
-            .map(|c| c.tx.clone())
+        list.iter().rev().find(|c| c.hands).map(|c| c.tx.clone())
     }
 
     fn pick_sender_for_acp(
@@ -683,9 +682,7 @@ impl DeviceHub {
     pub fn device_workspace(&self, device_id: &str) -> Option<String> {
         let live = self.live.lock().expect("device live mutex poisoned");
         let list = live.connections.get(device_id)?;
-        list.iter()
-            .rev()
-            .find_map(|c| c.workspace.clone())
+        list.iter().rev().find_map(|c| c.workspace.clone())
     }
 
     pub fn device_name(&self, device_id: &str) -> Option<String> {
@@ -1088,18 +1085,14 @@ impl DeviceHub {
                     let full_disk = conns
                         .map(|list| list.iter().any(|c| c.full_disk))
                         .unwrap_or(false);
-                    let os = conns.and_then(|list| {
-                        list.iter().rev().find_map(|c| c.os.clone())
-                    });
-                    let workspace = conns.and_then(|list| {
-                        list.iter().rev().find_map(|c| c.workspace.clone())
-                    });
+                    let os = conns.and_then(|list| list.iter().rev().find_map(|c| c.os.clone()));
+                    let workspace =
+                        conns.and_then(|list| list.iter().rev().find_map(|c| c.workspace.clone()));
                     let acp_agents = conns
                         .map(|list| merge_device_acp_agents(list))
                         .unwrap_or_default();
-                    let mesh_node_id = conns.and_then(|list| {
-                        list.iter().rev().find_map(|c| c.mesh_node_id.clone())
-                    });
+                    let mesh_node_id = conns
+                        .and_then(|list| list.iter().rev().find_map(|c| c.mesh_node_id.clone()));
                     DeviceSummary {
                         id,
                         client_type,

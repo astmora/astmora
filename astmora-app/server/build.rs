@@ -40,7 +40,10 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let mut code = String::from("pub static EMBEDDED_WEB_DIST: &[(&str, &[u8])] = &[\n");
     for (rel, abs) in &files {
-        let abs_str = abs.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+        let abs_str = abs
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
         let rel_esc = rel.replace('\\', "\\\\").replace('"', "\\\"");
         code.push_str(&format!(
             "    (\"{rel_esc}\", include_bytes!(\"{abs_str}\")),\n"
@@ -48,6 +51,5 @@ fn main() {
     }
     code.push_str("];\n");
 
-    fs::write(out_dir.join("embedded_web_dist.rs"), code)
-        .expect("write embedded_web_dist.rs");
+    fs::write(out_dir.join("embedded_web_dist.rs"), code).expect("write embedded_web_dist.rs");
 }

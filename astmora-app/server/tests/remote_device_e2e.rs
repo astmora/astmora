@@ -20,12 +20,12 @@ use astmora_server::{
         HUB_AGENT_ID, MAIN_SESSION_ID,
     },
     http::{router, AppState},
-    issues::WorkIssueStore,
     llm::{
         AcpAgentInfo, AcpEvent, AcpRuntime, AcpTurnOutcome, ApiLlmClient, CompletionRequest,
         CompletionResponse, EventSink, LlmClient, LlmError, LlmHub, LlmStreamEvent, ToolCall,
     },
     memory::MemoryStore,
+    projects::ProjectStore,
     runtime::{CompactPolicy, Runtime, TurnRequest},
 };
 
@@ -87,7 +87,7 @@ async fn remote_cli_node_supports_hands_routing_remote_acp_and_mcp_tunnel() {
     let tasks = HubTaskStore::from_shared(paths.clone(), shared_db.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared_db.clone()).unwrap();
-    let issues = WorkIssueStore::from_shared(shared_db.clone()).unwrap();
+    let projects = ProjectStore::from_shared(shared_db.clone(), None).unwrap();
     let config = ConfigStore::from_shared(shared_db.clone()).unwrap();
     let capabilities = CapabilityRegistry::discover(&workspace);
 
@@ -137,7 +137,7 @@ async fn remote_cli_node_supports_hands_routing_remote_acp_and_mcp_tunnel() {
         workspace_root: workspace.clone(),
         bus,
         devices: devices.clone(),
-        issues,
+        projects,
         config,
     });
 
@@ -230,8 +230,7 @@ async fn remote_cli_node_supports_hands_routing_remote_acp_and_mcp_tunnel() {
                     let _ = ws.send(Message::Text(mcp_req.to_string().into())).await;
                 }
                 "acp_mcp_response" => {
-                    if v["status"].as_u64() == Some(200)
-                        && v["body"]["result"]["tools"].is_array()
+                    if v["status"].as_u64() == Some(200) && v["body"]["result"]["tools"].is_array()
                     {
                         *mcp_flag.lock().unwrap() = true;
                     }

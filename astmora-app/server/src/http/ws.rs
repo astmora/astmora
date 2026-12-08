@@ -112,7 +112,10 @@ impl RunReplayHub {
             return;
         };
         let starts_turn = matches!(event, RuntimeEvent::TurnStart { .. });
-        let ends_turn = matches!(event, RuntimeEvent::Done { .. } | RuntimeEvent::Error { .. });
+        let ends_turn = matches!(
+            event,
+            RuntimeEvent::Done { .. } | RuntimeEvent::Error { .. }
+        );
         let frame = {
             let mut buffers = self.buffers.lock().expect("replay hub poisoned");
             let key = (agent_id.to_owned(), session_id.clone());
@@ -252,14 +255,7 @@ pub async fn ws_handler(
     };
     ws.on_upgrade(move |socket| {
         handle_socket(
-            socket,
-            state,
-            browser,
-            moralink,
-            replay_hub,
-            groups,
-            mesh_peer,
-            peer_ip,
+            socket, state, browser, moralink, replay_hub, groups, mesh_peer, peer_ip,
         )
     })
 }
@@ -322,13 +318,14 @@ async fn handle_socket(
     let mut rt_rx = state.runtime.subscribe_events();
     let mut replay_rx = replay_hub.subscribe();
     let mut bus_rx = state.bus.subscribe();
-    let mut browser_rx = browser.subscribe_stream();
+    let mut browser_rx = browser.subscribe_global_events();
     let mut group_rx = if allow_group_push {
         groups.as_ref().map(|g| g.subscribe_signals())
     } else {
         None
     };
     let devices_for_fwd = state.devices.clone();
+    let bus_for_fwd = state.bus.clone();
     let socket_identity: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
     let identity_for_fwd = socket_identity.clone();
     let bus_out = out_tx.clone();
@@ -339,7 +336,9 @@ async fn handle_socket(
                 Some((d, c)) => (Some(d.as_str()), Some(c.as_str())),
                 None => (None, None),
             };
-            devices_for_fwd.compute_decision_routing().for_socket(dev, conn)
+            devices_for_fwd
+                .compute_decision_routing()
+                .for_socket(dev, conn)
         };
         let mut rt_open = true;
         let mut replay_open = true;
@@ -361,9 +360,11 @@ async fn handle_socket(
                                 "event": sig.event,
                                 "group_id": sig.group_id,
                                 "seq": sig.seq,
+                                "node_id": sig.node_id,
                                 "agent_id": sig.agent_id,
                                 "agent_name": sig.agent_name,
                                 "typing": sig.typing,
+                                "expires_at": sig.expires_at,
                                 "error": sig.error,
                                 "group_name": sig.group_name,
                                 "sender_name": sig.sender_name,
@@ -371,6 +372,11 @@ async fn handle_socket(
                                 "mentioned_me": sig.mentioned_me,
                                 "muted": sig.muted,
                                 "self_sent": sig.self_sent,
+                                "search_count": sig.search_count,
+                                "tool_count": sig.tool_count,
+                                "active_tool": sig.active_tool,
+                                "tool_preview": sig.tool_preview,
+                                "started_at": sig.started_at,
                             });
                             if (sig.event == "message" || sig.event == "join_request")
                                 && sig.self_sent != Some(true)
@@ -398,10 +404,11 @@ async fn handle_socket(
                 }
                 res = browser_rx.recv(), if browser_open => {
                     match res {
-                        Ok(StreamEvent::AgentOpened { url, title }) => {
+                        Ok(StreamEvent::AgentOpened { agent_id, url, title }) => {
                             let browser_frame = json!({
                                 "type": "browser",
                                 "action": "open",
+                                "agent_id": agent_id,
                                 "url": url,
                                 "display_url": url,
                                 "title": title,
@@ -424,16 +431,32 @@ async fn handle_socket(
                                 RuntimeEvent::ApprovalRequired { .. }
                                     | RuntimeEvent::ApprovalResolved { .. }
                             ) {
-                                let mut approval_frame = json!({
-                                    "type": "approval",
-                                    "agent_id": agent_id,
-                                    "event": event,
-                                });
-                                if matches!(event, RuntimeEvent::ApprovalRequired { .. }) {
-                                    approval_frame["routing"] = routing_for_this_socket();
-                                }
-                                if bus_out.send(approval_frame.to_string()).is_err() {
-                                    break;
+                                let suppress_approval = matches!(
+                                    &event,
+                                    RuntimeEvent::ApprovalRequired {
+                                        risk,
+                                        category,
+                                        source,
+                                        ..
+                                    } if bus_for_fwd.should_intercept_approval(
+                                        &agent_id,
+                                        *risk,
+                                        category.as_deref(),
+                                        source.as_deref(),
+                                    )
+                                );
+                                if !suppress_approval {
+                                    let mut approval_frame = json!({
+                                        "type": "approval",
+                                        "agent_id": agent_id,
+                                        "event": event,
+                                    });
+                                    if matches!(event, RuntimeEvent::ApprovalRequired { .. }) {
+                                        approval_frame["routing"] = routing_for_this_socket();
+                                    }
+                                    if bus_out.send(approval_frame.to_string()).is_err() {
+                                        break;
+                                    }
                                 }
                             }
                             if matches!(
@@ -473,9 +496,24 @@ async fn handle_socket(
                                     break;
                                 }
                             }
-                            if matches!(
-                                event,
-                                RuntimeEvent::BoardUpdated { .. }
+                            let skip_board_for_intercepted_approval = matches!(
+                                &event,
+                                RuntimeEvent::ApprovalRequired {
+                                    risk,
+                                    category,
+                                    source,
+                                    ..
+                                } if bus_for_fwd.should_intercept_approval(
+                                    &agent_id,
+                                    *risk,
+                                    category.as_deref(),
+                                    source.as_deref(),
+                                )
+                            );
+                            if !skip_board_for_intercepted_approval
+                                && matches!(
+                                    event,
+                                    RuntimeEvent::BoardUpdated { .. }
                                     | RuntimeEvent::AttentionUpdated { .. }
                                     | RuntimeEvent::SessionForked { .. }
                                     | RuntimeEvent::SessionFinished { .. }
@@ -586,6 +624,25 @@ async fn handle_socket(
                                 break;
                             }
                         }
+                        Ok(BusSignal::ApprovalEscalated { agent_id, approval }) => {
+                            let frame = json!({
+                                "type": "approval",
+                                "agent_id": agent_id,
+                                "event": approval,
+                                "routing": routing_for_this_socket(),
+                            });
+                            if bus_out.send(frame.to_string()).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(BusSignal::HubGatekeeperUpdated) => {
+                            let frame = json!({
+                                "type": "hub_gatekeeper",
+                            });
+                            if bus_out.send(frame.to_string()).is_err() {
+                                break;
+                            }
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                             let notice_ping = json!({ "type": "service_notices" });
                             let choice_ping = json!({ "type": "choice" });
@@ -610,8 +667,7 @@ async fn handle_socket(
         if writer.is_finished() {
             break;
         }
-        let Ok(next_item) =
-            tokio::time::timeout(Duration::from_secs(60), ws_rx.next()).await
+        let Ok(next_item) = tokio::time::timeout(Duration::from_secs(60), ws_rx.next()).await
         else {
             break;
         };
@@ -678,7 +734,10 @@ async fn handle_client_frame(
     }
     if kind == "presence" {
         if let Some(guard) = device_guard.as_ref() {
-            let focused = frame.get("focused").and_then(Value::as_bool).unwrap_or(false);
+            let focused = frame
+                .get("focused")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let visible = frame
                 .get("visible")
                 .and_then(Value::as_bool)
@@ -710,10 +769,7 @@ async fn handle_client_frame(
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
             .or(peer_ip);
-        let hands = frame
-            .get("hands")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let hands = frame.get("hands").and_then(Value::as_bool).unwrap_or(false);
         let full_disk = frame
             .get("fullDisk")
             .or_else(|| frame.get("full_disk"))
@@ -805,10 +861,7 @@ async fn handle_client_frame(
     // Bidirectional Hands & Remote ACP response/tunnel frames from registered CLI / desktop nodes.
     match kind {
         "device_result" => {
-            let request_id = frame
-                .get("requestId")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let request_id = frame.get("requestId").and_then(Value::as_str).unwrap_or("");
             let ok = frame.get("ok").and_then(Value::as_bool).unwrap_or(false);
             let result = frame.get("result").cloned().unwrap_or(Value::Null);
             if !request_id.is_empty() {
@@ -817,10 +870,7 @@ async fn handle_client_frame(
             return;
         }
         "acp_probe_result" => {
-            let request_id = frame
-                .get("requestId")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let request_id = frame.get("requestId").and_then(Value::as_str).unwrap_or("");
             let agent: Option<AcpAgentInfo> = frame
                 .get("agent")
                 .cloned()
@@ -953,23 +1003,20 @@ async fn handle_client_frame(
                             let sessions = annotate_sessions_with_live_status(
                                 &state.runtime,
                                 &a.id,
-                                &state
-                                    .runtime
-                                    .sessions()
-                                    .list(&a.id)
-                                    .unwrap_or_default(),
+                                &state.runtime.sessions().list(&a.id).unwrap_or_default(),
                             );
                             let device_name =
                                 resolve_agent_device_name(&state, a.device_id.as_deref());
                             json!({
                                 "id": a.id,
                                 "name": a.name,
+                                "nickname": a.nickname,
                                 "status": status,
                                 "is_hub": a.is_hub,
                                 "description": a.description,
                                 "device_id": a.device_id,
                                 "device_name": device_name,
-                                "capability_packs": a.capability_packs,
+                                "plugins": a.plugins,
                                 "trigger": a.trigger,
                                 "sessions": sessions,
                             })
@@ -1382,11 +1429,12 @@ async fn handle_client_frame(
                                         .get(&agent_id)
                                         .ok()
                                         .and_then(|a| a.device_id);
-                                    applied_acp_device = astmora_core::domain::resolve_acp_host_device(
-                                        agent_dev.as_deref(),
-                                        updated.target_device.as_deref(),
-                                        updated.acp_device.as_deref(),
-                                    );
+                                    applied_acp_device =
+                                        astmora_core::domain::resolve_acp_host_device(
+                                            agent_dev.as_deref(),
+                                            updated.target_device.as_deref(),
+                                            updated.acp_device.as_deref(),
+                                        );
                                     resolved_acp_device_ready = true;
                                 }
                                 Err(err) => apply_error = Some(err.to_string()),
@@ -1897,53 +1945,7 @@ fn history_rows_to_timeline_entries(rows: &[crate::domain::HistoryRow]) -> Vec<V
 }
 
 fn parse_mcp_query(raw: Option<&str>) -> McpBridgeContext {
-    let Some(q) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return McpBridgeContext::default();
-    };
-    let mut session = None;
-    let mut hands = None;
-    for pair in q.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            let decoded = pct_decode_query(v);
-            match k.trim() {
-                "session" => session = Some(decoded),
-                "hands" => hands = Some(decoded),
-                _ => {}
-            }
-        }
-    }
-    McpBridgeContext::from_query(session.as_deref(), hands.as_deref())
-}
-
-fn pct_decode_query(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
-        }
-        if bytes[i] == b'+' {
-            out.push(b' ');
-        } else {
-            out.push(bytes[i]);
-        }
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
+    McpBridgeContext::from_query_str(raw)
 }
 
 #[cfg(test)]
@@ -1963,9 +1965,7 @@ mod tests {
             AgentStore, ArchiveStore, DataPaths, HotSession, HubTaskStore, SessionStore,
             HUB_AGENT_ID, MAIN_SESSION_ID,
         },
-        llm::{
-            AcpRuntime, CompletionRequest, CompletionResponse, EventSink, LlmClient, LlmError,
-        },
+        llm::{AcpRuntime, CompletionRequest, CompletionResponse, EventSink, LlmClient, LlmError},
         memory::MemoryStore,
         runtime::{CompactPolicy, Runtime, RuntimeEvent, TurnRequest},
     };
@@ -2001,9 +2001,8 @@ mod tests {
         let archive = ArchiveStore::open(paths.db_path()).unwrap();
         let memory = MemoryStore::open(paths.clone()).unwrap();
         let tasks = HubTaskStore::open(paths.clone()).unwrap();
-        let caps = CapabilityRegistry::discover(
-            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."),
-        );
+        let caps =
+            CapabilityRegistry::discover(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
         Runtime::with_custom_client(
             Arc::new(BlockingLlm),
             AcpRuntime::default(),
@@ -2203,11 +2202,17 @@ mod tests {
         }
         let (_, bounded) = hub.replay_snapshot("agent-1", "main");
         assert_eq!(bounded.len(), REPLAY_MAX_FRAMES);
-        assert_eq!(bounded.last().unwrap().seq, 7 + REPLAY_MAX_FRAMES as u64 + 10);
+        assert_eq!(
+            bounded.last().unwrap().seq,
+            7 + REPLAY_MAX_FRAMES as u64 + 10
+        );
         // The opening frame survives the eviction so a reloaded page keeps the user entry id.
         assert_eq!(bounded[0].seq, 7);
         assert_eq!(bounded[0].event["type"], "turn_started");
-        assert_eq!(bounded[1].seq, bounded.last().unwrap().seq - REPLAY_MAX_FRAMES as u64 + 2);
+        assert_eq!(
+            bounded[1].seq,
+            bounded.last().unwrap().seq - REPLAY_MAX_FRAMES as u64 + 2
+        );
 
         // Live broadcast carries the same global seq as the replay buffer.
         let mut rx = hub.subscribe();

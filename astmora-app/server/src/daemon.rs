@@ -189,12 +189,7 @@ pub struct DaemonManager {
 }
 
 impl DaemonManager {
-    pub fn new(
-        store: ConfigStore,
-        workspace_root: PathBuf,
-        port: u16,
-        bind_addr: String,
-    ) -> Self {
+    pub fn new(store: ConfigStore, workspace_root: PathBuf, port: u16, bind_addr: String) -> Self {
         let mut persisted = store
             .load_internal_json::<DaemonPersistedState>(INTERNAL_DAEMON_STATE_KEY)
             .ok()
@@ -249,6 +244,10 @@ impl DaemonManager {
         let mut guard = self.inner.lock().expect("daemon mutex poisoned");
         guard.bind_addr = bind_addr.to_string();
         guard.port = bind_addr.port();
+    }
+
+    pub fn loopback_port(&self) -> u16 {
+        self.inner.lock().expect("daemon mutex poisoned").port
     }
 
     pub fn set_initial_overrides(&self, name: Option<String>, public_urls: Option<Vec<String>>) {
@@ -332,7 +331,10 @@ impl DaemonManager {
         )
     }
 
-    pub fn create_pairing_ticket(&self, ttl_secs: Option<u64>) -> Result<PairingTicketView, String> {
+    pub fn create_pairing_ticket(
+        &self,
+        ttl_secs: Option<u64>,
+    ) -> Result<PairingTicketView, String> {
         let ttl = ttl_secs.unwrap_or(DEFAULT_PAIR_TTL_SECS).clamp(30, 3600);
         let now = Utc::now();
         let expires_at = now + Duration::seconds(ttl as i64);
@@ -367,9 +369,10 @@ impl DaemonManager {
                 .take(MAX_QR_URLS)
                 .collect();
         }
-        let urls_json = serde_json::to_string(&qr_urls)
-            .map_err(|e| format!("serialize pairing urls: {e}"))?;
-        let urls_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(urls_json.as_bytes());
+        let urls_json =
+            serde_json::to_string(&qr_urls).map_err(|e| format!("serialize pairing urls: {e}"))?;
+        let urls_b64 =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(urls_json.as_bytes());
         let pair_uri = format!(
             "astmora://pair?v=1&id={}&name={}&code={}&urls={}",
             percent_encode(&daemon_id),
@@ -378,8 +381,7 @@ impl DaemonManager {
             urls_b64
         );
 
-        let qr = QrCode::new(pair_uri.as_bytes())
-            .map_err(|e| format!("generate QR code: {e}"))?;
+        let qr = QrCode::new(pair_uri.as_bytes()).map_err(|e| format!("generate QR code: {e}"))?;
         let qr_svg = qr
             .render::<svg::Color<'_>>()
             .min_dimensions(220, 220)
@@ -628,10 +630,7 @@ struct LocalMoraLinkNodeJson {
 fn read_local_moralink_node() -> Option<LocalMoraLinkNodeJson> {
     let mut candidates = Vec::new();
     if let Some(home) = std::env::var_os("HOME") {
-        candidates.push(
-            PathBuf::from(home)
-                .join(".local/share/astmora-link/node/node.json"),
-        );
+        candidates.push(PathBuf::from(home).join(".local/share/astmora-link/node/node.json"));
     }
     if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
         candidates.push(PathBuf::from(xdg).join("astmora-link/node/node.json"));

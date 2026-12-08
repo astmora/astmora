@@ -18,9 +18,9 @@ use astmora_server::{
         HUB_AGENT_ID,
     },
     http::{router, AppState},
-    issues::WorkIssueStore,
     llm::{AcpRuntime, ApiLlmClient, LlmHub, LlmStore},
     memory::MemoryStore,
+    projects::ProjectStore,
     runtime::{CompactPolicy, Runtime},
 };
 
@@ -45,7 +45,7 @@ async fn build_app(dir: &tempfile::TempDir) -> (axum::Router, DeviceHub) {
     let collab = astmora_server::domain::CollabStore::from_shared(shared_db.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared_db.clone()).unwrap();
-    let issues = WorkIssueStore::from_shared(shared_db.clone()).unwrap();
+    let projects = ProjectStore::from_shared(shared_db.clone(), None).unwrap();
     let config = astmora_server::config::ConfigStore::from_shared(shared_db.clone()).unwrap();
     let llm_store = LlmStore::from_shared(shared_db).unwrap();
     let capabilities = CapabilityRegistry::discover(dir.path());
@@ -74,7 +74,7 @@ async fn build_app(dir: &tempfile::TempDir) -> (axum::Router, DeviceHub) {
         config,
         bus,
         devices: devices.clone(),
-        issues,
+        projects,
     });
     (app, devices)
 }
@@ -301,7 +301,8 @@ async fn device_window_lock_persists_across_restart_and_expires() {
             Request::post(&url)
                 .header("content-type", "application/json")
                 .body(Body::from(
-                    json!({ "session_id": "main", "agent_id": "lead", "ttl_secs": 3600 }).to_string(),
+                    json!({ "session_id": "main", "agent_id": "lead", "ttl_secs": 3600 })
+                        .to_string(),
                 ))
                 .unwrap(),
         )

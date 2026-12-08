@@ -142,7 +142,7 @@ pub async fn list_approvals(
     State(state): State<AppState>,
     Query(query): Query<ListApprovalsQuery>,
 ) -> Json<Value> {
-    let items: Vec<_> = state
+    let items: Vec<Value> = state
         .runtime
         .list_pending_approvals()
         .into_iter()
@@ -161,6 +161,23 @@ pub async fn list_approvals(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .is_none_or(|s| req.session_id == s)
+        })
+        .filter_map(|req| {
+            let mut val = serde_json::to_value(&req).ok()?;
+            if let Some((gk_state, hub_summary, hub_rec)) =
+                state.bus.approval_gatekeeper_meta(&req.id)
+            {
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("gatekeeper_state".to_owned(), Value::String(gk_state));
+                    if let Some(sum) = hub_summary {
+                        obj.insert("hub_summary".to_owned(), Value::String(sum));
+                    }
+                    if let Some(rec) = hub_rec {
+                        obj.insert("hub_recommendation".to_owned(), Value::String(rec));
+                    }
+                }
+            }
+            Some(val)
         })
         .collect();
     let pending_count = items.len();
@@ -234,7 +251,12 @@ pub async fn get_review(
         .runtime
         .get_review_ticket(&id)
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, format!("review ticket `{id}` not found")))?;
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                format!("review ticket `{id}` not found"),
+            )
+        })?;
     Ok(Json(json!({
         "ok": true,
         "ticket": item,

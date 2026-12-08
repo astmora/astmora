@@ -1,5 +1,5 @@
 use axum::{
-    extract::{Extension, Path, State},
+    extract::{Extension, Path, Query, State},
     http::StatusCode,
     Json,
 };
@@ -40,6 +40,24 @@ pub struct UpdateTriadConfigBody {
 pub struct RollbackLessonBody {
     #[serde(default)]
     pub snapshot_id: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct GlobalTriadQuery {
+    #[serde(default)]
+    pub target_agent_id: Option<String>,
+}
+
+/// `GET /api/triad/overview?target_agent_id=...`
+pub async fn get_global_triad_overview(
+    Extension(triad): Extension<TriadService>,
+    Query(query): Query<GlobalTriadQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let overview = triad
+        .global_overview(query.target_agent_id.as_deref())
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!(overview)))
 }
 
 /// `GET /api/agent/{id}/review` (and compat alias `/api/agent/{id}/coach`)

@@ -1,4 +1,7 @@
-use std::{net::SocketAddr, path::{Path, PathBuf}};
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -6,6 +9,7 @@ use crate::{
     browser::BrowserManager,
     bus::AttentionBus,
     capability::CapabilityRegistry,
+    channels::ChannelManager,
     config::ConfigStore,
     daemon::DaemonManager,
     devices::DeviceHub,
@@ -14,14 +18,15 @@ use crate::{
         HubTaskStore, ScheduleStore, SessionStore,
     },
     groups::GroupManager,
-    http::{router_with_all_extensions_daemon_mesh_and_groups, AppState},
-    issues::WorkIssueStore,
+    http::{router_with_all_extensions_daemon_mesh_groups_wecom_and_channels, AppState},
     llm::{LlmHub, LlmStore},
     memory::MemoryStore,
     mesh::MeshManager,
     moralink::MoraLinkBridge,
+    projects::ProjectStore,
     runtime::{record_process_panic, CompactPolicy, Runtime, RuntimeMode, SchedulerConfig},
     web_access::{ServerWebAccess, ServerWebAccessConfig},
+    wecom::WeComBridge,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -209,15 +214,13 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
     load_user_env_files(&home, custom_home);
     let file_cfg = load_daemon_file_config(&home);
 
-    let explicit_workspace = opts
-        .workspace_root
-        .or_else(|| {
-            std::env::var("ASTMORA_NEXT_WORKSPACE_ROOT")
-                .ok()
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-        });
+    let explicit_workspace = opts.workspace_root.or_else(|| {
+        std::env::var("ASTMORA_NEXT_WORKSPACE_ROOT")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    });
 
     let probe_workspace = explicit_workspace
         .clone()
@@ -251,7 +254,9 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
         })
         .unwrap_or_else(|| {
             let legacy_data = probe_workspace.join(".data");
-            if legacy_data.join("astmora-next.db").is_file() {
+            if legacy_data.join("astmora.db").is_file()
+                || legacy_data.join("astmora-next.db").is_file()
+            {
                 legacy_data
             } else {
                 default_data_dir_for_home(&home, custom_home)
@@ -291,12 +296,8 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
                 .map(PathBuf::from)
         })
         .unwrap_or_else(|| {
-            let next_db = data_dir.join("astmora-next.db");
-            if next_db.is_file() {
-                next_db
-            } else {
-                data_dir.join("astmora.db")
-            }
+            promote_legacy_next_db(&data_dir);
+            data_dir.join("astmora.db")
         });
 
     let paths = DataPaths::with_workspace(data_dir, db_path, workspace_root.clone());
@@ -355,6 +356,17 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
     let hub = agents
         .ensure_hub_bootstrapped()
         .map_err(|e| format!("bootstrap intelligence-hub: {e}"))?;
+    match agents.cleanup_legacy_governance_agents() {
+        Ok(removed) if !removed.is_empty() => {
+            tracing::info!(?removed, "cleaned up retired standalone governance officer agents");
+        }
+        Ok(_) => {}
+        Err(err) => {
+            tracing::warn!(%err, "cleanup retired governance officer agents failed");
+        }
+    }
+    let _ = crate::hub_control::seed_balanced_if_unset(&config);
+    let _ = crate::hub_control::seed_autonomy_if_unset(&config);
     let sessions = SessionStore::new(paths.clone());
     sessions
         .load_or_create_main(&hub.id)
@@ -375,8 +387,11 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
         .map_err(|e| format!("init service_notices attention bus: {e}"))?;
     let devices = DeviceHub::from_shared(shared_db.clone())
         .map_err(|e| format!("init devices bridge hub: {e}"))?;
-    let issues = WorkIssueStore::from_shared(shared_db.clone())
-        .map_err(|e| format!("init work_issues store: {e}"))?;
+    let projects = ProjectStore::from_shared(
+        shared_db.clone(),
+        Some(&paths.data_dir().join("projects.db")),
+    )
+    .map_err(|e| format!("init unified projects store: {e}"))?;
     let credentials = CredentialStore::from_shared(paths.data_dir(), shared_db)
         .map_err(|e| format!("init credentials vault store: {e}"))?;
     let capabilities = CapabilityRegistry::discover(&workspace_root);
@@ -426,9 +441,7 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
     let browser_observer = browser.spawn_runtime_observer(&runtime);
 
     match runtime.recover_on_startup().await {
-        Ok((recovered_tasks, cleaned_sessions))
-            if recovered_tasks > 0 || cleaned_sessions > 0 =>
-        {
+        Ok((recovered_tasks, cleaned_sessions)) if recovered_tasks > 0 || cleaned_sessions > 0 => {
             tracing::warn!(
                 recovered_tasks,
                 cleaned_sessions,
@@ -444,8 +457,8 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
     let runtime_env = resolve_runtime_env();
     let is_non_prod = runtime_env != "prod";
     let scheduler_config = SchedulerConfig::from_env();
-    let scheduler_enabled = !is_non_prod
-        || std::env::var("ASTMORA_DEV_SCHEDULER").ok().as_deref() == Some("1");
+    let scheduler_enabled =
+        !is_non_prod || std::env::var("ASTMORA_DEV_SCHEDULER").ok().as_deref() == Some("1");
     let scheduler = if scheduler_enabled {
         Some(runtime.spawn_scheduler(scheduler_config))
     } else {
@@ -516,14 +529,21 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
 
     let runtime_ws_root = workspace_root.display().to_string();
     let groups = GroupManager::new(config.clone(), mesh.clone(), bus.clone());
-    let app = router_with_all_extensions_daemon_mesh_and_groups(
+    let wecom = WeComBridge::new(
+        runtime.clone(),
+        config.clone(),
+        runtime.credentials().clone(),
+    );
+    let channels =
+        ChannelManager::new(paths.data_dir().to_path_buf(), runtime.clone(), bus.clone())?;
+    let app = router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         AppState {
             llm: llm.clone(),
             runtime: runtime.clone(),
             workspace_root,
             bus,
             devices,
-            issues,
+            projects,
             config: config.clone(),
         },
         browser.clone(),
@@ -532,6 +552,8 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
         daemon.clone(),
         mesh.clone(),
         groups.clone(),
+        wecom.clone(),
+        channels.clone(),
     );
     mesh.attach_router(app.clone()).await;
     let _group_bell_task = groups.spawn_bell_listener();
@@ -540,6 +562,18 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
         let mesh_boot = mesh.clone();
         async move {
             mesh_boot.start_if_configured().await;
+        }
+    });
+    tokio::spawn({
+        let wecom_boot = wecom.clone();
+        async move {
+            wecom_boot.start_if_configured().await;
+        }
+    });
+    tokio::spawn({
+        let channels_boot = channels.clone();
+        async move {
+            channels_boot.start_all_enabled().await;
         }
     });
     let updater_db_path = runtime.agents().paths().db_path().to_path_buf();
@@ -617,6 +651,8 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
     .map_err(|e| format!("serve astmora daemon: {e}"))?;
 
     web_access.shutdown().await;
+    wecom.shutdown().await;
+    channels.shutdown().await;
     groups.shutdown().await;
     mesh_peer_sync_task.abort();
     mesh.shutdown().await;
@@ -666,5 +702,52 @@ async fn shutdown_signal() {
     tokio::select! {
         () = ctrl_c => {},
         () = terminate => {},
+    }
+}
+
+/// Losslessly promote legacy `astmora-next.db` into the canonical unified `astmora.db` file
+/// (flushing any pending WAL frames first) when `astmora.db` does not exist or is a 0-byte stub.
+fn promote_legacy_next_db(data_dir: &Path) {
+    let canonical_db = data_dir.join("astmora.db");
+    let legacy_db = data_dir.join("astmora-next.db");
+    let legacy_len = std::fs::metadata(&legacy_db).map(|m| m.len()).unwrap_or(0);
+    if legacy_len == 0 {
+        return;
+    }
+    let canonical_len = std::fs::metadata(&canonical_db)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    if canonical_len > 0 {
+        return;
+    }
+
+    if let Ok(conn) = rusqlite::Connection::open(&legacy_db) {
+        let _ = conn.execute_batch("PRAGMA busy_timeout=5000; PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+
+    if canonical_db.exists() {
+        let _ = std::fs::remove_file(&canonical_db);
+    }
+    for suffix in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(data_dir.join(format!("astmora.db{suffix}")));
+    }
+    match std::fs::rename(&legacy_db, &canonical_db) {
+        Ok(()) => {
+            for suffix in ["-wal", "-shm"] {
+                let _ = std::fs::remove_file(data_dir.join(format!("astmora-next.db{suffix}")));
+            }
+            eprintln!(
+                "[astmora] migrated legacy database '{}' -> '{}'",
+                legacy_db.display(),
+                canonical_db.display()
+            );
+        }
+        Err(err) => {
+            eprintln!(
+                "[astmora] warning: failed to rename '{}' -> '{}': {err}",
+                legacy_db.display(),
+                canonical_db.display()
+            );
+        }
     }
 }

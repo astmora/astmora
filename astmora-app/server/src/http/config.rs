@@ -149,5 +149,7 @@ pub async fn export_config(
     Query(query): Query<ExportConfigQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let exported = state.config.export_snapshot(query.include_secrets)?;
-    Ok(Json(serde_json::to_value(exported).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(exported).unwrap_or_else(|_| json!({})),
+    ))
 }

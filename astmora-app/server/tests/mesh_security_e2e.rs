@@ -4,7 +4,7 @@ use astmora_hub::{HubConfig, HubServer};
 use astmora_mesh::{
     identity::DeviceKeypair,
     proto::{DeviceCapabilitiesDto, RegisterDeviceRequest},
-    MeshNode, MeshNodeConfig, PairInviteMode, SCOPE_WORKBENCH, SCOPE_XFER,
+    MeshNode, MeshNodeConfig, PairInviteMode, SCOPE_COMPUTE, SCOPE_WORKBENCH, SCOPE_XFER,
 };
 use axum::{
     body::Body,
@@ -29,11 +29,11 @@ use astmora_server::{
         HubTaskStore, ScheduleStore, SessionStore,
     },
     http::{router_with_all_extensions_daemon_and_mesh, AppState},
-    issues::WorkIssueStore,
     llm::{LlmHub, LlmStore},
     memory::MemoryStore,
     mesh::{MeshManager, MeshPeerContext},
     moralink::MoraLinkBridge,
+    projects::ProjectStore,
     runtime::{CompactPolicy, Runtime, RuntimeMode},
     web_access::ServerWebAccess,
 };
@@ -58,7 +58,7 @@ async fn build_test_app_with_mesh(
     let collab = CollabStore::from_shared(shared_db.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared_db.clone()).unwrap();
-    let issues = WorkIssueStore::from_shared(shared_db.clone()).unwrap();
+    let projects = ProjectStore::from_shared(shared_db.clone(), None).unwrap();
     let credentials = CredentialStore::from_shared(paths.data_dir(), shared_db).unwrap();
     let capabilities = CapabilityRegistry::discover(dir.path());
 
@@ -104,7 +104,7 @@ async fn build_test_app_with_mesh(
             workspace_root: dir.path().to_path_buf(),
             bus,
             devices,
-            issues,
+            projects,
             config,
         },
         browser,
@@ -451,7 +451,10 @@ async fn accountless_enroll_and_same_owner_pair_uri_e2e() {
     let status_b = mesh_b.status_view().await;
     assert_eq!(status_b.status, "ready");
     assert_eq!(status_b.auth_mode, "anonymous");
-    assert_eq!(status_b.account_id.as_deref(), Some(grant.owner_account_id.as_str()));
+    assert_eq!(
+        status_b.account_id.as_deref(),
+        Some(grant.owner_account_id.as_str())
+    );
 
     let tunnel = mesh_b
         .open_tunnel(&status_a.node_id)
@@ -500,7 +503,9 @@ async fn mesh_remote_hands_rpc_and_security_e2e() {
         .method("POST")
         .uri("/api/mesh/rpc/tool")
         .header("content-type", "application/json")
-        .body(Body::from(r#"{"name":"bash","arguments":{"command":"echo hi"}}"#))
+        .body(Body::from(
+            r#"{"name":"bash","arguments":{"command":"echo hi"}}"#,
+        ))
         .unwrap();
     let unauth_resp = app_a.clone().oneshot(unauth_req).await.unwrap();
     assert_eq!(unauth_resp.status(), StatusCode::FORBIDDEN);
@@ -614,4 +619,280 @@ async fn mesh_remote_hands_rpc_and_security_e2e() {
     mesh_b.shutdown().await;
     mesh_a.shutdown().await;
     hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn compute_share_scope_can_read_catalog_but_not_disk_or_workbench() {
+    let (app, _mesh, _daemon, _dir) = build_test_app_with_mesh(true).await;
+
+    let save = Request::builder()
+        .method("PUT")
+        .uri("/api/compute-share")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            r#"{"provider_ids":["hidden"],"acp_ids":["claude"]}"#,
+        ))
+        .unwrap();
+    let save_resp = app.clone().oneshot(save).await.unwrap();
+    assert_eq!(save_resp.status(), StatusCode::OK);
+
+    let mut catalog_req = Request::builder()
+        .method("GET")
+        .uri("/api/mesh/rpc/compute-share/catalog")
+        .body(Body::empty())
+        .unwrap();
+    catalog_req.extensions_mut().insert(MeshPeerContext {
+        remote_node_id: "node_compute".into(),
+        account_id: "acc_ext".into(),
+        is_same_account: false,
+        scopes: vec![SCOPE_COMPUTE.into()],
+    });
+    let catalog_resp = app.clone().oneshot(catalog_req).await.unwrap();
+    assert_eq!(catalog_resp.status(), StatusCode::OK);
+    let catalog_body = axum::body::to_bytes(catalog_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let catalog_text = String::from_utf8(catalog_body.to_vec()).unwrap();
+    assert!(!catalog_text.contains("api_key"));
+    assert!(!catalog_text.contains("base_url"));
+
+    let mut agent_req = Request::builder()
+        .method("GET")
+        .uri("/api/agent")
+        .body(Body::empty())
+        .unwrap();
+    agent_req.extensions_mut().insert(MeshPeerContext {
+        remote_node_id: "node_compute".into(),
+        account_id: "acc_ext".into(),
+        is_same_account: false,
+        scopes: vec![SCOPE_COMPUTE.into()],
+    });
+    let agent_resp = app.clone().oneshot(agent_req).await.unwrap();
+    assert_eq!(agent_resp.status(), StatusCode::FORBIDDEN);
+
+    let mut tool_req = Request::builder()
+        .method("POST")
+        .uri("/api/mesh/rpc/tool")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"name":"read","arguments":{"path":"/"}}"#))
+        .unwrap();
+    tool_req.extensions_mut().insert(MeshPeerContext {
+        remote_node_id: "node_compute".into(),
+        account_id: "acc_ext".into(),
+        is_same_account: false,
+        scopes: vec![SCOPE_COMPUTE.into()],
+    });
+    let tool_resp = app.clone().oneshot(tool_req).await.unwrap();
+    assert_eq!(tool_resp.status(), StatusCode::FORBIDDEN);
+
+    let mut forward_req = Request::builder()
+        .method("POST")
+        .uri("/api/mesh/rpc/compute-share/forward/other/v1/chat/completions")
+        .header("content-type", "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    forward_req.extensions_mut().insert(MeshPeerContext {
+        remote_node_id: "node_compute".into(),
+        account_id: "acc_ext".into(),
+        is_same_account: false,
+        scopes: vec![SCOPE_COMPUTE.into()],
+    });
+    let forward_resp = app.clone().oneshot(forward_req).await.unwrap();
+    assert_eq!(forward_resp.status(), StatusCode::FORBIDDEN);
+
+    let mut xfer_req = Request::builder()
+        .method("GET")
+        .uri("/api/mesh/rpc/compute-share/catalog")
+        .body(Body::empty())
+        .unwrap();
+    xfer_req.extensions_mut().insert(MeshPeerContext {
+        remote_node_id: "node_xfer".into(),
+        account_id: "acc_ext".into(),
+        is_same_account: false,
+        scopes: vec![SCOPE_XFER.into()],
+    });
+    let xfer_resp = app.clone().oneshot(xfer_req).await.unwrap();
+    assert_eq!(xfer_resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn compute_share_records_enforce_per_peer_isolation_and_toggle() {
+    let (app, _mesh, _daemon, dir) = build_test_app_with_mesh(true).await;
+    let shared_db = open_shared_sqlite(&dir.path().join(".data").join("test.db")).unwrap();
+    let config = ConfigStore::from_shared(shared_db).unwrap();
+    let future = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+    astmora_server::compute_share::save_store(
+        &config,
+        &astmora_server::compute_share::ComputeShareStore {
+            records: vec![
+                astmora_server::compute_share::ComputeShareRecord {
+                    id: "cs_alpha".into(),
+                    name: "Alpha Share".into(),
+                    enabled: true,
+                    provider_ids: vec!["prov_alpha".into()],
+                    acp_ids: vec!["claude".into()],
+                    key: "astmora://mesh-pair?code=pair_a&share=cst_alpha".into(),
+                    key_code: "pair_a".into(),
+                    key_expires_at: future.clone(),
+                    claim_token: "cst_alpha".into(),
+                    bound_peers: Vec::new(),
+                    legacy_fallback: false,
+                    created_at: chrono::Utc::now().to_rfc3339(),
+                    updated_at: chrono::Utc::now().to_rfc3339(),
+                },
+                astmora_server::compute_share::ComputeShareRecord {
+                    id: "cs_beta".into(),
+                    name: "Beta Share".into(),
+                    enabled: true,
+                    provider_ids: vec!["prov_beta".into()],
+                    acp_ids: vec!["codex".into()],
+                    key: "astmora://mesh-pair?code=pair_b&share=cst_beta".into(),
+                    key_code: "pair_b".into(),
+                    key_expires_at: future,
+                    claim_token: "cst_beta".into(),
+                    bound_peers: Vec::new(),
+                    legacy_fallback: false,
+                    created_at: chrono::Utc::now().to_rfc3339(),
+                    updated_at: chrono::Utc::now().to_rfc3339(),
+                },
+            ],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Claim alpha for peer_a and beta for peer_b
+    for (node, tok) in [("peer_a", "cst_alpha"), ("peer_b", "cst_beta")] {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/api/mesh/rpc/compute-share/claim")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "token": tok }).to_string()))
+            .unwrap();
+        req.extensions_mut().insert(MeshPeerContext {
+            remote_node_id: node.into(),
+            account_id: format!("acc_{node}"),
+            is_same_account: false,
+            scopes: vec![SCOPE_COMPUTE.into()],
+        });
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    // Verify GET /api/compute-share returns both records with bound peers
+    let list_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/compute-share")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(list_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let records = list_json["records"].as_array().unwrap();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0]["bound_peers"][0]["node_id"], "peer_a");
+    assert_eq!(records[1]["bound_peers"][0]["node_id"], "peer_b");
+
+    // Disable cs_alpha via PATCH
+    let disable_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri("/api/compute-share/records/cs_alpha")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"enabled":false}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(disable_resp.status(), StatusCode::OK);
+
+    // peer_a can no longer probe claude; peer_b can still list codex (not claude)
+    let mut probe_a = Request::builder()
+        .method("POST")
+        .uri("/api/mesh/rpc/acp/agents/claude/probe")
+        .body(Body::empty())
+        .unwrap();
+    probe_a.extensions_mut().insert(MeshPeerContext {
+        remote_node_id: "peer_a".into(),
+        account_id: "acc_peer_a".into(),
+        is_same_account: false,
+        scopes: vec![SCOPE_COMPUTE.into()],
+    });
+    assert_eq!(
+        app.clone().oneshot(probe_a).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let mut probe_b_forbidden = Request::builder()
+        .method("POST")
+        .uri("/api/mesh/rpc/acp/agents/claude/probe")
+        .body(Body::empty())
+        .unwrap();
+    probe_b_forbidden.extensions_mut().insert(MeshPeerContext {
+        remote_node_id: "peer_b".into(),
+        account_id: "acc_peer_b".into(),
+        is_same_account: false,
+        scopes: vec![SCOPE_COMPUTE.into()],
+    });
+    assert_eq!(
+        app.clone()
+            .oneshot(probe_b_forbidden)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Re-enable cs_alpha and update name
+    let enable_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri("/api/compute-share/records/cs_alpha")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"enabled":true,"name":"给小明用"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(enable_resp.status(), StatusCode::OK);
+    let enable_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(enable_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(enable_json["record"]["enabled"], true);
+    assert_eq!(enable_json["record"]["name"], "给小明用");
+
+    // Delete cs_alpha; cs_beta remains untouched
+    let del_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/compute-share/records/cs_alpha")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::OK);
+
+    let after_del = astmora_server::compute_share::load_store(&config);
+    assert_eq!(after_del.records.len(), 1);
+    assert_eq!(after_del.records[0].id, "cs_beta");
 }

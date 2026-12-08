@@ -90,9 +90,7 @@ pub fn load_webdav_config(wb: &FileWorkbench) -> WebDavConfig {
         .unwrap_or_default()
 }
 
-pub async fn get_webdav_config(
-    Extension(wb): Extension<FileWorkbench>,
-) -> Json<Value> {
+pub async fn get_webdav_config(Extension(wb): Extension<FileWorkbench>) -> Json<Value> {
     let cfg = load_webdav_config(&wb);
     Json(json!({
         "enabled": cfg.enabled,
@@ -169,7 +167,10 @@ fn verify_basic_auth(headers: &HeaderMap, cfg: &WebDavConfig) -> bool {
     else {
         return false;
     };
-    if let Some(b64) = auth.strip_prefix("Basic ").or_else(|| auth.strip_prefix("basic ")) {
+    if let Some(b64) = auth
+        .strip_prefix("Basic ")
+        .or_else(|| auth.strip_prefix("basic "))
+    {
         let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) else {
             return false;
         };
@@ -356,7 +357,12 @@ fn encode_href_path(raw: &str) -> String {
     }
 }
 
-fn prop_response_xml(href: &str, is_dir: bool, size: u64, modified: Option<DateTime<Utc>>) -> String {
+fn prop_response_xml(
+    href: &str,
+    is_dir: bool,
+    size: u64,
+    modified: Option<DateTime<Utc>>,
+) -> String {
     let enc_href = encode_href_path(href);
     let mtime = modified
         .unwrap_or_else(Utc::now)
@@ -430,10 +436,7 @@ impl Drop for TempFileGuard {
     }
 }
 
-pub async fn handle_webdav(
-    Extension(wb): Extension<FileWorkbench>,
-    req: Request,
-) -> Response {
+pub async fn handle_webdav(Extension(wb): Extension<FileWorkbench>, req: Request) -> Response {
     let cfg = load_webdav_config(&wb);
     if !cfg.enabled {
         return (StatusCode::NOT_FOUND, "WebDAV disabled").into_response();
@@ -529,10 +532,8 @@ pub async fn handle_webdav(
                             continue;
                         }
                         let name = entry.file_name().to_string_lossy().to_string();
-                        if matches!(
-                            name.as_str(),
-                            ".git" | ".trash" | "node_modules" | "target"
-                        ) || name.starts_with(DAV_TMP_PREFIX)
+                        if matches!(name.as_str(), ".git" | ".trash" | "node_modules" | "target")
+                            || name.starts_with(DAV_TMP_PREFIX)
                         {
                             continue;
                         }
@@ -625,10 +626,7 @@ pub async fn handle_webdav(
                 return StatusCode::FORBIDDEN.into_response();
             }
             // All gates run before a single body byte is read.
-            if matches!(
-                wb.store.check_lock_conflict(&rel, "webdav"),
-                Ok(Some(_))
-            ) {
+            if matches!(wb.store.check_lock_conflict(&rel, "webdav"), Ok(Some(_))) {
                 return StatusCode::LOCKED.into_response();
             }
             if std::fs::symlink_metadata(&abs)
@@ -694,9 +692,9 @@ pub async fn handle_webdav(
 
             if let Some(meta) = pre_meta.as_ref().filter(|m| m.is_file()) {
                 let rev = file_revision(meta);
-                let _ = wb
-                    .store
-                    .capture_snapshot(&abs, &rel, &rev, "webdav", "WebDAV 写入前自动快照");
+                let _ =
+                    wb.store
+                        .capture_snapshot(&abs, &rel, &rev, "webdav", "WebDAV 写入前自动快照");
             }
             if tokio::fs::rename(&tmp_path, &abs).await.is_err() {
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -740,10 +738,7 @@ pub async fn handle_webdav(
             if rel.is_empty() || is_protected_trash_rel(&rel) {
                 return StatusCode::FORBIDDEN.into_response();
             }
-            if matches!(
-                wb.store.check_lock_conflict(&rel, "webdav"),
-                Ok(Some(_))
-            ) {
+            if matches!(wb.store.check_lock_conflict(&rel, "webdav"), Ok(Some(_))) {
                 return StatusCode::LOCKED.into_response();
             }
             if std::fs::symlink_metadata(&abs).is_err() {
@@ -754,10 +749,7 @@ pub async fn handle_webdav(
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             }
             let meta = std::fs::metadata(&abs).ok();
-            let base_name = abs
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("item");
+            let base_name = abs.file_name().and_then(|n| n.to_str()).unwrap_or("item");
             let dest_name = format!(
                 "{}-{}-{base_name}",
                 Utc::now().timestamp_millis(),
@@ -774,7 +766,8 @@ pub async fn handle_webdav(
                 } else {
                     "file"
                 },
-                meta.map(|m| if m.is_dir() { 0 } else { m.len() }).unwrap_or(0),
+                meta.map(|m| if m.is_dir() { 0 } else { m.len() })
+                    .unwrap_or(0),
             );
             StatusCode::NO_CONTENT.into_response()
         }
@@ -966,7 +959,13 @@ mod tests {
     async fn get_streams_file_with_nosniff_and_csp_headers() {
         let fx = fixture();
         std::fs::write(fx.root.join("page.html"), "<h1>hi</h1>").unwrap();
-        let resp = call(&fx.wb, build("GET", "/dav/workspace/page.html").body(Body::empty()).unwrap()).await;
+        let resp = call(
+            &fx.wb,
+            build("GET", "/dav/workspace/page.html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
             resp.headers().get("x-content-type-options").unwrap(),
@@ -976,7 +975,10 @@ mod tests {
             resp.headers().get("content-security-policy").unwrap(),
             "sandbox; default-src 'none'"
         );
-        assert_eq!(resp.headers().get(header::CONTENT_TYPE).unwrap(), "text/html; charset=utf-8");
+        assert_eq!(
+            resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/html; charset=utf-8"
+        );
         assert_eq!(body_string(resp).await, "<h1>hi</h1>");
     }
 
@@ -984,7 +986,13 @@ mod tests {
     async fn head_returns_headers_without_body_and_missing_file_is_404() {
         let fx = fixture();
         std::fs::write(fx.root.join("a.txt"), "abcd").unwrap();
-        let resp = call(&fx.wb, build("HEAD", "/dav/workspace/a.txt").body(Body::empty()).unwrap()).await;
+        let resp = call(
+            &fx.wb,
+            build("HEAD", "/dav/workspace/a.txt")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(resp.headers().get(header::CONTENT_LENGTH).unwrap(), "4");
         assert_eq!(
@@ -993,7 +1001,13 @@ mod tests {
         );
         assert!(body_string(resp).await.is_empty());
 
-        let missing = call(&fx.wb, build("GET", "/dav/workspace/nope.txt").body(Body::empty()).unwrap()).await;
+        let missing = call(
+            &fx.wb,
+            build("GET", "/dav/workspace/nope.txt")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
     }
 
@@ -1126,7 +1140,10 @@ mod tests {
         )
         .await;
         assert_eq!(blocked.status(), StatusCode::PRECONDITION_FAILED);
-        assert_eq!(std::fs::read_to_string(fx.root.join("dst.txt")).unwrap(), "dst");
+        assert_eq!(
+            std::fs::read_to_string(fx.root.join("dst.txt")).unwrap(),
+            "dst"
+        );
 
         let allowed = call(
             &fx.wb,
@@ -1138,7 +1155,10 @@ mod tests {
         )
         .await;
         assert_eq!(allowed.status(), StatusCode::NO_CONTENT);
-        assert_eq!(std::fs::read_to_string(fx.root.join("dst.txt")).unwrap(), "src");
+        assert_eq!(
+            std::fs::read_to_string(fx.root.join("dst.txt")).unwrap(),
+            "src"
+        );
     }
 
     #[tokio::test]
@@ -1181,16 +1201,34 @@ mod tests {
         .await;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
         // Non-`/dav` request paths are rejected outright.
-        let outside = call(&fx.wb, build("GET", "/files/workspace/src.txt").body(Body::empty()).unwrap()).await;
+        let outside = call(
+            &fx.wb,
+            build("GET", "/files/workspace/src.txt")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
         assert_eq!(outside.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
     async fn trash_is_write_protected_and_backslash_nul_are_rejected() {
-        assert_eq!(sanitize_rel_parts("a%5Cb").unwrap_err(), StatusCode::FORBIDDEN);
-        assert_eq!(sanitize_rel_parts("a%00b").unwrap_err(), StatusCode::FORBIDDEN);
-        assert_eq!(sanitize_rel_parts("a\\b").unwrap_err(), StatusCode::FORBIDDEN);
-        assert_eq!(sanitize_rel_parts("../x").unwrap_err(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            sanitize_rel_parts("a%5Cb").unwrap_err(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            sanitize_rel_parts("a%00b").unwrap_err(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            sanitize_rel_parts("a\\b").unwrap_err(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            sanitize_rel_parts("../x").unwrap_err(),
+            StatusCode::FORBIDDEN
+        );
         assert!(is_protected_trash_rel(".trash"));
         assert!(is_protected_trash_rel(".trash/x"));
         assert!(!is_protected_trash_rel(".trashy"));
@@ -1205,11 +1243,7 @@ mod tests {
             ("PUT", "/dav/workspace/a%00b.txt"),
         ];
         for (method, uri) in cases {
-            let resp = call(
-                &fx.wb,
-                build(method, uri).body(Body::from("x")).unwrap(),
-            )
-            .await;
+            let resp = call(&fx.wb, build(method, uri).body(Body::from("x")).unwrap()).await;
             assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method} {uri}");
         }
 
@@ -1280,7 +1314,10 @@ mod tests {
         )
         .await;
         assert_eq!(cp.status(), StatusCode::LOCKED);
-        assert_eq!(std::fs::read_to_string(fx.root.join("locked.txt")).unwrap(), "v");
+        assert_eq!(
+            std::fs::read_to_string(fx.root.join("locked.txt")).unwrap(),
+            "v"
+        );
     }
 
     #[tokio::test]
@@ -1303,7 +1340,10 @@ mod tests {
         let xml = body_string(ws).await;
         assert!(xml.contains("/dav/workspace/visible.txt"));
         assert!(!xml.contains("link.txt"), "symlink must be skipped");
-        assert!(!xml.contains(".astmora-dav-tmp-"), "temp file must be hidden");
+        assert!(
+            !xml.contains(".astmora-dav-tmp-"),
+            "temp file must be hidden"
+        );
 
         // `%6dedia` decodes to `media` and must report media hrefs (not workspace).
         std::fs::write(fx.wb.library_vault_root.join("note.md"), "m").unwrap();
@@ -1324,7 +1364,11 @@ mod tests {
     #[tokio::test]
     async fn options_declares_dav_class_1_and_config_rejects_colon_username() {
         let fx = fixture();
-        let opts = call(&fx.wb, build("OPTIONS", "/dav/").body(Body::empty()).unwrap()).await;
+        let opts = call(
+            &fx.wb,
+            build("OPTIONS", "/dav/").body(Body::empty()).unwrap(),
+        )
+        .await;
         assert_eq!(opts.status(), StatusCode::OK);
         assert_eq!(opts.headers().get("DAV").unwrap(), "1");
 

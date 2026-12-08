@@ -110,7 +110,10 @@ fn apply_agent_default_workspace(
             if existing.is_empty() {
                 obj.insert("cwd".to_owned(), json!(join_remote_base(base_dir, ".")));
             } else if !is_remote_absolute_path(existing) {
-                obj.insert("cwd".to_owned(), json!(join_remote_base(base_dir, existing)));
+                obj.insert(
+                    "cwd".to_owned(),
+                    json!(join_remote_base(base_dir, existing)),
+                );
             }
         }
         "read" | "write" | "edit" | "list" | "glob" | "search" | "grep" => {
@@ -124,7 +127,10 @@ fn apply_agent_default_workspace(
                     obj.insert("path".to_owned(), json!(join_remote_base(base_dir, ".")));
                 }
             } else if !is_remote_absolute_path(existing) {
-                obj.insert("path".to_owned(), json!(join_remote_base(base_dir, existing)));
+                obj.insert(
+                    "path".to_owned(),
+                    json!(join_remote_base(base_dir, existing)),
+                );
             }
         }
         _ => {}
@@ -156,9 +162,7 @@ impl RemoteWorkspaceExecutor for DeviceRemoteWorkspaceExecutor {
         }
         if let Some(asset_id) = parse_moralink_asset_id(device_id) {
             let Some(ref ml) = self.moralink else {
-                return ToolExecutionOutput::err(
-                    "MoraLink 插件桥接未初始化，无法路由远程手脚命令",
-                );
+                return ToolExecutionOutput::err("MoraLink 插件桥接未初始化，无法路由远程手脚命令");
             };
             if !ml.is_cli_available() {
                 return ToolExecutionOutput::err(MORALINK_CLI_MISSING_MSG);
@@ -449,9 +453,10 @@ impl DeviceHub {
         runtime.set_remote_workspace_executor(Some(Arc::new(
             DeviceRemoteWorkspaceExecutor::with_moralink(self.clone(), moralink.clone()),
         )));
-        runtime.set_remote_acp_executor(Some(Arc::new(
-            DeviceRemoteAcpExecutor::with_moralink(self.clone(), moralink),
-        )));
+        runtime.set_remote_acp_executor(Some(Arc::new(DeviceRemoteAcpExecutor::with_moralink(
+            self.clone(),
+            moralink,
+        ))));
     }
 
     /// Attach both remote executors with built-in Astmora Mesh (`mesh:<node_id>`) AND MoraLink

@@ -3,15 +3,17 @@ use axum::{
     http::StatusCode,
     Json,
 };
-use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::time::Duration;
 
 use crate::{
     config::{ConfigStore, UpsertConfigItem},
     devices::DeviceError,
     mesh::{parse_mesh_node_id, MeshManager, MESH_DEVICE_PREFIX},
-    moralink::{is_cli_missing_error, parse_moralink_asset_id, MoraLinkBridge, MORALINK_CLI_MISSING_MSG},
+    moralink::{
+        is_cli_missing_error, parse_moralink_asset_id, MoraLinkBridge, MORALINK_CLI_MISSING_MSG,
+    },
 };
 
 use super::{ApiError, AppState};
@@ -102,10 +104,18 @@ pub async fn get_device_status(
         let os = live_info
             .as_ref()
             .and_then(|v| v.get("os").and_then(Value::as_str).map(ToOwned::to_owned))
-            .or_else(|| node.as_ref().map(|n| n.os.clone()).filter(|s| !s.is_empty()));
+            .or_else(|| {
+                node.as_ref()
+                    .map(|n| n.os.clone())
+                    .filter(|s| !s.is_empty())
+            });
         let workspace = live_info
             .as_ref()
-            .and_then(|v| v.get("workspace").and_then(Value::as_str).map(ToOwned::to_owned))
+            .and_then(|v| {
+                v.get("workspace")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            })
             .or_else(|| mesh.cached_workspace(node_id));
         let acp_agents = mesh.cached_acp_agents(node_id);
         let last_seen = node
@@ -156,7 +166,10 @@ pub async fn get_device_status(
         return Err(ApiError::new(StatusCode::NOT_FOUND, "device_not_found"));
     }
     let Some(asset_id) = parse_moralink_asset_id(&id) else {
-        return Err(ApiError::new(StatusCode::NOT_FOUND, "device_status_unsupported"));
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "device_status_unsupported",
+        ));
     };
     if !moralink.is_cli_available() {
         return Err(ApiError::new(
@@ -179,7 +192,10 @@ pub async fn get_device_status(
         })?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "device_not_found"))?;
     if !asset.online {
-        return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "device_offline"));
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "device_offline",
+        ));
     }
     let action = if asset.is_phone_or_tablet() {
         "device.status"

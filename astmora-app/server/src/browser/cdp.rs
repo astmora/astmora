@@ -180,12 +180,10 @@ impl CdpClient {
             }
         });
 
-        *reader_abort
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(reader_handle.abort_handle());
-        *writer_abort
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(writer_handle.abort_handle());
+        *reader_abort.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(reader_handle.abort_handle());
+        *writer_abort.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(writer_handle.abort_handle());
         if !alive.load(Ordering::SeqCst) {
             // A task already exited before its abort handle was installed; finish the cleanup
             // here so no half-open connection survives.
@@ -406,16 +404,15 @@ impl ManagedChrome {
             .map_err(|e| format!("failed to launch Chromium ({}): {e}", bin.display()))?;
 
         let cdp_http_url = format!("http://127.0.0.1:{port}");
-        let ws_url = match wait_for_cdp_ws_url(&cdp_http_url, &mut child, Duration::from_secs(10))
-            .await
-        {
-            Ok(url) => url,
-            Err(err) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Err(err);
-            }
-        };
+        let ws_url =
+            match wait_for_cdp_ws_url(&cdp_http_url, &mut child, Duration::from_secs(10)).await {
+                Ok(url) => url,
+                Err(err) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Err(err);
+                }
+            };
 
         tracing::info!(
             bin = %bin.display(),
@@ -514,7 +511,10 @@ fn validate_cdp_http_url(raw: &str) -> Result<reqwest::Url, String> {
     }
     let url = reqwest::Url::parse(raw).map_err(|e| format!("无效的 CDP URL ({raw}): {e}"))?;
     if url.scheme() != "http" && url.scheme() != "https" {
-        return Err(format!("CDP URL 仅支持 http/https 协议（当前: {}）", url.scheme()));
+        return Err(format!(
+            "CDP URL 仅支持 http/https 协议（当前: {}）",
+            url.scheme()
+        ));
     }
     if !url.username().is_empty() || url.password().is_some() {
         return Err("CDP URL 禁止内嵌用户名/密码".to_owned());
@@ -627,7 +627,9 @@ async fn wait_for_cdp_ws_url(
             }
         }
         if tokio::time::Instant::now() >= deadline {
-            return Err(format!("Chromium CDP endpoint did not become ready at {version_url}"));
+            return Err(format!(
+                "Chromium CDP endpoint did not become ready at {version_url}"
+            ));
         }
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
@@ -773,19 +775,142 @@ pub fn map_key_combo(raw: &str) -> MappedKey {
     }
 }
 
+/// Splits an agent-supplied selector into `(base_css, Some(text))` when it ends with a
+/// Playwright-style text pseudo-class `:has-text("...")` / `:has-text('...')` / `:text("...")` /
+/// `:text('...')`, otherwise `(selector, None)`. The base CSS is what
+/// `document.querySelectorAll` can safely digest; the extracted text is applied afterwards as a
+/// substring filter, preferring the innermost visible element.
+pub fn split_text_pseudo_selector(selector: &str) -> (String, Option<String>) {
+    let s = selector.trim();
+    for pseudo in [":has-text(", ":text("] {
+        let Some(open) = s.rfind(pseudo) else {
+            continue;
+        };
+        let after_open = open + pseudo.len();
+        let Some(rest) = s.get(after_open..) else {
+            continue;
+        };
+        // Byte-accurate split: quoted literal (up to the matching UNESCAPED quote, honoring
+        // backslash escapes `\\"` / `\\'`) or bare literal (up to the first `)`), then require
+        // a closing `)` after the literal.
+        let (text, tail_start) = match rest.chars().next() {
+            Some(q @ ('"' | '\'')) => {
+                let after_q = q.len_utf8();
+                let mut unescaped = String::new();
+                let mut closing = None;
+                let mut escaped = false;
+                for (i, c) in rest[after_q..].char_indices() {
+                    if escaped {
+                        unescaped.push(c);
+                        escaped = false;
+                        continue;
+                    }
+                    match c {
+                        '\\' => escaped = true,
+                        _ if c == q => {
+                            closing = Some(after_q + i);
+                            break;
+                        }
+                        _ => unescaped.push(c),
+                    }
+                }
+                let Some(end) = closing else {
+                    // Unterminated quoted literal: treat as a raw (non-pseudo) selector.
+                    continue;
+                };
+                (unescaped, end + q.len_utf8())
+            }
+            _ => match rest.find(')') {
+                Some(end) => (rest[..end].to_owned(), end),
+                None => continue,
+            },
+        };
+        if !rest[tail_start..].trim_start().starts_with(')') {
+            continue;
+        }
+        let base = s[..open].trim();
+        // An empty base selector (e.g. `:text("Login")`) means "scan all elements".
+        let base = if base.is_empty() {
+            "*".to_owned()
+        } else {
+            base.to_owned()
+        };
+        let text = text.trim().to_owned();
+        if text.is_empty() {
+            continue;
+        }
+        return (base, Some(text));
+    }
+    (s.to_owned(), None)
+}
+
+/// JS source of the same splitter, embedded into evaluate_js snippets so the browser and Rust
+/// sides share one selector contract.
+pub fn split_text_pseudo_selector_js() -> &'static str {
+    r#"function __splitTextPseudo(sel) {
+  const s = String(sel || '').trim();
+  for (const pseudo of [':has-text(', ':text(']) {
+    const open = s.lastIndexOf(pseudo);
+    if (open === -1) continue;
+    let rest = s.slice(open + pseudo.length);
+    let text = null;
+    if (rest.startsWith('"') || rest.startsWith("'")) {
+      const q = rest[0];
+      let end = -1, unescaped = '';
+      for (let i = 1; i < rest.length; i++) {
+        const c = rest[i];
+        if (c === '\\' && i + 1 < rest.length) { unescaped += rest[i + 1]; i++; continue; }
+        if (c === q) { end = i; break; }
+        unescaped += c;
+      }
+      if (end === -1) continue;
+      text = unescaped;
+      rest = rest.slice(end + 1);
+    } else {
+      const end = rest.indexOf(')');
+      if (end === -1) continue;
+      text = rest.slice(0, end);
+      rest = rest.slice(end);
+    }
+    if (!rest.trim().startsWith(')')) continue;
+    let base = s.slice(0, open).trim();
+    if (!base) base = '*';
+    if (!text || !text.trim()) continue;
+    return [base, text.trim()];
+  }
+  return [s, null];
+}"#
+}
+
 /// Builds a self-contained JS snippet that inspects the DOM element at `(x, y)` or by CSS `selector`.
 pub fn inspect_element_js(x: Option<f64>, y: Option<f64>, selector: Option<&str>) -> String {
     let sel_json = serde_json::to_string(&selector.unwrap_or("")).unwrap_or_else(|_| "\"\"".into());
     let x_val = x.filter(|v| v.is_finite()).unwrap_or(-1.0);
     let y_val = y.filter(|v| v.is_finite()).unwrap_or(-1.0);
+    let splitter = split_text_pseudo_selector_js();
     format!(
         r#"(() => {{
   const selArg = {sel_json};
   let el = null;
   let offsetX = 0, offsetY = 0;
   if (selArg) {{
+    {splitter}
+    const [base_sel, has_text] = __splitTextPseudo(selArg);
     try {{
-      const all = Array.from(document.querySelectorAll(selArg));
+      let all = Array.from(document.querySelectorAll(base_sel));
+      if (has_text !== null) {{
+        // Filter to nodes whose OWN text matches, then keep only the innermost ones: a node
+        // that CONTAINS another matching node is an outer wrapper (html/body/div#root) and is
+        // dropped. This precisely targets `button:has-text("Astmora")` at the button itself
+        // (decorative child spans containing the text are preferred when visible) and lets
+        // container selectors (`div:has-text(...)` / `:text(...)`) shed body/html so the
+        // click lands on the real innermost target, never the viewport center.
+        const matched = all.filter(n => n.textContent && n.textContent.includes(has_text));
+        const visible = matched.filter(n => {{ const r = n.getBoundingClientRect(); return r.width > 0 && r.height > 0; }});
+        const innermostVisible = visible.filter(n => !visible.some(other => other !== n && n.contains(other)));
+        const innermostAny = matched.filter(n => !matched.some(other => other !== n && n.contains(other)));
+        all = innermostVisible.length ? innermostVisible : (innermostAny.length ? innermostAny : matched);
+      }}
       el = all.find(n => {{ const b = n.getBoundingClientRect(); return b.width > 0 && b.height > 0; }}) || all[0] || null;
     }} catch (_) {{}}
   }} else {{
@@ -1045,10 +1170,7 @@ mod tests {
             "ws://192.168.1.10:9222/devtools",
             "ws://127.0.0.1:9222/devtools?token=1",
         ] {
-            assert!(
-                validate_cdp_ws_url(ok).is_ok(),
-                "must allow ws url: {ok:?}"
-            );
+            assert!(validate_cdp_ws_url(ok).is_ok(), "must allow ws url: {ok:?}");
         }
     }
 
@@ -1103,9 +1225,10 @@ mod tests {
             "/json/version",
             get(|| async {
                 let chunk = "a".repeat(8 * 1024);
-                let stream = futures::stream::iter((0..32).map(move |_| {
-                    Ok::<_, std::io::Error>(axum::body::Bytes::from(chunk.clone()))
-                }));
+                let stream =
+                    futures::stream::iter((0..32).map(move |_| {
+                        Ok::<_, std::io::Error>(axum::body::Bytes::from(chunk.clone()))
+                    }));
                 Body::from_stream(stream)
             }),
         );
@@ -1301,7 +1424,11 @@ mod tests {
         });
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert_eq!(
-            client.pending.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            client
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
             1
         );
 
@@ -1315,7 +1442,11 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(!client.is_alive());
         assert_eq!(
-            client.pending.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            client
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
             0
         );
     }
@@ -1333,23 +1464,27 @@ mod tests {
         .expect("connect");
 
         {
-            let fut = client.send_cmd_timeout(
-                None,
-                "Page.enable",
-                json!({}),
-                Duration::from_secs(15),
-            );
+            let fut =
+                client.send_cmd_timeout(None, "Page.enable", json!({}), Duration::from_secs(15));
             tokio::pin!(fut);
             let _ = tokio::time::timeout(Duration::from_millis(150), &mut fut).await;
             assert_eq!(
-                client.pending.lock().unwrap_or_else(|e| e.into_inner()).len(),
+                client
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .len(),
                 1,
                 "slot must be registered while the command is in flight"
             );
         }
 
         assert_eq!(
-            client.pending.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            client
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
             0,
             "dropping the future must release the pending slot"
         );
@@ -1422,6 +1557,115 @@ mod tests {
 
         let js = inspect_element_js(Some(12.0), Some(34.0), None);
         assert!(js.contains("let cx = 12, cy = 34;"));
+    }
+
+    #[test]
+    fn split_text_pseudo_selector_recognizes_playwright_pseudo_classes() {
+        // Double-quoted :has-text
+        let (base, text) =
+            split_text_pseudo_selector(r#"button[role="menuitem"]:has-text("Astmora")"#);
+        assert_eq!(base, r#"button[role="menuitem"]"#);
+        assert_eq!(text.as_deref(), Some("Astmora"));
+
+        // Single-quoted :has-text
+        let (base, text) = split_text_pseudo_selector("a:has-text('登录')");
+        assert_eq!(base, "a");
+        assert_eq!(text.as_deref(), Some("登录"));
+
+        // :text(...)
+        let (base, text) = split_text_pseudo_selector(r#"div.card >> :text("Continue")"#);
+        assert_eq!(base, "div.card >>");
+        assert_eq!(text.as_deref(), Some("Continue"));
+
+        // Empty base becomes "*"
+        let (base, text) = split_text_pseudo_selector(":text(\"Login\")");
+        assert_eq!(base, "*");
+        assert_eq!(text.as_deref(), Some("Login"));
+
+        // Plain selectors pass through untouched
+        for plain in [
+            "#submit-btn",
+            "input[name='q']",
+            "button[role=\"menuitem\"]",
+            "div > span.klass",
+        ] {
+            let (base, text) = split_text_pseudo_selector(plain);
+            assert_eq!(base, plain);
+            assert!(
+                text.is_none(),
+                "plain selector {plain:?} must not extract text"
+            );
+        }
+
+        // Text containing `)` or braces stays intact (quoted form)
+        let (base, text) = split_text_pseudo_selector(r#"button:has-text("Next (page 2)")"#);
+        assert_eq!(base, "button");
+        assert_eq!(text.as_deref(), Some("Next (page 2)"));
+
+        // Unterminated pseudo-class falls back to the raw selector (native error contract)
+        let (base, text) = split_text_pseudo_selector("button:has-text(\"oops");
+        assert_eq!(base, "button:has-text(\"oops");
+        assert!(text.is_none());
+
+        // Whitespace around the selector is trimmed
+        let (base, text) = split_text_pseudo_selector("  a:has-text('去设置')  ");
+        assert_eq!(base, "a");
+        assert_eq!(text.as_deref(), Some("去设置"));
+
+        // Escaped quotes inside the text literal: `\"` / `\'` are unescaped to `"` / `'`.
+        let (base, text) = split_text_pseudo_selector(r#"a:has-text("He said \"hi\"")"#);
+        assert_eq!(base, "a");
+        assert_eq!(text.as_deref(), Some("He said \"hi\""));
+
+        let (base, text) = split_text_pseudo_selector(r#"button:text('It\'s here')"#);
+        assert_eq!(base, "button");
+        assert_eq!(text.as_deref(), Some("It's here"));
+
+        // An escaped backslash itself survives as a single backslash.
+        let (base, text) = split_text_pseudo_selector(r#"span:has-text("C:\\path\\to")"#);
+        assert_eq!(base, "span");
+        let expected_backslash = "C:\\path\\to".to_owned().replace("\\\\", "\\");
+        assert_eq!(text.as_deref(), Some(expected_backslash.as_str()));
+    }
+
+    #[test]
+    fn inspect_element_js_embeds_text_pseudo_splitter() {
+        let js = inspect_element_js(None, None, Some(r#"button:has-text("Astmora")"#));
+        assert!(
+            js.contains("__splitTextPseudo"),
+            "splitter must be embedded"
+        );
+        assert!(
+            js.contains(
+                r#"__splitTextPseudo("button:has-text(\"Astmora\")")"#
+                    .replace("\\\"", "\"")
+                    .as_str()
+            ) || js.contains("button:has-text"),
+            "selector must survive JSON embedding"
+        );
+        // The splitter must not leak the naive querySelectorAll(selArg) path.
+        assert!(!js.contains("document.querySelectorAll(selArg)"));
+    }
+
+    #[test]
+    fn inspect_element_js_uses_innermost_visible_selection() {
+        // Regression (arch-review): the old flatMap expand-then-find algorithm clicked the
+        // full-screen parent container center (document order starts at body). The new
+        // algorithm must filter matches, prefer innermost VISIBLE nodes, and never pick an
+        // outer wrapper that merely contains the real target.
+        let js = inspect_element_js(None, None, Some(":text(\"测试商城\")"));
+        assert!(
+            js.contains("innermostVisible"),
+            "must compute innermost visible set"
+        );
+        assert!(
+            js.contains("n.contains(other)"),
+            "must drop containers of other matches"
+        );
+        assert!(
+            !js.contains("flatMap"),
+            "must not use DOM-preorder flatMap expansion (clicks viewport center)"
+        );
     }
 
     #[test]

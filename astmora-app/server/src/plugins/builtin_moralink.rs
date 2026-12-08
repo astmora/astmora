@@ -476,8 +476,8 @@ impl BuiltinMoraLinkPluginManager {
     }
 
     pub async fn get_record(&self, id: &str, include_body: bool) -> Result<PluginRecord, String> {
-        let kind = BuiltinMoraLinkKind::from_id(id)
-            .ok_or_else(|| format!("未找到内置插件 `{id}`"))?;
+        let kind =
+            BuiltinMoraLinkKind::from_id(id).ok_or_else(|| format!("未找到内置插件 `{id}`"))?;
         let status = self.bridge.status().await;
         Ok(self.record_from_status(kind, &status, include_body))
     }
@@ -487,8 +487,8 @@ impl BuiltinMoraLinkPluginManager {
         id: &str,
         req: UpdatePluginConfigRequest,
     ) -> Result<PluginRecord, String> {
-        let kind = BuiltinMoraLinkKind::from_id(id)
-            .ok_or_else(|| format!("未找到内置插件 `{id}`"))?;
+        let kind =
+            BuiltinMoraLinkKind::from_id(id).ok_or_else(|| format!("未找到内置插件 `{id}`"))?;
 
         let cli_available = self.bridge.is_cli_available();
         if !cli_available {
@@ -588,7 +588,6 @@ impl BuiltinMoraLinkPluginManager {
             removable: false,
             config_schema: shared_config_schema(),
             origin: "builtin".to_owned(),
-            sops: Vec::new(),
             tools: spec.tools.iter().map(|s| (*s).to_owned()).collect(),
             scripts: Vec::new(),
             has_skill_doc: true,

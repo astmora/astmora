@@ -379,7 +379,9 @@ impl ConfigStore {
     }
 
     /// Convenience helper for early startup before `AppState` exists.
-    pub fn load_and_inject_from_path(db_path: &Path) -> Result<BootstrapInjectionReport, DomainError> {
+    pub fn load_and_inject_from_path(
+        db_path: &Path,
+    ) -> Result<BootstrapInjectionReport, DomainError> {
         if let Some(parent) = db_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -559,7 +561,12 @@ impl ConfigStore {
             total: all_views.len(),
             configured_count: all_views
                 .iter()
-                .filter(|v| matches!(v.source, ConfigSource::Database | ConfigSource::EnvOverride | ConfigSource::EnvOnly))
+                .filter(|v| {
+                    matches!(
+                        v.source,
+                        ConfigSource::Database | ConfigSource::EnvOverride | ConfigSource::EnvOnly
+                    )
+                })
                 .count(),
             injected_count: all_views
                 .iter()
@@ -569,12 +576,17 @@ impl ConfigStore {
                 .iter()
                 .filter(|v| matches!(v.source, ConfigSource::EnvOverride | ConfigSource::EnvOnly))
                 .count(),
-            secret_count: all_views.iter().filter(|v| v.is_secret && v.has_value).count(),
+            secret_count: all_views
+                .iter()
+                .filter(|v| v.is_secret && v.has_value)
+                .count(),
             custom_count: all_views.iter().filter(|v| !v.is_builtin).count(),
             restart_pending_count: all_views.iter().filter(|v| v.restart_pending).count(),
         };
 
-        let cat_filter = category_filter.map(str::trim).filter(|s| !s.is_empty() && *s != "all");
+        let cat_filter = category_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "all");
         let filtered = match cat_filter {
             Some(cat) => all_views
                 .into_iter()
@@ -877,8 +889,9 @@ impl ConfigStore {
         if rec.value.trim().is_empty() {
             return Ok(None);
         }
-        let parsed = serde_json::from_str::<T>(&rec.value)
-            .map_err(|e| DomainError::Storage(format!("invalid persisted internal config {key}: {e}")))?;
+        let parsed = serde_json::from_str::<T>(&rec.value).map_err(|e| {
+            DomainError::Storage(format!("invalid persisted internal config {key}: {e}"))
+        })?;
         Ok(Some(parsed))
     }
 
@@ -981,9 +994,7 @@ fn build_view(
         .unwrap_or_else(|| looks_like_secret_key(&key));
     let inject_env = rec.map(|r| r.inject_env).unwrap_or(true);
     let enabled = rec.map(|r| r.enabled).unwrap_or(true);
-    let effect = spec
-        .map(|s| s.effect)
-        .unwrap_or(ConfigEffect::Immediate);
+    let effect = spec.map(|s| s.effect).unwrap_or(ConfigEffect::Immediate);
 
     let env_val = std::env::var(&key).ok().filter(|v| !v.is_empty());
     let active_in_env = env_val.is_some();
@@ -1048,7 +1059,9 @@ fn is_internal_key(key: &str) -> bool {
 pub fn validate_config_key(raw: &str) -> Result<String, DomainError> {
     let key = raw.trim();
     if key.is_empty() {
-        return Err(DomainError::InvalidInput("config key cannot be empty".into()));
+        return Err(DomainError::InvalidInput(
+            "config key cannot be empty".into(),
+        ));
     }
     if key.len() > 128 {
         return Err(DomainError::InvalidInput(

@@ -66,7 +66,9 @@ fn resolve_linux_icon(icon_name: &str) -> String {
     }
 
     let themes = ["hicolor", "Papirus", "Papirus-Dark", "breeze", "Adwaita"];
-    let sizes = ["128x128", "64x64", "48x48", "256x256", "512x512", "scalable", "32x32"];
+    let sizes = [
+        "128x128", "64x64", "48x48", "256x256", "512x512", "scalable", "32x32",
+    ];
     let exts = ["png", "svg"];
 
     for base in &bases {
@@ -86,7 +88,11 @@ fn resolve_linux_icon(icon_name: &str) -> String {
         for theme in themes {
             for size in sizes {
                 for ext in exts {
-                    let candidate = base.join(theme).join(size).join("apps").join(format!("{icon}.{ext}"));
+                    let candidate = base
+                        .join(theme)
+                        .join(size)
+                        .join("apps")
+                        .join(format!("{icon}.{ext}"));
                     if let Some(url) = read_icon_as_data_url(&candidate) {
                         return url;
                     }
@@ -275,8 +281,20 @@ fn clean_exec_tokens(exec_line: &str) -> Vec<String> {
             !t.is_empty()
                 && !matches!(
                     t,
-                    "%u" | "%U" | "%f" | "%F" | "%d" | "%D" | "%n" | "%N" | "%i" | "%c" | "%k"
-                        | "%v" | "%m" | "@@" | "@@u"
+                    "%u" | "%U"
+                        | "%f"
+                        | "%F"
+                        | "%d"
+                        | "%D"
+                        | "%n"
+                        | "%N"
+                        | "%i"
+                        | "%c"
+                        | "%k"
+                        | "%v"
+                        | "%m"
+                        | "@@"
+                        | "@@u"
                 )
         })
         .collect()
@@ -296,7 +314,8 @@ pub fn discover_local_apps() -> Vec<DiscoveredLocalApp> {
                 if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
                     continue;
                 }
-                let Some(fname) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
+                let Some(fname) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned)
+                else {
                     continue;
                 };
                 if by_file.contains_key(&fname) {
@@ -431,13 +450,30 @@ fn priority_rank(id: &str, name: &str) -> u8 {
     let hay = format!("{} {}", id.to_ascii_lowercase(), name.to_ascii_lowercase());
     if hay.contains("wechat") || hay.contains("微信") || hay.contains("weixin") {
         0
-    } else if hay.contains("feishu") || hay.contains("飞书") || hay.contains("dingtalk") || hay.contains("钉钉") || hay.contains("qq") {
+    } else if hay.contains("feishu")
+        || hay.contains("飞书")
+        || hay.contains("dingtalk")
+        || hay.contains("钉钉")
+        || hay.contains("qq")
+    {
         1
-    } else if hay.contains("code") || hay.contains("cursor") || hay.contains("zed") || hay.contains("idea") {
+    } else if hay.contains("code")
+        || hay.contains("cursor")
+        || hay.contains("zed")
+        || hay.contains("idea")
+    {
         2
-    } else if hay.contains("chrome") || hay.contains("chromium") || hay.contains("firefox") || hay.contains("edge") {
+    } else if hay.contains("chrome")
+        || hay.contains("chromium")
+        || hay.contains("firefox")
+        || hay.contains("edge")
+    {
         3
-    } else if hay.contains("terminal") || hay.contains("ghostty") || hay.contains("alacritty") || hay.contains("kitty") {
+    } else if hay.contains("terminal")
+        || hay.contains("ghostty")
+        || hay.contains("alacritty")
+        || hay.contains("kitty")
+    {
         4
     } else {
         10
@@ -553,7 +589,9 @@ pub fn launch_local_target(raw_target: &str) -> Result<String, String> {
                 return Ok(format!("已启动 {program}"));
             }
         }
-        Err(format!("未在本机找到程序「{target}」，请点击「扫描本机」选择快捷方式"))
+        Err(format!(
+            "未在本机找到程序「{target}」，请点击「扫描本机」选择快捷方式"
+        ))
     }
 
     #[cfg(target_os = "macos")]

@@ -83,10 +83,9 @@ fn validate_safe_host(raw: &str) -> Option<String> {
     if raw.is_empty() || raw.len() > 255 {
         return None;
     }
-    if raw
-        .bytes()
-        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || HOST_FORBIDDEN_BYTES.contains(&b))
-    {
+    if raw.bytes().any(|b| {
+        b.is_ascii_whitespace() || b.is_ascii_control() || HOST_FORBIDDEN_BYTES.contains(&b)
+    }) {
         return None;
     }
     if let Some(rest) = raw.strip_prefix('[') {
@@ -120,7 +119,9 @@ fn validate_safe_host(raw: &str) -> Option<String> {
         if label.is_empty()
             || label.starts_with('-')
             || label.ends_with('-')
-            || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         {
             return None;
         }
@@ -133,10 +134,7 @@ fn request_base_url(headers: &HeaderMap) -> Result<String, ApiError> {
         None => "http".to_string(),
         Some(value) => {
             let raw = value.to_str().map_err(|_| {
-                ApiError::new(
-                    StatusCode::BAD_REQUEST,
-                    "invalid X-Forwarded-Proto header",
-                )
+                ApiError::new(StatusCode::BAD_REQUEST, "invalid X-Forwarded-Proto header")
             })?;
             let first = raw.split(',').next().unwrap_or("").trim();
             if first.is_empty() {
@@ -247,7 +245,8 @@ async fn stream_binary_file(
 }
 
 async fn compute_file_sha256_streaming(path: &std::path::Path) -> Result<String, ApiError> {
-    let io_err = |e: std::io::Error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    let io_err =
+        |e: std::io::Error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     let mut file = tokio::fs::File::open(path).await.map_err(io_err)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; INSTALL_STREAM_CHUNK_BYTES];
@@ -261,10 +260,15 @@ async fn compute_file_sha256_streaming(path: &std::path::Path) -> Result<String,
     Ok(format!("{:x}\n", hasher.finalize()))
 }
 
-pub async fn install_sh(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
+pub async fn install_sh(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
     let base = request_base_url(&headers)?;
     let candidates = [
-        state.workspace_root.join("astmora-app/clients/cli/install-remote.sh"),
+        state
+            .workspace_root
+            .join("astmora-app/clients/cli/install-remote.sh"),
         state.workspace_root.join("clients/cli/install-remote.sh"),
     ];
     let path = candidates
@@ -280,17 +284,28 @@ pub async fn install_sh(State(state): State<AppState>, headers: HeaderMap) -> Re
     .await
 }
 
-pub async fn install_ps1(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
+pub async fn install_ps1(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
     let base = request_base_url(&headers)?;
     let candidates = [
-        state.workspace_root.join("astmora-app/clients/cli/install.ps1"),
+        state
+            .workspace_root
+            .join("astmora-app/clients/cli/install.ps1"),
         state.workspace_root.join("clients/cli/install.ps1"),
     ];
     let path = candidates
         .into_iter()
         .find(|p| p.is_file())
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "install.ps1 not found"))?;
-    render_install_script(&path, &base, "text/plain; charset=utf-8", "install.ps1 not found").await
+    render_install_script(
+        &path,
+        &base,
+        "text/plain; charset=utf-8",
+        "install.ps1 not found",
+    )
+    .await
 }
 
 async fn serve_cli_binary(state: &AppState, windows: bool) -> Result<Response, ApiError> {
@@ -332,10 +347,8 @@ async fn serve_cli_sha256(state: &AppState, windows: bool) -> Result<Response, A
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),
     );
-    resp.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store"),
-    );
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp.headers_mut().insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -366,9 +379,23 @@ fn apk_dir(state: &AppState) -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
-    state
-        .workspace_root
-        .join("clients/app/android/app/build/outputs/apk/debug")
+    let candidates = [
+        state
+            .workspace_root
+            .join("projects/astmora/astmora-app/clients/app/android/app/build/outputs/apk/debug"),
+        state
+            .workspace_root
+            .join("astmora-app/clients/app/android/app/build/outputs/apk/debug"),
+        release_dist_dir(state),
+        state
+            .workspace_root
+            .join("clients/app/android/app/build/outputs/apk/debug"),
+    ];
+    candidates
+        .iter()
+        .find(|dir| dir.join("app-debug.apk").is_file())
+        .cloned()
+        .unwrap_or_else(|| candidates[0].clone())
 }
 
 async fn read_update_manifest(path: &std::path::Path) -> Result<Vec<u8>, ApiError> {
@@ -399,10 +426,8 @@ pub async fn android_update_manifest(State(state): State<AppState>) -> Result<Re
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json; charset=utf-8"),
     );
-    resp.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store"),
-    );
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp.headers_mut().insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -437,11 +462,15 @@ mod tests {
     }
 
     fn base_of(pairs: &[(&'static str, &str)]) -> String {
-        request_base_url(&headers_with(pairs)).ok().expect("must accept")
+        request_base_url(&headers_with(pairs))
+            .ok()
+            .expect("must accept")
     }
 
     fn rejected(pairs: &[(&'static str, &str)]) {
-        let err = request_base_url(&headers_with(pairs)).err().expect("must reject");
+        let err = request_base_url(&headers_with(pairs))
+            .err()
+            .expect("must reject");
         assert_eq!(err.status, StatusCode::BAD_REQUEST, "pairs={pairs:?}");
     }
 
@@ -451,9 +480,15 @@ mod tests {
         assert_eq!(base_of(&[("host", "example.com")]), "http://example.com");
         assert_eq!(base_of(&[("host", "1.2.3.4:8000")]), "http://1.2.3.4:8000");
         assert_eq!(base_of(&[("host", "[::1]:8000")]), "http://[::1]:8000");
-        assert_eq!(base_of(&[("host", "[2001:db8::1]")]), "http://[2001:db8::1]");
         assert_eq!(
-            base_of(&[("x-forwarded-host", "a.example.com"), ("host", "b.example.com")]),
+            base_of(&[("host", "[2001:db8::1]")]),
+            "http://[2001:db8::1]"
+        );
+        assert_eq!(
+            base_of(&[
+                ("x-forwarded-host", "a.example.com"),
+                ("host", "b.example.com")
+            ]),
             "http://a.example.com"
         );
         assert_eq!(
@@ -469,14 +504,17 @@ mod tests {
             "https://example.com"
         );
         assert_eq!(
-            base_of(&[("host", "example.com"), ("x-forwarded-proto", "https, http")]),
+            base_of(&[
+                ("host", "example.com"),
+                ("x-forwarded-proto", "https, http")
+            ]),
             "https://example.com"
         );
         assert_eq!(
             base_of(&[("host", "example.com"), ("x-forwarded-proto", "")]),
             "http://example.com"
         );
-        assert_eq!(base_of(&[("host", "  ")]) , "http://127.0.0.1:8100");
+        assert_eq!(base_of(&[("host", "  ")]), "http://127.0.0.1:8100");
     }
 
     #[test]
@@ -546,7 +584,10 @@ mod tests {
         .await
         .ok()
         .expect("must stream");
-        assert_eq!(resp.headers().get(header::CONTENT_TYPE).unwrap(), "application/octet-stream");
+        assert_eq!(
+            resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/octet-stream"
+        );
         assert_eq!(
             resp.headers().get(header::CONTENT_LENGTH).unwrap(),
             total.to_string().as_str()
@@ -555,12 +596,17 @@ mod tests {
             resp.headers().get(header::CONTENT_DISPOSITION).unwrap(),
             "attachment; filename=\"astmora\""
         );
-        assert_eq!(resp.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
+        assert_eq!(
+            resp.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
         assert_eq!(
             resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
             "nosniff"
         );
-        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
         assert_eq!(bytes.as_ref(), payload.as_slice());
     }
 
@@ -623,7 +669,9 @@ mod tests {
             resp.headers().get(header::VARY).unwrap(),
             "Host, X-Forwarded-Host, X-Forwarded-Proto"
         );
-        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
         assert_eq!(
             std::str::from_utf8(&body).unwrap(),
             "#!/bin/sh\nBASE=https://dl.example.com\n"
@@ -637,10 +685,11 @@ mod tests {
         let big = "a".repeat(MAX_INSTALL_SCRIPT_BYTES as usize + 1);
         tokio::fs::write(&path, big).await.unwrap();
 
-        let err = render_install_script(&path, "http://x", "text/plain; charset=utf-8", "not found")
-            .await
-            .err()
-            .expect("must fail");
+        let err =
+            render_install_script(&path, "http://x", "text/plain; charset=utf-8", "not found")
+                .await
+                .err()
+                .expect("must fail");
         assert_eq!(err.status, StatusCode::PAYLOAD_TOO_LARGE);
 
         let err = render_install_script(
@@ -669,7 +718,10 @@ mod tests {
         tokio::fs::write(&oversized, vec![b'x'; MAX_MANIFEST_BYTES as usize + 1])
             .await
             .unwrap();
-        let err = read_update_manifest(&oversized).await.err().expect("must fail");
+        let err = read_update_manifest(&oversized)
+            .await
+            .err()
+            .expect("must fail");
         assert_eq!(err.status, StatusCode::PAYLOAD_TOO_LARGE);
 
         let err = read_update_manifest(&dir.path().join("missing.json"))

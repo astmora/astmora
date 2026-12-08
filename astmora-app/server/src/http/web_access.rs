@@ -33,12 +33,23 @@ pub async fn update_web_access(
     }
     let bytes = axum::body::to_bytes(req.into_body(), 64 * 1024)
         .await
-        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid request body: {e}")))?;
-    let input: SetServerWebAccessInput = serde_json::from_slice(&bytes)
-        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid JSON payload: {e}")))?;
+        .map_err(|e| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("invalid request body: {e}"),
+            )
+        })?;
+    let input: SetServerWebAccessInput = serde_json::from_slice(&bytes).map_err(|e| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("invalid JSON payload: {e}"),
+        )
+    })?;
     let view = web_access
         .update(input)
         .await
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?;
-    Ok(Json(serde_json::to_value(view).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(view).unwrap_or_else(|_| json!({})),
+    ))
 }

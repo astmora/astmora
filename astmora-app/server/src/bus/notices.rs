@@ -360,7 +360,10 @@ impl ServiceNoticeStore {
             .lock()
             .map_err(|_| DomainError::Storage("service_notices sqlite lock poisoned".into()))?;
         let removed = conn
-            .execute("DELETE FROM service_notices WHERE id = ?1", params![id.trim()])
+            .execute(
+                "DELETE FROM service_notices WHERE id = ?1",
+                params![id.trim()],
+            )
             .map_err(|e| DomainError::Storage(format!("delete service notice: {e}")))?;
         let unread = count_unread(&conn)?;
         Ok((removed > 0, unread))

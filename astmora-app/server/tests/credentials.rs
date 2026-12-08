@@ -26,12 +26,12 @@ use astmora_server::{
         SessionStore, HUB_AGENT_ID, MAIN_SESSION_ID,
     },
     http::{router, AppState},
-    issues::WorkIssueStore,
     llm::{
         AcpRuntime, ApiLlmClient, CompletionRequest, CompletionResponse, EventSink, LlmClient,
         LlmError, LlmHub, LlmStore, ToolCall,
     },
     memory::MemoryStore,
+    projects::ProjectStore,
     runtime::{CompactPolicy, Runtime, RuntimeEvent, SecurityPolicy, TurnRequest},
 };
 
@@ -74,10 +74,7 @@ async fn credentials_http_crud_reveal_connectivity_test_and_audit() {
                 .unwrap_or("")
                 .to_owned();
             if auth == "Bearer ghp_server_test_secret_1234" {
-                (
-                    StatusCode::OK,
-                    Json(json!({ "ok": true, "echo": auth })),
-                )
+                (StatusCode::OK, Json(json!({ "ok": true, "echo": auth })))
             } else {
                 (StatusCode::UNAUTHORIZED, Json(json!({ "ok": false })))
             }
@@ -102,7 +99,7 @@ async fn credentials_http_crud_reveal_connectivity_test_and_audit() {
     let tasks = HubTaskStore::from_shared(paths.clone(), shared.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared.clone()).unwrap();
-    let issues = WorkIssueStore::from_shared(shared.clone()).unwrap();
+    let projects = ProjectStore::from_shared(shared.clone(), None).unwrap();
     let config = ConfigStore::from_shared(shared.clone()).unwrap();
     let creds = CredentialStore::from_shared(paths.data_dir(), shared).unwrap();
 
@@ -135,7 +132,7 @@ async fn credentials_http_crud_reveal_connectivity_test_and_audit() {
         workspace_root: dir.path().to_path_buf(),
         bus,
         devices,
-        issues,
+        projects,
         config,
     });
 
@@ -187,7 +184,9 @@ async fn credentials_http_crud_reveal_connectivity_test_and_audit() {
     assert_eq!(list_resp.status(), StatusCode::OK);
     let list_json = read_json(list_resp).await;
     assert_eq!(list_json["summary"]["total"], 1);
-    assert!(!list_json.to_string().contains("ghp_server_test_secret_1234"));
+    assert!(!list_json
+        .to_string()
+        .contains("ghp_server_test_secret_1234"));
 
     // 3. Update metadata with blank secret preserves encrypted value
     let upd_resp = app
@@ -231,8 +230,13 @@ async fn credentials_http_crud_reveal_connectivity_test_and_audit() {
     let test_json = read_json(test_resp).await;
     assert_eq!(test_json["ok"], true);
     assert_eq!(test_json["status"], 200);
-    assert!(!test_json.to_string().contains("ghp_server_test_secret_1234"));
-    assert!(test_json["body"].as_str().unwrap().contains("[REDACTED:gh-prod]"));
+    assert!(!test_json
+        .to_string()
+        .contains("ghp_server_test_secret_1234"));
+    assert!(test_json["body"]
+        .as_str()
+        .unwrap()
+        .contains("[REDACTED:gh-prod]"));
 
     // 5. Audited reveal returns decrypted secret
     let reveal_resp = app
@@ -355,7 +359,7 @@ async fn credential_requests_http_list_submit_existing_and_cancel() {
     let tasks = HubTaskStore::from_shared(paths.clone(), shared.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared.clone()).unwrap();
-    let issues = WorkIssueStore::from_shared(shared.clone()).unwrap();
+    let projects = ProjectStore::from_shared(shared.clone(), None).unwrap();
     let config = ConfigStore::from_shared(shared.clone()).unwrap();
     let creds = CredentialStore::from_shared(paths.data_dir(), shared).unwrap();
 
@@ -454,7 +458,7 @@ async fn credential_requests_http_list_submit_existing_and_cancel() {
         workspace_root: dir.path().to_path_buf(),
         bus,
         devices,
-        issues,
+        projects,
         config,
     });
 

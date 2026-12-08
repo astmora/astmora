@@ -33,9 +33,7 @@ impl DeviceLockInfo {
 /// Errors produced by device window lock operations.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeviceLockError {
-    Conflict {
-        holder: DeviceLockInfo,
-    },
+    Conflict { holder: DeviceLockInfo },
     NotHeld,
     Storage(String),
 }
@@ -154,28 +152,29 @@ impl DeviceLockRegistry {
             .map_err(DeviceLockError::from)
             .map(|v| Some(v))
             .or_else(|err| match err {
-                DeviceLockError::Storage(msg)
-                    if msg.contains("Query returned no rows") =>
-                {
-                    Ok(None)
-                }
+                DeviceLockError::Storage(msg) if msg.contains("Query returned no rows") => Ok(None),
                 other => Err(other),
             })?;
-        Ok(row.and_then(|(session_id, agent_id, owner_token, acquired_at, expires_at)| {
-            let info =
-                Self::parse_row(device_id, session_id, agent_id, owner_token, acquired_at, expires_at);
-            if info.is_expired(now) {
-                None
-            } else {
-                Some(info)
-            }
-        }))
+        Ok(row.and_then(
+            |(session_id, agent_id, owner_token, acquired_at, expires_at)| {
+                let info = Self::parse_row(
+                    device_id,
+                    session_id,
+                    agent_id,
+                    owner_token,
+                    acquired_at,
+                    expires_at,
+                );
+                if info.is_expired(now) {
+                    None
+                } else {
+                    Some(info)
+                }
+            },
+        ))
     }
 
-    fn upsert_row(
-        conn: &Connection,
-        info: &DeviceLockInfo,
-    ) -> Result<(), DeviceLockError> {
+    fn upsert_row(conn: &Connection, info: &DeviceLockInfo) -> Result<(), DeviceLockError> {
         conn.execute(
             "INSERT INTO device_window_locks
                 (device_id, session_id, agent_id, owner_token, acquired_at, expires_at)

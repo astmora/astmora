@@ -17,9 +17,9 @@ use astmora_server::{
         HUB_AGENT_ID,
     },
     http::{router, AppState},
-    issues::WorkIssueStore,
     llm::{AcpRuntime, ApiLlmClient, LlmHub, LlmStore},
     memory::MemoryStore,
+    projects::ProjectStore,
     runtime::{CompactPolicy, Runtime},
 };
 
@@ -44,7 +44,7 @@ async fn build_app(dir: &tempfile::TempDir) -> axum::Router {
     let collab = astmora_server::domain::CollabStore::from_shared(shared_db.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared_db.clone()).unwrap();
-    let issues = WorkIssueStore::from_shared(shared_db.clone()).unwrap();
+    let projects = ProjectStore::from_shared(shared_db.clone(), None).unwrap();
     let config = astmora_server::config::ConfigStore::from_shared(shared_db.clone()).unwrap();
     let llm_store = LlmStore::from_shared(shared_db).unwrap();
     let capabilities = CapabilityRegistry::discover(dir.path());
@@ -73,7 +73,7 @@ async fn build_app(dir: &tempfile::TempDir) -> axum::Router {
         config,
         bus,
         devices,
-        issues,
+        projects,
     })
 }
 
@@ -87,7 +87,9 @@ async fn openilink_bindings_crud_over_http() {
     let list = read_json(
         app.clone()
             .oneshot(
-                Request::get("/api/openilink/bindings").body(Body::empty()).unwrap(),
+                Request::get("/api/openilink/bindings")
+                    .body(Body::empty())
+                    .unwrap(),
             )
             .await
             .unwrap(),
@@ -143,7 +145,9 @@ async fn openilink_bindings_crud_over_http() {
     let list2 = read_json(
         app.clone()
             .oneshot(
-                Request::get("/api/openilink/bindings").body(Body::empty()).unwrap(),
+                Request::get("/api/openilink/bindings")
+                    .body(Body::empty())
+                    .unwrap(),
             )
             .await
             .unwrap(),

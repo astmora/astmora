@@ -3,15 +3,17 @@ use std::{collections::HashSet, sync::Arc};
 use futures::future::join_all;
 
 use crate::{
-    capability::{blueprint::AgentBlueprint, LoadedPack},
+    capability::blueprint::AgentBlueprint,
     config::ConfigStore,
     domain::CredentialStore,
     moralink::MoraLinkBridge,
     runtime::Runtime,
+    wecom::WeComBridge,
 };
 
 use super::{
     builtin_moralink::BuiltinMoraLinkPluginManager,
+    builtin_wecom::BuiltinWeComPluginManager,
     external::ExternalPluginManager,
     market::PluginMarketManager,
     protocol::{
@@ -24,6 +26,7 @@ use super::{
 #[derive(Clone)]
 pub struct PluginRegistry {
     builtin_moralink: BuiltinMoraLinkPluginManager,
+    builtin_wecom: BuiltinWeComPluginManager,
     skill: SkillPluginManager,
     external: ExternalPluginManager,
     market: PluginMarketManager,
@@ -35,8 +38,10 @@ impl PluginRegistry {
         config: ConfigStore,
         runtime: Runtime,
         moralink: MoraLinkBridge,
+        wecom: WeComBridge,
     ) -> Self {
         let builtin_moralink = BuiltinMoraLinkPluginManager::new(config.clone(), moralink);
+        let builtin_wecom = BuiltinWeComPluginManager::new(wecom);
         let skill = SkillPluginManager::new(credentials.clone(), config.clone(), runtime.clone());
         let external = ExternalPluginManager::new(credentials, config.clone(), runtime.clone());
         let market = PluginMarketManager::new(config, runtime.clone());
@@ -44,6 +49,7 @@ impl PluginRegistry {
         runtime.register_hook(Arc::new(external.prompt_hook()));
         Self {
             builtin_moralink,
+            builtin_wecom,
             skill,
             external,
             market,
@@ -52,6 +58,7 @@ impl PluginRegistry {
 
     pub async fn list_all(&self) -> (PluginSummaryStats, Vec<PluginRecord>) {
         let mut records = self.builtin_moralink.list_records().await;
+        records.extend(self.builtin_wecom.list_records().await);
         let mut seen: HashSet<String> = records.iter().map(|r| r.manifest.id.clone()).collect();
 
         for rec in self.skill.list_records() {
@@ -93,6 +100,9 @@ impl PluginRegistry {
         if self.builtin_moralink.contains(id) {
             return self.builtin_moralink.get_record(id, include_body).await;
         }
+        if self.builtin_wecom.contains(id) {
+            return self.builtin_wecom.get_record(id, include_body).await;
+        }
         if let Some(stored) = self.external.load_stored().into_iter().find(|p| p.id == id) {
             return Ok(self.external.record_for(&stored).await);
         }
@@ -107,6 +117,9 @@ impl PluginRegistry {
         if self.builtin_moralink.contains(id) {
             return self.builtin_moralink.update_config(id, req).await;
         }
+        if self.builtin_wecom.contains(id) {
+            return self.builtin_wecom.update_config(id, req).await;
+        }
         if self.external.load_stored().iter().any(|p| p.id == id) {
             return self.external.update_config(id, req).await;
         }
@@ -116,9 +129,12 @@ impl PluginRegistry {
         Err(format!("未找到插件 `{id}`"))
     }
 
-    pub fn upsert_skill_plugin(&self, req: UpsertSkillPluginRequest) -> Result<PluginRecord, String> {
+    pub fn upsert_skill_plugin(
+        &self,
+        req: UpsertSkillPluginRequest,
+    ) -> Result<PluginRecord, String> {
         let trimmed = req.id.trim();
-        if self.builtin_moralink.contains(trimmed) {
+        if self.builtin_moralink.contains(trimmed) || self.builtin_wecom.contains(trimmed) {
             return Err(format!("内置官方插件 `{trimmed}` 不支持被自定义覆盖"));
         }
         self.skill.upsert_skill_plugin(req)
@@ -127,6 +143,9 @@ impl PluginRegistry {
     pub fn remove_plugin(&self, id: &str) -> Result<(), String> {
         if self.builtin_moralink.contains(id) {
             return self.builtin_moralink.remove(id);
+        }
+        if self.builtin_wecom.contains(id) {
+            return self.builtin_wecom.remove(id);
         }
         if self.external.load_stored().iter().any(|p| p.id == id) {
             return self.external.remove(id);
@@ -169,24 +188,28 @@ impl PluginRegistry {
         &self,
         source_id: Option<&str>,
         plugin_id: &str,
+        version: Option<&str>,
     ) -> Result<PluginRecord, String> {
-        self.market.install_plugin(source_id, plugin_id).await?;
+        self.market
+            .install_plugin(source_id, plugin_id, version)
+            .await?;
         self.skill.get_record(plugin_id, true)
     }
 
-    pub async fn install_market_sop(
-        &self,
-        source_id: Option<&str>,
-        sop_id: &str,
-    ) -> Result<(LoadedPack, Vec<String>), String> {
-        self.market.install_sop(source_id, sop_id).await
+    /// Market-aware uninstall for plugins.
+    /// Also clears the agent-grant / disabled / values bookkeeping the same way
+    /// the generic plugin remove endpoint does.
+    pub async fn uninstall_market_plugin(&self, plugin_id: &str) -> Result<(), String> {
+        self.market.uninstall_plugin(plugin_id).await?;
+        self.skill.cleanup_after_uninstall(plugin_id);
+        Ok(())
     }
 
     pub async fn install_market_blueprint(
         &self,
         source_id: Option<&str>,
         blueprint_id: &str,
-    ) -> Result<(AgentBlueprint, Vec<String>, Vec<String>), String> {
+    ) -> Result<(AgentBlueprint, Vec<String>), String> {
         self.market.install_blueprint(source_id, blueprint_id).await
     }
 }

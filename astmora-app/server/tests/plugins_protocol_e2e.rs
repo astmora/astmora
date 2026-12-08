@@ -24,12 +24,64 @@ use astmora_server::{
         HubTaskStore, ScheduleStore, SessionStore, HUB_AGENT_ID,
     },
     http::{router_with_extensions, AppState},
-    issues::WorkIssueStore,
     llm::{LlmHub, LlmStore},
     memory::MemoryStore,
     moralink::MoraLinkBridge,
+    projects::ProjectStore,
     runtime::{AssembleOptions, CompactPolicy, Runtime, RuntimeMode},
 };
+
+/// Builds a minimal local marketplace repo whose `rollback-demo` plugin has
+/// two published versions (1.0.0 and 2.0.0), so version pinning / rollback /
+/// tamper-rejection can be exercised end-to-end without the real registry.
+async fn build_two_version_market_repo(root: &std::path::Path) {
+    let write_skill = |version: &str, name: &str| -> (String, String) {
+        let dir = root.join(format!("plugins/rollback-demo/{version}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("PLUGIN.yaml"),
+            format!(
+                "schema_version: 2\nid: rollback-demo\nname: {name}\nversion: {version}\ncategory: engineering\ndescription: 回滚演示插件 {version}\ncapabilities:\n- prompt\n"
+            ),
+        )
+        .unwrap();
+        let skill = format!(
+            "---\nid: rollback-demo\nname: {name}\nversion: {version}\ndescription: 回滚演示插件 {version}\ncapabilities:\n  - prompt\n---\n\n# 回滚演示插件 {version}\n\n当前版本：{version}。\n"
+        );
+        std::fs::write(dir.join("SKILL.md"), skill).unwrap();
+        let tree_sha = astmora_server::capability::compute_tree_sha256(&dir).unwrap();
+        (format!("plugins/rollback-demo/{version}"), tree_sha)
+    };
+
+    let (path_100, sha_100) = write_skill("1.0.0", "回滚演示插件");
+    let (path_200, sha_200) = write_skill("2.0.0", "回滚演示插件");
+
+    let registry = json!({
+        "schema_version": 2,
+        "repo_name": "rollback-demo-repo",
+        "tap_name": "回滚演示源",
+        "repo_url": "http://localhost/rollback",
+        "generated_at": "2026-12-07T00:00:00Z",
+        "plugins": {
+            "rollback-demo": {
+                "name": "回滚演示插件",
+                "latest": "2.0.0",
+                "category": "engineering",
+                "description": "两个版本的演示插件",
+                "versions": {
+                    "1.0.0": { "path": path_100, "tree_sha256": sha_100 },
+                    "2.0.0": { "path": path_200, "tree_sha256": sha_200 }
+                }
+            }
+        },
+        "blueprints": {}
+    });
+    std::fs::write(
+        root.join("registry.json"),
+        serde_json::to_vec_pretty(&registry).unwrap(),
+    )
+    .unwrap();
+}
 
 async fn spawn_mock_external_plugin_service(
     expected_token: String,
@@ -76,7 +128,10 @@ async fn spawn_mock_external_plugin_service(
                         .and_then(|s| s.strip_prefix("Bearer "))
                         .unwrap_or("");
                     if supplied != expected {
-                        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({ "error": "unauthorized" })),
+                        );
                     }
                     (
                         StatusCode::OK,
@@ -96,7 +151,12 @@ async fn spawn_mock_external_plugin_service(
     (format!("http://{addr}"), handle)
 }
 
-async fn json_request(app: &Router, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
+async fn json_request(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
     let mut builder = Request::builder().method(method).uri(uri);
     let req_body = if let Some(b) = body {
         builder = builder.header("content-type", "application/json");
@@ -104,9 +164,15 @@ async fn json_request(app: &Router, method: &str, uri: &str, body: Option<Value>
     } else {
         Body::empty()
     };
-    let resp = app.clone().oneshot(builder.body(req_body).unwrap()).await.unwrap();
+    let resp = app
+        .clone()
+        .oneshot(builder.body(req_body).unwrap())
+        .await
+        .unwrap();
     let status = resp.status();
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
     let val: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
     (status, val)
 }
@@ -141,7 +207,7 @@ async fn unified_plugin_protocol_manages_external_manifest_plugins_with_isolatio
     let collab = CollabStore::from_shared(shared_db.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared_db.clone()).unwrap();
-    let issues = WorkIssueStore::from_shared(shared_db).unwrap();
+    let projects = ProjectStore::from_shared(shared_db, None).unwrap();
     let capabilities = CapabilityRegistry::discover(&workspace_root);
 
     let runtime = Runtime::from_llm_hub(
@@ -170,24 +236,24 @@ async fn unified_plugin_protocol_manages_external_manifest_plugins_with_isolatio
             workspace_root,
             bus,
             devices,
-            issues,
+            projects,
             config,
         },
         browser_mgr,
         moralink,
     );
 
-    // 1. Minimal kernel starts with only the 2 official non-removable built-in plugins
-    //    (`moralink-device`, `moralink-ops`, all disabled by default;
+    // 1. Minimal kernel starts with only the 3 official non-removable built-in plugins
+    //    (`moralink-device`, `moralink-ops`, `wecom-aibot`, all disabled by default;
     //    Library is now a native first-class subsystem of `astmora-server`, not a plugin;
     //    internal kernel packs `session-compact`, `moralink` never leak into plugins).
     let (code, list_resp) = json_request(&app, "GET", "/api/plugins", None).await;
     assert_eq!(code, StatusCode::OK);
     assert_eq!(list_resp["schema_version"], json!(1));
-    assert_eq!(list_resp["summary"]["total"], json!(2));
+    assert_eq!(list_resp["summary"]["total"], json!(3));
     assert_eq!(list_resp["summary"]["enabled"], json!(0));
     let listed = list_resp["plugins"].as_array().unwrap();
-    assert_eq!(listed.len(), 2, "expected 2 builtin plugins: {listed:?}");
+    assert_eq!(listed.len(), 3, "expected 3 builtin plugins: {listed:?}");
     for expected_id in ["moralink-device", "moralink-ops"] {
         let rec = listed
             .iter()
@@ -199,6 +265,13 @@ async fn unified_plugin_protocol_manages_external_manifest_plugins_with_isolatio
         assert_eq!(rec["status"]["detected"], json!(false));
         assert_eq!(rec["status"]["quick_enable_supported"], json!(false));
     }
+    let wecom_rec = listed
+        .iter()
+        .find(|p| p["manifest"]["id"] == "wecom-aibot")
+        .expect("missing builtin plugin `wecom-aibot`");
+    assert_eq!(wecom_rec["manifest"]["origin"], json!("builtin"));
+    assert_eq!(wecom_rec["manifest"]["removable"], json!(false));
+    assert_eq!(wecom_rec["status"]["enabled"], json!(false));
     assert!(!runtime.capability_plugin_enabled());
 
     let (trn_code, _) = json_request(&app, "GET", "/api/training/status", None).await;
@@ -248,13 +321,17 @@ async fn unified_plugin_protocol_manages_external_manifest_plugins_with_isolatio
         json!("已接入 4 台生产主机 · 审计正常")
     );
     assert!(
-        ext_on["plugin"]["status"]["config_values"].get("access_token").is_none(),
+        ext_on["plugin"]["status"]["config_values"]
+            .get("access_token")
+            .is_none(),
         "secret token must never be echoed in config_values"
     );
 
     // MCP server binding created and enabled on disk.
     let mcp_list = list_mcp_servers(runtime.agents().paths()).unwrap();
-    assert!(mcp_list.iter().any(|m| m.id == "plugin-moraops-demo" && m.enabled));
+    assert!(mcp_list
+        .iter()
+        .any(|m| m.id == "plugin-moraops-demo" && m.enabled));
 
     // Per-agent isolation: before explicitly mounting `moraops-demo` on the agent, it sees
     // NEITHER the plugin's prompt_hint NOR its MCP tool, AND cannot resolve its Vault credential!
@@ -262,8 +339,12 @@ async fn unified_plugin_protocol_manages_external_manifest_plugins_with_isolatio
         .context()
         .assemble(&hub_cfg, &hub_session, AssembleOptions::default())
         .unwrap();
-    assert!(!ctx_unmounted.messages[0].content.contains("MoraOps 审计工具"));
-    assert!(!ctx_unmounted.messages[0].content.contains("plugin-moraops-demo"));
+    assert!(!ctx_unmounted.messages[0]
+        .content
+        .contains("MoraOps 审计工具"));
+    assert!(!ctx_unmounted.messages[0]
+        .content
+        .contains("plugin-moraops-demo"));
     assert!(
         credentials
             .resolve_for_agent("plugin-moraops-demo", &hub_cfg, true)
@@ -293,7 +374,9 @@ async fn unified_plugin_protocol_manages_external_manifest_plugins_with_isolatio
         .assemble(&hub_mounted, &hub_session, AssembleOptions::default())
         .unwrap();
     assert!(ctx_after.messages[0].content.contains("MoraOps 审计工具"));
-    assert!(ctx_after.messages[0].content.contains("plugin-moraops-demo"));
+    assert!(ctx_after.messages[0]
+        .content
+        .contains("plugin-moraops-demo"));
 
     // 4. Refresh manifest from remote service preserves enabled state and updates prompt_hint/version.
     manifest_rev.store(1, Ordering::Relaxed);
@@ -311,7 +394,9 @@ async fn unified_plugin_protocol_manages_external_manifest_plugins_with_isolatio
         .context()
         .assemble(&hub_mounted, &hub_session, AssembleOptions::default())
         .unwrap();
-    assert!(ctx_refreshed.messages[0].content.contains("MoraOps v2 审计工具"));
+    assert!(ctx_refreshed.messages[0]
+        .content
+        .contains("MoraOps v2 审计工具"));
 
     // 5. Removing external plugin cleans stored record, MCP binding, agent refs, and Vault credential.
     let (del_ext_code, _) =
@@ -322,7 +407,10 @@ async fn unified_plugin_protocol_manages_external_manifest_plugins_with_isolatio
     let hub_cleaned = runtime.agents().get(HUB_AGENT_ID).unwrap();
     assert!(!hub_cleaned.has_plugin("moraops-demo"));
     assert!(
-        credentials.get_view("plugin-moraops-demo").unwrap().is_none(),
+        credentials
+            .get_view("plugin-moraops-demo")
+            .unwrap()
+            .is_none(),
         "removing plugin must clean up orphan vault credential"
     );
 
@@ -342,15 +430,17 @@ async fn unified_plugin_protocol_manages_external_manifest_plugins_with_isolatio
         })),
     )
     .await;
-    assert_eq!(sk_code, StatusCode::CREATED, "skill create failed: {sk_resp}");
+    assert_eq!(
+        sk_code,
+        StatusCode::CREATED,
+        "skill create failed: {sk_resp}"
+    );
     assert_eq!(sk_resp["plugin"]["manifest"]["origin"], json!("custom"));
     assert_eq!(sk_resp["plugin"]["manifest"]["removable"], json!(true));
-    assert!(
-        sk_resp["plugin"]["skill_body"]
-            .as_str()
-            .unwrap_or("")
-            .contains("CUSTOM_SQL_MARKER")
-    );
+    assert!(sk_resp["plugin"]["skill_body"]
+        .as_str()
+        .unwrap_or("")
+        .contains("CUSTOM_SQL_MARKER"));
 
     let (mount_sk_code, _) = json_request(
         &app,
@@ -369,8 +459,12 @@ async fn unified_plugin_protocol_manages_external_manifest_plugins_with_isolatio
         .assemble(&hub_with_skill, &hub_session, AssembleOptions::default())
         .unwrap();
     assert!(
-        ctx_skill_main.messages[0].content.contains("custom-sql-reviewer")
-            && ctx_skill_main.messages[0].content.contains("检查慢查询与缺失索引。"),
+        ctx_skill_main.messages[0]
+            .content
+            .contains("custom-sql-reviewer")
+            && ctx_skill_main.messages[0]
+                .content
+                .contains("检查慢查询与缺失索引。"),
         "main session must receive mounted skill plugin index summary"
     );
 
@@ -379,7 +473,9 @@ async fn unified_plugin_protocol_manages_external_manifest_plugins_with_isolatio
         .assemble(&hub_with_skill, &fork_session, AssembleOptions::default())
         .unwrap();
     assert!(
-        ctx_skill_on.messages[0].content.contains("CUSTOM_SQL_MARKER"),
+        ctx_skill_on.messages[0]
+            .content
+            .contains("CUSTOM_SQL_MARKER"),
         "fork session must inline mounted custom skill plugin body"
     );
 
@@ -399,7 +495,9 @@ async fn unified_plugin_protocol_manages_external_manifest_plugins_with_isolatio
         .assemble(&hub_with_skill, &hub_session, AssembleOptions::default())
         .unwrap();
     assert!(
-        !ctx_skill_off_main.messages[0].content.contains("custom-sql-reviewer"),
+        !ctx_skill_off_main.messages[0]
+            .content
+            .contains("custom-sql-reviewer"),
         "disabled skill plugin must NOT appear in main session index"
     );
     let ctx_skill_off = runtime
@@ -407,7 +505,9 @@ async fn unified_plugin_protocol_manages_external_manifest_plugins_with_isolatio
         .assemble(&hub_with_skill, &fork_session, AssembleOptions::default())
         .unwrap();
     assert!(
-        !ctx_skill_off.messages[0].content.contains("CUSTOM_SQL_MARKER"),
+        !ctx_skill_off.messages[0]
+            .content
+            .contains("CUSTOM_SQL_MARKER"),
         "disabled skill plugin must NOT inject into fork prompt"
     );
 
@@ -422,9 +522,9 @@ async fn unified_plugin_protocol_manages_external_manifest_plugins_with_isolatio
         json_request(&app, "DELETE", "/api/plugins/context-compactor", None).await;
     assert_eq!(del_builtin_code, StatusCode::BAD_REQUEST);
 
-    // 7. Marketplace listing + zero-trust install of atomic plugin (`video-gen`) & SOP (`ops-triage`)
-    //    which auto-installs missing plugin dependencies (`incident-diagnostician`, `postmortem-writer`).
-    let official_repo_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../astmora-plugins");
+    // 7. Marketplace listing + zero-trust install of atomic plugin (`video-gen`)
+    let official_repo_dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../astmora-plugins");
     assert!(official_repo_dir.join("registry.json").is_file());
     let (src_code, _) = json_request(
         &app,
@@ -442,20 +542,11 @@ async fn unified_plugin_protocol_manages_external_manifest_plugins_with_isolatio
 
     let (mkt_code, mkt_resp) = json_request(&app, "GET", "/api/plugins/market", None).await;
     assert_eq!(mkt_code, StatusCode::OK);
-    assert!(
-        mkt_resp["plugins"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|p| p["id"] == "video-gen" && p["source_id"] == "local-test-official")
-    );
-    assert!(
-        mkt_resp["sops"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|s| s["id"] == "ops-triage")
-    );
+    assert!(mkt_resp["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["id"] == "video-gen" && p["source_id"] == "local-test-official"));
 
     let (inst_plg_code, inst_plg_resp) = json_request(
         &app,
@@ -464,8 +555,15 @@ async fn unified_plugin_protocol_manages_external_manifest_plugins_with_isolatio
         Some(json!({ "source_id": "local-test-official", "id": "video-gen" })),
     )
     .await;
-    assert_eq!(inst_plg_code, StatusCode::OK, "install video-gen failed: {inst_plg_resp}");
-    assert_eq!(inst_plg_resp["plugin"]["manifest"]["origin"], json!("market"));
+    assert_eq!(
+        inst_plg_code,
+        StatusCode::OK,
+        "install video-gen failed: {inst_plg_resp}"
+    );
+    assert_eq!(
+        inst_plg_resp["plugin"]["manifest"]["origin"],
+        json!("market")
+    );
 
     // Save optional secret on market-installed `video-gen` -> stored in Vault, never echoed.
     let (vg_cfg_code, vg_cfg) = json_request(
@@ -481,75 +579,179 @@ async fn unified_plugin_protocol_manages_external_manifest_plugins_with_isolatio
         })),
     )
     .await;
-    assert_eq!(vg_cfg_code, StatusCode::OK, "video-gen config failed: {vg_cfg}");
+    assert_eq!(
+        vg_cfg_code,
+        StatusCode::OK,
+        "video-gen config failed: {vg_cfg}"
+    );
     assert_eq!(vg_cfg["plugin"]["status"]["credential_saved"], json!(true));
-    assert!(vg_cfg["plugin"]["status"]["config_values"].get("video_gen_api_key").is_none());
+    assert!(vg_cfg["plugin"]["status"]["config_values"]
+        .get("video_gen_api_key")
+        .is_none());
     assert_eq!(
         vg_cfg["plugin"]["status"]["config_values"]["video_gen_base_url"],
         json!("https://video.example.com/v1")
     );
 
-    // Install SOP `ops-triage` -> automatically installs `incident-diagnostician` and `postmortem-writer`.
-    let (inst_sop_code, inst_sop) = json_request(
-        &app,
-        "POST",
-        "/api/plugins/market/install/sop",
-        Some(json!({ "source_id": "local-test-official", "id": "ops-triage" })),
-    )
-    .await;
-    assert_eq!(inst_sop_code, StatusCode::OK, "install ops-triage failed: {inst_sop}");
-    assert_eq!(inst_sop["pack"]["manifest"]["id"], json!("ops-triage"));
-    let installed_deps = inst_sop["installed_plugins"].as_array().unwrap();
-    assert!(installed_deps.iter().any(|x| x == "incident-diagnostician"));
-    assert!(installed_deps.iter().any(|x| x == "postmortem-writer"));
-
-    // Install migrated business SOP `coding` -> auto-installs its 9 atomic plugins including `code-lookup`.
-    let (coding_code, coding_sop) = json_request(
-        &app,
-        "POST",
-        "/api/plugins/market/install/sop",
-        Some(json!({ "source_id": "local-test-official", "id": "coding" })),
-    )
-    .await;
-    assert_eq!(coding_code, StatusCode::OK, "install coding SOP failed: {coding_sop}");
-    let coding_deps = coding_sop["installed_plugins"].as_array().unwrap();
-    assert!(coding_deps.iter().any(|x| x == "code-lookup"));
-
-    let (_, list_after_market) = json_request(&app, "GET", "/api/plugins", None).await;
-    assert!(list_after_market["plugins"]
+    // 7b. Plugin lifecycle: version pinning, unknown version rejection,
+    //     rollback-style reinstall, uninstall.
+    // (a) market listing carries available_versions + installed_version.
+    let (mkt2_code, mkt2) = json_request(&app, "GET", "/api/plugins/market", None).await;
+    assert_eq!(mkt2_code, StatusCode::OK);
+    let video_gen_entry = mkt2["plugins"]
         .as_array()
         .unwrap()
         .iter()
-        .any(|p| {
-            p["manifest"]["id"] == "code-lookup"
-                && p["manifest"]["origin"] == "market"
-                && p["manifest"]["sops"]
-                    .as_array()
-                    .is_some_and(|arr| arr.iter().any(|s| s == "coding"))
-        }));
+        .find(|p| p["id"] == "video-gen" && p["source_id"] == "local-test-official")
+        .cloned()
+        .expect("video-gen market entry");
+    assert!(
+        video_gen_entry["available_versions"]
+            .as_array()
+            .is_some_and(|v| !v.is_empty()),
+        "available_versions must be populated"
+    );
+    assert_eq!(
+        video_gen_entry["installed_version"],
+        json!("1.0.2"),
+        "installed_version should reflect the installed PLUGIN.yaml version"
+    );
 
-    // 8. SOP Pack CRUD (`POST /api/capabilities/packs`, `PUT`, `DELETE`).
-    let (sop_create_code, sop_create) = json_request(
+    // (b) unknown version must be rejected with 400 + known versions listed.
+    let (bad_ver_code, bad_ver) = json_request(
         &app,
         "POST",
-        "/api/capabilities/packs",
+        "/api/plugins/market/install/plugin",
+        Some(json!({ "source_id": "local-test-official", "id": "video-gen", "version": "9.9.9" })),
+    )
+    .await;
+    assert_eq!(bad_ver_code, StatusCode::BAD_REQUEST);
+    assert!(bad_ver["error"].as_str().unwrap().contains("不存在版本"));
+
+    // (c) reinstall with explicit current version (rollback path shape) works.
+    let (pin_code, pin_resp) = json_request(
+        &app,
+        "POST",
+        "/api/plugins/market/install/plugin",
+        Some(json!({ "source_id": "local-test-official", "id": "video-gen", "version": "1.0.2" })),
+    )
+    .await;
+    assert_eq!(
+        pin_code,
+        StatusCode::OK,
+        "install pinned version failed: {pin_resp}"
+    );
+
+    // (d) uninstall a market plugin succeeds and removes it.
+    let (vg_un_code, vg_un) = json_request(
+        &app,
+        "POST",
+        "/api/plugins/market/uninstall/plugin",
+        Some(json!({ "id": "video-gen" })),
+    )
+    .await;
+    assert_eq!(
+        vg_un_code,
+        StatusCode::OK,
+        "uninstall video-gen failed: {vg_un}"
+    );
+    let (_, after_uninstall) = json_request(&app, "GET", "/api/plugins", None).await;
+    assert!(!after_uninstall["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["manifest"]["id"] == "video-gen"));
+
+    // 7c. Rollback shape with a two-version local source: install latest,
+    //     then re-install the older version and verify the installed version
+    //     flips back while the plugin stays functional.
+    let two_version_repo = tempfile::tempdir().unwrap();
+    build_two_version_market_repo(two_version_repo.path()).await;
+    let (src2_code, _) = json_request(
+        &app,
+        "POST",
+        "/api/plugins/market/sources",
         Some(json!({
-            "id": "custom-triage-sop",
-            "name": "自定义线上排障 SOP",
-            "category": "operations",
-            "description": "组合 incident-diagnostician 与 postmortem-writer 的工作流程",
-            "main_plugins": ["incident-diagnostician"],
-            "fork_plugins": ["postmortem-writer"],
-            "sop_md": "# 排障 SOP\n1. 先止损后根因。"
+            "id": "local-rollback-source",
+            "name": "本地回滚测试源",
+            "location": two_version_repo.path().to_string_lossy(),
+            "branch": "main"
         })),
     )
     .await;
-    assert_eq!(sop_create_code, StatusCode::CREATED, "SOP create failed: {sop_create}");
-    assert_eq!(sop_create["pack"]["skills"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        src2_code,
+        StatusCode::CREATED,
+        "rollback source register failed"
+    );
 
-    let (sop_del_code, _) =
-        json_request(&app, "DELETE", "/api/capabilities/packs/custom-triage-sop", None).await;
-    assert_eq!(sop_del_code, StatusCode::OK);
+    let (up_code, up_resp) = json_request(
+        &app,
+        "POST",
+        "/api/plugins/market/install/plugin",
+        Some(json!({ "source_id": "local-rollback-source", "id": "rollback-demo" })),
+    )
+    .await;
+    assert_eq!(
+        up_code,
+        StatusCode::OK,
+        "install latest from two-version source failed: {up_resp}"
+    );
+    assert_eq!(up_resp["plugin"]["manifest"]["version"], json!("2.0.0"));
+
+    let (rb_code, rb_resp) = json_request(
+        &app,
+        "POST",
+        "/api/plugins/market/install/plugin",
+        Some(json!({ "source_id": "local-rollback-source", "id": "rollback-demo", "version": "1.0.0" })),
+    )
+    .await;
+    assert_eq!(
+        rb_code,
+        StatusCode::OK,
+        "rollback (pinned 1.0.0) install failed: {rb_resp}"
+    );
+    assert_eq!(
+        rb_resp["plugin"]["manifest"]["version"],
+        json!("1.0.0"),
+        "rollback must install the OLD version"
+    );
+    assert_eq!(rb_resp["plugin"]["manifest"]["name"], json!("回滚演示插件"));
+
+    // Tampered tree hash must be rejected on versioned install (security reuse).
+    std::fs::write(
+        two_version_repo
+            .path()
+            .join("plugins/rollback-demo/1.0.0/SKILL.md"),
+        b"tampered content",
+    )
+    .unwrap();
+    let (tamper_code, tamper_resp) = json_request(
+        &app,
+        "POST",
+        "/api/plugins/market/install/plugin",
+        Some(json!({ "source_id": "local-rollback-source", "id": "rollback-demo", "version": "1.0.0" })),
+    )
+    .await;
+    assert_eq!(
+        tamper_code,
+        StatusCode::BAD_REQUEST,
+        "tampered version must be rejected: {tamper_resp}"
+    );
+
+    // Cleanup: uninstall the rollback demo plugin.
+    let (rb_un_code, rb_un_resp) = json_request(
+        &app,
+        "POST",
+        "/api/plugins/market/uninstall/plugin",
+        Some(json!({ "id": "rollback-demo" })),
+    )
+    .await;
+    assert_eq!(
+        rb_un_code,
+        StatusCode::OK,
+        "uninstall rollback demo failed: {rb_un_resp}"
+    );
 
     ext_handle.abort();
 }

@@ -154,9 +154,23 @@ impl ServerWebAccess {
         guard.disk_fallback = Some(dir);
     }
 
-    /// Start the Web Access listener on server boot ONLY if enabled in persisted config
-    /// or explicitly requested via CLI flags (`astmora serve --web`).
+    /// Start the Web Access listener on server boot.
+    ///
+    /// Startup resolution order (first match wins; the first-boot default is
+    /// NOT persisted so `astmora web off` / `ASTMORA_WEB_ACCESS=0` stay in control):
+    /// 1. Explicit CLI override (`astmora serve --web / --no-web / daemon --web`).
+    /// 2. Persisted config written by `astmora web on|off` (CLI/TUI/Desktop).
+    /// 3. First-boot default: ENABLED on `{ASTMORA_WEB_PORT or 3000}` unless
+    ///    `ASTMORA_WEB_ACCESS=0` — keeps the README 5-minute path
+    ///    ("open http://127.0.0.1:3000") working with zero configuration.
+    ///    A port conflict only disables the web listener with a warning;
+    ///    the main API port keeps serving.
     pub async fn apply_on_startup(&self, override_cfg: Option<ServerWebAccessConfig>) {
+        let has_persisted = self
+            .store
+            .load_internal_json::<ServerWebAccessConfig>(INTERNAL_WEB_ACCESS_KEY)
+            .map(|v| v.is_some())
+            .unwrap_or(true);
         let cfg = if let Some(ov) = override_cfg {
             let norm = normalize_config(ov);
             let _ = self.store.save_internal_json(
@@ -166,14 +180,43 @@ impl ServerWebAccess {
             );
             norm
         } else {
-            let guard = self.inner.lock().await;
-            guard.config.clone()
+            let current = {
+                let guard = self.inner.lock().await;
+                guard.config.clone()
+            };
+            if web_access_env_disabled() {
+                tracing::info!(
+                    "Web 工作台未启动：ASTMORA_WEB_ACCESS=0（如需 Web 工作台请移除该变量或设为 1）"
+                );
+                if current.enabled {
+                    ServerWebAccessConfig {
+                        enabled: false,
+                        ..current
+                    }
+                } else {
+                    current
+                }
+            } else if current.enabled || has_persisted {
+                current
+            } else {
+                let port = web_access_env_port().unwrap_or(current.port);
+                ServerWebAccessConfig {
+                    enabled: true,
+                    port,
+                    allow_lan: true,
+                    require_token: false,
+                    access_token: String::new(),
+                }
+            }
         };
         if !cfg.enabled {
             return;
         }
         if let Err(err) = self.apply_config(cfg).await {
-            tracing::warn!(%err, "failed to start Web Access listener on startup");
+            tracing::warn!(
+                %err,
+                "Web 工作台监听器启动失败（API 端口服务不受影响）；可稍后用 `astmora web on --port <端口>` 手动开启"
+            );
         }
     }
 
@@ -182,7 +225,10 @@ impl ServerWebAccess {
         build_view(&guard, include_token)
     }
 
-    pub async fn update(&self, input: SetServerWebAccessInput) -> Result<ServerWebAccessView, String> {
+    pub async fn update(
+        &self,
+        input: SetServerWebAccessInput,
+    ) -> Result<ServerWebAccessView, String> {
         let current = {
             let guard = self.inner.lock().await;
             guard.config.clone()
@@ -222,7 +268,10 @@ impl ServerWebAccess {
         Ok(view)
     }
 
-    pub async fn apply_config(&self, next: ServerWebAccessConfig) -> Result<ServerWebAccessView, String> {
+    pub async fn apply_config(
+        &self,
+        next: ServerWebAccessConfig,
+    ) -> Result<ServerWebAccessView, String> {
         let mut next = normalize_config(next);
         if next.port == 0 {
             return Err("Web 访问端口必须为 1–65535 之间的有效端口".into());
@@ -310,6 +359,15 @@ impl ServerWebAccess {
             embedded_assets = EMBEDDED_WEB_DIST.len(),
             "Web Access enabled and listening"
         );
+        if next.require_token {
+            tracing::info!(
+                "🔒 Web 工作台已启用访问口令保护（口令由 CLI/桌面端持有，不打印到日志）"
+            );
+        }
+        tracing::info!(
+            "🌐 Web 工作台已就绪: http://127.0.0.1:{}（API 端口为独立主监听器，Web UI 不在 API 端口上伺服）",
+            bound_addr.port()
+        );
 
         let mut guard = self.inner.lock().await;
         guard.config = ServerWebAccessConfig {
@@ -356,13 +414,40 @@ fn generate_token() -> String {
     Uuid::new_v4().simple().to_string()
 }
 
+/// `ASTMORA_WEB_ACCESS=0` / `false` / `no` / `off` disables the Web Access
+/// listener at startup (grayscale kill switch). It never overrides an explicit
+/// CLI override (`astmora serve --web`), but it does take precedence over both
+/// the persisted config and the first-boot default.
+pub fn web_access_env_disabled() -> bool {
+    std::env::var("ASTMORA_WEB_ACCESS")
+        .ok()
+        .map(|s| {
+            matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// `ASTMORA_WEB_PORT` overrides the default Web Access port (1-65535).
+/// Applies to the first-boot default; explicit CLI flags keep precedence.
+pub fn web_access_env_port() -> Option<u16> {
+    std::env::var("ASTMORA_WEB_PORT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|p| *p > 0)
+}
+
 fn validate_access_token(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(String::new());
     }
     if trimmed.chars().count() > MAX_ACCESS_TOKEN_LEN {
-        return Err(format!("访问口令长度不能超过 {MAX_ACCESS_TOKEN_LEN} 个字符"));
+        return Err(format!(
+            "访问口令长度不能超过 {MAX_ACCESS_TOKEN_LEN} 个字符"
+        ));
     }
     if trimmed
         .chars()
@@ -383,6 +468,7 @@ fn locate_disk_dist(workspace_root: &Path) -> Option<PathBuf> {
     }
     candidates.push(workspace_root.join("clients/app/dist"));
     candidates.push(workspace_root.join("astmora-app/clients/app/dist"));
+    candidates.push(workspace_root.join("projects/astmora/astmora-app/clients/app/dist"));
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("web-dist"));
@@ -515,7 +601,10 @@ fn clear_unlock_failures(failures: &std::sync::Mutex<Vec<std::time::Instant>>) {
 fn apply_no_store_security_headers(resp: &mut Response) {
     let headers = resp.headers_mut();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    headers.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
     headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
 }
 
@@ -559,7 +648,8 @@ fn path_has_traversal_or_control(raw: &str) -> bool {
 
 fn is_forbidden_web_control_route(raw_path: &str, method: &Method) -> bool {
     let norm = normalize_request_path(raw_path);
-    if (norm == "/api/web-access" || norm.starts_with("/api/web-access/")) && *method != Method::GET {
+    if (norm == "/api/web-access" || norm.starts_with("/api/web-access/")) && *method != Method::GET
+    {
         return true;
     }
     if norm == "/api/pair/create" || norm.starts_with("/api/pair/create/") {
@@ -571,7 +661,157 @@ fn is_forbidden_web_control_route(raw_path: &str, method: &Method) -> bool {
     if norm == "/api/daemon/auth" || norm.starts_with("/api/daemon/auth/") {
         return true;
     }
+    if norm == "/api/compute-share" || norm.starts_with("/api/compute-share/") {
+        return true;
+    }
     (norm == "/api/mesh" || norm.starts_with("/api/mesh/")) && norm != "/api/mesh/status"
+}
+
+fn is_local_or_private_v4(v4: Ipv4Addr) -> bool {
+    let [a, b, _, _] = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        // RFC 6598 shared address space (Tailscale / CGNAT / private overlays)
+        || (a == 100 && (64..=127).contains(&b))
+}
+
+fn is_local_or_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_local_or_private_v4(v4),
+        IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || (seg0 & 0xfe00) == 0xfc00 // fc00::/7 ULA
+                || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 link-local
+                || v6.to_ipv4_mapped().is_some_and(is_local_or_private_v4)
+        }
+    }
+}
+
+fn parse_host_and_port(raw: &str) -> Option<(String, Option<u16>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains('@') {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (host, after) = rest.split_once(']')?;
+        let port = if after.is_empty() {
+            None
+        } else {
+            Some(after.strip_prefix(':')?.parse::<u16>().ok()?)
+        };
+        return Some((host.to_ascii_lowercase(), port));
+    }
+    if let Some((host, port_str)) = trimmed.rsplit_once(':') {
+        if !host.contains(':') {
+            let port = port_str.parse::<u16>().ok()?;
+            return Some((host.to_ascii_lowercase(), Some(port)));
+        }
+    }
+    Some((trimmed.to_ascii_lowercase(), None))
+}
+
+fn is_local_or_private_host(host: &str) -> bool {
+    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if lower == "localhost"
+        || lower.ends_with(".local")
+        || lower.ends_with(".lan")
+        || lower.ends_with(".internal")
+        || lower.ends_with(".home.arpa")
+    {
+        return true;
+    }
+    lower.parse::<IpAddr>().is_ok_and(is_local_or_private_ip)
+}
+
+fn parse_http_url_scheme_host_port(raw: &str) -> Option<(bool, String, Option<u16>)> {
+    let trimmed = raw.trim();
+    let (is_https, rest) = if let Some(rest) = trimmed.strip_prefix("http://") {
+        (false, rest)
+    } else if let Some(rest) = trimmed.strip_prefix("https://") {
+        (true, rest)
+    } else {
+        return None;
+    };
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let (host, port) = parse_host_and_port(authority)?;
+    Some((is_https, host, port))
+}
+
+fn url_matches_request_host(
+    url_str: &str,
+    req_host: &str,
+    req_port: Option<u16>,
+) -> bool {
+    let Some((is_https, url_host, url_port)) = parse_http_url_scheme_host_port(url_str) else {
+        return false;
+    };
+    if url_host.trim_end_matches('.') != req_host.trim_end_matches('.') {
+        return false;
+    }
+    let default_port = if is_https { 443 } else { 80 };
+    match req_port {
+        Some(rp) => url_port.unwrap_or(default_port) == rp,
+        None => url_port.is_none() || url_port == Some(default_port),
+    }
+}
+
+/// Allow control routes over the Web Access port for trusted, same-origin browser sessions:
+/// - Always rejects `MeshPeerContext` (guest/compute peers), missing `ConnectInfo`, missing `Host`,
+///   and any cross-site CSRF indicator (`Sec-Fetch-Site`, mismatched `Origin` or `Referer`).
+/// - When `require_token` is enabled, requires a valid Web Access token (cookie/header/Bearer).
+/// - When `require_token` is disabled, requires BOTH peer IP and `Host` to be local loopback or
+///   private LAN/VPN (`127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`,
+///   `100.64.0.0/10`, `fc00::/7`, `fe80::/10`, `localhost`, `.local`/`.lan`/`.internal`), blocking
+///   unauthenticated public-internet exposure and DNS rebinding.
+fn is_trusted_web_control_allowed(state: &WebGatewayState, req: &Request) -> bool {
+    if req.extensions().get::<crate::mesh::MeshPeerContext>().is_some() {
+        return false;
+    }
+    let Some(axum::extract::ConnectInfo(addr)) =
+        req.extensions().get::<axum::extract::ConnectInfo<SocketAddr>>()
+    else {
+        return false;
+    };
+    let Some((req_host, req_port)) = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_host_and_port)
+    else {
+        return false;
+    };
+    if let Some(sfs) = req
+        .headers()
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+    {
+        if sfs != "same-origin" && sfs != "none" {
+            return false;
+        }
+    }
+    if let Some(origin_raw) = req.headers().get(header::ORIGIN) {
+        let Ok(origin_str) = origin_raw.to_str() else {
+            return false;
+        };
+        if !url_matches_request_host(origin_str, &req_host, req_port) {
+            return false;
+        }
+    }
+    if let Some(ref_raw) = req.headers().get(header::REFERER) {
+        let Ok(ref_str) = ref_raw.to_str() else {
+            return false;
+        };
+        if !url_matches_request_host(ref_str, &req_host, req_port) {
+            return false;
+        }
+    }
+    if state.require_token && !state.access_token.is_empty() {
+        return is_authorized(state, req.headers());
+    }
+    is_local_or_private_ip(addr.ip()) && is_local_or_private_host(&req_host)
 }
 
 fn lookup_embedded_asset(rel: &str) -> Option<&'static [u8]> {
@@ -637,7 +877,9 @@ fn read_disk_asset_bounded(dir: &Path, clean: &str, max_bytes: usize) -> Option<
     }
     let file = std::fs::File::open(&canon_target).ok()?;
     let mut bytes = Vec::new();
-    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes).ok()?;
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
     if bytes.len() > max_bytes {
         return None;
     }
@@ -763,10 +1005,7 @@ fn is_authorized(state: &WebGatewayState, headers: &HeaderMap) -> bool {
             return true;
         }
     }
-    if let Some(tok) = headers
-        .get(TOKEN_HEADER_NAME)
-        .and_then(|v| v.to_str().ok())
-    {
+    if let Some(tok) = headers.get(TOKEN_HEADER_NAME).and_then(|v| v.to_str().ok()) {
         if constant_time_eq(tok.trim(), &state.access_token) {
             return true;
         }
@@ -863,7 +1102,11 @@ async fn handle_unlock(State(state): State<WebGatewayState>, req: Request) -> Re
     {
         clear_unlock_failures(&state.unlock_failures);
         let mut resp = if is_json {
-            (StatusCode::OK, axum::Json(serde_json::json!({ "ok": true }))).into_response()
+            (
+                StatusCode::OK,
+                axum::Json(serde_json::json!({ "ok": true })),
+            )
+                .into_response()
         } else {
             Redirect::to("/").into_response()
         };
@@ -904,19 +1147,23 @@ async fn handle_lock() -> Response {
 async fn handle_web_request(State(state): State<WebGatewayState>, mut req: Request) -> Response {
     let path = req.uri().path().to_owned();
 
-    // Never allow browsers accessing the Web Access port to mutate Web Access, mint pairing
-    // codes, view/revoke paired devices, or alter daemon remote-auth settings.
-    if is_forbidden_web_control_route(&path, req.method()) {
+    // Allow local/LAN/VPN same-origin browser sessions (or token-authenticated remote sessions)
+    // on the Web Access port to manage device pairing, compute share, and Web/daemon control
+    // routes, while blocking cross-site CSRF, DNS rebinding, and unauthenticated public callers.
+    if is_forbidden_web_control_route(&path, req.method())
+        && !is_trusted_web_control_allowed(&state, &req)
+    {
         return (
             StatusCode::FORBIDDEN,
             axum::Json(serde_json::json!({
-                "error": "此操作仅可在原生端 (CLI/TUI/桌面端) 本地控制"
+                "error": "此操作仅允许本机/内网同源访问，或在开启 Web 访问口令验证后执行"
             })),
         )
             .into_response();
     }
 
-    if state.require_token && !state.access_token.is_empty() && !is_public_self_authed_route(&path) {
+    if state.require_token && !state.access_token.is_empty() && !is_public_self_authed_route(&path)
+    {
         if req.method() == Method::GET && !is_backend_route(&path) {
             if let Some(qtok) = extract_query_param(req.uri().query(), "token") {
                 if constant_time_eq(qtok.trim(), &state.access_token) {
@@ -1080,6 +1327,79 @@ mod tests {
         }
     }
 
+    /// Env-var tests mutate process-global state; serialize them to avoid racing
+    /// with other tests that read `ASTMORA_WEB_ACCESS` / `ASTMORA_WEB_PORT`.
+    /// NOTE: `with_env_vars` is intentionally NOT reentrant (single lock scope,
+    /// no nesting) — nest by collecting all cases in one flat call instead.
+    static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn with_env_vars(pairs: &[(&str, Option<&str>)], body: impl FnOnce()) {
+        let _guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut saved: Vec<(String, Option<String>)> = Vec::new();
+        for (key, value) in pairs {
+            saved.push(((*key).to_owned(), std::env::var(key).ok()));
+            match value {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+        }
+        body();
+        for (key, value) in saved {
+            match value {
+                Some(v) => std::env::set_var(&key, v),
+                None => std::env::remove_var(&key),
+            }
+        }
+    }
+
+    #[test]
+    fn web_access_env_disabled_matches_kill_switch_values() {
+        // One flat lock scope (no nested with_env_vars — the lock is not reentrant).
+        let _guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = std::env::var("ASTMORA_WEB_ACCESS").ok();
+        let restore = |v: Option<String>| match v {
+            Some(x) => std::env::set_var("ASTMORA_WEB_ACCESS", x),
+            None => std::env::remove_var("ASTMORA_WEB_ACCESS"),
+        };
+
+        std::env::remove_var("ASTMORA_WEB_ACCESS");
+        assert!(!web_access_env_disabled());
+        for off in ["0", "false", "no", "off", " 0 ", "FALSE"] {
+            std::env::set_var("ASTMORA_WEB_ACCESS", off);
+            assert!(web_access_env_disabled(), "{off:?} must disable");
+        }
+        for on in ["1", "true", "yes", "on", ""] {
+            std::env::set_var("ASTMORA_WEB_ACCESS", on);
+            assert!(!web_access_env_disabled(), "{on:?} must not disable");
+        }
+        restore(saved);
+    }
+
+    #[test]
+    fn web_access_env_port_accepts_valid_ports_only() {
+        let _guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = std::env::var("ASTMORA_WEB_PORT").ok();
+        let restore = |v: Option<String>| match v {
+            Some(x) => std::env::set_var("ASTMORA_WEB_PORT", x),
+            None => std::env::remove_var("ASTMORA_WEB_PORT"),
+        };
+
+        std::env::remove_var("ASTMORA_WEB_PORT");
+        assert_eq!(web_access_env_port(), None);
+        for (raw, expect) in [
+            ("3000", Some(3000u16)),
+            ("8123", Some(8123u16)),
+            (" 3000 ", Some(3000u16)),
+            ("0", None),
+            ("70000", None),
+            ("abc", None),
+        ] {
+            std::env::set_var("ASTMORA_WEB_PORT", raw);
+            assert_eq!(web_access_env_port(), expect, "{raw:?} mismatch");
+        }
+        restore(saved);
+    }
+
     fn uri(raw: &str) -> Uri {
         raw.parse::<Uri>().expect("valid uri")
     }
@@ -1089,7 +1409,9 @@ mod tests {
             .method(Method::POST)
             .uri(UNLOCK_PATH)
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(serde_json::json!({ "token": token }).to_string()))
+            .body(Body::from(
+                serde_json::json!({ "token": token }).to_string(),
+            ))
             .expect("request")
     }
 
@@ -1127,19 +1449,43 @@ mod tests {
 
     #[test]
     fn forbidden_web_control_routes_are_blocked() {
-        assert!(is_forbidden_web_control_route("/api/pair/create/", &Method::POST));
-        assert!(is_forbidden_web_control_route("//api/pair/create", &Method::POST));
-        assert!(is_forbidden_web_control_route("/api/web-access/", &Method::PUT));
-        assert!(is_forbidden_web_control_route("//api/daemon/auth", &Method::POST));
-        assert!(is_forbidden_web_control_route("/api/mesh//hub/login", &Method::POST));
-        assert!(is_forbidden_web_control_route("/api/pair/devices", &Method::GET));
+        assert!(is_forbidden_web_control_route(
+            "/api/pair/create/",
+            &Method::POST
+        ));
+        assert!(is_forbidden_web_control_route(
+            "//api/pair/create",
+            &Method::POST
+        ));
+        assert!(is_forbidden_web_control_route(
+            "/api/web-access/",
+            &Method::PUT
+        ));
+        assert!(is_forbidden_web_control_route(
+            "//api/daemon/auth",
+            &Method::POST
+        ));
+        assert!(is_forbidden_web_control_route(
+            "/api/mesh//hub/login",
+            &Method::POST
+        ));
+        assert!(is_forbidden_web_control_route(
+            "/api/pair/devices",
+            &Method::GET
+        ));
         assert!(is_forbidden_web_control_route("/api/mesh", &Method::GET));
     }
 
     #[test]
     fn allowed_web_control_routes_pass_through() {
-        assert!(!is_forbidden_web_control_route("/api/web-access", &Method::GET));
-        assert!(!is_forbidden_web_control_route("/api/mesh/status", &Method::GET));
+        assert!(!is_forbidden_web_control_route(
+            "/api/web-access",
+            &Method::GET
+        ));
+        assert!(!is_forbidden_web_control_route(
+            "/api/mesh/status",
+            &Method::GET
+        ));
         assert!(!is_forbidden_web_control_route("/api/llm", &Method::POST));
         assert!(!is_forbidden_web_control_route("/chat", &Method::GET));
     }
@@ -1155,7 +1501,9 @@ mod tests {
 
     #[test]
     fn public_self_authed_routes_reject_traversal() {
-        assert!(!is_public_self_authed_route("/api/public/shares/../../agent"));
+        assert!(!is_public_self_authed_route(
+            "/api/public/shares/../../agent"
+        ));
         assert!(!is_public_self_authed_route("//dav/.."));
         assert!(!is_public_self_authed_route("/s/a%2f.."));
         assert!(!is_public_self_authed_route("/s/a%2E%2E"));
@@ -1241,11 +1589,17 @@ mod tests {
         let state = test_state("tok-123", true);
 
         let mut headers = HeaderMap::new();
-        headers.insert(header::AUTHORIZATION, HeaderValue::from_static("BEARER tok-123"));
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("BEARER tok-123"),
+        );
         assert!(is_authorized(&state, &headers));
 
         let mut headers = HeaderMap::new();
-        headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer   tok-123"));
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer   tok-123"),
+        );
         assert!(is_authorized(&state, &headers));
 
         let mut headers = HeaderMap::new();
@@ -1265,11 +1619,17 @@ mod tests {
         let state = test_state("tok-123", true);
 
         let mut headers = HeaderMap::new();
-        headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer nope"));
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer nope"),
+        );
         assert!(!is_authorized(&state, &headers));
 
         let mut headers = HeaderMap::new();
-        headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Basic tok-123"));
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Basic tok-123"),
+        );
         assert!(!is_authorized(&state, &headers));
 
         assert!(!is_authorized(&state, &HeaderMap::new()));
@@ -1285,7 +1645,10 @@ mod tests {
         let resp = handle_unlock(State(state.clone()), unlock_request("wrong")).await;
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(header_str(&resp, "retry-after").as_deref(), Some("60"));
-        assert_eq!(header_str(&resp, "cache-control").as_deref(), Some("no-store"));
+        assert_eq!(
+            header_str(&resp, "cache-control").as_deref(),
+            Some("no-store")
+        );
     }
 
     #[tokio::test]
@@ -1297,8 +1660,14 @@ mod tests {
         }
         let resp = handle_unlock(State(state.clone()), unlock_request("correct-token")).await;
         assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(header_str(&resp, "cache-control").as_deref(), Some("no-store"));
-        assert_eq!(header_str(&resp, "referrer-policy").as_deref(), Some("no-referrer"));
+        assert_eq!(
+            header_str(&resp, "cache-control").as_deref(),
+            Some("no-store")
+        );
+        assert_eq!(
+            header_str(&resp, "referrer-policy").as_deref(),
+            Some("no-referrer")
+        );
         assert_eq!(
             header_str(&resp, "x-content-type-options").as_deref(),
             Some("nosniff")
@@ -1313,7 +1682,10 @@ mod tests {
             header_str(&resp, "x-content-type-options").as_deref(),
             Some("nosniff")
         );
-        assert_eq!(header_str(&resp, "referrer-policy").as_deref(), Some("no-referrer"));
+        assert_eq!(
+            header_str(&resp, "referrer-policy").as_deref(),
+            Some("no-referrer")
+        );
     }
 
     #[tokio::test]
@@ -1334,6 +1706,142 @@ mod tests {
             .body(Body::empty())
             .expect("request");
         let resp = handle_web_request(State(state), req).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn trusted_local_and_private_web_sessions_can_use_control_routes_while_csrf_rebinding_and_public_unauth_stay_blocked() {
+        let mut state = test_state("", false);
+        state.api_router = Router::new().route(
+            "/api/mesh/pair/redeem",
+            post(|| async { axum::Json(serde_json::json!({ "ok": true })) }),
+        );
+
+        // 1. Same-origin loopback browser (127.0.0.1:3000) -> allowed.
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/mesh/pair/redeem")
+            .header(header::HOST, "127.0.0.1:3000")
+            .header(header::ORIGIN, "http://127.0.0.1:3000")
+            .header("sec-fetch-site", "same-origin")
+            .body(Body::empty())
+            .expect("request");
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(SocketAddr::from((
+                [127, 0, 0, 1],
+                54321,
+            ))));
+        let resp = handle_web_request(State(state.clone()), req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 2. Same-origin private LAN/MoraLink browser (10.123.45.14 -> 10.123.45.4:3000) -> allowed.
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/mesh/pair/redeem")
+            .header(header::HOST, "10.123.45.4:3000")
+            .header(header::ORIGIN, "http://10.123.45.4:3000")
+            .header(header::REFERER, "http://10.123.45.4:3000/settings")
+            .header("sec-fetch-site", "same-origin")
+            .body(Body::empty())
+            .expect("request");
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(SocketAddr::from((
+                [10, 123, 45, 14],
+                54322,
+            ))));
+        let resp = handle_web_request(State(state.clone()), req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 3. Cross-site CSRF from evil.example hitting 10.123.45.4:3000 -> blocked.
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/mesh/pair/redeem")
+            .header(header::HOST, "10.123.45.4:3000")
+            .header(header::ORIGIN, "https://evil.example")
+            .header("sec-fetch-site", "cross-site")
+            .body(Body::empty())
+            .expect("request");
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(SocketAddr::from((
+                [10, 123, 45, 14],
+                54323,
+            ))));
+        let resp = handle_web_request(State(state.clone()), req).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 4. DNS rebinding (Host: evil.example:3000 on private/loopback IP without token) -> blocked.
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/mesh/pair/redeem")
+            .header(header::HOST, "evil.example:3000")
+            .header(header::ORIGIN, "http://evil.example:3000")
+            .body(Body::empty())
+            .expect("request");
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(SocketAddr::from((
+                [127, 0, 0, 1],
+                54324,
+            ))));
+        let resp = handle_web_request(State(state.clone()), req).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 5. Public internet IP (203.0.113.5) hitting unauthenticated Web Access -> blocked.
+        assert!(is_forbidden_web_control_route(
+            "/api/compute-share/key",
+            &Method::POST
+        ));
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/mesh/pair/redeem")
+            .header(header::HOST, "10.123.45.4:3000")
+            .header(header::ORIGIN, "http://10.123.45.4:3000")
+            .body(Body::empty())
+            .expect("request");
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(SocketAddr::from((
+                [203, 0, 113, 5],
+                54325,
+            ))));
+        let resp = handle_web_request(State(state), req).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 6. Public/remote browser WITH valid Web Access token + same-origin -> allowed; without token -> blocked.
+        let mut authed_state = test_state("secret-token-123", true);
+        authed_state.api_router = Router::new().route(
+            "/api/mesh/pair/redeem",
+            post(|| async { axum::Json(serde_json::json!({ "ok": true })) }),
+        );
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/mesh/pair/redeem")
+            .header(header::HOST, "astmora.example.com")
+            .header(header::ORIGIN, "https://astmora.example.com")
+            .header("sec-fetch-site", "same-origin")
+            .header(TOKEN_HEADER_NAME, "secret-token-123")
+            .body(Body::empty())
+            .expect("request");
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(SocketAddr::from((
+                [203, 0, 113, 5],
+                54326,
+            ))));
+        let resp = handle_web_request(State(authed_state.clone()), req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/mesh/pair/redeem")
+            .header(header::HOST, "10.123.45.4:3000")
+            .header(header::ORIGIN, "http://10.123.45.4:3000")
+            .header("sec-fetch-site", "same-origin")
+            .body(Body::empty())
+            .expect("request");
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(SocketAddr::from((
+                [10, 123, 45, 14],
+                54327,
+            ))));
+        let resp = handle_web_request(State(authed_state), req).await;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
 }
