@@ -17906,3 +17906,203 @@ async fn hub_background_delegation_defaults_callback_to_mind_tactical_keeping_ma
         "mind-tactical must receive callbacks triggered from main"
     );
 }
+
+#[tokio::test]
+async fn hub_delegate_dedupe_gate_rejects_active_and_allows_completed_same_card() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct DedupeGateLlm {
+        tool_results: Arc<Mutex<Vec<String>>>,
+        spec_ran: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl LlmClient for DedupeGateLlm {
+        async fn complete(
+            &self,
+            req: CompletionRequest,
+            _events: Option<EventSink>,
+            _cancel: Option<&mut watch::Receiver<bool>>,
+        ) -> Result<CompletionResponse, LlmError> {
+            let aid = req.agent_id.clone().unwrap_or_default();
+            if aid == "spec-93" {
+                self.spec_ran.store(true, Ordering::SeqCst);
+                return Ok(CompletionResponse {
+                    id: "spec-93-done".into(),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    content: "spec-93 deliverable ok".into(),
+                    ..Default::default()
+                });
+            }
+            let last = req.messages.last().unwrap();
+            if last.role == MessageRole::Tool {
+                self.tool_results.lock().unwrap().push(last.content.clone());
+                return Ok(CompletionResponse {
+                    id: "hub-after-tool".into(),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    content: "HUB_STEP_DONE".into(),
+                    ..Default::default()
+                });
+            }
+            Ok(CompletionResponse {
+                id: "hub-call".into(),
+                model: req.model,
+                provider_id: "mock".into(),
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "call-dedupe".into(),
+                    name: "hub_orchestrate".into(),
+                    arguments: json!({
+                        "action": "delegate",
+                        "target_agent_id": "spec-93",
+                        "task_id": "task-dedupe-93",
+                        "task": "run same-card task",
+                        "session_mode": "main",
+                        "background": false
+                    }),
+                }],
+                ..Default::default()
+            })
+        }
+    }
+
+    fn spawn_spec_93(runtime: &Runtime) {
+        let mut spec = crate::domain::AgentConfig::default_hub();
+        spec.id = "spec-93".into();
+        spec.name = "spec-93".into();
+        spec.is_hub = false;
+        runtime.agents().create(spec).unwrap();
+    }
+
+    // ---- 路径①：同卡已有活跃委派（hub_delegated 无闭环）→ 拒绝派发 ----
+    let tmp_a = tempdir().unwrap();
+    let results_a = Arc::new(Mutex::new(Vec::<String>::new()));
+    let spec_ran_a = Arc::new(AtomicBool::new(false));
+    let (runtime_a, _ws_a) = build_custom_runtime_for_test(
+        &tmp_a,
+        Arc::new(DedupeGateLlm {
+            tool_results: results_a.clone(),
+            spec_ran: spec_ran_a.clone(),
+        }),
+        CompactPolicy::default(),
+    );
+    spawn_spec_93(&runtime_a);
+    runtime_a
+        .archive()
+        .record_event(
+            HUB_AGENT_ID,
+            MAIN_SESSION_ID,
+            "hub_delegated",
+            &json!({
+                "task_id": "task-dedupe-93",
+                "target_agent_id": "spec-93",
+                "session_mode": "isolated",
+                "background": true,
+                "task": "in-flight work by twin worker"
+            }),
+        )
+        .unwrap();
+    let out_a = runtime_a
+        .run_turn(
+            TurnRequest {
+                agent_id: HUB_AGENT_ID.into(),
+                session_id: MAIN_SESSION_ID.into(),
+                message: "委派同卡任务（活跃在途）".into(),
+                images: vec![],
+                model_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let tools_a = results_a.lock().unwrap().clone();
+    assert!(
+        tools_a.iter().any(|t| {
+            t.contains("active delegation already running")
+                && t.contains("task-dedupe-93")
+                && t.contains("twin worker")
+        }),
+        "gate must reject twin dispatch with explicit error, got: {tools_a:?}"
+    );
+    assert!(
+        !spec_ran_a.load(Ordering::SeqCst),
+        "rejected twin dispatch must not run the specialist at all"
+    );
+    assert_eq!(out_a.content, "HUB_STEP_DONE");
+    // 拒绝必须留痕（delegation_dedupe_rejected 账本事件）。
+    let since = (Utc::now() - chrono::Duration::hours(24)).to_rfc3339();
+    let rejected = runtime_a
+        .archive()
+        .list_events_by_kind_prefix("delegation_dedupe_rejected", &since, 10)
+        .unwrap();
+    assert!(
+        rejected
+            .iter()
+            .any(|r| r.payload.get("task_id").and_then(Value::as_str) == Some("task-dedupe-93")),
+        "rejection must be recorded in run_events for audit, got: {rejected:?}"
+    );
+
+    // ---- 路径②：同卡委派已 completed（fork_callback_delivered 闭环）→ 允许重派 ----
+    let tmp_b = tempdir().unwrap();
+    let results_b = Arc::new(Mutex::new(Vec::<String>::new()));
+    let spec_ran_b = Arc::new(AtomicBool::new(false));
+    let (runtime_b, _ws_b) = build_custom_runtime_for_test(
+        &tmp_b,
+        Arc::new(DedupeGateLlm {
+            tool_results: results_b.clone(),
+            spec_ran: spec_ran_b.clone(),
+        }),
+        CompactPolicy::default(),
+    );
+    spawn_spec_93(&runtime_b);
+    runtime_b
+        .archive()
+        .record_event(
+            HUB_AGENT_ID,
+            MAIN_SESSION_ID,
+            "hub_delegated",
+            &json!({
+                "task_id": "task-dedupe-93",
+                "target_agent_id": "spec-93",
+                "session_mode": "isolated",
+                "background": true,
+                "task": "previous round completed"
+            }),
+        )
+        .unwrap();
+    runtime_b
+        .archive()
+        .record_event(
+            HUB_AGENT_ID,
+            MAIN_SESSION_ID,
+            "fork_callback_delivered",
+            &json!({ "fork_session_ids": ["task-dedupe-93"], "triggered_turn": true }),
+        )
+        .unwrap();
+    runtime_b
+        .run_turn(
+            TurnRequest {
+                agent_id: HUB_AGENT_ID.into(),
+                session_id: MAIN_SESSION_ID.into(),
+                message: "委派同卡任务（已完成）".into(),
+                images: vec![],
+                model_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let tools_b = results_b.lock().unwrap().clone();
+    assert!(
+        tools_b
+            .iter()
+            .any(|t| t.contains("spec-93 deliverable ok")),
+        "completed delegation must allow re-dispatch and return the deliverable, got: {tools_b:?}"
+    );
+    assert!(
+        spec_ran_b.load(Ordering::SeqCst),
+        "allowed re-dispatch must actually run the specialist"
+    );
+}

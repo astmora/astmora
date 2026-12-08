@@ -754,3 +754,82 @@ impl Runtime {
         }))
     }
 }
+
+#[cfg(test)]
+mod dedupe_gate_tests {
+    use super::*;
+    use crate::domain::RunEventRow;
+
+    fn row(kind: &str, payload: Value, minutes_ago: i64) -> RunEventRow {
+        RunEventRow {
+            id: 0,
+            agent_id: "intelligence-hub".into(),
+            session_id: "main".into(),
+            kind: kind.into(),
+            payload,
+            created_at: Utc::now() - chrono::Duration::minutes(minutes_ago),
+        }
+    }
+
+    #[test]
+    fn active_delegation_conflict_detected_for_same_task_id() {
+        let events = vec![row(
+            "hub_delegated",
+            json!({
+                "task_id": "task-93",
+                "target_agent_id": "proj-astmora",
+                "session_mode": "isolated",
+                "background": true,
+                "task": "same card same defect"
+            }),
+            30,
+        )];
+        let conflict = find_active_delegation_conflict("task-93", &events)
+            .expect("in-flight delegation for the same task_id must conflict");
+        assert_eq!(conflict.task_id, "task-93");
+        assert_eq!(conflict.target_agent_id, "proj-astmora");
+        assert!(
+            find_active_delegation_conflict("task-other", &events).is_none(),
+            "different task_id must never conflict"
+        );
+    }
+
+    #[test]
+    fn completed_delegation_allows_re_dispatch() {
+        // 最新在前：fork 回调闭环（较新）覆盖发起记录（较旧）→ 允许重派。
+        let events = vec![
+            row(
+                "fork_callback_delivered",
+                json!({ "fork_session_ids": ["task-93"] }),
+                5,
+            ),
+            row(
+                "hub_delegated",
+                json!({ "task_id": "task-93", "target_agent_id": "proj-astmora" }),
+                30,
+            ),
+        ];
+        assert!(find_active_delegation_conflict("task-93", &events).is_none());
+
+        // collab_reply 闭环口径。
+        let events = vec![
+            row("collab_reply", json!({ "task_id": "task-93" }), 4),
+            row("hub_delegated", json!({ "task_id": "task-93" }), 30),
+        ];
+        assert!(find_active_delegation_conflict("task-93", &events).is_none());
+
+        // #87① 重启恢复器已接管（aborted_on_restart 标记）→ 视为已闭环，允许显式重派。
+        let events = vec![
+            row("delegation_aborted_on_restart", json!({ "task_id": "task-93" }), 3),
+            row("hub_delegated", json!({ "task_id": "task-93" }), 30),
+        ];
+        assert!(find_active_delegation_conflict("task-93", &events).is_none());
+    }
+
+    #[test]
+    fn empty_task_id_never_conflicts() {
+        let events = vec![row("hub_delegated", json!({ "task_id": "" }), 10)];
+        assert!(find_active_delegation_conflict("", &events).is_none());
+        assert!(find_active_delegation_conflict("   ", &events).is_none());
+    }
+}
