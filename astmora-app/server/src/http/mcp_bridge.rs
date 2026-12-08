@@ -17,10 +17,14 @@ pub struct McpBridgeQuery {
     session: Option<String>,
     #[serde(default)]
     hands: Option<String>,
+    #[serde(default)]
+    ro: Option<String>,
+    #[serde(default)]
+    read_only: Option<String>,
 }
 
 /// Thin Axum adapter over `astmora_core::runtime::Runtime::handle_mcp_bridge_request_with_context`
-/// (`POST /api/mcp/{agent_id}?session=...&hands=...`), keeping all MCP JSON-RPC protocol logic inside `astmora-core`.
+/// (`POST /api/mcp/{agent_id}?session=...&hands=...&ro=1`), keeping all MCP JSON-RPC protocol logic inside `astmora-core`.
 pub async fn handle_mcp_bridge(
     State(state): State<AppState>,
     Path(agent_id): Path<String>,
@@ -31,10 +35,23 @@ pub async fn handle_mcp_bridge(
     let provided = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
+        .and_then(|v| {
+            v.strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))
+        })
         .map(str::trim);
 
-    let ctx = McpBridgeContext::from_query(query.session.as_deref(), query.hands.as_deref());
+    let read_only = query
+        .ro
+        .as_deref()
+        .or(query.read_only.as_deref())
+        .map(|v| v.trim().to_ascii_lowercase())
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"));
+    let ctx = McpBridgeContext::from_query_full(
+        query.session.as_deref(),
+        query.hands.as_deref(),
+        read_only,
+    );
 
     match state
         .runtime

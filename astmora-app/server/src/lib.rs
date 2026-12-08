@@ -1,25 +1,34 @@
 pub use astmora_core::{capability, domain, llm, memory, runtime};
 
+pub mod agent_mention_relay;
 pub mod apps;
 pub mod browser;
 pub mod bus;
-pub mod triad;
+pub mod channels;
+pub mod compute_share;
 pub mod config;
 pub mod daemon;
 pub mod devices;
 pub mod files_ext;
+pub mod group_logic;
+pub mod group_store;
 pub mod groups;
 pub mod http;
+pub mod hub_control;
 pub mod issues;
 pub mod lan_discovery;
 pub mod launcher;
 pub mod library;
+pub mod live_activity;
+pub mod local_groups;
 pub mod mesh;
 pub mod moralink;
 pub mod openilink;
 pub mod plugins;
 pub mod projects;
+pub mod triad;
 pub mod updater;
 pub mod web_access;
+pub mod wecom;
 
 pub use launcher::{run_server, ServerOptions};

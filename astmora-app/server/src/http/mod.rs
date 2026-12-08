@@ -1,7 +1,7 @@
 pub mod board;
 pub mod browser;
 pub mod bus;
-pub mod triad;
+pub mod channels;
 pub mod config;
 pub mod credentials;
 pub mod daemon;
@@ -16,10 +16,14 @@ pub mod mcp_bridge;
 pub mod mesh;
 pub mod moralink;
 pub mod openilink;
+pub mod password_manager;
 pub mod plugins;
+pub mod runtime_overview;
 pub mod security;
 pub mod system_updates;
+pub mod triad;
 pub mod web_access;
+pub mod wecom;
 pub mod ws;
 
 use std::{collections::BTreeMap, convert::Infallible, path::PathBuf};
@@ -46,6 +50,7 @@ use crate::{
     browser::BrowserManager,
     bus::AttentionBus,
     capability::list_mcp_servers,
+    channels::ChannelManager,
     config::ConfigStore,
     daemon::DaemonManager,
     devices::DeviceHub,
@@ -54,16 +59,17 @@ use crate::{
         DomainError, HubTaskKind, HubTaskStatus, ScheduleDelay, ScheduleTarget, SessionEngine,
         TriggerMode, MAIN_SESSION_ID,
     },
-    issues::WorkIssueStore,
+    groups::GroupManager,
     library::LibraryEngine,
     llm::{ImageAttachment, LlmError, LlmHub},
-    groups::GroupManager,
     memory::{MemoryKind, MemoryScope, MemoryTier, MemoryWriteOptions},
     mesh::{default_home_for_tests, MeshManager},
     moralink::MoraLinkBridge,
     plugins::PluginRegistry,
+    projects::ProjectStore,
     runtime::{Runtime, RuntimeEvent, TurnRequest},
     web_access::ServerWebAccess,
+    wecom::WeComBridge,
 };
 
 #[derive(Clone)]
@@ -73,7 +79,7 @@ pub struct AppState {
     pub workspace_root: PathBuf,
     pub bus: AttentionBus,
     pub devices: DeviceHub,
-    pub issues: WorkIssueStore,
+    pub projects: ProjectStore,
     pub config: ConfigStore,
 }
 
@@ -160,17 +166,8 @@ pub fn router_with_daemon_and_web_access(
     web_access: ServerWebAccess,
     daemon: DaemonManager,
 ) -> Router {
-    let moralink = MoraLinkBridge::new(
-        state.runtime.credentials().clone(),
-        state.config.clone(),
-    );
-    router_with_all_extensions_and_daemon(
-        state,
-        browser_mgr,
-        moralink,
-        web_access,
-        daemon,
-    )
+    let moralink = MoraLinkBridge::new(state.runtime.credentials().clone(), state.config.clone());
+    router_with_all_extensions_and_daemon(state, browser_mgr, moralink, web_access, daemon)
 }
 
 pub fn router_with_extensions(
@@ -185,13 +182,7 @@ pub fn router_with_extensions(
         8000,
         "127.0.0.1:8000".to_owned(),
     );
-    router_with_all_extensions_and_daemon(
-        state,
-        browser_mgr,
-        moralink,
-        web_access,
-        daemon,
-    )
+    router_with_all_extensions_and_daemon(state, browser_mgr, moralink, web_access, daemon)
 }
 
 pub fn router_with_all_extensions(
@@ -206,13 +197,7 @@ pub fn router_with_all_extensions(
         8000,
         "127.0.0.1:8000".to_owned(),
     );
-    router_with_all_extensions_and_daemon(
-        state,
-        browser_mgr,
-        moralink,
-        web_access,
-        daemon,
-    )
+    router_with_all_extensions_and_daemon(state, browser_mgr, moralink, web_access, daemon)
 }
 
 pub fn router_with_all_extensions_and_web_access(
@@ -227,13 +212,7 @@ pub fn router_with_all_extensions_and_web_access(
         8000,
         "127.0.0.1:8000".to_owned(),
     );
-    router_with_all_extensions_and_daemon(
-        state,
-        browser_mgr,
-        moralink,
-        web_access,
-        daemon,
-    )
+    router_with_all_extensions_and_daemon(state, browser_mgr, moralink, web_access, daemon)
 }
 
 pub fn router_with_all_extensions_and_daemon(
@@ -284,13 +263,66 @@ pub fn router_with_all_extensions_daemon_mesh_and_groups(
     mesh: MeshManager,
     groups: GroupManager,
 ) -> Router {
+    let wecom = WeComBridge::new(
+        state.runtime.clone(),
+        state.config.clone(),
+        state.runtime.credentials().clone(),
+    );
+    router_with_all_extensions_daemon_mesh_groups_and_wecom(
+        state,
+        browser_mgr,
+        moralink,
+        web_access,
+        daemon,
+        mesh,
+        groups,
+        wecom,
+    )
+}
+
+pub fn router_with_all_extensions_daemon_mesh_groups_and_wecom(
+    state: AppState,
+    browser_mgr: BrowserManager,
+    moralink: MoraLinkBridge,
+    web_access: ServerWebAccess,
+    daemon: DaemonManager,
+    mesh: MeshManager,
+    groups: GroupManager,
+    wecom: WeComBridge,
+) -> Router {
+    let data_dir = state.runtime.agents().paths().data_dir().to_path_buf();
+    let channels = ChannelManager::new(data_dir, state.runtime.clone(), state.bus.clone())
+        .expect("initialize unified channel manager");
+    router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
+        state,
+        browser_mgr,
+        moralink,
+        web_access,
+        daemon,
+        mesh,
+        groups,
+        wecom,
+        channels,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
+    state: AppState,
+    browser_mgr: BrowserManager,
+    moralink: MoraLinkBridge,
+    web_access: ServerWebAccess,
+    daemon: DaemonManager,
+    mesh: MeshManager,
+    groups: GroupManager,
+    wecom: WeComBridge,
+    channels: ChannelManager,
+) -> Router {
     let replay_hub = ws::RunReplayHub::new(state.runtime.clone());
     state.runtime.set_capability_plugin_enabled(false);
-    state.devices.attach_to_runtime_with_bridges(
-        &state.runtime,
-        moralink.clone(),
-        mesh.clone(),
-    );
+    state
+        .devices
+        .attach_to_runtime_with_bridges(&state.runtime, moralink.clone(), mesh.clone());
     let library_data_dir = state.runtime.memory().paths().data_dir().to_path_buf();
     let mut library_engine = LibraryEngine::open_with_llm(
         library_data_dir.clone(),
@@ -311,10 +343,15 @@ pub fn router_with_all_extensions_daemon_mesh_and_groups(
         state.llm.api().store().cloned(),
     );
     state.runtime.register_hook(session_sync.runtime_hook());
-    state.runtime.register_hook(library_engine.experience_hook());
+    state
+        .runtime
+        .register_hook(library_engine.experience_hook());
     state
         .runtime
         .register_tool_provider(library_engine.experience_tool_provider());
+    groups
+        .attach_local_db(state.projects.shared_db())
+        .expect("initialize local group store");
     groups.attach_runtime(state.runtime.clone());
     state.runtime.register_hook(groups.runtime_hook());
     state.runtime.register_tool_provider(groups.tool_provider());
@@ -336,31 +373,41 @@ pub fn router_with_all_extensions_daemon_mesh_and_groups(
         );
     });
     let library_state = library_engine.state().clone();
-    let project_engine = crate::projects::ProjectEngine::open(
+    let project_engine = crate::projects::ProjectEngine::open_with_store(
         library_data_dir.clone(),
         state.workspace_root.clone(),
-        state.issues.clone(),
+        state.projects.clone(),
     )
     .expect("initialize project workbench store")
     .with_runtime(state.runtime.clone())
     .with_experiences(library_state.experiences.clone())
-    .with_library_store(library_state.store.clone());
+    .with_library_store(library_state.store.clone())
+    .with_groups(groups.clone());
     state
         .runtime
         .register_tool_provider(project_engine.tool_provider());
     let triad_service = crate::triad::TriadService::open(
-        state.issues.shared_db(),
+        state.projects.shared_db(),
         state.runtime.clone(),
         library_state.experiences.clone(),
-        state.issues.clone(),
+        state.projects.clone(),
         state.workspace_root.clone(),
         daemon.device_branch_slug(),
     )
     .expect("initialize triad self-optimization service");
+    // Task #5: non-timeout dropped-run escalation notices (L2) need the bus.
+    triad_service.attach_bus(state.bus.clone());
     state.runtime.register_hook(triad_service.runtime_hook());
     state
         .runtime
         .register_tool_provider(triad_service.tool_provider());
+    let issue_autonomy = crate::issues::autonomy::IssueAutonomyCoordinator::new(
+        state.runtime.clone(),
+        state.projects.clone(),
+        state.workspace_root.clone(),
+    );
+    project_engine.attach_autonomy(issue_autonomy.clone());
+    state.runtime.register_hook(issue_autonomy.runtime_hook());
     let apps_engine = crate::apps::AppsEngine::open(library_data_dir.clone())
         .expect("initialize apps launchpad store");
     let file_workbench = crate::files_ext::FileWorkbench::open(
@@ -378,10 +425,35 @@ pub fn router_with_all_extensions_daemon_mesh_and_groups(
         state.config.clone(),
         state.runtime.clone(),
         moralink.clone(),
+        wecom.clone(),
     );
+    let hub_control = crate::hub_control::HubControlService::new(
+        state.projects.shared_db(),
+        state.runtime.clone(),
+        state.bus.clone(),
+        state.config.clone(),
+        plugin_registry.clone(),
+        project_engine.clone(),
+        issue_autonomy.clone(),
+        state.devices.clone(),
+        triad_service.clone(),
+    )
+    .expect("initialize intelligence-hub control service");
+    hub_control.spawn_background_hooks();
+    issue_autonomy.spawn_startup_recovery_with_flag(hub_control.autonomy_policy().enabled);
+    let hub_for_triad = hub_control.clone();
+    triad_service.attach_decision_recorder(std::sync::Arc::new(
+        move |aid, rid, status, summary| {
+            hub_for_triad.record_evolution_digest(aid, rid, status, summary);
+        },
+    ));
     Router::new()
         .route("/health", get(health))
-        // Shared Chromium CDP Built-in Workbench Browser + Local/LAN Preview Serving
+        // Friendly root pointer on the API port: browsers landing on the API listener
+        // get a JSON hint instead of a bare 404 (Web UI lives on the Web Access listener).
+        .route("/", get(api_root_hint))
+        // Agent-isolated Chromium CDP Built-in Workbench Browser + Local/LAN Preview Serving
+        .route("/api/browser/profiles", get(browser::list_browser_profiles))
         .route("/api/browser/state", get(browser::get_browser_state))
         .route("/api/browser/open", post(browser::open_browser_url))
         .route(
@@ -391,7 +463,10 @@ pub fn router_with_all_extensions_daemon_mesh_and_groups(
         .route("/api/browser/tabs/{id}", delete(browser::close_browser_tab))
         .route("/api/browser/navigate", post(browser::navigate_browser))
         .route("/api/browser/resize", post(browser::resize_browser))
-        .route("/api/browser/inspect", post(browser::inspect_browser_element))
+        .route(
+            "/api/browser/inspect",
+            post(browser::inspect_browser_element),
+        )
         .route("/api/browser/logs", get(browser::get_browser_logs))
         .route("/api/browser/control", post(browser::set_browser_control))
         .route("/api/browser/backend", post(browser::set_browser_backend))
@@ -400,6 +475,27 @@ pub fn router_with_all_extensions_daemon_mesh_and_groups(
         .route(
             "/api/browser/native-bridge",
             get(browser::browser_native_bridge_ws),
+        )
+        // Built-in Zero-Leak Password Manager for Managed Chromium CDP
+        .route(
+            "/api/browser/passwords/matches",
+            get(password_manager::get_browser_password_matches),
+        )
+        .route(
+            "/api/browser/passwords/detect-form",
+            post(password_manager::detect_browser_login_form),
+        )
+        .route(
+            "/api/browser/passwords/fill",
+            post(password_manager::fill_browser_password),
+        )
+        .route(
+            "/api/browser/passwords/save-current",
+            post(password_manager::save_browser_current_password),
+        )
+        .route(
+            "/api/browser/passwords/fill-generated",
+            post(password_manager::fill_generated_browser_password),
         )
         .route("/api/preview/fs/{*path}", get(browser::serve_preview_fs))
         .route(
@@ -415,6 +511,20 @@ pub fn router_with_all_extensions_daemon_mesh_and_groups(
             any(browser::proxy_localhost_path),
         )
         .route("/api/runtime/status", get(runtime_status))
+        .route(
+            "/api/runtime/overview",
+            get(runtime_overview::get_runtime_overview),
+        )
+        .route(
+            "/api/runtime/session-traces",
+            get(runtime_overview::get_session_traces),
+        )
+        .route("/api/runtime/autonomy", get(issues::get_autonomy_status))
+        .route("/api/runtime/autonomy/pulse", post(issues::pulse_autonomy))
+        .route(
+            "/api/runtime/tasks/{task_id}",
+            get(runtime_overview::get_task_runtime),
+        )
         .route("/api/runtime/drain", post(set_runtime_drain))
         // Security Policy, OS Sandbox Status & Interactive Tool Approvals
         .route(
@@ -451,7 +561,10 @@ pub fn router_with_all_extensions_daemon_mesh_and_groups(
         .route("/api/pair/create", post(daemon::create_pairing_ticket))
         .route("/api/pair/exchange", post(daemon::exchange_pairing_code))
         .route("/api/pair/devices", get(daemon::list_paired_devices))
-        .route("/api/pair/devices/{id}", delete(daemon::revoke_paired_device))
+        .route(
+            "/api/pair/devices/{id}",
+            delete(daemon::revoke_paired_device),
+        )
         // Astmora Mesh (TUN-less QUIC P2P + Hub Directory & Relay)
         .route("/api/mesh/status", get(mesh::get_mesh_status))
         .route("/api/mesh/hub/connect", post(mesh::hub_connect))
@@ -463,9 +576,15 @@ pub fn router_with_all_extensions_daemon_mesh_and_groups(
         .route("/api/mesh/pair/create", post(mesh::create_mesh_pair_invite))
         .route("/api/mesh/pair/redeem", post(mesh::redeem_mesh_pair_invite))
         .route("/api/mesh/grants", get(mesh::list_mesh_grants))
-        .route("/api/mesh/grants/{grant_id}", delete(mesh::revoke_mesh_grant))
+        .route(
+            "/api/mesh/grants/{grant_id}",
+            delete(mesh::revoke_mesh_grant),
+        )
         .route("/api/mesh/tunnels/open", post(mesh::open_mesh_tunnel))
-        .route("/api/mesh/tunnels/{node_id}", delete(mesh::close_mesh_tunnel))
+        .route(
+            "/api/mesh/tunnels/{node_id}",
+            delete(mesh::close_mesh_tunnel),
+        )
         // Authenticated Mesh-Peer-Only Remote Execution RPCs (Hands + Remote ACP)
         .route("/api/mesh/rpc/info", get(mesh::rpc_info))
         .route("/api/mesh/rpc/tool", post(mesh::rpc_exec_tool))
@@ -476,8 +595,50 @@ pub fn router_with_all_extensions_daemon_mesh_and_groups(
         )
         .route("/api/mesh/rpc/acp/close", post(mesh::rpc_close_acp_window))
         .route("/api/mesh/rpc/acp/turn/ws", get(mesh::rpc_acp_turn_ws))
+        .route(
+            "/api/mesh/rpc/compute-share/catalog",
+            get(crate::compute_share::rpc_catalog),
+        )
+        .route(
+            "/api/mesh/rpc/compute-share/claim",
+            post(crate::compute_share::rpc_claim),
+        )
+        .route(
+            "/api/mesh/rpc/compute-share/forward/{provider_id}/{*rest}",
+            post(crate::compute_share::rpc_forward),
+        )
+        .route(
+            "/api/compute-share",
+            get(crate::compute_share::get_share)
+                .put(crate::compute_share::put_share)
+                .delete(crate::compute_share::delete_share),
+        )
+        .route(
+            "/api/compute-share/records",
+            post(crate::compute_share::create_record),
+        )
+        .route(
+            "/api/compute-share/records/{id}",
+            patch(crate::compute_share::update_record)
+                .delete(crate::compute_share::delete_record),
+        )
+        .route(
+            "/api/compute-share/records/{id}/rotate-key",
+            post(crate::compute_share::rotate_record_key),
+        )
+        .route(
+            "/api/compute-share/key",
+            post(crate::compute_share::create_key),
+        )
+        .route(
+            "/api/compute-share/proxy/{node_id}/{provider_id}/{*rest}",
+            post(crate::compute_share::proxy_forward),
+        )
         // End-to-End Encrypted Group Chat & Collaboration Groups (local + same-owner/paired multi-device)
-        .route("/api/groups", get(groups::list_groups).post(groups::create_group))
+        .route(
+            "/api/groups",
+            get(groups::list_groups).post(groups::create_group),
+        )
         .route("/api/groups/join-invite", post(groups::join_invite))
         .route(
             "/api/groups/{id}",
@@ -502,8 +663,17 @@ pub fn router_with_all_extensions_daemon_mesh_and_groups(
         )
         .route(
             "/api/groups/{id}/agents/{node_id}/{agent_id}",
-            delete(groups::remove_agent),
+            patch(groups::update_agent).delete(groups::remove_agent),
         )
+        .route(
+            "/api/groups/{id}/agent-settings",
+            get(groups::list_group_agent_settings),
+        )
+        .route(
+            "/api/groups/{id}/agents/{agent_id}/settings",
+            get(groups::get_agent_settings).put(groups::put_agent_settings),
+        )
+        .route("/api/groups/{id}/search", get(groups::search_messages))
         .route(
             "/api/groups/{id}/agents/{agent_id}/stop",
             post(groups::stop_agent),
@@ -530,9 +700,18 @@ pub fn router_with_all_extensions_daemon_mesh_and_groups(
             "/api/groups/{id}/tasks",
             get(groups::list_tasks).post(groups::create_task),
         )
-        .route("/api/groups/{id}/tasks/{task_id}/claim", post(groups::claim_task))
-        .route("/api/groups/{id}/tasks/{task_id}/submit", post(groups::submit_task))
-        .route("/api/groups/{id}/tasks/{task_id}/review", post(groups::review_task))
+        .route(
+            "/api/groups/{id}/tasks/{task_id}/claim",
+            post(groups::claim_task),
+        )
+        .route(
+            "/api/groups/{id}/tasks/{task_id}/submit",
+            post(groups::submit_task),
+        )
+        .route(
+            "/api/groups/{id}/tasks/{task_id}/review",
+            post(groups::review_task),
+        )
         .route(
             "/api/groups/{id}/policy",
             get(groups::get_policy).put(groups::put_policy),
@@ -543,7 +722,10 @@ pub fn router_with_all_extensions_daemon_mesh_and_groups(
                 .post(groups::upload_file)
                 .layer(DefaultBodyLimit::max(104 * 1024 * 1024)),
         )
-        .route("/api/groups/{id}/files/{file_id}", delete(groups::delete_file))
+        .route(
+            "/api/groups/{id}/files/{file_id}",
+            delete(groups::delete_file),
+        )
         .route(
             "/api/groups/{id}/files/{file_id}/content",
             get(groups::get_file_content),
@@ -557,7 +739,10 @@ pub fn router_with_all_extensions_daemon_mesh_and_groups(
             "/api/credentials",
             get(credentials::list_credentials).post(credentials::create_credential),
         )
-        .route("/api/credentials/audit", get(credentials::list_all_audit_logs))
+        .route(
+            "/api/credentials/audit",
+            get(credentials::list_all_audit_logs),
+        )
         .route(
             "/api/credentials/requests",
             get(credentials::list_credential_requests),
@@ -588,6 +773,14 @@ pub fn router_with_all_extensions_daemon_mesh_and_groups(
             "/api/credentials/{id}/audit",
             get(credentials::list_credential_audit_logs),
         )
+        .route(
+            "/api/credentials/{id}/totp",
+            get(password_manager::get_credential_totp),
+        )
+        .route(
+            "/api/credentials/import-csv",
+            post(password_manager::import_credentials_csv),
+        )
         .route("/api/security/approvals", get(security::list_approvals))
         .route(
             "/api/security/approvals/{id}/resolve",
@@ -611,6 +804,25 @@ pub fn router_with_all_extensions_daemon_mesh_and_groups(
         .route(
             "/api/service-notices/{id}",
             delete(bus::delete_service_notice),
+        )
+        // Intelligence Hub balanced gatekeeper policy & decision ledger
+        .route(
+            "/api/hub/gatekeeper",
+            get(crate::hub_control::http::get_gatekeeper)
+                .put(crate::hub_control::http::update_gatekeeper),
+        )
+        .route(
+            "/api/hub/autonomy",
+            get(crate::hub_control::http::get_hub_autonomy)
+                .put(crate::hub_control::http::update_hub_autonomy),
+        )
+        .route(
+            "/api/hub/autonomy/pulse",
+            post(crate::hub_control::http::pulse_hub_autonomy),
+        )
+        .route(
+            "/api/hub/decisions",
+            get(crate::hub_control::http::list_decisions),
         )
         // Unified Plugin Control Plane & Marketplace (APP/1.0)
         .route("/api/plugins", get(plugins::list_plugins))
@@ -642,12 +854,12 @@ pub fn router_with_all_extensions_daemon_mesh_and_groups(
             post(plugins::install_market_plugin),
         )
         .route(
-            "/api/plugins/market/install/sop",
-            post(plugins::install_market_sop),
-        )
-        .route(
             "/api/plugins/market/install/blueprint",
             post(plugins::install_market_blueprint),
+        )
+        .route(
+            "/api/plugins/market/uninstall/plugin",
+            post(plugins::uninstall_market_plugin),
         )
         .route(
             "/api/plugins/{id}",
@@ -665,7 +877,14 @@ pub fn router_with_all_extensions_daemon_mesh_and_groups(
             put(moralink::update_config).post(moralink::update_config),
         )
         .route("/api/moralink/assets", get(moralink::list_assets))
-        .route("/api/moralink/assets/{id}/invoke", post(moralink::invoke_asset))
+        .route(
+            "/api/moralink/assets/{id}/invoke",
+            post(moralink::invoke_asset),
+        )
+        .route(
+            "/api/moralink/assets/{id}/screen/stream",
+            get(moralink::screen_stream_ws),
+        )
         // WeChat OpeniLink configurable binding table (open_id <-> agent_id <-> device)
         .route(
             "/api/openilink/bindings",
@@ -675,9 +894,75 @@ pub fn router_with_all_extensions_daemon_mesh_and_groups(
             "/api/openilink/bindings/{open_id}",
             get(openilink::get_binding).delete(openilink::delete_binding),
         )
+        // WeCom (企业微信) AI Bot long-connection channel & routing table
+        .route("/api/wecom/status", get(wecom::get_status))
+        .route(
+            "/api/wecom/config",
+            put(wecom::update_config).post(wecom::update_config),
+        )
+        .route("/api/wecom/reconnect", post(wecom::reconnect))
+        .route("/api/wecom/send", post(wecom::send_message))
+        .route(
+            "/api/wecom/bindings",
+            get(wecom::list_bindings).post(wecom::upsert_binding),
+        )
+        .route(
+            "/api/wecom/bindings/{chat_key}",
+            get(wecom::get_binding).delete(wecom::delete_binding),
+        )
+        // Unified multi-channel gateway (WeChat OpeniLink, WeCom callback, Feishu, Telegram, Webhook)
+        .route(
+            "/api/channels",
+            get(channels::list_channels).post(channels::create_channel),
+        )
+        .route(
+            "/api/channels/bindings",
+            get(channels::list_bindings).post(channels::upsert_binding),
+        )
+        .route(
+            "/api/channels/bindings/{id}",
+            delete(channels::delete_binding),
+        )
+        .route(
+            "/api/channels/wecom/{id}/webhook",
+            get(channels::wecom_webhook_get).post(channels::wecom_webhook_post),
+        )
+        .route(
+            "/api/channels/feishu/{id}/webhook",
+            post(channels::feishu_webhook_post),
+        )
+        .route(
+            "/api/channels/webhook/{id}/inbound",
+            post(channels::generic_webhook_inbound),
+        )
+        .route(
+            "/api/channels/{id}",
+            get(channels::get_channel)
+                .put(channels::update_channel)
+                .delete(channels::delete_channel),
+        )
+        .route("/api/channels/{id}/toggle", post(channels::toggle_channel))
+        .route(
+            "/api/channels/{id}/restart",
+            post(channels::restart_channel),
+        )
+        .route("/api/channels/{id}/test", post(channels::test_channel))
+        .route(
+            "/api/channels/{id}/wechat/qr",
+            get(channels::get_wechat_qr).post(channels::start_wechat_qr),
+        )
+        .route(
+            "/api/channels/{id}/wechat/logout",
+            post(channels::logout_wechat),
+        )
         // Unified Device & Work Client Registry (native /ws clients + enabled MoraLink plugin devices)
         .route("/api/devices", get(devices::list_devices))
-        .route("/api/devices/{id}/lock", get(device_locks::get_device_lock).post(device_locks::acquire_device_lock).delete(device_locks::release_device_lock))
+        .route(
+            "/api/devices/{id}/lock",
+            get(device_locks::get_device_lock)
+                .post(device_locks::acquire_device_lock)
+                .delete(device_locks::release_device_lock),
+        )
         .route("/api/devices/{id}/status", get(devices::get_device_status))
         .route(
             "/api/devices/{id}",
@@ -734,23 +1019,15 @@ pub fn router_with_all_extensions_daemon_mesh_and_groups(
         .route("/install/astmora", get(install::cli_linux_download))
         .route("/install/astmora.sha256", get(install::cli_linux_sha256))
         .route("/install/astmora.exe", get(install::cli_windows_download))
-        .route("/install/astmora.exe.sha256", get(install::cli_windows_sha256))
+        .route(
+            "/install/astmora.exe.sha256",
+            get(install::cli_windows_sha256),
+        )
         .route(
             "/install/astmora.apk.json",
             get(install::android_update_manifest),
         )
         .route("/install/astmora.apk", get(install::android_apk_download))
-        // Native SQLite Work Issues board (shared by Web & Android)
-        .route(
-            "/api/work-issues",
-            get(issues::list_issues).post(issues::create_issue),
-        )
-        .route(
-            "/api/work-issues/{id}",
-            get(issues::get_issue)
-                .patch(issues::patch_issue)
-                .post(issues::relate_issue),
-        )
         // LLM API & ACP routes (mounted from http::llm)
         .route("/api/llm/catalog", get(llm::catalog))
         .route(
@@ -766,6 +1043,15 @@ pub fn router_with_all_extensions_daemon_mesh_and_groups(
             get(llm::list_models).post(llm::upsert_model),
         )
         .route("/api/llm/models/{id}", delete(llm::delete_model))
+        // Task #81: model capability groups (same-group-first failover management)
+        .route(
+            "/api/llm/model-groups",
+            get(llm::list_model_groups).post(llm::upsert_model_group),
+        )
+        .route(
+            "/api/llm/model-groups/{id}",
+            delete(llm::delete_model_group),
+        )
         .route("/api/llm/complete", post(llm::complete))
         .route("/api/llm/acp/agents", get(llm::list_acp_agents))
         .route(
@@ -787,12 +1073,16 @@ pub fn router_with_all_extensions_daemon_mesh_and_groups(
             "/api/agent/{id}/reasoning-effort",
             post(update_agent_reasoning_effort),
         )
-        .route("/api/agent/{id}/empowerment", post(update_agent_empowerment))
+        .route(
+            "/api/agent/{id}/empowerment",
+            post(update_agent_empowerment),
+        )
         .route("/api/agent/{id}/trigger", put(update_agent_trigger))
         .route("/api/agent/{id}/schedules", get(list_agent_schedules))
         .route("/api/agent/{id}/chat", post(agent_chat_sse))
         .route("/api/agent/{id}/steer", post(steer_agent))
         .route("/api/agent/{id}/stop", post(stop_agent))
+        .route("/api/triad/overview", get(triad::get_global_triad_overview))
         .route("/api/agent/{id}/review", get(triad::get_triad_overview))
         .route(
             "/api/agent/{id}/review/trigger",
@@ -828,6 +1118,10 @@ pub fn router_with_all_extensions_daemon_mesh_and_groups(
         .route(
             "/api/agent/{id}/sessions/{session_id}/engine",
             put(update_session_engine),
+        )
+        .route(
+            "/api/agent/{id}/sessions/{session_id}/retire",
+            post(retire_session),
         )
         .route(
             "/api/agent/{id}/sessions/{session_id}/target",
@@ -880,7 +1174,10 @@ pub fn router_with_all_extensions_daemon_mesh_and_groups(
         .route("/api/files/fetch-url", post(files::fetch_url_to_workspace))
         .route("/api/files/download", get(files::download_file))
         .route("/api/files/content", get(files::download_file))
-        .route("/api/files/trash", get(files::list_trash).post(files::trash_file))
+        .route(
+            "/api/files/trash",
+            get(files::list_trash).post(files::trash_file),
+        )
         .route("/api/files/trash/restore", post(files::restore_trash))
         .route("/api/files/trash/delete", post(files::delete_trash_item))
         .route("/api/files/trash/empty", post(files::empty_trash))
@@ -911,13 +1208,18 @@ pub fn router_with_all_extensions_daemon_mesh_and_groups(
         )
         .route("/api/files/hex", get(files::hex_preview_file))
         .route("/api/files/archive/list", get(files::list_archive_file))
-        .route("/api/files/archive/read", get(files::read_archive_entry_file))
-        .route("/api/files/archive/extract", post(files::extract_archive_file))
+        .route(
+            "/api/files/archive/read",
+            get(files::read_archive_entry_file),
+        )
+        .route(
+            "/api/files/archive/extract",
+            post(files::extract_archive_file),
+        )
         .route("/api/files/office/preview", get(files::office_preview_file))
         .route(
             "/api/files/shares",
-            get(crate::files_ext::shares::list_shares)
-                .post(crate::files_ext::shares::create_share),
+            get(crate::files_ext::shares::list_shares).post(crate::files_ext::shares::create_share),
         )
         .route(
             "/api/files/shares/{token}",
@@ -929,7 +1231,10 @@ pub fn router_with_all_extensions_daemon_mesh_and_groups(
                 .put(crate::files_ext::webdav::update_webdav_config),
         )
         // Public controllable share links & upload dropboxes
-        .route("/s/{token}", get(crate::files_ext::shares::public_share_page))
+        .route(
+            "/s/{token}",
+            get(crate::files_ext::shares::public_share_page),
+        )
         .route(
             "/api/public/shares/{token}/meta",
             get(crate::files_ext::shares::public_share_meta),
@@ -995,18 +1300,11 @@ pub fn router_with_all_extensions_daemon_mesh_and_groups(
             "/api/board/dags/{dag_id}/nodes/{node_id}/complete",
             post(board::complete_dag_node),
         )
-        // Local Capabilities (SOP Packs, Blueprints & MCP)
+        // Local Capabilities (Blueprints & MCP)
         .route(
-            "/api/capabilities/packs",
-            get(list_capability_packs).post(create_capability_pack),
+            "/api/capabilities/blueprints",
+            get(list_capability_blueprints),
         )
-        .route(
-            "/api/capabilities/packs/{id}",
-            get(get_capability_pack)
-                .put(update_capability_pack)
-                .delete(delete_capability_pack),
-        )
-        .route("/api/capabilities/blueprints", get(list_capability_blueprints))
         .route(
             "/api/capabilities/blueprints/{id}",
             get(get_capability_blueprint),
@@ -1056,9 +1354,13 @@ pub fn router_with_all_extensions_daemon_mesh_and_groups(
         .layer(Extension(daemon))
         .layer(Extension(mesh))
         .layer(Extension(groups))
+        .layer(Extension(wecom))
+        .layer(Extension(channels))
         .layer(Extension(file_workbench))
         .layer(Extension(library_state))
         .layer(Extension(triad_service))
+        .layer(Extension(issue_autonomy))
+        .layer(Extension(hub_control))
         .layer(CorsLayer::permissive())
 }
 
@@ -1162,6 +1464,8 @@ struct CreateAgentBody {
     #[serde(default)]
     name: String,
     #[serde(default)]
+    nickname: Option<String>,
+    #[serde(default)]
     description: String,
     #[serde(default)]
     category: Option<String>,
@@ -1169,8 +1473,6 @@ struct CreateAgentBody {
     persona: Option<String>,
     #[serde(default)]
     workflow: Option<String>,
-    #[serde(default)]
-    capability_packs: Vec<String>,
     #[serde(default)]
     extra_skills: Vec<String>,
     #[serde(default)]
@@ -1208,13 +1510,13 @@ struct UpdateReasoningBody {
 #[derive(Debug, Deserialize)]
 struct UpdateEmpowermentBody {
     #[serde(default)]
+    nickname: Option<String>,
+    #[serde(default)]
     category: Option<String>,
     #[serde(default)]
     persona: Option<String>,
     #[serde(default)]
     workflow: Option<String>,
-    #[serde(default, alias = "capability_packs")]
-    skill_packs: Option<Vec<String>>,
     #[serde(default, alias = "extra_skills")]
     tags: Option<Vec<String>>,
     #[serde(default)]
@@ -1462,6 +1764,32 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
     }))
 }
 
+/// `GET /` on the main API listener. The Web UI is served by the dedicated Web
+/// Access listener (default :3000); browsers opening the API port get this
+/// friendly JSON pointer instead of a bare 404.
+async fn api_root_hint(Extension(web_access): Extension<ServerWebAccess>) -> Json<Value> {
+    let view = web_access.state_view(false).await;
+    Json(json!({
+        "service": "astmora-next-server",
+        "message": "这是 Astmora 的 API 端口；Web 工作台由独立的 Web Access 监听器伺服。",
+        "web": {
+            "enabled": view.enabled,
+            "running": view.running,
+            "port": view.port,
+            "url": format!("http://127.0.0.1:{}", view.port),
+            "urls": view.urls,
+        },
+        "health": "/health",
+        "hint": if view.running {
+            "在浏览器打开 http://127.0.0.1:{port} 即可进入 Web 工作台".replace("{port}", &view.port.to_string())
+        } else if crate::web_access::web_access_env_disabled() {
+            "Web 工作台已被 ASTMORA_WEB_ACCESS=0 关闭；移除该环境变量或设为 1 后重启即可开启".to_owned()
+        } else {
+            "Web 工作台未运行；可在本机执行 `astmora web on` 开启（或检查启动日志中的端口占用告警）".to_owned()
+        },
+    }))
+}
+
 async fn runtime_status(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
         "ok": true,
@@ -1533,11 +1861,7 @@ fn agent_summary_json(state: &AppState, agent: &AgentConfig) -> Value {
             "idle"
         };
         map.insert("status".to_owned(), json!(status));
-        let sessions = state
-            .runtime
-            .sessions()
-            .list(&agent.id)
-            .unwrap_or_default();
+        let sessions = state.runtime.sessions().list(&agent.id).unwrap_or_default();
         map.insert(
             "sessions".to_owned(),
             json!(annotate_sessions_with_live_status(
@@ -1569,16 +1893,16 @@ async fn create_agent(
         Some(raw) => SessionEngine::parse(raw)?,
         None => SessionEngine::Api,
     };
+    let plugins = normalize_plugin_ids(body.plugins);
     let category = body
         .category
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
-        .unwrap_or_else(|| infer_agent_category(false, &id, &body.capability_packs));
+        .unwrap_or_else(|| infer_agent_category(false, &id, &plugins));
     let device_id = astmora_core::domain::normalize_device_id(body.device_id.as_deref());
     let workspace = astmora_core::domain::normalize_workspace_dir(body.workspace.as_deref());
-    let plugins = normalize_plugin_ids(body.plugins);
     let collab_peers = normalize_collab_peers(&id, body.collab_peers);
     let now = Utc::now();
     let cfg = AgentConfig {
@@ -1588,6 +1912,7 @@ async fn create_agent(
         } else {
             body.name.trim().to_owned()
         },
+        nickname: astmora_core::domain::agent::normalize_agent_nickname(body.nickname.as_deref()),
         is_hub: false,
         description: body.description.trim().to_owned(),
         category,
@@ -1604,13 +1929,15 @@ async fn create_agent(
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "plan_implement_verify".to_owned()),
-        capability_packs: body.capability_packs,
         extra_skills: body.extra_skills,
         plugins,
         trigger: body.trigger.unwrap_or(TriggerMode::EventOnly),
         owned_projects: body.owned_projects,
         collab_peers,
-        model: body.model.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
+        model: body
+            .model
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
         review_enabled: true,
         reviewer_model: None,
         guardian_model: None,
@@ -1645,11 +1972,15 @@ async fn create_agent(
             )
             .await;
     }
-    Ok(Json(json!({ "ok": true, "agent": agent_summary_json(&state, &cfg) })))
+    Ok(Json(
+        json!({ "ok": true, "agent": agent_summary_json(&state, &cfg) }),
+    ))
 }
 
 async fn list_agent_models(
     State(state): State<AppState>,
+    Extension(mesh): Extension<crate::mesh::MeshManager>,
+    Extension(daemon): Extension<DaemonManager>,
     Query(query): Query<AgentModelsQuery>,
 ) -> Json<Value> {
     let probe_target = query
@@ -1658,8 +1989,7 @@ async fn list_agent_models(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let force_api_refresh =
-        query.refresh || matches!(probe_target, Some("api") | Some("all"));
+    let force_api_refresh = query.refresh || matches!(probe_target, Some("api") | Some("all"));
 
     if query.refresh {
         state.llm.acp().clear_probe_cooldown();
@@ -1735,7 +2065,17 @@ async fn list_agent_models(
             .or_default()
             .insert(0, snapshot.default_model.clone());
     }
-    let api_providers: Vec<Value> = grouped
+    let (shared_groups, shared_models, shared_flat) =
+        crate::compute_share::prepare_model_catalog(&state, &mesh, &daemon).await;
+    for model in &shared_models {
+        api_models_view.push(model.clone());
+    }
+    for id in &shared_flat {
+        if !flat_models.contains(id) {
+            flat_models.push(id.clone());
+        }
+    }
+    let mut api_providers: Vec<Value> = grouped
         .into_iter()
         .map(|(id, mut models)| {
             models.sort_by_key(|m| m.to_ascii_lowercase());
@@ -1750,6 +2090,7 @@ async fn list_agent_models(
             json!({ "id": id, "name": name, "vendor": vendor, "models": models })
         })
         .collect();
+    api_providers.extend(shared_groups);
     let acp_agents: Vec<Value> = snapshot
         .acp_agents
         .into_iter()
@@ -1776,15 +2117,28 @@ async fn list_agent_models(
 
 async fn update_agent_model(
     State(state): State<AppState>,
+    Extension(mesh): Extension<crate::mesh::MeshManager>,
+    Extension(daemon): Extension<DaemonManager>,
     Path(id): Path<String>,
     Json(body): Json<UpdateModelBody>,
 ) -> Result<Json<Value>, ApiError> {
     let mut agent = state.runtime.agents().get(&id)?;
     let trimmed = body.model.trim();
+    if crate::compute_share::parse_share_model_id(trimmed).is_some() {
+        let _ = crate::compute_share::ensure_share_model(
+            &state,
+            &mesh,
+            daemon.loopback_port(),
+            trimmed,
+        )
+        .await;
+    }
     agent.model = (!trimmed.is_empty()).then(|| trimmed.to_owned());
     agent.updated_at = Utc::now();
     state.runtime.agents().save(&agent)?;
-    Ok(Json(json!({ "ok": true, "agent": agent_summary_json(&state, &agent) })))
+    Ok(Json(
+        json!({ "ok": true, "agent": agent_summary_json(&state, &agent) }),
+    ))
 }
 
 async fn update_agent_reasoning_effort(
@@ -1797,7 +2151,9 @@ async fn update_agent_reasoning_effort(
     agent.reasoning_effort = (!trimmed.is_empty()).then(|| trimmed.to_owned());
     agent.updated_at = Utc::now();
     state.runtime.agents().save(&agent)?;
-    Ok(Json(json!({ "ok": true, "agent": agent_summary_json(&state, &agent) })))
+    Ok(Json(
+        json!({ "ok": true, "agent": agent_summary_json(&state, &agent) }),
+    ))
 }
 
 fn normalize_plugin_ids(raw: Vec<String>) -> Vec<String> {
@@ -1828,17 +2184,29 @@ async fn update_agent_empowerment(
     Json(body): Json<UpdateEmpowermentBody>,
 ) -> Result<Json<Value>, ApiError> {
     let mut agent = state.runtime.agents().get(&id)?;
-    if let Some(cat) = body.category.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+    if let Some(raw_nick) = body.nickname.as_deref() {
+        agent.nickname = astmora_core::domain::agent::normalize_agent_nickname(Some(raw_nick));
+    }
+    if let Some(cat) = body
+        .category
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
         agent.category = cat;
     }
-    if let Some(p) = body.persona.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+    if let Some(p) = body
+        .persona
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
         agent.persona = p;
     }
-    if let Some(w) = body.workflow.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+    if let Some(w) = body
+        .workflow
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
         agent.workflow = w;
-    }
-    if let Some(packs) = body.skill_packs {
-        agent.capability_packs = packs;
     }
     if let Some(tags) = body.tags {
         agent.extra_skills = tags;
@@ -1872,7 +2240,9 @@ async fn update_agent_empowerment(
     }
     agent.updated_at = Utc::now();
     state.runtime.agents().save(&agent)?;
-    Ok(Json(json!({ "ok": true, "agent": agent_summary_json(&state, &agent) })))
+    Ok(Json(
+        json!({ "ok": true, "agent": agent_summary_json(&state, &agent) }),
+    ))
 }
 
 async fn get_agent(
@@ -2067,6 +2437,17 @@ async fn list_clients(
         }));
     }
 
+    if let Some((_, peers)) = mesh.compute_catalogs() {
+        for row in crate::compute_share::shared_client_rows(&peers) {
+            let id = row.get("id").and_then(Value::as_str).unwrap_or_default();
+            if id.is_empty() || clients.iter().any(|client| client.get("id").and_then(Value::as_str) == Some(id))
+            {
+                continue;
+            }
+            clients.push(row);
+        }
+    }
+
     Json(json!({ "clients": clients }))
 }
 
@@ -2080,7 +2461,9 @@ fn extract_download_attachment_paths(message: &str) -> Vec<String> {
     while let Some(pos) = rest.find(marker) {
         let after = &rest[pos + marker.len()..];
         let end = after
-            .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '"' | '\'' | '<' | '>' | '&'))
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, ')' | ']' | '"' | '\'' | '<' | '>' | '&')
+            })
             .unwrap_or(after.len());
         let raw_encoded = &after[..end];
         let decoded = percent_decode_utf8(raw_encoded);
@@ -2129,17 +2512,31 @@ fn collect_message_images(
         }
     }
     if !attachment_paths.is_empty() {
-        images.extend(files::load_workspace_images(workspace_root, &attachment_paths));
+        images.extend(files::load_workspace_images(
+            workspace_root,
+            &attachment_paths,
+        ));
     }
     images
 }
 
 async fn agent_chat_sse(
     State(state): State<AppState>,
+    Extension(mesh): Extension<crate::mesh::MeshManager>,
+    Extension(daemon): Extension<DaemonManager>,
     Path(id): Path<String>,
     Json(body): Json<ChatBody>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
-    let _ = state.runtime.agents().get(&id)?;
+    let agent = state.runtime.agents().get(&id)?;
+    let port = daemon.loopback_port();
+    for hint in [body.model.as_deref(), agent.model.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        if crate::compute_share::parse_share_model_id(hint).is_some() {
+            let _ = crate::compute_share::ensure_share_model(&state, &mesh, port, hint).await;
+        }
+    }
     let images = collect_message_images(
         &state.workspace_root,
         &body.message,
@@ -2394,6 +2791,13 @@ async fn get_session(
             .sessions()
             .load_or_create_triad(&id, &session_id)
             .await?
+    } else if astmora_core::domain::is_hub_mind_session_id(&session_id) {
+        let _ = state.runtime.agents().get(&id)?;
+        state
+            .runtime
+            .sessions()
+            .load_or_create_hub_mind(&id, &session_id)
+            .await?
     } else {
         state.runtime.sessions().get(&id, &session_id).await?
     };
@@ -2453,7 +2857,11 @@ async fn get_session_trace(
         .runtime
         .archive()
         .summarize_session_trace(&id, &session_id, lim)?;
-    let spans = if let Some(tid) = query.trace_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    let spans = if let Some(tid) = query
+        .trace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     {
         state.runtime.archive().list_trace_spans_by_trace(tid)?
     } else {
@@ -2561,8 +2969,7 @@ async fn stream_events_sse(
                                 continue;
                             }
                         }
-                        let payload =
-                            serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
+                        let payload = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
                         return Some((Ok::<Event, Infallible>(Event::default().data(payload)), rx));
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -2597,6 +3004,33 @@ async fn close_session(
     })))
 }
 
+/// `POST /api/agent/{id}/sessions/{session_id}/retire`: mark a migrated-away session as
+/// `retired` (terminal for scheduling; patrol/auto-compact/issue window reuse all skip it).
+/// Optional JSON body: `{ "note": "business moved to chat-xxx" }`.
+async fn retire_session(
+    State(state): State<AppState>,
+    Path((id, session_id)): Path<(String, String)>,
+    body: Option<Json<Value>>,
+) -> Result<Json<Value>, ApiError> {
+    let _ = state.runtime.agents().get(&id)?;
+    let note = body
+        .as_ref()
+        .and_then(|Json(v)| v.get("note"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let session = state
+        .runtime
+        .retire_session(&id, &session_id, note)
+        .await?;
+    Ok(Json(json!({
+        "ok": true,
+        "agent_id": id,
+        "session_id": session_id,
+        "status": session.status,
+    })))
+}
+
 async fn hub_list_sessions(
     State(state): State<AppState>,
     Query(query): Query<HubSessionsQuery>,
@@ -2620,12 +3054,11 @@ async fn hub_list_tasks(
 ) -> Result<Json<Value>, ApiError> {
     let status = query.status.as_deref().map(HubTaskStatus::parse);
     let kind = query.kind.as_deref().map(HubTaskKind::parse);
-    let tasks = state.runtime.tasks().list(
-        status,
-        kind,
-        query.target_agent_id.as_deref(),
-        query.limit,
-    )?;
+    let tasks =
+        state
+            .runtime
+            .tasks()
+            .list(status, kind, query.target_agent_id.as_deref(), query.limit)?;
     Ok(Json(json!({ "tasks": tasks })))
 }
 
@@ -2699,242 +3132,6 @@ async fn hub_list_direct_links(
         query.limit,
     )?;
     Ok(Json(json!({ "links": links })))
-}
-
-async fn list_capability_packs(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let packs = state.runtime.capabilities().list_packs()?;
-    Ok(Json(json!({ "packs": packs })))
-}
-
-async fn get_capability_pack(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Result<Json<Value>, ApiError> {
-    match state.runtime.capabilities().load_pack(&id)? {
-        Some(pack) => Ok(Json(json!({ "pack": pack }))),
-        None => Err(ApiError {
-            status: StatusCode::NOT_FOUND,
-            message: format!("capability pack not found: {id}"),
-        }),
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct UpsertSopPackBody {
-    #[serde(default)]
-    id: String,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    version: Option<String>,
-    #[serde(default)]
-    category: Option<String>,
-    #[serde(default)]
-    tags: Option<Vec<String>>,
-    #[serde(default)]
-    description: Option<String>,
-    #[serde(default, alias = "main_plugins")]
-    main_skills: Option<Vec<String>>,
-    #[serde(default, alias = "fork_plugins")]
-    fork_skills: Option<Vec<String>>,
-    #[serde(default)]
-    required_tools: Option<Vec<String>>,
-    #[serde(default, alias = "sop_md")]
-    prompt_md: Option<String>,
-    #[serde(default)]
-    quality_bar_md: Option<String>,
-}
-
-fn clean_sop_list(items: Vec<String>) -> Vec<String> {
-    let mut out = Vec::new();
-    for raw in items {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() && !out.iter().any(|x| x == trimmed) {
-            out.push(trimmed.to_owned());
-        }
-    }
-    out
-}
-
-fn write_sop_pack(
-    state: &AppState,
-    id: &str,
-    body: UpsertSopPackBody,
-) -> Result<crate::capability::LoadedPack, ApiError> {
-    validate_id(id)?;
-    if id == "session-compact" {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            format!("保留内核能力包 `{id}` 不支持修改"),
-        ));
-    }
-
-    let caps = state.runtime.capabilities();
-    let pack_dir = caps.packs_dir().join(id);
-    let mut manifest = if let Some(existing) = caps.load_pack(id)? {
-        existing.manifest
-    } else {
-        crate::capability::PackManifest {
-            id: id.to_owned(),
-            name: body
-                .name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(id)
-                .to_owned(),
-            version: "1.0.0".to_owned(),
-            ..crate::capability::PackManifest::default()
-        }
-    };
-
-    manifest.id = id.to_owned();
-    if let Some(name) = body.name.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
-        manifest.name = name;
-    }
-    if let Some(ver) = body.version.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
-        manifest.version = ver;
-    }
-    if let Some(cat) = body
-        .category
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-    {
-        manifest.category = cat;
-    }
-    if let Some(tags) = body.tags {
-        manifest.tags = clean_sop_list(tags);
-    }
-    if let Some(desc) = body.description {
-        manifest.description = desc.trim().to_owned();
-    }
-    if let Some(main_skills) = body.main_skills {
-        let cleaned = clean_sop_list(main_skills);
-        for sid in &cleaned {
-            validate_id(sid)?;
-        }
-        manifest.main_skills = cleaned;
-    }
-    if let Some(fork_skills) = body.fork_skills {
-        let cleaned = clean_sop_list(fork_skills);
-        for sid in &cleaned {
-            validate_id(sid)?;
-        }
-        manifest.fork_skills = cleaned;
-    }
-    if let Some(tools) = body.required_tools {
-        manifest.required_tools = clean_sop_list(tools);
-    }
-
-    std::fs::create_dir_all(&pack_dir).map_err(|e| {
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("create SOP dir failed: {e}"),
-        )
-    })?;
-
-    let yaml_value = json!({
-        "schema_version": 2,
-        "id": manifest.id,
-        "name": manifest.name,
-        "version": manifest.version,
-        "category": manifest.category,
-        "tags": manifest.tags,
-        "description": manifest.description,
-        "main_plugins": manifest.main_skills,
-        "fork_plugins": manifest.fork_skills,
-        "requires_plugins": clean_sop_list(
-            manifest
-                .main_skills
-                .iter()
-                .chain(manifest.fork_skills.iter())
-                .cloned()
-                .collect(),
-        ),
-        "required_tools": manifest.required_tools,
-    });
-    let yaml = serde_yaml_ng::to_string(&yaml_value).map_err(|e| {
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("serialize SOP.yaml failed: {e}"),
-        )
-    })?;
-    crate::domain::atomic_write_bytes(&pack_dir.join("SOP.yaml"), yaml.as_bytes())?;
-
-    if let Some(prompt_md) = body.prompt_md {
-        crate::domain::atomic_write_bytes(&pack_dir.join("SOP.md"), prompt_md.as_bytes())?;
-    }
-    if let Some(quality_bar_md) = body.quality_bar_md {
-        crate::domain::atomic_write_bytes(
-            &pack_dir.join("QUALITY_BAR.md"),
-            quality_bar_md.as_bytes(),
-        )?;
-    }
-
-    caps.load_pack(id)?.ok_or_else(|| {
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("SOP pack `{id}` written but could not be reloaded"),
-        )
-    })
-}
-
-async fn create_capability_pack(
-    State(state): State<AppState>,
-    Json(body): Json<UpsertSopPackBody>,
-) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let pack_id = body.id.trim().to_owned();
-    let pack = write_sop_pack(&state, &pack_id, body)?;
-    Ok((StatusCode::CREATED, Json(json!({ "ok": true, "pack": pack }))))
-}
-
-async fn update_capability_pack(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(body): Json<UpsertSopPackBody>,
-) -> Result<Json<Value>, ApiError> {
-    let pack = write_sop_pack(&state, &id, body)?;
-    Ok(Json(json!({ "ok": true, "pack": pack })))
-}
-
-async fn delete_capability_pack(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Result<Json<Value>, ApiError> {
-    validate_id(&id)?;
-    if id == "session-compact" {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            format!("保留内核能力包 `{id}` 不允许删除"),
-        ));
-    }
-    let dir = state.runtime.capabilities().packs_dir().join(&id);
-    if !dir.is_dir() {
-        return Err(ApiError::new(
-            StatusCode::NOT_FOUND,
-            format!("可删除的本地技能包不存在（核心内置包不可删除）: {id}"),
-        ));
-    }
-    std::fs::remove_dir_all(&dir).map_err(|e| {
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to remove capability pack '{id}': {e}"),
-        )
-    })?;
-    if let Ok(all_agents) = state.runtime.agents().list() {
-        let prefix = format!("{id}[");
-        for mut agent in all_agents {
-            let before = agent.capability_packs.len();
-            agent
-                .capability_packs
-                .retain(|spec| spec != &id && !spec.starts_with(&prefix));
-            if agent.capability_packs.len() != before {
-                agent.updated_at = Utc::now();
-                let _ = state.runtime.agents().save(&agent);
-            }
-        }
-    }
-    Ok(Json(json!({ "ok": true, "deleted_id": id })))
 }
 
 async fn list_capability_blueprints(
@@ -3064,10 +3261,13 @@ async fn create_or_supersede_memory(
         ..Default::default()
     };
     let had_no_supersede = opts.supersede_id.is_none();
-    let (record, action, superseded_id) = state
-        .runtime
-        .memory()
-        .write_memory_with_options(&scope, kind, &body.content, tier, opts)?;
+    let (record, action, superseded_id) = state.runtime.memory().write_memory_with_options(
+        &scope,
+        kind,
+        &body.content,
+        tier,
+        opts,
+    )?;
 
     let mut similar_existing = Vec::new();
     if action == "ADD" && had_no_supersede {
@@ -3087,7 +3287,10 @@ async fn create_or_supersede_memory(
             .find_similar_active(&scope, &record.content, qvec_ref, Some(&record.id), 3)
             .unwrap_or_default();
         if let Some(vec) = qvec {
-            let _ = state.runtime.memory().upsert_vector(&record.id, &model_key, &vec);
+            let _ = state
+                .runtime
+                .memory()
+                .upsert_vector(&record.id, &model_key, &vec);
         } else {
             state
                 .runtime
@@ -3389,9 +3592,8 @@ mod tests {
         let archive = ArchiveStore::open(paths.db_path()).unwrap();
         let memory = MemoryStore::open(paths.clone()).unwrap();
         let tasks = HubTaskStore::open(paths.clone()).unwrap();
-        let caps = CapabilityRegistry::discover(
-            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."),
-        );
+        let caps =
+            CapabilityRegistry::discover(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
 
         let llm = LlmHub::new(
             Arc::new(
@@ -3422,7 +3624,7 @@ mod tests {
             workspace_root: dir.path().to_path_buf(),
             bus: AttentionBus::in_memory().unwrap(),
             devices: DeviceHub::in_memory().unwrap(),
-            issues: WorkIssueStore::in_memory().unwrap(),
+            projects: ProjectStore::in_memory().unwrap(),
             config: ConfigStore::in_memory().unwrap(),
         });
 
@@ -3462,7 +3664,11 @@ mod tests {
         // 3. Hub session health & capability packs endpoints work cleanly.
         let resp = app
             .clone()
-            .oneshot(Request::get("/api/hub/sessions").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::get("/api/hub/sessions")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
@@ -3472,19 +3678,37 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(sess_json["sessions"].as_array().unwrap().len(), 1);
-        assert!(sess_json["sessions"][0]["budget"]["total_tokens"].as_u64().unwrap() > 0);
-
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::get("/api/capabilities/packs/session-compact")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
+        // `inspect_sessions` now also reports the Hub's internal fixed-brain background
+        // windows (mind-tactical / mind-ops / mind-strategy, bootstrap raced by design), so the
+        // cold-start contract under test is: exactly ONE `main` session for intelligence-hub plus
+        // only internal `background` windows — no other agents, no fork/compact sessions.
+        let sessions_arr = sess_json["sessions"].as_array().unwrap();
+        let main_sessions: Vec<&Value> = sessions_arr
+            .iter()
+            .filter(|s| s["agent_id"].as_str() == Some("intelligence-hub"))
+            .filter(|s| s["session_id"].as_str() == Some("main"))
+            .collect();
+        assert_eq!(main_sessions.len(), 1);
+        for unexpected in ["fork", "compact", "review"] {
+            assert!(
+                sessions_arr
+                    .iter()
+                    .all(|s| s["kind"].as_str() != Some(unexpected)),
+                "cold start must not surface {unexpected} sessions: {sess_json}"
+            );
+        }
+        assert!(
+            sessions_arr
+                .iter()
+                .all(|s| s["agent_id"].as_str() == Some("intelligence-hub")),
+            "cold start must only surface intelligence-hub sessions: {sess_json}"
+        );
+        assert!(
+            main_sessions[0]["budget"]["total_tokens"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
 
         // 4. Hot memory PUT + FTS5 recall GET + live context budget inspection.
         let resp = app
@@ -3508,9 +3732,11 @@ mod tests {
         let resp = app
             .clone()
             .oneshot(
-                Request::get("/api/agent/intelligence-hub/sessions/main/context?include_messages=true")
-                    .body(Body::empty())
-                    .unwrap(),
+                Request::get(
+                    "/api/agent/intelligence-hub/sessions/main/context?include_messages=true",
+                )
+                .body(Body::empty())
+                .unwrap(),
             )
             .await
             .unwrap();
@@ -3729,7 +3955,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(maint_json["ok"], true);
-        assert!(maint_json["report"]["memory"]["wal_checkpointed"].as_bool().unwrap());
+        assert!(maint_json["report"]["memory"]["wal_checkpointed"]
+            .as_bool()
+            .unwrap());
 
         let resp = app
             .clone()
@@ -4025,7 +4253,52 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(mcp_json["result"]["tools"].as_array().unwrap().len(), 6);
+        // `tools/list` stays short (`memory_recall`, `memory_write`, `schedule`, `mcp_call`);
+        // hub control tools (`hub_overview`, `agent_foundry`, ...) are disclosed via `mcp_call(list_host)`.
+        let advertised_names: Vec<&str> = mcp_json["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(
+            advertised_names,
+            vec!["memory_recall", "memory_write", "schedule", "mcp_call"],
+            "MCP tools/list must advertise the compact catalog: {mcp_json}"
+        );
+        let host_catalog = app
+            .clone()
+            .oneshot(
+                Request::post("/api/mcp/intelligence-hub")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer http-bridge-secret")
+                    .body(Body::from(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 3,
+                            "method": "tools/call",
+                            "params": { "name": "mcp_call", "arguments": { "action": "list_host" } }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(host_catalog.status(), StatusCode::OK);
+        let host_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(host_catalog.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let host_text = host_json["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            host_text.contains("hub_overview") && host_text.contains("agent_foundry"),
+            "mcp_call(list_host) must disclose hub control tools: {host_text}"
+        );
 
         // 11. Structured session Trace timeline & sanitized Replay bundle endpoints.
         let trace_resp = app
@@ -4065,7 +4338,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(replay_json["schema_version"], 1);
-        assert!(replay_json["suggested_grader"]["require_zero_leak"].as_bool().unwrap());
+        assert!(replay_json["suggested_grader"]["require_zero_leak"]
+            .as_bool()
+            .unwrap());
 
         // 12. /health env field, /api/system/trace-diagnose, and create_agent system_prompt persistence.
         let health_resp = app
@@ -4184,9 +4459,8 @@ mod tests {
         let archive = ArchiveStore::open(paths.db_path()).unwrap();
         let memory = MemoryStore::open(paths.clone()).unwrap();
         let tasks = HubTaskStore::open(paths.clone()).unwrap();
-        let caps = CapabilityRegistry::discover(
-            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."),
-        );
+        let caps =
+            CapabilityRegistry::discover(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
         let llm = LlmHub::new(
             Arc::new(
                 ApiLlmClient::new(
@@ -4216,7 +4490,7 @@ mod tests {
             workspace_root: dir.path().to_path_buf(),
             bus: AttentionBus::in_memory().unwrap(),
             devices: DeviceHub::in_memory().unwrap(),
-            issues: WorkIssueStore::in_memory().unwrap(),
+            projects: ProjectStore::in_memory().unwrap(),
             config: ConfigStore::in_memory().unwrap(),
         });
 
@@ -4269,5 +4543,113 @@ mod tests {
         )
         .await;
         assert_eq!(status_after_resume["status"]["draining"], false);
+    }
+
+    #[tokio::test]
+    async fn agent_empowerment_sets_lists_gets_and_clears_nickname() {
+        let dir = tempdir().unwrap();
+        let paths = DataPaths::from_data_dir(dir.path().join(".data"));
+        let agents = AgentStore::new(paths.clone());
+        agents.ensure_hub_bootstrapped().unwrap();
+        let sessions = SessionStore::new(paths.clone());
+        let archive = ArchiveStore::open(paths.db_path()).unwrap();
+        let memory = MemoryStore::open(paths.clone()).unwrap();
+        let tasks = HubTaskStore::open(paths.clone()).unwrap();
+        let caps =
+            CapabilityRegistry::discover(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
+        let llm = LlmHub::new(
+            Arc::new(
+                ApiLlmClient::new(
+                    Some(crate::llm::LlmStore::open_in_memory().unwrap()),
+                    "mock",
+                )
+                .unwrap(),
+            ),
+            AcpRuntime::default(),
+        );
+        let runtime = Runtime::with_custom_client(
+            Arc::new(EchoLlm),
+            AcpRuntime::default(),
+            "mock",
+            agents,
+            sessions,
+            archive,
+            memory,
+            tasks,
+            caps,
+            CompactPolicy::default(),
+            dir.path(),
+        );
+        let app = router(AppState {
+            llm,
+            runtime,
+            workspace_root: dir.path().to_path_buf(),
+            bus: AttentionBus::in_memory().unwrap(),
+            devices: DeviceHub::in_memory().unwrap(),
+            projects: ProjectStore::in_memory().unwrap(),
+            config: ConfigStore::in_memory().unwrap(),
+        });
+
+        let updated = oneshot_json(
+            &app,
+            Request::post("/api/agent/intelligence-hub/empowerment")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "nickname": "  阿墨\n总管  " }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(updated["ok"], true);
+        assert_eq!(updated["agent"]["name"], "智能中枢");
+        assert_eq!(updated["agent"]["nickname"], "阿墨 总管");
+
+        let listed = oneshot_json(
+            &app,
+            Request::get("/api/agent").body(Body::empty()).unwrap(),
+        )
+        .await;
+        let hub_listed = listed["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == "intelligence-hub")
+            .unwrap();
+        assert_eq!(hub_listed["nickname"], "阿墨 总管");
+
+        let fetched = oneshot_json(
+            &app,
+            Request::get("/api/agent/intelligence-hub")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(fetched["agent"]["nickname"], "阿墨 总管");
+
+        // Omitting `nickname` during unrelated empowerment updates preserves it.
+        let ws_only = oneshot_json(
+            &app,
+            Request::post("/api/agent/intelligence-hub/empowerment")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "description": "updated desc" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(ws_only["agent"]["nickname"], "阿墨 总管");
+
+        // Sending empty string clears `nickname` cleanly back to absent/null while keeping `name`.
+        let cleared = oneshot_json(
+            &app,
+            Request::post("/api/agent/intelligence-hub/empowerment")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "nickname": "   " }).to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(cleared["ok"], true);
+        assert_eq!(cleared["agent"]["name"], "智能中枢");
+        assert!(cleared["agent"].get("nickname").is_none());
     }
 }
