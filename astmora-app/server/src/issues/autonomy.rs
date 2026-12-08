@@ -60,6 +60,13 @@ const DEFAULT_SESSION_REUSE_TTL_HOURS: i64 = 24;
 /// 冷却只压制重复告警广播，绝不下沉回「静默跳过」——发现仍会进入本轮 `zombie_lanes`。
 const ZOMBIE_ALERT_COOLDOWN_SECS: i64 = 900;
 
+/// Issue #87 缺陷③：`review`（待复测）态任务超过该时长仍无活跃复测会话/委派时，
+/// 视为复测断链（unattended reviewing），进入 `unattended_reviewing_tasks` 供 hub
+/// 传感器聚合进 `actionable_self_heal_alerts`，驱动自愈脑/统筹脑续派复测。
+/// 2026-12-08 22:01~22:15 组合断链事故实证：reviewing 任务既不进 stalled_tasks
+/// （无失败记录）也不触发任何告警，下游修债链原地干等。
+pub const UNATTENDED_REVIEWING_THRESHOLD_SECS: i64 = 600;
+
 #[derive(Clone, Debug)]
 struct IssueFailureState {
     last_failed_at: DateTime<Utc>,
@@ -101,6 +108,9 @@ pub struct LaneIssueView {
     pub last_error: Option<String>,
     pub consecutive_failures: u32,
     pub title: String,
+    /// ISO8601 最近一次任务变更时间；#87 缺陷③ unattended reviewing 断链判定依据。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub updated_at: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -118,6 +128,9 @@ pub struct AutonomySnapshot {
     pub archived_issue_sessions: usize,
     pub needs_plan_deduction: bool,
     pub hub_only_orchestration: bool,
+    /// #87 缺陷③：review（待复测）态、无活跃复测会话/委派、且超过
+    /// `UNATTENDED_REVIEWING_THRESHOLD_SECS` 未被照看的任务列表。
+    pub unattended_reviewing_tasks: Vec<LaneIssueView>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -399,6 +412,7 @@ impl IssueAutonomyCoordinator {
     pub fn snapshot(&self) -> AutonomySnapshot {
         let active_issues = self.load_active_real_issues();
         let active_sessions = self.collect_active_issue_sessions();
+        let now = Utc::now();
         let failure_map: HashMap<i64, (u32, String)> = {
             let guard = self.guards.lock().unwrap_or_else(|e| e.into_inner());
             guard
@@ -409,6 +423,7 @@ impl IssueAutonomyCoordinator {
         };
         let mut active_lanes = Vec::new();
         let mut queued_issues = Vec::new();
+        let mut unattended_reviewing_tasks = Vec::new();
 
         for it in &active_issues {
             let lane = classify_issue_lane(it).to_owned();
@@ -428,6 +443,18 @@ impl IssueAutonomyCoordinator {
                 .get(&it.seq)
                 .map(|(c, e)| (*c, Some(e.clone())))
                 .unwrap_or((0, None));
+            // #87 缺陷③：review（待复测）态且无活跃 issue 会话（复测会话以
+            // goal 内嵌 issue_id 关联，`collect_active_issue_sessions` 只收录
+            // `is_session_active` 的会话）超过阈值未被照看 → 复测断链。
+            // handler 为空或 handler 无任何未关闭关联会话（find_issue_session_id
+            // 为 None）同样视为无人照看，避免 handler 已离开导致假阴性。
+            let unattended_reviewing = !running
+                && it.workflow_status.trim().eq_ignore_ascii_case("review")
+                && (self.find_issue_session_id(it.handler.trim(), it.seq).is_none()
+                    || it.handler.trim().is_empty());
+            if unattended_reviewing && review_unattended_secs(it, now) >= UNATTENDED_REVIEWING_THRESHOLD_SECS {
+                unattended_reviewing_tasks.push(it.seq);
+            }
             let view = LaneIssueView {
                 id: it.seq,
                 status: it.workflow_status.clone(),
@@ -440,6 +467,7 @@ impl IssueAutonomyCoordinator {
                 last_error,
                 consecutive_failures,
                 title: it.title.clone(),
+                updated_at: it.updated_at.clone(),
             };
             if running {
                 active_lanes.push(view);
@@ -461,6 +489,11 @@ impl IssueAutonomyCoordinator {
             ))
         });
         let needs_plan_deduction = active_session_count < depth;
+        // #87 缺陷③：待复测断链视图须在 `queued_issues` move 进快照前解析完成。
+        let unattended_reviewing_views: Vec<LaneIssueView> = unattended_reviewing_tasks
+            .into_iter()
+            .filter_map(|seq| queued_issues.iter().find(|v| v.id == seq).cloned())
+            .collect();
         AutonomySnapshot {
             max_parallel_engineering: self.max_parallel_engineering(),
             max_parallel_product: self.max_parallel_product(),
@@ -474,6 +507,7 @@ impl IssueAutonomyCoordinator {
             archived_issue_sessions,
             needs_plan_deduction,
             hub_only_orchestration: self.is_hub_only_orchestration(),
+            unattended_reviewing_tasks: unattended_reviewing_views,
         }
     }
 
@@ -1987,6 +2021,19 @@ pub fn extract_referenced_issue_ids(text: &str) -> Vec<i64> {
     out
 }
 
+/// #87 缺陷③：review（待复测）态任务的「未被照看时长」。
+/// 以 `updated_at`（任务最近一次状态/内容变更时间）为基准；解析失败或缺失
+/// 视为未知（返回 0，不触发断链告警），避免脏数据误报。
+fn review_unattended_secs(task: &ProjectTask, now: DateTime<Utc>) -> i64 {
+    let raw = task.updated_at.trim();
+    if raw.is_empty() {
+        return 0;
+    }
+    DateTime::parse_from_rfc3339(raw)
+        .map(|dt| (now - dt.with_timezone(&Utc)).num_seconds().max(0))
+        .unwrap_or(0)
+}
+
 pub fn autonomy_status_json(coord: &IssueAutonomyCoordinator) -> Value {
     json!({
         "ok": true,
@@ -2877,6 +2924,186 @@ mod tests {
         );
     }
 
+    /// #87 缺陷③：review（待复测）态任务无活跃复测会话且超过阈值（10 分钟）时，
+    /// 必须进入 `unattended_reviewing_tasks`（供 hub 传感器聚合进
+    /// actionable_self_heal_alerts 续派复测）；有活跃会话或未超阈值不得误报，
+    /// 非 review 态（open/handling）不受影响。
+    #[tokio::test]
+    async fn unattended_reviewing_tasks_surface_when_no_active_retest_session() {
+        use astmora_core::{
+            capability::CapabilityRegistry,
+            domain::{AgentStore, ArchiveStore, DataPaths, HubTaskStore, SessionStore},
+            llm::{AcpRuntime, ApiLlmClient, LlmStore},
+            memory::MemoryStore,
+            runtime::{CompactPolicy, Runtime},
+        };
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let paths = DataPaths::from_data_dir(dir.path().join("data"));
+        let agents = AgentStore::new(paths.clone());
+        let hub = agents.ensure_hub_bootstrapped().unwrap();
+        let mut dev = hub;
+        dev.id = "proj-astmora".to_owned();
+        dev.name = "Astmora Owner".to_owned();
+        dev.is_hub = false;
+        dev.category = "engineering".to_owned();
+        dev.workspace = Some("projects/astmora".to_owned());
+        dev.owned_projects = vec!["astmora".to_owned()];
+        agents.save(&dev).unwrap();
+
+        let sessions = SessionStore::new(paths.clone());
+        let archive = ArchiveStore::open(paths.db_path()).unwrap();
+        let memory = MemoryStore::open(paths.clone()).unwrap();
+        let tasks = HubTaskStore::open(paths.clone()).unwrap();
+        let caps = CapabilityRegistry::new(dir.path().join("caps"));
+        let api = Arc::new(ApiLlmClient::from_env(LlmStore::open_in_memory().ok()).unwrap());
+        let rt = Runtime::with_custom_client(
+            api,
+            AcpRuntime::default(),
+            "mock",
+            agents,
+            sessions,
+            archive,
+            memory,
+            tasks,
+            caps,
+            CompactPolicy::default(),
+            dir.path().join("ws"),
+        );
+
+        let store = ProjectStore::in_memory().unwrap();
+        // 事故形状复刻（2026-12-08 22:01~22:15）：#84 交付转 reviewing 后复测
+        // 会话被重启连坐杀死，任务卡在 review 态无人照看。
+        let review_issue = store
+            .create_task_global(CreateGlobalTaskInput {
+                kind: "bug".to_owned(),
+                title: "待复测断链：交付后无活跃复测会话（#87 形状）".to_owned(),
+                description: "server/src/issues/autonomy.rs 传感器补盲".to_owned(),
+                project: "astmora".to_owned(),
+                source: "product-experience-officer".to_owned(),
+                handler: "proj-astmora".to_owned(),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .update_task(
+                &review_issue.id,
+                UpdateTaskInput {
+                    workflow_status: Some("review".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        // 对照组 1：有活跃复测会话的 review 任务（不得进断链列表）。
+        let attended_review = store
+            .create_task_global(CreateGlobalTaskInput {
+                kind: "bug".to_owned(),
+                title: "复测进行中：体验官窗口活跃".to_owned(),
+                description: "server/src/issues/autonomy.rs".to_owned(),
+                project: "astmora".to_owned(),
+                source: "product-experience-officer".to_owned(),
+                handler: "proj-astmora".to_owned(),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .update_task(
+                &attended_review.id,
+                UpdateTaskInput {
+                    workflow_status: Some("review".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        // 对照组 2：open 态无会话（正常排队，不属断链域）。
+        let open_issue = store
+            .create_task_global(CreateGlobalTaskInput {
+                kind: "bug".to_owned(),
+                title: "普通排队任务".to_owned(),
+                description: "server/src/issues/autonomy.rs".to_owned(),
+                project: "astmora".to_owned(),
+                source: "product-experience-officer".to_owned(),
+                handler: "proj-astmora".to_owned(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let coord =
+            IssueAutonomyCoordinator::new(rt.clone(), store.clone(), dir.path().join("ws"));
+
+        // 对照组 1 安排真实复测会话：goal 内嵌该 issue id 即被识别为照看中。
+        let goal = format_issue_session_goal(&attended_review);
+        let sess = rt.create_chat_session("proj-astmora", Some(&goal)).await.unwrap();
+        assert_eq!(
+            parse_issue_id_from_goal(sess.goal.as_deref().unwrap()),
+            Some(attended_review.seq)
+        );
+
+        // 场景 A：review 刚转入（未超阈值），不告警。
+        let snap = coord.snapshot();
+        assert!(
+            snap.unattended_reviewing_tasks.is_empty(),
+            "freshly transitioned review task must not alert: {:?}",
+            snap.unattended_reviewing_tasks
+        );
+
+        // 场景 B：超过 10 分钟阈值仍无活跃复测会话 → 进入断链列表。
+        // 通过把库内 updated_at 回拨到阈值之前来模拟（不能真睡 10 分钟）。
+        let stale_ts = (Utc::now() - chrono::Duration::seconds(
+            UNATTENDED_REVIEWING_THRESHOLD_SECS + 60,
+        ))
+        .to_rfc3339();
+        store
+            .set_task_updated_at_for_test(&review_issue.id, &stale_ts)
+            .unwrap();
+        let snap = coord.snapshot();
+        assert_eq!(
+            snap.unattended_reviewing_tasks.len(),
+            1,
+            "review task with stale updated_at and no active retest session must surface: {:?}",
+            snap.unattended_reviewing_tasks
+        );
+        assert_eq!(snap.unattended_reviewing_tasks[0].id, review_issue.seq);
+        assert_eq!(snap.unattended_reviewing_tasks[0].status, "review");
+        // 断链视图来自 queued_issues（无活跃会话），不占并发额度。
+        assert!(!snap.unattended_reviewing_tasks[0].active_session);
+
+        // 有活跃复测会话的对照组 1：因存在 goal 关联会话，不得进断链列表。
+        assert!(
+            !snap
+                .unattended_reviewing_tasks
+                .iter()
+                .any(|v| v.id == attended_review.seq),
+            "attended review task with a live retest session must not be flagged: {:?}",
+            snap.unattended_reviewing_tasks
+        );
+        // open 态对照组 2：不属断链域。
+        assert!(
+            !snap
+                .unattended_reviewing_tasks
+                .iter()
+                .any(|v| v.id == open_issue.seq),
+            "open task is out of the reviewing-unattended domain: {:?}",
+            snap.unattended_reviewing_tasks
+        );
+
+        // 场景 C：会话被关闭（复测窗口归档）后仍未复测 → 断链持续可见。
+        rt.close_session("proj-astmora", &sess.id).await.unwrap();
+        // 关闭会话不清空 goal 关联，但 find_issue_session_id 只找未关闭会话；
+        // 回拨对照组 1 的 updated_at 后同样应进入断链列表。
+        store
+            .set_task_updated_at_for_test(&attended_review.id, &stale_ts)
+            .unwrap();
+        let snap = coord.snapshot();
+        assert_eq!(
+            snap.unattended_reviewing_tasks.len(),
+            2,
+            "closed retest session must count as unattended: {:?}",
+            snap.unattended_reviewing_tasks
+        );
+    }
+
     #[test]
     fn snapshot_depth_counts_active_sessions_not_queued_items() {
         let store = ProjectStore::in_memory().unwrap();
@@ -2894,6 +3121,7 @@ mod tests {
                 last_error: None,
                 consecutive_failures: 0,
                 title: format!("active {idx}"),
+                updated_at: String::new(),
             });
         }
         let mut queued: Vec<LaneIssueView> = Vec::new();
@@ -2914,6 +3142,7 @@ mod tests {
                 last_error: None,
                 consecutive_failures: 0,
                 title: format!("queued {idx}"),
+                updated_at: String::new(),
             });
         }
         // Reuse `snapshot` logic indirectly: assert the invariants the fix mandates.

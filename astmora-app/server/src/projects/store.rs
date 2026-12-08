@@ -4751,6 +4751,24 @@ impl ProjectStore {
         Ok(rows)
     }
 
+    /// #87 缺陷③测试钩子：把任务 `updated_at` 回拨到指定时刻（RFC3339），
+    /// 用于模拟 review 态任务超阈值无人照看（不能真睡 10 分钟）。
+    /// 仅 `cfg(test)` 可见，不进入生产构建。
+    #[cfg(test)]
+    pub(crate) fn set_task_updated_at_for_test(
+        &self,
+        task_id: &str,
+        iso_ts: &str,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().expect("projects db poisoned");
+        conn.execute(
+            "UPDATE project_tasks SET updated_at = ?1 WHERE id = ?2",
+            rusqlite::params![iso_ts, task_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn list_backlog_tasks_for_plan_deduction(&self) -> Result<Vec<PlanDeductionTask>, String> {
         let conn = self.conn.lock().expect("projects db poisoned");
         let mut stmt = conn

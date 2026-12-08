@@ -163,6 +163,10 @@ pub struct HubSensorReport {
     pub feature_freeze_active: bool,
     pub feature_freeze_reasons: Vec<String>,
     pub actionable_self_heal_alerts: Vec<String>,
+    /// #87 缺陷③：review（待复测）态、无活跃复测会话/委派、且超过
+    /// `UNATTENDED_REVIEWING_THRESHOLD_SECS`（10 分钟）未被照看的任务。
+    /// 断链时聚合进 `actionable_self_heal_alerts`，驱动自愈脑/统筹脑续派复测。
+    pub unattended_reviewing_tasks: Vec<LaneIssueView>,
 }
 
 struct ActiveRunDropGuard {
@@ -381,6 +385,9 @@ impl HubControlService {
             .collect();
         let active_pipeline_count = autonomy_snap.active_pipeline_count;
         let queued_issues_count = autonomy_snap.queued_issues.len();
+        // #87 缺陷③：透传 issue 传感器快照中的待复测断链列表（超过阈值且无
+        // 活跃复测会话/委派的 review 态任务），供自愈决策与看板可见。
+        let unattended_reviewing_tasks = autonomy_snap.unattended_reviewing_tasks.clone();
 
         let backlog_tasks_count = self
             .0
@@ -613,6 +620,23 @@ impl HubControlService {
             actionable_self_heal_alerts.push(msg.clone());
             health_alerts.push(msg);
         }
+        // #87 缺陷③：reviewing 断链此前完全不可见（不在 stalled_tasks，因为
+        // 它们没有失败记录），下游修债链原地干等。现在超阈值未照看即上报，
+        // 供自愈脑续派复测或统筹脑人工接管。
+        if !unattended_reviewing_tasks.is_empty() {
+            let detail = unattended_reviewing_tasks
+                .iter()
+                .map(|v| format!("#{} {}", v.id, v.title))
+                .collect::<Vec<_>>()
+                .join("；");
+            let msg = format!(
+                "存在 {} 个待复测断链任务（reviewing 超阈值且无活跃复测会话，需续派复测）：{}",
+                unattended_reviewing_tasks.len(),
+                detail
+            );
+            actionable_self_heal_alerts.push(msg.clone());
+            health_alerts.push(msg);
+        }
         if recent_incident_timeouts >= 2 {
             health_alerts.push(format!(
                 "近 24h 后台异常分诊超时 {} 次",
@@ -647,6 +671,7 @@ impl HubControlService {
             feature_freeze_active,
             feature_freeze_reasons,
             actionable_self_heal_alerts,
+            unattended_reviewing_tasks,
         }
     }
 
