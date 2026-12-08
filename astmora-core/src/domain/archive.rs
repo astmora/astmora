@@ -658,6 +658,49 @@ impl ArchiveStore {
         Ok(conn.last_insert_rowid())
     }
 
+    /// #93 同卡同缺陷活跃委派去重闸的读取口径：按 kind 前缀检索近期 run_events 行，
+    /// 最新在前。读取失败时调用方应放行（fail-open，与 #87① 恢复器「宁漏不重」互补：
+    /// 恢复器宁漏防重复续派，闸门放行防误拒正常派发）。
+    pub fn list_events_by_kind_prefix(
+        &self,
+        kind_prefix: &str,
+        since_rfc3339: &str,
+        limit: usize,
+    ) -> Result<Vec<RunEventRow>, DomainError> {
+        let limit = limit.clamp(1, 500) as i64;
+        let conn = self.conn.lock().expect("archive sqlite mutex poisoned");
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, agent_id, session_id, kind, payload_json, created_at FROM run_events
+                 WHERE created_at >= ?1 AND kind LIKE ?2 || '%'
+                 ORDER BY id DESC LIMIT ?3",
+            )
+            .map_err(|e| DomainError::Storage(format!("prepare list_events_by_kind_prefix: {e}")))?;
+        let iter = stmt
+            .query_map(params![since_rfc3339, kind_prefix, limit], |row| {
+                let created_at: String = row.get(5)?;
+                Ok(RunEventRow {
+                    id: row.get(0)?,
+                    agent_id: row.get(1)?,
+                    session_id: row.get(2)?,
+                    kind: row.get(3)?,
+                    payload: serde_json::from_str(&row.get::<_, String>(4)?)
+                        .unwrap_or_else(|_| serde_json::Value::Null),
+                    created_at: chrono::DateTime::parse_from_rfc3339(&created_at)
+                        .map(|dt| dt.with_timezone(&chrono::Utc))
+                        .unwrap_or_else(|_| chrono::Utc::now()),
+                })
+            })
+            .map_err(|e| {
+                DomainError::Storage(format!("exec list_events_by_kind_prefix: {e}"))
+            })?;
+        let mut out = Vec::new();
+        for row in iter {
+            out.push(row.map_err(|e| DomainError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
     /// Record one lightweight runtime skill invocation telemetry row for 0-Token degradation detection.
     #[allow(clippy::too_many_arguments)]
     pub fn record_skill_telemetry(

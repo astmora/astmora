@@ -4,8 +4,8 @@ use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
 use crate::domain::{
-    AgentConfig, DagNodeStatus, DomainError, HotSession, SessionEngine, SessionKind, SessionStatus,
-    HUB_AGENT_ID, MAIN_SESSION_ID,
+    AgentConfig, DagNodeStatus, DomainError, HotSession, RunEventRow, SessionEngine, SessionKind,
+    SessionStatus, HUB_AGENT_ID, MAIN_SESSION_ID,
 };
 
 use super::str_arg;
@@ -16,6 +16,78 @@ use crate::runtime::{
     fork::PendingForkCallback,
     tools::ToolExecutionOutput,
 };
+
+/// #93 同卡同缺陷活跃委派去重闸——同卡活跃委派冲突记录（拒绝派发的证据体）。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ActiveDelegationConflict {
+    /// 在途委派的 `del_*` 标识（与新派发请求同 task_id）。
+    pub task_id: String,
+    /// 在途委派的目标专家。
+    pub target_agent_id: String,
+    /// 在途委派的发起时间（`hub_delegated` 事件 created_at）。
+    pub delegated_at: String,
+}
+
+/// #93 纯函数核心：判断「同卡同缺陷」委派是否已有活跃（未闭环）在途委派。
+/// 输入为近 24h run_events 三类事件行（最新在前），对账口径与 #87① 恢复器
+/// `classify_lost_delegations` 完全一致：
+/// - `hub_delegated` 记委派发起（payload.task_id）；
+/// - `fork_callback_delivered`（payload.fork_session_ids 数组含 task_id）与
+///   `collab_reply`（payload.task_id）记完成闭环；
+/// - `delegation_aborted_on_restart`（payload.task_id）记已被重启恢复器标记接管。
+/// 命中即在途活跃 → 返回冲突体（调用方拒绝或要求显式 force）。
+pub(crate) fn find_active_delegation_conflict(
+    task_id: &str,
+    events: &[RunEventRow],
+) -> Option<ActiveDelegationConflict> {
+    let needle = task_id.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    let mut active: Option<ActiveDelegationConflict> = None;
+    let mut closed = false;
+    // 行序为最新在前：从最新往旧扫描，任一闭环标记即覆盖旧发起记录。
+    for ev in events {
+        match ev.kind.as_str() {
+            "hub_delegated" => {
+                if ev.payload.get("task_id").and_then(Value::as_str) == Some(needle) {
+                    // 旧发起记录仅在该 task_id 尚未被更新的闭环/接管事件覆盖时生效。
+                    if active.is_none() && !closed {
+                        active = Some(ActiveDelegationConflict {
+                            task_id: needle.to_owned(),
+                            target_agent_id: ev
+                                .payload
+                                .get("target_agent_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("(unknown)")
+                                .to_owned(),
+                            delegated_at: ev.created_at.to_rfc3339(),
+                        });
+                    }
+                }
+            }
+            "fork_callback_delivered" => {
+                if let Some(ids) = ev.payload.get("fork_session_ids").and_then(Value::as_array) {
+                    if ids
+                        .iter()
+                        .any(|id| id.as_str() == Some(needle))
+                    {
+                        closed = true;
+                        active = None;
+                    }
+                }
+            }
+            "collab_reply" | "delegation_aborted_on_restart" => {
+                if ev.payload.get("task_id").and_then(Value::as_str) == Some(needle) {
+                    closed = true;
+                    active = None;
+                }
+            }
+            _ => {}
+        }
+    }
+    active
+}
 
 impl Runtime {
     /// Meta-Tool 4: `hub_orchestrate`
@@ -102,6 +174,61 @@ impl Runtime {
                     ));
                 }
                 let next_trace = collab_trace.next_hop(&hub.id);
+
+                // #93 同卡同缺陷活跃委派去重闸：delegate 前查近 24h 委派账本（run_events
+                // `hub_delegated` / 闭环 / 重启接管四类事件），同 task_id 已有活跃在途委派时
+                // 拒绝派发（防 #87 缺陷②式孪生 worker 并发双写同一文件域），除非显式
+                // `force: true`。仅对调用方显式传入的 task_id 生效（自动生成的 UUID 不可能
+                // 与在途账本撞车）。闸门读账本失败时 fail-open 放行（宁漏不重误拒）。
+                let force = args
+                    .get("force")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let explicit_task_id = str_arg(args, "task_id").is_some();
+                if !force && explicit_task_id {
+                    let since = (Utc::now() - chrono::Duration::hours(24)).to_rfc3339();
+                    let ledger: Vec<RunEventRow> = self
+                        .archive
+                        .list_events_by_kind_prefix("hub_delegated", &since, 200)
+                        .unwrap_or_default();
+                    let closures: Vec<RunEventRow> = self
+                        .archive
+                        .list_events_by_kind_prefix("fork_callback", &since, 500)
+                        .unwrap_or_default();
+                    let mut scan: Vec<RunEventRow> = ledger;
+                    scan.extend(closures);
+                    scan.extend(
+                        self.archive
+                            .list_events_by_kind_prefix("collab_reply", &since, 500)
+                            .unwrap_or_default(),
+                    );
+                    scan.extend(
+                        self.archive
+                            .list_events_by_kind_prefix("delegation_aborted", &since, 200)
+                            .unwrap_or_default(),
+                    );
+                    if let Some(conflict) = find_active_delegation_conflict(&task_id, &scan) {
+                        // 留痕拒绝（账本事件），便于事后审计孪生派发企图。
+                        let _ = self.archive.record_event(
+                            &hub.id,
+                            &caller_session.id,
+                            "delegation_dedupe_rejected",
+                            &json!({
+                                "task_id": conflict.task_id,
+                                "in_flight_target_agent_id": conflict.target_agent_id,
+                                "delegated_at": conflict.delegated_at,
+                                "attempted_target_agent_id": target_agent.id,
+                                "force": false,
+                            }),
+                        );
+                        return ToolExecutionOutput::err(format!(
+                            "active delegation already running for task_id '{}' (target agent '{}', delegated at {}); \
+                             re-dispatching now would spawn a twin worker double-writing the same file domain. \
+                             Wait for its callback, or pass force: true to explicitly take over (relay/merge semantics)",
+                            conflict.task_id, conflict.target_agent_id, conflict.delegated_at
+                        ));
+                    }
+                }
 
                 let delegated_prompt = format!(
                     "[Delegated by {} · task_id={}]\n{}",
@@ -258,6 +385,19 @@ impl Runtime {
                                 events,
                             );
                         }
+                        // #93 闸门闭环口径：同步委派即时交付，不走 fork 回调队列，须显式落
+                        // `fork_callback_delivered`（fork_session_ids 含 task_id，与 fork.rs
+                        // 回调管线同构）——否则同卡重派会被去重闸误判为活跃在途。
+                        let _ = self.archive.record_event(
+                            &hub.id,
+                            &caller_session.id,
+                            "fork_callback_delivered",
+                            &json!({
+                                "fork_session_ids": [task_id.clone()],
+                                "triggered_turn": false,
+                                "sync_delegation": true,
+                            }),
+                        );
                         self.publish_event(
                             &hub.id,
                             &events.cloned(),
@@ -291,6 +431,18 @@ impl Runtime {
                                 events,
                             );
                         }
+                        // #93 闸门闭环口径：同步委派失败同样闭环，允许同卡重派（失败≠在途）。
+                        let _ = self.archive.record_event(
+                            &hub.id,
+                            &caller_session.id,
+                            "fork_callback_delivered",
+                            &json!({
+                                "fork_session_ids": [task_id.clone()],
+                                "triggered_turn": false,
+                                "sync_delegation": true,
+                                "ok": false,
+                            }),
+                        );
                         self.publish_event(
                             &hub.id,
                             &events.cloned(),
