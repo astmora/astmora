@@ -15,14 +15,20 @@ pub use acp::{
     AcpAgentInfo, AcpAgentSpec, AcpCatalog, AcpEvent, AcpMcpServer, AcpMcpTransport, AcpOptionItem,
     AcpPromptBlock, AcpRuntime, AcpTransport, AcpTurnOutcome, AcpTurnRequest, AcpUsage,
 };
-pub use client::{ApiLlmClient, EventSink, LlmClient, ProviderScanReport, ProviderTestReport};
-pub use error::{AcpError, LlmError};
+pub use client::{
+    ApiLlmClient, EventSink, LlmClient, ProviderScanReport, ProviderTestReport,
+    find_group_of_model, is_failover_eligible_error, route_supports_request,
+};
+pub use error::{
+    is_network_connect_text, is_quota_billing_text, is_router_error_text, AcpError, LlmError,
+};
 pub use protocol::{build_upstream_payload, SseDecoder};
 pub use store::{LlmFileConfig, LlmLogPruneReport, LlmStore};
 pub use types::{
-    CallLogEntry, CallLogRow, CompletionRequest, CompletionResponse, ImageAttachment, LlmMessage,
-    LlmStreamEvent, MessageRole, ModelConfig, ModelRoute, Protocol, ProviderConfig, ResponseFormat,
-    TokenUsage, ToolCall, ToolChoice, ToolDefinition,
+    CallLogEntry, CallLogRow, CompletionRequest, CompletionResponse, FallbackPolicy,
+    ImageAttachment, LlmMessage, LlmStreamEvent, MessageRole, ModelConfig, ModelGroupConfig,
+    ModelRoute, Protocol, ProviderConfig, ResponseFormat, TokenUsage, ToolCall, ToolChoice,
+    ToolDefinition,
 };
 pub use vendor::Vendor;
 

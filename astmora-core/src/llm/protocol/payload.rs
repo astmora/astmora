@@ -25,8 +25,14 @@ pub fn build_upstream_payload_with_format(
     let protocol = route.effective_protocol();
     match protocol {
         Protocol::OpenAiChat => (protocol, build_chat_payload(route, req, response_format)),
-        Protocol::OpenAiResponses => (protocol, build_responses_payload(route, req, response_format)),
-        Protocol::AnthropicMessages => (protocol, build_anthropic_payload(route, req, response_format)),
+        Protocol::OpenAiResponses => (
+            protocol,
+            build_responses_payload(route, req, response_format),
+        ),
+        Protocol::AnthropicMessages => (
+            protocol,
+            build_anthropic_payload(route, req, response_format),
+        ),
     }
 }
 
@@ -78,7 +84,10 @@ pub fn build_chat_payload(
     }
 
     if let Some(fmt) = response_format {
-        payload.insert("response_format".into(), serialize_openai_response_format(fmt));
+        payload.insert(
+            "response_format".into(),
+            serialize_openai_response_format(fmt),
+        );
     }
 
     route
@@ -777,11 +786,14 @@ mod tests {
             messages: vec![LlmMessage::user_with_images("看图", vec![img])],
             ..Default::default()
         };
-        let (_, chat) = build_upstream_payload(&route(Vendor::OpenAi, Protocol::OpenAiChat, "gpt-4o"), &req);
+        let (_, chat) =
+            build_upstream_payload(&route(Vendor::OpenAi, Protocol::OpenAiChat, "gpt-4o"), &req);
         assert_eq!(chat["messages"][0]["content"][1]["type"], "image_url");
 
-        let (_, resp) =
-            build_upstream_payload(&route(Vendor::OpenAi, Protocol::OpenAiResponses, "gpt-4o"), &req);
+        let (_, resp) = build_upstream_payload(
+            &route(Vendor::OpenAi, Protocol::OpenAiResponses, "gpt-4o"),
+            &req,
+        );
         assert_eq!(resp["input"][0]["content"][1]["type"], "input_image");
     }
 
@@ -827,10 +839,7 @@ mod tests {
         assert_eq!(payload["system"][0]["cache_control"]["type"], "ephemeral");
         assert_eq!(payload["tools"][0]["cache_control"]["type"], "ephemeral");
         assert_eq!(payload["tool_choice"]["type"], "any");
-        assert_eq!(
-            payload["output_config"]["format"]["type"],
-            "json_schema"
-        );
+        assert_eq!(payload["output_config"]["format"]["type"], "json_schema");
         assert_eq!(
             payload["output_config"]["format"]["schema"]["properties"]["ok"]["type"],
             "boolean"
@@ -845,10 +854,7 @@ mod tests {
         assert_eq!(msgs[1]["content"][1]["type"], "tool_use");
         assert_eq!(msgs[2]["role"], "user");
         assert_eq!(msgs[2]["content"][0]["type"], "tool_result");
-        assert_eq!(
-            msgs[2]["content"][0]["cache_control"]["type"],
-            "ephemeral"
-        );
+        assert_eq!(msgs[2]["content"][0]["cache_control"]["type"], "ephemeral");
 
         let chat_req = CompletionRequest {
             model: "gpt-4o".into(),
@@ -923,7 +929,12 @@ mod tests {
                 .collect();
             assert_eq!(
                 types,
-                vec!["message", "message", "function_call", "function_call_output"],
+                vec![
+                    "message",
+                    "message",
+                    "function_call",
+                    "function_call_output"
+                ],
                 "unencrypted plaintext reasoning must be omitted for {vendor:?}: {types:?}"
             );
         }
@@ -987,7 +998,12 @@ mod tests {
             .collect();
         assert_eq!(
             enc_types,
-            vec!["message", "reasoning", "function_call", "function_call_output"]
+            vec![
+                "message",
+                "reasoning",
+                "function_call",
+                "function_call_output"
+            ]
         );
     }
 
@@ -1006,7 +1022,10 @@ mod tests {
                 &route(vendor, Protocol::OpenAiResponses, "glm-5.3"),
                 &base_req,
             );
-            assert_eq!(payload["prompt_cache_key"], json!("astmora:coder:chat-abc123"));
+            assert_eq!(
+                payload["prompt_cache_key"],
+                json!("astmora:coder:chat-abc123")
+            );
         }
 
         // Long IDs hash deterministically down to <= 64 bytes.
@@ -1041,10 +1060,8 @@ mod tests {
 
         // Unsupported Responses vendors (Kimi, VolcArk) omit prompt_cache_key.
         for vendor in [Vendor::Kimi, Vendor::VolcArk] {
-            let (_, other_payload) = build_upstream_payload(
-                &route(vendor, Protocol::OpenAiResponses, "k3"),
-                &base_req,
-            );
+            let (_, other_payload) =
+                build_upstream_payload(&route(vendor, Protocol::OpenAiResponses, "k3"), &base_req);
             assert!(
                 other_payload.get("prompt_cache_key").is_none(),
                 "vendor {vendor:?} should not emit prompt_cache_key"
@@ -1078,7 +1095,10 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
-        assert!(!long_key.is_empty() && long_key.len() <= 64, "key={long_key:?}");
+        assert!(
+            !long_key.is_empty() && long_key.len() <= 64,
+            "key={long_key:?}"
+        );
         // Missing window_id omits prompt_cache_key.
         req.window_id = None;
         assert!(build_chat_payload(&glm_route, &req, None)
@@ -1087,7 +1107,13 @@ mod tests {
         // Vendors without documented prompt_cache_key support must not receive it.
         req.agent_id = Some("coder".into());
         req.window_id = Some("chat-abc123".into());
-        for vendor in [Vendor::Kimi, Vendor::VolcArk, Vendor::DeepSeek, Vendor::MiniMax, Vendor::Anthropic] {
+        for vendor in [
+            Vendor::Kimi,
+            Vendor::VolcArk,
+            Vendor::DeepSeek,
+            Vendor::MiniMax,
+            Vendor::Anthropic,
+        ] {
             let r = route(vendor, Protocol::OpenAiChat, "upstream");
             assert!(
                 build_chat_payload(&r, &req, None)
@@ -1112,12 +1138,22 @@ mod tests {
             messages: vec![LlmMessage::user("fix bug 2")],
             ..fork_a.clone()
         };
-        let (_, payload_a) =
-            build_upstream_payload(&route(Vendor::OpenAi, Protocol::OpenAiResponses, "gpt-5.6-sol"), &fork_a);
-        let (_, payload_b) =
-            build_upstream_payload(&route(Vendor::OpenAi, Protocol::OpenAiResponses, "gpt-5.6-sol"), &fork_b);
-        assert_eq!(payload_a["prompt_cache_key"], json!("astmora:coder:fork-1111aaaa"));
-        assert_eq!(payload_b["prompt_cache_key"], json!("astmora:coder:fork-2222bbbb"));
+        let (_, payload_a) = build_upstream_payload(
+            &route(Vendor::OpenAi, Protocol::OpenAiResponses, "gpt-5.6-sol"),
+            &fork_a,
+        );
+        let (_, payload_b) = build_upstream_payload(
+            &route(Vendor::OpenAi, Protocol::OpenAiResponses, "gpt-5.6-sol"),
+            &fork_b,
+        );
+        assert_eq!(
+            payload_a["prompt_cache_key"],
+            json!("astmora:coder:fork-1111aaaa")
+        );
+        assert_eq!(
+            payload_b["prompt_cache_key"],
+            json!("astmora:coder:fork-2222bbbb")
+        );
         assert_ne!(payload_a["prompt_cache_key"], payload_b["prompt_cache_key"]);
     }
 }

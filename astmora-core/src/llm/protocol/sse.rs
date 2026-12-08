@@ -334,7 +334,12 @@ impl SseDecoder {
         }
     }
 
-    fn dispatch_json(&mut self, event_name: Option<&str>, json: &Value, out: &mut Vec<LlmStreamEvent>) {
+    fn dispatch_json(
+        &mut self,
+        event_name: Option<&str>,
+        json: &Value,
+        out: &mut Vec<LlmStreamEvent>,
+    ) {
         match self.protocol {
             Protocol::OpenAiChat => self.decode_chat_json(json, out),
             Protocol::OpenAiResponses => self.decode_responses_json(event_name, json, out),
@@ -348,7 +353,11 @@ impl SseDecoder {
             self.progress_ticks += 1;
             return;
         }
-        if let Some(id) = json.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        if let Some(id) = json
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
             self.response_id = id.to_owned();
         }
         if let Some(model) = json
@@ -412,10 +421,16 @@ impl SseDecoder {
                     // early to unlock mid-stream speculative read-only execution.
                     if !self.tool_builders.contains_key(&index) {
                         for (&prev_idx, prev) in self.tool_builders.iter_mut() {
-                            if prev_idx >= index || prev.emitted_early || prev.name.is_empty() || prev.id.is_empty() {
+                            if prev_idx >= index
+                                || prev.emitted_early
+                                || prev.name.is_empty()
+                                || prev.id.is_empty()
+                            {
                                 continue;
                             }
-                            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&prev.arguments) {
+                            if let Ok(Value::Object(map)) =
+                                serde_json::from_str::<Value>(&prev.arguments)
+                            {
                                 prev.emitted_early = true;
                                 self.emitted_call_ids.insert(prev.id.clone());
                                 out.push(LlmStreamEvent::ToolCall(ToolCall {
@@ -679,7 +694,11 @@ impl SseDecoder {
         match kind {
             "message_start" => {
                 if let Some(msg) = json.get("message") {
-                    if let Some(id) = msg.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    if let Some(id) = msg
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
                         self.response_id = id.to_owned();
                     }
                     if let Some(model) = msg
@@ -699,9 +718,8 @@ impl SseDecoder {
                                 .prompt_tokens
                                 .saturating_add(usage.cached_tokens.unwrap_or(0))
                                 .saturating_add(created.unwrap_or(0));
-                            usage.total_tokens = usage
-                                .prompt_tokens
-                                .saturating_add(usage.completion_tokens);
+                            usage.total_tokens =
+                                usage.prompt_tokens.saturating_add(usage.completion_tokens);
                             self.anthropic_usage = Some(usage.clone());
                             self.usage = Some(usage.clone());
                             self.progress_ticks += 1;
@@ -852,8 +870,9 @@ impl SseDecoder {
                 }
                 if let Some(usage_val) = json.get("usage") {
                     let mut merged = self.anthropic_usage.clone().unwrap_or_default();
-                    if let Some(cached) =
-                        usage_val.get("cache_read_input_tokens").and_then(Value::as_u64)
+                    if let Some(cached) = usage_val
+                        .get("cache_read_input_tokens")
+                        .and_then(Value::as_u64)
                     {
                         merged.cached_tokens = Some(sat_u32(cached));
                     }
@@ -1105,11 +1124,7 @@ mod tests {
     #[test]
     fn split_multibyte_utf8_across_chunks_stays_intact() {
         let frame = b"data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\xe4\xb8\xad\xe6\x96\x87\xe5\x86\x85\xe5\xae\xb9\"}}]}\n\n";
-        let cut = frame
-            .windows(3)
-            .position(|w| w == "中".as_bytes())
-            .unwrap()
-            + 1;
+        let cut = frame.windows(3).position(|w| w == "中".as_bytes()).unwrap() + 1;
         let mut decoder = SseDecoder::new(Protocol::OpenAiChat, "m", "p");
         decoder.push(&frame[..cut]);
         decoder.push(&frame[cut..]);
@@ -1156,7 +1171,10 @@ mod tests {
             "\n\n"
         );
         let ev1 = decoder.push(chunk1.as_bytes());
-        assert!(ev1.is_empty(), "single call not finalized until next index or stream end");
+        assert!(
+            ev1.is_empty(),
+            "single call not finalized until next index or stream end"
+        );
 
         // Starting index 1 immediately emits the already-complete index 0 call mid-stream!
         let chunk2 = concat!(
@@ -1361,7 +1379,10 @@ mod tests {
         let mut capped = SseDecoder::new(Protocol::OpenAiChat, "m", "p");
         let events = capped.push_with_limit(b"data: {\"choices\":[]}", 4);
         assert!(events.is_empty());
-        assert!(capped.pending.is_empty(), "pending must be released on overflow");
+        assert!(
+            capped.pending.is_empty(),
+            "pending must be released on overflow"
+        );
         let reason = capped
             .upstream_error
             .clone()
@@ -1369,7 +1390,10 @@ mod tests {
         assert!(reason.contains("exceeded 4 bytes limit"), "got {reason}");
         assert!(capped.saw_terminal_event());
         assert!(capped.push(b"data: {\"choices\":[]}\n\n").is_empty());
-        assert!(capped.pending.is_empty(), "overflowed decoder must not buffer again");
+        assert!(
+            capped.pending.is_empty(),
+            "overflowed decoder must not buffer again"
+        );
     }
 
     #[test]
@@ -1404,8 +1428,8 @@ mod tests {
     }
 
     #[test]
-    fn responses_completed_output_overrides_stale_partial_streamed_deltas_and_zero_arg_chat_tool_normalizes_to_object()
-    {
+    fn responses_completed_output_overrides_stale_partial_streamed_deltas_and_zero_arg_chat_tool_normalizes_to_object(
+    ) {
         let mut responses = SseDecoder::new(Protocol::OpenAiResponses, "gpt-5", "openai");
         let stream = concat!(
             "event: response.output_item.added\n",

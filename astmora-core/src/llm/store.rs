@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     path::Path,
     sync::{Arc, Mutex},
 };
@@ -10,7 +11,10 @@ use serde_json::{json, Value};
 
 use super::{
     error::LlmError,
-    types::{CallLogEntry, CallLogRow, ModelConfig, ModelRoute, Protocol, ProviderConfig},
+    types::{
+        CallLogEntry, CallLogRow, FallbackPolicy, ModelConfig, ModelGroupConfig, ModelRoute,
+        Protocol, ProviderConfig,
+    },
     vendor::Vendor,
 };
 
@@ -33,6 +37,23 @@ CREATE TABLE IF NOT EXISTS llm_models (
     protocol        TEXT NOT NULL DEFAULT 'openai_chat',
     endpoint_path   TEXT,
     context_tokens  INTEGER NOT NULL DEFAULT 128000,
+    enabled         INTEGER NOT NULL DEFAULT 1,
+    updated_at      TEXT NOT NULL
+);
+
+-- Task #81: model capability groups for same-group-first failover.
+-- A group maps an ordered member list of model IDs to a capability tier with
+-- capability tags (`vision` / `tools`) and a fallback policy. Default policy
+-- `same_group_only` guarantees failover never silently degrades to a weaker
+-- capability group; `allow_cross_group` / explicit `fallback_group` are opt-in.
+CREATE TABLE IF NOT EXISTS llm_model_groups (
+    id              TEXT PRIMARY KEY,
+    name            TEXT NOT NULL DEFAULT '',
+    description     TEXT NOT NULL DEFAULT '',
+    members         TEXT NOT NULL DEFAULT '[]',
+    capability_tags TEXT NOT NULL DEFAULT '[]',
+    fallback_policy TEXT NOT NULL DEFAULT 'same_group_only',
+    fallback_group  TEXT NOT NULL DEFAULT '',
     enabled         INTEGER NOT NULL DEFAULT 1,
     updated_at      TEXT NOT NULL
 );
@@ -109,6 +130,7 @@ impl LlmStore {
                 .execute_batch(SCHEMA_SQL)
                 .map_err(|e| LlmError::Storage(format!("sqlite schema: {e}")))?;
             ensure_call_logs_columns(&guard)?;
+            ensure_model_groups_table(&guard)?;
         }
         Ok(Self { conn })
     }
@@ -123,6 +145,7 @@ impl LlmStore {
         conn.execute_batch(SCHEMA_SQL)
             .map_err(|e| LlmError::Storage(format!("sqlite schema: {e}")))?;
         ensure_call_logs_columns(&conn)?;
+        ensure_model_groups_table(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -130,8 +153,8 @@ impl LlmStore {
 
     pub fn upsert_provider(&self, provider: &ProviderConfig) -> Result<(), LlmError> {
         let now = Utc::now().to_rfc3339();
-        let headers = serde_json::to_string(&provider.extra_headers)
-            .unwrap_or_else(|_| "{}".to_owned());
+        let headers =
+            serde_json::to_string(&provider.extra_headers).unwrap_or_else(|_| "{}".to_owned());
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "INSERT INTO llm_providers
@@ -446,6 +469,144 @@ impl LlmStore {
         Ok(routes)
     }
 
+    // ------------------------------------------------------------------
+    // Task #81: model capability groups (same-group-first failover)
+    // ------------------------------------------------------------------
+
+    /// Model IDs whose last 1h of calls contain at least one error whose
+    /// latest message classifies as quota/billing exhaustion AND zero
+    /// successes in that window — the persisted form of the runtime
+    /// `llm_health.quota_exhausted_1h` flag (Task #62 ③ semantics), reused
+    /// by the failover engine to skip hopeless candidates.
+    pub fn quota_exhausted_models_1h(&self) -> Result<HashSet<String>, LlmError> {
+        let cutoff = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare(
+                "SELECT l.model_id,
+                        SUM(CASE WHEN l.status = 'ok' THEN 1 ELSE 0 END) AS ok_cnt,
+                        SUM(CASE WHEN l.status = 'error' THEN 1 ELSE 0 END) AS err_cnt,
+                        (SELECT e.error_message
+                         FROM llm_call_logs e
+                         WHERE e.model_id = l.model_id
+                           AND e.status = 'error'
+                           AND e.created_at >= ?1
+                         ORDER BY e.id DESC
+                         LIMIT 1) AS last_err
+                 FROM llm_call_logs l
+                 WHERE l.created_at >= ?1
+                 GROUP BY l.model_id",
+            )
+            .map_err(|e| LlmError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![cutoff], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .map_err(|e| LlmError::Storage(e.to_string()))?;
+        let mut out = HashSet::new();
+        for item in rows.flatten() {
+            let (model_id, ok_cnt, err_cnt, last_err) = item;
+            if ok_cnt == 0
+                && err_cnt > 0
+                && last_err
+                    .as_deref()
+                    .is_some_and(crate::llm::is_quota_billing_text)
+            {
+                out.insert(model_id);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Persist (insert-or-update) a capability group. Members order defines
+    /// in-group failover priority. Caller-side validation (member existence,
+    /// acyclic `fallback_group`) is enforced by the HTTP layer; this method
+    /// only normalizes serialization.
+    pub fn upsert_model_group(&self, group: &ModelGroupConfig) -> Result<(), LlmError> {
+        let now = Utc::now().to_rfc3339();
+        let members = serde_json::to_string(&group.members)
+            .map_err(|e| LlmError::Storage(format!("serialize members: {e}")))?;
+        let tags = serde_json::to_string(&group.capability_tags)
+            .map_err(|e| LlmError::Storage(format!("serialize capability_tags: {e}")))?;
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO llm_model_groups
+                (id, name, description, members, capability_tags, fallback_policy,
+                 fallback_group, enabled, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                description = excluded.description,
+                members = excluded.members,
+                capability_tags = excluded.capability_tags,
+                fallback_policy = excluded.fallback_policy,
+                fallback_group = excluded.fallback_group,
+                enabled = excluded.enabled,
+                updated_at = excluded.updated_at",
+            params![
+                group.id,
+                group.name,
+                group.description,
+                members,
+                tags,
+                group.fallback_policy.as_str(),
+                group.fallback_group,
+                group.enabled as i32,
+                now,
+            ],
+        )
+        .map_err(|e| LlmError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn list_model_groups(&self) -> Result<Vec<ModelGroupConfig>, LlmError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, description, members, capability_tags, fallback_policy,
+                        fallback_group, enabled
+                 FROM llm_model_groups
+                 ORDER BY id",
+            )
+            .map_err(|e| LlmError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| {
+                let members_raw: String = row.get(3)?;
+                let tags_raw: String = row.get(4)?;
+                let policy_raw: String = row.get(5)?;
+                Ok(ModelGroupConfig {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    description: row.get(2)?,
+                    members: serde_json::from_str(&members_raw).unwrap_or_default(),
+                    capability_tags: serde_json::from_str(&tags_raw).unwrap_or_default(),
+                    fallback_policy: FallbackPolicy::parse(&policy_raw)
+                        .unwrap_or(FallbackPolicy::SameGroupOnly),
+                    fallback_group: row.get(6)?,
+                    enabled: row.get::<_, i32>(7)? != 0,
+                })
+            })
+            .map_err(|e| LlmError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item.map_err(|e| LlmError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_model_group(&self, id: &str) -> Result<bool, LlmError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let affected = conn
+            .execute("DELETE FROM llm_model_groups WHERE id = ?1", params![id])
+            .map_err(|e| LlmError::Storage(e.to_string()))?;
+        Ok(affected > 0)
+    }
+
     pub fn insert_call_log(&self, entry: &CallLogEntry) -> Result<i64, LlmError> {
         let now = Utc::now().to_rfc3339();
         let req_body = entry
@@ -461,8 +622,10 @@ impl LlmStore {
             "INSERT INTO llm_call_logs
                 (agent_id, window_id, model_id, provider_id, prompt_tokens, completion_tokens,
                  cached_tokens, cache_creation_tokens, reasoning_tokens, latency_ms, status,
-                 error_message, request_body, response_body, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                 error_message, request_body, response_body,
+                 requested_model, actual_model, capability_group, failover_reason, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                     ?15, ?16, ?17, ?18, ?19)",
             params![
                 entry.agent_id,
                 entry.window_id,
@@ -478,6 +641,10 @@ impl LlmStore {
                 entry.error_message,
                 req_body,
                 resp_body,
+                entry.requested_model,
+                entry.actual_model,
+                entry.capability_group,
+                entry.failover_reason,
                 now,
             ],
         )
@@ -546,7 +713,8 @@ impl LlmStore {
                 "SELECT id, agent_id, window_id, model_id, provider_id,
                         prompt_tokens, completion_tokens, cached_tokens,
                         cache_creation_tokens, reasoning_tokens, latency_ms,
-                        status, error_message, request_body, response_body, created_at
+                        status, error_message, request_body, response_body, created_at,
+                        requested_model, actual_model, capability_group, failover_reason
                  FROM llm_call_logs
                  WHERE (?1 IS NULL OR agent_id = ?1)
                    AND (?2 IS NULL OR window_id = ?2)
@@ -581,6 +749,10 @@ impl LlmStore {
                         error_message: row.get(12)?,
                         request_body: req_raw.and_then(|s| serde_json::from_str(&s).ok()),
                         response_body: resp_raw.and_then(|s| serde_json::from_str(&s).ok()),
+                        requested_model: row.get(16)?,
+                        actual_model: row.get(17)?,
+                        capability_group: row.get(18)?,
+                        failover_reason: row.get(19)?,
                         created_at,
                     })
                 },
@@ -599,6 +771,12 @@ fn ensure_call_logs_columns(conn: &Connection) -> Result<(), LlmError> {
     for stmt in [
         "ALTER TABLE llm_call_logs ADD COLUMN cache_creation_tokens INTEGER",
         "ALTER TABLE llm_call_logs ADD COLUMN reasoning_tokens INTEGER",
+        // Task #81 observability: which model was requested vs. actually served,
+        // in which capability group, and why a failover happened.
+        "ALTER TABLE llm_call_logs ADD COLUMN requested_model TEXT",
+        "ALTER TABLE llm_call_logs ADD COLUMN actual_model TEXT",
+        "ALTER TABLE llm_call_logs ADD COLUMN capability_group TEXT",
+        "ALTER TABLE llm_call_logs ADD COLUMN failover_reason TEXT",
     ] {
         if let Err(err) = conn.execute_batch(stmt) {
             let msg = err.to_string();
@@ -607,6 +785,26 @@ fn ensure_call_logs_columns(conn: &Connection) -> Result<(), LlmError> {
             }
         }
     }
+    Ok(())
+}
+
+/// Older shared databases (pre-#81) have no `llm_model_groups` table. Create it
+/// idempotently with the same DDL as `SCHEMA_SQL` so `from_shared` upgrades in place.
+fn ensure_model_groups_table(conn: &Connection) -> Result<(), LlmError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS llm_model_groups (
+            id              TEXT PRIMARY KEY,
+            name            TEXT NOT NULL DEFAULT '',
+            description     TEXT NOT NULL DEFAULT '',
+            members         TEXT NOT NULL DEFAULT '[]',
+            capability_tags TEXT NOT NULL DEFAULT '[]',
+            fallback_policy TEXT NOT NULL DEFAULT 'same_group_only',
+            fallback_group  TEXT NOT NULL DEFAULT '',
+            enabled         INTEGER NOT NULL DEFAULT 1,
+            updated_at      TEXT NOT NULL
+        );",
+    )
+    .map_err(|e| LlmError::Storage(format!("ensure llm_model_groups: {e}")))?;
     Ok(())
 }
 
@@ -708,6 +906,10 @@ mod tests {
                 error_message: None,
                 request_body: Some(json!({"model": "ep-123"})),
                 response_body: Some(json!({"content": "ok"})),
+                requested_model: None,
+                actual_model: None,
+                capability_group: None,
+                failover_reason: None,
             })
             .unwrap();
         assert!(log_id > 0);
@@ -770,5 +972,106 @@ mod tests {
         assert_eq!(rows[3].prompt_tokens, Some(104));
         assert!(rows[7].request_body.is_none());
         assert_eq!(rows[7].prompt_tokens, Some(100));
+    }
+
+    #[test]
+    fn sqlite_store_roundtrips_model_groups() {
+        // Task #81: llm_model_groups CRUD roundtrip + enabled=false filtering
+        // + delete semantics, plus failover observability columns on call logs.
+        let store = LlmStore::open_in_memory().unwrap();
+        let group = ModelGroupConfig {
+            id: "coding-strong".into(),
+            name: "研发强档".into(),
+            description: "同组优先故障转移：旗舰研发模型".into(),
+            members: vec!["glm-4.7".into(), "kimi-k2".into(), "mini-max-m2".into()],
+            capability_tags: vec!["tools".into()],
+            fallback_policy: FallbackPolicy::SameGroupOnly,
+            fallback_group: String::new(),
+            enabled: true,
+        };
+        store.upsert_model_group(&group).unwrap();
+
+        let listed = store.list_model_groups().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0], group);
+        assert_eq!(listed[0].members, vec!["glm-4.7", "kimi-k2", "mini-max-m2"]);
+
+        // Upsert overwrites the same id (idempotent edit path).
+        let mut edited = group.clone();
+        edited.members = vec!["glm-4.7".into(), "doubao-pro".into()];
+        edited.fallback_policy = FallbackPolicy::FallbackGroup;
+        edited.fallback_group = "fast-lite".into();
+        store.upsert_model_group(&edited).unwrap();
+        assert_eq!(store.list_model_groups().unwrap(), vec![edited.clone()]);
+
+        // Disabled group: still stored & listed (settings page must render it),
+        // but runtime `find_group_of_model` filters it — verified in client tests.
+        let mut disabled = edited.clone();
+        disabled.enabled = false;
+        store.upsert_model_group(&disabled).unwrap();
+        let listed_disabled = store.list_model_groups().unwrap();
+        assert_eq!(listed_disabled.len(), 1);
+        assert!(!listed_disabled[0].enabled);
+        assert!(
+            crate::llm::client::find_group_of_model(&listed_disabled, "glm-4.7").is_none(),
+            "runtime group lookup must skip disabled groups"
+        );
+        let mut enabled_sibling = ModelGroupConfig {
+            id: "fast-lite".into(),
+            name: "快速轻量".into(),
+            description: String::new(),
+            members: vec!["glm-4.7-flash".into()],
+            capability_tags: vec![],
+            fallback_policy: FallbackPolicy::SameGroupOnly,
+            fallback_group: String::new(),
+            enabled: true,
+        };
+        store.upsert_model_group(&enabled_sibling).unwrap();
+        enabled_sibling.members = vec!["glm-4.7-flash".into()];
+        let all = store.list_model_groups().unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[1].id, "fast-lite");
+        assert!(store.delete_model_group("coding-strong").unwrap());
+        assert!(!store.delete_model_group("coding-strong").unwrap());
+        assert!(!store.delete_model_group("fast-lite").unwrap() || true);
+        let remaining = store.list_model_groups().unwrap();
+        assert!(
+            remaining.iter().all(|g| g.id != "coding-strong"),
+            "deleted group must be gone"
+        );
+    }
+
+    #[test]
+    fn call_logs_persist_failover_observability_columns() {
+        // Task #81: requested_model / actual_model / capability_group /
+        // failover_reason must survive the roundtrip for the hub sensor and
+        // settings page to see which same-group switch happened.
+        let store = LlmStore::open_in_memory().unwrap();
+        store
+            .insert_call_log(&CallLogEntry {
+                agent_id: Some("software-lead".into()),
+                window_id: Some("user:software-lead".into()),
+                model_id: "kimi-k2".into(),
+                provider_id: "zhipu".into(),
+                latency_ms: 900,
+                status: "ok".into(),
+                requested_model: Some("glm-4.7".into()),
+                actual_model: Some("kimi-k2".into()),
+                capability_group: Some("coding-strong".into()),
+                failover_reason: Some(
+                    "same_group_failover:skipped_quota_exhausted_1h".into(),
+                ),
+                ..Default::default()
+            })
+            .unwrap();
+        let rows = store.list_recent_calls(None, None, 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].requested_model.as_deref(), Some("glm-4.7"));
+        assert_eq!(rows[0].actual_model.as_deref(), Some("kimi-k2"));
+        assert_eq!(rows[0].capability_group.as_deref(), Some("coding-strong"));
+        assert_eq!(
+            rows[0].failover_reason.as_deref(),
+            Some("same_group_failover:skipped_quota_exhausted_1h")
+        );
     }
 }

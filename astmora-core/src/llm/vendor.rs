@@ -134,7 +134,10 @@ impl Vendor {
                 }
             }
             Self::VolcArk => {
-                if model.contains("seed") || model.contains("doubao-1-5") || model.contains("doubao-1.5") {
+                if model.contains("seed")
+                    || model.contains("doubao-1-5")
+                    || model.contains("doubao-1.5")
+                {
                     256_000
                 } else {
                     128_000
@@ -337,7 +340,12 @@ mod tests {
     #[test]
     fn vendor_resolution_detects_known_providers() {
         assert_eq!(
-            Vendor::resolve("", "ark", "https://ark.cn-beijing.volces.com/api/v3", "ep-1"),
+            Vendor::resolve(
+                "",
+                "ark",
+                "https://ark.cn-beijing.volces.com/api/v3",
+                "ep-1"
+            ),
             Vendor::VolcArk
         );
         assert_eq!(
@@ -360,13 +368,25 @@ mod tests {
 
     #[test]
     fn default_context_tokens_infers_modern_model_windows() {
-        assert_eq!(Vendor::MiniMax.default_context_tokens("MiniMax-M3"), 200_000);
+        assert_eq!(
+            Vendor::MiniMax.default_context_tokens("MiniMax-M3"),
+            200_000
+        );
         assert_eq!(Vendor::Glm.default_context_tokens("glm-5.3"), 200_000);
         assert_eq!(Vendor::Kimi.default_context_tokens("kimi-k2.5"), 256_000);
-        assert_eq!(Vendor::OpenAi.default_context_tokens("claude-opus-4-6"), 200_000);
+        assert_eq!(
+            Vendor::OpenAi.default_context_tokens("claude-opus-4-6"),
+            200_000
+        );
         assert_eq!(Vendor::OpenAi.default_context_tokens("gpt-5.4"), 256_000);
-        assert_eq!(Vendor::OpenAi.default_context_tokens("gemini-2.5-pro"), 1_000_000);
-        assert_eq!(Vendor::DeepSeek.default_context_tokens("deepseek-reasoner"), 128_000);
+        assert_eq!(
+            Vendor::OpenAi.default_context_tokens("gemini-2.5-pro"),
+            1_000_000
+        );
+        assert_eq!(
+            Vendor::DeepSeek.default_context_tokens("deepseek-reasoner"),
+            128_000
+        );
     }
 
     #[test]
@@ -379,6 +399,9 @@ mod tests {
         };
         Vendor::Glm.adapt_responses_payload(&mut payload, &req, "glm-5.3");
         assert_eq!(payload["max_output_tokens"], json!(6144));
-        assert_eq!(payload["reasoning"], json!({ "effort": "low", "summary": "auto" }));
+        assert_eq!(
+            payload["reasoning"],
+            json!({ "effort": "low", "summary": "auto" })
+        );
     }
 }

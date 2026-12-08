@@ -8,9 +8,18 @@ use super::vendor::Vendor;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Protocol {
     #[default]
-    #[serde(rename = "openai_chat", alias = "chat", alias = "chat_completions", alias = "open_ai_chat")]
+    #[serde(
+        rename = "openai_chat",
+        alias = "chat",
+        alias = "chat_completions",
+        alias = "open_ai_chat"
+    )]
     OpenAiChat,
-    #[serde(rename = "openai_responses", alias = "responses", alias = "open_ai_responses")]
+    #[serde(
+        rename = "openai_responses",
+        alias = "responses",
+        alias = "open_ai_responses"
+    )]
     OpenAiResponses,
     #[serde(rename = "anthropic_messages", alias = "anthropic", alias = "messages")]
     AnthropicMessages,
@@ -91,6 +100,68 @@ pub struct ModelRoute {
     pub context_tokens: u32,
     /// When true, bypass vendor protocol overrides (e.g., direct Responses endpoint).
     pub strict_protocol: bool,
+}
+
+/// Task #81: fallback policy of a model capability group.
+///
+/// `SameGroupOnly` (default) forbids silent cross-group degradation: when every
+/// healthy member of the group is unavailable, the call fails with a clear
+/// error instead of dropping to a weaker capability tier.
+/// `AllowCrossGroup` opts in to falling through to legacy env fallback models
+/// after the group is exhausted; `FallbackGroup(name)` chains to one explicit
+/// other group as the last resort.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FallbackPolicy {
+    #[default]
+    #[serde(rename = "same_group_only")]
+    SameGroupOnly,
+    #[serde(rename = "allow_cross_group")]
+    AllowCrossGroup,
+    #[serde(rename = "fallback_group")]
+    FallbackGroup,
+}
+
+impl FallbackPolicy {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "same_group_only" => Ok(Self::SameGroupOnly),
+            "allow_cross_group" => Ok(Self::AllowCrossGroup),
+            "fallback_group" => Ok(Self::FallbackGroup),
+            other => Err(format!("unsupported fallback_policy: {other}")),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SameGroupOnly => "same_group_only",
+            Self::AllowCrossGroup => "allow_cross_group",
+            Self::FallbackGroup => "fallback_group",
+        }
+    }
+}
+
+/// Task #81: a model capability group — an ordered member list of model IDs
+/// forming one capability tier (`members` order = in-group failover priority),
+/// capability tags (`vision` / `tools`) used by the capability-consistency
+/// guard, and the fallback policy.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ModelGroupConfig {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub members: Vec<String>,
+    #[serde(default)]
+    pub capability_tags: Vec<String>,
+    #[serde(default)]
+    pub fallback_policy: FallbackPolicy,
+    /// Only meaningful when `fallback_policy == FallbackGroup`.
+    #[serde(default)]
+    pub fallback_group: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
 }
 
 impl ModelRoute {
@@ -328,6 +399,19 @@ pub struct CallLogEntry {
     pub error_message: Option<String>,
     pub request_body: Option<Value>,
     pub response_body: Option<Value>,
+    /// Task #81 failover observability: the model the caller asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_model: Option<String>,
+    /// Task #81: the model that actually served (or errored on) this call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_model: Option<String>,
+    /// Task #81: capability group of the serving route ("" when ungrouped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability_group: Option<String>,
+    /// Task #81: why this route was selected/switched
+    /// (e.g. `same_group_failover:primary_quota_exhausted_1h`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failover_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -349,6 +433,14 @@ pub struct CallLogRow {
     pub error_message: Option<String>,
     pub request_body: Option<Value>,
     pub response_body: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failover_reason: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 

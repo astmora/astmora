@@ -14,6 +14,10 @@ pub const DEFAULT_LLM_TIMEOUT_SECS: u64 = 600;
 pub const DEFAULT_LLM_MAX_RETRIES: usize = 6;
 pub const DEFAULT_LLM_STREAM_RETRIES: usize = 2;
 const MAX_RETRY_BACKOFF_SECS: u64 = 32;
+/// Budget for the one-shot TCP reachability pre-probe. Hard-fail signatures
+/// (refused / no-route / unreachable) return in well under a second; this
+/// timeout only bounds the worst "host silently drops SYN" case.
+pub const UNREACHABLE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Build a streaming HTTP client with TCP keepalive and idle-pool pruning,
 /// without a fixed whole-request timeout that would sever active long streams.
@@ -57,13 +61,125 @@ pub fn transport_retryable(error: &reqwest::Error) -> bool {
     error.is_connect() || error.is_timeout() || error.is_request() || error.is_body()
 }
 
+/// One-shot TCP reachability pre-probe against the gateway's host:port.
+///
+/// Purpose: when the primary LAN gateway host is powered off / unplugged
+/// (observed 2026-12-08: `No route to host` on 192.168.31.216:8317), the full
+/// retry ladder (connect timeout x exponential backoff) burns minutes before
+/// failing. This probe fails in milliseconds-to-seconds so routing can skip
+/// straight to fallback providers, and callers can classify the failure as
+/// network-class (`LlmError::Unreachable`) instead of a model defect.
+///
+/// A successful TCP connect is immediately closed again — it proves L3/L4
+/// reachability only, and is far cheaper than an HTTP round-trip.
+pub async fn probe_gateway_reachable(url: &str) -> Result<(), LlmError> {
+    let addr = probe_target(url)?;
+    let addr_for_log = addr.clone();
+    // `tokio::time::timeout` yields `Result<io::Result<TcpStream>, Elapsed>`; flatten explicitly
+    // so the type of `probed` matches both the Ok and Err arms below.
+    let probed: Result<std::io::Result<tokio::net::TcpStream>, tokio::time::error::Elapsed> =
+        tokio::time::timeout(UNREACHABLE_PROBE_TIMEOUT, async move {
+            tokio::net::TcpStream::connect(&addr).await
+        })
+        .await;
+    match probed {
+        Ok(Ok(_stream)) => Ok(()),
+        Ok(Err(io_err)) => Err(LlmError::Unreachable(format!(
+            "connect probe failed for {addr_for_log}: {io_err}"
+        ))),
+        Err(_elapsed) => Err(LlmError::Unreachable(format!(
+            "connect probe timeout after {}s for {addr_for_log}",
+            UNREACHABLE_PROBE_TIMEOUT.as_secs()
+        ))),
+    }
+}
+
+/// Synchronous twin of `probe_gateway_reachable` for callers running outside
+/// an async context (hub health sensors on the autonomy loop). Same 2s budget,
+/// same `LlmError::Unreachable` classification.
+pub fn probe_gateway_reachable_sync(url: &str) -> Result<(), LlmError> {
+    let addr = probe_target(url)?;
+    let addr_for_log = addr.clone();
+    // std TcpStream::connect_timeout requires a SocketAddr; resolve first.
+    let host_port = addr
+        .rsplit_once(':')
+        .ok_or_else(|| LlmError::InvalidConfig(format!("probe addr missing port: {addr}")))?;
+    let (host, port) = (host_port.0, host_port.1);
+    let port: u16 = port
+        .parse()
+        .map_err(|e| LlmError::InvalidConfig(format!("probe port parse: {e}")))?;
+    use std::net::ToSocketAddrs;
+    let mut addrs: Vec<std::net::SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| LlmError::Unreachable(format!("probe DNS resolve failed for {addr}: {e}")))?
+        .collect();
+    let Some(target) = addrs.pop() else {
+        return Err(LlmError::Unreachable(format!(
+            "probe DNS resolved no addresses for {addr}"
+        )));
+    };
+    match std::net::TcpStream::connect_timeout(&target, UNREACHABLE_PROBE_TIMEOUT) {
+        Ok(_stream) => Ok(()),
+        Err(io_err) => Err(LlmError::Unreachable(format!(
+            "connect probe failed for {addr_for_log}: {io_err}"
+        ))),
+    }
+}
+
+fn probe_target(url: &str) -> Result<String, LlmError> {
+    // Minimal authority extraction without pulling an extra `url` dependency:
+    // strip scheme, then take everything up to path/query/fragment.
+    let no_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    let authority = no_scheme.split(['/', '?', '#']).next().unwrap_or(no_scheme);
+    if authority.is_empty() {
+        return Err(LlmError::InvalidConfig(format!(
+            "gateway url has no authority: {url}"
+        )));
+    }
+    // IPv6 literals arrive bracketed and already carry a port if any.
+    if authority.starts_with('[') {
+        return Ok(authority.trim_start_matches('[').to_owned());
+    }
+    Ok(match authority.rsplit_once(':') {
+        // host:port already present
+        Some((_, port)) if port.chars().all(|c| c.is_ascii_digit()) && !port.is_empty() => {
+            authority.to_owned()
+        }
+        // bare host — apply default port for the scheme
+        _ => {
+            let default_port = if url.starts_with("https") { 443 } else { 80 };
+            format!("{authority}:{default_port}")
+        }
+    })
+}
+
 pub fn is_retryable_http_status(code: u16) -> bool {
     matches!(code, 408 | 429 | 500 | 502 | 503 | 504 | 529)
+}
+
+/// Detect deterministic billing / plan-quota exhaustion errors wrapped inside HTTP 400/429/500
+/// (e.g. proxy error `2056: 已达到 Token Plan 用量上限`) that will never recover within a
+/// few-second retry backoff and should fail fast / fail over immediately.
+pub fn is_non_retryable_quota_exhausted(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("token plan")
+        || lower.contains("用量上限")
+        || lower.contains("请升级")
+        || lower.contains("购买积分")
+        || lower.contains("insufficient_quota")
+        || lower.contains("insufficient balance")
+        || lower.contains("out of credits")
+        || lower.contains("billing_not_active")
+        || lower.contains("check your plan and billing")
+        || (lower.contains("(2056)") && lower.contains("server_error"))
 }
 
 /// Classify whether a non-2xx HTTP response (including transient burst-concurrency /
 /// quota / overload messages wrapped inside HTTP 400) should be retried with backoff.
 pub fn is_retryable_http_body(code: u16, body: &str) -> bool {
+    if is_non_retryable_quota_exhausted(body) {
+        return false;
+    }
     if is_retryable_http_status(code) {
         return true;
     }
@@ -253,7 +369,10 @@ pub async fn send_for_stream_with_timeouts(
         match result {
             Ok(Ok(response)) => {
                 let code = response.status().as_u16();
-                if is_retryable_http_status(code) {
+                // Do not blindly drop HTTP 500 bodies before caller inspection: upstream proxies
+                // often wrap deterministic billing/plan-quota exhaustion (e.g. code 2056) in 500,
+                // and callers handle bounded body-aware retries for 500.
+                if is_retryable_http_status(code) && code != 500 {
                     if let Some(retry_req) = next_builder {
                         let retry_after = parse_retry_after_secs(response.headers());
                         let delay = retry_backoff_delay(attempt, base_backoff, retry_after);
@@ -313,7 +432,9 @@ pub async fn send_for_stream_with_timeouts(
         }
     }
 
-    Err(LlmError::StreamError("exhausted LLM transport retries".into()))
+    Err(LlmError::StreamError(
+        "exhausted LLM transport retries".into(),
+    ))
 }
 
 /// Total model-stream budget from `ASTMORA_NEXT_LLM_TIMEOUT_SECONDS` (fallback `ASTMORA_LLM_TIMEOUT_SECONDS`).
@@ -394,6 +515,7 @@ pub async fn wait_cancel(cancel: &mut watch::Receiver<bool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::is_network_connect_text;
 
     #[test]
     fn stream_budget_clamps_and_reports_timeout_reason() {
@@ -532,5 +654,102 @@ mod tests {
             "You exceeded your current quota, please check your plan and billing details."
         ));
         assert!(!is_retryable_http_body(401, "invalid_api_key"));
+        // Deterministic Token Plan / billing quota exhaustion wrapped in HTTP 500 must fail fast.
+        assert!(!is_retryable_http_body(
+            500,
+            r#"{"error":{"message":"已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。 (2056)","code":"server_error"}}"#
+        ));
+        assert!(is_retryable_http_body(500, "Internal Server Error"));
+    }
+
+    #[test]
+    fn probe_target_extracts_authority_from_gateway_urls() {
+        // host:port preserved
+        assert_eq!(
+            probe_target("http://192.168.31.216:8317/v1/responses").unwrap(),
+            "192.168.31.216:8317"
+        );
+        // bare host gets scheme default port
+        assert_eq!(probe_target("http://10.0.0.5/md").unwrap(), "10.0.0.5:80");
+        assert_eq!(
+            probe_target("https://api.example.com").unwrap(),
+            "api.example.com:443"
+        );
+        // https with explicit port preserved
+        assert_eq!(
+            probe_target("https://api.example.com:8443/v1").unwrap(),
+            "api.example.com:8443"
+        );
+        // no authority rejected
+        assert!(probe_target("http://").is_err());
+    }
+
+    #[tokio::test]
+    async fn probe_gateway_reachable_fails_fast_on_unroutable_host() {
+        // 203.0.113.0/24 (TEST-NET-3, RFC 5737) is guaranteed unroutable —
+        // deterministic stand-in for the 2026-12-08 incident host. The
+        // pre-probe must classify it as Unreachable (network-class) within
+        // the 2s budget — far under the 240s Triad step timeout.
+        let started = Instant::now();
+        let err = probe_gateway_reachable("http://203.0.113.7:8317/v1/responses")
+            .await
+            .expect_err("unroutable host must be unreachable");
+        assert!(matches!(err, LlmError::Unreachable(_)));
+        assert!(err.is_network_class());
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "probe must fail within budget, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_gateway_reachable_succeeds_against_local_listener() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}/v1/responses");
+        probe_gateway_reachable(&url)
+            .await
+            .expect("live local listener must probe reachable");
+        // After the listener closes, connect must fail as Unreachable
+        // (connection refused is network-class). TIME_WAIT sockets make the
+        // immediate reconnect nondeterministic, so retry a bounded number of
+        // times before giving up on the assertion.
+        drop(listener);
+        let mut saw_refused = false;
+        for _ in 0..10 {
+            if probe_gateway_reachable(&url).await.is_err() {
+                saw_refused = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            saw_refused,
+            "closed port must eventually report Unreachable"
+        );
+    }
+
+    #[test]
+    fn sync_probe_matches_async_classification() {
+        let err = probe_gateway_reachable_sync("http://203.0.113.7:8317")
+            .expect_err("unroutable host must be unreachable");
+        assert!(matches!(err, LlmError::Unreachable(_)));
+        assert!(err.is_network_class());
+    }
+
+    #[test]
+    fn is_network_connect_text_recognizes_connect_phase_signatures() {
+        // Exact reqwest/hyper signatures observed in production
+        // llm_call_logs on 2026-12-07/08.
+        let prod_msg = "stream stalled or failed: error sending request for url (http://192.168.31.216:8317/v1/responses): client error (Connect): tcp connect error: No route to host (os error 113)";
+        assert!(is_network_connect_text(prod_msg));
+        assert!(is_network_connect_text(
+            "tcp connect error: Connection refused"
+        ));
+        assert!(is_network_connect_text("connect timeout"));
+        // Mid-stream stalls are NOT connect-phase failures.
+        assert!(!is_network_connect_text("model stream exceeded 600s"));
+        assert!(!is_network_connect_text("stream stalled"));
     }
 }
