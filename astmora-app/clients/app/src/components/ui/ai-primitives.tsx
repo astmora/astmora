@@ -47,14 +47,16 @@ export function ShimmerText({
   return <span className={cn('astmora-shimmer-text', className)}>{children}</span>
 }
 
-/** Live AI working indicator: 3x3 pixel wave, shimmering label, elapsed timer, optional meta. */
+/** Live AI working indicator: 3x3 pixel wave, shimmering label, optional tool preview, elapsed timer, optional meta. */
 export function AiLoadingState({
   label = '思考中',
+  detail,
   startedAt,
   meta,
   className,
 }: {
   label?: string
+  detail?: string
   startedAt?: number
   meta?: string
   className?: string
@@ -73,15 +75,30 @@ export function AiLoadingState({
     <span
       role="status"
       aria-live="polite"
-      className={cn('inline-flex min-w-0 items-center gap-2', className)}
+      className={cn('inline-flex min-w-0 max-w-full items-center gap-2', className)}
     >
       <PixelWaveLoader />
-      <ShimmerText className="truncate text-[13px] font-medium">{label}</ShimmerText>
+      <ShimmerText
+        className={cn(
+          'text-[13px] font-medium',
+          detail ? 'shrink-0 max-w-[78%] truncate sm:max-w-none' : 'truncate',
+        )}
+      >
+        {label}
+      </ShimmerText>
+      {detail ? (
+        <span
+          title={detail}
+          className="min-w-0 flex-1 truncate font-mono text-[12px] text-muted-foreground/75"
+        >
+          {detail}
+        </span>
+      ) : null}
       <span className="shrink-0 font-mono text-[11.5px] text-muted-foreground tabular-nums">
         {formatElapsed(effectiveStart, now)}
       </span>
       {meta ? (
-        <span className="hidden truncate font-mono text-[11px] text-muted-foreground/80 tabular-nums sm:inline">
+        <span className="hidden shrink-0 font-mono text-[11px] text-muted-foreground/80 tabular-nums sm:inline">
           · {meta}
         </span>
       ) : null}

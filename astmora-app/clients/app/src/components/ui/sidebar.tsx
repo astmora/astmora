@@ -226,7 +226,7 @@ function Sidebar({
       <div
         data-slot='sidebar-container'
         className={cn(
-          'fixed top-[var(--desktop-titlebar-height,0px)] bottom-0 z-10 hidden h-[calc(var(--app-height,100svh)-var(--desktop-titlebar-height,0px))] w-(--sidebar-width) transition-[inset-inline,width] duration-200 ease-linear md:flex',
+          'fixed top-[var(--desktop-titlebar-height,0px)] bottom-[var(--desktop-statusbar-height,0px)] z-10 hidden h-[calc(var(--app-height,100svh)-var(--desktop-titlebar-height,0px)-var(--desktop-statusbar-height,0px))] w-(--sidebar-width) transition-[inset-inline,width] duration-200 ease-linear md:flex',
           side === 'left'
             ? 'inset-s-0 group-data-[collapsible=offcanvas]:-inset-s-[calc(var(--sidebar-width))]'
             : 'inset-e-0 group-data-[collapsible=offcanvas]:-inset-e-[calc(var(--sidebar-width))]',

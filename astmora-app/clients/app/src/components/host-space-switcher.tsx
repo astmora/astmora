@@ -107,7 +107,7 @@ export function HostSpaceSwitcher({
   variant,
   onAfterSelect,
 }: {
-  variant: 'rail' | 'drawer'
+  variant: 'rail' | 'drawer' | 'statusbar'
   onAfterSelect?: () => void
 }) {
   const navigate = useNavigate()
@@ -286,7 +286,11 @@ export function HostSpaceSwitcher({
             ref={panelRef}
             role="dialog"
             aria-label="主机空间切换器"
-            className="fixed left-3 right-3 top-14 z-50 w-auto rounded-lg border border-border bg-card shadow-lg sm:left-16 sm:right-auto sm:top-2 sm:w-80"
+            className={
+              variant === 'statusbar'
+                ? 'fixed bottom-8 left-2 z-50 w-80 max-w-[calc(100vw-1rem)] rounded-lg border border-border bg-card shadow-xl'
+                : 'fixed left-3 right-3 top-14 z-50 w-auto rounded-lg border border-border bg-card shadow-lg sm:left-16 sm:right-auto sm:top-2 sm:w-80'
+            }
           >
             <div className="flex items-center justify-between border-b border-border px-3 py-2.5">
               <div className="min-w-0">
@@ -511,18 +515,58 @@ export function HostSpaceSwitcher({
                 onClick={() => {
                   setOpen(false)
                   onAfterSelect?.()
-                  void navigate({ to: '/settings', search: { tab: 'host' } })
+                  void navigate({ to: '/settings', search: { tab: 'devices' } })
                 }}
                 className="mt-1 flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
               >
                 <Settings size={13} />
-                <span>主机配对与模式设置</span>
+                <span>设备管理与主机配对</span>
               </button>
             </div>
           </div>,
           document.body,
         )
       : null
+
+  if (variant === 'statusbar') {
+    return (
+      <>
+        <button
+          ref={triggerRef}
+          type="button"
+          onClick={() => setOpen((v) => !v)}
+          aria-expanded={open}
+          aria-label={`当前空间：${space.name || '本机'}（点击切换主机）`}
+          title={
+            space.isRemote
+              ? `当前已连入远端主机：${space.name}${space.url ? ` (${space.url})` : ''}，点击切换主机`
+              : `当前主机：${space.name || '本机'}，点击切换或添加主机`
+          }
+          className={`inline-flex h-5 max-w-[190px] items-center gap-1.5 rounded px-1.5 text-[11px] leading-none transition-colors ${
+            space.isRemote
+              ? 'bg-brand/15 font-medium text-brand hover:bg-brand/25'
+              : 'text-foreground/85 hover:bg-sidebar-accent hover:text-foreground'
+          }`}
+        >
+          <span
+            className={`size-1.5 shrink-0 rounded-full ${
+              space.isRemote ? 'bg-brand' : 'bg-status-online'
+            }`}
+            aria-hidden
+          />
+          {space.isRemote || hosts.length > 0 ? (
+            <Server size={11} strokeWidth={1.7} className="shrink-0 opacity-80" />
+          ) : (
+            <Laptop size={11} strokeWidth={1.7} className="shrink-0 opacity-80" />
+          )}
+          <span className="truncate">
+            {space.isRemote ? `接入 · ${space.name}` : space.name || '本机'}
+          </span>
+        </button>
+        {popover}
+      </>
+    )
+  }
 
   if (variant === 'drawer') {
     return (

@@ -15,9 +15,11 @@ import {
   FileText,
   FolderOpen,
   GitBranch,
+  Globe,
   KeyRound,
   LayoutGrid,
   List as ListIcon,
+  Loader2,
   Lock,
   LockOpen,
   PanelLeft,
@@ -28,6 +30,8 @@ import {
   RotateCcw,
   Search,
   Settings2,
+  ShieldCheck,
+  Sparkles,
   Square,
   Trash2,
   Upload,
@@ -35,6 +39,7 @@ import {
   UserMinus,
   UserPlus,
   Users,
+  Wrench,
   X,
 } from 'lucide-react'
 import { ThemeProvider as BlocksThemeProvider, theme as blocksTheme } from 'reablocks'
@@ -47,19 +52,23 @@ import {
   type ClipboardEvent as ReactClipboardEvent,
   type DragEvent as ReactDragEvent,
   type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
 } from 'react'
 
 import {
   addGroupAgent,
   createGroup,
   deleteGroupFile,
+  effectiveGroupKind,
   getGroupEvents,
   getGroupInvite,
   groupFileContentUrl,
   importGroupKey,
+  isGovernanceAgentId,
   joinGroupByInvite,
   listAgents,
   listGroupAgents,
+  listGroupAgentSettings,
   listGroupFiles,
   listGroupJoinRequests,
   listGroupMembers,
@@ -72,15 +81,19 @@ import {
   reviewGroupJoinRequest,
   stopGroupAgent,
   uploadGroupFile,
+  type GroupAgentSettingsWithCursor,
   type GroupAgentView,
   type GroupEventView,
+  type GroupEventsPage,
   type GroupFailedTurn,
   type GroupFileView,
+  type GroupKind,
   type GroupMentionInput,
   type GroupSignalEvent,
   type GroupView,
   type GroupVisibility,
 } from '@/api'
+import { GroupAgentConfigDialog } from '@/components/group-agent-config-dialog'
 import { ChatMarkdownBody } from '@/components/chat-markdown-body'
 import {
   formatGroupFileBytes,
@@ -89,9 +102,16 @@ import {
   GroupFileTypeIcon,
 } from '@/components/group-file-preview-dialog'
 import { GroupSettingsPanel } from '@/components/group-settings-panel'
+import {
+  getGlobalTriadOverview,
+  phaseLabelZh,
+  roleLabelZh,
+  rollbackTriadProposal,
+} from '@/components/triad-panel'
 import { copyTextToClipboard } from '@/components/markdown-code'
 import { PhoneBar } from '@/components/phone-bar'
 import { AiLoadingState } from '@/components/ui/ai-primitives'
+import { formatLiveToolHeadline } from '@/lib/live-activity'
 import {
   Dialog,
   DialogContent,
@@ -159,6 +179,8 @@ function systemEventText(ev: GroupEventView): string {
   const who = ev.sender_name || shortNode(ev.sender_node_id)
   if (ev.kind === 'member.joined') return `${who} 加入了群聊`
   if (ev.kind === 'member.removed') return ev.body || `${who} 离开了群聊`
+  if (ev.kind === 'triad.run_start') return ev.body || '启动三方进化状态机'
+  if (ev.kind === 'triad.noop') return ev.body || '本轮审校无高杠杆变更'
   if (ev.body) return ev.body
   return `${who} · ${ev.kind}`
 }
@@ -414,15 +436,56 @@ function FailedTurnRetryChips({
   )
 }
 
-function senderMetaOf(ev: GroupEventView) {
+function groupAgentDisplayName(agent: {
+  nickname?: string | null
+  agent_name?: string | null
+  agent_id: string
+}): string {
+  const nick = typeof agent.nickname === 'string' ? agent.nickname.trim() : ''
+  if (nick) return nick
+  const name = typeof agent.agent_name === 'string' ? agent.agent_name.trim() : ''
+  return name || agent.agent_id
+}
+
+function triggerModeShortLabel(settings?: GroupAgentSettingsWithCursor): {
+  label: string
+  tone: 'default' | 'active' | 'muted'
+} {
+  if (!settings) return { label: '仅 @', tone: 'default' }
+  switch (settings.settings.trigger_mode) {
+    case 'subscribed':
+      return {
+        label: `订阅 ${settings.settings.subscriptions.length}`,
+        tone: 'active',
+      }
+    case 'all':
+      return { label: '全员监听', tone: 'active' }
+    case 'muted':
+      return { label: '已静音', tone: 'muted' }
+    default:
+      return { label: '仅 @', tone: 'default' }
+  }
+}
+
+function senderMetaOf(
+  ev: GroupEventView,
+  agentDisplayMap?: Map<string, string>,
+) {
   const isAgent = ev.payload?.sender_type === 'agent'
   const hostLabel = ev.sender_name || shortNode(ev.sender_node_id)
   const agentId =
     typeof ev.payload?.sender_agent_id === 'string' ? ev.payload.sender_agent_id.trim() : ''
-  const agentName =
+  const liveLabel =
+    isAgent && agentId ? agentDisplayMap?.get(`${ev.sender_node_id}:${agentId}`) : undefined
+  const snapNick =
+    typeof ev.payload?.sender_agent_nickname === 'string' && ev.payload.sender_agent_nickname.trim()
+      ? ev.payload.sender_agent_nickname.trim()
+      : ''
+  const snapName =
     typeof ev.payload?.sender_agent_name === 'string' && ev.payload.sender_agent_name.trim()
       ? ev.payload.sender_agent_name.trim()
-      : agentId || '智能体'
+      : ''
+  const agentName = liveLabel || snapNick || snapName || agentId || '智能体'
   return {
     isAgent,
     hostLabel,
@@ -435,33 +498,69 @@ function senderMetaOf(ev: GroupEventView) {
 export function CreateGroupDialog({
   open,
   onOpenChange,
+  initialKind,
   hostLabel,
   onCreated,
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
+  initialKind?: GroupKind
   hostLabel?: string
   onCreated: (group: GroupView) => void
 }) {
   const queryClient = useQueryClient()
+  const [groupKind, setGroupKind] = useState<GroupKind>(
+    initialKind === 'mesh_e2ee' ? 'mesh_e2ee' : 'local_chat',
+  )
   const [name, setName] = useState('')
   const [description, setDescription] = useState('')
   const [visibility, setVisibility] = useState<GroupVisibility>('invite_only')
   const [requireApproval, setRequireApproval] = useState(true)
+  const [initialAgentIds, setInitialAgentIds] = useState<string[]>([])
   const [err, setErr] = useState('')
+
+  useEffect(() => {
+    if (open) {
+      setGroupKind(initialKind === 'mesh_e2ee' ? 'mesh_e2ee' : 'local_chat')
+      setErr('')
+    }
+  }, [open, initialKind])
+
+  const agentsQuery = useQuery({
+    queryKey: ['agents'],
+    queryFn: listAgents,
+    enabled: open,
+    staleTime: 15_000,
+  })
+  const localAgents = agentsQuery.data ?? []
+
+  const toggleInitialAgent = (id: string) => {
+    setInitialAgentIds((curr) =>
+      curr.includes(id) ? curr.filter((x) => x !== id) : [...curr, id],
+    )
+  }
 
   const mutation = useMutation({
     mutationFn: () =>
       createGroup({
         name,
         description,
-        visibility,
-        requireApproval: visibility === 'invite_only' ? true : requireApproval,
+        groupKind,
+        ...(groupKind === 'local_chat' && initialAgentIds.length > 0
+          ? { initialAgentIds }
+          : {}),
+        ...(groupKind === 'mesh_e2ee'
+          ? {
+              visibility,
+              requireApproval: visibility === 'invite_only' ? true : requireApproval,
+            }
+          : {}),
       }),
     onSuccess: (grp) => {
       setErr('')
       setName('')
       setDescription('')
+      setInitialAgentIds([])
       void queryClient.invalidateQueries({ queryKey: ['groups'] })
       onOpenChange(false)
       onCreated(grp)
@@ -473,25 +572,71 @@ export function CreateGroupDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md">
+      <DialogContent className="sm:max-w-lg">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
-            <Lock size={16} className="text-emerald-600 dark:text-emerald-400" />
-            新建端到端群聊
+            {groupKind === 'local_chat' ? (
+              <Bot size={16} className="text-emerald-600 dark:text-emerald-400" />
+            ) : (
+              <Lock size={16} className="text-emerald-600 dark:text-emerald-400" />
+            )}
+            {groupKind === 'local_chat' ? '新建本地群聊' : '新建端到端群聊'}
           </DialogTitle>
           <DialogDescription>
-            {hostLabel
-              ? `将以「${hostLabel}」作为群主创建，并自动生成本地 AES-256-GCM 端到端群密钥（Hub 无法查看明文）。`
-              : '创建后自动生成本地 AES-256-GCM 端到端群密钥，中继 Hub 仅转发密文。'}
+            {groupKind === 'local_chat'
+              ? '本机离线可用的多智能体协作群聊，无需连接 Hub，支持拉入任意本机智能体并 @提及协作。'
+              : hostLabel
+                ? `将以「${hostLabel}」作为群主创建，并自动生成本地 AES-256-GCM 端到端群密钥（Hub 无法查看明文）。`
+                : '创建后自动生成本地 AES-256-GCM 端到端群密钥，中继 Hub 仅转发密文。'}
           </DialogDescription>
         </DialogHeader>
         <div className="space-y-3 py-1">
+          <div className="space-y-1.5">
+            <label className="text-xs font-medium text-foreground">群聊类型</label>
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                onClick={() => setGroupKind('local_chat')}
+                className={`rounded-md border px-2.5 py-2 text-left text-xs transition-colors ${
+                  groupKind === 'local_chat'
+                    ? 'border-foreground bg-muted text-foreground'
+                    : 'border-border text-muted-foreground hover:bg-muted/50'
+                }`}
+              >
+                <div className="flex items-center gap-1 font-medium">
+                  <Bot size={12.5} />
+                  <span>本地群聊</span>
+                </div>
+                <div className="mt-0.5 text-[10.5px] opacity-80">单机离线多智能体</div>
+              </button>
+              <button
+                type="button"
+                onClick={() => setGroupKind('mesh_e2ee')}
+                className={`rounded-md border px-2.5 py-2 text-left text-xs transition-colors ${
+                  groupKind === 'mesh_e2ee'
+                    ? 'border-foreground bg-muted text-foreground'
+                    : 'border-border text-muted-foreground hover:bg-muted/50'
+                }`}
+              >
+                <div className="flex items-center gap-1 font-medium">
+                  <Lock size={12.5} />
+                  <span>端到端群聊</span>
+                </div>
+                <div className="mt-0.5 text-[10.5px] opacity-80">跨设备 Hub 加密</div>
+              </button>
+            </div>
+          </div>
+
           <div className="space-y-1">
             <label className="text-xs font-medium text-foreground">群名称</label>
             <input
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="例如：家庭设备群 / 项目讨论组"
+              placeholder={
+                groupKind === 'local_chat'
+                  ? '例如：本机写作与代码协作群'
+                  : '例如：家庭设备群 / 项目讨论组'
+              }
               maxLength={80}
               className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm text-foreground outline-none focus:border-ring"
               onKeyDown={(e) => {
@@ -511,48 +656,85 @@ export function CreateGroupDialog({
               className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm text-foreground outline-none focus:border-ring"
             />
           </div>
-          <div className="space-y-1.5">
-            <label className="text-xs font-medium text-foreground">可见范围</label>
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  setVisibility('invite_only')
-                  setRequireApproval(true)
-                }}
-                className={`rounded-md border px-3 py-2 text-left text-xs transition-colors ${
-                  visibility === 'invite_only'
-                    ? 'border-foreground bg-muted text-foreground'
-                    : 'border-border text-muted-foreground hover:bg-muted/50'
-                }`}
-              >
-                <div className="font-medium">私密邀请制（推荐）</div>
-                <div className="mt-0.5 text-[11px] opacity-80">凭邀请链接申请，群主审批入群</div>
-              </button>
-              <button
-                type="button"
-                onClick={() => setVisibility('public')}
-                className={`rounded-md border px-3 py-2 text-left text-xs transition-colors ${
-                  visibility === 'public'
-                    ? 'border-foreground bg-muted text-foreground'
-                    : 'border-border text-muted-foreground hover:bg-muted/50'
-                }`}
-              >
-                <div className="font-medium">Hub 公开可见</div>
-                <div className="mt-0.5 text-[11px] opacity-80">同 Hub 设备可在列表发现</div>
-              </button>
+
+          {groupKind === 'local_chat' && (
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-foreground">
+                初始拉入的本机智能体（可选）
+              </label>
+              {localAgents.length === 0 ? (
+                <p className="text-[11px] text-muted-foreground">暂无已创建的本机智能体</p>
+              ) : (
+                <div className="flex max-h-36 flex-wrap gap-1.5 overflow-y-auto rounded-md border border-border/70 bg-muted/20 p-2">
+                  {localAgents.map((a) => {
+                    const checked = initialAgentIds.includes(a.id)
+                    return (
+                      <button
+                        key={a.id}
+                        type="button"
+                        onClick={() => toggleInitialAgent(a.id)}
+                        className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs transition-colors ${
+                          checked
+                            ? 'border-foreground bg-foreground text-background'
+                            : 'border-border bg-background text-foreground hover:bg-muted'
+                        }`}
+                      >
+                        <Bot size={11.5} />
+                        <span>{a.name || a.id}</span>
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
             </div>
-          </div>
-          {visibility === 'public' && (
-            <label className="flex items-center gap-2 text-xs text-muted-foreground">
-              <input
-                type="checkbox"
-                checked={requireApproval}
-                onChange={(e) => setRequireApproval(e.target.checked)}
-                className="rounded border-border"
-              />
-              新成员加入前需要群主/管理员审批
-            </label>
+          )}
+
+          {groupKind === 'mesh_e2ee' && (
+            <>
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-foreground">可见范围</label>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setVisibility('invite_only')
+                      setRequireApproval(true)
+                    }}
+                    className={`rounded-md border px-3 py-2 text-left text-xs transition-colors ${
+                      visibility === 'invite_only'
+                        ? 'border-foreground bg-muted text-foreground'
+                        : 'border-border text-muted-foreground hover:bg-muted/50'
+                    }`}
+                  >
+                    <div className="font-medium">私密邀请制（推荐）</div>
+                    <div className="mt-0.5 text-[11px] opacity-80">凭邀请链接申请，群主审批入群</div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setVisibility('public')}
+                    className={`rounded-md border px-3 py-2 text-left text-xs transition-colors ${
+                      visibility === 'public'
+                        ? 'border-foreground bg-muted text-foreground'
+                        : 'border-border text-muted-foreground hover:bg-muted/50'
+                    }`}
+                  >
+                    <div className="font-medium">Hub 公开可见</div>
+                    <div className="mt-0.5 text-[11px] opacity-80">同 Hub 设备可在列表发现</div>
+                  </button>
+                </div>
+              </div>
+              {visibility === 'public' && (
+                <label className="flex items-center gap-2 text-xs text-muted-foreground">
+                  <input
+                    type="checkbox"
+                    checked={requireApproval}
+                    onChange={(e) => setRequireApproval(e.target.checked)}
+                    className="rounded border-border"
+                  />
+                  新成员加入前需要群主/管理员审批
+                </label>
+              )}
+            </>
           )}
           {err && <p className="text-xs text-destructive">{err}</p>}
         </div>
@@ -738,7 +920,7 @@ type ReplyTarget = {
   agentId?: string
 }
 
-type InspectorTab = 'files' | 'agents' | 'members' | 'settings'
+type InspectorTab = 'state_machine' | 'files' | 'agents' | 'members' | 'settings'
 
 type PendingGroupAttachment =
   | {
@@ -757,6 +939,57 @@ type InlineMentionState = {
   start: number
   end: number
   query: string
+}
+
+type TypingAgentEntry = {
+  agentId: string
+  agentName: string
+  nodeId?: string
+  expiresAtMs?: number
+  searchCount?: number
+  toolCount?: number
+  activeTool?: string
+  toolPreview?: string
+  startedAtMs?: number
+}
+
+type ActiveTypingEntry = {
+  key: string
+  agentId: string
+  agentName: string
+  nodeId?: string
+  isRemote: boolean
+  hostName?: string
+  searchCount?: number
+  toolCount?: number
+  activeTool?: string
+  toolPreview?: string
+  startedAtMs?: number
+}
+
+function parseTimestampMs(iso?: string | null): number | undefined {
+  if (!iso) return undefined
+  const ms = Date.parse(iso)
+  return Number.isFinite(ms) && ms > 0 ? ms : undefined
+}
+
+function isRemoteTypingNode(
+  nodeId: string | null | undefined,
+  selfNodeId: string,
+): boolean {
+  const cleanNode = (nodeId ?? '').trim()
+  if (!cleanNode) return false
+  return !selfNodeId || cleanNode !== selfNodeId
+}
+
+function typingEntryKey(
+  nodeId: string | null | undefined,
+  agentId: string,
+  selfNodeId: string,
+): string {
+  return isRemoteTypingNode(nodeId, selfNodeId)
+    ? `${nodeId!.trim()}:${agentId}`
+    : `local:${agentId}`
 }
 
 function detectInlineMention(text: string, caret: number): InlineMentionState | null {
@@ -781,6 +1014,9 @@ export function GroupChatPane({
   onOpenRoster,
   onBackMobile,
   onGroupRemoved,
+  embeddedInDock = false,
+  dockHeaderActions,
+  draftRefAttachment,
 }: {
   groupId: string
   group?: GroupView | null
@@ -790,17 +1026,35 @@ export function GroupChatPane({
   onOpenRoster: () => void
   onBackMobile: () => void
   onGroupRemoved?: () => void
+  embeddedInDock?: boolean
+  dockHeaderActions?: ReactNode
+  draftRefAttachment?: {
+    label: string
+    headerLine: string
+    extraPayload?: Record<string, unknown>
+    onClear: () => void
+  } | null
 }) {
+  const groupKind = effectiveGroupKind(group ?? { id: groupId })
+  const isStateMachine = groupKind === 'state_machine'
+  const isLocalChat = groupKind === 'local_chat'
+  const isLocalOnly = isStateMachine || isLocalChat
+
   const queryClient = useQueryClient()
   const [draft, setDraft] = useState('')
   const [mentions, setMentions] = useState<MentionTarget[]>([])
   const [replyTo, setReplyTo] = useState<ReplyTarget | null>(null)
-  const [typingAgents, setTypingAgents] = useState<Record<string, string>>({})
+  const [typingAgents, setTypingAgents] = useState<Record<string, TypingAgentEntry>>({})
   const [inlineMention, setInlineMention] = useState<InlineMentionState | null>(null)
   const [mentionActiveIdx, setMentionActiveIdx] = useState(0)
   const [inviteOpen, setInviteOpen] = useState(false)
   const [inspectorOpen, setInspectorOpen] = useState(false)
-  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('agents')
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>(() =>
+    isStateMachine ? 'state_machine' : 'agents',
+  )
+  const [smTargetAgentId, setSmTargetAgentId] = useState(group?.target_agent_id || '')
+  const [smComposerOpen, setSmComposerOpen] = useState(false)
+  const [smRollbackKey, setSmRollbackKey] = useState<string | null>(null)
   const [keyImportOpen, setKeyImportOpen] = useState(false)
   const [keyInput, setKeyInput] = useState('')
   const [keyErr, setKeyErr] = useState('')
@@ -818,7 +1072,13 @@ export function GroupChatPane({
   const [fileViewMode, setFileViewMode] = useState<'list' | 'grid'>('list')
   const [previewFile, setPreviewFile] = useState<GroupFileView | null>(null)
   const [spaceUploadErr, setSpaceUploadErr] = useState('')
+  const [configAgent, setConfigAgent] = useState<GroupAgentView | null>(null)
+  const [loadingOlder, setLoadingOlder] = useState(false)
 
+  const latestGroupIdRef = useRef(groupId)
+  latestGroupIdRef.current = groupId
+  const syncInFlightRef = useRef(false)
+  const syncPendingRef = useRef(false)
   const scrollBoxRef = useRef<HTMLDivElement | null>(null)
   const scrollEndRef = useRef<HTMLDivElement | null>(null)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
@@ -831,10 +1091,11 @@ export function GroupChatPane({
 
   const eventsQuery = useQuery({
     queryKey: ['group-events', groupId],
-    queryFn: () => getGroupEvents(groupId, 0, 200),
+    queryFn: () => getGroupEvents(groupId, 0, 80),
     enabled: Boolean(groupId),
-    staleTime: 5_000,
+    staleTime: 10_000,
     refetchInterval: 30_000,
+    refetchOnWindowFocus: false,
   })
 
   const membersQuery = useQuery({
@@ -851,17 +1112,24 @@ export function GroupChatPane({
     staleTime: 15_000,
   })
 
+  const groupAgentSettingsQuery = useQuery({
+    queryKey: ['group-agent-settings', groupId],
+    queryFn: () => listGroupAgentSettings(groupId),
+    enabled: Boolean(groupId) && !isStateMachine,
+    staleTime: 15_000,
+  })
+
   const localAgentsQuery = useQuery({
     queryKey: ['agents'],
     queryFn: listAgents,
-    enabled: inspectorOpen,
+    enabled: inspectorOpen || isStateMachine,
     staleTime: 15_000,
   })
 
   const requestsQuery = useQuery({
     queryKey: ['group-join-requests', groupId],
     queryFn: () => listGroupJoinRequests(groupId),
-    enabled: Boolean(groupId),
+    enabled: Boolean(groupId) && !isLocalOnly,
     staleTime: 15_000,
     retry: false,
   })
@@ -869,8 +1137,17 @@ export function GroupChatPane({
   const inviteQuery = useQuery({
     queryKey: ['group-invite', groupId],
     queryFn: () => getGroupInvite(groupId),
-    enabled: inviteOpen && Boolean(groupId),
+    enabled: inviteOpen && Boolean(groupId) && !isLocalOnly,
     staleTime: 60_000,
+  })
+
+  const triadGlobalQuery = useQuery({
+    queryKey: ['triad-global', group?.target_agent_id || 'all'],
+    queryFn: () => getGlobalTriadOverview(group?.target_agent_id || undefined),
+    enabled: isStateMachine,
+    staleTime: 4_000,
+    refetchInterval: (q) =>
+      q.state.data?.agents?.some((a) => a.baton?.active) ? 3_500 : 8_000,
   })
 
   const filesQuery = useQuery({
@@ -906,16 +1183,47 @@ export function GroupChatPane({
     })
   }, [groupFiles, fileSearch, fileFilter])
 
-  const effectiveSelfNodeId = eventsQuery.data?.selfNodeId || selfNodeId || ''
+  const effectiveSelfNodeId = isLocalOnly
+    ? eventsQuery.data?.selfNodeId || 'local-host'
+    : eventsQuery.data?.selfNodeId || selfNodeId || ''
   const effectiveSelfName = eventsQuery.data?.selfDeviceName || selfDeviceName || ''
   const members = membersQuery.data ?? []
   const groupAgents = groupAgentsQuery.data ?? []
   const localAgents = localAgentsQuery.data ?? []
+  const smAgents = useMemo(
+    () =>
+      (triadGlobalQuery.data?.agents ?? []).filter(
+        (a) => !isGovernanceAgentId(a.agent_id),
+      ),
+    [triadGlobalQuery.data?.agents],
+  )
+  const selectableLocalAgents = useMemo(
+    () => localAgents.filter((a) => !isGovernanceAgentId(a.id)),
+    [localAgents],
+  )
+  const effectiveSmTargetId =
+    group?.target_agent_id ||
+    (smAgents.some((a) => a.agent_id === smTargetAgentId) ? smTargetAgentId : '') ||
+    smAgents[0]?.agent_id ||
+    selectableLocalAgents[0]?.id ||
+    'intelligence-hub'
+  const activeSmAgent = useMemo(
+    () =>
+      smAgents.find((a) => a.agent_id === effectiveSmTargetId && a.baton?.active) ??
+      smAgents.find((a) => a.baton?.active) ??
+      null,
+    [smAgents, effectiveSmTargetId],
+  )
+  const activeSmBaton = activeSmAgent?.baton ?? null
+  const smCircuitOpenCount = useMemo(
+    () => smAgents.filter((a) => a.guard_status?.circuit_open).length,
+    [smAgents],
+  )
   const groupAvatarMembers = useMemo<GroupAvatarMember[]>(() => {
     if (groupAgents.length > 0) {
       return groupAgents.map((ga) => ({
         id: ga.agent_id,
-        name: ga.agent_name || ga.agent_id,
+        name: groupAgentDisplayName(ga),
       }))
     }
     return members.map((m) => ({
@@ -923,6 +1231,22 @@ export function GroupChatPane({
       name: m.device_name || m.node_id,
     }))
   }, [groupAgents, members])
+
+  const agentDisplayMap = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const ga of groupAgents) {
+      map.set(`${ga.node_id}:${ga.agent_id}`, groupAgentDisplayName(ga))
+    }
+    return map
+  }, [groupAgents])
+
+  const settingsByAgentId = useMemo(() => {
+    const map = new Map<string, GroupAgentSettingsWithCursor>()
+    for (const item of groupAgentSettingsQuery.data ?? []) {
+      map.set(item.settings.agent_id, item)
+    }
+    return map
+  }, [groupAgentSettingsQuery.data])
 
   const addableLocalAgents = useMemo(() => {
     const existing = new Set(
@@ -956,6 +1280,9 @@ export function GroupChatPane({
   const pendingTurns = eventsQuery.data?.pendingTurns ?? []
   const backgroundTasks = eventsQuery.data?.backgroundTasks ?? []
   const hasKey = eventsQuery.data?.hasKey ?? true
+  const isOpenPublicGroup = Boolean(
+    group?.is_default || (group?.visibility === 'public' && !group?.require_approval),
+  )
   const latestSeq = eventsQuery.data?.latestSeq ?? group?.latest_seq ?? 0
 
   const eventsBySeq = useMemo(() => {
@@ -964,13 +1291,107 @@ export function GroupChatPane({
     return map
   }, [events])
 
-  const activeTypingAgents = useMemo(() => {
-    const map: Record<string, string> = {}
-    for (const p of pendingTurns) {
-      map[p.agent_id] = p.agent_name || p.agent_id
+  const activeTypingEntries = useMemo<ActiveTypingEntry[]>(() => {
+    const map = new Map<string, ActiveTypingEntry>()
+    const resolveHostName = (nodeId?: string, agentId?: string) => {
+      if (!nodeId) return undefined
+      const ga = groupAgents.find((a) => a.node_id === nodeId && (!agentId || a.agent_id === agentId))
+      if (ga?.device_name) return ga.device_name
+      return members.find((m) => m.node_id === nodeId)?.device_name || undefined
     }
-    return { ...map, ...typingAgents }
-  }, [pendingTurns, typingAgents])
+    const upsert = (
+      agentId: string,
+      agentName: string,
+      nodeId?: string | null,
+      activity?: {
+        searchCount?: number
+        toolCount?: number
+        activeTool?: string | null
+        toolPreview?: string | null
+        startedAtMs?: number
+      },
+    ) => {
+      const cleanNode = nodeId?.trim() || undefined
+      const remote = isRemoteTypingNode(cleanNode, effectiveSelfNodeId)
+      const key = typingEntryKey(cleanNode, agentId, effectiveSelfNodeId)
+      const prev = map.get(key)
+      const nextSearch = Math.max(prev?.searchCount ?? 0, activity?.searchCount ?? 0)
+      const nextTool = Math.max(prev?.toolCount ?? 0, activity?.toolCount ?? 0)
+      const activeTool = activity?.activeTool?.trim() || prev?.activeTool || undefined
+      const toolPreview = activity?.toolPreview?.trim() || prev?.toolPreview || undefined
+      const startedAtMs =
+        prev?.startedAtMs && activity?.startedAtMs
+          ? Math.min(prev.startedAtMs, activity.startedAtMs)
+          : (activity?.startedAtMs ?? prev?.startedAtMs)
+      map.set(key, {
+        key,
+        agentId,
+        agentName: agentName || prev?.agentName || agentId,
+        nodeId: cleanNode,
+        isRemote: remote,
+        hostName: remote ? resolveHostName(cleanNode, agentId) : undefined,
+        searchCount: nextSearch,
+        toolCount: nextTool,
+        activeTool,
+        toolPreview,
+        startedAtMs,
+      })
+    }
+
+    for (const p of pendingTurns) {
+      upsert(p.agent_id, p.agent_name || p.agent_id, p.node_id, {
+        searchCount: p.search_count,
+        toolCount: p.tool_count,
+        activeTool: p.active_tool,
+        toolPreview: p.tool_preview,
+        startedAtMs: parseTimestampMs(p.started_at) ?? parseTimestampMs(p.created_at),
+      })
+    }
+    // 工单 #81：后台 fork 与回调回合全周期可见——pending_turns 为空期间，
+    // 后台子窗口执行态也并入忙碌名单（顶部 @ 胶囊栏忙碌态 + 底部任务卡）。
+    for (const t of backgroundTasks) {
+      const key = typingEntryKey(null, t.agent_id, effectiveSelfNodeId)
+      if (!map.has(key)) {
+        upsert(t.agent_id, t.agent_name || t.agent_id, null)
+      }
+    }
+    for (const t of Object.values(typingAgents)) {
+      upsert(t.agentId, t.agentName, t.nodeId, {
+        searchCount: t.searchCount,
+        toolCount: t.toolCount,
+        activeTool: t.activeTool,
+        toolPreview: t.toolPreview,
+        startedAtMs: t.startedAtMs,
+      })
+    }
+    return Array.from(map.values())
+  }, [pendingTurns, backgroundTasks, typingAgents, effectiveSelfNodeId, groupAgents, members])
+
+  const activeTypingByKey = useMemo(() => {
+    const map: Record<string, ActiveTypingEntry> = {}
+    for (const item of activeTypingEntries) {
+      map[item.key] = item
+    }
+    return map
+  }, [activeTypingEntries])
+
+  // 仅来自 backgroundTasks 的本地 agent 不渲染通用「正在思考处理」卡片：
+  // 紧随其后的「后台子窗口执行中」卡片（带 goal 与精准 session_id 停止入口）
+  // 已完整表达其执行态，避免同一 agent 出现双重状态条。
+  const typingOnlyAgents = useMemo(() => {
+    const pendingOrTyping = new Set([
+      ...pendingTurns.map((p) => typingEntryKey(p.node_id, p.agent_id, effectiveSelfNodeId)),
+      ...Object.values(typingAgents).map((t) =>
+        typingEntryKey(t.nodeId, t.agentId, effectiveSelfNodeId),
+      ),
+    ])
+    const out: Record<string, string> = {}
+    for (const t of backgroundTasks) {
+      const key = typingEntryKey(null, t.agent_id, effectiveSelfNodeId)
+      if (!pendingOrTyping.has(key)) out[key] = t.agent_name || t.agent_id
+    }
+    return out
+  }, [pendingTurns, typingAgents, backgroundTasks, effectiveSelfNodeId])
 
   const resolvedReplyKeys = useMemo(() => {
     const set = new Set<string>()
@@ -1025,25 +1446,225 @@ export function GroupChatPane({
     setFileSearch('')
     setFileFilter('all')
     setSpaceUploadErr('')
-  }, [groupId])
+    setConfigAgent(null)
+    setLoadingOlder(false)
+    syncInFlightRef.current = false
+    syncPendingRef.current = false
+    setSmTargetAgentId(group?.target_agent_id || '')
+    setSmComposerOpen(false)
+    setInspectorTab((curr) => {
+      if (isStateMachine && (curr === 'agents' || curr === 'members' || curr === 'files')) {
+        return 'state_machine'
+      }
+      if (!isStateMachine && curr === 'state_machine') return 'agents'
+      if (isLocalOnly && curr === 'members') return 'agents'
+      return curr
+    })
+  }, [groupId, isStateMachine, isLocalOnly, group?.target_agent_id])
 
   useEffect(() => {
     const onTyping = (event: Event) => {
       const detail = (event as CustomEvent<GroupSignalEvent>).detail
       if (!detail || detail.groupId !== groupId || !detail.agentId) return
       const aid = detail.agentId
+      const remote = isRemoteTypingNode(detail.nodeId, effectiveSelfNodeId)
+      const key = typingEntryKey(detail.nodeId, aid, effectiveSelfNodeId)
       setTypingAgents((curr) => {
         if (detail.typing) {
-          return { ...curr, [aid]: detail.agentName || aid }
+          const now = Date.now()
+          let expiresAtMs: number | undefined
+          if (detail.expiresAt) {
+            const parsed = Date.parse(detail.expiresAt)
+            if (Number.isFinite(parsed)) {
+              expiresAtMs = Math.min(Math.max(parsed, now + 5_000), now + 185_000)
+            }
+          }
+          if (expiresAtMs === undefined && remote) {
+            expiresAtMs = now + 70_000
+          }
+          const prev = curr[key]
+          const parsedStartedAt = parseTimestampMs(detail.startedAt)
+          return {
+            ...curr,
+            [key]: {
+              agentId: aid,
+              agentName: detail.agentName || prev?.agentName || aid,
+              nodeId: remote ? detail.nodeId?.trim() : undefined,
+              expiresAtMs,
+              searchCount: detail.searchCount ?? prev?.searchCount,
+              toolCount: detail.toolCount ?? prev?.toolCount,
+              activeTool: detail.activeTool?.trim() || prev?.activeTool,
+              toolPreview: detail.toolPreview?.trim() || prev?.toolPreview,
+              startedAtMs: parsedStartedAt ?? prev?.startedAtMs ?? now,
+            },
+          }
         }
         const next = { ...curr }
-        delete next[aid]
+        delete next[key]
+        if (!remote) {
+          delete next[`local:${aid}`]
+        }
         return next
       })
     }
     window.addEventListener('astmora:group-typing', onTyping)
     return () => window.removeEventListener('astmora:group-typing', onTyping)
-  }, [groupId])
+  }, [groupId, effectiveSelfNodeId])
+
+  const hasExpiringTyping = useMemo(
+    () => Object.values(typingAgents).some((entry) => entry.expiresAtMs !== undefined),
+    [typingAgents],
+  )
+
+  useEffect(() => {
+    if (!hasExpiringTyping) return
+    const timer = window.setInterval(() => {
+      const now = Date.now()
+      setTypingAgents((curr) => {
+        let changed = false
+        const next: Record<string, TypingAgentEntry> = {}
+        for (const [k, entry] of Object.entries(curr)) {
+          if (entry.expiresAtMs !== undefined && entry.expiresAtMs <= now) {
+            changed = true
+          } else {
+            next[k] = entry
+          }
+        }
+        return changed ? next : curr
+      })
+    }, 5_000)
+    return () => window.clearInterval(timer)
+  }, [hasExpiringTyping])
+
+  const syncIncrementalEvents = useCallback(async () => {
+    const targetGroupId = latestGroupIdRef.current
+    if (!targetGroupId) return
+    if (syncInFlightRef.current) {
+      syncPendingRef.current = true
+      return
+    }
+    syncInFlightRef.current = true
+    try {
+      const cached = queryClient.getQueryData<GroupEventsPage>(['group-events', targetGroupId])
+      if (!cached) {
+        await queryClient.invalidateQueries({ queryKey: ['group-events', targetGroupId] })
+        return
+      }
+      const afterSeq =
+        cached.events.length > 0
+          ? cached.events[cached.events.length - 1].seq
+          : cached.latestSeq
+      const delta = await getGroupEvents(targetGroupId, Math.max(0, afterSeq), 100)
+      if (latestGroupIdRef.current !== targetGroupId) return
+      const repliedAgents: Array<{ agentId: string; senderNodeId: string }> = []
+      for (const ev of delta.events) {
+        if (ev.kind === 'message' && ev.payload?.sender_type === 'agent') {
+          const aid =
+            typeof ev.payload?.sender_agent_id === 'string'
+              ? ev.payload.sender_agent_id.trim()
+              : ''
+          if (aid) {
+            repliedAgents.push({ agentId: aid, senderNodeId: ev.sender_node_id })
+          }
+        }
+      }
+      if (repliedAgents.length > 0) {
+        setTypingAgents((curr) => {
+          if (Object.keys(curr).length === 0) return curr
+          let changed = false
+          const next = { ...curr }
+          for (const { agentId: aid, senderNodeId } of repliedAgents) {
+            if (next[`local:${aid}`]) {
+              delete next[`local:${aid}`]
+              changed = true
+            }
+            if (senderNodeId && next[`${senderNodeId}:${aid}`]) {
+              delete next[`${senderNodeId}:${aid}`]
+              changed = true
+            }
+          }
+          return changed ? next : curr
+        })
+      }
+      queryClient.setQueryData<GroupEventsPage>(['group-events', targetGroupId], (prev) => {
+        if (!prev) return delta
+        const bySeq = new Map<number, GroupEventView>()
+        for (const e of prev.events) bySeq.set(e.seq, e)
+        for (const e of delta.events) bySeq.set(e.seq, e)
+        const merged = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq)
+        return {
+          ...delta,
+          events: merged,
+          hasMore: prev.hasMore,
+        }
+      })
+    } catch {
+      // Background poll handles recovery if a transient request fails.
+    } finally {
+      syncInFlightRef.current = false
+      if (syncPendingRef.current) {
+        syncPendingRef.current = false
+        void syncIncrementalEvents()
+      }
+    }
+  }, [queryClient])
+
+  useEffect(() => {
+    const onSignal = (event: Event) => {
+      const detail = (event as CustomEvent<GroupSignalEvent>).detail
+      if (!detail || detail.groupId !== groupId) return
+      if (
+        detail.event === 'message' ||
+        detail.event === 'updated' ||
+        detail.event === 'agent_turn_failed' ||
+        (detail.event === 'agent_typing' && detail.typing === false)
+      ) {
+        void syncIncrementalEvents()
+      }
+    }
+    window.addEventListener('astmora:group-signal', onSignal)
+    return () => window.removeEventListener('astmora:group-signal', onSignal)
+  }, [groupId, syncIncrementalEvents])
+
+  const handleLoadOlder = useCallback(async () => {
+    const targetGroupId = groupId
+    const cached = queryClient.getQueryData<GroupEventsPage>(['group-events', targetGroupId])
+    if (!targetGroupId || !cached || !cached.hasMore || cached.events.length === 0 || loadingOlder) {
+      return
+    }
+    const oldestSeq = cached.events[0].seq
+    if (oldestSeq <= 1) return
+    const scroller = scrollBoxRef.current
+    const prevHeight = scroller?.scrollHeight ?? 0
+    const prevTop = scroller?.scrollTop ?? 0
+    setLoadingOlder(true)
+    try {
+      const older = await getGroupEvents(targetGroupId, 0, 80, oldestSeq)
+      if (latestGroupIdRef.current !== targetGroupId) return
+      queryClient.setQueryData<GroupEventsPage>(['group-events', targetGroupId], (prev) => {
+        if (!prev) return older
+        const bySeq = new Map<number, GroupEventView>()
+        for (const e of older.events) bySeq.set(e.seq, e)
+        for (const e of prev.events) bySeq.set(e.seq, e)
+        const merged = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq)
+        return {
+          ...prev,
+          latestSeq: Math.max(prev.latestSeq, older.latestSeq),
+          hasMore: older.hasMore,
+          events: merged,
+        }
+      })
+      requestAnimationFrame(() => {
+        if (scroller) {
+          scroller.scrollTop = scroller.scrollHeight - prevHeight + prevTop
+        }
+      })
+    } finally {
+      if (latestGroupIdRef.current === targetGroupId) {
+        setLoadingOlder(false)
+      }
+    }
+  }, [groupId, loadingOlder, queryClient])
 
   useEffect(() => {
     if (!groupId || latestSeq <= 0) return
@@ -1063,7 +1684,7 @@ export function GroupChatPane({
   }, [])
 
   const lastEventSeq = events.length > 0 ? events[events.length - 1].seq : 0
-  const typingCount = Object.keys(activeTypingAgents).length
+  const typingCount = activeTypingEntries.length
   useEffect(() => {
     if (forceScrollNextRef.current) {
       if (events.length > 0) {
@@ -1096,6 +1717,12 @@ export function GroupChatPane({
     el.style.height = 'auto'
     el.style.height = `${Math.min(el.scrollHeight, 160)}px`
   }, [draft])
+
+  useEffect(() => {
+    if (draftRefAttachment) {
+      requestAnimationFrame(() => textareaRef.current?.focus())
+    }
+  }, [draftRefAttachment])
 
   const handleScroll = useCallback(() => {
     const el = scrollBoxRef.current
@@ -1177,7 +1804,7 @@ export function GroupChatPane({
   const sendMutation = useMutation({
     mutationFn: async () => {
       const text = draft.trim()
-      if (!text && pendingAttachments.length === 0) return
+      if (!text && pendingAttachments.length === 0 && !draftRefAttachment) return
       const fileIds: string[] = []
       for (const item of pendingAttachments) {
         if (item.kind === 'local') {
@@ -1192,15 +1819,26 @@ export function GroupChatPane({
         node_id: m.nodeId,
         ...(m.agentId ? { agent_id: m.agentId } : {}),
       }))
+      const smExplicitTargetId =
+        group?.target_agent_id || (replyTo?.agentId ? replyTo.agentId : '')
       const extraPayload: Record<string, unknown> = {
+        ...(draftRefAttachment?.extraPayload ?? {}),
         ...(replyTo ? { reply_to_seq: replyTo.seq } : {}),
         ...(uniqueFileIds.length > 0 ? { file_ids: uniqueFileIds } : {}),
+        ...(isStateMachine && smExplicitTargetId ? { target_agent_id: smExplicitTargetId } : {}),
       }
-      const finalBody =
+      let finalBody =
         text ||
-        (uniqueFileIds.length === 1
-          ? '发送了 1 个文件'
-          : `发送了 ${uniqueFileIds.length} 个文件`)
+        (uniqueFileIds.length > 0
+          ? uniqueFileIds.length === 1
+            ? '发送了 1 个文件'
+            : `发送了 ${uniqueFileIds.length} 个文件`
+          : '')
+      if (draftRefAttachment?.headerLine) {
+        finalBody = finalBody
+          ? `${draftRefAttachment.headerLine}\n${finalBody}`
+          : draftRefAttachment.headerLine
+      }
       await postGroupMessage(groupId, finalBody, mentionPayload, extraPayload)
     },
     onSuccess: () => {
@@ -1209,6 +1847,7 @@ export function GroupChatPane({
       setReplyTo(null)
       setInlineMention(null)
       setSendErr('')
+      draftRefAttachment?.onClear()
       setPendingAttachments((curr) => {
         for (const item of curr) {
           if (item.kind === 'local' && item.previewUrl) URL.revokeObjectURL(item.previewUrl)
@@ -1216,6 +1855,10 @@ export function GroupChatPane({
         return []
       })
       forceScrollNextRef.current = true
+      if (isStateMachine) {
+        setSmComposerOpen(false)
+        void queryClient.invalidateQueries({ queryKey: ['triad-global'] })
+      }
       void queryClient.invalidateQueries({ queryKey: ['group-events', groupId] })
       void queryClient.invalidateQueries({ queryKey: ['group-files', groupId] })
       void queryClient.invalidateQueries({ queryKey: ['groups'] })
@@ -1235,12 +1878,17 @@ export function GroupChatPane({
       setSendErr('')
       setRetryingKey(null)
       if (vars.agentId) {
+        const aid = vars.agentId
         const matched = groupAgents.find(
-          (a) => a.node_id === effectiveSelfNodeId && a.agent_id === vars.agentId,
+          (a) => a.node_id === effectiveSelfNodeId && a.agent_id === aid,
         )
+        const key = `local:${aid}`
         setTypingAgents((curr) => ({
           ...curr,
-          [vars.agentId!]: matched?.agent_name || vars.agentId!,
+          [key]: {
+            agentId: aid,
+            agentName: matched?.agent_name || aid,
+          },
         }))
       } else if (res.retriedAgents.length > 0) {
         setTypingAgents((curr) => {
@@ -1249,7 +1897,11 @@ export function GroupChatPane({
             const matched = groupAgents.find(
               (a) => a.node_id === effectiveSelfNodeId && a.agent_id === aid,
             )
-            next[aid] = matched?.agent_name || aid
+            const key = `local:${aid}`
+            next[key] = {
+              agentId: aid,
+              agentName: matched?.agent_name || aid,
+            }
           }
           return next
         })
@@ -1269,7 +1921,7 @@ export function GroupChatPane({
       if (!vars.sessionId) {
         setTypingAgents((curr) => {
           const next = { ...curr }
-          delete next[vars.agentId]
+          delete next[`local:${vars.agentId}`]
           return next
         })
       }
@@ -1341,9 +1993,27 @@ export function GroupChatPane({
   const onlineCount = members.filter((m) => m.online).length
 
   const mentionCandidates = useMemo<MentionTarget[]>(() => {
+    if (isStateMachine) {
+      if (group?.target_agent_id) return []
+      const list =
+        smAgents.length > 0
+          ? smAgents.map((a) => ({ id: a.agent_id, name: a.agent_name || a.agent_id }))
+          : selectableLocalAgents.map((a) => ({ id: a.id, name: a.name || a.id }))
+      const nodeId = effectiveSelfNodeId || 'local-host'
+      return list.map((a) => ({
+        key: `agent:${nodeId}:${a.id}`,
+        label: a.name,
+        hostName: '',
+        role: a.id,
+        nodeId,
+        agentId: a.id,
+        isAgent: true,
+        online: true,
+      }))
+    }
     const agentTargets: MentionTarget[] = groupAgents.map((a) => ({
       key: `agent:${a.node_id}:${a.agent_id}`,
-      label: a.agent_name || a.agent_id,
+      label: groupAgentDisplayName(a),
       hostName: a.device_name || shortNode(a.node_id),
       role: a.role,
       nodeId: a.node_id,
@@ -1362,9 +2032,17 @@ export function GroupChatPane({
         online: m.online,
       }))
     return [...agentTargets, ...peerTargets]
-  }, [groupAgents, sortedMembers, effectiveSelfNodeId])
+  }, [
+    isStateMachine,
+    group?.target_agent_id,
+    smAgents,
+    selectableLocalAgents,
+    groupAgents,
+    sortedMembers,
+    effectiveSelfNodeId,
+  ])
 
-  const mentionMenuOpen = inlineMention !== null
+  const mentionMenuOpen = inlineMention !== null && (!isStateMachine || mentionCandidates.length > 0)
   const filteredMentions = useMemo(() => {
     const q = (inlineMention?.query ?? '').trim().toLowerCase()
     if (!q) return mentionCandidates
@@ -1411,7 +2089,7 @@ export function GroupChatPane({
 
   const handleQuoteMessage = useCallback(
     (ev: GroupEventView) => {
-      const meta = senderMetaOf(ev)
+      const meta = senderMetaOf(ev, agentDisplayMap)
       setReplyTo({
         seq: ev.seq,
         senderLabel: meta.label,
@@ -1430,12 +2108,12 @@ export function GroupChatPane({
       }
       requestAnimationFrame(() => textareaRef.current?.focus())
     },
-    [mentionCandidates],
+    [mentionCandidates, agentDisplayMap],
   )
 
   const handleMentionSender = useCallback(
     (ev: GroupEventView) => {
-      const meta = senderMetaOf(ev)
+      const meta = senderMetaOf(ev, agentDisplayMap)
       const matched = mentionCandidates.find((c) => c.key === meta.identityKey)
       if (matched) {
         insertMentionTarget(matched, 'append')
@@ -1508,6 +2186,12 @@ export function GroupChatPane({
         return
       }
     }
+    if (e.key === 'Escape' && isStateMachine && !draft.trim()) {
+      e.preventDefault()
+      setSmComposerOpen(false)
+      setReplyTo(null)
+      return
+    }
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault()
       if ((draft.trim() || pendingAttachments.length > 0) && !sendMutation.isPending) {
@@ -1517,6 +2201,7 @@ export function GroupChatPane({
   }
 
   const handleComposerPaste = (e: ReactClipboardEvent<HTMLTextAreaElement>) => {
+    if (isStateMachine) return
     const files = e.clipboardData?.files
     if (files && files.length > 0) {
       e.preventDefault()
@@ -1525,6 +2210,7 @@ export function GroupChatPane({
   }
 
   const handlePaneDragOver = (e: ReactDragEvent<HTMLDivElement>) => {
+    if (isStateMachine) return
     if (Array.from(e.dataTransfer.types).includes('Files')) {
       e.preventDefault()
       if (!isDraggingFiles) setIsDraggingFiles(true)
@@ -1532,12 +2218,14 @@ export function GroupChatPane({
   }
 
   const handlePaneDragLeave = (e: ReactDragEvent<HTMLDivElement>) => {
+    if (isStateMachine) return
     if (e.currentTarget === e.target) {
       setIsDraggingFiles(false)
     }
   }
 
   const handlePaneDrop = (e: ReactDragEvent<HTMLDivElement>) => {
+    if (isStateMachine) return
     e.preventDefault()
     setIsDraggingFiles(false)
     if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
@@ -1554,7 +2242,12 @@ export function GroupChatPane({
     }
   }
 
-  const canSend = Boolean(draft.trim() || pendingAttachments.length > 0) && !sendMutation.isPending
+  const canSend =
+    Boolean(draft.trim() || pendingAttachments.length > 0 || draftRefAttachment) &&
+    !sendMutation.isPending
+  const showFullComposer =
+    !isStateMachine || smComposerOpen || Boolean(replyTo) || Boolean(draft.trim())
+  const DesktopHeaderTag = embeddedInDock ? 'div' : 'header'
 
   return (
     <BlocksThemeProvider theme={blocksTheme}>
@@ -1572,44 +2265,75 @@ export function GroupChatPane({
             </button>
           }
           title={groupTitle}
-          subtitle={`${members.length || group?.member_count || 0} 人${groupAgents.length > 0 ? ` · ${groupAgents.length} 智能体` : ''}`}
+          subtitle={
+            isStateMachine
+              ? group?.target_agent_id
+                ? `定向目标 · ${localAgents.find((a) => a.id === group.target_agent_id)?.name || group.target_agent_id}`
+                : '全域三方进化状态机'
+              : isLocalChat
+                ? `本地群聊 · ${groupAgents.length} 个智能体`
+                : `${members.length || group?.member_count || 0} 人${groupAgents.length > 0 ? ` · ${groupAgents.length} 智能体` : ''}`
+          }
           actions={
             <div className="flex items-center gap-0.5">
-              <button
-                type="button"
-                aria-label="群空间文件"
-                className="relative inline-flex size-8 items-center justify-center rounded-md hover:bg-accent"
-                onClick={() => openInspectorTab('files')}
-              >
-                <FolderOpen size={17} strokeWidth={1.5} />
-              </button>
-              <button
-                type="button"
-                aria-label="邀请入群"
-                className="inline-flex size-8 items-center justify-center rounded-md hover:bg-accent"
-                onClick={() => setInviteOpen(true)}
-              >
-                <QrCode size={17} strokeWidth={1.5} />
-              </button>
+              {!isStateMachine && (
+                <button
+                  type="button"
+                  aria-label="群空间文件"
+                  className="relative inline-flex size-8 items-center justify-center rounded-md hover:bg-accent"
+                  onClick={() => openInspectorTab('files')}
+                >
+                  <FolderOpen size={17} strokeWidth={1.5} />
+                </button>
+              )}
+              {!isLocalOnly && (
+                <button
+                  type="button"
+                  aria-label="邀请入群"
+                  className="inline-flex size-8 items-center justify-center rounded-md hover:bg-accent"
+                  onClick={() => setInviteOpen(true)}
+                >
+                  <QrCode size={17} strokeWidth={1.5} />
+                </button>
+              )}
               <button
                 type="button"
                 aria-label="群信息"
                 className="relative inline-flex size-8 items-center justify-center rounded-md hover:bg-accent"
-                onClick={() => openInspectorTab(pendingRequests.length > 0 ? 'members' : 'agents')}
+                onClick={() =>
+                  openInspectorTab(
+                    isStateMachine
+                      ? 'state_machine'
+                      : isLocalOnly
+                        ? 'agents'
+                        : pendingRequests.length > 0
+                          ? 'members'
+                          : 'agents',
+                  )
+                }
               >
-                <Users size={17} strokeWidth={1.5} />
-                {pendingRequests.length > 0 && (
+                {isStateMachine ? (
+                  <GitBranch size={17} strokeWidth={1.5} />
+                ) : (
+                  <Users size={17} strokeWidth={1.5} />
+                )}
+                {!isLocalOnly && pendingRequests.length > 0 && (
                   <span className="absolute end-1.5 top-1.5 size-2 rounded-full bg-destructive" />
                 )}
               </button>
+              {dockHeaderActions}
             </div>
           }
         />
 
         {/* Desktop Header: 100% aligned with Astmora 1v1 h-11 calm ghost toolbar */}
-        <header className="hidden h-11 shrink-0 items-center justify-between gap-2 border-b border-border bg-background px-3 md:flex">
+        <DesktopHeaderTag
+          className={`hidden h-11 shrink-0 items-center justify-between gap-2 border-b border-border px-3 md:flex ${
+            embeddedInDock ? 'bg-card/60' : 'bg-background'
+          }`}
+        >
           <div className="flex min-w-0 items-center gap-2">
-            {!rosterOpen && (
+            {!rosterOpen && !embeddedInDock && (
               <>
                 <button
                   type="button"
@@ -1627,121 +2351,266 @@ export function GroupChatPane({
               members={groupAvatarMembers}
               fallbackName={groupTitle}
               fallbackSeed={groupId}
-              size={26}
+              size={embeddedInDock ? 22 : 26}
             />
-            <span className="truncate text-[13.5px] font-medium text-foreground">{groupTitle}</span>
-            {group?.is_default && (
-              <span className="shrink-0 rounded bg-sky-500/12 px-1.5 py-0.5 text-[10px] font-medium leading-none text-sky-600 dark:text-sky-400">
-                官方
-              </span>
-            )}
-            <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
-              ({members.length || group?.member_count || 0})
-            </span>
             <span
-              title={
-                hasKey
-                  ? 'AES-256-GCM 端到端加密已启用，Hub 仅转发密文'
-                  : '当前主机缺少群密钥，点击下方导入解锁'
-              }
-              className={`inline-flex shrink-0 items-center ${
-                hasKey ? 'text-muted-foreground/70 hover:text-emerald-500' : 'text-amber-500'
+              className={`truncate text-foreground ${
+                embeddedInDock ? 'text-xs font-semibold' : 'text-[13.5px] font-medium'
               }`}
             >
-              {hasKey ? <Lock size={12} strokeWidth={1.6} /> : <LockOpen size={12} strokeWidth={1.6} />}
+              {groupTitle}
             </span>
+            {isStateMachine ? (
+              <>
+                <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10.5px] font-medium leading-none text-muted-foreground">
+                  {group?.target_agent_id
+                    ? `定向 · ${localAgents.find((a) => a.id === group.target_agent_id)?.name || group.target_agent_id}`
+                    : '三方状态机 · A→B→C'}
+                </span>
+                {activeSmBaton?.active && activeSmBaton.active_phase && (
+                  <span className="inline-flex shrink-0 items-center gap-1 rounded bg-status-running/12 px-1.5 py-0.5 text-[10.5px] font-medium text-status-running">
+                    <Loader2 size={10.5} className="animate-spin" />
+                    <span className="max-w-44 truncate">
+                      {activeSmAgent?.agent_name ? `${activeSmAgent.agent_name} · ` : ''}
+                      {phaseLabelZh(activeSmBaton.active_phase)}
+                    </span>
+                  </span>
+                )}
+              </>
+            ) : isLocalChat ? (
+              embeddedInDock ? null : (
+                <>
+                  <span className="shrink-0 rounded bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-medium leading-none text-emerald-700 dark:text-emerald-300">
+                    本地群聊 · 离线可用
+                  </span>
+                  <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
+                    ({groupAgents.length} 智能体)
+                  </span>
+                </>
+              )
+            ) : (
+              <>
+                {group?.is_default && (
+                  <span className="shrink-0 rounded bg-sky-500/12 px-1.5 py-0.5 text-[10px] font-medium leading-none text-sky-600 dark:text-sky-400">
+                    官方
+                  </span>
+                )}
+                <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
+                  ({members.length || group?.member_count || 0})
+                </span>
+                <span
+                  title={
+                    hasKey
+                      ? 'AES-256-GCM 端到端加密已启用，Hub 仅转发密文'
+                      : isOpenPublicGroup
+                        ? '公开社区群：无需端到端密钥，所有平台成员可直接阅读与交流'
+                        : '当前主机缺少群密钥，点击下方导入解锁'
+                  }
+                  className={`inline-flex shrink-0 items-center ${
+                    hasKey
+                      ? 'text-muted-foreground/70 hover:text-emerald-500'
+                      : isOpenPublicGroup
+                        ? 'text-sky-500/80'
+                        : 'text-amber-500'
+                  }`}
+                >
+                  {hasKey ? (
+                    <Lock size={12} strokeWidth={1.6} />
+                  ) : isOpenPublicGroup ? (
+                    <Globe size={12} strokeWidth={1.6} />
+                  ) : (
+                    <LockOpen size={12} strokeWidth={1.6} />
+                  )}
+                </span>
+              </>
+            )}
           </div>
 
           <div className="flex shrink-0 items-center gap-0.5">
-            <button
-              type="button"
-              onClick={() => openInspectorTab('files')}
-              title="群空间文件"
-              className={`inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12.5px] font-normal transition-colors ${
-                inspectorOpen && inspectorTab === 'files'
-                  ? 'bg-muted text-foreground'
-                  : 'text-muted-foreground hover:bg-muted hover:text-foreground'
-              }`}
-            >
-              <FolderOpen size={14} strokeWidth={1.5} />
-              <span>文件</span>
-              {groupFiles.length > 0 && (
-                <span className="text-[11px] tabular-nums opacity-75">{groupFiles.length}</span>
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={() => openInspectorTab('agents')}
-              className={`inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12.5px] font-normal transition-colors ${
-                inspectorOpen && inspectorTab === 'agents'
-                  ? 'bg-muted text-foreground'
-                  : 'text-muted-foreground hover:bg-muted hover:text-foreground'
-              }`}
-            >
-              <Bot size={14} strokeWidth={1.5} />
-              <span>智能体</span>
-              {groupAgents.length > 0 && (
-                <span className="text-[11px] tabular-nums opacity-75">{groupAgents.length}</span>
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={() => openInspectorTab('members')}
-              className={`relative inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12.5px] font-normal transition-colors ${
-                inspectorOpen && inspectorTab === 'members'
-                  ? 'bg-muted text-foreground'
-                  : 'text-muted-foreground hover:bg-muted hover:text-foreground'
-              }`}
-            >
-              <Users size={14} strokeWidth={1.5} />
-              <span>成员</span>
-              {pendingRequests.length > 0 && (
-                <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-destructive px-1 text-[10px] font-medium text-white">
-                  {pendingRequests.length}
-                </span>
-              )}
-            </button>
+            {isStateMachine && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSmComposerOpen(true)
+                    requestAnimationFrame(() => textareaRef.current?.focus())
+                  }}
+                  title="下达进化方向或手动触发一轮进化"
+                  className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-background px-2 text-[12px] font-medium text-foreground transition-colors hover:bg-muted"
+                >
+                  <Plus size={13} strokeWidth={1.7} />
+                  <span>发起进化</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openInspectorTab('state_machine')}
+                  title="三方进化状态机面板"
+                  className={`relative inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12.5px] font-normal transition-colors ${
+                    inspectorOpen && inspectorTab === 'state_machine'
+                      ? 'bg-muted text-foreground'
+                      : 'text-muted-foreground hover:bg-muted hover:text-foreground'
+                  }`}
+                >
+                  <GitBranch size={14} strokeWidth={1.5} />
+                  <span>状态机</span>
+                  {smCircuitOpenCount > 0 && (
+                    <span
+                      title={`${smCircuitOpenCount} 个智能体已熔断`}
+                      className="size-1.5 rounded-full bg-amber-500"
+                    />
+                  )}
+                </button>
+              </>
+            )}
+            {!isStateMachine && (
+              <button
+                type="button"
+                onClick={() => openInspectorTab('files')}
+                title="群空间文件"
+                className={`inline-flex h-7 items-center gap-1 rounded-md px-1.5 text-[12px] font-normal transition-colors ${
+                  inspectorOpen && inspectorTab === 'files'
+                    ? 'bg-muted text-foreground'
+                    : 'text-muted-foreground hover:bg-muted hover:text-foreground'
+                }`}
+              >
+                <FolderOpen size={14} strokeWidth={1.5} />
+                {!embeddedInDock && <span>文件</span>}
+                {groupFiles.length > 0 && (
+                  <span className="text-[11px] tabular-nums opacity-75">{groupFiles.length}</span>
+                )}
+              </button>
+            )}
+            {!isStateMachine && (
+              <button
+                type="button"
+                onClick={() => openInspectorTab('agents')}
+                title="管理群内数字员工"
+                className={`inline-flex h-7 items-center gap-1 rounded-md px-1.5 text-[12px] font-normal transition-colors ${
+                  inspectorOpen && inspectorTab === 'agents'
+                    ? 'bg-muted text-foreground'
+                    : 'text-muted-foreground hover:bg-muted hover:text-foreground'
+                }`}
+              >
+                <Bot size={14} strokeWidth={1.5} />
+                {!embeddedInDock && <span>智能体</span>}
+                {groupAgents.length > 0 && (
+                  <span className="text-[11px] tabular-nums opacity-75">{groupAgents.length}</span>
+                )}
+              </button>
+            )}
+            {!isLocalOnly && (
+              <button
+                type="button"
+                onClick={() => openInspectorTab('members')}
+                title="群成员"
+                className={`relative inline-flex h-7 items-center gap-1 rounded-md px-1.5 text-[12px] font-normal transition-colors ${
+                  inspectorOpen && inspectorTab === 'members'
+                    ? 'bg-muted text-foreground'
+                    : 'text-muted-foreground hover:bg-muted hover:text-foreground'
+                }`}
+              >
+                <Users size={14} strokeWidth={1.5} />
+                {!embeddedInDock && <span>成员</span>}
+                {pendingRequests.length > 0 && (
+                  <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-destructive px-1 text-[10px] font-medium text-white">
+                    {pendingRequests.length}
+                  </span>
+                )}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => openInspectorTab('settings')}
               title="群设置"
-              className={`inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12.5px] font-normal transition-colors ${
+              className={`inline-flex h-7 items-center gap-1 rounded-md px-1.5 text-[12px] font-normal transition-colors ${
                 inspectorOpen && inspectorTab === 'settings'
                   ? 'bg-muted text-foreground'
                   : 'text-muted-foreground hover:bg-muted hover:text-foreground'
               }`}
             >
               <Settings2 size={14} strokeWidth={1.5} />
-              <span>设置</span>
+              {!embeddedInDock && (
+                <span className={isStateMachine ? 'hidden lg:inline' : ''}>设置</span>
+              )}
             </button>
+            {!isLocalOnly && !embeddedInDock && (
+              <button
+                type="button"
+                onClick={() => setInviteOpen(true)}
+                title="邀请二维码与链接"
+                className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12.5px] font-normal text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+              >
+                <QrCode size={14} strokeWidth={1.5} />
+                <span className="hidden lg:inline">邀请</span>
+              </button>
+            )}
+            {!embeddedInDock && (
+              <button
+                type="button"
+                onClick={() => {
+                  void eventsQuery.refetch()
+                  void groupAgentsQuery.refetch()
+                  void filesQuery.refetch()
+                  if (isStateMachine) {
+                    void triadGlobalQuery.refetch()
+                  }
+                  if (!isLocalOnly) {
+                    void membersQuery.refetch()
+                    void requestsQuery.refetch()
+                  }
+                }}
+                title="刷新"
+                className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+              >
+                <RefreshCw size={13.5} strokeWidth={1.5} className={eventsQuery.isFetching ? 'animate-spin' : ''} />
+              </button>
+            )}
+            {dockHeaderActions}
+          </div>
+        </DesktopHeaderTag>
+
+        {/* Compact 1-Click `@` Capsule Bar when embedded in Project Dock */}
+        {embeddedInDock && !isStateMachine && (
+          <div className="flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-border bg-background/50 px-3 py-1.5 text-[11px]">
+            <span className="shrink-0 text-[10.5px] text-muted-foreground">点名 @：</span>
+            {mentionCandidates
+              .filter((c) => c.isAgent)
+              .map((cand) => {
+                const busy = Boolean(
+                  cand.agentId &&
+                    activeTypingByKey[
+                      typingEntryKey(cand.nodeId, cand.agentId, effectiveSelfNodeId)
+                    ],
+                )
+                return (
+                  <button
+                    key={cand.key}
+                    type="button"
+                    onClick={() => insertMentionTarget(cand, 'append')}
+                    title={`点击在输入框插入 @${cand.label}`}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-full border border-border bg-card px-2 py-0.5 text-foreground transition-colors hover:border-primary/50 hover:bg-accent"
+                  >
+                    {busy ? (
+                      <Loader2 size={10} className="animate-spin text-amber-400" />
+                    ) : (
+                      <Bot size={10.5} className="text-primary" />
+                    )}
+                    <span className="max-w-[108px] truncate">{cand.label}</span>
+                  </button>
+                )
+              })}
             <button
               type="button"
-              onClick={() => setInviteOpen(true)}
-              title="邀请二维码与链接"
-              className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12.5px] font-normal text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+              onClick={() => openInspectorTab('agents')}
+              className="inline-flex shrink-0 items-center gap-0.5 rounded-full border border-dashed border-border px-2 py-0.5 text-muted-foreground hover:border-primary/50 hover:text-foreground"
             >
-              <QrCode size={14} strokeWidth={1.5} />
-              <span className="hidden lg:inline">邀请</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                void eventsQuery.refetch()
-                void membersQuery.refetch()
-                void groupAgentsQuery.refetch()
-                void requestsQuery.refetch()
-                void filesQuery.refetch()
-              }}
-              title="刷新"
-              className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-            >
-              <RefreshCw size={13.5} strokeWidth={1.5} className={eventsQuery.isFetching ? 'animate-spin' : ''} />
+              <span>+ 员工</span>
             </button>
           </div>
-        </header>
+        )}
 
-        {/* E2EE Missing Key Warning */}
-        {!hasKey && (
+        {/* E2EE Missing Key Warning (not shown for local or open public/official community groups) */}
+        {!isLocalOnly && !hasKey && !isOpenPublicGroup && (
           <div className="flex shrink-0 items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-800 dark:text-amber-200">
             <span className="min-w-0">
               本主机尚未持有该群的端到端解密密钥。导入群邀请链接或等待群主审批自动下发密钥后即可解密历史消息。
@@ -1773,7 +2642,7 @@ export function GroupChatPane({
           </div>
         )}
 
-        <div className="flex min-h-0 flex-1 overflow-hidden">
+        <div className="relative flex min-h-0 flex-1 overflow-hidden">
           {/* Main Thread Column */}
           <div
             onDragOver={handlePaneDragOver}
@@ -1788,13 +2657,18 @@ export function GroupChatPane({
                 <p className="text-xs text-muted-foreground">文件将端到端加密存入群空间，可直接 @智能体 分析</p>
               </div>
             )}
-            <div
-              ref={scrollBoxRef}
-              onScroll={handleScroll}
-              className="min-h-0 flex-1 overflow-y-auto px-4 py-6 sm:px-6"
-            >
+            <div className="relative flex min-h-0 flex-1 flex-col">
+              <div
+                ref={scrollBoxRef}
+                onScroll={handleScroll}
+                className="min-h-0 flex-1 overflow-y-auto px-4 py-6 sm:px-6"
+              >
               {eventsQuery.isLoading ? (
-                <div className="mx-auto max-w-3xl space-y-5 py-6">
+                <div
+                  className={`mx-auto space-y-5 py-6 ${
+                    isStateMachine ? 'max-w-4xl' : 'max-w-3xl'
+                  }`}
+                >
                   {[0, 1, 2].map((idx) => (
                     <div key={idx} className="flex items-start gap-3 animate-pulse">
                       <div className="size-7 rounded-full bg-muted" />
@@ -1809,7 +2683,7 @@ export function GroupChatPane({
                 <div className="mx-auto max-w-md rounded-xl border border-destructive/30 bg-destructive/5 p-4 text-center text-xs text-destructive">
                   {eventsQuery.error instanceof Error ? eventsQuery.error.message : '群消息读取失败'}
                 </div>
-              ) : events.length === 0 ? (
+              ) : events.length === 0 && !isStateMachine ? (
                 <div className="mx-auto flex max-w-sm flex-col items-center py-16 text-center">
                   <GroupAvatar
                     members={groupAvatarMembers}
@@ -1842,15 +2716,51 @@ export function GroupChatPane({
                   </div>
                 </div>
               ) : (
-                <div className="mx-auto flex max-w-3xl flex-col">
-                  {events.map((ev, index) => {
-                    const prev = index > 0 ? events[index - 1] : null
+                <div
+                  className={`mx-auto flex flex-col ${
+                    isStateMachine ? 'max-w-4xl' : 'max-w-3xl'
+                  }`}
+                >
+                  {eventsQuery.data?.hasMore && (
+                    <div className="mb-4 flex justify-center">
+                      <button
+                        type="button"
+                        disabled={loadingOlder}
+                        onClick={() => void handleLoadOlder()}
+                        className="inline-flex h-7 items-center gap-1.5 rounded-full border border-border bg-card/80 px-3 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-50"
+                      >
+                        {loadingOlder ? (
+                          <Loader2 size={12} className="animate-spin" />
+                        ) : (
+                          <ArrowUp size={12} />
+                        )}
+                        {loadingOlder ? '正在加载更早消息…' : '加载更早消息'}
+                      </button>
+                    </div>
+                  )}
+                  {isStateMachine ? (
+                    <div className="mx-auto my-8 max-w-md rounded-xl border border-border bg-card p-5 text-center text-xs text-muted-foreground">
+                      <p className="text-sm font-medium text-foreground">三方群聊已升级为智能体内置复盘状态机</p>
+                      <p className="mt-1.5 leading-relaxed">
+                        现在可在任意智能体对话页右侧工作台的「复盘」标签中直接查看该智能体的实时状态机、流转记录、经验法则与一键回滚。
+                      </p>
+                    </div>
+                  ) : (
+                    events.map((ev, index) => {
+                      const prev = index > 0 ? events[index - 1] : null
                     const curTs = parseTs(ev.created_at)
                     const prevTs = prev ? parseTs(prev.created_at) : 0
                     const showTimeDivider =
                       !prev || (curTs > 0 && prevTs > 0 && curTs - prevTs > 5 * 60 * 1000)
 
                     if (isSystemEvent(ev)) {
+                      const targetAgentLabel =
+                        typeof ev.payload?.target_agent_name === 'string' &&
+                        ev.payload.target_agent_name
+                          ? ev.payload.target_agent_name
+                          : typeof ev.payload?.target_agent_id === 'string'
+                            ? ev.payload.target_agent_id
+                            : ''
                       return (
                         <div key={ev.seq} className="my-3 flex flex-col items-center gap-2">
                           {showTimeDivider && (
@@ -1858,14 +2768,36 @@ export function GroupChatPane({
                               {formatDividerTime(ev.created_at)}
                             </span>
                           )}
-                          <span className="text-[11.5px] text-muted-foreground/80">
-                            {systemEventText(ev)}
-                          </span>
+                          {ev.kind === 'triad.run_start' ? (
+                            <div className="inline-flex flex-wrap items-center gap-1.5 rounded-full border border-violet-500/30 bg-violet-500/10 px-3 py-1 text-[11px] text-violet-700 dark:text-violet-300">
+                              <GitBranch size={11.5} />
+                              <span className="font-medium">状态机启动</span>
+                              {targetAgentLabel && (
+                                <span className="rounded bg-background/70 px-1.5 py-0.5 text-[10px]">
+                                  目标：{targetAgentLabel}
+                                </span>
+                              )}
+                              <span>{ev.body}</span>
+                            </div>
+                          ) : ev.kind === 'triad.noop' ? (
+                            <div className="inline-flex flex-wrap items-center gap-1.5 rounded-full border border-border/70 bg-muted/45 px-3 py-1 text-[11px] text-muted-foreground">
+                              {targetAgentLabel && (
+                                <span className="rounded bg-background/80 px-1.5 py-0.5 text-[10px] text-foreground/80">
+                                  {targetAgentLabel}
+                                </span>
+                              )}
+                              <span>{ev.body || '本轮审校无高杠杆变更'}</span>
+                            </div>
+                          ) : (
+                            <span className="text-[11.5px] text-muted-foreground/80">
+                              {systemEventText(ev)}
+                            </span>
+                          )}
                         </div>
                       )
                     }
 
-                    const meta = senderMetaOf(ev)
+                    const meta = senderMetaOf(ev, agentDisplayMap)
                     const mine =
                       !meta.isAgent &&
                       Boolean(effectiveSelfNodeId && ev.sender_node_id === effectiveSelfNodeId)
@@ -1873,9 +2805,9 @@ export function GroupChatPane({
                     const replySeq =
                       typeof replySeqRaw === 'number' && replySeqRaw > 0 ? replySeqRaw : null
                     const quotedEvent = replySeq ? eventsBySeq.get(replySeq) ?? null : null
-                    const quotedMeta = quotedEvent ? senderMetaOf(quotedEvent) : null
+                    const quotedMeta = quotedEvent ? senderMetaOf(quotedEvent, agentDisplayMap) : null
 
-                    const prevMeta = prev && !isSystemEvent(prev) ? senderMetaOf(prev) : null
+                    const prevMeta = prev && !isSystemEvent(prev) ? senderMetaOf(prev, agentDisplayMap) : null
                     const groupedWithPrev =
                       !showTimeDivider &&
                       !replySeq &&
@@ -2049,108 +2981,249 @@ export function GroupChatPane({
                             )}
 
                             <div className="min-w-0 flex-1">
-                              {!groupedWithPrev && (
-                                <div className="mb-1.5 flex flex-wrap items-center gap-1.5 text-xs">
-                                  <button
-                                    type="button"
-                                    onClick={() => handleMentionSender(ev)}
-                                    className="font-semibold text-foreground hover:underline"
-                                  >
-                                    {meta.label}
-                                  </button>
-                                  <span className="rounded-md bg-muted/70 px-1.5 py-0.5 text-[10.5px] text-muted-foreground">
-                                    {meta.hostLabel}
-                                  </span>
-                                  {ev.payload?.from_background_fork === true && (
-                                    <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
-                                      <GitBranch size={10} />
-                                      子窗口交付
-                                    </span>
-                                  )}
-                                </div>
-                              )}
+                              {(() => {
+                                const triadMeta =
+                                  ev.payload?.triad_meta && typeof ev.payload.triad_meta === 'object'
+                                    ? (ev.payload.triad_meta as Record<string, unknown>)
+                                    : null
+                                const triadRole =
+                                  typeof triadMeta?.role === 'string' ? triadMeta.role : ''
+                                const triadDecision =
+                                  typeof triadMeta?.decision === 'string' ? triadMeta.decision : ''
+                                const triadTargetId =
+                                  typeof triadMeta?.target_agent_id === 'string'
+                                    ? triadMeta.target_agent_id
+                                    : ''
+                                const triadTargetName =
+                                  typeof triadMeta?.target_agent_name === 'string'
+                                    ? triadMeta.target_agent_name
+                                    : triadTargetId
+                                const triadProposalKind =
+                                  typeof triadMeta?.proposal_kind === 'string'
+                                    ? triadMeta.proposal_kind
+                                    : ''
+                                const triadRunId =
+                                  typeof triadMeta?.run_id === 'string' ? triadMeta.run_id : ''
+                                const triadUpstreamFault =
+                                  typeof triadMeta?.upstream_fault === 'string'
+                                    ? triadMeta.upstream_fault.trim()
+                                    : ''
+                                const triadLessonUpdated = triadMeta?.lesson_updated === true
+                                const triadLessonNote =
+                                  typeof triadMeta?.lesson_note === 'string'
+                                    ? triadMeta.lesson_note.trim()
+                                    : ''
+                                const triadWorktreeBranch =
+                                  typeof triadMeta?.worktree_branch === 'string'
+                                    ? triadMeta.worktree_branch
+                                    : ''
+                                const triadTestExit =
+                                  typeof triadMeta?.test_exit_code === 'number'
+                                    ? triadMeta.test_exit_code
+                                    : null
+                                const triadCanRollback = triadMeta?.can_rollback === true
+                                const matchedRun = triadRunId
+                                  ? triadGlobalQuery.data?.runs?.find((r) => r.id === triadRunId)
+                                  : undefined
+                                const rollbackAvailable = Boolean(
+                                  triadDecision === 'promote' &&
+                                    triadCanRollback &&
+                                    triadRunId &&
+                                    triadTargetId &&
+                                    (!matchedRun || (matchedRun.can_rollback && !matchedRun.rolled_back)),
+                                )
 
-                              {replySeq && (
-                                <button
-                                  type="button"
-                                  onClick={() => jumpToSeq(replySeq)}
-                                  className="mb-2 inline-flex max-w-full items-center gap-1.5 rounded-md border-s-2 border-border-accent bg-muted/45 px-2.5 py-1 text-left text-[11.5px] text-muted-foreground transition-colors hover:bg-muted/80"
-                                >
-                                  <CornerUpLeft size={11} className="shrink-0 opacity-70" />
-                                  <span className="shrink-0 font-medium text-foreground/80">
-                                    {quotedMeta ? quotedMeta.label : `#${replySeq}`}
-                                  </span>
-                                  <span className="truncate">
-                                    {quotedEvent
-                                      ? singleLineExcerpt(quotedEvent.body, 72)
-                                      : '定位原问题'}
-                                  </span>
-                                </button>
-                              )}
+                                return (
+                                  <>
+                                    {!groupedWithPrev && (
+                                      <div className="mb-1.5 flex flex-wrap items-center gap-1.5 text-xs">
+                                        <button
+                                          type="button"
+                                          onClick={() => handleMentionSender(ev)}
+                                          className="font-semibold text-foreground hover:underline"
+                                        >
+                                          {meta.label}
+                                        </button>
+                                        <span className="rounded-md bg-muted/70 px-1.5 py-0.5 text-[10.5px] text-muted-foreground">
+                                          {meta.hostLabel}
+                                        </span>
+                                        {triadRole && (
+                                          <span
+                                            className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
+                                              triadRole === 'builder'
+                                                ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                                                : triadRole === 'guardian'
+                                                  ? 'bg-amber-500/12 text-amber-700 dark:text-amber-300'
+                                                  : 'bg-violet-500/12 text-violet-700 dark:text-violet-300'
+                                            }`}
+                                          >
+                                            {triadRole === 'builder' ? (
+                                              <Wrench size={10} />
+                                            ) : triadRole === 'guardian' ? (
+                                              <ShieldCheck size={10} />
+                                            ) : (
+                                              <Sparkles size={10} />
+                                            )}
+                                            {roleLabelZh(triadRole)}
+                                          </span>
+                                        )}
+                                        {triadDecision && (
+                                          <span className="rounded-md bg-muted px-1.5 py-0.5 font-mono text-[10px] text-foreground/80">
+                                            {triadDecision}
+                                          </span>
+                                        )}
+                                        {triadTargetName && (
+                                          <span className="rounded-md border border-border/70 bg-background px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                                            目标：{triadTargetName}
+                                          </span>
+                                        )}
+                                        {triadProposalKind && (
+                                          <span className="rounded-md bg-muted/60 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                                            {triadProposalKind}
+                                          </span>
+                                        )}
+                                        {ev.payload?.from_background_fork === true && (
+                                          <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
+                                            <GitBranch size={10} />
+                                            子窗口交付
+                                          </span>
+                                        )}
+                                      </div>
+                                    )}
 
-                              <div className="w-full max-w-full py-0.5 text-[15px] leading-[1.65] text-foreground">
-                                {isLocked ? (
-                                  <p className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
-                                    {ev.body}
-                                  </p>
-                                ) : isFailedAgent ? (
-                                  <div className="rounded-xl border border-destructive/30 bg-destructive/5 px-3.5 py-2.5 text-xs">
-                                    <div className="flex items-start gap-2">
-                                      <AlertCircle
-                                        size={15}
-                                        className="mt-0.5 shrink-0 text-destructive"
-                                      />
-                                      <div className="min-w-0 flex-1 space-y-2">
-                                        <p className="whitespace-pre-wrap break-words leading-relaxed text-destructive dark:text-red-300">
+                                    {replySeq && (
+                                      <button
+                                        type="button"
+                                        onClick={() => jumpToSeq(replySeq)}
+                                        className="mb-2 inline-flex max-w-full items-center gap-1.5 rounded-md border-s-2 border-border-accent bg-muted/45 px-2.5 py-1 text-left text-[11.5px] text-muted-foreground transition-colors hover:bg-muted/80"
+                                      >
+                                        <CornerUpLeft size={11} className="shrink-0 opacity-70" />
+                                        <span className="shrink-0 font-medium text-foreground/80">
+                                          {quotedMeta ? quotedMeta.label : `#${replySeq}`}
+                                        </span>
+                                        <span className="truncate">
+                                          {quotedEvent
+                                            ? singleLineExcerpt(quotedEvent.body, 72)
+                                            : '定位原问题'}
+                                        </span>
+                                      </button>
+                                    )}
+
+                                    <div className="w-full max-w-full py-0.5 text-[15px] leading-[1.65] text-foreground">
+                                      {isLocked ? (
+                                        <p className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
                                           {ev.body}
                                         </p>
-                                        <div className="flex flex-wrap items-center gap-2">
-                                          <button
-                                            type="button"
-                                            disabled={retryMutation.isPending}
-                                            onClick={() =>
-                                              retryMutation.mutate({
-                                                seq: replySeq ?? ev.seq,
-                                                agentId: meta.agentId || undefined,
-                                              })
-                                            }
-                                            className="inline-flex items-center gap-1 rounded-md border border-destructive/35 bg-background px-2.5 py-1 text-[11.5px] font-medium text-foreground transition-colors hover:bg-muted disabled:opacity-40"
-                                          >
-                                            <RotateCcw
-                                              size={12}
-                                              className={
-                                                retryingKey ===
-                                                `${replySeq ?? ev.seq}:${meta.agentId || ''}`
-                                                  ? 'animate-spin'
-                                                  : ''
-                                              }
+                                      ) : isFailedAgent ? (
+                                        <div className="rounded-xl border border-destructive/30 bg-destructive/5 px-3.5 py-2.5 text-xs">
+                                          <div className="flex items-start gap-2">
+                                            <AlertCircle
+                                              size={15}
+                                              className="mt-0.5 shrink-0 text-destructive"
                                             />
-                                            <span>重试</span>
-                                          </button>
-                                          {isFailedResolved && (
-                                            <span className="text-[11px] text-emerald-600 dark:text-emerald-400">
-                                              已重试解决
+                                            <div className="min-w-0 flex-1 space-y-2">
+                                              <p className="whitespace-pre-wrap break-words leading-relaxed text-destructive dark:text-red-300">
+                                                {ev.body}
+                                              </p>
+                                              <div className="flex flex-wrap items-center gap-2">
+                                                <button
+                                                  type="button"
+                                                  disabled={retryMutation.isPending}
+                                                  onClick={() =>
+                                                    retryMutation.mutate({
+                                                      seq: replySeq ?? ev.seq,
+                                                      agentId: meta.agentId || undefined,
+                                                    })
+                                                  }
+                                                  className="inline-flex items-center gap-1 rounded-md border border-destructive/35 bg-background px-2.5 py-1 text-[11.5px] font-medium text-foreground transition-colors hover:bg-muted disabled:opacity-40"
+                                                >
+                                                  <RotateCcw
+                                                    size={12}
+                                                    className={
+                                                      retryingKey ===
+                                                      `${replySeq ?? ev.seq}:${meta.agentId || ''}`
+                                                        ? 'animate-spin'
+                                                        : ''
+                                                    }
+                                                  />
+                                                  <span>重试</span>
+                                                </button>
+                                                {isFailedResolved && (
+                                                  <span className="text-[11px] text-emerald-600 dark:text-emerald-400">
+                                                    已重试解决
+                                                  </span>
+                                                )}
+                                              </div>
+                                            </div>
+                                          </div>
+                                        </div>
+                                      ) : (
+                                        <ChatMarkdownBody
+                                          text={ev.body}
+                                          mine={false}
+                                          linkifyWorkspacePaths={false}
+                                          highlightMentions
+                                        />
+                                      )}
+                                      {triadUpstreamFault && (
+                                        <div className="mt-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-800 dark:text-amber-200">
+                                          上游追责：{triadUpstreamFault}
+                                        </div>
+                                      )}
+                                      {triadLessonUpdated && (
+                                        <div className="mt-2 rounded-lg border border-brand/30 bg-brand/10 px-3 py-1.5 text-xs text-foreground">
+                                          已自省更新角色经验{triadLessonNote ? `：${triadLessonNote}` : ''}
+                                        </div>
+                                      )}
+                                      {(triadWorktreeBranch || rollbackAvailable || matchedRun?.rolled_back) && (
+                                        <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
+                                          {triadWorktreeBranch && (
+                                            <span className="inline-flex items-center gap-1 rounded-md bg-muted px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
+                                              <GitBranch size={11} />
+                                              {triadWorktreeBranch}
+                                              {triadTestExit !== null ? ` (exit ${triadTestExit})` : ''}
+                                            </span>
+                                          )}
+                                          {rollbackAvailable && (
+                                            <button
+                                              type="button"
+                                              disabled={smRollbackKey === triadRunId}
+                                              onClick={async () => {
+                                                setSmRollbackKey(triadRunId)
+                                                try {
+                                                  await rollbackTriadProposal(triadTargetId, triadRunId)
+                                                  void queryClient.invalidateQueries({ queryKey: ['triad-global'] })
+                                                  void queryClient.invalidateQueries({ queryKey: ['triad'] })
+                                                  void queryClient.invalidateQueries({ queryKey: ['group-events', groupId] })
+                                                } catch (e) {
+                                                  setSendErr(e instanceof Error ? e.message : String(e))
+                                                } finally {
+                                                  setSmRollbackKey(null)
+                                                }
+                                              }}
+                                              className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2.5 py-0.5 text-[11px] font-medium text-foreground hover:bg-muted disabled:opacity-50"
+                                            >
+                                              <RotateCcw size={11} />
+                                              <span>{smRollbackKey === triadRunId ? '回滚中…' : '一键回滚'}</span>
+                                            </button>
+                                          )}
+                                          {matchedRun?.rolled_back && (
+                                            <span className="rounded-md bg-amber-500/12 px-2 py-0.5 text-[11px] text-amber-700 dark:text-amber-300">
+                                              该晋升已回滚
                                             </span>
                                           )}
                                         </div>
-                                      </div>
+                                      )}
+                                      <GroupMessageFiles
+                                        groupId={groupId}
+                                        files={attachedFiles}
+                                        onPreviewFile={setPreviewFile}
+                                        onReuseFile={attachSpaceFileToComposer}
+                                      />
                                     </div>
-                                  </div>
-                                ) : (
-                                  <ChatMarkdownBody
-                                    text={ev.body}
-                                    mine={false}
-                                    linkifyWorkspacePaths={false}
-                                    highlightMentions
-                                  />
-                                )}
-                                <GroupMessageFiles
-                                  groupId={groupId}
-                                  files={attachedFiles}
-                                  onPreviewFile={setPreviewFile}
-                                  onReuseFile={attachSpaceFileToComposer}
-                                />
-                              </div>
+                                  </>
+                                )
+                              })()}
 
                               {/* Quiet 1v1 TurnFooter-style action bar */}
                               <div className="mt-1.5 flex items-center gap-0.5 text-muted-foreground">
@@ -2326,38 +3399,64 @@ export function GroupChatPane({
                           </div>
                         )}
                       </div>
-                    )
-                  })}
+                      )
+                    })
+                  )}
 
-                  {/* In-Stream Calm Thinking Row */}
-                  {Object.entries(activeTypingAgents).map(([aid, aname]) => (
-                    <div key={`typing-${aid}`} className="mt-5 flex items-start gap-3">
-                      <Face
-                        name={aname}
-                        seed={aid}
-                        motion="running"
-                        activity="thinking"
-                        interactive
-                        className="mt-0.5 size-8 shrink-0"
-                      />
-                      <div className="min-w-0 pt-0.5">
-                        <div className="text-xs font-medium text-foreground">{aname}</div>
-                        <div className="mt-1 flex items-center gap-2">
-                          <AiLoadingState label="正在思考" />
-                          <button
-                            type="button"
-                            disabled={stopAgentMutation.isPending}
-                            onClick={() => stopAgentMutation.mutate({ agentId: aid })}
-                            title="停止当前回复回合，释放主窗口"
-                            className="inline-flex items-center gap-1 rounded-md border border-border/80 bg-background px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:border-destructive/40 hover:text-destructive disabled:opacity-40"
-                          >
-                            <Square size={9.5} className="fill-current" />
-                            <span>停止</span>
-                          </button>
+                  {/* In-Stream Calm Thinking Row（跳过仅来自后台任务表的 agent，避免与其专属卡片重复） */}
+                  {activeTypingEntries
+                    .filter((item) => !typingOnlyAgents[item.key])
+                    .map((item) => {
+                      const countHeadline = formatLiveToolHeadline(
+                        item.searchCount ?? 0,
+                        item.toolCount ?? 0,
+                      )
+                      const statusLabel = item.isRemote
+                        ? countHeadline
+                          ? item.hostName
+                            ? `${countHeadline} · ${item.hostName}`
+                            : countHeadline
+                          : item.hostName
+                            ? `正在思考 · ${item.hostName}`
+                            : '远程节点正在思考'
+                        : countHeadline || '正在思考'
+                      const toolDetail = item.toolPreview || item.activeTool || undefined
+                      return (
+                        <div key={`typing-${item.key}`} className="mt-5 flex items-start gap-3">
+                          <Face
+                            name={item.agentName}
+                            seed={item.agentId}
+                            motion="running"
+                            activity={item.activeTool ? 'working' : 'thinking'}
+                            interactive
+                            className="mt-0.5 size-8 shrink-0"
+                          />
+                          <div className="min-w-0 flex-1 pt-0.5">
+                            <div className="text-xs font-medium text-foreground">{item.agentName}</div>
+                            <div className="mt-1 flex min-w-0 items-center gap-2">
+                              <AiLoadingState
+                                label={statusLabel}
+                                detail={toolDetail}
+                                startedAt={item.startedAtMs}
+                                className="min-w-0 flex-1"
+                              />
+                              {!item.isRemote && (
+                                <button
+                                  type="button"
+                                  disabled={stopAgentMutation.isPending}
+                                  onClick={() => stopAgentMutation.mutate({ agentId: item.agentId })}
+                                  title="停止当前回复回合，释放主窗口"
+                                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-border/80 bg-background px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:border-destructive/40 hover:text-destructive disabled:opacity-40"
+                                >
+                                  <Square size={9.5} className="fill-current" />
+                                  <span>停止</span>
+                                </button>
+                              )}
+                            </div>
+                          </div>
                         </div>
-                      </div>
-                    </div>
-                  ))}
+                      )
+                    })}
 
                   {/* Background Child Window Tasks */}
                   {backgroundTasks.map((task) => (
@@ -2405,25 +3504,66 @@ export function GroupChatPane({
                   <div ref={scrollEndRef} className="h-3" />
                 </div>
               )}
+              </div>
+
+              {/* Floating Scroll-to-Bottom Pill */}
+              {!isNearBottom && events.length > 0 && (
+                <div className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex justify-center">
+                  <button
+                    type="button"
+                    onClick={() => scrollToBottom('smooth')}
+                    className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-border-accent bg-popover/95 px-3 py-1.5 text-xs font-medium text-foreground shadow-md backdrop-blur transition-colors hover:bg-accent"
+                  >
+                    <ArrowDown size={13} />
+                    <span>{unseenCount > 0 ? `${unseenCount} 条新消息` : '回到底部'}</span>
+                  </button>
+                </div>
+              )}
             </div>
 
-            {/* Floating Scroll-to-Bottom Pill */}
-            {!isNearBottom && events.length > 0 && (
-              <div className="pointer-events-none absolute inset-x-0 bottom-32 z-20 flex justify-center">
-                <button
-                  type="button"
-                  onClick={() => scrollToBottom('smooth')}
-                  className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-border-accent bg-popover/95 px-3 py-1.5 text-xs font-medium text-foreground shadow-md backdrop-blur transition-colors hover:bg-accent"
-                >
-                  <ArrowDown size={13} />
-                  <span>{unseenCount > 0 ? `${unseenCount} 条新消息` : '回到底部'}</span>
-                </button>
-              </div>
-            )}
-
-            {/* Composer: Exact Astmora 1v1 composer-shell (NO clunky standalone @ button!) */}
-            <div className="shrink-0 bg-background px-4 pb-[calc(env(safe-area-inset-bottom)+0.75rem)] pt-1 sm:px-6">
-              <div className="mx-auto max-w-3xl">
+            {/* Composer: Sleek 1-line collapsed trigger for state_machine, full shell otherwise */}
+            <div className="shrink-0 bg-background px-4 pb-[calc(env(safe-area-inset-bottom)+0.75rem)] pt-1.5 sm:px-6">
+              <div className={`mx-auto ${isStateMachine ? 'max-w-4xl' : 'max-w-3xl'}`}>
+                {!showFullComposer ? (
+                  <div className="flex h-10 items-center gap-2 rounded-xl border border-border-accent bg-card/85 px-3 transition-colors hover:border-muted-foreground/40 hover:bg-card">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSmComposerOpen(true)
+                        requestAnimationFrame(() => textareaRef.current?.focus())
+                      }}
+                      className="flex min-w-0 flex-1 items-center gap-2 text-left text-[13px] text-muted-foreground transition-colors hover:text-foreground"
+                    >
+                      <Sparkles size={13.5} className="shrink-0 text-brand-bright" />
+                      <span className="truncate">
+                        {group?.target_agent_id
+                          ? '下达进化方向或复盘焦点…'
+                          : '下达进化方向，或输入 @ 指定智能体复盘…'}
+                      </span>
+                    </button>
+                    {!group?.target_agent_id && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSmComposerOpen(true)
+                          setDraft('@')
+                          setInlineMention({ start: 0, end: 1, query: '' })
+                          requestAnimationFrame(() => {
+                            const el = textareaRef.current
+                            if (el) {
+                              el.focus()
+                              el.setSelectionRange(1, 1)
+                            }
+                          })
+                        }}
+                        className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-border bg-background px-2 text-[11px] font-medium text-foreground transition-colors hover:bg-muted"
+                      >
+                        <AtSign size={11} />
+                        <span>选对象</span>
+                      </button>
+                    )}
+                  </div>
+                ) : (
                 <div className="composer-shell relative rounded-xl border border-border-accent bg-card px-3.5 pt-3 pb-2 transition-colors focus-within:border-muted-foreground/45">
                   {/* Inline @ Autocomplete Popup — exact match to 1v1 slashPopupOpen */}
                   {mentionMenuOpen && (
@@ -2435,7 +3575,7 @@ export function GroupChatPane({
                       <div className="flex items-center justify-between border-b border-border/70 px-3 py-1.5 text-[11px] text-muted-foreground">
                         <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
                           <AtSign size={11.5} strokeWidth={1.7} />
-                          <span>提及智能体或成员</span>
+                          <span>{isStateMachine ? '选择进化目标智能体' : '提及智能体或成员'}</span>
                         </span>
                         <span className="hidden sm:inline">↑↓ 选择 · Enter 确认 · Esc 关闭</span>
                       </div>
@@ -2447,17 +3587,19 @@ export function GroupChatPane({
                                 ? `未找到「${inlineMention.query}」`
                                 : '群里暂无可提及对象'}
                             </span>
-                            <button
-                              type="button"
-                              onMouseDown={(e) => {
-                                e.preventDefault()
-                                setInlineMention(null)
-                                openInspectorTab('agents')
-                              }}
-                              className="rounded-md px-2 py-0.5 text-[11px] text-foreground hover:bg-muted"
-                            >
-                              + 添加智能体
-                            </button>
+                            {!isStateMachine && (
+                              <button
+                                type="button"
+                                onMouseDown={(e) => {
+                                  e.preventDefault()
+                                  setInlineMention(null)
+                                  openInspectorTab('agents')
+                                }}
+                                className="rounded-md px-2 py-0.5 text-[11px] text-foreground hover:bg-muted"
+                              >
+                                + 添加智能体
+                              </button>
+                            )}
                           </div>
                         ) : (
                           filteredMentions.map((target, idx) => {
@@ -2588,6 +3730,21 @@ export function GroupChatPane({
                     </div>
                   )}
 
+                  {/* Project Task / TestCase Reference Pill */}
+                  {draftRefAttachment && (
+                    <div className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-primary/35 bg-primary/10 px-2.5 py-1 text-[11.5px] text-primary">
+                      <span className="truncate font-medium">🔗 {draftRefAttachment.label}</span>
+                      <button
+                        type="button"
+                        onClick={draftRefAttachment.onClear}
+                        className="shrink-0 hover:opacity-80"
+                        aria-label="取消引用"
+                      >
+                        <X size={12} />
+                      </button>
+                    </div>
+                  )}
+
                   {/* Clean Full-Width Textarea (matching 1v1 messages.tsx) */}
                   <div>
                     <textarea
@@ -2612,9 +3769,13 @@ export function GroupChatPane({
                       onPaste={handleComposerPaste}
                       onKeyDown={handleComposerKeyDown}
                       placeholder={
-                        groupAgents.length > 0
-                          ? `给「${groupTitle}」发消息，输入 @ 提及成员或智能体`
-                          : `给「${groupTitle}」发消息`
+                        isStateMachine
+                          ? group?.target_agent_id
+                            ? '输入进化方向或复盘焦点，Enter 发送'
+                            : '输入 @目标智能体 与进化方向（或点击「回复本楼」），Enter 发送'
+                          : groupAgents.length > 0
+                            ? `给「${groupTitle}」发消息，输入 @ 提及成员或智能体`
+                            : `给「${groupTitle}」发消息`
                       }
                       className="max-h-40 min-h-11 w-full resize-none bg-transparent text-[15px] leading-6 text-foreground outline-none placeholder:text-muted-foreground"
                     />
@@ -2622,25 +3783,29 @@ export function GroupChatPane({
 
                   {/* Quiet Footer Row (matching 1v1 composer footer) */}
                   <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                    <input
-                      ref={fileInputRef}
-                      type="file"
-                      multiple
-                      className="hidden"
-                      onChange={(e) => {
-                        if (e.target.files) addLocalFilesToComposer(e.target.files)
-                        e.target.value = ''
-                      }}
-                    />
-                    <button
-                      type="button"
-                      title="添加文件或图片（自动存入群空间，支持 @智能体 分析）"
-                      aria-label="添加文件或图片"
-                      onClick={() => fileInputRef.current?.click()}
-                      className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-                    >
-                      <Paperclip size={15} strokeWidth={1.6} />
-                    </button>
+                    {!isStateMachine && (
+                      <>
+                        <input
+                          ref={fileInputRef}
+                          type="file"
+                          multiple
+                          className="hidden"
+                          onChange={(e) => {
+                            if (e.target.files) addLocalFilesToComposer(e.target.files)
+                            e.target.value = ''
+                          }}
+                        />
+                        <button
+                          type="button"
+                          title="添加文件或图片（自动存入群空间，支持 @智能体 分析）"
+                          aria-label="添加文件或图片"
+                          onClick={() => fileInputRef.current?.click()}
+                          className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                        >
+                          <Paperclip size={15} strokeWidth={1.6} />
+                        </button>
+                      </>
+                    )}
                     {mentions.length > 0 ? (
                       mentions.map((m) => (
                         <span
@@ -2666,15 +3831,32 @@ export function GroupChatPane({
                       ))
                     ) : (
                       <span className="text-[11.5px] text-muted-foreground/70">
-                        {pendingAttachments.length > 0
-                          ? '已附带文件 · 输入 @智能体 即可直接传给智能体分析'
-                          : groupAgents.length > 0
-                            ? '输入 @ 召唤群智能体 · 粘贴/拖入文件 · Enter 发送'
-                            : '端到端加密 · 拖入文件 · Enter 发送'}
+                        {isStateMachine
+                          ? group?.target_agent_id
+                            ? 'Enter 发送 · Shift+Enter 换行 · 右上角「状态机」可手动触发'
+                            : '输入 @ 选择目标智能体，或点击「回复本楼」 · 右上角「状态机」可管理调度'
+                          : pendingAttachments.length > 0
+                            ? '已附带文件 · 输入 @智能体 即可直接传给智能体分析'
+                            : groupAgents.length > 0
+                              ? '输入 @ 召唤群智能体 · 粘贴/拖入文件 · Enter 发送'
+                              : '端到端加密 · 拖入文件 · Enter 发送'}
                       </span>
                     )}
 
-                    <div className="ms-auto">
+                    <div className="ms-auto flex items-center gap-1.5">
+                      {isStateMachine && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSmComposerOpen(false)
+                            setReplyTo(null)
+                            setInlineMention(null)
+                          }}
+                          className="rounded-md px-2 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                        >
+                          收起
+                        </button>
+                      )}
                       <button
                         type="button"
                         disabled={!canSend}
@@ -2691,6 +3873,7 @@ export function GroupChatPane({
                     </div>
                   </div>
                 </div>
+                )}
                 {sendErr && <p className="mt-1.5 px-1 text-xs text-destructive">{sendErr}</p>}
               </div>
             </div>
@@ -2698,48 +3881,73 @@ export function GroupChatPane({
 
           {/* Right Tabbed Inspector Drawer */}
           {inspectorOpen && (
-            <aside className="flex w-[332px] shrink-0 flex-col border-l border-border bg-background/95">
+            <aside
+              className={
+                embeddedInDock
+                  ? 'absolute inset-0 z-30 flex w-full flex-col bg-background'
+                  : 'flex w-[332px] shrink-0 flex-col border-l border-border bg-background/95'
+              }
+            >
               <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border px-3">
                 <div className="flex flex-1 items-center gap-0.5 rounded-lg bg-muted/60 p-0.5">
-                  <button
-                    type="button"
-                    onClick={() => setInspectorTab('files')}
-                    className={`inline-flex h-6 flex-1 items-center justify-center gap-1 rounded-md px-2 text-[11.5px] transition-all ${
-                      inspectorTab === 'files'
-                        ? 'bg-background font-medium text-foreground shadow-xs'
-                        : 'text-muted-foreground hover:text-foreground'
-                    }`}
-                  >
-                    <span>文件</span>
-                    <span className="text-[10px] tabular-nums opacity-70">{groupFiles.length}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setInspectorTab('agents')}
-                    className={`inline-flex h-6 flex-1 items-center justify-center gap-1 rounded-md px-2 text-[11.5px] transition-all ${
-                      inspectorTab === 'agents'
-                        ? 'bg-background font-medium text-foreground shadow-xs'
-                        : 'text-muted-foreground hover:text-foreground'
-                    }`}
-                  >
-                    <span>智能体</span>
-                    <span className="text-[10px] tabular-nums opacity-70">{groupAgents.length}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setInspectorTab('members')}
-                    className={`relative inline-flex h-6 flex-1 items-center justify-center gap-1 rounded-md px-2 text-[11.5px] transition-all ${
-                      inspectorTab === 'members'
-                        ? 'bg-background font-medium text-foreground shadow-xs'
-                        : 'text-muted-foreground hover:text-foreground'
-                    }`}
-                  >
-                    <span>成员</span>
-                    <span className="text-[10px] tabular-nums opacity-70">{members.length}</span>
-                    {pendingRequests.length > 0 && (
-                      <span className="size-1.5 rounded-full bg-destructive" />
-                    )}
-                  </button>
+                  {isStateMachine && (
+                    <button
+                      type="button"
+                      onClick={() => setInspectorTab('state_machine')}
+                      className={`inline-flex h-6 flex-1 items-center justify-center gap-1 rounded-md px-2 text-[11.5px] transition-all ${
+                        inspectorTab === 'state_machine'
+                          ? 'bg-background font-medium text-foreground shadow-xs'
+                          : 'text-muted-foreground hover:text-foreground'
+                      }`}
+                    >
+                      <span>状态机</span>
+                    </button>
+                  )}
+                  {!isStateMachine && (
+                    <button
+                      type="button"
+                      onClick={() => setInspectorTab('files')}
+                      className={`inline-flex h-6 flex-1 items-center justify-center gap-1 rounded-md px-2 text-[11.5px] transition-all ${
+                        inspectorTab === 'files'
+                          ? 'bg-background font-medium text-foreground shadow-xs'
+                          : 'text-muted-foreground hover:text-foreground'
+                      }`}
+                    >
+                      <span>文件</span>
+                      <span className="text-[10px] tabular-nums opacity-70">{groupFiles.length}</span>
+                    </button>
+                  )}
+                  {!isStateMachine && (
+                    <button
+                      type="button"
+                      onClick={() => setInspectorTab('agents')}
+                      className={`inline-flex h-6 flex-1 items-center justify-center gap-1 rounded-md px-2 text-[11.5px] transition-all ${
+                        inspectorTab === 'agents'
+                          ? 'bg-background font-medium text-foreground shadow-xs'
+                          : 'text-muted-foreground hover:text-foreground'
+                      }`}
+                    >
+                      <span>智能体</span>
+                      <span className="text-[10px] tabular-nums opacity-70">{groupAgents.length}</span>
+                    </button>
+                  )}
+                  {!isLocalOnly && (
+                    <button
+                      type="button"
+                      onClick={() => setInspectorTab('members')}
+                      className={`relative inline-flex h-6 flex-1 items-center justify-center gap-1 rounded-md px-2 text-[11.5px] transition-all ${
+                        inspectorTab === 'members'
+                          ? 'bg-background font-medium text-foreground shadow-xs'
+                          : 'text-muted-foreground hover:text-foreground'
+                      }`}
+                    >
+                      <span>成员</span>
+                      <span className="text-[10px] tabular-nums opacity-70">{members.length}</span>
+                      {pendingRequests.length > 0 && (
+                        <span className="size-1.5 rounded-full bg-destructive" />
+                      )}
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => setInspectorTab('settings')}
@@ -2763,6 +3971,12 @@ export function GroupChatPane({
               </div>
 
               <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-3.5">
+                {inspectorTab === 'state_machine' && isStateMachine && (
+                  <p className="text-xs text-muted-foreground">
+                    复盘状态机已迁移至每个智能体右侧工作台的「复盘」标签。
+                  </p>
+                )}
+
                 {inspectorTab === 'files' && (
                   <div className="space-y-3">
                     <input
@@ -3079,10 +4293,19 @@ export function GroupChatPane({
                       ) : (
                         <div className="space-y-1.5">
                           {groupAgents.map((ga) => {
-                            const canRemove = canManage || ga.node_id === effectiveSelfNodeId
+                            const isLocalOwned = ga.node_id === effectiveSelfNodeId
+                            const canRemove = canManage || isLocalOwned
+                            const displayName = groupAgentDisplayName(ga)
+                            const hasCustomNick =
+                              Boolean(ga.nickname?.trim()) &&
+                              ga.nickname?.trim() !== ga.agent_name?.trim()
+                            const agentSetting = isLocalOwned
+                              ? settingsByAgentId.get(ga.agent_id)
+                              : undefined
+                            const modeBadge = triggerModeShortLabel(agentSetting)
                             const target: MentionTarget = {
                               key: `agent:${ga.node_id}:${ga.agent_id}`,
-                              label: ga.agent_name || ga.agent_id,
+                              label: displayName,
                               hostName: ga.device_name || shortNode(ga.node_id),
                               role: ga.role,
                               nodeId: ga.node_id,
@@ -3105,10 +4328,26 @@ export function GroupChatPane({
                                     />
                                   </div>
                                   <div className="min-w-0">
-                                    <div className="truncate font-medium text-foreground">
-                                      {target.label}
+                                    <div className="flex items-center gap-1.5">
+                                      <span className="truncate font-medium text-foreground">
+                                        {target.label}
+                                      </span>
+                                      {isLocalOwned && !isStateMachine && (
+                                        <span
+                                          className={`shrink-0 rounded px-1 py-0.5 text-[9.5px] font-medium ${
+                                            modeBadge.tone === 'active'
+                                              ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                                              : modeBadge.tone === 'muted'
+                                                ? 'bg-muted text-muted-foreground'
+                                                : 'bg-muted/80 text-muted-foreground'
+                                          }`}
+                                        >
+                                          {modeBadge.label}
+                                        </span>
+                                      )}
                                     </div>
                                     <div className="truncate text-[10.5px] text-muted-foreground">
+                                      {hasCustomNick ? `原名 ${ga.agent_name} · ` : ''}
                                       {target.hostName} · {ga.agent_id}
                                     </div>
                                   </div>
@@ -3122,6 +4361,16 @@ export function GroupChatPane({
                                   >
                                     <AtSign size={12.5} />
                                   </button>
+                                  {isLocalOwned && !isStateMachine && (
+                                    <button
+                                      type="button"
+                                      title="昵称与订阅配置"
+                                      onClick={() => setConfigAgent(ga)}
+                                      className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+                                    >
+                                      <Settings2 size={12.5} />
+                                    </button>
+                                  )}
                                   {canRemove && (
                                     <button
                                       type="button"
@@ -3451,6 +4700,18 @@ export function GroupChatPane({
           file={previewFile}
           onClose={() => setPreviewFile(null)}
           onReuseFile={attachSpaceFileToComposer}
+        />
+
+        {/* Per-agent Nickname & Subscription Config Modal */}
+        <GroupAgentConfigDialog
+          open={Boolean(configAgent)}
+          onOpenChange={(nextOpen) => {
+            if (!nextOpen) setConfigAgent(null)
+          }}
+          groupId={groupId}
+          agent={configAgent}
+          members={members}
+          agents={groupAgents}
         />
       </section>
     </BlocksThemeProvider>

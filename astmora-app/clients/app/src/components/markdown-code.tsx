@@ -1,4 +1,4 @@
-import { Check, ChevronDown, Copy, FileCode, FileText, Folder, WrapText } from 'lucide-react'
+import { Check, ChevronDown, Copy, FileCode, FileText, Folder, Terminal, WrapText } from 'lucide-react'
 import {
   createContext,
   isValidElement,
@@ -214,7 +214,7 @@ function InlineCodeSpan({
   const syntax = useMemo(() => (raw ? classifyInlineSyntax(raw) : { kind: 'plain' as const }), [raw])
 
   const baseClass = `rounded-[5px] px-1.5 py-[1px] font-mono text-[0.88em] text-foreground [overflow-wrap:anywhere] ${
-    mine ? 'chat-inline-code-mine' : 'bg-code-bg'
+    mine ? 'chat-inline-code-mine' : 'border border-border/65 bg-code-bg'
   }`
 
   if (syntax.kind === 'file') {
@@ -386,17 +386,34 @@ function CodeBlock({
     window.setTimeout(() => setCopied(false), 1400)
   }
 
+  const isShellLang = ['sh', 'shell', 'bash', 'zsh', 'fish', 'powershell', 'ps1', 'cmd'].includes(
+    resolvedLang,
+  )
+
   return (
     <div
+      data-code-block="true"
       className={
         mine
-          ? 'my-2 overflow-hidden rounded-lg border border-border bg-background/80 text-foreground dark:bg-background/60'
-          : `${compact ? 'my-2.5' : 'my-3'} overflow-hidden rounded-lg border border-border bg-code-bg text-foreground`
+          ? 'my-2.5 overflow-hidden rounded-xl border border-border/85 bg-background/85 text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.035)] dark:bg-background/60 dark:shadow-none'
+          : `${compact ? 'my-2.5' : 'my-3'} overflow-hidden rounded-xl border border-border/85 bg-code-bg text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.035)] dark:shadow-none`
       }
     >
-      <div className="flex items-center justify-between gap-2 border-b border-border/70 bg-muted/45 px-3 py-1 text-[11px] text-muted-foreground">
-        <div className="flex min-w-0 items-center gap-2">
-          <span className="truncate font-mono lowercase">{resolvedLang || 'text'}</span>
+      <div className="flex items-center justify-between gap-2 border-b border-border/70 bg-muted/50 px-3 py-1.5 text-[11px] text-muted-foreground">
+        <div className="flex min-w-0 items-center gap-1.5">
+          {isShellLang ? (
+            <Terminal size={12} strokeWidth={1.6} className="shrink-0 opacity-75" />
+          ) : (
+            <FileCode size={12} strokeWidth={1.6} className="shrink-0 opacity-75" />
+          )}
+          <span className="truncate font-mono text-[11px] font-medium lowercase text-foreground/80">
+            {resolvedLang || 'text'}
+          </span>
+          {!isDiff && totalLines >= 6 ? (
+            <span className="hidden shrink-0 rounded-full bg-background/70 px-1.5 py-[0.5px] font-mono text-[10px] tabular-nums text-extra-muted sm:inline">
+              {totalLines} 行
+            </span>
+          ) : null}
           {isDiff && diffFiles.length > 0 ? (
             <span className="flex shrink-0 items-center gap-1.5 font-mono text-[10.5px] tabular-nums">
               {diffStats.add > 0 ? (
@@ -413,23 +430,27 @@ function CodeBlock({
             type="button"
             aria-label={wrap ? '取消自动换行' : '自动换行'}
             aria-pressed={wrap}
-            className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] transition-colors ${
+            className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] transition-all ${
               wrap
-                ? 'bg-accent text-foreground'
-                : 'text-muted-foreground hover:bg-accent hover:text-foreground'
+                ? 'border-[var(--list-selected-border)] bg-[var(--list-selected)] font-medium text-foreground'
+                : 'border-transparent text-muted-foreground hover:border-border/70 hover:bg-background/80 hover:text-foreground'
             }`}
             onClick={() => setWrap((value) => !value)}
           >
-            <WrapText size={12} strokeWidth={1.5} />
+            <WrapText size={11.5} strokeWidth={1.6} />
             <span className="hidden sm:inline">{wrap ? '换行开' : '换行'}</span>
           </button>
           <button
             type="button"
             aria-label={copied ? '已复制代码' : '复制代码'}
-            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] transition-all ${
+              copied
+                ? 'border-emerald-500/30 bg-emerald-500/10 font-medium text-emerald-600 dark:text-emerald-400'
+                : 'border-transparent text-muted-foreground hover:border-border/70 hover:bg-background/80 hover:text-foreground'
+            }`}
             onClick={() => void onCopy()}
           >
-            {copied ? <Check size={12} strokeWidth={1.5} /> : <Copy size={12} strokeWidth={1.5} />}
+            {copied ? <Check size={11.5} strokeWidth={1.8} /> : <Copy size={11.5} strokeWidth={1.6} />}
             <span>{copied ? '已复制' : '复制'}</span>
           </button>
         </div>
@@ -437,11 +458,11 @@ function CodeBlock({
 
       <div className={clipped ? 'relative max-h-[340px] overflow-hidden' : ''}>
         {isDiff && diffFiles.length > 0 ? (
-          <div className="overflow-x-auto py-1.5 font-mono text-[12px] leading-5">
+          <div className="overflow-x-auto py-2 font-mono text-[12px] leading-[1.6]">
             {diffFiles.map((file, fileIndex) => (
               <div key={`${file.path}-${fileIndex}`}>
                 {file.path && (diffFiles.length > 1 || file.path !== 'diff') ? (
-                  <div className="border-b border-border/50 bg-muted/40 px-3 py-1 text-[11px] text-muted-foreground">
+                  <div className="border-b border-border/50 bg-muted/40 px-3.5 py-1 text-[11px] text-muted-foreground">
                     {file.path}
                   </div>
                 ) : null}
@@ -453,12 +474,12 @@ function CodeBlock({
           </div>
         ) : (
           <pre
-            className={`m-0 px-3 py-2.5 font-mono text-[12px] leading-5 ${
+            className={`m-0 px-3.5 py-3 font-mono text-[12px] leading-[1.6] ${
               wrap ? 'overflow-x-hidden' : 'overflow-x-auto'
             }`}
             style={{ tabSize: 4 }}
           >
-            <code className="block bg-transparent p-0 font-mono text-[12px] leading-5">
+            <code className="block bg-transparent p-0 font-mono text-[12px] leading-[1.6]">
               {showLineNumbers ? (
                 <div className="w-max min-w-full">
                   {codeLines.map((tokens, index) => (
@@ -467,7 +488,7 @@ function CodeBlock({
                       className="grid"
                       style={{ gridTemplateColumns: `${gutterWidth} minmax(0, 1fr)` }}
                     >
-                      <span className="select-none pe-3 text-right text-extra-muted/75 tabular-nums">
+                      <span className="select-none pe-3 text-right text-extra-muted/65 tabular-nums">
                         {index + 1}
                       </span>
                       <span className="whitespace-pre">
@@ -497,10 +518,10 @@ function CodeBlock({
       </div>
 
       {collapsible ? (
-        <div className="flex justify-center border-t border-border/60 bg-muted/30 py-1">
+        <div className="flex justify-center border-t border-border/60 bg-muted/35 py-1.5">
           <button
             type="button"
-            className="inline-flex items-center gap-1 rounded-md px-2.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            className="inline-flex items-center gap-1 rounded-full border border-border/70 bg-background/80 px-3 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-background hover:text-foreground"
             onClick={() => setExpanded((value) => !value)}
           >
             <span>{expanded ? '收起代码' : `展开全部 ${totalLines} 行`}</span>

@@ -2,15 +2,14 @@ import { useQuery } from '@tanstack/react-query'
 import { Link, useRouterState } from '@tanstack/react-router'
 import {
   BookOpen,
-  CircleDot,
   Folder,
   FolderKanban,
   Home,
+  Kanban,
   KeyRound,
   LayoutGrid,
   MessageSquare,
   Monitor,
-  MonitorSmartphone,
   Moon,
   Puzzle,
   Search,
@@ -20,21 +19,20 @@ import {
 } from 'lucide-react'
 import { useEffect } from 'react'
 
-import { computeGroupUnreadSummary, listAgents, listGroups, listServiceNotices } from '@/api'
-import { isMoraLinkClient, listClients } from '@/client'
+import { computeGroupUnreadSummary, fetchRuntimeOverview, listAgents, listGroups, listServiceNotices } from '@/api'
 import { openCommandMenu } from '@/components/command-menu'
 import { HostSpaceSwitcher } from '@/components/host-space-switcher'
+import { useStatusBarVisible } from '@/lib/status-bar'
 import { AstmoraLogo } from '@/components/icons/astmora-icons'
 import { fetchPlugins } from '@/components/plugins/api'
 import { Sidebar, SidebarTrigger, useSidebar } from '@/components/ui/sidebar'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { computeSystemHealth } from '@/lib/work-issues'
 import { SPACE_SWITCHED_EVENT } from '@/server-base'
-import { WORKBENCH_THEMES, useTheme, type Theme } from '@/theme'
+import { WORKBENCH_THEMES, nextCycleTheme, useTheme, type Theme } from '@/theme'
 
 function nextTheme(theme: Theme): Theme {
-  if (theme === 'light') return 'dark'
-  if (theme === 'system') return 'light'
-  return 'system'
+  return nextCycleTheme(theme)
 }
 
 function themeLabel(theme: Theme): string {
@@ -65,6 +63,7 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
     },
   })
   const { isMobile, setOpenMobile } = useSidebar()
+  const statusBarVisible = useStatusBarVisible()
   const { theme, setTheme } = useTheme()
 
   useEffect(() => {
@@ -82,7 +81,6 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
   }, [])
 
   const agents = useQuery({ queryKey: ['agents'], queryFn: listAgents, staleTime: 15_000 })
-  const clients = useQuery({ queryKey: ['clients'], queryFn: listClients, staleTime: 15_000 })
   const serviceNotices = useQuery({
     queryKey: ['service-notices'],
     queryFn: () => listServiceNotices(150),
@@ -102,10 +100,14 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
     staleTime: 15_000,
     retry: false,
   })
+  const runtimeOverviewQuery = useQuery({
+    queryKey: ['runtime-overview'],
+    queryFn: fetchRuntimeOverview,
+    staleTime: 10_000,
+    refetchInterval: 20_000,
+    retry: false,
+  })
 
-  const clientList = (clients.data ?? []).filter((c) => !isMoraLinkClient(c))
-  const workClient = clientList.find((c) => c.work) ?? clientList.find((c) => c.online) ?? null
-  const anyOnline = clientList.some((c) => c.online)
   const anyRunning = (agents.data ?? []).some((a) => a.status === 'running')
   const noticeUnread = serviceNotices.data?.unreadCount ?? 0
   const groupUnread = computeGroupUnreadSummary(groupsQuery.data)
@@ -116,19 +118,31 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
   const messagesActive = path === '/'
   const contactsActive = path.startsWith('/contacts')
   const filesActive = path.startsWith('/files')
+  const kanbanActive = path === '/kanban' || path.startsWith('/kanban/')
   const projectsActive = path.startsWith('/projects')
-  const issuesActive = path.startsWith('/issues')
   const credentialsActive = path.startsWith('/credentials')
   const libraryActive = path.startsWith('/library')
   const pluginsActive = path.startsWith('/plugins')
-  const devicesActive = path.startsWith('/devices')
-  const settingsActive = path.startsWith('/settings')
+  const settingsActive = path.startsWith('/settings') || path.startsWith('/devices')
 
   const pluginsSummary = pluginsSummaryQuery.data?.summary
   const pluginsOnline = (pluginsSummary?.online ?? 0) > 0
   const pluginsLabel = pluginsSummary
     ? `插件与能力（${pluginsSummary.enabled}/${pluginsSummary.total} 已启用）`
     : '插件与能力'
+  const runtimeOverview = runtimeOverviewQuery.data
+  const runtimeHealth = computeSystemHealth(runtimeOverview)
+  const kanbanLabel = runtimeOverview
+    ? `全局看板 · ${runtimeHealth.label}（${runtimeHealth.detail}）`
+    : '全局看板 · 跨项目流转与运行态势'
+  const kanbanDot =
+    runtimeHealth.level === 'running' || runtimeHealth.level === 'draining'
+      ? ('running' as const)
+      : undefined
+  const kanbanBadge =
+    runtimeHealth.level === 'stalled' || runtimeHealth.level === 'degraded'
+      ? Math.max(1, runtimeOverview?.autonomy.queued_issues.length ?? 1)
+      : undefined
 
   const ThemeIcon = theme === 'light' ? Sun : theme === 'system' ? Monitor : Moon
   const themeTooltip = themeLabel(theme)
@@ -216,19 +230,21 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
             onClick={() => setOpenMobile(false)}
           />
           <MobileNavRow
+            to="/kanban"
+            search={{}}
+            active={kanbanActive}
+            icon={Kanban}
+            label="全局看板"
+            dot={kanbanDot}
+            badge={kanbanBadge}
+            onClick={() => setOpenMobile(false)}
+          />
+          <MobileNavRow
             to="/projects"
             search={{}}
             active={projectsActive}
             icon={FolderKanban}
             label="项目管理"
-            onClick={() => setOpenMobile(false)}
-          />
-          <MobileNavRow
-            to="/issues"
-            search={{ id: undefined }}
-            active={issuesActive}
-            icon={CircleDot}
-            label="问题和优化"
             onClick={() => setOpenMobile(false)}
           />
           <MobileNavRow
@@ -263,21 +279,17 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
 
         <div className="flex h-11 shrink-0 items-center gap-1 border-t border-sidebar-border px-2.5">
           <Link
-            to="/devices"
+            to="/settings"
             onClick={() => setOpenMobile(false)}
-            aria-current={devicesActive ? 'page' : undefined}
+            aria-current={settingsActive ? 'page' : undefined}
             className={`flex h-7 min-w-0 flex-1 items-center gap-2 rounded-md px-1.5 text-[13px] font-normal transition-colors ${
-              devicesActive
+              settingsActive
                 ? 'bg-sidebar-accent text-foreground'
                 : 'text-muted-foreground hover:bg-sidebar-accent/60 hover:text-foreground'
             }`}
           >
-            <span
-              className={`size-2 shrink-0 rounded-full ${
-                anyOnline ? 'bg-status-online' : 'bg-[var(--extra-muted)]'
-              }`}
-            />
-            <span className="truncate">{workClient?.name || '设备管理'}</span>
+            <Settings size={15} strokeWidth={1.5} className="shrink-0" />
+            <span className="truncate">设置</span>
           </Link>
           <button
             type="button"
@@ -288,20 +300,6 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
           >
             <ThemeIcon size={15} strokeWidth={1.5} />
           </button>
-          <Link
-            to="/settings"
-            onClick={() => setOpenMobile(false)}
-            aria-label="设置"
-            title="设置"
-            aria-current={settingsActive ? 'page' : undefined}
-            className={`inline-flex size-7 shrink-0 items-center justify-center rounded-md transition-colors ${
-              settingsActive
-                ? 'bg-sidebar-accent text-foreground'
-                : 'text-muted-foreground hover:bg-sidebar-accent/60 hover:text-foreground'
-            }`}
-          >
-            <Settings size={15} strokeWidth={1.5} />
-          </Link>
         </div>
       </Sidebar>
     )
@@ -324,9 +322,9 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
           </div>
         )}
 
-        <HostSpaceSwitcher variant="rail" />
+        {!statusBarVisible && <HostSpaceSwitcher variant="rail" />}
 
-        <nav aria-label="功能导航" className="mt-1.5 flex flex-col items-center gap-1.5">
+        <nav aria-label="功能导航" className="mt-1 flex flex-col items-center gap-1.5">
           <RailLink
             to="/home"
             active={homeActive}
@@ -374,17 +372,18 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
             label="文件管理"
           />
           <RailLink
+            to="/kanban"
+            active={kanbanActive}
+            icon={Kanban}
+            label={kanbanLabel}
+            dot={kanbanDot}
+            badge={kanbanBadge}
+          />
+          <RailLink
             to="/projects"
             active={projectsActive}
             icon={FolderKanban}
-            label="项目管理 · 看板与甘特"
-          />
-          <RailLink
-            to="/issues"
-            search={{ id: undefined }}
-            active={issuesActive}
-            icon={CircleDot}
-            label="问题和优化"
+            label="项目管理 · 项目空间与规划"
           />
           <RailLink
             to="/library"
@@ -428,14 +427,6 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
             </TooltipContent>
           </Tooltip>
 
-          <RailLink
-            to="/devices"
-            active={devicesActive}
-            icon={MonitorSmartphone}
-            label={workClient?.name ? `设备管理 · ${workClient.name}` : '设备管理'}
-            dot={anyOnline ? 'online' : undefined}
-          />
-
           <Tooltip>
             <TooltipTrigger asChild>
               <button
@@ -474,7 +465,7 @@ function RailLink({
   badge,
   onClick,
 }: {
-  to: '/home' | '/apps' | '/' | '/contacts' | '/files' | '/projects' | '/issues' | '/library' | '/plugins' | '/credentials' | '/devices' | '/settings'
+  to: '/home' | '/apps' | '/' | '/contacts' | '/files' | '/kanban' | '/projects' | '/library' | '/plugins' | '/credentials' | '/settings'
   search?: Record<string, unknown>
   active: boolean
   icon: typeof MessageSquare
@@ -535,7 +526,7 @@ function MobileNavRow({
   badge,
   onClick,
 }: {
-  to: '/home' | '/apps' | '/' | '/contacts' | '/files' | '/projects' | '/issues' | '/library' | '/plugins' | '/credentials'
+  to: '/home' | '/apps' | '/' | '/contacts' | '/files' | '/kanban' | '/projects' | '/library' | '/plugins' | '/credentials'
   search: Record<string, unknown>
   active: boolean
   icon: typeof MessageSquare

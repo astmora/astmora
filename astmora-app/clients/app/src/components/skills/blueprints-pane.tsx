@@ -6,22 +6,19 @@ import { useMemo, useState } from 'react'
 import {
   createEmpoweredAgent,
   type CapabilityBlueprint,
-  type CapabilityPackSummary,
 } from '@/api'
 import { CANONICAL_CATEGORIES, categoryLabel, normalizeCategorySlug } from '@/lib/categories'
 
-import { messageOf, packBaseId, triggerLabel } from './utils'
+import { messageOf, triggerLabel } from './utils'
 
 export function BlueprintsPane({
   blueprints,
-  packs,
   existingAgentIds,
-  onOpenPack,
+  onOpenPlugin,
 }: {
   blueprints: CapabilityBlueprint[]
-  packs: CapabilityPackSummary[]
   existingAgentIds: Set<string>
-  onOpenPack: (packId: string) => void
+  onOpenPlugin?: (pluginId: string) => void
 }) {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
@@ -31,7 +28,6 @@ export function BlueprintsPane({
   const [categoryFilter, setCategoryFilter] = useState('all')
   const [error, setError] = useState('')
 
-  const packNameMap = useMemo(() => new Map(packs.map((p) => [p.id, p.name])), [packs])
   const bpCategoryCounts = useMemo(() => {
     const counts = new Map<string, number>()
     for (const bp of blueprints) {
@@ -62,7 +58,7 @@ export function BlueprintsPane({
           category: bp.category,
           persona: bp.persona,
           workflow: bp.workflow,
-          skill_packs: bp.capabilityPacks,
+          plugins: bp.plugins,
           trigger: bp.trigger,
         },
       })
@@ -129,7 +125,7 @@ export function BlueprintsPane({
               )
             })}
           </div>
-          <span className="text-xs text-muted-foreground">选择模板即可一键创建预配好能力包的智能体</span>
+          <span className="text-xs text-muted-foreground">选择模板即可一键创建预配好插件能力的智能体</span>
         </div>
         <div className="grid w-full gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {visibleBlueprints.map((bp) => {
@@ -158,23 +154,17 @@ export function BlueprintsPane({
                 <p className="mt-2 flex-1 text-xs leading-5 text-muted-foreground">{bp.description}</p>
 
                 <div className="mt-3 flex flex-wrap gap-1">
-                  {bp.capabilityPacks.map((spec) => {
-                    const base = packBaseId(spec)
-                    const label = packNameMap.get(base)
-                    const hasSubset = spec.includes('[')
-                    return (
-                      <button
-                        key={spec}
-                        type="button"
-                        title={spec}
-                        onClick={() => onOpenPack(base)}
-                        className="rounded border border-border bg-background px-1.5 py-0.5 font-mono text-[11px] text-foreground transition-colors hover:bg-muted"
-                      >
-                        {label ? `${base}` : base}
-                        {hasSubset ? ' ✦' : ''}
-                      </button>
-                    )
-                  })}
+                  {bp.plugins.map((pid) => (
+                    <button
+                      key={pid}
+                      type="button"
+                      title={pid}
+                      onClick={() => onOpenPlugin?.(pid)}
+                      className="rounded border border-border bg-background px-1.5 py-0.5 font-mono text-[11px] text-foreground transition-colors hover:bg-muted"
+                    >
+                      {pid}
+                    </button>
+                  ))}
                 </div>
 
                 <div className="mt-3 flex items-center justify-between gap-2 border-t border-border/70 pt-3">

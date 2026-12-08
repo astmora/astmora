@@ -1,12 +1,14 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Activity,
+  ArrowLeft,
   Check,
   Code2,
   Copy,
   Database,
   Eye,
   EyeOff,
+  FileUp,
   Globe,
   History,
   KeyRound,
@@ -37,6 +39,7 @@ import {
   type CredentialView,
 } from '@/api'
 import { PaneHeader } from '@/components/pane-header'
+import { PasswordCsvImportModal } from '@/components/password-csv-import-modal'
 import { PhoneBar } from '@/components/phone-bar'
 import {
   Dialog,
@@ -48,6 +51,13 @@ import {
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { SidebarTrigger } from '@/components/ui/sidebar'
+import {
+  backToCredentialVault,
+  CREDENTIAL_TAB_OPTIONS,
+  credentialTabClassName,
+  openCredentialAudit,
+  switchCredentialTab,
+} from '@/lib/credential-tabs'
 
 type KvRow = { id: string; key: string; value: string }
 
@@ -140,6 +150,19 @@ const PRESETS: PresetTemplate[] = [
     allowedHosts: 'example.com',
     description: '支持内置浏览器 browser_control(fill_credential) 无泄漏自动填充登录',
     secretKeys: ['password'],
+    publicKeys: ['username'],
+    envMapping: [],
+  },
+  {
+    label: '网页账号密码 (含 2FA)',
+    id: 'site-login-2fa',
+    name: '网站登录账号 (含动态验证码)',
+    kind: 'basic_auth',
+    system: 'example.com',
+    baseUrl: 'https://example.com',
+    allowedHosts: 'example.com',
+    description: '支持内置浏览器一键填充账号、密码及 RFC 6238 TOTP 动态验证码',
+    secretKeys: ['password', 'totp_secret'],
     publicKeys: ['username'],
     envMapping: [],
   },
@@ -252,6 +275,7 @@ export function Credentials() {
 
   // Create / Edit modal state
   const [editOpen, setEditOpen] = useState(false)
+  const [csvImportOpen, setCsvImportOpen] = useState(false)
   const [editingId, setEditingId] = useState<string | null>(null)
   const [formId, setFormId] = useState('')
   const [formName, setFormName] = useState('')
@@ -277,6 +301,24 @@ export function Credentials() {
 
   // Confirm delete state
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
+
+  // Single source of truth for 凭证库 ⇄ 审计日志 switching (desktop header + mobile strip).
+  const tabState = { tab, auditFilterId }
+  const openVault = () => {
+    const next = backToCredentialVault(tabState)
+    setAuditFilterId(next.auditFilterId)
+    setTab(next.tab)
+  }
+  const openAuditAll = () => {
+    const next = switchCredentialTab(tabState, 'audit')
+    setAuditFilterId(next.auditFilterId)
+    setTab(next.tab)
+  }
+  const openAuditFor = (credentialId: string) => {
+    const next = openCredentialAudit(tabState, credentialId)
+    setAuditFilterId(next.auditFilterId)
+    setTab(next.tab)
+  }
 
   const credQuery = useQuery({
     queryKey: ['credentials'],
@@ -503,7 +545,8 @@ export function Credentials() {
     ]
     const seenDomains = new Set<string>()
     for (const agent of agentsQuery.data ?? []) {
-      opts.push({ value: `agent:${agent.id}`, label: `仅智能体：${agent.name || agent.id} (agent:${agent.id})` })
+      const label = agent.nickname?.trim() || agent.name || agent.id
+      opts.push({ value: `agent:${agent.id}`, label: `仅智能体：${label} (agent:${agent.id})` })
       for (const proj of agent.ownedProjects) {
         const clean = proj.trim().replace(/^\/+|\/+$/g, '')
         if (clean && !seenDomains.has(clean)) {
@@ -594,34 +637,28 @@ export function Credentials() {
         actions={
           <div className="flex items-center gap-1.5">
             <div className="inline-flex rounded-md border border-border bg-card p-0.5 text-xs">
-              <button
-                type="button"
-                onClick={() => setTab('vault')}
-                className={`inline-flex h-6 items-center gap-1 rounded px-2 transition-colors ${
-                  tab === 'vault'
-                    ? 'bg-muted font-medium text-foreground'
-                    : 'text-muted-foreground hover:text-foreground'
-                }`}
-              >
-                <KeyRound size={12} />
-                <span>凭证库</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setAuditFilterId('')
-                  setTab('audit')
-                }}
-                className={`inline-flex h-6 items-center gap-1 rounded px-2 transition-colors ${
-                  tab === 'audit'
-                    ? 'bg-muted font-medium text-foreground'
-                    : 'text-muted-foreground hover:text-foreground'
-                }`}
-              >
-                <History size={12} />
-                <span>审计日志</span>
-              </button>
+              {CREDENTIAL_TAB_OPTIONS.map((option) => (
+                <button
+                  key={option.id}
+                  type="button"
+                  data-testid={`credentials-tab-${option.id}`}
+                  aria-pressed={tab === option.id}
+                  onClick={() => (option.id === 'vault' ? openVault() : openAuditAll())}
+                  className={credentialTabClassName(tab === option.id)}
+                >
+                  {option.id === 'vault' ? <KeyRound size={12} /> : <History size={12} />}
+                  <span>{option.label}</span>
+                </button>
+              ))}
             </div>
+            <button
+              type="button"
+              onClick={() => setCsvImportOpen(true)}
+              className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-card px-2.5 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            >
+              <FileUp size={13} strokeWidth={1.7} />
+              <span>导入密码 CSV</span>
+            </button>
             <button
               type="button"
               onClick={openCreateDialog}
@@ -648,6 +685,31 @@ export function Credentials() {
           </button>
         }
       />
+
+      {/* Mobile-only 凭证库 ⇄ 审计日志 switch (PaneHeader is hidden below md). */}
+      <div
+        className="shrink-0 px-3 pb-2 md:hidden"
+        data-testid="credentials-mobile-tabs"
+        role="tablist"
+        aria-label="凭证管理视图切换"
+      >
+        <div className="grid grid-cols-2 gap-1 rounded-md border border-border bg-card p-0.5 text-xs">
+          {CREDENTIAL_TAB_OPTIONS.map((option) => (
+            <button
+              key={option.id}
+              type="button"
+              role="tab"
+              data-testid={`credentials-mobile-tab-${option.id}`}
+              aria-selected={tab === option.id}
+              onClick={() => (option.id === 'vault' ? openVault() : openAuditAll())}
+              className={credentialTabClassName(tab === option.id, 'touch')}
+            >
+              {option.id === 'vault' ? <KeyRound size={13} /> : <History size={13} />}
+              <span>{option.label}</span>
+            </button>
+          ))}
+        </div>
+      </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto px-3 py-4 pb-[calc(env(safe-area-inset-bottom)+5rem)] md:px-6 md:py-5 md:pb-6">
         <div className="mx-auto max-w-6xl space-y-4">
@@ -788,6 +850,15 @@ export function Credentials() {
                           <span>{preset.label}</span>
                         </button>
                       ))}
+                      <button
+                        type="button"
+                        data-testid="credentials-empty-audit"
+                        onClick={openAuditAll}
+                        className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-background px-2.5 text-xs text-foreground transition-colors hover:bg-muted"
+                      >
+                        <History size={11.5} />
+                        <span>查看审计日志</span>
+                      </button>
                     </div>
                   )}
                 </div>
@@ -1035,10 +1106,7 @@ export function Credentials() {
                             </button>
                             <button
                               type="button"
-                              onClick={() => {
-                                setAuditFilterId(cred.id)
-                                setTab('audit')
-                              }}
+                              onClick={() => openAuditFor(cred.id)}
                               className="inline-flex h-6.5 items-center gap-1 rounded border border-border px-2 text-[11px] text-foreground transition-colors hover:bg-muted"
                             >
                               <History size={11} />
@@ -1091,6 +1159,23 @@ export function Credentials() {
           ) : (
             /* Audit logs tab */
             <div className="space-y-3">
+              {/* Mobile-only back path: card 「日志」 used to be a one-way dead end. */}
+              <div className="flex flex-wrap items-center gap-2 md:hidden">
+                <button
+                  type="button"
+                  data-testid="credentials-audit-back"
+                  onClick={openVault}
+                  className="inline-flex h-8 items-center gap-1 rounded-md border border-border bg-card px-2.5 text-xs text-foreground transition-colors hover:bg-muted"
+                >
+                  <ArrowLeft size={13} />
+                  <span>返回凭证库</span>
+                </button>
+                {auditFilterId && (
+                  <span className="text-[11px] text-muted-foreground">
+                    筛选「{auditFilterId}」已保留，返回后再次进入仍然生效
+                  </span>
+                )}
+              </div>
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-xs text-muted-foreground">
                   <span>凭证调用与操作审计日志（最近 100 条）</span>
@@ -1640,6 +1725,16 @@ export function Credentials() {
           )}
         </DialogContent>
       </Dialog>
+
+      <PasswordCsvImportModal
+        open={csvImportOpen}
+        onOpenChange={setCsvImportOpen}
+        onImported={async (_, toast) => {
+          setError('')
+          setNotice(toast)
+          await invalidate()
+        }}
+      />
     </main>
   )
 }

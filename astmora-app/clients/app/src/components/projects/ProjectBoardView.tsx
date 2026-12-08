@@ -18,6 +18,7 @@ import {
 } from 'lucide-react'
 import { useState, type DragEvent } from 'react'
 
+import type { IssueRuntimeSummary } from '@/api'
 import {
   batchProjectTasksApi,
   createProjectListApi,
@@ -35,27 +36,40 @@ import {
   type ProjectRecord,
   type ProjectTaskRecord,
 } from '@/lib/project-api'
+import { kindText, statusText } from '@/lib/work-issues'
 import { apiUrl } from '@/server-base'
+
+const STAGE_LABEL: Record<string, string> = {
+  backlog: '规划',
+  open: '待分派',
+  handling: '执行',
+  reviewing: '验收',
+  done: '收口',
+}
 
 export function ProjectBoardView({
   project,
   lists,
   tasks,
+  runtimeMap,
   multiSelect,
   selectedIds,
   onToggleSelect,
   onClearSelect,
   onOpenTask,
+  onDiscussTask,
   onChanged,
 }: {
   project: ProjectRecord
   lists: ProjectListRecord[]
   tasks: ProjectTaskRecord[]
+  runtimeMap?: Record<string, IssueRuntimeSummary>
   multiSelect: boolean
   selectedIds: ReadonlySet<string>
   onToggleSelect: (taskId: string) => void
   onClearSelect: () => void
   onOpenTask: (taskId: string) => void
+  onDiscussTask?: (task: ProjectTaskRecord) => void
   onChanged: () => void
 }) {
   const navigate = useNavigate()
@@ -80,7 +94,11 @@ export function ProjectBoardView({
   const handleQuickAddTask = async (listId: string, keepOpen: boolean) => {
     const title = newTaskTitle.trim()
     if (!title) return
-    await createProjectTaskApi(project.id, { list_id: listId, title, owner: '你' })
+    await createProjectTaskApi(project.id, {
+      list_id: listId,
+      title,
+      owner: '你',
+    })
     setNewTaskTitle('')
     if (!keepOpen) setAddingInList(null)
     onChanged()
@@ -113,8 +131,9 @@ export function ProjectBoardView({
         .filter((t) => t.list_id === targetListId && t.id !== dragTaskId)
         .map((t) => t.id)
       targetTasks.push(dragTaskId)
+      const draggedId = dragTaskId
       setDragTaskId(null)
-      await reorderProjectTasksApi(project.id, targetListId, targetTasks)
+      await reorderTasksWithDemoteConfirm(draggedId, targetListId, targetTasks)
       onChanged()
     }
   }
@@ -129,9 +148,47 @@ export function ProjectBoardView({
       .map((t) => t.id)
     const idx = targetIds.indexOf(targetTask.id)
     targetIds.splice(idx >= 0 ? idx : targetIds.length, 0, dragTaskId)
+    const draggedId = dragTaskId
+    const targetListId = targetTask.list_id
     setDragTaskId(null)
-    await reorderProjectTasksApi(project.id, targetTask.list_id, targetIds)
+    await reorderTasksWithDemoteConfirm(draggedId, targetListId, targetIds)
     onChanged()
+  }
+
+  /**
+   * #72 裁决（用户拍板·2026-12-09）：人工拖拽视为「已实时复核」，不受写侧活跃态
+   * 降级复核闸门约束——前端拖拽请求显式带 allow_demote=true（闸门只拦智能体凭
+   * 滞后队列快照的误降级，人工操作一律放行）。降级回退本身仍弹出确认，避免误拖
+   * 取消在途执行；取消则保持原列。
+   */
+  const reorderTasksWithDemoteConfirm = async (
+    draggedId: string,
+    targetListId: string,
+    orderedIds: string[],
+  ) => {
+    const dragged = topTasks.find((t) => t.id === draggedId)
+    const targetStage = lists.find((l) => l.id === targetListId)?.workflow_stage
+    const fromActive =
+      dragged &&
+      (dragged.workflow_status === 'handling' ||
+        dragged.workflow_status === 'review' ||
+        dragged.workflow_status === 'reviewing')
+    const isDemotion =
+      targetStage === 'open' || targetStage === 'backlog' || targetStage === 'blocked'
+    if (fromActive && isDemotion) {
+      const ok = window.confirm(
+        `任务「${dragged?.title ?? ''}」当前为「${
+          STAGE_LABEL[(dragged as ProjectTaskRecord).workflow_status] ??
+          (dragged as ProjectTaskRecord).workflow_status
+        }」，拖到「${STAGE_LABEL[targetStage as string] ?? targetStage}」列属于降级回退，` +
+          '可能取消在途执行。\n\n确认要降级吗？（人工拖拽视为已实时复核，将以「已人工复核」提交）',
+      )
+      if (!ok) return
+    }
+    // 人工路径一律豁免：显式带 allow_demote=true，不依赖 handler 身份匹配
+    await reorderProjectTasksApi(project.id, targetListId, orderedIds, {
+      allowDemote: true,
+    })
   }
 
   return (
@@ -158,10 +215,36 @@ export function ProjectBoardView({
             onChange={async (e) => {
               const lid = e.target.value
               if (!lid) return
+              const taskIds = Array.from(selectedIds)
+              // #72 裁决（用户拍板）：人工批量移动视为已实时复核——确认后显式带
+              // allow_demote=true 提交（闸门只拦智能体路径），取消则不移动。
+              const targetStage = lists.find((l) => l.id === lid)?.workflow_stage
+              const demoted = topTasks.filter(
+                (t) =>
+                  selectedIds.has(t.id) &&
+                  (t.workflow_status === 'handling' ||
+                    t.workflow_status === 'review' ||
+                    t.workflow_status === 'reviewing'),
+              )
+              const isDemotion =
+                targetStage === 'open' || targetStage === 'backlog' || targetStage === 'blocked'
+              if (demoted.length > 0 && isDemotion) {
+                const ok = window.confirm(
+                  `选中任务里有 ${demoted.length} 条处于执行/验收中，移动到「${
+                    lists.find((l) => l.id === lid)?.name ?? targetStage
+                  }」列属于降级回退，可能取消在途执行。\n\n` +
+                    '确认要降级吗？（人工操作视为已实时复核，将以「已人工复核」提交）',
+                )
+                if (!ok) {
+                  e.target.value = ''
+                  return
+                }
+              }
               await batchProjectTasksApi(project.id, {
-                task_ids: Array.from(selectedIds),
+                task_ids: taskIds,
                 action: 'move',
                 target_list_id: lid,
+                allow_demote: true,
               })
               onClearSelect()
               onChanged()
@@ -212,6 +295,11 @@ export function ProjectBoardView({
           </button>
         </div>
       )}
+
+      {/* #72 裁决：人工拖拽视为已实时复核，不受写侧活跃态降级闸门约束（闸门只拦智能体）。 */}
+      <div className="border-b border-border px-4 py-1 text-[11px] text-muted-foreground">
+        人工拖拽视为已实时复核，不受写侧降级闸门约束；闸门只拦截智能体凭滞后快照的误降级。
+      </div>
 
       <div className="flex min-h-0 flex-1 items-start gap-3.5 overflow-x-auto p-4">
         {lists.map((list) => {
@@ -294,6 +382,11 @@ export function ProjectBoardView({
                     <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10.5px] tabular-nums text-muted-foreground">
                       {listDoneCount}/{listTasks.length}
                     </span>
+                    {list.workflow_stage && STAGE_LABEL[list.workflow_stage] && (
+                      <span className="hidden shrink-0 rounded border border-border/70 px-1 py-0.5 text-[9.5px] text-muted-foreground sm:inline">
+                        {STAGE_LABEL[list.workflow_stage]}
+                      </span>
+                    )}
                     <button
                       type="button"
                       onClick={() => setListMenuId((cur) => (cur === list.id ? null : list.id))}
@@ -461,6 +554,44 @@ export function ProjectBoardView({
 
                           {/* Card meta chips */}
                           <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[10.5px]">
+                            {(() => {
+                              const rt = t.seq > 0 ? runtimeMap?.[String(t.seq)] : undefined
+                              return (
+                                <>
+                                  {t.seq > 0 && (
+                                    <span className="inline-flex items-center gap-1 rounded bg-primary/12 px-1.5 py-0.5 font-mono text-primary">
+                                      {rt?.active && (
+                                        <span className="size-1.5 animate-pulse rounded-full bg-status-running" />
+                                      )}
+                                      #{t.seq}
+                                    </span>
+                                  )}
+                                  {t.kind && t.kind !== 'task' && (
+                                    <span className="rounded bg-muted px-1.5 py-0.5 text-muted-foreground">
+                                      {kindText(t.kind)}
+                                    </span>
+                                  )}
+                                  {(t.workflow_status === 'blocked' ||
+                                    t.workflow_status === 'reviewing' ||
+                                    t.workflow_status === 'handling' ||
+                                    t.workflow_status === 'duplicate') && (
+                                    <span
+                                      className={`rounded px-1.5 py-0.5 ${
+                                        t.workflow_status === 'blocked'
+                                          ? 'bg-rose-500/15 text-rose-400'
+                                          : t.workflow_status === 'reviewing'
+                                            ? 'bg-violet-500/15 text-violet-300'
+                                            : t.workflow_status === 'handling'
+                                              ? 'bg-amber-500/15 text-amber-300'
+                                              : 'bg-muted text-muted-foreground'
+                                      }`}
+                                    >
+                                      {statusText(t.workflow_status)}
+                                    </span>
+                                  )}
+                                </>
+                              )
+                            })()}
                             {project.meta.enable_level && (
                               <span className={`rounded border px-1.5 py-0.5 ${prio.badgeClass}`}>
                                 {prio.label}
@@ -528,6 +659,29 @@ export function ProjectBoardView({
                                 <Bot size={10} />
                                 <span>{t.linked_session_id ? '执行窗口' : t.linked_agent_id}</span>
                               </button>
+                            )}
+                            {onDiscussTask && (
+                              <button
+                                type="button"
+                                title="发送到项目群 @ 员工讨论"
+                                onClick={(ev) => {
+                                  ev.stopPropagation()
+                                  onDiscussTask(t)
+                                }}
+                                className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-muted-foreground transition-colors hover:bg-primary/12 hover:text-primary"
+                              >
+                                <MessageSquare size={10.5} />
+                                <span>群聊</span>
+                              </button>
+                            )}
+                            {t.handler && t.handler !== t.owner && (
+                              <span
+                                title={`处理人：${t.handler}`}
+                                className="inline-flex items-center gap-0.5 rounded bg-sky-500/10 px-1.5 py-0.5 text-sky-300"
+                              >
+                                <Bot size={10} />
+                                <span className="max-w-[84px] truncate">{t.handler}</span>
+                              </span>
                             )}
                             {t.owner && (
                               <span className="ms-auto rounded-full bg-accent px-2 py-0.5 text-foreground">

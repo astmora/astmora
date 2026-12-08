@@ -86,6 +86,18 @@ export function SingleChoiceCard({
           {card.prompt && (
             <p className="mt-1 text-xs leading-5 text-muted-foreground">{card.prompt}</p>
           )}
+          {card.gatekeeper_state === 'escalated_to_user' &&
+            (card.hub_summary || card.hub_recommendation) && (
+              <div className="mt-2 rounded-lg border border-sky-500/25 bg-sky-500/8 px-2.5 py-1.5 text-[11.5px] text-foreground">
+                <span className="font-medium text-sky-600 dark:text-sky-400">中枢预审：</span>
+                <span>{card.hub_summary}</span>
+                {card.hub_recommendation && (
+                  <span className="ml-1.5 font-medium text-foreground">
+                    （建议：{card.hub_recommendation}）
+                  </span>
+                )}
+              </div>
+            )}
         </div>
         <button
           type="button"

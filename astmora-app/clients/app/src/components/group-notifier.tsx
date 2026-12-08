@@ -108,9 +108,6 @@ export function GlobalGroupNotifier() {
 
       if (ev.event !== 'agent_typing') {
         void queryClient.invalidateQueries({ queryKey: ['groups'] })
-        if (ev.event === 'message' || ev.event === 'join_request' || ev.event === 'updated') {
-          void queryClient.invalidateQueries({ queryKey: ['group-events', ev.groupId] })
-        }
       }
 
       if (ev.event !== 'message' && ev.event !== 'join_request') return

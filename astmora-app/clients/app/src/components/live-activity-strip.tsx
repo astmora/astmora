@@ -1,7 +1,8 @@
-import { ExternalLink, Square } from 'lucide-react'
+import { ChevronDown, ChevronUp, ExternalLink, Square } from 'lucide-react'
 import { useEffect, useState } from 'react'
 
 import { PixelWaveLoader, ShimmerText } from '@/components/ui/ai-primitives'
+import { formatCompactSessionLabel } from '@/lib/chat-chrome'
 
 export type BackgroundActivityItem = {
   key: string
@@ -73,6 +74,40 @@ function formatElapsed(ms: number): string {
   return m > 0 ? `${m}m${String(s).padStart(2, '0')}s` : `${s}s`
 }
 
+function ActivityActions({
+  stopping,
+  onInspect,
+  onStop,
+}: {
+  stopping: boolean
+  onInspect: () => void
+  onStop: () => void
+}) {
+  return (
+    <div className="flex shrink-0 items-center gap-0.5">
+      <button
+        type="button"
+        onClick={onInspect}
+        className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+        title="查看这个后台任务的完整过程"
+      >
+        <ExternalLink size={11.5} strokeWidth={1.6} />
+        <span>查看</span>
+      </button>
+      <button
+        type="button"
+        disabled={stopping}
+        onClick={onStop}
+        className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] text-muted-foreground transition-colors hover:bg-destructive/12 hover:text-destructive disabled:opacity-40"
+        title="立即停止这个后台任务"
+      >
+        <Square size={10} strokeWidth={2} className="fill-current" />
+        <span>{stopping ? '停止中' : '停止'}</span>
+      </button>
+    </div>
+  )
+}
+
 export function LiveActivityStrip({
   items,
   onInspect,
@@ -84,6 +119,13 @@ export function LiveActivityStrip({
 }) {
   const [now, setNow] = useState(() => Date.now())
   const [stoppingKey, setStoppingKey] = useState('')
+  const [expanded, setExpanded] = useState(false)
+
+  useEffect(() => {
+    if (items.length <= 1) {
+      setExpanded(false)
+    }
+  }, [items.length])
 
   useEffect(() => {
     if (items.length === 0) return
@@ -94,70 +136,161 @@ export function LiveActivityStrip({
 
   if (items.length === 0) return null
 
+  const triggerStop = async (item: BackgroundActivityItem) => {
+    setStoppingKey(item.key)
+    try {
+      await onStop(item.agentId, item.windowId)
+    } finally {
+      setStoppingKey((curr) => (curr === item.key ? '' : curr))
+    }
+  }
+
+  if (items.length === 1) {
+    const item = items[0]
+    const compact = formatCompactSessionLabel(item.title)
+    const elapsed = item.startedAt > 0 ? formatElapsed(now - item.startedAt) : ''
+    return (
+      <div
+        role="status"
+        aria-live="polite"
+        className="shrink-0 border-b border-border/60 bg-muted/20 px-4 py-1.5"
+      >
+        <div className="mx-auto flex h-7 w-full max-w-[1440px] min-w-0 flex-nowrap items-center gap-2 text-xs">
+          <PixelWaveLoader />
+          {item.agentLabel ? (
+            <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10.5px] font-medium text-foreground">
+              {item.agentLabel}
+            </span>
+          ) : null}
+          {compact.badge ? (
+            <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-foreground">
+              {compact.badge}
+            </span>
+          ) : null}
+          <span className="min-w-0 flex-1 truncate font-medium text-foreground" title={compact.full}>
+            {compact.text}
+          </span>
+          <span className="max-w-52 shrink-0 truncate text-muted-foreground">
+            {item.round > 0 ? `第${item.round}轮 · ` : ''}
+            <ShimmerText>{item.action || '后台执行中'}</ShimmerText>
+          </span>
+          {elapsed ? (
+            <span className="shrink-0 font-mono text-[11px] text-muted-foreground/85 tabular-nums">
+              {elapsed}
+            </span>
+          ) : null}
+          <ActivityActions
+            stopping={stoppingKey === item.key}
+            onInspect={() => onInspect(item.agentId, item.windowId)}
+            onStop={() => void triggerStop(item)}
+          />
+        </div>
+      </div>
+    )
+  }
+
   return (
     <div
       role="status"
       aria-live="polite"
-      className="shrink-0 border-b border-border/80 bg-muted/35 px-3 py-1.5 backdrop-blur-xs"
+      className="shrink-0 border-b border-border/60 bg-muted/20 px-4 py-1.5"
     >
-      <div className="mx-auto flex w-full max-w-[1440px] flex-col gap-1.5">
-        {items.map((item) => {
-          const stopping = stoppingKey === item.key
-          const elapsed = item.startedAt > 0 ? formatElapsed(now - item.startedAt) : ''
-          return (
-            <div
-              key={item.key}
-              className="flex min-w-0 items-center gap-2 rounded-lg border border-border/70 bg-card/85 px-2.5 py-1.5 text-xs shadow-2xs"
-            >
-              <PixelWaveLoader />
-              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
-                {item.agentLabel ? (
-                  <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10.5px] font-medium text-foreground">
-                    {item.agentLabel}
-                  </span>
-                ) : null}
-                <span className="truncate font-medium text-foreground">{item.title}</span>
-                <span className="truncate text-muted-foreground">
-                  {item.round > 0 ? `第 ${item.round} 轮 · ` : ''}
-                  <ShimmerText>{item.action || '后台执行中'}</ShimmerText>
-                </span>
-                {elapsed ? (
-                  <span className="shrink-0 font-mono text-[11px] text-muted-foreground/85 tabular-nums">
-                    {elapsed}
-                  </span>
-                ) : null}
-              </div>
-              <div className="flex shrink-0 items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() => onInspect(item.agentId, item.windowId)}
-                  className="inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-                  title="查看这个后台任务的完整过程"
+      <div className="mx-auto w-full max-w-[1440px]">
+        <div className="flex h-7 min-w-0 flex-nowrap items-center gap-2 text-xs">
+          <div className="flex shrink-0 items-center gap-2">
+            <PixelWaveLoader />
+            <span className="font-medium text-foreground">后台运行</span>
+            <span className="inline-flex h-4.5 min-w-4.5 items-center justify-center rounded-full bg-muted px-1.5 font-mono text-[10.5px] font-medium text-foreground tabular-nums">
+              {items.length}
+            </span>
+          </div>
+          <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+            {!expanded ? (
+              items.map((item) => {
+                const compact = formatCompactSessionLabel(item.title)
+                const elapsed = item.startedAt > 0 ? formatElapsed(now - item.startedAt) : ''
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    onClick={() => onInspect(item.agentId, item.windowId)}
+                    title={`${compact.full}${item.round > 0 ? ` · 第 ${item.round} 轮` : ''} · ${item.action || '后台执行中'}`}
+                    className="inline-flex h-6 max-w-[220px] shrink-0 items-center gap-1.5 rounded-md border border-border/60 bg-background/75 px-2 text-[11.5px] transition-colors hover:border-border-accent hover:bg-background"
+                  >
+                    <span className="shrink-0 font-mono font-medium text-foreground">
+                      {compact.badge || compact.text}
+                    </span>
+                    <span className="min-w-0 truncate text-muted-foreground">
+                      {item.action || '后台执行中'}
+                    </span>
+                    {elapsed ? (
+                      <span className="shrink-0 font-mono text-[10.5px] text-muted-foreground/80 tabular-nums">
+                        {elapsed}
+                      </span>
+                    ) : null}
+                  </button>
+                )
+              })
+            ) : (
+              <span className="truncate text-[11.5px] text-muted-foreground">
+                点击任务查看过程，或直接停止
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            aria-expanded={expanded}
+            onClick={() => setExpanded((v) => !v)}
+            className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-2 text-[11.5px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+          >
+            <span>{expanded ? '收起' : '展开'}</span>
+            {expanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+          </button>
+        </div>
+
+        {expanded && (
+          <div className="mt-1.5 max-h-44 divide-y divide-border/50 overflow-y-auto rounded-lg border border-border/60 bg-background/80">
+            {items.map((item) => {
+              const compact = formatCompactSessionLabel(item.title)
+              const elapsed = item.startedAt > 0 ? formatElapsed(now - item.startedAt) : ''
+              return (
+                <div
+                  key={item.key}
+                  className="flex h-8.5 min-w-0 flex-nowrap items-center gap-2 px-2.5 text-xs hover:bg-muted/40"
                 >
-                  <ExternalLink size={11.5} strokeWidth={1.6} />
-                  <span>查看</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={stopping}
-                  onClick={async () => {
-                    setStoppingKey(item.key)
-                    try {
-                      await onStop(item.agentId, item.windowId)
-                    } finally {
-                      setStoppingKey((curr) => (curr === item.key ? '' : curr))
-                    }
-                  }}
-                  className="inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] text-muted-foreground transition-colors hover:bg-destructive/12 hover:text-destructive disabled:opacity-40"
-                  title="立即停止这个后台任务"
-                >
-                  <Square size={10} strokeWidth={2} className="fill-current" />
-                  <span>{stopping ? '停止中' : '停止'}</span>
-                </button>
-              </div>
-            </div>
-          )
-        })}
+                  <span className="size-1.5 shrink-0 animate-pulse rounded-full bg-status-running" aria-hidden />
+                  {item.agentLabel ? (
+                    <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10.5px] font-medium text-foreground">
+                      {item.agentLabel}
+                    </span>
+                  ) : null}
+                  {compact.badge ? (
+                    <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-foreground">
+                      {compact.badge}
+                    </span>
+                  ) : null}
+                  <span className="min-w-0 flex-1 truncate font-medium text-foreground" title={compact.full}>
+                    {compact.text}
+                  </span>
+                  <span className="max-w-44 shrink-0 truncate text-[11.5px] text-muted-foreground">
+                    {item.round > 0 ? `第${item.round}轮 · ` : ''}
+                    <ShimmerText>{item.action || '后台执行中'}</ShimmerText>
+                  </span>
+                  {elapsed ? (
+                    <span className="shrink-0 font-mono text-[11px] text-muted-foreground/80 tabular-nums">
+                      {elapsed}
+                    </span>
+                  ) : null}
+                  <ActivityActions
+                    stopping={stoppingKey === item.key}
+                    onInspect={() => onInspect(item.agentId, item.windowId)}
+                    onStop={() => void triggerStop(item)}
+                  />
+                </div>
+              )
+            })}
+          </div>
+        )}
       </div>
     </div>
   )

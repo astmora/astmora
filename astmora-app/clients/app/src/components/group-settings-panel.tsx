@@ -8,6 +8,7 @@ import {
   Cloud,
   Copy,
   FolderCog,
+  GitBranch,
   Globe,
   HardDrive,
   KeyRound,
@@ -24,6 +25,7 @@ import {
 import {
   clearGroupCache,
   deleteGroup,
+  effectiveGroupKind,
   getGroupSettings,
   leaveGroup,
   updateGroup,
@@ -270,6 +272,14 @@ export function GroupSettingsPanel({
   }
 
   const effectiveHasKey = overview?.has_key ?? hasKey
+  const groupKind = effectiveGroupKind(effectiveGroup ?? { id: groupId })
+  const isStateMachine = groupKind === 'state_machine'
+  const isLocalOnly = groupKind !== 'mesh_e2ee'
+  const isSystemStateMachine = isStateMachine && Boolean(effectiveGroup?.is_default)
+  const isOpenPublicGroup = Boolean(
+    effectiveGroup?.is_default ||
+      (effectiveGroup?.visibility === 'public' && !effectiveGroup?.require_approval),
+  )
   const effectiveSelfName = overview?.self_device_name || selfName
   const effectiveSelfNode = overview?.self_node_id || selfNodeId
 
@@ -317,8 +327,11 @@ export function GroupSettingsPanel({
                 )}
               </div>
               <p className="text-[11px] text-muted-foreground">
-                {effectiveGroup?.member_count ?? 0} 位成员 ·{' '}
-                {effectiveGroup?.visibility === 'public' ? '公开可发现' : '私密仅邀请'}
+                {isStateMachine
+                  ? '状态机协作群 · 固定三方角色（审校 / 守门 / 实作）'
+                  : isLocalOnly
+                    ? '本地群聊 · 仅本机落盘，无需 Hub'
+                    : `${effectiveGroup?.member_count ?? 0} 位成员 · ${effectiveGroup?.visibility === 'public' ? '公开可发现' : '私密仅邀请'}`}
               </p>
             </div>
           </div>
@@ -353,57 +366,61 @@ export function GroupSettingsPanel({
             />
           </div>
 
-          <div className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-muted/20 px-2.5 py-2">
-            <div className="min-w-0">
-              <div className="text-[11.5px] font-medium text-foreground">入群需群主/管理员审批</div>
-              <div className="text-[10.5px] text-muted-foreground">
-                关闭后持有邀请链接即可直接加入
+          {!isLocalOnly && (
+            <>
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-muted/20 px-2.5 py-2">
+                <div className="min-w-0">
+                  <div className="text-[11.5px] font-medium text-foreground">入群需群主/管理员审批</div>
+                  <div className="text-[10.5px] text-muted-foreground">
+                    关闭后持有邀请链接即可直接加入
+                  </div>
+                </div>
+                <ToggleSwitch
+                  checked={requireApprovalDraft}
+                  disabled={!canEditGroup || updateGroupMutation.isPending}
+                  onChange={setRequireApprovalDraft}
+                  label="入群审批开关"
+                />
               </div>
-            </div>
-            <ToggleSwitch
-              checked={requireApprovalDraft}
-              disabled={!canEditGroup || updateGroupMutation.isPending}
-              onChange={setRequireApprovalDraft}
-              label="入群审批开关"
-            />
-          </div>
 
-          <div className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-muted/20 px-2.5 py-2">
-            <div className="min-w-0">
-              <div className="text-[11.5px] font-medium text-foreground">群可见性</div>
-              <div className="text-[10.5px] text-muted-foreground">
-                {visibilityDraft === 'public' ? '公开广场可见' : '私密群，仅邀请链接可入'}
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-muted/20 px-2.5 py-2">
+                <div className="min-w-0">
+                  <div className="text-[11.5px] font-medium text-foreground">群可见性</div>
+                  <div className="text-[10.5px] text-muted-foreground">
+                    {visibilityDraft === 'public' ? '公开广场可见' : '私密群，仅邀请链接可入'}
+                  </div>
+                </div>
+                <div className="inline-flex rounded-md border border-border/80 bg-background p-0.5">
+                  <button
+                    type="button"
+                    disabled={!canEditGroup || updateGroupMutation.isPending}
+                    onClick={() => setVisibilityDraft('private')}
+                    className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] transition-colors disabled:opacity-60 ${
+                      visibilityDraft === 'private'
+                        ? 'bg-foreground font-medium text-background'
+                        : 'text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    <Lock size={10} />
+                    私密
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!canEditGroup || updateGroupMutation.isPending}
+                    onClick={() => setVisibilityDraft('public')}
+                    className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] transition-colors disabled:opacity-60 ${
+                      visibilityDraft === 'public'
+                        ? 'bg-foreground font-medium text-background'
+                        : 'text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    <Globe size={10} />
+                    公开
+                  </button>
+                </div>
               </div>
-            </div>
-            <div className="inline-flex rounded-md border border-border/80 bg-background p-0.5">
-              <button
-                type="button"
-                disabled={!canEditGroup || updateGroupMutation.isPending}
-                onClick={() => setVisibilityDraft('private')}
-                className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] transition-colors disabled:opacity-60 ${
-                  visibilityDraft === 'private'
-                    ? 'bg-foreground font-medium text-background'
-                    : 'text-muted-foreground hover:text-foreground'
-                }`}
-              >
-                <Lock size={10} />
-                私密
-              </button>
-              <button
-                type="button"
-                disabled={!canEditGroup || updateGroupMutation.isPending}
-                onClick={() => setVisibilityDraft('public')}
-                className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] transition-colors disabled:opacity-60 ${
-                  visibilityDraft === 'public'
-                    ? 'bg-foreground font-medium text-background'
-                    : 'text-muted-foreground hover:text-foreground'
-                }`}
-              >
-                <Globe size={10} />
-                公开
-              </button>
-            </div>
-          </div>
+            </>
+          )}
 
           {canEditGroup && profileDirty && (
             <button
@@ -413,7 +430,11 @@ export function GroupSettingsPanel({
               className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-lg bg-foreground px-3 text-[12px] font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-50"
             >
               <Save size={13} />
-              {updateGroupMutation.isPending ? '正在同步到群成员…' : '保存群信息修改'}
+              {updateGroupMutation.isPending
+                ? isLocalOnly
+                  ? '正在保存…'
+                  : '正在同步到群成员…'
+                : '保存群信息修改'}
             </button>
           )}
         </div>
@@ -462,61 +483,63 @@ export function GroupSettingsPanel({
           />
         </div>
 
-        <div className="space-y-1.5 rounded-lg border border-border/60 bg-muted/20 px-2.5 py-2">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-foreground">
-              <Bot size={13} className="text-muted-foreground" />
-              <span>本机智能体响应模式</span>
+        {!isStateMachine && (
+          <div className="space-y-1.5 rounded-lg border border-border/60 bg-muted/20 px-2.5 py-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-foreground">
+                <Bot size={13} className="text-muted-foreground" />
+                <span>本机智能体响应模式</span>
+              </div>
+            </div>
+            <div className="grid grid-cols-3 gap-1 rounded-md border border-border/70 bg-background p-0.5">
+              {(
+                [
+                  ['mention_only', '仅 @提及'],
+                  ['free', '全员主动'],
+                  ['read_only', '仅只读'],
+                ] as const
+              ).map(([val, label]) => {
+                const active = (policy?.speak_policy || 'mention_only') === val
+                return (
+                  <button
+                    key={val}
+                    type="button"
+                    disabled={updatePolicyMutation.isPending}
+                    onClick={() => patchPolicy({ speak_policy: val }, `已切换为「${label}」`)}
+                    className={`rounded py-1 text-[11px] transition-colors ${
+                      active
+                        ? 'bg-foreground font-medium text-background'
+                        : 'text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                )
+              })}
+            </div>
+            <div className="flex items-center justify-between gap-2 pt-1 text-[11px]">
+              <span className="text-muted-foreground">
+                每日自动唤醒上限（今日已用 {policy?.wakes_today ?? 0}）
+              </span>
+              <div className="flex items-center gap-1">
+                <input
+                  type="number"
+                  min={1}
+                  max={500}
+                  value={wakeLimitDraft}
+                  onChange={(e) => setWakeLimitDraft(Math.max(1, Number(e.target.value) || 20))}
+                  onBlur={() => {
+                    if (policy && wakeLimitDraft !== policy.daily_wake_limit) {
+                      patchPolicy({ daily_wake_limit: wakeLimitDraft }, '已更新唤醒上限')
+                    }
+                  }}
+                  className="h-6 w-14 rounded border border-border bg-background px-1.5 text-right text-[11px] tabular-nums text-foreground outline-none focus:border-foreground/40"
+                />
+                <span className="text-[10.5px] text-muted-foreground">次/天</span>
+              </div>
             </div>
           </div>
-          <div className="grid grid-cols-3 gap-1 rounded-md border border-border/70 bg-background p-0.5">
-            {(
-              [
-                ['mention_only', '仅 @提及'],
-                ['proactive', '主动协作'],
-                ['manual', '仅手动'],
-              ] as const
-            ).map(([val, label]) => {
-              const active = (policy?.speak_policy || 'mention_only') === val
-              return (
-                <button
-                  key={val}
-                  type="button"
-                  disabled={updatePolicyMutation.isPending}
-                  onClick={() => patchPolicy({ speak_policy: val }, `已切换为「${label}」`)}
-                  className={`rounded py-1 text-[11px] transition-colors ${
-                    active
-                      ? 'bg-foreground font-medium text-background'
-                      : 'text-muted-foreground hover:text-foreground'
-                  }`}
-                >
-                  {label}
-                </button>
-              )
-            })}
-          </div>
-          <div className="flex items-center justify-between gap-2 pt-1 text-[11px]">
-            <span className="text-muted-foreground">
-              每日自动唤醒上限（今日已用 {policy?.wakes_today ?? 0}）
-            </span>
-            <div className="flex items-center gap-1">
-              <input
-                type="number"
-                min={1}
-                max={500}
-                value={wakeLimitDraft}
-                onChange={(e) => setWakeLimitDraft(Math.max(1, Number(e.target.value) || 20))}
-                onBlur={() => {
-                  if (policy && wakeLimitDraft !== policy.daily_wake_limit) {
-                    patchPolicy({ daily_wake_limit: wakeLimitDraft }, '已更新唤醒上限')
-                  }
-                }}
-                className="h-6 w-14 rounded border border-border bg-background px-1.5 text-right text-[11px] tabular-nums text-foreground outline-none focus:border-foreground/40"
-              />
-              <span className="text-[10.5px] text-muted-foreground">次/天</span>
-            </div>
-          </div>
-        </div>
+        )}
       </section>
 
       {/* 3. Group Space Storage & Local Cache */}
@@ -526,30 +549,32 @@ export function GroupSettingsPanel({
           <span>文件与群空间存储</span>
         </div>
 
-        <div className="grid grid-cols-2 gap-2">
-          <div className="rounded-lg border border-border/70 bg-background/70 p-2.5">
-            <div className="flex items-center gap-1 text-[10.5px] text-muted-foreground">
-              <Cloud size={11} className="text-sky-500" />
-              <span>云端 S3 (E2EE)</span>
+        <div className={`grid gap-2 ${isLocalOnly ? 'grid-cols-1' : 'grid-cols-2'}`}>
+          {!isLocalOnly && (
+            <div className="rounded-lg border border-border/70 bg-background/70 p-2.5">
+              <div className="flex items-center gap-1 text-[10.5px] text-muted-foreground">
+                <Cloud size={11} className="text-sky-500" />
+                <span>云端 S3 (E2EE)</span>
+              </div>
+              <div className="mt-1 text-[13px] font-semibold tabular-nums text-foreground">
+                {overview ? formatBytes(overview.cloud_bytes) : '…'}
+              </div>
+              <div className="text-[10.5px] tabular-nums text-muted-foreground">
+                {overview?.cloud_files ?? 0} 个共享文件
+              </div>
             </div>
-            <div className="mt-1 text-[13px] font-semibold tabular-nums text-foreground">
-              {overview ? formatBytes(overview.cloud_bytes) : '…'}
-            </div>
-            <div className="text-[10.5px] tabular-nums text-muted-foreground">
-              {overview?.cloud_files ?? 0} 个共享文件
-            </div>
-          </div>
+          )}
 
           <div className="rounded-lg border border-border/70 bg-background/70 p-2.5">
             <div className="flex items-center gap-1 text-[10.5px] text-muted-foreground">
               <HardDrive size={11} className="text-emerald-500" />
-              <span>本机解密缓存</span>
+              <span>{isLocalOnly ? '本机群空间存储' : '本机解密缓存'}</span>
             </div>
             <div className="mt-1 text-[13px] font-semibold tabular-nums text-foreground">
               {overview ? formatBytes(overview.local_cache_bytes) : '…'}
             </div>
             <div className="text-[10.5px] tabular-nums text-muted-foreground">
-              {overview?.local_cache_files ?? 0} 个缓存文件
+              {overview?.local_cache_files ?? 0} 个{isLocalOnly ? '本地文件' : '缓存文件'}
             </div>
           </div>
         </div>
@@ -659,98 +684,171 @@ export function GroupSettingsPanel({
         </div>
       </section>
 
-      {/* 4. E2EE Security & Identity */}
-      <section className="space-y-2.5 rounded-xl border border-border/80 bg-card/60 p-3.5">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5 font-medium text-foreground">
-            <ShieldCheck
-              size={14}
-              className={
-                effectiveHasKey
-                  ? 'text-emerald-600 dark:text-emerald-400'
-                  : 'text-amber-600 dark:text-amber-400'
-              }
-            />
-            <span>端到端加密（AES-256-GCM）</span>
-          </div>
-          <span
-            className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
-              effectiveHasKey
-                ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
-                : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
-            }`}
-          >
-            {effectiveHasKey ? '密钥已就绪' : '待导入密钥'}
-          </span>
-        </div>
-        <p className="text-[11px] leading-relaxed text-muted-foreground">
-          {effectiveHasKey
-            ? '群消息、智能体回复与群空间文件均在本机加密后再上传，中继 Hub 与对象存储均无法读取明文。'
-            : '本主机暂未持有群密钥，请扫描群邀请二维码或手动导入密钥。'}
-        </p>
-        <div className="flex gap-1.5">
-          <button
-            type="button"
-            onClick={onOpenInvite}
-            className="inline-flex h-8 flex-1 items-center justify-center gap-1.5 rounded-lg bg-foreground px-2.5 text-[11.5px] font-medium text-background hover:opacity-90"
-          >
-            <QrCode size={12.5} />
-            邀请二维码
-          </button>
-          <button
-            type="button"
-            onClick={onOpenImportKey}
-            className="inline-flex h-8 flex-1 items-center justify-center gap-1.5 rounded-lg border border-border bg-background px-2.5 text-[11.5px] text-foreground hover:bg-muted"
-          >
-            <KeyRound size={12.5} />
-            导入密钥
-          </button>
-        </div>
-
-        <div className="space-y-1.5 rounded-lg border border-border/60 bg-muted/20 p-2.5 text-[11px]">
+      {/* 4. Local Isolation OR E2EE Security & Identity */}
+      {isLocalOnly ? (
+        <section className="space-y-2.5 rounded-xl border border-border/80 bg-card/60 p-3.5">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-muted-foreground">群 ID</span>
-            <button
-              type="button"
-              onClick={() => {
-                void copyTextToClipboard(groupId)
-                setCopiedKey('id')
-                window.setTimeout(() => setCopiedKey(null), 1500)
-              }}
-              className="inline-flex items-center gap-1 font-mono text-[11px] text-foreground hover:underline"
-            >
-              {shortId(groupId)}
-              {copiedKey === 'id' ? (
-                <Check size={11} className="text-emerald-500" />
-              ) : (
-                <Copy size={11} />
-              )}
-            </button>
-          </div>
-          {effectiveSelfName && (
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-muted-foreground">当前主机</span>
-              <span className="truncate font-medium text-foreground">{effectiveSelfName}</span>
-            </div>
-          )}
-          {effectiveSelfNode && (
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-muted-foreground">主机节点</span>
-              <span className="font-mono text-[11px] text-muted-foreground">
-                {shortId(effectiveSelfNode)}
+            <div className="flex items-center gap-1.5 font-medium text-foreground">
+              <GitBranch
+                size={14}
+                className={
+                  isStateMachine
+                    ? 'text-violet-600 dark:text-violet-400'
+                    : 'text-emerald-600 dark:text-emerald-400'
+                }
+              />
+              <span>
+                {isStateMachine ? '状态机协作（纯本地状态）' : '本地群聊（本机离线存储）'}
               </span>
             </div>
-          )}
-        </div>
-      </section>
+            <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+              免 Hub / 无需密钥
+            </span>
+          </div>
+          <p className="text-[11px] leading-relaxed text-muted-foreground">
+            {isStateMachine
+              ? '该状态机协作已迁移至各智能体右侧工作台的「复盘」标签页，历史流转与经验快照仍持久化在本机 SQLite。'
+              : '该群的消息与上传文件仅持久化于本机 SQLite 与群空间目录，无需连接中继 Hub 或交换端到端密钥。'}
+          </p>
+          <div className="space-y-1.5 rounded-lg border border-border/60 bg-muted/20 p-2.5 text-[11px]">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-muted-foreground">群 ID</span>
+              <button
+                type="button"
+                onClick={() => {
+                  void copyTextToClipboard(groupId)
+                  setCopiedKey('id')
+                  window.setTimeout(() => setCopiedKey(null), 1500)
+                }}
+                className="inline-flex items-center gap-1 font-mono text-[11px] text-foreground hover:underline"
+              >
+                {shortId(groupId)}
+                {copiedKey === 'id' ? (
+                  <Check size={11} className="text-emerald-500" />
+                ) : (
+                  <Copy size={11} />
+                )}
+              </button>
+            </div>
+            {isStateMachine && (
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-muted-foreground">进化范围</span>
+                <span className="font-mono text-[11px] text-foreground">
+                  {effectiveGroup?.target_agent_id || '全域本机智能体'}
+                </span>
+              </div>
+            )}
+          </div>
+        </section>
+      ) : (
+        <section className="space-y-2.5 rounded-xl border border-border/80 bg-card/60 p-3.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 font-medium text-foreground">
+              <ShieldCheck
+                size={14}
+                className={
+                  effectiveHasKey
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : isOpenPublicGroup
+                      ? 'text-sky-600 dark:text-sky-400'
+                      : 'text-amber-600 dark:text-amber-400'
+                }
+              />
+              <span>
+                {isOpenPublicGroup && !effectiveHasKey
+                  ? '公开社区群（免密钥）'
+                  : '端到端加密（AES-256-GCM）'}
+              </span>
+            </div>
+            <span
+              className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                effectiveHasKey
+                  ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                  : isOpenPublicGroup
+                    ? 'bg-sky-500/12 text-sky-700 dark:text-sky-300'
+                    : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+              }`}
+            >
+              {effectiveHasKey ? '密钥已就绪' : isOpenPublicGroup ? '全员可读' : '待导入密钥'}
+            </span>
+          </div>
+          <p className="text-[11px] leading-relaxed text-muted-foreground">
+            {effectiveHasKey
+              ? '群消息、智能体回复与群空间文件均在本机加密后再上传，中继 Hub 与对象存储均无法读取明文。'
+              : isOpenPublicGroup
+                ? '官方公开社区群默认对所有平台成员开放，无需导入端到端群密钥即可直接阅读历史消息、上传截图与 @产品体验官 交流。'
+                : '本主机暂未持有群密钥，请扫描群邀请二维码或手动导入密钥。'}
+          </p>
+          <div className="flex gap-1.5">
+            <button
+              type="button"
+              onClick={onOpenInvite}
+              className="inline-flex h-8 flex-1 items-center justify-center gap-1.5 rounded-lg bg-foreground px-2.5 text-[11.5px] font-medium text-background hover:opacity-90"
+            >
+              <QrCode size={12.5} />
+              邀请二维码
+            </button>
+            {(!isOpenPublicGroup || effectiveHasKey) && (
+              <button
+                type="button"
+                onClick={onOpenImportKey}
+                className="inline-flex h-8 flex-1 items-center justify-center gap-1.5 rounded-lg border border-border bg-background px-2.5 text-[11.5px] text-foreground hover:bg-muted"
+              >
+                <KeyRound size={12.5} />
+                导入密钥
+              </button>
+            )}
+          </div>
+
+          <div className="space-y-1.5 rounded-lg border border-border/60 bg-muted/20 p-2.5 text-[11px]">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-muted-foreground">群 ID</span>
+              <button
+                type="button"
+                onClick={() => {
+                  void copyTextToClipboard(groupId)
+                  setCopiedKey('id')
+                  window.setTimeout(() => setCopiedKey(null), 1500)
+                }}
+                className="inline-flex items-center gap-1 font-mono text-[11px] text-foreground hover:underline"
+              >
+                {shortId(groupId)}
+                {copiedKey === 'id' ? (
+                  <Check size={11} className="text-emerald-500" />
+                ) : (
+                  <Copy size={11} />
+                )}
+              </button>
+            </div>
+            {effectiveSelfName && (
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-muted-foreground">当前主机</span>
+                <span className="truncate font-medium text-foreground">{effectiveSelfName}</span>
+              </div>
+            )}
+            {effectiveSelfNode && (
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-muted-foreground">主机节点</span>
+                <span className="font-mono text-[11px] text-muted-foreground">
+                  {shortId(effectiveSelfNode)}
+                </span>
+              </div>
+            )}
+          </div>
+        </section>
+      )}
 
       {/* 5. Danger Zone */}
       <section className="space-y-2 rounded-xl border border-destructive/25 bg-destructive/[0.04] p-3.5">
         <div className="flex items-center gap-1.5 text-[11px] font-semibold tracking-wide text-destructive/90 uppercase">
           <AlertTriangle size={12} />
-          <span>危险操作</span>
+          <span>{isSystemStateMachine ? '系统保护策略' : '危险操作'}</span>
         </div>
-        {!isOwner ? (
+        {isSystemStateMachine ? (
+          <p className="text-[11px] leading-relaxed text-muted-foreground">
+            内置默认三方进化状态机群受系统保护，不可解散。所有本机智能体的异步进化流转都会在此群留痕。
+          </p>
+        ) : !isOwner && !isLocalOnly ? (
           <button
             type="button"
             onClick={() => setLeaveConfirmOpen(true)}
@@ -762,7 +860,9 @@ export function GroupSettingsPanel({
         ) : (
           <div className="space-y-1.5">
             <p className="text-[11px] leading-relaxed text-muted-foreground">
-              你是该群群主。解散群聊将永久删除所有消息记录与云端群空间文件，且无法恢复。
+              {isLocalOnly
+                ? '解散该群聊将清理本机该群消息记录与本地群文件，且无法恢复。'
+                : '你是该群群主。解散群聊将永久删除所有消息记录与云端群空间文件，且无法恢复。'}
             </p>
             <button
               type="button"

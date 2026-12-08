@@ -6,9 +6,11 @@ import {
   Loader2,
   Maximize2,
   Minimize2,
+  MonitorSmartphone,
   PanelRightClose,
   Sparkles,
   SquareTerminal,
+  Workflow,
 } from 'lucide-react'
 import {
   useEffect,
@@ -20,10 +22,12 @@ import {
 } from 'react'
 
 import { AssistantPanel } from '@/components/assistant-panel'
+import { AgentEvolutionPanel, type TriadOverview } from '@/components/triad-panel'
 import { WorkbenchBrowserPane } from '@/components/workbench-browser-pane'
 import { WorkbenchChangesPane, type ChangesSection } from '@/components/workbench-changes-pane'
 import { WorkbenchFilesPane, type WorkbenchFileMutation } from '@/components/workbench-files-pane'
 import { WorkbenchTerminalPane } from '@/components/workbench-terminal-pane'
+import { WorkbenchVirtualScreenPane } from '@/components/workbench-virtual-screen-pane'
 
 export type ProcessBadge = {
   tone: 'goal' | 'soft' | 'hard'
@@ -31,7 +35,15 @@ export type ProcessBadge = {
   title?: string
 }
 
-export type RightWorkbenchTab = 'assistant' | 'process' | 'changes' | 'terminal' | 'browser' | 'files'
+export type RightWorkbenchTab =
+  | 'assistant'
+  | 'process'
+  | 'evolution'
+  | 'changes'
+  | 'terminal'
+  | 'browser'
+  | 'screen'
+  | 'files'
 
 const WORKBENCH_WIDTH_KEY = 'astmora-workbench-width'
 const WORKBENCH_MIN = 300
@@ -71,9 +83,11 @@ function writeWorkbenchWidth(value: number) {
 
 const BASE_TAB_ITEMS: Array<{ id: RightWorkbenchTab; label: string }> = [
   { id: 'process', label: '过程' },
+  { id: 'evolution', label: '复盘' },
   { id: 'changes', label: '变更' },
   { id: 'terminal', label: '终端' },
   { id: 'browser', label: '浏览器' },
+  { id: 'screen', label: '虚拟屏' },
   { id: 'files', label: '文件' },
 ]
 
@@ -107,6 +121,9 @@ export function RightWorkbench({
   onInsertContext,
   mobileSheet = false,
   processBadge,
+  triadOverview,
+  triadLoading = false,
+  onRefreshTriad,
 }: {
   agentId: string
   sessionId?: string
@@ -137,6 +154,9 @@ export function RightWorkbench({
   onInsertContext?: (text: string, files?: File[]) => void
   mobileSheet?: boolean
   processBadge?: ProcessBadge
+  triadOverview?: TriadOverview | null
+  triadLoading?: boolean
+  onRefreshTriad?: () => void
 }) {
   const effectiveTab: RightWorkbenchTab =
     tab === 'assistant' && !showAssistantTab ? 'process' : tab
@@ -166,7 +186,7 @@ export function RightWorkbench({
 
   useEffect(() => {
     if (mobileSheet) return
-    if ((tab === 'terminal' || tab === 'browser' || tab === 'changes') && widthRef.current < 380) {
+    if ((tab === 'terminal' || tab === 'browser' || tab === 'screen' || tab === 'changes') && widthRef.current < 380) {
       writeWorkbenchWidth(applyWidth(440))
     }
   }, [mobileSheet, tab])
@@ -204,7 +224,9 @@ export function RightWorkbench({
 
   function toggleWide() {
     if (isWide) {
-      const target = restoreWidthRef.current ?? (tab === 'terminal' || tab === 'browser' ? 440 : WORKBENCH_DEFAULT)
+      const target =
+        restoreWidthRef.current ??
+        (tab === 'terminal' || tab === 'browser' || tab === 'screen' ? 440 : WORKBENCH_DEFAULT)
       restoreWidthRef.current = null
       writeWorkbenchWidth(applyWidth(target))
     } else {
@@ -265,16 +287,33 @@ export function RightWorkbench({
                   ) : (
                     <ListTree size={13.5} strokeWidth={1.6} />
                   )
+                ) : item.id === 'evolution' ? (
+                  triadOverview?.baton?.active ? (
+                    <Loader2 size={13.5} strokeWidth={1.6} className="animate-spin text-status-running" />
+                  ) : (
+                    <Workflow size={13.5} strokeWidth={1.6} />
+                  )
                 ) : item.id === 'changes' ? (
                   <GitBranch size={13.5} strokeWidth={1.6} />
                 ) : item.id === 'terminal' ? (
                   <SquareTerminal size={13.5} strokeWidth={1.6} />
                 ) : item.id === 'browser' ? (
                   <Globe size={13.5} strokeWidth={1.6} />
+                ) : item.id === 'screen' ? (
+                  <MonitorSmartphone size={13.5} strokeWidth={1.6} />
                 ) : (
                   <FolderTree size={13.5} strokeWidth={1.6} />
                 )}
                 <span>{item.label}</span>
+                {item.id === 'evolution' &&
+                !triadOverview?.baton?.active &&
+                triadOverview?.guard_status?.circuit_open ? (
+                  <span
+                    className="size-1.5 shrink-0 rounded-full bg-amber-500"
+                    title={triadOverview.guard_status.circuit_reason || '已熔断'}
+                    aria-hidden
+                  />
+                ) : null}
                 {item.id === 'process' &&
                 processBadge?.label &&
                 (effectiveTab !== 'process' ||
@@ -359,6 +398,18 @@ export function RightWorkbench({
         {processBody}
       </div>
 
+      {visited.has('evolution') && (
+        <div className={effectiveTab === 'evolution' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
+          <AgentEvolutionPanel
+            agentId={agentId}
+            sessionId={sessionId}
+            overview={triadOverview}
+            loading={triadLoading}
+            onRefresh={() => onRefreshTriad?.()}
+          />
+        </div>
+      )}
+
       {visited.has('changes') && (
         <div className={effectiveTab === 'changes' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
           <WorkbenchChangesPane
@@ -390,6 +441,17 @@ export function RightWorkbench({
             visible={effectiveTab === 'browser'}
             onInsertContext={onInsertContext}
             onQuickReply={onQuickReply}
+          />
+        </div>
+      )}
+
+      {visited.has('screen') && (
+        <div className={effectiveTab === 'screen' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
+          <WorkbenchVirtualScreenPane
+            agentId={agentId}
+            workClient={workClient}
+            visible={effectiveTab === 'screen'}
+            onInsertContext={onInsertContext}
           />
         </div>
       )}

@@ -4,6 +4,7 @@ import { ThemeProvider as BlocksThemeProvider, theme as blocksTheme } from 'reab
 import remarkGfm from 'remark-gfm'
 import { useMemo, useState, type ReactNode } from 'react'
 
+import { CALLOUT_META, extractCallout } from '@/components/chat-markdown-body'
 import { createMarkdownCodeComponents } from '@/components/markdown-code'
 
 const REMARK_PLUGINS = [remarkGfm]
@@ -11,26 +12,26 @@ const REHYPE_PLUGINS: [] = []
 
 const DOC_MARKDOWN_THEME: MarkdownTheme = {
   ...chatTheme.messages.message.markdown,
-  p: 'mb-2.5 text-[13px] leading-6 text-foreground/90 whitespace-pre-wrap [overflow-wrap:anywhere] last:mb-0',
-  a: 'text-link underline underline-offset-2 [overflow-wrap:anywhere]',
+  p: 'mb-2.5 text-[13.5px] leading-[1.7] text-foreground/92 whitespace-pre-wrap [overflow-wrap:anywhere] last:mb-0',
+  a: 'text-link underline underline-offset-3 [overflow-wrap:anywhere]',
   inlineCode:
-    'rounded bg-muted px-1.5 py-0.5 font-mono text-[0.88em] text-foreground [overflow-wrap:anywhere]',
-  code: 'my-2.5 max-w-full overflow-x-auto rounded-lg bg-code-bg p-3 font-mono text-[12px] leading-5',
+    'rounded-[5px] border border-border/65 bg-code-bg px-1.5 py-0.5 font-mono text-[0.88em] text-foreground [overflow-wrap:anywhere]',
+  code: 'my-2.5 max-w-full overflow-x-auto rounded-xl bg-code-bg p-3 font-mono text-[12px] leading-[1.6]',
   toolbar: 'hidden',
   copy: 'hidden',
-  ul: 'mb-2.5 list-disc space-y-1 ps-5 text-[13px] leading-6 text-foreground/90',
-  ol: 'mb-2.5 list-decimal space-y-1 ps-5 text-[13px] leading-6 text-foreground/90',
+  ul: 'mb-2.5 list-disc space-y-1 ps-5 text-[13.5px] leading-[1.68] text-foreground/92',
+  ol: 'mb-2.5 list-decimal space-y-1 ps-5 text-[13.5px] leading-[1.68] text-foreground/92',
   li: '[overflow-wrap:anywhere]',
-  h1: 'mb-3 mt-1 border-b border-border/60 pb-1.5 text-[16px] font-semibold tracking-tight text-foreground first:mt-0',
-  h2: 'mb-2 mt-5 text-[14.5px] font-semibold tracking-tight text-foreground first:mt-0',
-  h3: 'mb-1.5 mt-4 text-[13.5px] font-semibold text-foreground first:mt-0',
+  h1: 'mb-3 mt-1 border-b border-border/65 pb-1.5 text-[16.5px] font-semibold tracking-tight text-foreground first:mt-0',
+  h2: 'mb-2 mt-5 text-[15px] font-semibold tracking-tight text-[var(--prose-heading-accent)] first:mt-0',
+  h3: 'mb-1.5 mt-4 text-[14px] font-semibold text-foreground first:mt-0',
   h4: 'mb-1 mt-3 text-[13px] font-medium text-foreground',
   h5: 'mb-1 mt-2.5 text-[12.5px] font-medium text-foreground',
   h6: 'mb-1 mt-2.5 text-[12px] font-medium text-muted-foreground',
-  table: 'my-3 w-full border-collapse text-left text-xs',
-  th: 'border-b border-border bg-muted/40 px-2.5 py-1.5 font-medium text-foreground [overflow-wrap:anywhere]',
-  td: 'border-b border-border/60 px-2.5 py-1.5 align-top text-foreground/90 [overflow-wrap:anywhere]',
-  hr: 'my-4 border-border',
+  table: 'w-full border-collapse text-left text-[12.5px]',
+  th: 'border-b border-border bg-muted/55 px-3 py-2 text-[11.5px] font-semibold tracking-wide text-muted-foreground [overflow-wrap:anywhere]',
+  td: 'border-b border-border/55 px-3 py-2 align-top text-foreground/92 [overflow-wrap:anywhere]',
+  hr: 'my-4 border-border/75',
 }
 
 export function MarkdownDoc({
@@ -60,11 +61,37 @@ export function MarkdownDoc({
           </a>
         )
       },
-      blockquote: ({ children }: { children?: ReactNode }) => (
-        <blockquote className="my-2.5 border-s-2 border-border-accent bg-muted/25 py-1 ps-3 pe-2 text-[12.5px] text-muted-foreground">
-          {children}
-        </blockquote>
+      table: ({ children }: { children?: ReactNode }) => (
+        <div className="my-3 overflow-x-auto rounded-xl border border-border/80 bg-card/55 shadow-[0_1px_2px_rgba(0,0,0,0.025)] dark:shadow-none">
+          <table className={DOC_MARKDOWN_THEME.table}>{children}</table>
+        </div>
       ),
+      blockquote: ({ children }: { children?: ReactNode }) => {
+        const callout = extractCallout(children)
+        if (callout) {
+          const meta = CALLOUT_META[callout.kind] ?? CALLOUT_META.NOTE
+          const { Icon } = meta
+          return (
+            <blockquote
+              data-callout={callout.kind.toLowerCase()}
+              className={`my-3 rounded-xl border px-3.5 py-2.5 text-[13px] leading-[1.65] text-foreground/92 ${meta.surface}`}
+            >
+              <div
+                className={`mb-1.5 flex items-center gap-1.5 text-[11.5px] font-semibold tracking-wide ${meta.accent}`}
+              >
+                <Icon size={13.5} strokeWidth={1.75} className="shrink-0" />
+                <span>{meta.label}</span>
+              </div>
+              {callout.content}
+            </blockquote>
+          )
+        }
+        return (
+          <blockquote className="my-3 rounded-e-xl border-s-[3px] border-s-[var(--brand)]/55 bg-muted/40 px-3.5 py-2 text-[13px] leading-[1.65] text-foreground/85">
+            {children}
+          </blockquote>
+        )
+      },
     }),
     [compact],
   )
@@ -123,16 +150,16 @@ export function MarkdownDocSection({
         </div>
         {content.trim() && !loading && !error && (
           <div
-            className="inline-flex shrink-0 items-center rounded-md border border-border bg-background p-0.5 text-[11px]"
+            className="inline-flex shrink-0 items-center rounded-full border border-border/80 bg-muted/60 p-0.5 text-[11px]"
             role="group"
             aria-label="文档视图切换"
           >
             <button
               type="button"
               onClick={() => setRawMode(false)}
-              className={`inline-flex h-5.5 items-center gap-1 rounded px-2 transition-colors ${
+              className={`inline-flex h-5.5 items-center gap-1 rounded-full px-2.5 transition-all ${
                 !rawMode
-                  ? 'bg-muted font-medium text-foreground'
+                  ? 'bg-background font-medium text-foreground shadow-2xs ring-1 ring-border/60'
                   : 'text-muted-foreground hover:text-foreground'
               }`}
             >
@@ -142,9 +169,9 @@ export function MarkdownDocSection({
             <button
               type="button"
               onClick={() => setRawMode(true)}
-              className={`inline-flex h-5.5 items-center gap-1 rounded px-2 transition-colors ${
+              className={`inline-flex h-5.5 items-center gap-1 rounded-full px-2.5 transition-all ${
                 rawMode
-                  ? 'bg-muted font-medium text-foreground'
+                  ? 'bg-background font-medium text-foreground shadow-2xs ring-1 ring-border/60'
                   : 'text-muted-foreground hover:text-foreground'
               }`}
             >

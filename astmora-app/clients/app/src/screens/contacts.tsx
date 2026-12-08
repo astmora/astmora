@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Link, useNavigate, useSearch } from '@tanstack/react-router'
-import { ChevronDown, ChevronLeft, ChevronRight, Copy, MessageSquare, Plus, Search, Sparkles, X } from 'lucide-react'
+import { Link, useNavigate } from '@tanstack/react-router'
+import { useTabRouteSearch } from '@/lib/tab-route-context'
+import { Check, ChevronDown, ChevronLeft, ChevronRight, Copy, GitBranch, MessageSquare, Pencil, Plus, Search, Sparkles, X } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 
 import { PaneHeader } from '@/components/pane-header'
@@ -17,6 +18,7 @@ import { CANONICAL_CATEGORIES, categoryLabel, normalizeCategorySlug } from '@/li
 import { cleanDisplayPath } from '@/lib/utils'
 import {
   createEmpoweredAgent,
+  isGovernanceAgentId,
   listActiveProjects,
   listAgents,
   listCapabilityCatalog,
@@ -32,6 +34,7 @@ import {
   type JournalEntry,
 } from '../api'
 import { isRemotePeerClient, listClients } from '../client'
+import { getTriadOverview, updateTriadConfig } from '@/components/triad-panel'
 import { Face } from '../face'
 import { hapticLight } from '../interaction'
 import {
@@ -65,7 +68,7 @@ const COLOR: Record<HighlightStyle, string> = {
 }
 
 export function Contacts() {
-  const { agent } = useSearch({ from: '/contacts' })
+  const { agent } = useTabRouteSearch('/contacts')
   if (agent) return <ContactProfile key={agent} agentId={agent} />
   return <ContactList />
 }
@@ -119,7 +122,7 @@ function ContactList() {
       const slug = normalizeCategorySlug(item.category)
       if (categoryFilter !== 'all' && slug !== categoryFilter) return false
       if (!needle) return true
-      return [agentTitle(item), item.roleName, item.id, slug, categoryLabel(slug), ...item.ownedProjects]
+      return [agentTitle(item), item.name, item.nickname, item.roleName, item.id, slug, categoryLabel(slug), ...item.ownedProjects]
         .join(' ')
         .toLowerCase()
         .includes(needle)
@@ -154,7 +157,7 @@ function ContactList() {
           category: bp.category,
           persona: bp.persona,
           workflow: bp.workflow,
-          skill_packs: bp.capabilityPacks,
+          plugins: bp.plugins,
           trigger: bp.trigger,
         },
       })
@@ -172,7 +175,7 @@ function ContactList() {
     hapticLight()
     void sendChat(
       'intelligence-hub',
-      '我想新建一个智能体，请先询问需求并引导我配置 4 轴参数与能力包。',
+      '我想新建一个智能体，请先询问需求并引导我配置工作风格与插件能力。',
       'main',
       () => {},
     ).catch(() => {})
@@ -479,17 +482,14 @@ function ContactList() {
                         {bp.description}
                       </p>
                       <div className="mt-2.5 flex flex-wrap gap-1">
-                        {bp.capabilityPacks.map((spec) => {
-                          const base = spec.split('[')[0]
-                          return (
-                            <span
-                              key={spec}
-                              className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10.5px] text-muted-foreground"
-                            >
-                              {base}
-                            </span>
-                          )
-                        })}
+                        {bp.plugins.map((pid) => (
+                          <span
+                            key={pid}
+                            className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10.5px] text-muted-foreground"
+                          >
+                            {pid}
+                          </span>
+                        ))}
                       </div>
                     </div>
                   )
@@ -516,8 +516,12 @@ type ProfileTab = 'facts' | 'empower' | 'sessions' | 'json' | 'memory'
 
 function ContactProfile({ agentId }: { agentId: string }) {
   const navigate = useNavigate()
+  const queryClient = useQueryClient()
   const [tab, setTab] = useState<ProfileTab>('facts')
   const [copied, setCopied] = useState('')
+  const [editingNickname, setEditingNickname] = useState(false)
+  const [nicknameDraft, setNicknameDraft] = useState('')
+  const [nicknameError, setNicknameError] = useState('')
   const known = useQuery({ queryKey: ['agents'], queryFn: listAgents })
   const clientsQuery = useQuery({ queryKey: ['clients'], queryFn: listClients, staleTime: 15_000 })
   const deviceNameById = useMemo(() => {
@@ -549,6 +553,27 @@ function ContactProfile({ agentId }: { agentId: string }) {
       : agentId)
   const running = profile ? profile.status === 'running' : listed?.status === 'running'
   const roleLineText = profile?.roleLine || (listed ? subtitle(listed) : '') || '智能体'
+  const nicknameMutation = useMutation({
+    mutationFn: (nextNickname: string) =>
+      saveAgentEmpowerment(agentId, { nickname: nextNickname.trim() }),
+    onSuccess: () => {
+      setNicknameError('')
+      setEditingNickname(false)
+      void queryClient.invalidateQueries({ queryKey: ['agents'] })
+      void queryClient.invalidateQueries({ queryKey: ['agent-document', agentId] })
+      void queryClient.invalidateQueries({ queryKey: ['agent-definition', agentId] })
+      void queryClient.invalidateQueries({ queryKey: ['triad-global'] })
+    },
+    onError: (err) => {
+      setNicknameError(err instanceof Error ? err.message : '保存昵称失败')
+    },
+  })
+
+  function startNicknameEdit() {
+    setNicknameDraft(listed?.nickname ?? '')
+    setNicknameError('')
+    setEditingNickname(true)
+  }
 
   function back() {
     void navigate({ to: '/contacts', search: { agent: '' } })
@@ -594,6 +619,64 @@ function ContactProfile({ agentId }: { agentId: string }) {
               )}
             </span>
             <span className="truncate text-foreground">{title}</span>
+            {editingNickname ? (
+              <span className="inline-flex items-center gap-1">
+                <input
+                  value={nicknameDraft}
+                  maxLength={32}
+                  autoFocus
+                  placeholder={listed?.name || agentId}
+                  onChange={(event) => setNicknameDraft(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter') {
+                      event.preventDefault()
+                      nicknameMutation.mutate(nicknameDraft)
+                    } else if (event.key === 'Escape') {
+                      setEditingNickname(false)
+                      setNicknameError('')
+                    }
+                  }}
+                  aria-label="全局昵称"
+                  className="h-6 w-36 rounded border border-border bg-background px-1.5 text-xs font-normal text-foreground outline-none focus:border-border-accent"
+                />
+                <button
+                  type="button"
+                  title="保存昵称（留空恢复原名）"
+                  aria-label="保存昵称"
+                  disabled={nicknameMutation.isPending}
+                  onClick={() => nicknameMutation.mutate(nicknameDraft)}
+                  className="inline-flex size-6 items-center justify-center rounded border border-border bg-foreground text-background transition-opacity hover:opacity-90 disabled:opacity-40"
+                >
+                  <Check size={12} />
+                </button>
+                <button
+                  type="button"
+                  title="取消"
+                  aria-label="取消编辑昵称"
+                  disabled={nicknameMutation.isPending}
+                  onClick={() => {
+                    setEditingNickname(false)
+                    setNicknameError('')
+                  }}
+                  className="inline-flex size-6 items-center justify-center rounded border border-border text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                >
+                  <X size={12} />
+                </button>
+                {nicknameError && (
+                  <span className="text-[11px] font-normal text-destructive">{nicknameError}</span>
+                )}
+              </span>
+            ) : (
+              <button
+                type="button"
+                title="设置全局昵称"
+                aria-label="设置全局昵称"
+                onClick={startNicknameEdit}
+                className="inline-flex size-6 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+              >
+                <Pencil size={12} />
+              </button>
+            )}
             <span className="hidden truncate text-xs text-muted-foreground lg:inline">
               {roleLineText}
             </span>
@@ -1063,11 +1146,12 @@ function parseDocument(
   const row = asRecord(outer.agent) ?? outer
   const id = text(row.id) || agentId
   const name = text(row.name)
+  const nickname = text(row.nickname)
   const role = asRecord(row.role)
   const roleName = typeof row.role === 'string' ? row.role : text(role?.name)
   const roleDescription = text(role?.description) || text(row.description)
   const instructions = stringList(role?.instructions)
-  const rawTitle = name && name !== id ? name : roleName || name || id
+  const rawTitle = nickname || (name && name !== id ? name : roleName || name || id)
   const devId = text(row.device_id)
   const resolvedDeviceName =
     text(row.device_name) || (devId ? deviceNameById?.get(devId) ?? '' : '')
@@ -1103,9 +1187,13 @@ function parseDocument(
     if (!summary) return []
     return [{ summary, at: text(entry?.created_at) || text(entry?.updated_at) }]
   })
+  const resolvedRoleLine =
+    nickname && name && name !== nickname
+      ? roleName || name
+      : roleLine(roleName, rawTitle, status)
   return {
     title,
-    roleLine: roleLine(roleName, rawTitle, status),
+    roleLine: resolvedRoleLine,
     status,
     facts: factsOf(row, id, roleName, roleDescription, instructions, resolvedDeviceName),
     windows,
@@ -1195,6 +1283,8 @@ function factsOf(
     : rawDeviceId || '本机'
   const rows: Fact[] = [
     { label: '编号', value: id },
+    { label: '昵称', value: text(row.nickname) },
+    { label: '原名', value: text(row.name) },
     { label: '角色', value: roleName },
     { label: '模型', value: text(row.model) },
     { label: '思考', value: effortLabel(text(row.reasoning_effort)) },
@@ -1341,24 +1431,20 @@ function EmpowerAxisEditor({
   preset,
   persona,
   workflow,
-  skillPacks,
   trigger,
   onPreset,
   onPersona,
   onWorkflow,
-  onToggleSkillPack,
   onTrigger,
 }: {
   catalog: EmpowermentCatalog
   preset: string
   persona: string
   workflow: string
-  skillPacks: string[]
   trigger: string
   onPreset: (id: string) => void
   onPersona: (id: string) => void
   onWorkflow: (id: string) => void
-  onToggleSkillPack: (id: string) => void
   onTrigger: (id: string) => void
 }) {
   const [advancedOpen, setAdvancedOpen] = useState(false)
@@ -1436,30 +1522,6 @@ function EmpowerAxisEditor({
               </label>
             </div>
 
-            <div>
-              <div className="mb-1.5 text-xs font-medium text-foreground">能力组合（可多选）</div>
-              <div className="flex flex-wrap gap-1.5">
-                {catalog.axes.skill_packs.map((item) => {
-                  const checked = skillPacks.includes(item.id)
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => onToggleSkillPack(item.id)}
-                      title={item.summary}
-                      className={`rounded-md border px-2.5 py-1 text-xs transition-colors ${
-                        checked
-                          ? 'border-foreground bg-foreground text-background'
-                          : 'border-border bg-background text-muted-foreground hover:text-foreground'
-                      }`}
-                    >
-                      {item.label}
-                    </button>
-                  )
-                })}
-              </div>
-            </div>
-
             <label className="block space-y-1">
               <span className="text-xs font-medium text-foreground">唤醒方式</span>
               <select
@@ -1513,7 +1575,6 @@ function CreateOwnerModal({
   const [preset, setPreset] = useState('engineering-lead')
   const [persona, setPersona] = useState('pragmatic-owner')
   const [workflow, setWorkflow] = useState('lead-engineering')
-  const [skillPacks, setSkillPacks] = useState<string[]>(['engineering-fullstack'])
   const [plugins, setPlugins] = useState<string[]>([])
   const [trigger, setTrigger] = useState('event-only')
   const [error, setError] = useState('')
@@ -1537,18 +1598,8 @@ function CreateOwnerModal({
     if (!found) return
     setPersona(found.persona)
     setWorkflow(found.workflow)
-    setSkillPacks([...found.skill_packs])
+    setPlugins([...found.plugins])
     setTrigger(found.trigger)
-  }
-
-  function toggleSkillPack(packId: string) {
-    setSkillPacks((prev) =>
-      prev.includes(packId)
-        ? prev.length > 1
-          ? prev.filter((item) => item !== packId)
-          : prev
-        : [...prev, packId],
-    )
   }
 
   function togglePlugin(pluginId: string) {
@@ -1589,7 +1640,6 @@ function CreateOwnerModal({
           preset,
           persona,
           workflow,
-          skill_packs: skillPacks,
           plugins,
           trigger,
         },
@@ -1713,12 +1763,10 @@ function CreateOwnerModal({
               preset={preset}
               persona={persona}
               workflow={workflow}
-              skillPacks={skillPacks}
               trigger={trigger}
               onPreset={applyPreset}
               onPersona={setPersona}
               onWorkflow={setWorkflow}
-              onToggleSkillPack={toggleSkillPack}
               onTrigger={setTrigger}
             />
           )}
@@ -1768,10 +1816,26 @@ function EmpowerPanel({ agentId, listed }: { agentId: string; listed: Agent | nu
     queryFn: listClients,
     staleTime: 15_000,
   })
+  const showTriadControls = agentId !== 'intelligence-hub' && !isGovernanceAgentId(agentId)
+  const triadOverviewQuery = useQuery({
+    queryKey: ['triad', agentId],
+    queryFn: () => getTriadOverview(agentId),
+    enabled: showTriadControls,
+    staleTime: 10_000,
+  })
+  const triadToggleMutation = useMutation({
+    mutationFn: (enabled: boolean) => updateTriadConfig(agentId, { review_enabled: enabled }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['triad', agentId] })
+      void queryClient.invalidateQueries({ queryKey: ['triad-global'] })
+      void queryClient.invalidateQueries({ queryKey: ['agents'] })
+    },
+  })
   const peerDevices = useMemo(
     () => (clientsQuery.data ?? []).filter((item) => isRemotePeerClient(item)),
     [clientsQuery.data],
   )
+  const [nickname, setNickname] = useState('')
   const [project, setProject] = useState('')
   const [newProjectId, setNewProjectId] = useState('')
   const [deviceId, setDeviceId] = useState('')
@@ -1779,7 +1843,6 @@ function EmpowerPanel({ agentId, listed }: { agentId: string; listed: Agent | nu
   const [preset, setPreset] = useState('')
   const [persona, setPersona] = useState('pragmatic-owner')
   const [workflow, setWorkflow] = useState('lead-engineering')
-  const [skillPacks, setSkillPacks] = useState<string[]>(['engineering-fullstack'])
   const [plugins, setPlugins] = useState<string[]>([])
   const [trigger, setTrigger] = useState('event-only')
   const [notice, setNotice] = useState('')
@@ -1787,6 +1850,7 @@ function EmpowerPanel({ agentId, listed }: { agentId: string; listed: Agent | nu
 
   useEffect(() => {
     if (!listed) return
+    setNickname(listed.nickname || '')
     setProject(listed.ownedProjects[0] ?? '')
     setNewProjectId('')
     setDeviceId(listed.deviceId || '')
@@ -1796,9 +1860,6 @@ function EmpowerPanel({ agentId, listed }: { agentId: string; listed: Agent | nu
       setPreset(listed.empowerment.preset || '')
       setPersona(listed.empowerment.persona || 'pragmatic-owner')
       setWorkflow(listed.empowerment.workflow || 'lead-engineering')
-      setSkillPacks(
-        listed.empowerment.skillPacks.length > 0 ? listed.empowerment.skillPacks : ['engineering-fullstack'],
-      )
       setTrigger(listed.empowerment.trigger || 'event-only')
     }
   }, [listed])
@@ -1809,18 +1870,8 @@ function EmpowerPanel({ agentId, listed }: { agentId: string; listed: Agent | nu
     if (!found) return
     setPersona(found.persona)
     setWorkflow(found.workflow)
-    setSkillPacks([...found.skill_packs])
+    setPlugins([...found.plugins])
     setTrigger(found.trigger)
-  }
-
-  function toggleSkillPack(packId: string) {
-    setSkillPacks((prev) =>
-      prev.includes(packId)
-        ? prev.length > 1
-          ? prev.filter((item) => item !== packId)
-          : prev
-        : [...prev, packId],
-    )
   }
 
   function togglePlugin(pluginId: string) {
@@ -1840,13 +1891,13 @@ function EmpowerPanel({ agentId, listed }: { agentId: string; listed: Agent | nu
             : ''
           : project
       return saveAgentEmpowerment(agentId, {
+        nickname: nickname.trim(),
         owned_projects: targetProject ? [targetProject] : [],
         device_id: agentId === 'intelligence-hub' ? '' : deviceId,
         workspace: workspace.trim(),
         preset,
         persona,
         workflow,
-        skill_packs: skillPacks,
         plugins,
         trigger,
       })
@@ -1858,6 +1909,7 @@ function EmpowerPanel({ agentId, listed }: { agentId: string; listed: Agent | nu
       void queryClient.invalidateQueries({ queryKey: ['active-projects'] })
       void queryClient.invalidateQueries({ queryKey: ['agent-document', agentId] })
       void queryClient.invalidateQueries({ queryKey: ['agent-definition', agentId] })
+      void queryClient.invalidateQueries({ queryKey: ['triad-global'] })
     },
     onError: (err) => {
       setNotice('')
@@ -1869,6 +1921,34 @@ function EmpowerPanel({ agentId, listed }: { agentId: string; listed: Agent | nu
     <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 md:px-6 md:py-5">
       <div className="mx-auto w-full max-w-5xl">
         <div className="space-y-4 rounded-xl border border-border bg-card p-5">
+          <div className="space-y-1">
+            <label className="block space-y-1">
+              <span className="text-xs font-medium text-foreground">
+                全局昵称 <span className="font-normal text-muted-foreground">（可选，留空恢复原名）</span>
+              </span>
+              <div className="flex items-center gap-1.5">
+                <input
+                  value={nickname}
+                  maxLength={32}
+                  onChange={(event) => setNickname(event.target.value)}
+                  placeholder={`留空则显示原名「${listed?.name || agentId}」`}
+                  className="h-8 min-w-0 flex-1 rounded-md border border-border bg-background px-2.5 text-xs text-foreground outline-none focus:border-border-accent"
+                />
+                {nickname.trim() && (
+                  <button
+                    type="button"
+                    onClick={() => setNickname('')}
+                    title="清空昵称以恢复原名"
+                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border border-border px-2 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                  >
+                    <X size={12} />
+                    <span>恢复原名</span>
+                  </button>
+                )}
+              </div>
+            </label>
+          </div>
+
           <div className="flex flex-wrap items-end gap-2">
             {agentId !== 'intelligence-hub' &&
               (peerDevices.length > 0 || Boolean(deviceId)) && (
@@ -1972,6 +2052,42 @@ function EmpowerPanel({ agentId, listed }: { agentId: string; listed: Agent | nu
             onToggle={togglePlugin}
           />
 
+          {showTriadControls && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/80 bg-muted/25 px-3.5 py-2.5 text-xs">
+              <label className="flex items-center gap-2.5">
+                <input
+                  type="checkbox"
+                  checked={triadOverviewQuery.data?.enabled ?? listed?.empowerment !== null}
+                  disabled={triadToggleMutation.isPending || triadOverviewQuery.isLoading}
+                  onChange={(e) => triadToggleMutation.mutate(e.target.checked)}
+                  className="size-4 accent-foreground"
+                />
+                <span>
+                  <span className="font-medium text-foreground">自动复盘状态机</span>
+                  <span className="ml-1.5 text-[11px] text-muted-foreground">
+                    开启后由智能体内置状态机按提案 → 把关 → 实作 → 终审自动复盘优化
+                  </span>
+                </span>
+              </label>
+              <Link
+                to="/"
+                search={{ agent: agentId, window: '' }}
+                onClick={() => {
+                  try {
+                    localStorage.setItem('astmora-workbench-tab', 'evolution')
+                    localStorage.setItem('astmora-run-process', '1')
+                  } catch {
+                    // ignore storage errors
+                  }
+                }}
+                className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2.5 py-1 text-[11.5px] font-medium text-foreground transition-colors hover:bg-muted"
+              >
+                <GitBranch size={12} className="text-brand-bright" />
+                <span>打开复盘状态机 →</span>
+              </Link>
+            </div>
+          )}
+
           {catalogQuery.isLoading && <p className="text-xs text-muted-foreground">正在加载模板…</p>}
           {catalogQuery.isError && (
             <p className="text-xs text-destructive">角色模板加载失败，请刷新页面重试</p>
@@ -1982,12 +2098,10 @@ function EmpowerPanel({ agentId, listed }: { agentId: string; listed: Agent | nu
               preset={preset}
               persona={persona}
               workflow={workflow}
-              skillPacks={skillPacks}
               trigger={trigger}
               onPreset={applyPreset}
               onPersona={setPersona}
               onWorkflow={setWorkflow}
-              onToggleSkillPack={toggleSkillPack}
               onTrigger={setTrigger}
             />
           )}
@@ -1998,10 +2112,9 @@ function EmpowerPanel({ agentId, listed }: { agentId: string; listed: Agent | nu
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
             <Link
               to="/plugins"
-              search={{ tab: 'sops', agent: agentId }}
               className="text-xs text-muted-foreground underline-offset-4 transition-colors hover:text-foreground hover:underline"
             >
-              前往插件与能力中心配置能力包 →
+              前往插件与能力中心配置能力 →
             </Link>
             <button
               type="button"

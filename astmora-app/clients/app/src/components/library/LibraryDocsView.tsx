@@ -5,7 +5,6 @@ import {
   FileText,
   FolderOpen,
   FolderSync,
-  Hash,
   LayoutGrid,
   List,
   Pin,
@@ -19,6 +18,8 @@ import {
 } from 'lucide-react'
 import { Link } from '@tanstack/react-router'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+
+import { getTagTone } from '@/lib/tag-colors'
 
 import {
   deleteDocument,
@@ -269,14 +270,14 @@ export function LibraryDocsView({
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col bg-background">
       {/* Header Toolbar */}
-      <div className="shrink-0 border-b border-border bg-panel/40 px-6 py-4">
+      <div className="shrink-0 border-b border-border/75 bg-background/95 px-6 py-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <div className="flex items-center gap-2">
-              <h1 className="text-lg font-semibold text-foreground">
+              <h1 className="text-lg font-semibold tracking-tight text-foreground">
                 {activeCollection ? activeCollection.name : '全部文档'}
               </h1>
-              <span className="rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">
+              <span className="rounded-full border border-border/70 bg-muted/70 px-2.5 py-0.5 text-[11px] font-medium tabular-nums text-muted-foreground">
                 {searchMode === 'semantic' && query.trim()
                   ? `${semanticHits.length} 条命中`
                   : `${docs.length} 篇`}
@@ -294,7 +295,7 @@ export function LibraryDocsView({
                   type="button"
                   disabled={syncingSessions}
                   onClick={() => void handleSyncAgentSessions()}
-                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-background px-3 text-xs text-foreground transition hover:bg-muted disabled:opacity-50"
+                  className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-border/80 bg-background px-3 text-xs text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.025)] transition hover:bg-muted/70 disabled:opacity-50 dark:shadow-none"
                 >
                   <Bot className={`size-3.5 text-[var(--brand-bright)] ${syncingSessions ? 'animate-pulse' : ''}`} />
                   <span>{syncingSessions ? '同步会话中...' : '同步智能体会话'}</span>
@@ -303,7 +304,7 @@ export function LibraryDocsView({
                   <Link
                     to="/files"
                     search={{ path: '_ai/sessions', client: '' }}
-                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-background px-3 text-xs text-foreground transition hover:bg-muted"
+                    className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-border/80 bg-background px-3 text-xs text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.025)] transition hover:bg-muted/70 dark:shadow-none"
                   >
                     <FolderOpen className="size-3.5 text-muted-foreground" />
                     <span>打开 .md 目录</span>
@@ -327,7 +328,7 @@ export function LibraryDocsView({
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-background px-3 text-xs text-foreground transition hover:bg-muted"
+              className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-border/80 bg-background px-3 text-xs text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.025)] transition hover:bg-muted/70 dark:shadow-none"
             >
               <Upload className="size-3.5 text-muted-foreground" />
               <span>导入文档</span>
@@ -335,7 +336,7 @@ export function LibraryDocsView({
             <button
               type="button"
               onClick={() => setShowSyncModal(true)}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-background px-3 text-xs text-foreground transition hover:bg-muted"
+              className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-border/80 bg-background px-3 text-xs text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.025)] transition hover:bg-muted/70 dark:shadow-none"
             >
               <FolderSync className="size-3.5 text-muted-foreground" />
               <span>同步目录</span>
@@ -349,7 +350,7 @@ export function LibraryDocsView({
                   template: 'blank',
                 })
               }
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--brand)] px-3 text-xs font-medium text-white transition hover:opacity-90"
+              className="inline-flex h-8 items-center gap-1.5 rounded-xl bg-[var(--brand)] px-3.5 text-xs font-medium text-white shadow-xs transition hover:opacity-90"
             >
               <FilePlus2 className="size-3.5" />
               <span>新建文档</span>
@@ -357,9 +358,9 @@ export function LibraryDocsView({
           </div>
         </div>
 
-        {/* Eagle / Craft Faceted Filter Bar */}
+        {/* Faceted Filter Bar */}
         <div className="mt-3.5 flex flex-wrap items-center gap-2">
-          <div className="flex h-8 items-center rounded-lg border border-border bg-background px-2.5 text-xs">
+          <div className="flex h-8.5 items-center rounded-xl border border-border/80 bg-card/70 px-2.5 text-xs shadow-[0_1px_2px_rgba(0,0,0,0.025)] transition focus-within:border-[var(--list-selected-border)] focus-within:bg-background dark:shadow-none">
             <Search className="mr-1.5 size-3.5 text-muted-foreground" />
             <input
               value={query}
@@ -376,13 +377,13 @@ export function LibraryDocsView({
                 <X className="size-3.5" />
               </button>
             )}
-            <div className="ml-1 flex rounded-md bg-panel p-0.5 text-[11px]">
+            <div className="ml-1 flex rounded-full bg-muted/75 p-0.5 text-[11px]">
               <button
                 type="button"
                 onClick={() => setSearchMode('keyword')}
-                className={`rounded px-1.5 py-0.5 transition ${
+                className={`rounded-full px-2 py-0.5 transition ${
                   searchMode === 'keyword'
-                    ? 'bg-background font-medium text-foreground shadow-2xs'
+                    ? 'bg-background font-medium text-foreground shadow-2xs ring-1 ring-border/60'
                     : 'text-muted-foreground hover:text-foreground'
                 }`}
               >
@@ -391,9 +392,9 @@ export function LibraryDocsView({
               <button
                 type="button"
                 onClick={() => setSearchMode('semantic')}
-                className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 transition ${
+                className={`inline-flex items-center gap-0.5 rounded-full px-2 py-0.5 transition ${
                   searchMode === 'semantic'
-                    ? 'bg-[var(--brand)]/15 font-medium text-[var(--brand-bright)]'
+                    ? 'bg-[var(--list-selected)] font-medium text-[var(--brand-bright)] ring-1 ring-[var(--list-selected-border)]'
                     : 'text-muted-foreground hover:text-foreground'
                 }`}
               >
@@ -408,7 +409,7 @@ export function LibraryDocsView({
               <select
                 value={authority}
                 onChange={(e) => setAuthority(e.target.value as typeof authority)}
-                className="h-8 rounded-lg border border-border bg-background px-2.5 text-xs text-foreground outline-none"
+                className="h-8.5 rounded-xl border border-border/80 bg-background px-2.5 text-xs text-foreground outline-none transition hover:border-border-accent"
               >
                 <option value="all">全部来源</option>
                 <option value="imported">导入文档</option>
@@ -418,7 +419,7 @@ export function LibraryDocsView({
               <select
                 value={statusFilter}
                 onChange={(e) => setStatusFilter(e.target.value as typeof statusFilter)}
-                className="h-8 rounded-lg border border-border bg-background px-2.5 text-xs text-foreground outline-none"
+                className="h-8.5 rounded-xl border border-border/80 bg-background px-2.5 text-xs text-foreground outline-none transition hover:border-border-accent"
               >
                 <option value="all">全部状态</option>
                 <option value="active">已确认</option>
@@ -428,10 +429,10 @@ export function LibraryDocsView({
               <button
                 type="button"
                 onClick={() => setStarredOnly((v) => !v)}
-                className={`inline-flex h-8 items-center gap-1 rounded-lg border px-2.5 text-xs transition ${
+                className={`inline-flex h-8.5 items-center gap-1.5 rounded-xl border px-3 text-xs transition ${
                   starredOnly
-                    ? 'border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-400'
-                    : 'border-border bg-background text-muted-foreground hover:text-foreground'
+                    ? 'border-amber-500/35 bg-amber-500/10 font-medium text-amber-600 dark:text-amber-400'
+                    : 'border-border/80 bg-background text-muted-foreground hover:border-border-accent hover:text-foreground'
                 }`}
               >
                 <Star className={`size-3.5 ${starredOnly ? 'fill-amber-400 text-amber-400' : ''}`} />
@@ -441,7 +442,7 @@ export function LibraryDocsView({
               <select
                 value={sort}
                 onChange={(e) => setSort(e.target.value as typeof sort)}
-                className="h-8 rounded-lg border border-border bg-background px-2.5 text-xs text-foreground outline-none"
+                className="h-8.5 rounded-xl border border-border/80 bg-background px-2.5 text-xs text-foreground outline-none transition hover:border-border-accent"
               >
                 <option value="updated">最近更新</option>
                 <option value="created">创建时间</option>
@@ -450,13 +451,15 @@ export function LibraryDocsView({
             </>
           )}
 
-          <div className="ml-auto inline-flex rounded-lg border border-border bg-background p-0.5">
+          <div className="ml-auto inline-flex rounded-full border border-border/80 bg-muted/60 p-0.5">
             <button
               type="button"
               title="卡片视图"
               onClick={() => setLayout('grid')}
-              className={`rounded-md p-1.5 transition ${
-                layout === 'grid' ? 'bg-muted text-foreground' : 'text-muted-foreground hover:text-foreground'
+              className={`rounded-full p-1.5 transition ${
+                layout === 'grid'
+                  ? 'bg-background text-foreground shadow-2xs ring-1 ring-border/60'
+                  : 'text-muted-foreground hover:text-foreground'
               }`}
             >
               <LayoutGrid className="size-3.5" />
@@ -465,8 +468,10 @@ export function LibraryDocsView({
               type="button"
               title="列表视图"
               onClick={() => setLayout('list')}
-              className={`rounded-md p-1.5 transition ${
-                layout === 'list' ? 'bg-muted text-foreground' : 'text-muted-foreground hover:text-foreground'
+              className={`rounded-full p-1.5 transition ${
+                layout === 'list'
+                  ? 'bg-background text-foreground shadow-2xs ring-1 ring-border/60'
+                  : 'text-muted-foreground hover:text-foreground'
               }`}
             >
               <List className="size-3.5" />
@@ -479,11 +484,11 @@ export function LibraryDocsView({
           <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-xs">
             <span className="text-[11px] text-muted-foreground">标签过滤:</span>
             {selectedTags.length > 1 && (
-              <div className="mr-1 inline-flex rounded-md border border-border bg-background p-0.5 text-[10.5px]">
+              <div className="mr-1 inline-flex rounded-full border border-border bg-muted/60 p-0.5 text-[10.5px]">
                 <button
                   type="button"
                   onClick={() => setTagMode('and')}
-                  className={`rounded px-1.5 py-0.5 ${
+                  className={`rounded-full px-2 py-0.5 ${
                     tagMode === 'and' ? 'bg-primary text-primary-foreground' : 'text-muted-foreground'
                   }`}
                 >
@@ -492,7 +497,7 @@ export function LibraryDocsView({
                 <button
                   type="button"
                   onClick={() => setTagMode('or')}
-                  className={`rounded px-1.5 py-0.5 ${
+                  className={`rounded-full px-2 py-0.5 ${
                     tagMode === 'or' ? 'bg-primary text-primary-foreground' : 'text-muted-foreground'
                   }`}
                 >
@@ -502,20 +507,21 @@ export function LibraryDocsView({
             )}
             {docTagPool.slice(0, 20).map((t) => {
               const active = selectedTags.some((s) => s.toLowerCase() === t.tag.toLowerCase())
+              const tone = getTagTone(t.tag)
               return (
                 <button
                   key={t.tag}
                   type="button"
                   onClick={() => toggleTag(t.tag)}
-                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] transition ${
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] transition ${
                     active
-                      ? 'border-[var(--brand)] bg-[var(--brand)]/15 font-medium text-[var(--brand-bright)]'
-                      : 'border-border bg-background text-muted-foreground hover:text-foreground'
+                      ? `${tone.pill} font-medium shadow-2xs`
+                      : 'border-border/80 bg-background text-muted-foreground hover:border-border-accent hover:text-foreground'
                   }`}
                 >
-                  <Hash className="size-2.5" />
+                  <span className={`size-1.5 shrink-0 rounded-full ${tone.dot}`} />
                   <span>{t.tag}</span>
-                  <span className="opacity-65">{t.doc_count}</span>
+                  <span className="tabular-nums opacity-65">{t.doc_count}</span>
                 </button>
               )
             })}
@@ -593,22 +599,23 @@ export function LibraryDocsView({
                 onClick={() =>
                   onNavigate({ kind: 'doc', docId: doc.id, collectionId: doc.collection_id })
                 }
-                className="group flex cursor-pointer flex-col justify-between rounded-xl border border-border bg-card p-4 transition hover:border-foreground/30 hover:shadow-sm"
+                className="group flex cursor-pointer flex-col justify-between rounded-2xl border border-border/80 bg-card p-4 shadow-[0_1px_2px_rgba(0,0,0,0.03)] transition-all duration-150 hover:-translate-y-[1px] hover:border-[var(--list-selected-border)] hover:shadow-[0_8px_22px_-12px_rgba(0,0,0,0.12)] dark:shadow-none dark:hover:shadow-[0_10px_26px_-12px_rgba(0,0,0,0.48)]"
               >
                 <div>
+                  {/* Tier 1: Title + Quick Hover Actions */}
                   <div className="flex items-start justify-between gap-2">
                     <div className="flex min-w-0 items-center gap-1.5">
                       {doc.pinned && <Pin className="size-3.5 shrink-0 text-[var(--brand-bright)]" />}
-                      <h3 className="truncate text-[14px] font-semibold text-foreground">
+                      <h3 className="truncate text-[14.5px] font-semibold tracking-tight text-foreground">
                         {doc.title}
                       </h3>
                     </div>
-                    <div className="flex shrink-0 items-center gap-0.5 opacity-80 group-hover:opacity-100">
+                    <div className="flex shrink-0 items-center gap-0.5 opacity-75 transition-opacity group-hover:opacity-100">
                       <button
                         type="button"
                         title={doc.starred ? '取消收藏' : '收藏'}
                         onClick={(e) => void handleToggleStar(doc, e)}
-                        className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
+                        className="rounded-md p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
                       >
                         <Star
                           className={`size-3.5 ${
@@ -620,7 +627,7 @@ export function LibraryDocsView({
                         type="button"
                         title={doc.pinned ? '取消置顶' : '置顶'}
                         onClick={(e) => void handleTogglePin(doc, e)}
-                        className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
+                        className="rounded-md p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
                       >
                         {doc.pinned ? <PinOff className="size-3.5" /> : <Pin className="size-3.5" />}
                       </button>
@@ -628,42 +635,20 @@ export function LibraryDocsView({
                         type="button"
                         title="删除文档"
                         onClick={(e) => void handleDelete(doc, e)}
-                        className="hidden rounded p-1 text-muted-foreground hover:bg-muted hover:text-destructive group-hover:inline-flex"
+                        className="hidden rounded-md p-1 text-muted-foreground hover:bg-muted hover:text-destructive group-hover:inline-flex"
                       >
                         <Trash2 className="size-3.5" />
                       </button>
                     </div>
                   </div>
 
-                  <p className="mt-1.5 line-clamp-2 text-xs leading-relaxed text-muted-foreground">
-                    {doc.l0_abstract || doc.source_path || 'Markdown 文档'}
-                  </p>
-                </div>
-
-                <div className="mt-3 pt-2 border-t border-border/50">
-                  {doc.tags.length > 0 && (
-                    <div className="mb-2 flex flex-wrap gap-1">
-                      {doc.tags.map((tag) => (
-                        <button
-                          key={tag}
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            toggleTag(tag)
-                          }}
-                          className="rounded-full bg-panel px-2 py-0.5 text-[10.5px] text-muted-foreground ring-1 ring-border/70 hover:text-foreground"
-                        >
-                          #{tag}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                  <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-                    <div className="flex items-center gap-1.5">
-                      <span>{collectionNameMap.get(doc.collection_id) ?? doc.collection_id}</span>
-                      <span>· v{doc.version}</span>
+                  {/* Tier 2: Soft Colored-Dot Tags & Status */}
+                  {(doc.tags.length > 0 ||
+                    doc.authority === 'distilled' ||
+                    doc.status === 'needs_review') && (
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
                       {doc.authority === 'distilled' && (
-                        <span className="rounded bg-[var(--brand)]/15 px-1.5 py-0.2 text-[10px] text-[var(--brand-bright)]">
+                        <span className="inline-flex items-center rounded-full border border-[var(--brand)]/25 bg-[var(--brand)]/10 px-2 py-0.5 text-[10px] font-medium text-[var(--brand-bright)]">
                           沉淀
                         </span>
                       )}
@@ -671,47 +656,84 @@ export function LibraryDocsView({
                         <button
                           type="button"
                           onClick={(e) => void handleMarkReviewed(doc, e)}
-                          className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-600 hover:bg-amber-500/25 dark:text-amber-400"
+                          className="inline-flex items-center gap-0.5 rounded-full border border-amber-500/30 bg-amber-500/12 px-2 py-0.5 text-[10px] font-medium text-amber-600 hover:bg-amber-500/20 dark:text-amber-400"
                         >
                           <CheckCircle2 className="size-2.5" />
                           <span>待复核</span>
                         </button>
                       )}
+                      {doc.tags.map((tag) => {
+                        const tone = getTagTone(tag)
+                        return (
+                          <button
+                            key={tag}
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              toggleTag(tag)
+                            }}
+                            className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10.5px] transition hover:opacity-90 ${tone.pill}`}
+                          >
+                            <span className={`size-1.5 shrink-0 rounded-full ${tone.dot}`} />
+                            <span>{tag}</span>
+                          </button>
+                        )
+                      })}
                     </div>
-                    <span>{formatDate(doc.updated_at)}</span>
+                  )}
+
+                  {/* Tier 3: Calm 2-Line Snippet */}
+                  <p className="mt-2.5 line-clamp-2 text-[12.5px] leading-[1.6] text-muted-foreground">
+                    {doc.l0_abstract || doc.source_path || 'Markdown 文档'}
+                  </p>
+                </div>
+
+                <div className="mt-3.5 flex items-center justify-between border-t border-border/55 pt-2.5 text-[11px] text-muted-foreground">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span className="truncate font-medium text-foreground/75">
+                      {collectionNameMap.get(doc.collection_id) ?? doc.collection_id}
+                    </span>
+                    <span className="text-extra-muted">· v{doc.version}</span>
                   </div>
+                  <span className="shrink-0 tabular-nums text-extra-muted">
+                    {formatDate(doc.updated_at)}
+                  </span>
                 </div>
               </div>
             ))}
           </div>
         ) : (
-          <div className="divide-y divide-border rounded-xl border border-border bg-card">
+          <div className="divide-y divide-border/70 overflow-hidden rounded-2xl border border-border/80 bg-card shadow-[0_1px_2px_rgba(0,0,0,0.025)] dark:shadow-none">
             {docs.map((doc) => (
               <div
                 key={doc.id}
                 onClick={() =>
                   onNavigate({ kind: 'doc', docId: doc.id, collectionId: doc.collection_id })
                 }
-                className="group flex cursor-pointer items-center justify-between gap-3 px-4 py-3 transition hover:bg-muted/40"
+                className="group flex cursor-pointer items-center justify-between gap-3 px-4 py-3.5 transition hover:bg-[var(--list-selected)]/60"
               >
                 <div className="flex min-w-0 flex-1 items-center gap-2.5">
                   <FileText className="size-4 shrink-0 text-muted-foreground" />
                   <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       {doc.pinned && <Pin className="size-3 shrink-0 text-[var(--brand-bright)]" />}
-                      <span className="truncate text-[13.5px] font-medium text-foreground">
+                      <span className="truncate text-[13.5px] font-semibold tracking-tight text-foreground">
                         {doc.title}
                       </span>
-                      {doc.tags.map((t) => (
-                        <span
-                          key={t}
-                          className="hidden rounded-full bg-panel px-2 py-0.5 text-[10.5px] text-muted-foreground sm:inline"
-                        >
-                          #{t}
-                        </span>
-                      ))}
+                      {doc.tags.map((t) => {
+                        const tone = getTagTone(t)
+                        return (
+                          <span
+                            key={t}
+                            className={`hidden items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] sm:inline-flex ${tone.pill}`}
+                          >
+                            <span className={`size-1.5 shrink-0 rounded-full ${tone.dot}`} />
+                            <span>{t}</span>
+                          </span>
+                        )
+                      })}
                     </div>
-                    <p className="truncate text-xs text-muted-foreground">
+                    <p className="mt-0.5 truncate text-xs text-muted-foreground">
                       {doc.l0_abstract || doc.source_path}
                     </p>
                   </div>
@@ -721,11 +743,11 @@ export function LibraryDocsView({
                   <span className="hidden md:inline">
                     {collectionNameMap.get(doc.collection_id) ?? doc.collection_id}
                   </span>
-                  <span>{formatDate(doc.updated_at)}</span>
+                  <span className="tabular-nums text-extra-muted">{formatDate(doc.updated_at)}</span>
                   <button
                     type="button"
                     onClick={(e) => void handleToggleStar(doc, e)}
-                    className="rounded p-1 hover:bg-muted"
+                    className="rounded-md p-1 hover:bg-muted"
                   >
                     <Star
                       className={`size-3.5 ${
@@ -736,7 +758,7 @@ export function LibraryDocsView({
                   <button
                     type="button"
                     onClick={(e) => void handleDelete(doc, e)}
-                    className="hidden rounded p-1 hover:bg-muted hover:text-destructive group-hover:inline-flex"
+                    className="hidden rounded-md p-1 hover:bg-muted hover:text-destructive group-hover:inline-flex"
                   >
                     <Trash2 className="size-3.5" />
                   </button>

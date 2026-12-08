@@ -1,14 +1,17 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { useNavigate, useSearch } from '@tanstack/react-router'
+import { useNavigate } from '@tanstack/react-router'
+import { useTabRouteSearch } from '@/lib/tab-route-context'
 import {
   AlarmClock,
   AlertTriangle,
+  Archive,
   ArrowDown,
   ArrowLeft,
   ArrowRight,
   ArrowUp,
   Bell,
   BellOff,
+  Bot,
   Brain,
   Check,
   ChevronDown,
@@ -23,13 +26,16 @@ import {
   GitBranch,
   Globe,
   Laptop,
+  Layers,
   ListTree,
   Loader2,
   Lock,
+  MessageSquare,
   PanelLeft,
   PanelLeftClose,
   PanelRight,
   Paperclip,
+  Pencil,
   Pin,
   Plus,
   RefreshCw,
@@ -44,6 +50,7 @@ import {
   Trash2,
   UserPlus,
   Users,
+  Workflow,
   Wrench,
   X,
   Zap,
@@ -57,7 +64,6 @@ import { GROUP_MENTIONS_EVENT, getMentionedGroupIds } from '@/components/group-n
 import {
   getTriadOverview,
   isTriadSessionId,
-  TriadHeaderStrip,
   triadSessionLabel,
   TriadWindowHeaderBar,
 } from '@/components/triad-panel'
@@ -79,6 +85,7 @@ import { ChatMarkdownBody, type ChatFileLinkHandler } from '@/components/chat-ma
 import { copyTextToClipboard, SubtleFileIcon } from '@/components/markdown-code'
 import { groupModelsByPrefix } from '@/lib/model-groups'
 import { randomUuid } from '@/lib/random-id'
+import { OPEN_WORKBENCH_VIRTUAL_SCREEN_EVENT } from '@/lib/virtual-screen-store'
 import { ThemeProvider as BlocksThemeProvider, theme as blocksTheme } from 'reablocks'
 import {
   createContext,
@@ -92,7 +99,6 @@ import {
   useMemo,
   useRef,
   useState,
-  type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
@@ -124,6 +130,26 @@ import {
   type TokenUsage,
 } from '@/lib/runtime-stream'
 import {
+  clampRosterWidth,
+  defaultRosterWidth,
+  maxRosterWidth,
+  readRosterWidth,
+  ROSTER_MAX,
+  ROSTER_MIN,
+  writeRosterWidth,
+} from '@/lib/roster-width'
+import {
+  classifySystemInjectedMessage,
+  formatCompactSessionLabel,
+  isGroupChatWindow,
+  isHubMindWindow,
+  isMainSessionWindow,
+  isSystemCreatedWindow,
+  partitionSessionWindows,
+} from '@/lib/chat-chrome'
+import { classifyChatError, resolveLlmReadiness } from '@/lib/llm-readiness'
+import { LlmSetupBanner } from '@/components/llm-setup-banner'
+import {
   attachmentLimitMessage,
   closeWindow,
   composeAttachmentMessage,
@@ -132,11 +158,16 @@ import {
   getSecurityPolicy,
   getSessionContext,
   imageExtensionForMime,
+  isGovernanceAgentId,
   listAgents,
   listChoices,
   listCredentialRequests,
   listDeviceAcpAgents,
   listGroups,
+  effectiveGroupKind,
+  type GroupKind,
+  type GroupView,
+  listLlmProviders,
   listPendingApprovals,
   listServiceNotices,
   listWorktrees,
@@ -176,10 +207,17 @@ import {
   type WorkClient,
 } from '../client'
 import {
+  formatCompletedToolSummary,
+  formatLiveToolHeadline,
+  formatLiveToolPreview,
+  isSearchToolName,
+  summarizeStepsActivity,
+} from '../lib/live-activity'
+import {
   findStep,
   foldLive,
   foldLiveAnswer,
-  foldResumed,
+  foldResumedBatch,
   isResumedAnswerLanded,
   isThinkingTitle,
   joinReceipt,
@@ -489,8 +527,9 @@ export function Messages() {
     window: windowId,
     file: requestedFile,
     line: requestedLine,
-  } = useSearch({ from: '/' })
-  const agentId = requestedId === 'governance' ? '' : requestedId
+  } = useTabRouteSearch('/')
+  const agentId =
+    requestedId === 'governance' || isGovernanceAgentId(requestedId) ? '' : requestedId
   const isServiceNotices = agentId === SERVICE_NOTICES_ID
   const groupChatId = parseGroupChatId(agentId)
   const isGroupChat = Boolean(groupChatId)
@@ -506,23 +545,64 @@ export function Messages() {
   const [liveTurns, setLiveTurns] = useState<Record<string, WindowTurn>>({})
   const [resumed, setResumed] = useState<Record<string, ResumedRun>>({})
   const [liveBgMeta, setLiveBgMeta] = useState<
-    Record<string, { action: string; round: number; startedAt: number; toolName?: string }>
+    Record<
+      string,
+      {
+        action: string
+        round: number
+        startedAt: number
+        toolName?: string
+        searchCount: number
+        toolCount: number
+        toolPreview?: string
+        overrideAction?: string
+      }
+    >
   >({})
-  const [rosterFilter, setRosterFilter] = useState<'all' | 'active'>('all')
+  const [rosterFilter, setRosterFilter] = useState<'all' | 'active' | 'agents' | 'groups' | 'system'>('all')
   const [thinkings, setThinkings] = useState<Record<string, Step[]>>({})
   const [liveUsage, setLiveUsage] = useState<Record<string, TokenUsage>>({})
   const [loopWarnings, setLoopWarnings] = useState<Record<string, LoopWarningState>>({})
   const [pendingSteers, setPendingSteers] = useState<Record<string, string[]>>({})
   const [closing, setClosing] = useState('')
   const [switcherOpen, setSwitcherOpen] = useState(false)
+  const [desktopTabsMenu, setDesktopTabsMenu] = useState<'main' | 'group' | 'user' | 'archived' | null>(null)
+  const [desktopTabsQuery, setDesktopTabsQuery] = useState('')
+  const desktopTabsMenuRef = useRef<HTMLDivElement | null>(null)
   const [createOpen, setCreateOpen] = useState(false)
   const [createTitle, setCreateTitle] = useState('')
   const [createWorktree, setCreateWorktree] = useState(false)
   const [creating, setCreating] = useState(false)
   const [agentCreatorOpen, setAgentCreatorOpen] = useState(false)
   const [agentCreatorBlueprint, setAgentCreatorBlueprint] = useState<string | undefined>(undefined)
+  const [nicknameTarget, setNicknameTarget] = useState<Agent | null>(null)
+  const [nicknameDraft, setNicknameDraft] = useState('')
+  const [nicknameSaving, setNicknameSaving] = useState(false)
+  const [nicknameError, setNicknameError] = useState('')
+  const saveQuickNickname = useCallback(async () => {
+    if (!nicknameTarget || nicknameSaving) return
+    setNicknameSaving(true)
+    setNicknameError('')
+    try {
+      await saveAgentEmpowerment(nicknameTarget.id, { nickname: nicknameDraft.trim() })
+      void queryClient.invalidateQueries({ queryKey: ['agents'] })
+      void queryClient.invalidateQueries({ queryKey: ['agent-document', nicknameTarget.id] })
+      void queryClient.invalidateQueries({ queryKey: ['agent-definition', nicknameTarget.id] })
+      void queryClient.invalidateQueries({ queryKey: ['triad-global'] })
+      setNicknameTarget(null)
+    } catch (err) {
+      setNicknameError(err instanceof Error ? err.message : '保存昵称失败')
+    } finally {
+      setNicknameSaving(false)
+    }
+  }, [nicknameTarget, nicknameDraft, nicknameSaving, queryClient])
   const [agentListOpen, setAgentListOpen] = useState(false)
   const [groupCreatorOpen, setGroupCreatorOpen] = useState(false)
+  const [groupCreatorKind, setGroupCreatorKind] = useState<GroupKind>('local_chat')
+  const openGroupCreator = useCallback((kind: GroupKind) => {
+    setGroupCreatorKind(kind)
+    setGroupCreatorOpen(true)
+  }, [])
   const [groupJoinOpen, setGroupJoinOpen] = useState(false)
   const [mentionedGroupIds, setMentionedGroupIds] = useState<Set<string>>(() => getMentionedGroupIds())
   useEffect(() => {
@@ -545,6 +625,125 @@ export function Messages() {
   const isDesktopXl = useIsDesktopXl()
   const isMobile = useIsMobile()
   const [rosterOpen, setRosterOpen] = useState(readRosterOpen)
+  const [rosterWidth, setRosterWidth] = useState(() => readRosterWidth())
+  const rosterWidthRef = useRef(rosterWidth)
+  rosterWidthRef.current = rosterWidth
+  const [resizingRoster, setResizingRoster] = useState(false)
+  const messagesMainRef = useRef<HTMLElement | null>(null)
+  const rosterAsideRef = useRef<HTMLElement | null>(null)
+  const rosterResizeCleanupRef = useRef<(() => void) | null>(null)
+
+  useEffect(() => () => {
+    rosterResizeCleanupRef.current?.()
+  }, [])
+
+  const applyRosterWidth = useCallback((next: number, containerWidth?: number) => {
+    const value = clampRosterWidth(next, containerWidth)
+    rosterWidthRef.current = value
+    setRosterWidth(value)
+    return value
+  }, [])
+
+  const onRosterResizeDown = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      if (event.button !== 0) return
+      event.preventDefault()
+      rosterResizeCleanupRef.current?.()
+
+      const handle = event.currentTarget
+      const pointerId = event.pointerId
+      const startX = event.clientX
+      const initialContainerWidth = messagesMainRef.current?.clientWidth
+      const measuredWidth = rosterAsideRef.current?.getBoundingClientRect().width
+      const startW = clampRosterWidth(
+        measuredWidth && measuredWidth > 0 ? measuredWidth : rosterWidthRef.current,
+        initialContainerWidth,
+      )
+
+      const prevCursor = document.body.style.cursor
+      const prevUserSelect = document.body.style.userSelect
+      document.body.style.cursor = 'col-resize'
+      document.body.style.userSelect = 'none'
+      setResizingRoster(true)
+
+      try {
+        handle.setPointerCapture(pointerId)
+      } catch {
+        // Synthetic pointer events may not support capture.
+      }
+
+      let finished = false
+      const onMove = (ev: PointerEvent) => {
+        if (ev.pointerId !== pointerId) return
+        applyRosterWidth(startW + (ev.clientX - startX), messagesMainRef.current?.clientWidth)
+      }
+      const finish = (persist: boolean) => {
+        if (finished) return
+        finished = true
+        window.removeEventListener('pointermove', onMove)
+        window.removeEventListener('pointerup', onUp)
+        window.removeEventListener('pointercancel', onCancel)
+        handle.removeEventListener('lostpointercapture', onLostCapture)
+        try {
+          if (handle.hasPointerCapture(pointerId)) {
+            handle.releasePointerCapture(pointerId)
+          }
+        } catch {
+          // Ignore pointer capture release errors.
+        }
+        document.body.style.cursor = prevCursor
+        document.body.style.userSelect = prevUserSelect
+        setResizingRoster(false)
+        rosterResizeCleanupRef.current = null
+        if (persist) {
+          writeRosterWidth(rosterWidthRef.current)
+        }
+      }
+      const onUp = (ev: PointerEvent) => {
+        if (ev.pointerId !== pointerId) return
+        finish(true)
+      }
+      const onCancel = (ev: PointerEvent) => {
+        if (ev.pointerId !== pointerId) return
+        finish(true)
+      }
+      const onLostCapture = () => finish(true)
+
+      rosterResizeCleanupRef.current = () => finish(false)
+      window.addEventListener('pointermove', onMove)
+      window.addEventListener('pointerup', onUp)
+      window.addEventListener('pointercancel', onCancel)
+      handle.addEventListener('lostpointercapture', onLostCapture)
+    },
+    [applyRosterWidth],
+  )
+
+  const resetRosterWidth = useCallback(() => {
+    const next = applyRosterWidth(defaultRosterWidth(), messagesMainRef.current?.clientWidth)
+    writeRosterWidth(next)
+  }, [applyRosterWidth])
+
+  const onRosterResizeKey = useCallback(
+    (event: ReactKeyboardEvent<HTMLDivElement>) => {
+      const containerWidth = messagesMainRef.current?.clientWidth
+      const measuredWidth = rosterAsideRef.current?.getBoundingClientRect().width
+      const current = clampRosterWidth(
+        measuredWidth && measuredWidth > 0 ? measuredWidth : rosterWidthRef.current,
+        containerWidth,
+      )
+      const step = event.shiftKey ? 48 : 16
+      let next: number
+      if (event.key === 'ArrowRight') next = current + step
+      else if (event.key === 'ArrowLeft') next = current - step
+      else if (event.key === 'Home') next = ROSTER_MIN
+      else if (event.key === 'End') next = maxRosterWidth(containerWidth)
+      else if (event.key === 'Enter' || event.key === '0') next = defaultRosterWidth()
+      else return
+      event.preventDefault()
+      writeRosterWidth(applyRosterWidth(next, containerWidth))
+    },
+    [applyRosterWidth],
+  )
 
   const selectWorkbenchTab = useCallback((next: RightWorkbenchTab) => {
     writeWorkbenchTab(next, setWorkbenchTab)
@@ -561,6 +760,14 @@ export function Messages() {
     },
     [],
   )
+
+  useEffect(() => {
+    const onOpenVirtualScreen = () => {
+      openWorkbenchTab('screen')
+    }
+    window.addEventListener(OPEN_WORKBENCH_VIRTUAL_SCREEN_EVENT, onOpenVirtualScreen)
+    return () => window.removeEventListener(OPEN_WORKBENCH_VIRTUAL_SCREEN_EVENT, onOpenVirtualScreen)
+  }, [openWorkbenchTab])
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -659,8 +866,25 @@ export function Messages() {
       if (!key) return
       const kind = ev.event
       if (kind === 'usage' && ev.usage) {
+        const activeKey = replayTarget.current
+          ? turnSessionKey(replayTarget.current.agentId, replayTarget.current.session)
+          : ''
+        if (activeKey && key !== activeKey) return
         const usage = ev.usage
-        setLiveUsage((curr) => ({ ...curr, [key]: usage }))
+        setLiveUsage((curr) => {
+          const prev = curr[key]
+          if (
+            prev &&
+            prev.prompt_tokens === usage.prompt_tokens &&
+            prev.completion_tokens === usage.completion_tokens &&
+            prev.total_tokens === usage.total_tokens &&
+            prev.cached_tokens === usage.cached_tokens &&
+            prev.reasoning_tokens === usage.reasoning_tokens
+          ) {
+            return curr
+          }
+          return { ...curr, [key]: usage }
+        })
         return
       }
       if (kind === 'loop_warning') {
@@ -709,6 +933,10 @@ export function Messages() {
     })
   }
 
+  function setSessionErrorClassified(key: string, raw: string | undefined, fallback: string) {
+    setSessionError(key, classifyChatError(raw || fallback).message)
+  }
+
   function holdDrain(key: string, phase: 'ack' | 'running') {
     if (!key) return
     const next = { ...heldRef.current, [key]: phase }
@@ -754,6 +982,19 @@ export function Messages() {
     queryFn: () => loadModelCatalog(),
     staleTime: 30_000,
   })
+  const llmProvidersQuery = useQuery({
+    queryKey: ['llm-providers'],
+    queryFn: listLlmProviders,
+    staleTime: 15_000,
+    retry: false,
+  })
+  const llmReadiness = resolveLlmReadiness({
+    providersPending: llmProvidersQuery.isLoading,
+    providersCount: llmProvidersQuery.data?.length ?? 0,
+    providersError: llmProvidersQuery.isError,
+    envModels: modelCatalog.data?.models ?? [],
+    acpAvailable: (modelCatalog.data?.acpAgents ?? []).filter((agent) => agent.available).length,
+  })
   const worktreesQuery = useQuery({
     queryKey: ['worktrees', chatAgentId],
     queryFn: () => listWorktrees(chatAgentId),
@@ -781,6 +1022,13 @@ export function Messages() {
   const acpAgentsList = modelCatalog.data?.acpAgents ?? []
   const defaultApiModel = modelCatalog.data?.defaultModel ?? ''
   const hands = useQuery({ queryKey: ['clients'], queryFn: listClients, staleTime: 15_000 })
+  // Model catalog fetch is what pulls shared ACP engines into the server cache.
+  // Refresh the device list once that cache exists, so an external share shows up
+  // in「已接入设备」on the same open instead of waiting out the clients stale time.
+  useEffect(() => {
+    if (!modelCatalog.dataUpdatedAt) return
+    void queryClient.invalidateQueries({ queryKey: ['clients'] })
+  }, [modelCatalog.dataUpdatedAt, queryClient])
   const deviceNameById = useMemo(() => {
     const map = new Map<string, string>()
     for (const client of hands.data ?? []) {
@@ -806,13 +1054,19 @@ export function Messages() {
   })
 
   const selected = agents.data?.find((item) => item.id === chatAgentId) ?? null
-  const openWindows = (selected?.windows ?? []).filter((item) => !item.closedAt)
+  const openWindows = (selected?.windows ?? []).filter(
+    (item) => !item.closedAt && !isTriadSessionId(item.id),
+  )
+  const archivedWindows = (selected?.windows ?? []).filter(
+    (item) => Boolean(item.closedAt) && !isTriadSessionId(item.id),
+  )
   const mainWindow =
     openWindows.find((item) => item.id === 'main' || item.id === `user:${chatAgentId}`) ??
     openWindows[0]
   const activeWindow =
-    openWindows.find((item) => item.id === windowId) ?? mainWindow
+    (selected?.windows ?? []).find((item) => item.id === windowId) ?? mainWindow
   const sessionId = chatAgentId ? (windowId || activeWindow?.id || 'main') : ''
+  replayTarget.current = chatAgentId && sessionId ? { agentId: chatAgentId, session: sessionId } : null
   const pendingChoices = useQuery({
     queryKey: ['choices', chatAgentId, sessionId],
     queryFn: () => listChoices({ agent: chatAgentId, session: sessionId, pending: true }),
@@ -841,7 +1095,8 @@ export function Messages() {
     staleTime: 3_000,
     refetchInterval: (query) => {
       if (isTriadSession || query.state.data?.baton?.active) return 3_500
-      return 12_000
+      if (workbenchTab === 'evolution' && (processOpen || processSheet)) return 5_000
+      return 15_000
     },
   })
   const chatBoard = useQuery({
@@ -1189,11 +1444,28 @@ export function Messages() {
 
   useEffect(() => {
     let listTimer = 0
+    let previewsTimer = 0
+    let bgMetaTimer = 0
     const threadTimers = new Map<string, number>()
+    const isTargetThread = (agent: string, session: string) => {
+      const target = replayTarget.current
+      if (!target || !agent || !session) return false
+      return (
+        agent === target.agentId &&
+        turnSessionKey(agent, session) === turnSessionKey(target.agentId, target.session)
+      )
+    }
     const refreshLists = () => {
       listTimer = 0
       void queryClient.invalidateQueries({ queryKey: ['agents'] })
       void queryClient.invalidateQueries({ queryKey: ['clients'] })
+    }
+    const schedulePreviewsRefresh = () => {
+      if (previewsTimer) return
+      previewsTimer = window.setTimeout(() => {
+        previewsTimer = 0
+        void queryClient.invalidateQueries({ queryKey: ['previews'] })
+      }, 3000)
     }
     const refreshThread = (agent: string, session: string) => {
       const key = `${agent}:${session}`
@@ -1202,18 +1474,25 @@ export function Messages() {
         window.clearTimeout(pending)
         threadTimers.delete(key)
       }
-      if (agent && session) {
-        void queryClient.invalidateQueries({ queryKey: ['journal', agent, session] })
+      if (isTargetThread(agent, session)) {
+        const target = replayTarget.current!
+        void queryClient.invalidateQueries({
+          queryKey: ['journal', target.agentId, target.session],
+        })
       }
-      void queryClient.invalidateQueries({ queryKey: ['previews'] })
+      schedulePreviewsRefresh()
     }
     const scheduleThreadRefresh = (agent: string, session: string) => {
-      if (!agent || !session) return
+      if (!isTargetThread(agent, session)) return
       const key = `${agent}:${session}`
       if (threadTimers.has(key)) return
       const timer = window.setTimeout(() => {
         threadTimers.delete(key)
-        void queryClient.invalidateQueries({ queryKey: ['journal', agent, session] })
+        if (!isTargetThread(agent, session)) return
+        const target = replayTarget.current!
+        void queryClient.invalidateQueries({
+          queryKey: ['journal', target.agentId, target.session],
+        })
       }, 800)
       threadTimers.set(key, timer)
     }
@@ -1224,12 +1503,24 @@ export function Messages() {
       resumedFlushTimer = 0
       if (pendingResumedFrames.length === 0) return
       const batch = pendingResumedFrames.splice(0, pendingResumedFrames.length)
+      const activeTarget = replayTarget.current
+      const activeKey = activeTarget
+        ? turnSessionKey(activeTarget.agentId, activeTarget.session)
+        : ''
       setResumed((current) => {
-        let next = current
-        for (const f of batch) {
-          next = foldResumed(next, f)
+        const folded = foldResumedBatch(current, batch)
+        const keys = Object.keys(folded)
+        if (keys.length <= 4) return folded
+        const trimmed: Record<string, ResumedRun> = {}
+        for (const key of keys.slice(-4)) {
+          trimmed[key] = folded[key]
         }
-        return next
+        if (activeKey && folded[activeKey] && !(activeKey in trimmed)) {
+          const dropKey = Object.keys(trimmed).find((k) => k !== activeKey)
+          if (dropKey) delete trimmed[dropKey]
+          trimmed[activeKey] = folded[activeKey]
+        }
+        return trimmed
       })
       for (const f of batch) {
         const k = turnSessionKey(f.agentId, f.session)
@@ -1238,6 +1529,157 @@ export function Messages() {
           setLoopWarnings((curr) => omitRecordKey(curr, k))
         }
         applyRuntimeTelemetry(k, f.event)
+      }
+    }
+    type BgMetaEntry = {
+      action: string
+      round: number
+      startedAt: number
+      toolName?: string
+      searchCount: number
+      toolCount: number
+      toolPreview?: string
+      overrideAction?: string
+    }
+    type PendingBgMetaOp =
+      | { kind: 'delete' }
+      | { kind: 'started'; round?: number }
+      | { kind: 'thinking'; round?: number }
+      | { kind: 'patch_if_present'; action: string }
+      | {
+          kind: 'tools'
+          round?: number
+          calls: Array<{ name?: string; detail?: string; arguments?: unknown }>
+        }
+    const pendingBgMeta = new Map<string, PendingBgMetaOp[]>()
+    const flushBgMeta = () => {
+      bgMetaTimer = 0
+      if (pendingBgMeta.size === 0) return
+      const snapshot = Array.from(pendingBgMeta.entries())
+      pendingBgMeta.clear()
+      setLiveBgMeta((curr) => {
+        let next: Record<string, BgMetaEntry> | null = null
+        const now = Date.now()
+        for (const [bgKey, ops] of snapshot) {
+          const orig = curr[bgKey]
+          let entry: BgMetaEntry | undefined = orig
+          for (const op of ops) {
+            if (op.kind === 'delete') {
+              entry = undefined
+            } else if (op.kind === 'started') {
+              entry = {
+                action: '正在思考',
+                round: op.round && op.round > 0 ? op.round : 1,
+                startedAt: now,
+                toolName: undefined,
+                searchCount: 0,
+                toolCount: 0,
+                toolPreview: undefined,
+                overrideAction: undefined,
+              }
+            } else if (op.kind === 'thinking') {
+              const round: number = op.round && op.round > 0 ? op.round : (entry?.round ?? 1)
+              const searchCount: number = entry?.searchCount ?? 0
+              const toolCount: number = entry?.toolCount ?? 0
+              const action: string =
+                formatLiveToolHeadline(searchCount, toolCount) ||
+                entry?.action ||
+                '正在思考'
+              entry = {
+                action,
+                round,
+                startedAt: entry?.startedAt || now,
+                toolName: undefined,
+                searchCount,
+                toolCount,
+                toolPreview: entry?.toolPreview,
+                overrideAction: entry?.overrideAction,
+              }
+            } else if (op.kind === 'patch_if_present') {
+              if (entry) {
+                entry = {
+                  ...entry,
+                  action: op.action,
+                  overrideAction: op.action,
+                  toolName: undefined,
+                }
+              }
+            } else if (op.kind === 'tools') {
+              const round: number = op.round && op.round > 0 ? op.round : (entry?.round ?? 0) + 1
+              let searchCount: number = entry?.searchCount ?? 0
+              let toolCount: number = entry?.toolCount ?? 0
+              let lastToolName: string | undefined = entry?.toolName
+              let lastToolPreview: string | undefined = entry?.toolPreview
+              for (const call of op.calls) {
+                const name = call.name?.trim()
+                if (name) {
+                  if (isSearchToolName(name)) searchCount += 1
+                  else toolCount += 1
+                  lastToolName = name
+                } else {
+                  toolCount += 1
+                }
+                const preview = formatLiveToolPreview(name, call.arguments, call.detail)
+                if (preview) lastToolPreview = preview
+              }
+              entry = {
+                action:
+                  formatLiveToolHeadline(searchCount, toolCount) || describeLiveTool(lastToolName),
+                round,
+                startedAt: entry?.startedAt || now,
+                toolName: lastToolName,
+                searchCount,
+                toolCount,
+                toolPreview: lastToolPreview,
+                overrideAction: undefined,
+              }
+            }
+          }
+          if (!entry && !orig) continue
+          if (
+            entry &&
+            orig &&
+            entry.action === orig.action &&
+            entry.round === orig.round &&
+            entry.toolName === orig.toolName &&
+            entry.searchCount === orig.searchCount &&
+            entry.toolCount === orig.toolCount &&
+            entry.toolPreview === orig.toolPreview &&
+            entry.overrideAction === orig.overrideAction
+          ) {
+            continue
+          }
+          next ??= { ...curr }
+          if (entry) next[bgKey] = entry
+          else delete next[bgKey]
+        }
+        return next ?? curr
+      })
+    }
+    const queueBgMetaOp = (bgKey: string, op: PendingBgMetaOp, immediate = false) => {
+      if (op.kind === 'delete') {
+        pendingBgMeta.set(bgKey, [op])
+      } else {
+        const list = pendingBgMeta.get(bgKey)
+        if (list) {
+          const tail = list[list.length - 1]
+          if (tail && tail.kind === 'thinking' && op.kind === 'thinking') {
+            list[list.length - 1] = {
+              kind: 'thinking',
+              round: op.round && op.round > 0 ? op.round : tail.round,
+            }
+          } else {
+            list.push(op)
+          }
+        } else {
+          pendingBgMeta.set(bgKey, [op])
+        }
+      }
+      if (immediate) {
+        window.clearTimeout(bgMetaTimer)
+        flushBgMeta()
+      } else if (!bgMetaTimer) {
+        bgMetaTimer = window.setTimeout(flushBgMeta, 200)
       }
     }
     const stop = watchEvents(
@@ -1277,7 +1719,7 @@ export function Messages() {
             refreshThread(frame.agentId, frame.session)
             if (kind === 'finished') {
               void queryClient.invalidateQueries({ queryKey: ['worktrees'] })
-              if (frame.agentId) {
+              if (frame.agentId && replayTarget.current?.agentId === frame.agentId) {
                 void queryClient.invalidateQueries({ queryKey: ['checkpoints', frame.agentId] })
               }
               const now = Date.now()
@@ -1295,74 +1737,53 @@ export function Messages() {
             }
           }
         }
-        pendingResumedFrames.push(frame)
-        if (immediateFlush) {
-          window.clearTimeout(resumedFlushTimer)
-          flushResumedFrames()
-        } else if (!resumedFlushTimer) {
-          resumedFlushTimer = window.setTimeout(flushResumedFrames, 80)
+        const activeTarget = replayTarget.current
+        const activeTargetKey = activeTarget
+          ? turnSessionKey(activeTarget.agentId, activeTarget.session)
+          : ''
+        const incomingKey = turnSessionKey(frame.agentId, frame.session)
+        if (activeTargetKey && incomingKey === activeTargetKey) {
+          pendingResumedFrames.push(frame)
+          if (immediateFlush) {
+            window.clearTimeout(resumedFlushTimer)
+            flushResumedFrames()
+          } else if (!resumedFlushTimer) {
+            resumedFlushTimer = window.setTimeout(flushResumedFrames, 80)
+          }
         }
         if (frame.agentId && frame.session) {
           const bgKey = `${frame.agentId}:${frame.session}`
           const ev = frame.event
           const evKind = ev.event
           if (evKind === 'finished' || evKind === 'stopped' || evKind === 'error') {
-            setLiveBgMeta((curr) => {
-              if (!(bgKey in curr)) return curr
-              const next = { ...curr }
-              delete next[bgKey]
-              return next
-            })
-          } else if (evKind === 'started' || evKind === 'thinking') {
-            setLiveBgMeta((curr) => {
-              const prev = curr[bgKey]
-              const round =
-                typeof ev.round === 'number' && ev.round > 0 ? ev.round : prev?.round ?? 1
-              const action = prev?.action && evKind === 'thinking' ? prev.action : '后台思考中'
-              if (prev && prev.action === action && prev.round === round && !prev.toolName) {
-                return curr
-              }
-              return {
-                ...curr,
-                [bgKey]: {
-                  action,
-                  round,
-                  startedAt: prev?.startedAt || Date.now(),
-                  toolName: undefined,
-                },
-              }
+            queueBgMetaOp(bgKey, { kind: 'delete' }, true)
+          } else if (evKind === 'started') {
+            queueBgMetaOp(
+              bgKey,
+              {
+                kind: 'started',
+                round: typeof ev.round === 'number' ? ev.round : undefined,
+              },
+              true,
+            )
+          } else if (evKind === 'thinking') {
+            queueBgMetaOp(bgKey, {
+              kind: 'thinking',
+              round: typeof ev.round === 'number' ? ev.round : undefined,
             })
           } else if (evKind === 'steer_applied') {
-            setLiveBgMeta((curr) => {
-              const prev = curr[bgKey]
-              if (!prev) return curr
-              return { ...curr, [bgKey]: { ...prev, action: '已注入纠偏指令', toolName: undefined } }
-            })
+            queueBgMetaOp(bgKey, { kind: 'patch_if_present', action: '已注入纠偏指令' })
           } else if (evKind === 'loop_warning' && ev.circuit_broken) {
-            setLiveBgMeta((curr) => {
-              const prev = curr[bgKey]
-              if (!prev) return curr
-              return { ...curr, [bgKey]: { ...prev, action: '触发循环熔断', toolName: undefined } }
-            })
+            queueBgMetaOp(bgKey, { kind: 'patch_if_present', action: '触发循环熔断' })
           } else if (evKind === 'tools_started' || evKind === 'tool_call') {
-            const toolName =
-              ev.name || (Array.isArray(ev.calls) ? ev.calls[0]?.name : undefined)
-            const action = describeLiveTool(toolName)
-            setLiveBgMeta((curr) => {
-              const prev = curr[bgKey]
-              const round =
-                typeof ev.round === 'number' && ev.round > 0
-                  ? ev.round
-                  : (prev?.round ?? 0) + 1
-              return {
-                ...curr,
-                [bgKey]: {
-                  action,
-                  round,
-                  startedAt: prev?.startedAt || Date.now(),
-                  toolName,
-                },
-              }
+            const calls =
+              Array.isArray(ev.calls) && ev.calls.length > 0
+                ? ev.calls
+                : [{ name: ev.name, detail: ev.detail }]
+            queueBgMetaOp(bgKey, {
+              kind: 'tools',
+              round: typeof ev.round === 'number' ? ev.round : undefined,
+              calls,
             })
           }
         }
@@ -1391,23 +1812,33 @@ export function Messages() {
         onGroup: (ev) => {
           if (ev.event === 'agent_typing') {
             window.dispatchEvent(new CustomEvent('astmora:group-typing', { detail: ev }))
-            if (ev.typing === false && ev.groupId) {
-              void queryClient.invalidateQueries({ queryKey: ['group-events', ev.groupId] })
+            if (ev.groupId?.startsWith('smgrp_')) {
+              void queryClient.invalidateQueries({ queryKey: ['triad-global'] })
+              void queryClient.invalidateQueries({ queryKey: ['triad'] })
             }
             return
           }
           void queryClient.invalidateQueries({ queryKey: ['groups'] })
           if (ev.groupId) {
-            void queryClient.invalidateQueries({ queryKey: ['group-events', ev.groupId] })
+            if (ev.groupId.startsWith('smgrp_')) {
+              void queryClient.invalidateQueries({ queryKey: ['triad-global'] })
+              void queryClient.invalidateQueries({ queryKey: ['triad'] })
+            }
             if (ev.event === 'join_request' || ev.event === 'updated') {
               void queryClient.invalidateQueries({ queryKey: ['group-join-requests', ev.groupId] })
               void queryClient.invalidateQueries({ queryKey: ['group-members', ev.groupId] })
               void queryClient.invalidateQueries({ queryKey: ['group-agents', ev.groupId] })
+              void queryClient.invalidateQueries({ queryKey: ['group-agent-settings', ev.groupId] })
               void queryClient.invalidateQueries({ queryKey: ['group-files', ev.groupId] })
             }
           }
         },
         onBrowserOpen: (ev) => {
+          const currentAgent = replayTarget.current?.agentId
+          if (ev.agentId && currentAgent && ev.agentId !== currentAgent) {
+            window.dispatchEvent(new CustomEvent('astmora:browser-open', { detail: ev }))
+            return
+          }
           writeWorkbenchTab('browser', setWorkbenchTab)
           if (window.matchMedia('(min-width: 1280px)').matches) {
             writeProcessOpen(true, setProcessOpen)
@@ -1432,8 +1863,11 @@ export function Messages() {
     )
     return () => {
       window.clearTimeout(listTimer)
+      window.clearTimeout(previewsTimer)
+      window.clearTimeout(bgMetaTimer)
       window.clearTimeout(resumedFlushTimer)
       pendingResumedFrames.length = 0
+      pendingBgMeta.clear()
       for (const timer of threadTimers.values()) window.clearTimeout(timer)
       threadTimers.clear()
       stop()
@@ -1919,7 +2353,6 @@ export function Messages() {
     const observer = new ResizeObserver(() => {
       if (earlierAnchor.current) return
       if (pinnedToBottom.current) {
-        snapThreadToBottom(scroller)
         queueThreadScrollToBottom()
       } else {
         const dist = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight
@@ -1965,7 +2398,32 @@ export function Messages() {
 
   useEffect(() => {
     setSwitcherOpen(false)
+    setDesktopTabsMenu(null)
+    setDesktopTabsQuery('')
   }, [agentId])
+
+  useEffect(() => {
+    if (!desktopTabsMenu) return
+    const onPointerDown = (event: PointerEvent) => {
+      const node = desktopTabsMenuRef.current
+      if (node && event.target instanceof Node && !node.contains(event.target)) {
+        setDesktopTabsMenu(null)
+        setDesktopTabsQuery('')
+      }
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setDesktopTabsMenu(null)
+        setDesktopTabsQuery('')
+      }
+    }
+    window.addEventListener('pointerdown', onPointerDown)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [desktopTabsMenu])
 
   function openSwitcher() {
     composerRef.current?.blur()
@@ -2118,7 +2576,7 @@ export function Messages() {
     const needle = query.trim().toLowerCase()
     return sortByActivity(agents.data ?? [], previews.data ?? {}).filter((item) => {
       if (!needle) return true
-      return [agentTitle(item), item.roleName, item.id]
+      return [agentTitle(item), item.name, item.nickname, item.roleName, item.id]
         .join(' ')
         .toLowerCase()
         .includes(needle)
@@ -2134,10 +2592,13 @@ export function Messages() {
     return runningAgents + unreadGroups + (noticeUnread > 0 ? 1 : 0)
   }, [agents.data, groupsQuery.data, noticeUnread])
 
-  const displayedAgents = useMemo(
-    () => (rosterFilter === 'active' ? visible.filter((item) => item.status === 'running') : visible),
-    [rosterFilter, visible],
-  )
+  const displayedAgents = useMemo(() => {
+    if (rosterFilter === 'groups') return []
+    if (rosterFilter === 'active') return visible.filter((item) => item.status === 'running')
+    if (rosterFilter === 'system') return visible.filter((item) => isGovernanceAgentId(item.id))
+    if (rosterFilter === 'agents') return visible.filter((item) => !isGovernanceAgentId(item.id))
+    return visible
+  }, [rosterFilter, visible])
 
   const defaultDesktopAgent = useMemo(
     () => sortAgents(agents.data ?? [])[0]?.id ?? '',
@@ -2149,11 +2610,11 @@ export function Messages() {
   }, [agentId, isMobile])
 
   useEffect(() => {
-    if (isMobile || requestedId) return
+    if (isMobile || agentId) return
     const target = rememberedDesktopAgent || visible[0]?.id || defaultDesktopAgent
     if (!target) return
     void navigate({ to: '/', search: { agent: target, window: '' }, replace: true })
-  }, [defaultDesktopAgent, isMobile, navigate, requestedId, visible])
+  }, [agentId, defaultDesktopAgent, isMobile, navigate, visible])
 
   async function submit(
     message: string,
@@ -2237,7 +2698,7 @@ export function Messages() {
             holdGen.current[turnKey] = gen
             holdDrain(turnKey, 'ack')
           }
-          if (event.event === 'error') setSessionError(turnKey, event.message || '没有写完')
+          if (event.event === 'error') setSessionErrorClassified(turnKey, event.message, '没有写完')
           pendingEvents.push(event)
           const immediate =
             event.event !== 'answer_delta' &&
@@ -2269,7 +2730,7 @@ export function Messages() {
         }
         return
       }
-      setSessionError(turnKey, caught instanceof Error ? caught.message : '没有发出去')
+      setSessionErrorClassified(turnKey, caught instanceof Error ? caught.message : '', '没有发出去')
       setLiveTurns((current) => {
         const open = current[turnKey]
         if (!open) return current
@@ -2308,7 +2769,7 @@ export function Messages() {
     try {
       await stopChat(selected.id, session)
     } catch (caught) {
-      setSessionError(turnKey, caught instanceof Error ? caught.message : '没有停下来')
+      setSessionErrorClassified(turnKey, caught instanceof Error ? caught.message : '', '没有停下来')
     } finally {
       if (runGen.current[turnKey] === nextGen) {
         setLiveTurns((current) => clearWindowTurn(current, turnKey))
@@ -2476,7 +2937,7 @@ export function Messages() {
           userEntryId: turn?.userEntryId ?? '',
           assistantEntryId: turn?.assistantEntryId ?? '',
         },
-        sessionKey ? (resumed[sessionKey] ?? null) : null,
+        activeResumed,
         windowRunning,
         thinkings,
         sessionKey,
@@ -2486,13 +2947,23 @@ export function Messages() {
       live,
       stillSending,
       pending,
-      resumed,
+      activeResumed,
       thinkings,
       sessionKey,
       windowRunning,
       turn,
     ],
   )
+  const activeLiveActivity = useMemo(() => {
+    if (!replying) return null
+    const liveRun = runs.length > 0 && runs[runs.length - 1].live ? runs[runs.length - 1] : null
+    const fromSteps = liveRun ? summarizeStepsActivity(liveRun.steps) : null
+    const searchCount = Math.max(activeSessionMeta?.searchCount ?? 0, fromSteps?.searchCount ?? 0)
+    const toolCount = Math.max(activeSessionMeta?.toolCount ?? 0, fromSteps?.toolCount ?? 0)
+    const toolPreview = activeSessionMeta?.toolPreview || fromSteps?.latestToolPreview || undefined
+    const toolName = activeSessionMeta?.toolName || fromSteps?.latestToolName || undefined
+    return { searchCount, toolCount, toolPreview, toolName }
+  }, [replying, runs, activeSessionMeta])
   const visibleError = (sessionKey ? sessionErrors[sessionKey] : '') || error
   const showPending =
     pending.length > 0 && !pendingAlreadyShown(lines, pending, turn?.anchor ?? '')
@@ -2512,7 +2983,10 @@ export function Messages() {
   }, [])
 
   const hasSpecialists = useMemo(
-    () => (agents.data ?? []).some((item) => item.id !== 'intelligence-hub'),
+    () =>
+      (agents.data ?? []).some(
+        (item) => item.id !== 'intelligence-hub' && !isGovernanceAgentId(item.id),
+      ),
     [agents.data],
   )
   const showFirstAgentOnboarding =
@@ -2560,7 +3034,7 @@ export function Messages() {
           return
         case 'device': {
           if (!arg) {
-            void navigate({ to: '/devices' })
+            void navigate({ to: '/settings', search: { tab: 'devices' } })
             return
           }
           if (!selected) return
@@ -2693,12 +3167,14 @@ export function Messages() {
   )
 
   return (
-    <main className="flex h-full bg-background text-foreground">
+    <main ref={messagesMainRef} className="flex h-full bg-background text-foreground">
       <aside
+        ref={rosterAsideRef}
+        style={isMobile ? undefined : { width: rosterWidth }}
         className={
           isMobile
             ? `${agentId ? 'hidden' : 'flex'} h-full min-h-0 w-full shrink-0 flex-col bg-background`
-            : `${rosterOpen ? 'flex' : 'hidden'} h-full min-h-0 w-[268px] shrink-0 flex-col border-e border-sidebar-border bg-sidebar`
+            : `${rosterOpen ? 'flex' : 'hidden'} relative h-full min-h-0 min-w-[240px] max-w-[50%] shrink-0 flex-col border-e border-sidebar-border bg-sidebar`
         }
       >
         <PhoneBar
@@ -2723,33 +3199,12 @@ export function Messages() {
         />
         <div className="hidden h-11 shrink-0 items-center justify-between gap-2 border-b border-border px-3.5 md:flex">
           <div className="flex min-w-0 items-baseline gap-1.5">
-            <h1 className="text-[14px] font-medium text-foreground">消息</h1>
+            <h1 className="whitespace-nowrap text-[14px] font-medium text-foreground">消息</h1>
             {agents.data ? (
               <span className="text-xs tabular-nums text-muted-foreground">{agents.data.length}</span>
             ) : null}
           </div>
-          <div className="flex items-center gap-0.5">
-            {(activeRosterCount > 0 || rosterFilter === 'active') && (
-              <button
-                type="button"
-                aria-pressed={rosterFilter === 'active'}
-                title={rosterFilter === 'active' ? '返回全部会话' : '仅看进行中或未读会话'}
-                onClick={() => setRosterFilter((curr) => (curr === 'active' ? 'all' : 'active'))}
-                className={`me-0.5 inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] font-medium transition-colors ${
-                  rosterFilter === 'active'
-                    ? 'bg-muted text-foreground ring-1 ring-border-accent'
-                    : 'text-muted-foreground hover:bg-muted hover:text-foreground'
-                }`}
-              >
-                <span
-                  className={`size-1.5 rounded-full ${
-                    activeRosterCount > 0 ? 'bg-status-running' : 'bg-muted-foreground/50'
-                  }`}
-                  aria-hidden
-                />
-                <span>{rosterFilter === 'active' ? '全部' : `活跃 ${activeRosterCount}`}</span>
-              </button>
-            )}
+          <div className="flex shrink-0 items-center gap-0.5">
             <button
               type="button"
               aria-label="创建智能体"
@@ -2770,9 +3225,9 @@ export function Messages() {
             </button>
           </div>
         </div>
-        <div className="shrink-0 border-b border-border/50 px-2.5 py-2">
-          <label className="flex h-8 items-center rounded-md bg-muted/80 px-2.5 transition-colors focus-within:bg-muted focus-within:ring-1 focus-within:ring-border-accent md:h-7">
-            <Search size={13.5} strokeWidth={1.5} className="me-1.5 shrink-0 text-muted-foreground" />
+        <div className="shrink-0 space-y-2 border-b border-border/60 px-2.5 py-2.5">
+          <label className="flex h-8 items-center rounded-xl border border-border/70 bg-background/80 px-2.5 shadow-[0_1px_2px_rgba(0,0,0,0.025)] transition-all focus-within:border-[var(--list-selected-border)] focus-within:bg-background focus-within:ring-2 focus-within:ring-[var(--brand)]/10 dark:bg-card/60 dark:shadow-none md:h-7.5">
+            <Search size={13.5} strokeWidth={1.6} className="me-1.5 shrink-0 text-muted-foreground" />
             <input
               value={query}
               onChange={(event) => setQuery(event.target.value)}
@@ -2780,70 +3235,73 @@ export function Messages() {
               className="w-full bg-transparent text-xs text-foreground placeholder:text-muted-foreground outline-none"
             />
           </label>
-        </div>
-        <div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto p-2 pb-[calc(env(safe-area-inset-bottom)+4.75rem)] md:pb-2">
-          {showServiceNoticesRow && (rosterFilter === 'all' || noticeUnread > 0) && (
-            <button
-              type="button"
-              className={`flex w-full items-center gap-3 rounded-lg px-2.5 py-2 text-left transition-colors ${
-                isServiceNotices ? 'bg-sidebar-selected' : 'hover:bg-sidebar-hover'
-              }`}
-              onClick={() => openAgent(SERVICE_NOTICES_ID)}
-            >
-              <span className="relative shrink-0">
-                <span
-                  className={`inline-flex size-10 items-center justify-center rounded-lg border ${
-                    noticeUnread > 0 && latestNotice?.level === 'error'
-                      ? 'border-destructive/30 bg-destructive/12 text-destructive'
-                      : noticeUnread > 0
-                        ? 'border-amber-500/30 bg-amber-500/12 text-amber-600 dark:text-amber-400'
-                        : 'border-border bg-muted text-muted-foreground'
+          <div className="flex flex-wrap items-center gap-1" role="tablist" aria-label="消息标签过滤">
+            {(
+              [
+                { id: 'all', label: '全部' },
+                {
+                  id: 'active',
+                  label: activeRosterCount > 0 ? `活跃 ${activeRosterCount}` : '活跃',
+                },
+                { id: 'agents', label: '智能体' },
+                { id: 'groups', label: '群聊' },
+                { id: 'system', label: '系统' },
+              ] as const
+            ).map((pill) => {
+              const active = rosterFilter === pill.id
+              return (
+                <button
+                  key={pill.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => setRosterFilter(pill.id)}
+                  className={`inline-flex h-6 items-center gap-1 rounded-full px-2.5 text-[11px] font-medium transition-all ${
+                    active
+                      ? 'bg-[var(--list-selected)] text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.04)] ring-1 ring-[var(--list-selected-border)] dark:shadow-none'
+                      : 'text-muted-foreground hover:bg-muted/80 hover:text-foreground'
                   }`}
                 >
-                  <Bell size={18} strokeWidth={1.7} />
-                </span>
-                {noticeUnread > 0 && (
-                  <span className="absolute -end-1 -top-1 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-destructive px-1 text-[10px] leading-none font-medium text-white tabular-nums">
-                    {noticeUnread > 99 ? '99+' : noticeUnread}
-                  </span>
-                )}
-              </span>
-              <span className="min-w-0 flex-1">
-                <span className="flex items-baseline gap-2">
-                  <span className="min-w-0 flex-1 truncate text-[14px] font-normal text-foreground">
-                    服务通知
-                  </span>
-                  {latestNotice?.updatedAt && (
-                    <span className="shrink-0 text-[11px] tabular-nums text-[var(--extra-muted)]">
-                      {listTime(latestNotice.updatedAt)}
-                    </span>
+                  {pill.id === 'active' && activeRosterCount > 0 && (
+                    <span
+                      className={`size-1.5 rounded-full ${active ? 'bg-emerald-500 dark:bg-emerald-400' : 'bg-status-running'}`}
+                    />
                   )}
-                </span>
-                <span className="mt-0.5 block truncate text-[12px] text-muted-foreground">
-                  {latestNotice ? (
-                    <>
-                      <span
-                        className={
-                          latestNotice.level === 'error'
-                            ? 'text-destructive'
-                            : latestNotice.level === 'warning'
-                              ? 'text-amber-600 dark:text-amber-400'
-                              : ''
-                        }
-                      >
-                        [{latestNotice.level === 'error' ? '错误' : latestNotice.level === 'warning' ? '警告' : '通知'}]
-                      </span>{' '}
-                      {latestNotice.agentName ? `${latestNotice.agentName} · ` : ''}
-                      {latestNotice.title}
-                      {latestNotice.count > 1 ? ` (×${latestNotice.count})` : ''}
-                    </>
-                  ) : (
-                    '运行正常 · 暂无异常通知'
-                  )}
-                </span>
-              </span>
-            </button>
+                  <span>{pill.label}</span>
+                </button>
+              )
+            })}
+          </div>
+          {rosterFilter === 'groups' && (
+            <div className="flex flex-wrap items-center gap-1 pt-0.5">
+              <button
+                type="button"
+                onClick={() => openGroupCreator('local_chat')}
+                className="inline-flex h-6 items-center gap-1 rounded-md border border-border bg-background px-2 text-[11px] text-foreground transition-colors hover:bg-muted"
+              >
+                <Plus size={11} />
+                <span>本地群</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => openGroupCreator('mesh_e2ee')}
+                className="inline-flex h-6 items-center gap-1 rounded-md border border-border bg-background px-2 text-[11px] text-foreground transition-colors hover:bg-muted"
+              >
+                <Plus size={11} />
+                <span>加密群</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setGroupJoinOpen(true)}
+                className="inline-flex h-6 items-center gap-1 rounded-md border border-border bg-background px-2 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+              >
+                <UserPlus size={11} />
+                <span>加入</span>
+              </button>
+            </div>
           )}
+        </div>
+        <div className="min-h-0 flex-1 space-y-1 overflow-y-auto p-2 pb-[calc(env(safe-area-inset-bottom)+4.75rem)] md:pb-2">
           {(() => {
             const qLower = query.trim().toLowerCase()
             const allGroups = groupsQuery.data?.groups ?? []
@@ -2851,264 +3309,413 @@ export function Messages() {
             const e2eeSet = new Set(groupsQuery.data?.e2eeGroups ?? [])
             const pinnedSet = new Set(groupsQuery.data?.pinnedGroups ?? [])
             const mutedSet = new Set(groupsQuery.data?.mutedGroups ?? [])
-            const filteredGroups = allGroups
-              .filter((g) => {
-                if (rosterFilter === 'active' && Math.max(0, g.latest_seq - (readSeqs[g.id] ?? 0)) === 0) {
-                  return false
-                }
-                if (!qLower) return true
-                return (
-                  g.name.toLowerCase().includes(qLower) ||
-                  g.id.toLowerCase().includes(qLower) ||
-                  g.description.toLowerCase().includes(qLower)
-                )
-              })
-              .sort((a, b) => {
-                const ap = pinnedSet.has(a.id) ? 1 : 0
-                const bp = pinnedSet.has(b.id) ? 1 : 0
-                if (ap !== bp) return bp - ap
-                const ad = a.is_default ? 1 : 0
-                const bd = b.is_default ? 1 : 0
-                if (ad !== bd) return bd - ad
-                return (b.updated_at || '').localeCompare(a.updated_at || '')
-              })
-            if ((qLower || rosterFilter === 'active') && filteredGroups.length === 0) return null
-            return (
-              <div className="my-1.5 border-y border-border/50 py-1.5">
-                <div className="mb-1 flex items-center justify-between px-2">
-                  <span className="flex items-center gap-1 text-[11px] font-medium text-muted-foreground">
-                    <Users size={12} />
-                    端到端群聊
-                    {allGroups.length > 0 && (
-                      <span className="tabular-nums opacity-75">({allGroups.length})</span>
+            const previewsMap = previews.data ?? {}
+
+            const renderNoticeRow = () => (
+              <button
+                key="__service_notices__"
+                type="button"
+                className={`flex w-full items-center gap-3 rounded-xl px-2.5 py-2.5 text-left transition-all duration-150 ${
+                  isServiceNotices
+                    ? 'bg-[var(--list-selected)] shadow-[0_1px_3px_rgba(0,0,0,0.04)] ring-1 ring-[var(--list-selected-border)] dark:shadow-none'
+                    : 'hover:bg-sidebar-hover/85'
+                }`}
+                onClick={() => openAgent(SERVICE_NOTICES_ID)}
+              >
+                <span className="relative shrink-0">
+                  <span
+                    className={`inline-flex size-10 items-center justify-center rounded-xl border ${
+                      noticeUnread > 0 && latestNotice?.level === 'error'
+                        ? 'border-destructive/30 bg-destructive/12 text-destructive'
+                        : noticeUnread > 0
+                          ? 'border-amber-500/30 bg-amber-500/12 text-amber-600 dark:text-amber-400'
+                          : 'border-border bg-muted text-muted-foreground'
+                    }`}
+                  >
+                    <Bell size={18} strokeWidth={1.7} />
+                  </span>
+                  {noticeUnread > 0 && (
+                    <span className="absolute -end-1 -top-1 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-destructive px-1 text-[10px] leading-none font-medium text-white tabular-nums">
+                      {noticeUnread > 99 ? '99+' : noticeUnread}
+                    </span>
+                  )}
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="flex items-baseline gap-1.5">
+                    <span
+                      className={`min-w-0 flex-1 truncate text-[13.5px] text-foreground ${
+                        isServiceNotices ? 'font-medium' : 'font-normal'
+                      }`}
+                    >
+                      服务通知
+                    </span>
+                    <span className="shrink-0 rounded bg-muted px-1 py-0.5 text-[9.5px] font-medium leading-none text-muted-foreground">
+                      系统
+                    </span>
+                    {latestNotice?.updatedAt && (
+                      <span className="shrink-0 text-[11px] tabular-nums text-[var(--extra-muted)]">
+                        {listTime(latestNotice.updatedAt)}
+                      </span>
                     )}
                   </span>
-                  <div className="flex items-center gap-0.5">
-                    <button
-                      type="button"
-                      title="加入群聊（邀请链接 / 公开群）"
-                      onClick={() => setGroupJoinOpen(true)}
-                      className="inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                  <span className="mt-0.5 block truncate text-[12px] text-muted-foreground">
+                    {latestNotice ? (
+                      <>
+                        <span
+                          className={
+                            latestNotice.level === 'error'
+                              ? 'text-destructive'
+                              : latestNotice.level === 'warning'
+                                ? 'text-amber-600 dark:text-amber-400'
+                                : ''
+                          }
+                        >
+                          [{latestNotice.level === 'error' ? '错误' : latestNotice.level === 'warning' ? '警告' : '通知'}]
+                        </span>{' '}
+                        {latestNotice.agentName ? `${latestNotice.agentName} · ` : ''}
+                        {latestNotice.title}
+                        {latestNotice.count > 1 ? ` (×${latestNotice.count})` : ''}
+                      </>
+                    ) : (
+                      '运行正常 · 暂无异常通知'
+                    )}
+                  </span>
+                </span>
+              </button>
+            )
+
+            const renderGroupRow = (g: GroupView, kind: GroupKind) => {
+              const active = groupChatId === g.id
+              const readSeq = readSeqs[g.id] ?? 0
+              const unread = Math.max(0, g.latest_seq - readSeq)
+              const encrypted = e2eeSet.has(g.id)
+              const pinned = pinnedSet.has(g.id)
+              const muted = mutedSet.has(g.id)
+              const hasMention = mentionedGroupIds.has(g.id) && unread > 0 && !active
+              const targetLabel =
+                kind === 'local_chat'
+                  ? `本地 · ${g.description || '离线可用'}`
+                  : `${g.member_count} 成员${g.description ? ` · ${g.description}` : ''}`
+
+              return (
+                <button
+                  key={`group:${g.id}`}
+                  type="button"
+                  onClick={() => openAgent(makeGroupAgentParam(g.id))}
+                  className={`flex w-full items-center gap-3 rounded-xl px-2.5 py-2.5 text-left transition-all duration-150 ${
+                    active
+                      ? 'bg-[var(--list-selected)] shadow-[0_1px_3px_rgba(0,0,0,0.04)] ring-1 ring-[var(--list-selected-border)] dark:shadow-none'
+                      : 'hover:bg-sidebar-hover/85'
+                  }`}
+                >
+                  <span className="relative shrink-0">
+                    <span
+                      className={`inline-flex size-10 items-center justify-center rounded-xl border ${
+                        kind === 'local_chat'
+                          ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                          : g.is_default
+                            ? 'border-sky-500/30 bg-sky-500/10 text-sky-600 dark:text-sky-400'
+                            : 'border-border bg-muted text-foreground'
+                      }`}
                     >
-                      <UserPlus size={12} />
-                      <span>加入</span>
-                    </button>
-                    <button
-                      type="button"
-                      title="新建端到端群聊"
-                      onClick={() => setGroupCreatorOpen(true)}
-                      className="inline-flex size-6 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-                    >
-                      <Plus size={13} />
-                    </button>
-                  </div>
-                </div>
-                {filteredGroups.length === 0 ? (
-                  <p className="px-2.5 py-1 text-[11.5px] text-muted-foreground">
-                    暂无群聊，可新建或粘贴邀请链接加入
-                  </p>
-                ) : (
-                  <div className="space-y-0.5">
-                    {filteredGroups.map((g) => {
-                      const active = groupChatId === g.id
-                      const readSeq = readSeqs[g.id] ?? 0
-                      const unread = Math.max(0, g.latest_seq - readSeq)
-                      const encrypted = e2eeSet.has(g.id)
-                      const pinned = pinnedSet.has(g.id)
-                      const muted = mutedSet.has(g.id)
-                      const hasMention = mentionedGroupIds.has(g.id) && unread > 0 && !active
-                      return (
-                        <button
-                          key={g.id}
-                          type="button"
-                          onClick={() => openAgent(makeGroupAgentParam(g.id))}
-                          className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors ${
-                            active ? 'bg-sidebar-selected' : 'hover:bg-sidebar-hover'
+                      {kind === 'local_chat' ? (
+                        <Bot size={17} strokeWidth={1.6} />
+                      ) : (
+                        <Users size={17} strokeWidth={1.6} />
+                      )}
+                    </span>
+                    {unread > 0 && !active && (
+                      muted && !hasMention ? (
+                        <span className="absolute -end-0.5 -top-0.5 size-2 rounded-full bg-muted-foreground/70 ring-2 ring-sidebar" />
+                      ) : (
+                        <span className="absolute -end-1 -top-1 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-destructive px-1 text-[10px] leading-none font-medium text-white tabular-nums">
+                          {unread > 99 ? '99+' : unread}
+                        </span>
+                      )
+                    )}
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="flex items-center justify-between gap-1.5">
+                      <span className="flex min-w-0 items-center gap-1">
+                        {pinned && (
+                          <Pin
+                            size={10.5}
+                            className="shrink-0 text-amber-500 dark:text-amber-400"
+                          />
+                        )}
+                        <span
+                          className={`truncate text-[13.5px] text-foreground ${
+                            active ? 'font-medium' : 'font-normal'
                           }`}
                         >
-                          <span className="relative shrink-0">
+                          {g.name}
+                        </span>
+                        <span
+                          className={`shrink-0 rounded px-1 py-0.5 text-[9.5px] font-medium leading-none ${
+                            kind === 'local_chat'
+                              ? 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400'
+                              : 'bg-sky-500/12 text-sky-600 dark:text-sky-400'
+                          }`}
+                        >
+                          {kind === 'local_chat'
+                            ? '本地群'
+                            : g.is_default
+                              ? '官方群'
+                              : '端到端群'}
+                        </span>
+                        {kind === 'mesh_e2ee' && encrypted && (
+                          <Lock
+                            size={11}
+                            className="shrink-0 text-emerald-600 dark:text-emerald-400"
+                          />
+                        )}
+                        {muted && (
+                          <BellOff
+                            size={10.5}
+                            className="shrink-0 text-muted-foreground/75"
+                          />
+                        )}
+                      </span>
+                      {g.updated_at && (
+                        <span className="shrink-0 text-[11px] tabular-nums text-[var(--extra-muted)]">
+                          {listTime(g.updated_at)}
+                        </span>
+                      )}
+                    </span>
+                    <span className="mt-0.5 block truncate text-[12px] text-muted-foreground">
+                      {hasMention && (
+                        <span className="mr-1 font-medium text-destructive">[有人@我]</span>
+                      )}
+                      {targetLabel}
+                    </span>
+                  </span>
+                </button>
+              )
+            }
+
+            const renderAgentRow = (item: Agent) => {
+              const title = agentTitle(item)
+              const peer = item.deviceId
+                ? (hands.data ?? []).find((c) => c.id === item.deviceId)
+                : undefined
+              const deviceLabel = resolvedDeviceName(item, peer?.name)
+              const baseTitle = cleanAgentName(item, peer?.name)
+              const deviceOnline = peer?.online ?? false
+              const preview = previewsMap[item.id]
+              const agentMeta =
+                liveBgMeta[`${item.id}:main`] ??
+                liveBgMeta[`${item.id}:user:${item.id}`] ??
+                Object.entries(liveBgMeta).find(([k]) => k.startsWith(`${item.id}:`))?.[1]
+              const avatarActivity = inferAvatarActivity({
+                status: item.status,
+                toolName: agentMeta?.toolName,
+                actionText: agentMeta?.action,
+              })
+              return (
+                <div
+                  key={`agent:${item.id}`}
+                  className="group/row relative flex items-center"
+                >
+                  <button
+                    type="button"
+                    title={title}
+                    className={`flex w-full items-center gap-3 rounded-xl px-2.5 py-2.5 text-left transition-all duration-150 ${
+                      item.id === agentId
+                        ? 'bg-[var(--list-selected)] shadow-[0_1px_3px_rgba(0,0,0,0.04)] ring-1 ring-[var(--list-selected-border)] dark:shadow-none'
+                        : 'hover:bg-sidebar-hover/85'
+                    }`}
+                    onClick={() => openAgent(item.id)}
+                  >
+                    <span className="relative shrink-0">
+                      <Face
+                        name={baseTitle}
+                        seed={item.id}
+                        motion="lazy"
+                        status={item.status}
+                        activity={avatarActivity}
+                        className="size-10 text-[14px]"
+                      />
+                      {item.status === 'running' && (
+                        <span className="absolute -end-0.5 -bottom-0.5 size-2.5 rounded-full border-2 border-background bg-status-running" />
+                      )}
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="flex items-baseline gap-1.5">
+                        <span
+                          className={`min-w-0 flex-1 truncate text-[13.5px] text-foreground ${
+                            item.id === agentId ? 'font-medium' : 'font-normal'
+                          }`}
+                        >
+                          {baseTitle}
+                        </span>
+                        {item.id === 'intelligence-hub' ? (
+                          <span className="shrink-0 rounded bg-brand/15 px-1 py-0.5 text-[9.5px] font-medium leading-none text-brand-bright">
+                            中枢
+                          </span>
+                        ) : null}
+                        {preview?.at && (
+                          <span className="shrink-0 text-[11px] tabular-nums text-[var(--extra-muted)]">
+                            {listTime(preview.at)}
+                          </span>
+                        )}
+                      </span>
+                      {deviceLabel && (
+                        <span className="mt-1 flex items-center">
+                          <span
+                            className={`inline-flex max-w-full items-center gap-1 rounded border px-1.5 py-0.5 text-[10.5px] leading-tight font-medium ${
+                              deviceOnline
+                                ? 'border-border-accent bg-background/80 text-foreground/90'
+                                : 'border-border/70 bg-muted/50 text-muted-foreground'
+                            }`}
+                          >
                             <span
-                              className={`inline-flex size-9 items-center justify-center rounded-lg border ${
-                                g.is_default
-                                  ? 'border-sky-500/30 bg-sky-500/10 text-sky-600 dark:text-sky-400'
-                                  : 'border-border bg-muted text-foreground'
+                              className={`size-1.5 shrink-0 rounded-full ${
+                                deviceOnline ? 'bg-emerald-500' : 'bg-muted-foreground/50'
                               }`}
-                            >
-                              <Users size={16} strokeWidth={1.6} />
-                            </span>
-                            {unread > 0 && !active && (
-                              muted && !hasMention ? (
-                                <span className="absolute -end-0.5 -top-0.5 size-2 rounded-full bg-muted-foreground/70 ring-2 ring-sidebar" />
-                              ) : (
-                                <span className="absolute -end-1 -top-1 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-destructive px-1 text-[10px] leading-none font-medium text-white tabular-nums">
-                                  {unread > 99 ? '99+' : unread}
-                                </span>
-                              )
+                            />
+                            <Laptop size={10} strokeWidth={1.6} className="shrink-0 opacity-80" />
+                            <span className="break-all">{deviceLabel}</span>
+                            {!deviceOnline && (
+                              <span className="shrink-0 text-[9.5px] font-normal text-muted-foreground">
+                                离线
+                              </span>
                             )}
                           </span>
-                          <span className="min-w-0 flex-1">
-                            <span className="flex items-center justify-between gap-1.5">
-                              <span className="flex min-w-0 items-center gap-1">
-                                {pinned && (
-                                  <Pin
-                                    size={10.5}
-                                    className="shrink-0 text-amber-500 dark:text-amber-400"
-                                  />
-                                )}
-                                <span className="truncate text-[13.5px] font-normal text-foreground">
-                                  {g.name}
-                                </span>
-                                {g.is_default && (
-                                  <span className="shrink-0 rounded bg-sky-500/12 px-1 py-0.5 text-[9.5px] font-medium leading-none text-sky-600 dark:text-sky-400">
-                                    官方
-                                  </span>
-                                )}
-                                {encrypted && (
-                                  <Lock
-                                    size={11}
-                                    className="shrink-0 text-emerald-600 dark:text-emerald-400"
-                                  />
-                                )}
-                                {muted && (
-                                  <BellOff
-                                    size={10.5}
-                                    className="shrink-0 text-muted-foreground/75"
-                                  />
-                                )}
-                              </span>
-                              {g.updated_at && (
-                                <span className="shrink-0 text-[10.5px] tabular-nums text-[var(--extra-muted)]">
-                                  {listTime(g.updated_at)}
-                                </span>
-                              )}
-                            </span>
-                            <span className="mt-0.5 block truncate text-[11.5px] text-muted-foreground">
-                              {hasMention && (
-                                <span className="mr-1 font-medium text-destructive">[有人@我]</span>
-                              )}
-                              {g.member_count} 成员
-                              {g.description ? ` · ${g.description}` : ''}
-                            </span>
-                          </span>
-                        </button>
-                      )
-                    })}
-                  </div>
-                )}
-              </div>
-            )
+                        </span>
+                      )}
+                      <span className="mt-0.5 block truncate text-[12px] text-muted-foreground">
+                        {preview?.text || subtitle(item) || '主会话'}
+                      </span>
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    title="设置昵称"
+                    aria-label={`设置 ${baseTitle} 昵称`}
+                    onClick={(event) => {
+                      event.stopPropagation()
+                      setNicknameTarget(item)
+                      setNicknameDraft(item.nickname || '')
+                      setNicknameError('')
+                    }}
+                    className="absolute end-1.5 top-2 inline-flex size-6 items-center justify-center rounded-md border border-border/60 bg-background/95 text-muted-foreground opacity-0 shadow-xs transition-opacity hover:bg-muted hover:text-foreground focus-visible:opacity-100 group-hover/row:opacity-100"
+                  >
+                    <Pencil size={12} strokeWidth={1.6} />
+                  </button>
+                </div>
+              )
+            }
+
+            type FlatEntry = {
+              key: string
+              rank: number
+              updatedAt: string
+              render: () => ReactNode
+            }
+            const entries: FlatEntry[] = []
+
+            const includeNotice =
+              showServiceNoticesRow &&
+              (rosterFilter === 'all' ||
+                rosterFilter === 'system' ||
+                (rosterFilter === 'active' && noticeUnread > 0))
+            if (includeNotice) {
+              entries.push({
+                key: '__notice__',
+                rank: noticeUnread > 0 ? 90 : 30,
+                updatedAt: latestNotice?.updatedAt || '',
+                render: renderNoticeRow,
+              })
+            }
+
+            const filteredGroups = allGroups.filter((g) => {
+              const kind = effectiveGroupKind(g)
+              if (kind === 'state_machine') return false
+              const unread = Math.max(0, g.latest_seq - (readSeqs[g.id] ?? 0))
+              if (rosterFilter === 'agents' || rosterFilter === 'system') return false
+              if (rosterFilter === 'active' && unread === 0) return false
+              if (!qLower) return true
+              return (
+                g.name.toLowerCase().includes(qLower) ||
+                g.id.toLowerCase().includes(qLower) ||
+                g.description.toLowerCase().includes(qLower)
+              )
+            })
+
+            for (const g of filteredGroups) {
+              const kind = effectiveGroupKind(g)
+              const unread = Math.max(0, g.latest_seq - (readSeqs[g.id] ?? 0))
+              const pinned = pinnedSet.has(g.id)
+              entries.push({
+                key: `group:${g.id}`,
+                rank: pinned ? 75 : unread > 0 ? 60 : 35,
+                updatedAt: g.updated_at || '',
+                render: () => renderGroupRow(g, kind),
+              })
+            }
+
+            for (const a of displayedAgents) {
+              const at = previewsMap[a.id]?.at || a.updatedAt || ''
+              const isHub = a.id === 'intelligence-hub'
+              entries.push({
+                key: `agent:${a.id}`,
+                rank: isHub ? 100 : a.status === 'running' ? 80 : 40,
+                updatedAt: at,
+                render: () => renderAgentRow(a),
+              })
+            }
+
+            entries.sort((a, b) => {
+              if (a.rank !== b.rank) return b.rank - a.rank
+              return b.updatedAt.localeCompare(a.updatedAt)
+            })
+
+            if (entries.length === 0 && !agents.isLoading && !agents.isError) {
+              return (
+                <div className="px-2.5 py-6 text-center">
+                  <p className="text-xs text-muted-foreground">
+                    {rosterFilter === 'active' ? '暂无进行中或未读的会话' : '暂无匹配会话'}
+                  </p>
+                  {rosterFilter !== 'all' && (
+                    <button
+                      type="button"
+                      onClick={() => setRosterFilter('all')}
+                      className="mt-2 inline-flex h-7 items-center rounded-md bg-secondary px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+                    >
+                      查看全部
+                    </button>
+                  )}
+                </div>
+              )
+            }
+
+            return <>{entries.map((entry) => entry.render())}</>
           })()}
           {agents.isLoading && <p className="px-2.5 py-2 text-sm text-muted-foreground">正在读取…</p>}
           {agents.isError && (
             <p className="px-2.5 py-2 text-sm text-destructive">名单没有读到</p>
           )}
-          {agents.data?.length === 0 && (
-            <p className="px-2.5 py-2 text-sm text-muted-foreground">还没有智能体。</p>
-          )}
-          {rosterFilter === 'all' && !showServiceNoticesRow && visible.length === 0 && (agents.data?.length ?? 0) > 0 && (
-            <p className="px-2.5 py-2 text-sm text-muted-foreground">没有匹配的智能体。</p>
-          )}
-          {rosterFilter === 'active' &&
-            displayedAgents.length === 0 &&
-            !(showServiceNoticesRow && noticeUnread > 0) &&
-            (groupsQuery.data?.groups ?? []).every(
-              (g) => Math.max(0, g.latest_seq - (groupsQuery.data?.readSeqs?.[g.id] ?? 0)) === 0,
-            ) && (
-              <div className="px-2.5 py-6 text-center">
-                <p className="text-xs text-muted-foreground">暂无进行中或未读的会话</p>
-                <button
-                  type="button"
-                  onClick={() => setRosterFilter('all')}
-                  className="mt-2 inline-flex h-7 items-center rounded-md bg-secondary px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-accent"
-                >
-                  查看全部
-                </button>
-              </div>
-            )}
-          {displayedAgents.map((item) => {
-            const title = agentTitle(item)
-            const peer = item.deviceId
-              ? (hands.data ?? []).find((c) => c.id === item.deviceId)
-              : undefined
-            const deviceLabel = resolvedDeviceName(item, peer?.name)
-            const baseTitle = cleanAgentName(item, peer?.name)
-            const deviceOnline = peer?.online ?? false
-            const preview = previews.data?.[item.id]
-            const agentMeta =
-              liveBgMeta[`${item.id}:main`] ??
-              liveBgMeta[`${item.id}:user:${item.id}`] ??
-              Object.entries(liveBgMeta).find(([k]) => k.startsWith(`${item.id}:`))?.[1]
-            const avatarActivity = inferAvatarActivity({
-              status: item.status,
-              toolName: agentMeta?.toolName,
-              actionText: agentMeta?.action,
-            })
-            return (
-              <button
-                key={item.id}
-                type="button"
-                title={title}
-                className={`flex w-full items-center gap-3 rounded-lg px-2.5 py-2 text-left transition-colors ${
-                  item.id === agentId ? 'bg-sidebar-selected' : 'hover:bg-sidebar-hover'
-                }`}
-                onClick={() => openAgent(item.id)}
-              >
-                <span className="relative shrink-0">
-                  <Face
-                    name={baseTitle}
-                    seed={item.id}
-                    motion="lazy"
-                    status={item.status}
-                    activity={avatarActivity}
-                    className="size-10 text-[14px]"
-                  />
-                  {item.status === 'running' && (
-                    <span className="absolute -end-0.5 -bottom-0.5 size-2.5 rounded-full border-2 border-background bg-status-running" />
-                  )}
-                </span>
-                <span className="min-w-0 flex-1">
-                  <span className="flex items-baseline gap-2">
-                    <span className="min-w-0 flex-1 truncate text-[14px] font-normal text-foreground">
-                      {baseTitle}
-                    </span>
-                    {preview?.at && (
-                      <span className="shrink-0 text-[11px] tabular-nums text-[var(--extra-muted)]">
-                        {listTime(preview.at)}
-                      </span>
-                    )}
-                  </span>
-                  {deviceLabel && (
-                    <span className="mt-1 flex items-center">
-                      <span
-                        className={`inline-flex max-w-full items-center gap-1 rounded border px-1.5 py-0.5 text-[10.5px] leading-tight font-medium ${
-                          deviceOnline
-                            ? 'border-border-accent bg-background/80 text-foreground/90'
-                            : 'border-border/70 bg-muted/50 text-muted-foreground'
-                        }`}
-                      >
-                        <span
-                          className={`size-1.5 shrink-0 rounded-full ${
-                            deviceOnline ? 'bg-emerald-500' : 'bg-muted-foreground/50'
-                          }`}
-                        />
-                        <Laptop size={10} strokeWidth={1.6} className="shrink-0 opacity-80" />
-                        <span className="break-all">{deviceLabel}</span>
-                        {!deviceOnline && (
-                          <span className="shrink-0 text-[9.5px] font-normal text-muted-foreground">
-                            离线
-                          </span>
-                        )}
-                      </span>
-                    </span>
-                  )}
-                  <span className="mt-0.5 block truncate text-[12px] text-muted-foreground">
-                    {preview?.text || subtitle(item) || '主会话'}
-                  </span>
-                </span>
-              </button>
-            )
-          })}
         </div>
+        {!isMobile && rosterOpen && (
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="调整消息列表宽度"
+            aria-valuemin={ROSTER_MIN}
+            aria-valuemax={ROSTER_MAX}
+            aria-valuenow={Math.round(rosterWidth)}
+            tabIndex={0}
+            title="拖动调整宽度，双击恢复默认"
+            className={`absolute inset-y-0 -end-1.5 z-20 w-2 cursor-col-resize touch-none select-none after:absolute after:inset-y-0 after:start-0.5 after:transition-colors focus-visible:outline-none focus-visible:after:w-0.5 focus-visible:after:bg-foreground/50 ${
+              resizingRoster
+                ? 'after:w-0.5 after:bg-foreground/50'
+                : 'after:w-px hover:after:w-0.5 hover:after:bg-foreground/40'
+            }`}
+            onPointerDown={onRosterResizeDown}
+            onDoubleClick={resetRosterWidth}
+            onKeyDown={onRosterResizeKey}
+          />
+        )}
       </aside>
 
       {isServiceNotices ? (
@@ -3202,178 +3809,1009 @@ export function Messages() {
                 <Separator orientation="vertical" className="h-4" />
               </>
             )}
-            <button
-              type="button"
-              aria-label="切换会话"
-              aria-haspopup="dialog"
-              onClick={openSwitcher}
-              className="inline-flex h-7 max-w-60 shrink-0 items-center gap-1.5 rounded-md px-1.5 text-[14px] font-normal text-foreground hover:bg-muted lg:pointer-events-none"
-            >
-              <Face
-                name={selectedBaseName || name || agentId}
-                seed={agentId}
-                className="size-6 shrink-0 text-[11px]"
-              />
-              <span className="truncate">{selectedBaseName || name || agentId}</span>
-            </button>
             {activeAgentDevice && (() => {
               const boundPeer = (hands.data ?? []).find((c) => c.id === activeAgentDevice)
               const peerLabel = selectedBoundDevice || boundPeer?.name || activeAgentDevice
               const online = boundPeer?.online ?? false
               return (
-                <button
-                  type="button"
-                  title={`绑定设备：${peerLabel}（${online ? '在线' : '离线'}）· 点击查看智能体配置`}
-                  onClick={() => void navigate({ to: '/contacts', search: { agent: agentId } })}
-                  className={`inline-flex h-6 shrink-0 items-center gap-1.5 rounded-md border px-2 text-[11.5px] font-medium transition-colors ${
-                    online
-                      ? 'border-border-accent bg-muted/60 text-foreground hover:bg-muted'
-                      : 'border-border bg-muted/40 text-muted-foreground hover:bg-muted hover:text-foreground'
-                  }`}
-                >
-                  <span
-                    className={`size-1.5 shrink-0 rounded-full ${online ? 'bg-emerald-500' : 'bg-muted-foreground/50'}`}
-                  />
-                  <Laptop size={11.5} strokeWidth={1.6} className="shrink-0 opacity-80" />
-                  <span className="whitespace-nowrap">{peerLabel}</span>
-                  {!online && (
-                    <span className="text-[10px] font-normal text-muted-foreground">离线</span>
-                  )}
-                </button>
+                <>
+                  <button
+                    type="button"
+                    title={`绑定设备：${peerLabel}（${online ? '在线' : '离线'}）· 点击查看智能体配置`}
+                    onClick={() => void navigate({ to: '/contacts', search: { agent: agentId } })}
+                    className={`inline-flex h-6 shrink-0 items-center gap-1.5 rounded-md border px-2 text-[11.5px] font-medium transition-colors ${
+                      online
+                        ? 'border-border-accent bg-muted/60 text-foreground hover:bg-muted'
+                        : 'border-border bg-muted/40 text-muted-foreground hover:bg-muted hover:text-foreground'
+                    }`}
+                  >
+                    <span
+                      className={`size-1.5 shrink-0 rounded-full ${online ? 'bg-emerald-500' : 'bg-muted-foreground/50'}`}
+                    />
+                    <Laptop size={11.5} strokeWidth={1.6} className="shrink-0 opacity-80" />
+                    <span className="whitespace-nowrap">{peerLabel}</span>
+                    {!online && (
+                      <span className="text-[10px] font-normal text-muted-foreground">离线</span>
+                    )}
+                  </button>
+                  <Separator orientation="vertical" className="h-4" />
+                </>
               )
             })()}
-            <Separator orientation="vertical" className="h-4" />
-            <div ref={tabsRef} className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
-              {openWindows
-                .filter((item) => !isTriadSessionId(item.id))
-                .map((item) => {
-                const active = !activeFileTab && item.id === sessionId
-                const isMain = item.id === 'main' || item.id === `user:${agentId}`
-                const title = item.title || (isMain ? '主会话' : '会话')
-                const closable = !isMain
+            {(() => {
+              const regularWindows = openWindows.filter((item) => !isTriadSessionId(item.id))
+              const {
+                mainWindow,
+                userWindows,
+                activeSystemWindows,
+                groupWindows,
+                archivedList,
+                activeMainChild,
+                activeGroupWindow,
+                activeUserWindow,
+                activeArchivedWindow,
+              } = partitionSessionWindows(regularWindows, archivedWindows, sessionId, agentId)
+              const isMainActive =
+                !activeFileTab &&
+                (sessionId === 'main' ||
+                  sessionId === `user:${agentId}` ||
+                  (Boolean(mainWindow) && sessionId === mainWindow?.id))
+              const mainSlotActive = !activeFileTab && (isMainActive || Boolean(activeMainChild))
+              const groupSlotActive = !activeFileTab && Boolean(activeGroupWindow)
+              const userSlotActive = !activeFileTab && Boolean(activeUserWindow)
+              const archivedSlotActive = !activeFileTab && Boolean(activeArchivedWindow)
+              const displayGroup = activeGroupWindow ?? groupWindows[0] ?? null
+              const displayUser = activeUserWindow ?? userWindows[0] ?? null
+
+              const runningSystemCount = activeSystemWindows.filter(
+                (item) => item.status === 'running',
+              ).length
+              const runningGroupCount = groupWindows.filter(
+                (item) => item.status === 'running',
+              ).length
+              const runningUserCount = userWindows.filter(
+                (item) => item.status === 'running',
+              ).length
+
+              const mainSessionLabel = selectedBaseName || name || '主会话'
+              const tabNeedle = desktopTabsQuery.trim().toLowerCase()
+              const matchesWindowNeedle = (item: { id: string; title: string }) => {
+                if (!tabNeedle) return true
+                const isMain = isMainSessionWindow(item, agentId)
+                const title = item.title || (isMain ? mainSessionLabel : '会话')
                 return (
-                  <div key={item.id} className="group relative flex flex-none items-center">
-                    <button
-                      type="button"
-                      data-session={item.id}
-                      className={`inline-flex h-7 max-w-52 items-center gap-1.5 rounded-md px-2.5 text-[13px] font-normal ${closable ? 'group-hover:pe-6' : ''} ${active ? 'bg-muted text-foreground' : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground'}`}
-                      title={[title, item.windowType && `类型：${item.windowType}`, item.taskRef && `任务：${item.taskRef.ownerAgentId} / ${item.taskRef.taskId}`].filter(Boolean).join('\n')}
-                      onClick={() => openAgent(agentId, isMain ? '' : item.id)}
-                    >
-                      {item.status === 'running' && (
-                        <Loader2
-                          size={12}
-                          strokeWidth={1.5}
-                          className="size-3 shrink-0 animate-spin text-status-running"
-                          aria-label="运行中"
-                        />
-                      )}
-                      <span className="min-w-0 truncate">{title}</span>
-                      {item.windowType && <span className="shrink-0 rounded bg-background/60 px-1 text-[10px] text-muted-foreground">{item.windowType}</span>}
-                    </button>
-                    {closable && closing !== item.id && (
-                      <button
-                        type="button"
-                        aria-label={`关闭 ${title}`}
-                        className="absolute end-1 hidden size-4 items-center justify-center rounded-sm text-muted-foreground hover:text-foreground group-hover:flex"
-                        onClick={() => setClosing(item.id)}
-                      >
-                        <X size={11} strokeWidth={1.5} />
-                      </button>
-                    )}
-                    {closing === item.id && (
-                      <button
-                        type="button"
-                        className="ms-1 text-[11px] text-destructive"
-                        onClick={() => confirmCloseWindow(item.id)}
-                      >
-                        确认关闭
-                      </button>
-                    )}
-                  </div>
+                  title.toLowerCase().includes(tabNeedle) ||
+                  item.id.toLowerCase().includes(tabNeedle)
                 )
-              })}
-              <button
-                type="button"
-                className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-40"
-                aria-label="新建会话"
-                disabled={stillSending || !selected}
-                onClick={openCreateDialog}
-              >
-                <Plus size={14} strokeWidth={1.5} />
-              </button>
-              {agentFileTabs.length > 0 && (
-                <Separator orientation="vertical" className="mx-0.5 h-3.5 shrink-0" />
-              )}
-              {agentFileTabs.map((tab) => {
-                const active = activeFileTab?.id === tab.id
-                const label = tabLabels[tab.id] || tab.path
-                return (
-                  <div key={tab.id} className="group relative flex flex-none items-center">
-                    <button
-                      type="button"
-                      data-file-tab={tab.id}
-                      title={tab.path}
-                      className={`inline-flex h-7 max-w-52 items-center gap-1.5 rounded-md px-2.5 pe-6 font-mono text-[12.5px] font-normal transition-colors ${
-                        active
-                          ? 'bg-muted text-foreground'
-                          : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground'
-                      }`}
-                      onClick={() =>
-                        void navigate({
-                          to: '/',
-                          search: {
-                            agent: agentId,
-                            window: windowId,
-                            file: tab.path,
-                            ...(tab.lineStart ? { line: tab.lineStart } : {}),
-                          },
-                        })
-                      }
-                      onAuxClick={(event) => {
-                        if (event.button === 1) {
-                          event.preventDefault()
-                          closeFileTab(tab.id)
+              }
+              const filteredActiveSystem = activeSystemWindows.filter(matchesWindowNeedle)
+              const filteredArchived = archivedList.filter(matchesWindowNeedle)
+              const filteredGroupWindows = groupWindows.filter(matchesWindowNeedle)
+              const filteredUserWindows = userWindows.filter(matchesWindowNeedle)
+
+              const toggleMenu = (target: 'main' | 'group' | 'user' | 'archived') => {
+                setDesktopTabsMenu((prev) => {
+                  const next = prev === target ? null : target
+                  setDesktopTabsQuery('')
+                  return next
+                })
+              }
+
+              const mainChildCompact = activeMainChild
+                ? formatCompactSessionLabel(
+                    activeMainChild.item.title || activeMainChild.item.id,
+                    false,
+                  )
+                : null
+              const displayGroupCompact = displayGroup
+                ? formatCompactSessionLabel(displayGroup.title || displayGroup.id, false)
+                : null
+              const displayUserCompact = displayUser
+                ? formatCompactSessionLabel(displayUser.title || '会话', false)
+                : null
+              const activeArchivedCompact = activeArchivedWindow
+                ? formatCompactSessionLabel(
+                    activeArchivedWindow.title || activeArchivedWindow.id,
+                    false,
+                  )
+                : null
+
+              return (
+                <div
+                  ref={desktopTabsMenuRef}
+                  className="flex min-w-0 flex-1 items-center gap-1"
+                >
+                  {/* 槽位 1：主会话及系统创建的活跃窗口（原地标题切换） */}
+                  <div className="relative flex shrink-0 items-center">
+                    {mainSlotActive ? (
+                      <button
+                        type="button"
+                        data-session={activeMainChild?.item.id ?? mainWindow?.id ?? 'main'}
+                        aria-label="主会话与系统窗口"
+                        aria-expanded={desktopTabsMenu === 'main'}
+                        aria-haspopup="menu"
+                        title={
+                          activeMainChild && mainChildCompact
+                            ? `${mainChildCompact.full}\n点击切换 ${mainSessionLabel} 或其他窗口`
+                            : `${mainSessionLabel}${activeSystemWindows.length > 0 ? `（含 ${activeSystemWindows.length} 个窗口）` : ''}`
                         }
-                      }}
-                    >
-                      <SubtleFileIcon
-                        target={{
-                          isDirectory: tab.kind === 'directory',
-                          displayBase: label,
-                        }}
-                        className="size-3.5 shrink-0 text-muted-foreground"
-                      />
-                      <span className="min-w-0 truncate">{label}</span>
-                    </button>
-                    <button
-                      type="button"
-                      aria-label={`关闭 ${label}`}
-                      className={`absolute end-1 inline-flex size-4 items-center justify-center rounded-sm text-muted-foreground transition-opacity hover:text-foreground ${
-                        active ? 'flex' : 'hidden group-hover:flex'
-                      }`}
-                      onClick={(event) => {
-                        event.stopPropagation()
-                        closeFileTab(tab.id)
-                      }}
-                    >
-                      <X size={11} strokeWidth={1.5} />
-                    </button>
+                        onClick={() => toggleMenu('main')}
+                        className={`inline-flex h-7 max-w-[216px] items-center gap-1.5 rounded-lg px-2.5 text-[12.5px] font-medium transition-all ${
+                          activeMainChild
+                            ? 'border border-brand/35 bg-brand/10 text-foreground'
+                            : 'bg-[var(--list-selected)] text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.03)] ring-1 ring-[var(--list-selected-border)] dark:shadow-none'
+                        }`}
+                      >
+                        {activeMainChild ? (
+                          activeMainChild.item.status === 'running' ? (
+                            <Loader2
+                              size={12}
+                              strokeWidth={1.6}
+                              className="size-3 shrink-0 animate-spin text-status-running"
+                              aria-label="运行中"
+                            />
+                          ) : (
+                            <Layers size={11.5} strokeWidth={1.6} className="shrink-0 opacity-75" />
+                          )
+                        ) : mainWindow?.status === 'running' || runningSystemCount > 0 ? (
+                          <Loader2
+                            size={12}
+                            strokeWidth={1.6}
+                            className="size-3 shrink-0 animate-spin text-status-running"
+                            aria-label="运行中"
+                          />
+                        ) : null}
+                        {activeMainChild && mainChildCompact ? (
+                          <>
+                            {mainChildCompact.badge ? (
+                              <span className="shrink-0 font-mono text-[10.5px] text-muted-foreground">
+                                {mainChildCompact.badge}
+                              </span>
+                            ) : null}
+                            <span className="min-w-0 truncate">{mainChildCompact.text}</span>
+                          </>
+                        ) : (
+                          <>
+                            <span className="min-w-0 truncate">{mainSessionLabel}</span>
+                            {activeSystemWindows.length > 0 && (
+                              <span className="shrink-0 rounded bg-background/80 px-1 text-[10px] tabular-nums text-muted-foreground">
+                                {activeSystemWindows.length}
+                              </span>
+                            )}
+                          </>
+                        )}
+                        <ChevronDown size={11.5} className="shrink-0 opacity-70" />
+                      </button>
+                    ) : (
+                      <div className="inline-flex h-7 max-w-[216px] items-center rounded-md text-[12.5px] text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground">
+                        <button
+                          type="button"
+                          data-session={mainWindow?.id ?? 'main'}
+                          title={`返回 ${mainSessionLabel}`}
+                          onClick={() => {
+                            openAgent(agentId, '')
+                            setDesktopTabsMenu(null)
+                          }}
+                          className="inline-flex h-full min-w-0 items-center gap-1.5 rounded-s-md ps-2 pe-1 font-normal"
+                        >
+                          {(mainWindow?.status === 'running' || runningSystemCount > 0) && (
+                            <Loader2
+                              size={12}
+                              strokeWidth={1.6}
+                              className="size-3 shrink-0 animate-spin text-status-running"
+                              aria-label="运行中"
+                            />
+                          )}
+                          <span className="min-w-0 truncate">{mainSessionLabel}</span>
+                          {activeSystemWindows.length > 0 && (
+                            <span className="shrink-0 rounded bg-muted px-1 text-[10px] tabular-nums text-muted-foreground">
+                              {activeSystemWindows.length}
+                            </span>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          aria-label="主会话与系统窗口"
+                          aria-expanded={desktopTabsMenu === 'main'}
+                          aria-haspopup="menu"
+                          title={`展开 ${mainSessionLabel} 与其他窗口`}
+                          onClick={() => toggleMenu('main')}
+                          className="inline-flex h-full shrink-0 items-center justify-center rounded-e-md px-1 hover:bg-muted"
+                        >
+                          <ChevronDown size={11.5} className="opacity-75" />
+                        </button>
+                      </div>
+                    )}
+
+                    {desktopTabsMenu === 'main' && (
+                      <div
+                        role="menu"
+                        aria-label="主会话与系统窗口列表"
+                        className="absolute start-0 top-full z-40 mt-1.5 flex max-h-[65vh] w-84 max-w-[calc(100vw-2rem)] flex-col rounded-xl border border-border-accent bg-popover p-1.5 shadow-xl shadow-black/30"
+                      >
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            openAgent(agentId, '')
+                            setDesktopTabsMenu(null)
+                            setDesktopTabsQuery('')
+                          }}
+                          className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors hover:bg-accent/60 ${
+                            isMainActive ? 'bg-accent font-medium text-foreground' : 'text-foreground/90'
+                          }`}
+                        >
+                          <span className="flex size-3.5 shrink-0 items-center justify-center">
+                            {mainWindow?.status === 'running' ? (
+                              <Loader2
+                                size={12}
+                                strokeWidth={1.6}
+                                className="animate-spin text-status-running"
+                              />
+                            ) : isMainActive ? (
+                              <Check size={12} strokeWidth={1.8} className="text-foreground" />
+                            ) : null}
+                          </span>
+                          <span className="flex-1 truncate">{mainSessionLabel}</span>
+                        </button>
+
+                        {activeSystemWindows.length > 0 && (
+                          <>
+                            <Separator className="my-1.5" />
+                            {activeSystemWindows.length >= 6 && (
+                              <label className="mb-1.5 flex h-7 shrink-0 items-center rounded-md bg-muted/80 px-2 focus-within:bg-muted focus-within:ring-1 focus-within:ring-border-accent">
+                                <Search
+                                  size={12.5}
+                                  strokeWidth={1.6}
+                                  className="me-1.5 shrink-0 text-muted-foreground"
+                                />
+                                <input
+                                  autoFocus
+                                  value={desktopTabsQuery}
+                                  onChange={(event) => setDesktopTabsQuery(event.target.value)}
+                                  placeholder="搜索窗口编号或标题…"
+                                  className="w-full bg-transparent text-xs text-foreground placeholder:text-muted-foreground outline-none"
+                                />
+                              </label>
+                            )}
+                            <div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto">
+                              {filteredActiveSystem.map((item) => {
+                                const active = !activeFileTab && item.id === sessionId
+                                const title = item.title || item.id
+                                const compact = formatCompactSessionLabel(title, false)
+                                return (
+                                  <div
+                                    key={item.id}
+                                    className="group flex items-center gap-1 rounded-lg hover:bg-accent/60"
+                                  >
+                                    <button
+                                      type="button"
+                                      role="menuitem"
+                                      title={compact.full}
+                                      onClick={() => {
+                                        openAgent(agentId, item.id)
+                                        setDesktopTabsMenu(null)
+                                        setDesktopTabsQuery('')
+                                      }}
+                                      className={`flex min-w-0 flex-1 items-start gap-2 rounded-lg px-2 py-1.5 text-left text-xs ${
+                                        active
+                                          ? 'bg-accent font-medium text-foreground'
+                                          : 'text-foreground/90'
+                                      }`}
+                                    >
+                                      <span className="mt-0.5 flex size-3.5 shrink-0 items-center justify-center">
+                                        {item.status === 'running' ? (
+                                          <Loader2
+                                            size={12}
+                                            strokeWidth={1.6}
+                                            className="animate-spin text-status-running"
+                                          />
+                                        ) : active ? (
+                                          <Check
+                                            size={12}
+                                            strokeWidth={1.8}
+                                            className="text-foreground"
+                                          />
+                                        ) : (
+                                          <Layers
+                                            size={11.5}
+                                            strokeWidth={1.5}
+                                            className="text-muted-foreground"
+                                          />
+                                        )}
+                                      </span>
+                                      <span className="min-w-0 flex-1">
+                                        <span className="flex items-start gap-1.5">
+                                          {compact.badge ? (
+                                            <span className="mt-0.5 shrink-0 rounded bg-muted px-1 font-mono text-[10.5px] text-muted-foreground">
+                                              {compact.badge}
+                                            </span>
+                                          ) : null}
+                                          <span className="line-clamp-2 min-w-0 flex-1 break-words leading-snug">
+                                            {compact.text}
+                                          </span>
+                                        </span>
+                                      </span>
+                                    </button>
+                                    {!isHubMindWindow(item) && closing !== item.id && (
+                                      <button
+                                        type="button"
+                                        aria-label={`关闭 ${title}`}
+                                        onClick={() => setClosing(item.id)}
+                                        className="me-1 inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+                                      >
+                                        <X size={12} strokeWidth={1.6} />
+                                      </button>
+                                    )}
+                                    {!isHubMindWindow(item) && closing === item.id && (
+                                      <button
+                                        type="button"
+                                        onClick={() => confirmCloseWindow(item.id)}
+                                        className="me-1.5 shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium text-destructive hover:bg-destructive/10"
+                                      >
+                                        确认关闭
+                                      </button>
+                                    )}
+                                  </div>
+                                )
+                              })}
+                              {filteredActiveSystem.length === 0 && (
+                                <p className="px-2 py-3 text-center text-xs text-muted-foreground">
+                                  没有匹配的窗口
+                                </p>
+                              )}
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    )}
                   </div>
-                )
-              })}
-            </div>
-            {selected && (
-              <div className="flex shrink-0 items-center gap-1">
-                <Separator orientation="vertical" className="mx-1 h-4 shrink-0" />
-                <TriadHeaderStrip
-                  activeSessionId={sessionId}
-                  hasActiveFileTab={Boolean(activeFileTab)}
-                  overview={triadOverview.data}
-                  onSelectSession={(sid) => openAgent(agentId, sid)}
-                />
-              </div>
-            )}
+
+                  {/* 槽位 2：群聊窗口（主会话右侧；无群聊则不渲染，有则默认展示最新且未选中，选中后原地切换） */}
+                  {displayGroup && displayGroupCompact && (
+                    <div className="relative flex shrink-0 items-center">
+                      {groupSlotActive ? (
+                        <button
+                          type="button"
+                          data-session={displayGroup.id}
+                          aria-label="群聊窗口"
+                          aria-expanded={desktopTabsMenu === 'group'}
+                          aria-haspopup="menu"
+                          title={`群聊窗口：${displayGroupCompact.full}`}
+                          onClick={() => toggleMenu('group')}
+                          className="inline-flex h-7 max-w-[208px] items-center gap-1.5 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-2 text-[12.5px] font-medium text-foreground transition-colors"
+                        >
+                          {displayGroup.status === 'running' || runningGroupCount > 0 ? (
+                            <Loader2
+                              size={12}
+                              strokeWidth={1.6}
+                              className="size-3 shrink-0 animate-spin text-status-running"
+                              aria-label="运行中"
+                            />
+                          ) : (
+                            <Users
+                              size={12}
+                              strokeWidth={1.6}
+                              className="shrink-0 text-emerald-600 opacity-85 dark:text-emerald-400"
+                            />
+                          )}
+                          {displayGroupCompact.badge ? (
+                            <span className="shrink-0 text-[10.5px] font-medium text-emerald-700 dark:text-emerald-300">
+                              {displayGroupCompact.badge}
+                            </span>
+                          ) : null}
+                          <span className="min-w-0 truncate">{displayGroupCompact.text}</span>
+                          {groupWindows.length > 1 && (
+                            <span className="shrink-0 rounded bg-background/80 px-1 text-[10px] tabular-nums text-muted-foreground">
+                              {groupWindows.length}
+                            </span>
+                          )}
+                          <ChevronDown size={11.5} className="shrink-0 opacity-70" />
+                        </button>
+                      ) : (
+                        <div className="inline-flex h-7 max-w-[208px] items-center rounded-md text-[12.5px] text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground">
+                          <button
+                            type="button"
+                            data-session={displayGroup.id}
+                            title={`最新群聊：${displayGroupCompact.full}`}
+                            onClick={() => {
+                              openAgent(agentId, displayGroup.id)
+                              setDesktopTabsMenu(null)
+                            }}
+                            className="inline-flex h-full min-w-0 items-center gap-1.5 rounded-s-md ps-2 pe-1 font-normal"
+                          >
+                            {runningGroupCount > 0 ? (
+                              <Loader2
+                                size={12}
+                                strokeWidth={1.6}
+                                className="size-3 shrink-0 animate-spin text-status-running"
+                                aria-label="运行中"
+                              />
+                            ) : (
+                              <Users
+                                size={12}
+                                strokeWidth={1.6}
+                                className="shrink-0 text-emerald-600/80 dark:text-emerald-400/80"
+                              />
+                            )}
+                            {displayGroupCompact.badge ? (
+                              <span className="shrink-0 text-[10.5px] font-medium text-emerald-700/85 dark:text-emerald-300/85">
+                                {displayGroupCompact.badge}
+                              </span>
+                            ) : null}
+                            <span className="min-w-0 truncate">{displayGroupCompact.text}</span>
+                            {groupWindows.length > 1 && (
+                              <span className="shrink-0 rounded bg-muted px-1 text-[10px] tabular-nums text-muted-foreground">
+                                {groupWindows.length}
+                              </span>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            aria-label="群聊窗口"
+                            aria-expanded={desktopTabsMenu === 'group'}
+                            aria-haspopup="menu"
+                            title={`切换群聊窗口 (${groupWindows.length})`}
+                            onClick={() => toggleMenu('group')}
+                            className="inline-flex h-full shrink-0 items-center justify-center rounded-e-md px-1 hover:bg-muted"
+                          >
+                            <ChevronDown size={11.5} className="opacity-75" />
+                          </button>
+                        </div>
+                      )}
+
+                      {desktopTabsMenu === 'group' && (
+                        <div
+                          role="menu"
+                          aria-label="群聊窗口列表"
+                          className="absolute start-0 top-full z-40 mt-1.5 flex max-h-[65vh] w-84 max-w-[calc(100vw-2rem)] flex-col rounded-xl border border-border-accent bg-popover p-1.5 shadow-xl shadow-black/30"
+                        >
+                          <div className="mb-1 flex items-center justify-between px-2 py-1 text-[11px] font-medium text-muted-foreground">
+                            <span>群聊窗口（{groupWindows.length}）</span>
+                            {runningGroupCount > 0 && (
+                              <span className="text-status-running">{runningGroupCount} 运行中</span>
+                            )}
+                          </div>
+                          {groupWindows.length >= 6 && (
+                            <label className="mb-1.5 flex h-7 shrink-0 items-center rounded-md bg-muted/80 px-2 focus-within:bg-muted focus-within:ring-1 focus-within:ring-border-accent">
+                              <Search
+                                size={12.5}
+                                strokeWidth={1.6}
+                                className="me-1.5 shrink-0 text-muted-foreground"
+                              />
+                              <input
+                                autoFocus
+                                value={desktopTabsQuery}
+                                onChange={(event) => setDesktopTabsQuery(event.target.value)}
+                                placeholder="筛选群聊窗口…"
+                                className="w-full bg-transparent text-xs text-foreground placeholder:text-muted-foreground outline-none"
+                              />
+                            </label>
+                          )}
+                          <div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto">
+                            {filteredGroupWindows.map((item) => {
+                              const active = !activeFileTab && item.id === sessionId
+                              const title = item.title || item.id
+                              const compact = formatCompactSessionLabel(title, false)
+                              return (
+                                <div
+                                  key={item.id}
+                                  className="group flex items-center gap-1 rounded-lg hover:bg-accent/60"
+                                >
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    title={compact.full}
+                                    onClick={() => {
+                                      openAgent(agentId, item.id)
+                                      setDesktopTabsMenu(null)
+                                      setDesktopTabsQuery('')
+                                    }}
+                                    className={`flex min-w-0 flex-1 items-start gap-2 rounded-lg px-2 py-1.5 text-left text-xs ${
+                                      active
+                                        ? 'bg-accent font-medium text-foreground'
+                                        : 'text-foreground/90'
+                                    }`}
+                                  >
+                                    <span className="mt-0.5 flex size-3.5 shrink-0 items-center justify-center">
+                                      {item.status === 'running' ? (
+                                        <Loader2
+                                          size={12}
+                                          strokeWidth={1.6}
+                                          className="animate-spin text-status-running"
+                                        />
+                                      ) : active ? (
+                                        <Check size={12} strokeWidth={1.8} className="text-foreground" />
+                                      ) : (
+                                        <Users
+                                          size={11.5}
+                                          strokeWidth={1.5}
+                                          className="text-emerald-600/80 dark:text-emerald-400/80"
+                                        />
+                                      )}
+                                    </span>
+                                    <span className="min-w-0 flex-1">
+                                      <span className="flex items-start gap-1.5">
+                                        {compact.badge ? (
+                                          <span className="mt-0.5 shrink-0 rounded bg-emerald-500/12 px-1 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                                            {compact.badge}
+                                          </span>
+                                        ) : null}
+                                        <span className="line-clamp-2 min-w-0 flex-1 break-words leading-snug">
+                                          {compact.text}
+                                        </span>
+                                      </span>
+                                    </span>
+                                  </button>
+                                  {closing !== item.id && (
+                                    <button
+                                      type="button"
+                                      aria-label={`关闭 ${title}`}
+                                      onClick={() => setClosing(item.id)}
+                                      className="me-1 inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+                                    >
+                                      <X size={12} strokeWidth={1.6} />
+                                    </button>
+                                  )}
+                                  {closing === item.id && (
+                                    <button
+                                      type="button"
+                                      onClick={() => confirmCloseWindow(item.id)}
+                                      className="me-1.5 shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium text-destructive hover:bg-destructive/10"
+                                    >
+                                      确认关闭
+                                    </button>
+                                  )}
+                                </div>
+                              )
+                            })}
+                            {filteredGroupWindows.length === 0 && (
+                              <p className="px-2 py-3 text-center text-xs text-muted-foreground">
+                                没有匹配的群聊窗口
+                              </p>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* 槽位 3：用户自建窗口（群聊右侧；无自建窗口则不渲染，有则默认展示最新且未选中，选中后原地切换） */}
+                  {displayUser && displayUserCompact && (
+                    <div className="relative flex shrink-0 items-center">
+                      {userSlotActive ? (
+                        <button
+                          type="button"
+                          data-session={displayUser.id}
+                          aria-label="用户会话"
+                          aria-expanded={desktopTabsMenu === 'user'}
+                          aria-haspopup="menu"
+                          title={`用户会话：${displayUserCompact.full}`}
+                          onClick={() => toggleMenu('user')}
+                          className="inline-flex h-7 max-w-[208px] items-center gap-1.5 rounded-md bg-muted px-2 text-[12.5px] font-medium text-foreground ring-1 ring-border/70 transition-colors"
+                        >
+                          {displayUser.status === 'running' || runningUserCount > 0 ? (
+                            <Loader2
+                              size={12}
+                              strokeWidth={1.6}
+                              className="size-3 shrink-0 animate-spin text-status-running"
+                              aria-label="运行中"
+                            />
+                          ) : (
+                            <MessageSquare size={12} strokeWidth={1.6} className="shrink-0 opacity-75" />
+                          )}
+                          <span className="min-w-0 truncate">{displayUserCompact.text}</span>
+                          {userWindows.length > 1 && (
+                            <span className="shrink-0 rounded bg-background/80 px-1 text-[10px] tabular-nums text-muted-foreground">
+                              {userWindows.length}
+                            </span>
+                          )}
+                          <ChevronDown size={11.5} className="shrink-0 opacity-70" />
+                        </button>
+                      ) : (
+                        <div className="inline-flex h-7 max-w-[208px] items-center rounded-md text-[12.5px] text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground">
+                          <button
+                            type="button"
+                            data-session={displayUser.id}
+                            title={`最新自建会话：${displayUserCompact.full}`}
+                            onClick={() => {
+                              openAgent(agentId, displayUser.id)
+                              setDesktopTabsMenu(null)
+                            }}
+                            className="inline-flex h-full min-w-0 items-center gap-1.5 rounded-s-md ps-2 pe-1 font-normal"
+                          >
+                            {runningUserCount > 0 ? (
+                              <Loader2
+                                size={12}
+                                strokeWidth={1.6}
+                                className="size-3 shrink-0 animate-spin text-status-running"
+                                aria-label="运行中"
+                              />
+                            ) : (
+                              <MessageSquare size={12} strokeWidth={1.6} className="shrink-0 opacity-75" />
+                            )}
+                            <span className="min-w-0 truncate">{displayUserCompact.text}</span>
+                            {userWindows.length > 1 && (
+                              <span className="shrink-0 rounded bg-muted px-1 text-[10px] tabular-nums text-muted-foreground">
+                                {userWindows.length}
+                              </span>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            aria-label="用户会话"
+                            aria-expanded={desktopTabsMenu === 'user'}
+                            aria-haspopup="menu"
+                            title={`切换用户会话 (${userWindows.length})`}
+                            onClick={() => toggleMenu('user')}
+                            className="inline-flex h-full shrink-0 items-center justify-center rounded-e-md px-1 hover:bg-muted"
+                          >
+                            <ChevronDown size={11.5} className="opacity-75" />
+                          </button>
+                        </div>
+                      )}
+
+                      {desktopTabsMenu === 'user' && (
+                        <div
+                          role="menu"
+                          aria-label="用户会话列表"
+                          className="absolute start-0 top-full z-40 mt-1.5 flex max-h-[65vh] w-84 max-w-[calc(100vw-2rem)] flex-col rounded-xl border border-border-accent bg-popover p-1.5 shadow-xl shadow-black/30"
+                        >
+                          <div className="mb-1 flex items-center justify-between px-2 py-1 text-[11px] font-medium text-muted-foreground">
+                            <span>自建会话（{userWindows.length}）</span>
+                            {runningUserCount > 0 && (
+                              <span className="text-status-running">{runningUserCount} 运行中</span>
+                            )}
+                          </div>
+                          {userWindows.length >= 6 && (
+                            <label className="mb-1.5 flex h-7 shrink-0 items-center rounded-md bg-muted/80 px-2 focus-within:bg-muted focus-within:ring-1 focus-within:ring-border-accent">
+                              <Search
+                                size={12.5}
+                                strokeWidth={1.6}
+                                className="me-1.5 shrink-0 text-muted-foreground"
+                              />
+                              <input
+                                autoFocus
+                                value={desktopTabsQuery}
+                                onChange={(event) => setDesktopTabsQuery(event.target.value)}
+                                placeholder="筛选自建会话…"
+                                className="w-full bg-transparent text-xs text-foreground placeholder:text-muted-foreground outline-none"
+                              />
+                            </label>
+                          )}
+                          <div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto">
+                            {filteredUserWindows.map((item) => {
+                              const active = !activeFileTab && item.id === sessionId
+                              const title = item.title || '会话'
+                              const compact = formatCompactSessionLabel(title, false)
+                              return (
+                                <div
+                                  key={item.id}
+                                  className="group flex items-center gap-1 rounded-lg hover:bg-accent/60"
+                                >
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    title={compact.full}
+                                    onClick={() => {
+                                      openAgent(agentId, item.id)
+                                      setDesktopTabsMenu(null)
+                                      setDesktopTabsQuery('')
+                                    }}
+                                    className={`flex min-w-0 flex-1 items-start gap-2 rounded-lg px-2 py-1.5 text-left text-xs ${
+                                      active
+                                        ? 'bg-accent font-medium text-foreground'
+                                        : 'text-foreground/90'
+                                    }`}
+                                  >
+                                    <span className="mt-0.5 flex size-3.5 shrink-0 items-center justify-center">
+                                      {item.status === 'running' ? (
+                                        <Loader2
+                                          size={12}
+                                          strokeWidth={1.6}
+                                          className="animate-spin text-status-running"
+                                        />
+                                      ) : active ? (
+                                        <Check size={12} strokeWidth={1.8} className="text-foreground" />
+                                      ) : (
+                                        <MessageSquare
+                                          size={11.5}
+                                          strokeWidth={1.5}
+                                          className="text-muted-foreground"
+                                        />
+                                      )}
+                                    </span>
+                                    <span className="min-w-0 flex-1">
+                                      <span className="line-clamp-2 block break-words leading-snug">
+                                        {compact.text}
+                                      </span>
+                                    </span>
+                                  </button>
+                                  {closing !== item.id && (
+                                    <button
+                                      type="button"
+                                      aria-label={`关闭 ${title}`}
+                                      onClick={() => setClosing(item.id)}
+                                      className="me-1 inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+                                    >
+                                      <X size={12} strokeWidth={1.6} />
+                                    </button>
+                                  )}
+                                  {closing === item.id && (
+                                    <button
+                                      type="button"
+                                      onClick={() => confirmCloseWindow(item.id)}
+                                      className="me-1.5 shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium text-destructive hover:bg-destructive/10"
+                                    >
+                                      确认关闭
+                                    </button>
+                                  )}
+                                </div>
+                              )
+                            })}
+                            {filteredUserWindows.length === 0 && (
+                              <p className="px-2 py-3 text-center text-xs text-muted-foreground">
+                                没有匹配的自建会话
+                              </p>
+                            )}
+                          </div>
+                          <div className="mt-1 border-t border-border/60 pt-1">
+                            <button
+                              type="button"
+                              disabled={stillSending || !selected}
+                              onClick={() => {
+                                setDesktopTabsMenu(null)
+                                setDesktopTabsQuery('')
+                                openCreateDialog()
+                              }}
+                              className="flex h-7 w-full items-center gap-1.5 rounded-lg px-2 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-40"
+                            >
+                              <Plus size={13} strokeWidth={1.6} />
+                              <span>新建会话</span>
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* 槽位 4：归档窗口（与群聊同样式，无归档则不渲染，选中后原地显示当前归档标题） */}
+                  {archivedList.length > 0 && (
+                    <div className="relative flex shrink-0 items-center">
+                      {archivedSlotActive && activeArchivedWindow && activeArchivedCompact ? (
+                        <button
+                          type="button"
+                          data-session={activeArchivedWindow.id}
+                          aria-label="归档窗口"
+                          aria-expanded={desktopTabsMenu === 'archived'}
+                          aria-haspopup="menu"
+                          title={`归档窗口：${activeArchivedCompact.full}`}
+                          onClick={() => toggleMenu('archived')}
+                          className="inline-flex h-7 max-w-[216px] items-center gap-1.5 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 text-[12.5px] font-medium text-foreground transition-colors"
+                        >
+                          <Archive
+                            size={12}
+                            strokeWidth={1.6}
+                            className="shrink-0 text-amber-600 opacity-85 dark:text-amber-400"
+                          />
+                          <span className="shrink-0 text-[10.5px] font-medium text-amber-700 dark:text-amber-300">
+                            归档
+                          </span>
+                          {activeArchivedCompact.badge ? (
+                            <span className="shrink-0 font-mono text-[10.5px] text-muted-foreground">
+                              {activeArchivedCompact.badge}
+                            </span>
+                          ) : null}
+                          <span className="min-w-0 truncate">{activeArchivedCompact.text}</span>
+                          {archivedList.length > 1 && (
+                            <span className="shrink-0 rounded bg-background/80 px-1 text-[10px] tabular-nums text-muted-foreground">
+                              {archivedList.length}
+                            </span>
+                          )}
+                          <ChevronDown size={11.5} className="shrink-0 opacity-70" />
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          aria-label="归档窗口"
+                          aria-expanded={desktopTabsMenu === 'archived'}
+                          aria-haspopup="menu"
+                          title={`归档窗口 (${archivedList.length})`}
+                          onClick={() => toggleMenu('archived')}
+                          className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[12.5px] font-normal text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
+                        >
+                          <Archive
+                            size={12}
+                            strokeWidth={1.6}
+                            className="shrink-0 text-amber-600/80 dark:text-amber-400/80"
+                          />
+                          <span className="whitespace-nowrap text-amber-700/85 dark:text-amber-300/85">
+                            归档
+                          </span>
+                          <span className="shrink-0 rounded bg-muted px-1 text-[10px] tabular-nums text-muted-foreground">
+                            {archivedList.length}
+                          </span>
+                          <ChevronDown size={11.5} className="shrink-0 opacity-75" />
+                        </button>
+                      )}
+
+                      {desktopTabsMenu === 'archived' && (
+                        <div
+                          role="menu"
+                          aria-label="归档窗口列表"
+                          className="absolute start-0 top-full z-40 mt-1.5 flex max-h-[65vh] w-84 max-w-[calc(100vw-2rem)] flex-col rounded-xl border border-border-accent bg-popover p-1.5 shadow-xl shadow-black/30"
+                        >
+                          <div className="mb-1 flex items-center justify-between px-2 py-1 text-[11px] font-medium text-muted-foreground">
+                            <span>归档窗口（{archivedList.length}）</span>
+                          </div>
+                          {archivedList.length >= 6 && (
+                            <label className="mb-1.5 flex h-7 shrink-0 items-center rounded-md bg-muted/80 px-2 focus-within:bg-muted focus-within:ring-1 focus-within:ring-border-accent">
+                              <Search
+                                size={12.5}
+                                strokeWidth={1.6}
+                                className="me-1.5 shrink-0 text-muted-foreground"
+                              />
+                              <input
+                                autoFocus
+                                value={desktopTabsQuery}
+                                onChange={(event) => setDesktopTabsQuery(event.target.value)}
+                                placeholder="搜索窗口编号或标题…"
+                                className="w-full bg-transparent text-xs text-foreground placeholder:text-muted-foreground outline-none"
+                              />
+                            </label>
+                          )}
+                          <div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto">
+                            {filteredArchived.map((item) => {
+                              const active = !activeFileTab && item.id === sessionId
+                              const title = item.title || item.id
+                              const compact = formatCompactSessionLabel(title, false)
+                              return (
+                                <button
+                                  key={item.id}
+                                  type="button"
+                                  role="menuitem"
+                                  title={compact.full}
+                                  onClick={() => {
+                                    openAgent(agentId, item.id)
+                                    setDesktopTabsMenu(null)
+                                    setDesktopTabsQuery('')
+                                  }}
+                                  className={`flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors hover:bg-accent/60 ${
+                                    active
+                                      ? 'bg-accent font-medium text-foreground'
+                                      : 'text-foreground/85'
+                                  }`}
+                                >
+                                  <span className="mt-0.5 flex size-3.5 shrink-0 items-center justify-center">
+                                    {active ? (
+                                      <Check
+                                        size={12}
+                                        strokeWidth={1.8}
+                                        className="text-foreground"
+                                      />
+                                    ) : (
+                                      <Archive
+                                        size={11.5}
+                                        strokeWidth={1.5}
+                                        className="text-amber-600/80 dark:text-amber-400/80"
+                                      />
+                                    )}
+                                  </span>
+                                  <span className="min-w-0 flex-1">
+                                    <span className="flex items-start gap-1.5">
+                                      {compact.badge ? (
+                                        <span className="mt-0.5 shrink-0 rounded bg-muted px-1 font-mono text-[10.5px] text-muted-foreground">
+                                          {compact.badge}
+                                        </span>
+                                      ) : null}
+                                      <span className="line-clamp-2 min-w-0 flex-1 break-words leading-snug">
+                                        {compact.text}
+                                      </span>
+                                    </span>
+                                  </span>
+                                </button>
+                              )
+                            })}
+                            {filteredArchived.length === 0 && (
+                              <p className="px-2 py-3 text-center text-xs text-muted-foreground">
+                                没有匹配的归档窗口
+                              </p>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* 打开的工作区文件标签（若有） */}
+                  {agentFileTabs.length > 0 && (
+                    <>
+                      <Separator orientation="vertical" className="mx-0.5 h-3.5 shrink-0" />
+                      <div
+                        ref={tabsRef}
+                        onWheel={(event) => {
+                          const el = event.currentTarget
+                          if (el.scrollWidth <= el.clientWidth) return
+                          if (Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+                            el.scrollLeft += event.deltaY
+                          }
+                        }}
+                        className="cap-scroll flex min-w-0 flex-1 items-center gap-1 overflow-x-auto pr-2"
+                      >
+                        {agentFileTabs.map((tab) => {
+                          const active = activeFileTab?.id === tab.id
+                          const label = tabLabels[tab.id] || tab.path
+                          return (
+                            <div key={tab.id} className="group relative flex flex-none items-center">
+                              <button
+                                type="button"
+                                data-file-tab={tab.id}
+                                title={tab.path}
+                                className={`inline-flex h-7 max-w-[168px] items-center gap-1.5 rounded-md px-2 pe-6 font-mono text-[12px] transition-colors ${
+                                  active
+                                    ? 'bg-muted font-medium text-foreground ring-1 ring-border/70'
+                                    : 'font-normal text-muted-foreground hover:bg-muted/60 hover:text-foreground'
+                                }`}
+                                onClick={() =>
+                                  void navigate({
+                                    to: '/',
+                                    search: {
+                                      agent: agentId,
+                                      window: windowId,
+                                      file: tab.path,
+                                      ...(tab.lineStart ? { line: tab.lineStart } : {}),
+                                    },
+                                  })
+                                }
+                                onAuxClick={(event) => {
+                                  if (event.button === 1) {
+                                    event.preventDefault()
+                                    closeFileTab(tab.id)
+                                  }
+                                }}
+                              >
+                                <SubtleFileIcon
+                                  target={{
+                                    isDirectory: tab.kind === 'directory',
+                                    displayBase: label,
+                                  }}
+                                  className="size-3.5 shrink-0 text-muted-foreground"
+                                />
+                                <span className="min-w-0 truncate">{label}</span>
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={`关闭 ${label}`}
+                                className={`absolute end-1 inline-flex size-4 items-center justify-center rounded-sm text-muted-foreground transition-opacity hover:text-foreground ${
+                                  active ? 'flex' : 'hidden group-hover:flex'
+                                }`}
+                                onClick={(event) => {
+                                  event.stopPropagation()
+                                  closeFileTab(tab.id)
+                                }}
+                              >
+                                <X size={11} strokeWidth={1.5} />
+                              </button>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    </>
+                  )}
+
+                  <button
+                    type="button"
+                    className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-40"
+                    aria-label="新建会话"
+                    title="新建会话"
+                    disabled={stillSending || !selected}
+                    onClick={openCreateDialog}
+                  >
+                    <Plus size={14} strokeWidth={1.5} />
+                  </button>
+                </div>
+              )
+            })()}
             <div className={`flex shrink-0 items-center gap-0.5 ${processOpen ? 'xl:hidden' : ''}`}>
               {selected && <Separator orientation="vertical" className="mx-1 h-4 shrink-0" />}
               {showAssistantTab && (
@@ -3416,6 +4854,23 @@ export function Messages() {
                     className="size-1.5 shrink-0 rounded-full bg-amber-500 dark:bg-amber-400"
                     aria-hidden
                   />
+                ) : null}
+              </button>
+              <button
+                type="button"
+                className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12.5px] font-normal text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                aria-label="打开复盘状态机"
+                title="智能体复盘状态机（提案 → 把关 → 实作 → 终审）"
+                onClick={() => openWorkbenchTab('evolution')}
+              >
+                {triadOverview.data?.baton?.active ? (
+                  <Loader2 size={14} strokeWidth={1.5} className="animate-spin text-status-running" />
+                ) : (
+                  <Workflow size={14} strokeWidth={1.5} />
+                )}
+                <span className="hidden lg:inline">复盘</span>
+                {!triadOverview.data?.baton?.active && triadOverview.data?.guard_status?.circuit_open ? (
+                  <span className="size-1.5 shrink-0 rounded-full bg-amber-500" aria-hidden />
                 ) : null}
               </button>
               <button
@@ -3470,6 +4925,7 @@ export function Messages() {
             agentId={agentId}
             sessionId={sessionId}
             windows={openWindows}
+            archivedWindows={archivedWindows}
             people={sortAgents(agents.data ?? [])}
             closing={closing}
             creatingDisabled={stillSending || !selected}
@@ -3596,7 +5052,8 @@ export function Messages() {
             className="app-chat-stream flex min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden overflow-y-auto px-4 py-5 md:px-6"
             style={{ overflowAnchor: 'none' }}
           >
-            <div ref={threadContentRef} className="mx-auto flex w-full max-w-[1440px] flex-col gap-4">
+            <div ref={threadContentRef} className="mx-auto flex w-full max-w-[1440px] flex-col gap-4 pb-10">
+            {llmReadiness === 'missing' && !isServiceNotices && <LlmSetupBanner compact />}
             {journal.isLoading && bubbles.length === 0 && (
               <p className="text-sm text-muted-foreground">正在读取消息…</p>
             )}
@@ -3685,14 +5142,29 @@ export function Messages() {
                 agentName={selectedBaseName || name || chatAgentId}
                 activity={inferAvatarActivity({
                   status: 'running',
-                  toolName: activeSessionMeta?.toolName,
+                  toolName: activeLiveActivity?.toolName,
                   actionText: activeSessionMeta?.action,
                   composing: displayedLiveAnswer.length > 0,
-                  thinking: !activeSessionMeta?.toolName && displayedLiveAnswer.length === 0,
+                  thinking: !activeLiveActivity?.toolName && displayedLiveAnswer.length === 0,
                 })}
                 label={
-                  activeSessionMeta?.action ||
-                  (displayedLiveAnswer.length > 0 ? '回复中' : '思考中')
+                  displayedLiveAnswer.length > 0
+                    ? '回复中'
+                    : activeSessionMeta?.overrideAction ||
+                      formatLiveToolHeadline(
+                        activeLiveActivity?.searchCount ?? 0,
+                        activeLiveActivity?.toolCount ?? 0,
+                      ) ||
+                      activeSessionMeta?.action ||
+                      '正在思考'
+                }
+                detail={
+                  displayedLiveAnswer.length > 0
+                    ? formatCompletedToolSummary(
+                        activeLiveActivity?.searchCount ?? 0,
+                        activeLiveActivity?.toolCount ?? 0,
+                      ) || undefined
+                    : activeLiveActivity?.toolPreview
                 }
                 startedAt={activeSessionMeta?.startedAt}
                 usage={activeUsage}
@@ -3717,7 +5189,20 @@ export function Messages() {
             </div>
           )}
           </div>
-          {visibleError && <p className="px-4 pb-1 text-sm text-destructive">{visibleError}</p>}
+          {visibleError && (
+            <div className="px-4 pb-1">
+              <p className="text-sm text-destructive">{visibleError}</p>
+              {llmReadiness === 'missing' && (
+                <button
+                  type="button"
+                  onClick={() => void navigate({ to: '/settings', search: { tab: 'models' } })}
+                  className="mt-1 inline-flex h-7 items-center gap-1.5 rounded-md border border-border-accent bg-background px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-muted"
+                >
+                  前往设置配置模型
+                </button>
+              )}
+            </div>
+          )}
           {fileNotice && <p className="px-4 pb-1 text-xs text-muted-foreground">{fileNotice}</p>}
           {activeLoopWarning && (
             <div className="px-4">
@@ -3832,7 +5317,7 @@ export function Messages() {
               void queryClient.invalidateQueries({ queryKey: ['clients'] })
               void queryClient.invalidateQueries({ queryKey: ['device-acp-agents'] })
             }}
-            onOpenDevices={() => void navigate({ to: '/devices' })}
+            onOpenDevices={() => void navigate({ to: '/settings', search: { tab: 'devices' } })}
             acpDevice={activeAcpDevice}
             acpAgent={activeWindow?.acpAgent || ''}
             acpMode={activeWindow?.acpMode || ''}
@@ -3931,6 +5416,9 @@ export function Messages() {
               runsCount={runs.length}
               liveRun={runs.some((run) => run.live)}
               processBadge={processBadge}
+              triadOverview={triadOverview.data}
+              triadLoading={triadOverview.isFetching}
+              onRefreshTriad={() => void triadOverview.refetch()}
               processBody={
                 <ProcessBoardSplit
                   agentId={chatAgentId}
@@ -3996,6 +5484,9 @@ export function Messages() {
                   runsCount={runs.length}
                   liveRun={runs.some((run) => run.live)}
                   processBadge={processBadge}
+                  triadOverview={triadOverview.data}
+                  triadLoading={triadOverview.isFetching}
+                  onRefreshTriad={() => void triadOverview.refetch()}
                   processBody={
                     <ProcessBoardSplit
                       agentId={chatAgentId}
@@ -4096,6 +5587,7 @@ export function Messages() {
       <CreateGroupDialog
         open={groupCreatorOpen}
         onOpenChange={setGroupCreatorOpen}
+        initialKind={groupCreatorKind}
         hostLabel={groupsQuery.data?.selfDeviceName}
         onCreated={(created) => openAgent(makeGroupAgentParam(created.id))}
       />
@@ -4113,6 +5605,75 @@ export function Messages() {
         onOpenProfile={(id) => void navigate({ to: '/contacts', search: { agent: id } })}
         onOpenCreate={() => openAgentCreator()}
       />
+      <Dialog
+        open={Boolean(nicknameTarget)}
+        onOpenChange={(open) => {
+          if (!open && !nicknameSaving) {
+            setNicknameTarget(null)
+            setNicknameError('')
+          }
+        }}
+      >
+        <DialogContent className="sm:max-w-sm">
+          <DialogHeader>
+            <DialogTitle>设置全局昵称</DialogTitle>
+            <DialogDescription>
+              原角色名：{nicknameTarget?.name || nicknameTarget?.id || ''}（留空保存可恢复原名）
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-2 py-1">
+            <Input
+              value={nicknameDraft}
+              maxLength={32}
+              autoFocus
+              placeholder={`留空显示「${nicknameTarget?.name || nicknameTarget?.id || ''}」`}
+              onChange={(event) => setNicknameDraft(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') {
+                  event.preventDefault()
+                  void saveQuickNickname()
+                }
+              }}
+            />
+            {nicknameError && (
+              <p className="text-xs text-destructive">{nicknameError}</p>
+            )}
+          </div>
+          <DialogFooter className="gap-2 sm:justify-between">
+            {(nicknameDraft.trim() || nicknameTarget?.nickname) ? (
+              <button
+                type="button"
+                disabled={nicknameSaving}
+                onClick={() => setNicknameDraft('')}
+                className="inline-flex h-8 items-center rounded-md border border-border px-2.5 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-40"
+              >
+                恢复原名
+              </button>
+            ) : <span />}
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={nicknameSaving}
+                onClick={() => {
+                  setNicknameTarget(null)
+                  setNicknameError('')
+                }}
+                className="inline-flex h-8 items-center rounded-md border border-border px-3 text-xs text-foreground transition-colors hover:bg-muted disabled:opacity-40"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={nicknameSaving}
+                onClick={() => void saveQuickNickname()}
+                className="inline-flex h-8 items-center rounded-md bg-foreground px-3 text-xs font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-40"
+              >
+                {nicknameSaving ? '正在保存…' : '保存'}
+              </button>
+            </div>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       <SlashHelpDialog
         open={slashHelpOpen}
         onOpenChange={setSlashHelpOpen}
@@ -4418,6 +5979,10 @@ function hasClosingReply(lines: Line[], anchor: number) {
   return false
 }
 
+function hasExpandableStepBody(step: Step) {
+  return step.body.trim().length > 0 || (step.liveOutput?.trim().length ?? 0) > 0
+}
+
 const RunProcessBody = memo(function RunProcessBody({
   runs,
   liveUsage,
@@ -4426,24 +5991,15 @@ const RunProcessBody = memo(function RunProcessBody({
   liveUsage?: TokenUsage
 }) {
   const [manualOpen, setManualOpen] = useState<ReadonlySet<string>>(() => new Set())
-  const [autoOpen, setAutoOpen] = useState('')
   const [runWindow, setRunWindow] = useState(RUN_PAGE)
   const runAnchor = useRef<{ height: number; top: number } | null>(null)
   const last = runs[runs.length - 1]
   const lastStep = last?.steps[last.steps.length - 1]
   const newestStepId = lastStep?.id ?? ''
-  const openSignature = [...manualOpen, autoOpen].filter(Boolean).sort().join(',')
-  const watch = last
-    ? `${last.id}:${last.steps.length}:${newestStepId}:${lastStep?.summary ?? ''}:${lastStep?.liveOutput?.length ?? 0}`
-    : ''
+  const openSignature = [...manualOpen].sort().join(',')
+  const watch = last ? `${last.id}:${last.steps.length}:${newestStepId}` : ''
   const stick = useStickToBottom(watch || undefined)
   const holdRow = useRef<{ top: number; row: HTMLElement } | null>(null)
-
-  // The newest activity opens by itself. The reader always sees the latest
-  // line of the window without reaching for it.
-  useEffect(() => {
-    setAutoOpen((current) => (current === newestStepId ? current : newestStepId))
-  }, [newestStepId])
 
   // A new turn jumps to the end of the panel and holds the scroll there.
   const lastRunId = last?.id ?? ''
@@ -4460,19 +6016,26 @@ const RunProcessBody = memo(function RunProcessBody({
     holdRow.current = { top: row.getBoundingClientRect().top, row }
     stick.pin(false)
     const id = step.id
-    if (manualOpen.has(id) || autoOpen === id) {
-      setManualOpen((current) => {
-        if (!current.has(id)) return current
-        const next = new Set(current)
-        next.delete(id)
-        return next
-      })
-      if (autoOpen === id) setAutoOpen('')
-      return
-    }
     setManualOpen((current) => {
       const next = new Set(current)
-      next.add(id)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  function toggleRunOpen(run: ProcessRun) {
+    const ids = run.steps.filter(hasExpandableStepBody).map((step) => step.id)
+    if (ids.length === 0) return
+    stick.pin(false)
+    setManualOpen((current) => {
+      const allOpen = ids.every((id) => current.has(id))
+      const next = new Set(current)
+      if (allOpen) {
+        for (const id of ids) next.delete(id)
+      } else {
+        for (const id of ids) next.add(id)
+      }
       return next
     })
   }
@@ -4505,61 +6068,92 @@ const RunProcessBody = memo(function RunProcessBody({
   }, [openSignature])
 
   return (
-    <div
-      ref={stick.ref}
-      onScroll={stick.onScroll}
-      onWheel={stick.markGesture}
-      onTouchMove={stick.markGesture}
-      onKeyDown={stick.onKeyScroll}
-      className="min-h-0 flex-1 overflow-y-auto px-2.5 py-2"
-      style={{ overflowAnchor: 'none' }}
-    >
-      {hiddenRuns > 0 && (
+    <div className="relative flex min-h-0 flex-1 flex-col">
+      <div
+        ref={stick.ref}
+        onScroll={stick.onScroll}
+        onPointerDown={stick.markGesture}
+        onWheel={stick.markGesture}
+        onTouchMove={stick.markGesture}
+        onKeyDown={stick.onKeyScroll}
+        className="min-h-0 flex-1 overflow-y-auto px-2.5 py-2"
+        style={{ overflowAnchor: 'none' }}
+      >
+        {hiddenRuns > 0 && (
+          <button
+            type="button"
+            className="mx-1 mb-1 rounded-full px-2 py-1 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground"
+            onClick={revealRuns}
+          >
+            更早记录
+          </button>
+        )}
+        {runs.length === 0 ? (
+          <p className="px-2 py-4 text-xs leading-6 text-muted-foreground">
+            暂无执行记录。发送消息后，当前窗口每一轮的思考与工具调用都会展示在这里。
+          </p>
+        ) : (
+          shownRuns.map((run, runIndex) => {
+            const expandableSteps = run.steps.filter(hasExpandableStepBody)
+            const allOpen =
+              expandableSteps.length > 0 &&
+              expandableSteps.every((step) => manualOpen.has(step.id))
+            return (
+              <section
+                key={run.id}
+                className="process-run-section flex flex-col gap-1 border-b border-border/55 py-2.5 last:border-b-0"
+              >
+                <RunProcessHeading
+                  run={run}
+                  usage={runIndex === shownRuns.length - 1 ? liveUsage : undefined}
+                  expandableCount={expandableSteps.length}
+                  allOpen={allOpen}
+                  onToggleAll={() => toggleRunOpen(run)}
+                />
+                <div className="space-y-0.5">
+                  {run.steps.map((step, stepIndex) => (
+                    <ActivityRow
+                      key={step.id}
+                      step={step}
+                      isLast={stepIndex === run.steps.length - 1}
+                      spinning={run.live && stepIndex === run.steps.length - 1}
+                      open={manualOpen.has(step.id) && hasExpandableStepBody(step)}
+                      onToggle={(row) => toggle(step, row)}
+                    />
+                  ))}
+                </div>
+              </section>
+            )
+          })
+        )}
+      </div>
+      {runs.length > 0 && !stick.atBottom ? (
         <button
           type="button"
-          className="mx-1 mb-1 rounded-full px-2 py-1 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground"
-          onClick={revealRuns}
+          onClick={() => stick.toBottom()}
+          className="absolute right-3 bottom-3 z-10 inline-flex items-center gap-1 rounded-full border border-border bg-card/95 px-2.5 py-1 text-[11px] font-medium text-foreground shadow-md backdrop-blur-sm transition-colors hover:bg-accent"
         >
-          更早记录
+          <ArrowDown size={11.5} />
+          <span>回到底部</span>
         </button>
-      )}
-      {runs.length === 0 ? (
-        <p className="px-2 py-4 text-xs leading-6 text-muted-foreground">
-          暂无执行记录。发送消息后，当前窗口每一轮的思考与工具调用都会展示在这里。
-        </p>
-      ) : (
-        shownRuns.map((run, runIndex) => (
-          <section
-            key={run.id}
-            className="process-run-section flex flex-col gap-1 border-b border-border/55 py-2.5 last:border-b-0"
-          >
-            <RunProcessHeading
-              run={run}
-              usage={runIndex === shownRuns.length - 1 ? liveUsage : undefined}
-            />
-            <div className="space-y-0.5">
-              {run.steps.map((step, stepIndex) => (
-                <ActivityRow
-                  key={step.id}
-                  step={step}
-                  isLast={stepIndex === run.steps.length - 1}
-                  spinning={run.live && stepIndex === run.steps.length - 1}
-                  open={
-                    (manualOpen.has(step.id) || autoOpen === step.id) &&
-                    (step.body.trim().length > 0 || (step.liveOutput?.trim().length ?? 0) > 0)
-                  }
-                  onToggle={(row) => toggle(step, row)}
-                />
-              ))}
-            </div>
-          </section>
-        ))
-      )}
+      ) : null}
     </div>
   )
 })
 
-function RunProcessHeading({ run, usage }: { run: ProcessRun; usage?: TokenUsage }) {
+function RunProcessHeading({
+  run,
+  usage,
+  expandableCount = 0,
+  allOpen = false,
+  onToggleAll,
+}: {
+  run: ProcessRun
+  usage?: TokenUsage
+  expandableCount?: number
+  allOpen?: boolean
+  onToggleAll?: () => void
+}) {
   const usageText = formatUsageSummary(usage)
   const stepCount = run.steps.length
   return (
@@ -4572,10 +6166,19 @@ function RunProcessHeading({ run, usage }: { run: ProcessRun; usage?: TokenUsage
       ) : (
         <span className="h-px flex-1 bg-border/75" />
       )}
-      {stepCount > 0 || usageText ? (
+      {stepCount > 0 || usageText || expandableCount > 0 ? (
         <div className="ms-auto flex shrink-0 items-center gap-1.5 font-mono text-[10.5px] text-muted-foreground/75 tabular-nums">
           {stepCount > 0 ? <span>{stepCount} 步</span> : null}
           {usageText ? <span>{stepCount > 0 ? `· ${usageText}` : usageText}</span> : null}
+          {expandableCount > 0 && onToggleAll ? (
+            <button
+              type="button"
+              onClick={onToggleAll}
+              className="rounded px-1 py-px font-sans text-[10.5px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            >
+              {allOpen ? '收起' : '展开'}
+            </button>
+          ) : null}
         </div>
       ) : null}
     </div>
@@ -4631,12 +6234,6 @@ function shellLines(step: Step) {
   return lines.length > 0 ? lines : [step.failed ? 'failed' : '']
 }
 
-function shimmerDuration(label: string, command: string) {
-  const chars = label.trim().length + command.trim().length
-  const short = chars <= 12 ? 0.25 : 0
-  return Math.max(1, Math.min(2.3, 1.25 + chars * 0.008 - short))
-}
-
 const ActivityRow = memo(function ActivityRow({
   step,
   isLast,
@@ -4687,11 +6284,6 @@ const ActivityRow = memo(function ActivityRow({
     </div>
   )
 })
-
-function prefersReducedMotion(): boolean {
-  if (typeof window === 'undefined' || !window.matchMedia) return false
-  return window.matchMedia('(prefers-reduced-motion: reduce)').matches
-}
 
 function stepKindIcon(kind: StepKind) {
   switch (kind) {
@@ -4754,9 +6346,7 @@ function ActivityCommand({
   const isSteerTone = tone === 'steer' && !failed
   const activeLive = live && tone !== 'warning'
   const Icon = activeLive ? Loader2 : stepKindIcon(parsed.kind)
-  const shimmer = activeLive && !prefersReducedMotion()
   const detailText = parsed.detail
-  const duration = shimmerDuration(parsed.label, detailText)
 
   return (
     <button
@@ -4795,14 +6385,16 @@ function ActivityCommand({
 
       <span className="relative flex min-w-0 flex-1 items-center gap-1.5">
         <span
-          className={`shrink-0 text-[12px] font-medium ${shimmer ? 'opacity-[0.72]' : ''} ${
+          className={`shrink-0 text-[12px] font-medium ${
             failed
               ? 'text-destructive'
               : isAmberWarning
                 ? 'text-amber-600 dark:text-amber-400'
                 : isSteerTone
                   ? 'text-brand-bright'
-                  : 'text-foreground/90'
+                  : activeLive
+                    ? 'text-foreground'
+                    : 'text-foreground/90'
           }`}
         >
           {parsed.label}
@@ -4824,7 +6416,7 @@ function ActivityCommand({
                 : open || activeLive
                   ? 'text-foreground/85'
                   : 'text-muted-foreground group-hover:text-foreground/80'
-            } ${shimmer ? 'opacity-[0.72]' : ''}`}
+            }`}
           >
             {detailText}
           </span>
@@ -4834,19 +6426,6 @@ function ActivityCommand({
             失败
           </span>
         ) : null}
-        {shimmer ? (
-          <span aria-hidden className="pointer-events-none absolute inset-0 flex items-center overflow-hidden">
-            <span
-              className="run-live-shimmer-track"
-              style={{ '--run-shimmer-duration': `${duration}s` } as CSSProperties}
-            >
-              <span className="shrink-0 text-[12px] font-medium">{parsed.label}</span>
-              {detailText ? (
-                <span className="min-w-0 truncate font-mono text-[11.5px]">{detailText}</span>
-              ) : null}
-            </span>
-          </span>
-        ) : null}
       </span>
 
       {expandable ? (
@@ -4854,7 +6433,7 @@ function ActivityCommand({
           size={12}
           strokeWidth={1.75}
           className={`shrink-0 text-muted-foreground/60 transition-all duration-150 ${
-            open ? 'rotate-90 text-foreground/80' : 'opacity-0 group-hover:opacity-100'
+            open ? 'rotate-90 text-foreground/80' : 'opacity-45 group-hover:opacity-100'
           }`}
         />
       ) : null}
@@ -4871,9 +6450,11 @@ function readWorkbenchTab(): RightWorkbenchTab {
     const raw = localStorage.getItem(WORKBENCH_TAB_KEY)
     if (
       raw === 'assistant' ||
+      raw === 'evolution' ||
       raw === 'changes' ||
       raw === 'terminal' ||
       raw === 'browser' ||
+      raw === 'screen' ||
       raw === 'files'
     )
       return raw
@@ -6079,7 +7660,11 @@ const Composer = forwardRef<
                 ? apiProviders.find((group) => group.id === selectedApiProvider) ?? null
                 : null
             const scopedApiModels = activeApiGroup ? activeApiGroup.models : models
-            const allApiPrefixGroups = groupModelsByPrefix(scopedApiModels, (item) => item)
+            const allApiPrefixGroups = groupModelsByPrefix(
+              scopedApiModels,
+              (item) => item,
+              (item) => apiModels?.find((meta) => meta.id === item)?.upstreamModel || item,
+            )
             const activeApiPrefix =
               selectedModelPrefix !== 'all' &&
               allApiPrefixGroups.some((g) => g.key === selectedModelPrefix)
@@ -7073,9 +8658,13 @@ function nextFrame() {
   return new Promise((resolve) => window.requestAnimationFrame(() => resolve(undefined)))
 }
 
-function windowLabel(agentId: string, item: { id: string; title: string }) {
+function windowLabel(
+  agentId: string,
+  item: { id: string; title: string },
+  mainFallback = '主会话',
+) {
   if (isTriadSessionId(item.id)) return triadSessionLabel(item.id)
-  return item.title || (item.id === 'main' || item.id === `user:${agentId}` ? '主会话' : '会话')
+  return item.title || (item.id === 'main' || item.id === `user:${agentId}` ? mainFallback : '会话')
 }
 
 function SwitcherSheet({
@@ -7083,6 +8672,7 @@ function SwitcherSheet({
   agentId,
   sessionId,
   windows,
+  archivedWindows = [],
   people,
   closing,
   creatingDisabled,
@@ -7097,6 +8687,7 @@ function SwitcherSheet({
   agentId: string
   sessionId: string
   windows: Array<{ id: string; title: string; status?: string; windowType?: string; taskRef?: { ownerAgentId: string; taskId: string } }>
+  archivedWindows?: Array<{ id: string; title: string; status?: string; closedAt?: string; windowType?: string }>
   people: Agent[]
   closing: string
   creatingDisabled: boolean
@@ -7107,18 +8698,23 @@ function SwitcherSheet({
   onAskClose: (id: string) => void
   onConfirmClose: (id: string) => void
 }) {
+  const [systemActiveExpanded, setSystemActiveExpanded] = useState(false)
+  const [groupExpanded, setGroupExpanded] = useState(false)
+  const [archivedExpanded, setArchivedExpanded] = useState(false)
   const baseSessions: typeof windows =
     windows.length > 0
       ? windows.filter((w) => !isTriadSessionId(w.id))
       : sessionId && !isTriadSessionId(sessionId)
         ? [{ id: sessionId, title: '', status: '' }]
         : []
-  const sessions: typeof windows = [
-    ...baseSessions,
-    { id: 'review', title: '审校', status: '' },
-    { id: 'guardian', title: '守门', status: '' },
-    { id: 'builder', title: '实作', status: '' },
-  ]
+  const groupSessions = baseSessions.filter((w) => isGroupChatWindow(w, agentId))
+  const systemActiveSessions = baseSessions.filter((w) => isSystemCreatedWindow(w, agentId))
+  const manualSessions = baseSessions.filter(
+    (w) => !isGroupChatWindow(w, agentId) && !isSystemCreatedWindow(w, agentId),
+  )
+  const currentPerson = people.find((item) => item.id === agentId)
+  const mainFallbackLabel = currentPerson ? cleanAgentName(currentPerson) : '主会话'
+  const sessions = manualSessions.length > 0 ? manualSessions : baseSessions.slice(0, 1)
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent
@@ -7132,7 +8728,7 @@ function SwitcherSheet({
         <div className="max-h-[60vh] overflow-y-auto px-2 pb-2">
           <p className="px-3 pt-1 pb-1 text-xs text-muted-foreground">会话</p>
           {sessions.map((item) => {
-            const title = windowLabel(agentId, item)
+            const title = windowLabel(agentId, item, mainFallbackLabel)
             const active = item.id === sessionId
             const closable =
               item.id !== 'main' && !isTriadSessionId(item.id) && item.id !== `user:${agentId}`
@@ -7174,6 +8770,128 @@ function SwitcherSheet({
               </div>
             )
           })}
+          {systemActiveSessions.length > 0 && (
+            <div className="pt-2">
+              <button
+                type="button"
+                className="flex w-full items-center gap-1.5 rounded-lg px-3 py-1.5 text-left text-xs text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+                onClick={() => setSystemActiveExpanded((v) => !v)}
+              >
+                {systemActiveExpanded ? (
+                  <ChevronDown size={13} strokeWidth={1.6} className="shrink-0" />
+                ) : (
+                  <ChevronRight size={13} strokeWidth={1.6} className="shrink-0" />
+                )}
+                <span>系统活跃窗口（{systemActiveSessions.length}）</span>
+              </button>
+              {systemActiveExpanded && (
+                <div className="mt-0.5 space-y-0.5">
+                  {systemActiveSessions.map((item) => {
+                    const title = windowLabel(agentId, item)
+                    const active = item.id === sessionId
+                    return (
+                      <div key={item.id} className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          className={`flex min-h-10 min-w-0 flex-1 items-center gap-2 rounded-lg px-3 text-left text-xs ${active ? 'bg-accent font-medium text-foreground' : 'text-foreground/85 hover:bg-accent/60'}`}
+                          onClick={() => onOpenSession(item.id)}
+                        >
+                          {item.status === 'running' && (
+                            <Loader2 size={13} strokeWidth={1.5} className="size-3.5 shrink-0 animate-spin text-status-running" aria-label="运行中" />
+                          )}
+                          <span className="min-w-0 flex-1 truncate">{title}</span>
+                          {active && <Check size={14} strokeWidth={1.5} className="shrink-0 text-muted-foreground" />}
+                        </button>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+          {groupSessions.length > 0 && (
+            <div className="pt-2">
+              <button
+                type="button"
+                className="flex w-full items-center gap-1.5 rounded-lg px-3 py-1.5 text-left text-xs text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+                onClick={() => setGroupExpanded((v) => !v)}
+              >
+                {groupExpanded ? (
+                  <ChevronDown size={13} strokeWidth={1.6} className="shrink-0" />
+                ) : (
+                  <ChevronRight size={13} strokeWidth={1.6} className="shrink-0" />
+                )}
+                <span>群聊窗口（{groupSessions.length}）</span>
+              </button>
+              {groupExpanded && (
+                <div className="mt-0.5 space-y-0.5">
+                  {groupSessions.map((item) => {
+                    const title = windowLabel(agentId, item)
+                    const compact = formatCompactSessionLabel(title, false)
+                    const active = item.id === sessionId
+                    return (
+                      <div key={item.id} className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          className={`flex min-h-10 min-w-0 flex-1 items-center gap-2 rounded-lg px-3 text-left text-xs ${active ? 'bg-accent font-medium text-foreground' : 'text-foreground/85 hover:bg-accent/60'}`}
+                          onClick={() => onOpenSession(item.id)}
+                        >
+                          {item.status === 'running' ? (
+                            <Loader2 size={13} strokeWidth={1.5} className="size-3.5 shrink-0 animate-spin text-status-running" aria-label="运行中" />
+                          ) : (
+                            <Users size={13} strokeWidth={1.5} className="size-3.5 shrink-0 text-emerald-600/80 dark:text-emerald-400/80" />
+                          )}
+                          {compact.badge && (
+                            <span className="shrink-0 rounded bg-emerald-500/12 px-1 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                              {compact.badge}
+                            </span>
+                          )}
+                          <span className="min-w-0 flex-1 truncate">{compact.text}</span>
+                          {active && <Check size={14} strokeWidth={1.5} className="shrink-0 text-muted-foreground" />}
+                        </button>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+          {archivedWindows.length > 0 && (
+            <div className="pt-2">
+              <button
+                type="button"
+                className="flex w-full items-center gap-1.5 rounded-lg px-3 py-1.5 text-left text-xs text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+                onClick={() => setArchivedExpanded((v) => !v)}
+              >
+                {archivedExpanded ? (
+                  <ChevronDown size={13} strokeWidth={1.6} className="shrink-0" />
+                ) : (
+                  <ChevronRight size={13} strokeWidth={1.6} className="shrink-0" />
+                )}
+                <span>已归档会话（{archivedWindows.length}）</span>
+              </button>
+              {archivedExpanded && (
+                <div className="mt-0.5 space-y-0.5">
+                  {archivedWindows.map((item) => {
+                    const title = windowLabel(agentId, item)
+                    const active = item.id === sessionId
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        className={`flex min-h-10 w-full items-center gap-2 rounded-lg px-3 text-left text-xs text-muted-foreground ${active ? 'bg-accent font-medium text-foreground' : 'hover:bg-accent hover:text-foreground'}`}
+                        onClick={() => onOpenSession(item.id)}
+                      >
+                        <span className="min-w-0 flex-1 truncate">{title}</span>
+                        <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px]">已归档</span>
+                        {active && <Check size={14} strokeWidth={1.5} className="shrink-0 text-muted-foreground" />}
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
+            </div>
+          )}
           <p className="px-3 pt-3 pb-1 text-xs text-muted-foreground">其他人</p>
           {people.map((item) => {
             const baseTitle = cleanAgentName(item)
@@ -7784,6 +9502,7 @@ function ReplyingStatus({
   agentName,
   activity,
   label,
+  detail,
   startedAt,
   usage,
 }: {
@@ -7791,12 +9510,13 @@ function ReplyingStatus({
   agentName: string
   activity: AgentAvatarActivity
   label: string
+  detail?: string
   startedAt?: number
   usage?: TokenUsage
 }) {
   const summary = formatUsageSummary(usage)
   return (
-    <div className="flex items-center gap-2.5 px-1 py-0.5">
+    <div className="flex min-w-0 items-center gap-2.5 px-1 py-0.5">
       <Face
         name={agentName}
         seed={agentId}
@@ -7805,7 +9525,13 @@ function ReplyingStatus({
         activity={activity}
         className="size-7 shrink-0"
       />
-      <AiLoadingState label={label} startedAt={startedAt} meta={summary} />
+      <AiLoadingState
+        label={label}
+        detail={detail}
+        startedAt={startedAt}
+        meta={summary}
+        className="min-w-0 flex-1"
+      />
     </div>
   )
 }
@@ -7813,6 +9539,7 @@ function ReplyingStatus({
 function useStickToBottom(watch: string | undefined) {
   const ref = useRef<HTMLDivElement>(null)
   const pinned = useRef(true)
+  const [atBottom, setAtBottom] = useState(true)
   const gesture = useRef(false)
   const gestureTimer = useRef(0)
   const lastTop = useRef(0)
@@ -7846,6 +9573,7 @@ function useStickToBottom(watch: string | undefined) {
   function scrollToEnd(node: HTMLDivElement) {
     node.scrollTop = node.scrollHeight
     lastTop.current = node.scrollTop
+    setAtBottom(true)
   }
 
   function queueToEnd() {
@@ -7863,12 +9591,15 @@ function useStickToBottom(watch: string | undefined) {
     const top = node.scrollTop
     const moved = Math.abs(top - lastTop.current) > 1
     lastTop.current = top
+    const nearBottom = node.scrollHeight - top - node.clientHeight < 32
     if (moved && gesture.current) {
       // The reader moved the panel on purpose, so the follow waits until the
       // panel is back at the tail.
-      pinned.current = node.scrollHeight - top - node.clientHeight < 32
+      pinned.current = nearBottom
+      setAtBottom(nearBottom)
+    } else if (nearBottom) {
+      setAtBottom(true)
     }
-    if (pinned.current) queueToEnd()
   }
 
   function toBottom() {
@@ -7880,6 +9611,14 @@ function useStickToBottom(watch: string | undefined) {
 
   function pin(next: boolean) {
     pinned.current = next
+    if (next) {
+      setAtBottom(true)
+    } else {
+      const node = ref.current
+      if (node) {
+        setAtBottom(node.scrollHeight - node.scrollTop - node.clientHeight < 32)
+      }
+    }
   }
 
   useLayoutEffect(() => {
@@ -7916,7 +9655,7 @@ function useStickToBottom(watch: string | undefined) {
     }
   }, [])
 
-  return { ref, onScroll, onKeyScroll, markGesture, toBottom, pin }
+  return { ref, onScroll, onKeyScroll, markGesture, toBottom, pin, atBottom }
 }
 
 const USER_PREVIEW_THRESHOLD = 260
@@ -7953,6 +9692,7 @@ function MineBubble({ text, source }: { text: string; source?: string }) {
   const [expanded, setExpanded] = useState(false)
   const [overflowing, setOverflowing] = useState(false)
   const [copied, setCopied] = useState(false)
+  const systemMeta = classifySystemInjectedMessage(text)
 
   useEffect(() => {
     setExpanded(false)
@@ -7965,6 +9705,7 @@ function MineBubble({ text, source }: { text: string; source?: string }) {
   }, [copied])
 
   useLayoutEffect(() => {
+    if (systemMeta) return
     const el = bodyRef.current
     if (!el) return
     const measure = () => {
@@ -7976,7 +9717,7 @@ function MineBubble({ text, source }: { text: string; source?: string }) {
     const observer = new ResizeObserver(measure)
     observer.observe(el)
     return () => observer.disconnect()
-  }, [text])
+  }, [text, systemMeta])
 
   function onCopy() {
     void copyTextToClipboard(text).then((ok) => {
@@ -7984,6 +9725,41 @@ function MineBubble({ text, source }: { text: string; source?: string }) {
       hapticSuccess()
       setCopied(true)
     })
+  }
+
+  if (systemMeta) {
+    return (
+      <div className="flex min-w-0 w-full justify-start">
+        <div className="w-full max-w-[min(100%,46rem)] rounded-xl border border-border/60 bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
+          <div className="flex items-center gap-2">
+            <span className="shrink-0 rounded-md border border-border/70 bg-background/70 px-1.5 py-0.5 text-[11px] font-medium text-foreground/80">
+              {systemMeta.badge}
+            </span>
+            <span className="min-w-0 flex-1 truncate text-muted-foreground">
+              {systemMeta.preview}
+            </span>
+            <button
+              type="button"
+              aria-expanded={expanded}
+              onClick={() => setExpanded((value) => !value)}
+              className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            >
+              <span>{expanded ? '收起' : '详情'}</span>
+              <ChevronDown
+                size={12}
+                strokeWidth={1.5}
+                className={`transition-transform duration-150 ${expanded ? 'rotate-180' : ''}`}
+              />
+            </button>
+          </div>
+          {expanded ? (
+            <div className="mt-2 border-t border-border/50 pt-2 text-[13px] leading-[1.55] text-foreground/90">
+              <MessageBody text={text} mine={false} compact />
+            </div>
+          ) : null}
+        </div>
+      </div>
+    )
   }
 
   return (
@@ -8332,7 +10108,12 @@ function previewOf(entries: JournalEntry[]) {
     if (entry.stop === 'inbox') continue
     const text = plainText(entry.text)
     if (!text) continue
-    return entry.kind === 'user' ? `你：${text.slice(0, 80)}` : text.slice(0, 80)
+    if (entry.kind === 'user') {
+      const injected = classifySystemInjectedMessage(entry.text)
+      if (injected) return `[${injected.badge}] ${injected.preview}`.slice(0, 80)
+      return `你：${text.slice(0, 80)}`
+    }
+    return text.slice(0, 80)
   }
   return ''
 }

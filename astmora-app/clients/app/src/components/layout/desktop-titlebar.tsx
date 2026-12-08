@@ -5,18 +5,17 @@ import {
   ArrowRight,
   ArrowUpCircle,
   BookOpen,
-  CircleDot,
   Copy,
   Folder,
   FolderKanban,
   Home,
+  Kanban,
   KeyRound,
   LayoutGrid,
   LogOut,
   MessageSquare,
   Minus,
   Monitor,
-  MonitorSmartphone,
   Moon,
   MoreHorizontal,
   PanelLeft,
@@ -43,30 +42,29 @@ import {
   UPDATE_AVAILABLE_EVENT,
   type DesktopUpdateCheck,
 } from '@/components/update-manager'
-import { isTauriDesktop, SPACE_SWITCHED_EVENT } from '@/server-base'
-import { useTheme, type Theme } from '@/theme'
+import { resolveSettingsTabTitle } from '@/lib/settings-tabs'
+import {
+  activateWorkspaceTab,
+  clearPendingWorkspaceNav,
+  closeWorkspaceTab,
+  createWorkspaceTab,
+  ensureWorkspaceTabsInitialized,
+  normalizeWorkspaceSearch,
+  refreshWorkspaceTabTitles,
+  useWorkspaceTabsState,
+  type WorkspaceTab,
+} from '@/lib/workspace-tabs-store'
+import { cleanAgentName } from '@/people'
+import { isTauriDesktop } from '@/server-base'
+import { nextCycleTheme, useTheme, type Theme } from '@/theme'
 
 export const DESKTOP_TITLEBAR_HEIGHT_PX = 36
-
-const TABS_STORAGE_KEY = 'astmora.workspace.tabs.v1'
-const MAX_TABS = 12
-
-type WorkspaceTab = {
-  id: string
-  pathname: string
-  search: Record<string, unknown>
-  title: string
-  agentId?: string
-}
-
-type StoredTabsState = {
-  activeId: string
-  tabs: WorkspaceTab[]
-}
 
 function invokeDesktopWindowControl<T = { ok?: boolean; maximized?: boolean }>(
   action: 'minimize' | 'toggle_maximize' | 'is_maximized' | 'start_dragging' | 'close',
 ): Promise<T | null> {
+  // 受限上下文（面板浏览器等）没有窗口控制授权，直接短路，避免无意义的 IPC 报错。
+  if (!isTauriDesktop()) return Promise.resolve(null)
   const win = window as unknown as {
     __TAURI__?: { core?: { invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<T> } }
     __TAURI_INTERNALS__?: { invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<T> }
@@ -76,15 +74,20 @@ function invokeDesktopWindowControl<T = { ok?: boolean; maximized?: boolean }>(
   return invoke('desktop_window_control', { action }).catch(() => null)
 }
 
-function normalizeSearch(raw: unknown): Record<string, unknown> {
-  if (!raw || typeof raw !== 'object') return {}
-  const out: Record<string, unknown> = {}
-  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-    if (v !== undefined && v !== null && v !== '') {
-      out[k] = v
-    }
-  }
-  return out
+function routeIcon(pathname: string) {
+  if (pathname === '/' || pathname === '') return MessageSquare
+  if (pathname.startsWith('/home')) return Home
+  if (pathname.startsWith('/apps')) return LayoutGrid
+  if (pathname.startsWith('/contacts')) return Users
+  if (pathname.startsWith('/files')) return Folder
+  if (pathname.startsWith('/kanban')) return Kanban
+  if (pathname.startsWith('/projects')) return FolderKanban
+  if (pathname.startsWith('/library')) return BookOpen
+  if (pathname.startsWith('/plugins')) return Puzzle
+  if (pathname.startsWith('/credentials')) return KeyRound
+  if (pathname.startsWith('/devices')) return Settings
+  if (pathname.startsWith('/settings')) return Settings
+  return MessageSquare
 }
 
 function routeDisplayInfo(
@@ -122,75 +125,23 @@ function routeDisplayInfo(
     const leaf = p ? p.split('/').filter(Boolean).pop() : ''
     return { title: leaf ? `文件 · ${leaf}` : '文件管理' }
   }
-  if (pathname.startsWith('/projects')) return { title: '项目管理' }
-  if (pathname.startsWith('/issues')) {
-    const id = search.id
-    return { title: id ? `问题 #${id}` : '问题和优化' }
+  if (pathname.startsWith('/kanban')) {
+    const mode = typeof search.mode === 'string' ? search.mode : ''
+    if (mode === 'topology') return { title: '全局看板 · 神经拓扑' }
+    if (mode === 'runtime') return { title: '全局看板 · 全局态势' }
+    return { title: '全局看板' }
   }
+  if (pathname.startsWith('/projects')) return { title: '项目管理' }
   if (pathname.startsWith('/library')) return { title: '资料库' }
   if (pathname.startsWith('/plugins')) return { title: '插件与能力' }
   if (pathname.startsWith('/credentials')) return { title: '凭证管理' }
-  if (pathname.startsWith('/devices')) return { title: '设备管理' }
-  if (pathname.startsWith('/settings')) return { title: '设置' }
+  if (pathname.startsWith('/devices')) return { title: '设置 · 设备管理' }
+  if (pathname.startsWith('/settings')) return { title: resolveSettingsTabTitle(search) }
   return { title: 'Astmora' }
 }
 
-function routeIcon(pathname: string) {
-  if (pathname === '/' || pathname === '') return MessageSquare
-  if (pathname.startsWith('/home')) return Home
-  if (pathname.startsWith('/apps')) return LayoutGrid
-  if (pathname.startsWith('/contacts')) return Users
-  if (pathname.startsWith('/files')) return Folder
-  if (pathname.startsWith('/projects')) return FolderKanban
-  if (pathname.startsWith('/issues')) return CircleDot
-  if (pathname.startsWith('/library')) return BookOpen
-  if (pathname.startsWith('/plugins')) return Puzzle
-  if (pathname.startsWith('/credentials')) return KeyRound
-  if (pathname.startsWith('/devices')) return MonitorSmartphone
-  if (pathname.startsWith('/settings')) return Settings
-  return MessageSquare
-}
-
-function makeTabId() {
-  return `tab-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
-}
-
-function readStoredTabs(initialPathname: string, initialSearch: Record<string, unknown>): StoredTabsState {
-  try {
-    const raw = sessionStorage.getItem(TABS_STORAGE_KEY)
-    if (raw) {
-      const parsed = JSON.parse(raw) as Partial<StoredTabsState>
-      if (Array.isArray(parsed.tabs) && parsed.tabs.length > 0 && typeof parsed.activeId === 'string') {
-        const valid = parsed.tabs
-          .filter((t): t is WorkspaceTab => Boolean(t && typeof t.id === 'string' && typeof t.pathname === 'string'))
-          .slice(0, MAX_TABS)
-        if (valid.length > 0) {
-          const activeId = valid.some((t) => t.id === parsed.activeId) ? parsed.activeId : valid[0].id
-          return { activeId, tabs: valid }
-        }
-      }
-    }
-  } catch {
-    // Ignore storage read errors.
-  }
-  const id = makeTabId()
-  return {
-    activeId: id,
-    tabs: [
-      {
-        id,
-        pathname: initialPathname || '/',
-        search: initialSearch,
-        title: routeDisplayInfo(initialPathname || '/', initialSearch, new Map()).title,
-      },
-    ],
-  }
-}
-
 function nextTheme(theme: Theme): Theme {
-  if (theme === 'light') return 'dark'
-  if (theme === 'system') return 'light'
-  return 'system'
+  return nextCycleTheme(theme)
 }
 
 export function DesktopTitlebar({
@@ -216,7 +167,7 @@ export function DesktopTitlebar({
   const agentNameMap = useMemo(() => {
     const map = new Map<string, string>()
     for (const a of agentsQuery.data ?? []) {
-      map.set(a.id, a.name || a.id)
+      map.set(a.id, cleanAgentName(a) || a.name || a.id)
     }
     for (const g of groupsQuery.data?.groups ?? []) {
       map.set(makeGroupAgentParam(g.id), g.name || g.id)
@@ -232,11 +183,12 @@ export function DesktopTitlebar({
     return set
   }, [agentsQuery.data])
 
-  const currentSearch = useMemo(() => normalizeSearch(location.search), [location.search])
+  const currentSearch = useMemo(() => normalizeWorkspaceSearch(location.search), [location.search])
 
-  const [tabsState, setTabsState] = useState<StoredTabsState>(() =>
-    readStoredTabs(location.pathname, normalizeSearch(location.search)),
+  ensureWorkspaceTabsInitialized(location.pathname, currentSearch, (p, s) =>
+    routeDisplayInfo(p, s, agentNameMap),
   )
+  const tabsState = useWorkspaceTabsState()
   const [maximized, setMaximized] = useState(false)
   const [menuOpen, setMenuOpen] = useState(false)
   const [availableUpdate, setAvailableUpdate] = useState<DesktopUpdateCheck | null>(null)
@@ -273,59 +225,10 @@ export function DesktopTitlebar({
     })
   }, [location.pathname, currentSearch])
 
-  // Keep active tab synced with current route & live agent display names
+  // Refresh live agent / group display names in tab titles without altering route state
   useEffect(() => {
-    const info = routeDisplayInfo(location.pathname, currentSearch, agentNameMap)
-    setTabsState((prev) => {
-      let changed = false
-      const nextTabs = prev.tabs.map((tab) => {
-        if (tab.id === prev.activeId) {
-          const samePath = tab.pathname === location.pathname
-          const sameSearch = JSON.stringify(tab.search) === JSON.stringify(currentSearch)
-          if (samePath && sameSearch && tab.title === info.title && tab.agentId === info.agentId) {
-            return tab
-          }
-          changed = true
-          return {
-            ...tab,
-            pathname: location.pathname,
-            search: currentSearch,
-            title: info.title,
-            agentId: info.agentId,
-          }
-        }
-        const refreshed = routeDisplayInfo(tab.pathname, tab.search, agentNameMap)
-        if (refreshed.title !== tab.title) {
-          changed = true
-          return { ...tab, title: refreshed.title }
-        }
-        return tab
-      })
-      return changed ? { ...prev, tabs: nextTabs } : prev
-    })
-  }, [location.pathname, currentSearch, agentNameMap])
-
-  // Persist tabs across soft reloads within the window session
-  useEffect(() => {
-    try {
-      sessionStorage.setItem(TABS_STORAGE_KEY, JSON.stringify(tabsState))
-    } catch {
-      // Ignore storage write errors.
-    }
-  }, [tabsState])
-
-  // Reset tabs cleanly when switching host spaces
-  useEffect(() => {
-    const onSpaceSwitched = () => {
-      const id = makeTabId()
-      setTabsState({
-        activeId: id,
-        tabs: [{ id, pathname: '/', search: {}, title: '消息工作台' }],
-      })
-    }
-    window.addEventListener(SPACE_SWITCHED_EVENT, onSpaceSwitched)
-    return () => window.removeEventListener(SPACE_SWITCHED_EVENT, onSpaceSwitched)
-  }, [])
+    refreshWorkspaceTabTitles((p, s) => routeDisplayInfo(p, s, agentNameMap))
+  }, [agentNameMap, tabsState.tabs])
 
   // Show a subtle indicator when a newer desktop release is detected in background
   useEffect(() => {
@@ -379,10 +282,15 @@ export function DesktopTitlebar({
 
   const activateTab = useCallback(
     (tab: WorkspaceTab) => {
-      setTabsState((prev) => (prev.activeId === tab.id ? prev : { ...prev, activeId: tab.id }))
-      void navigate({
-        to: tab.pathname as never,
-        search: tab.search as never,
+      const res = activateWorkspaceTab(tab.id)
+      if (!res) return
+      void Promise.resolve(
+        navigate({
+          to: res.tab.pathname as never,
+          search: res.tab.search as never,
+        }),
+      ).finally(() => {
+        if (res.navToken) clearPendingWorkspaceNav(res.navToken)
       })
     },
     [navigate],
@@ -390,49 +298,27 @@ export function DesktopTitlebar({
 
   const createNewTab = useCallback(() => {
     const targetPath = location.pathname === '/home' ? '/' : '/home'
-    const id = makeTabId()
-    const newTab: WorkspaceTab = {
-      id,
-      pathname: targetPath,
-      search: {},
-      title: targetPath === '/home' ? '首页' : '消息工作台',
-    }
-    setTabsState((prev) => {
-      const trimmed = prev.tabs.length >= MAX_TABS ? prev.tabs.slice(1) : prev.tabs
-      return {
-        activeId: id,
-        tabs: [...trimmed, newTab],
-      }
+    const res = createWorkspaceTab(targetPath, (p, s) => routeDisplayInfo(p, s, agentNameMap))
+    void Promise.resolve(
+      navigate({ to: res.tab.pathname as never, search: {} as never }),
+    ).finally(() => {
+      if (res.navToken) clearPendingWorkspaceNav(res.navToken)
     })
-    void navigate({ to: targetPath as never, search: {} as never })
-  }, [location.pathname, navigate])
+  }, [agentNameMap, location.pathname, navigate])
 
   const closeTab = useCallback(
     (tabId: string) => {
-      setTabsState((prev) => {
-        if (prev.tabs.length <= 1) {
-          const freshId = makeTabId()
-          void navigate({ to: '/' as never, search: { agent: '', window: '' } as never })
-          return {
-            activeId: freshId,
-            tabs: [{ id: freshId, pathname: '/', search: {}, title: '消息工作台' }],
-          }
-        }
-        const idx = prev.tabs.findIndex((t) => t.id === tabId)
-        if (idx < 0) return prev
-        const nextTabs = prev.tabs.filter((t) => t.id !== tabId)
-        if (prev.activeId !== tabId) {
-          return { ...prev, tabs: nextTabs }
-        }
-        const nextActive = nextTabs[Math.min(idx, nextTabs.length - 1)]
-        void navigate({
-          to: nextActive.pathname as never,
-          search: nextActive.search as never,
-        })
-        return {
-          activeId: nextActive.id,
-          tabs: nextTabs,
-        }
+      const { navigateTo, navToken } = closeWorkspaceTab(tabId)
+      if (!navigateTo) return
+      void Promise.resolve(
+        navigate({
+          to: navigateTo.pathname as never,
+          search: (navigateTo.pathname === '/' && Object.keys(navigateTo.search).length === 0
+            ? { agent: '', window: '' }
+            : navigateTo.search) as never,
+        }),
+      ).finally(() => {
+        if (navToken) clearPendingWorkspaceNav(navToken)
       })
     },
     [navigate],

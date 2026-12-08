@@ -29,6 +29,7 @@ import {
   fetchDesktopConnectionState,
   fetchMeshStatus,
   HOSTS_UPDATED_EVENT,
+  isWebBrowserContext,
   isTauriDesktop,
   listMeshGrants,
   listMeshNodes,
@@ -102,6 +103,9 @@ function looksLikePhone(name?: string, os?: string): boolean {
 
 export function DeviceHostsHub() {
   const desktop = isTauriDesktop()
+  // 纯浏览器 / 受限 Tauri 上下文：服务端对 /api/pair/devices 与 /api/mesh/*（除 status）
+  // 一律 403（web_access.rs 有意设计），控制类列表请求全部短路，保持控制台零噪音。
+  const browserContext = isWebBrowserContext()
   const [space, setSpace] = useState<ActiveSpaceSummary>(() => activeSpaceSummary())
   const [desktopState, setDesktopState] = useState<DesktopConnectionState | null>(null)
   const [localInfo, setLocalInfo] = useState<DaemonInfoView | null>(null)
@@ -153,7 +157,9 @@ export function DeviceHostsHub() {
         fetchDaemonInfo(localBase || undefined).catch(() => null),
         fetchMeshStatus().catch(() => null),
         desktop ? fetchDesktopConnectionState().catch(() => null) : Promise.resolve(null),
-        listPairedDevices().catch(() => null),
+        browserContext
+          ? Promise.resolve(null)
+          : listPairedDevices().catch(() => null),
       ])
 
       if (infoRes) setLocalInfo(infoRes)
@@ -180,7 +186,10 @@ export function DeviceHostsHub() {
 
       if (activeMesh) {
         setMeshStatus(activeMesh)
-        if (activeMesh.status === 'ready') {
+        if (browserContext) {
+          setMeshNodes([])
+          setMeshGrants([])
+        } else if (activeMesh.status === 'ready') {
           const [nodes, grants] = await Promise.all([
             listMeshNodes().catch(() => []),
             listMeshGrants().catch(() => []),
@@ -195,7 +204,7 @@ export function DeviceHostsHub() {
     } finally {
       setLoading(false)
     }
-  }, [desktop])
+  }, [browserContext, desktop])
 
   useEffect(() => {
     void refreshAll(true)
@@ -538,11 +547,25 @@ export function DeviceHostsHub() {
 
   return (
     <section className="space-y-3.5" aria-label="设备管理与接入">
+      {/* Web 浏览器降级说明（服务端 web_access.rs 安全设计：控制类路由一律 403） */}
+      {browserContext && (
+        <div className="flex items-start gap-2.5 rounded-lg bg-muted/30 px-4 py-3 text-xs text-muted-foreground">
+          <Shield size={14} className="mt-0.5 shrink-0 text-amber-500" />
+          <div className="space-y-0.5">
+            <p className="font-medium text-foreground">设备控制仅限宿主机器本机或原生桌面端</p>
+            <p>
+              当前通过浏览器访问，为遵循安全设计已自动跳过设备控制类请求；如需管理配对设备、Mesh
+              节点与授权，请在宿主机器的桌面客户端或本机 CLI 操作，此处仍可浏览已保存的直连主机列表。
+            </p>
+          </div>
+        </div>
+      )}
+
       {/* Header row */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="min-w-0 space-y-0.5">
           <div className="flex items-center gap-2">
-            <h2 className="text-sm font-medium text-foreground">设备管理</h2>
+            <h2 className="text-sm font-medium text-foreground">多设备与主机接入</h2>
             <span
               className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] ${
                 meshReady

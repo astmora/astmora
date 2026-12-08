@@ -1,22 +1,29 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
+  ArrowDownToLine,
+  ArrowUpCircle,
   BookOpen,
   ChevronLeft,
   ExternalLink,
   FileCode2,
+  History,
   RefreshCw,
   ShieldCheck,
   Trash2,
   Wrench,
 } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 
 import {
+  fetchPluginMarket,
   fetchPluginDetail,
+  installMarketPlugin,
   refreshExternalPlugin,
   removePlugin,
+  uninstallMarketPlugin,
   updateUnifiedPluginConfig,
+  type MarketPluginEntry,
   type PluginConfigField,
   type PluginRecord,
 } from '@/components/plugins/api'
@@ -29,6 +36,22 @@ import {
   ToggleSwitch,
 } from '@/components/plugins/plugin-visuals'
 import { categoryLabel } from '@/lib/categories'
+
+/** Lenient semver-ish comparison: numeric dot segments, then string tail. */
+function compareVersions(a: string, b: string): number {
+  const parse = (v: string) =>
+    v
+      .split('.')
+      .map((seg) => Number.parseInt(seg.replace(/\D.*$/, ''), 10) || 0)
+  const sa = parse(a)
+  const sb = parse(b)
+  for (let i = 0; i < Math.max(sa.length, sb.length); i += 1) {
+    const na = sa[i] ?? 0
+    const nb = sb[i] ?? 0
+    if (na !== nb) return na - nb
+  }
+  return a.localeCompare(b)
+}
 
 function buildFormDefaults(
   schema: PluginConfigField[],
@@ -51,12 +74,10 @@ function buildFormDefaults(
 export function PluginDetailPane({
   record,
   onBack,
-  onSelectSop,
   onDeleted,
 }: {
   record: PluginRecord
   onBack?: () => void
-  onSelectSop: (sopId: string) => void
   onDeleted: () => void
 }) {
   const queryClient = useQueryClient()
@@ -73,6 +94,36 @@ export function PluginDetailPane({
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [confirmingRemove, setConfirmingRemove] = useState(false)
+  const [confirmingUninstall, setConfirmingUninstall] = useState(false)
+
+  // Market lifecycle data (upgrade / rollback / uninstall) for market plugins.
+  const marketQuery = useQuery({
+    queryKey: ['plugin-market'],
+    queryFn: fetchPluginMarket,
+    staleTime: 15_000,
+    retry: false,
+  })
+  const marketEntry: MarketPluginEntry | undefined = useMemo(
+    () =>
+      manifest.origin === 'market'
+        ? (marketQuery.data?.plugins ?? []).find(
+            (p) => p.id === manifest.id && p.installed,
+          )
+        : undefined,
+    [marketQuery.data?.plugins, manifest.id, manifest.origin],
+  )
+  const installedVersion = marketEntry?.installed_version ?? manifest.version
+  const latestVersion = marketEntry?.version
+  const hasNewer = Boolean(
+    marketEntry && latestVersion && compareVersions(latestVersion, installedVersion) > 0,
+  )
+  const rollbackTarget = useMemo(() => {
+    if (!marketEntry?.available_versions?.length) return undefined
+    const older = marketEntry.available_versions.filter(
+      (v) => compareVersions(v, installedVersion) < 0,
+    )
+    return older.length > 0 ? older[older.length - 1] : undefined
+  }, [marketEntry?.available_versions, installedVersion])
 
   useEffect(() => {
     setFormState(buildFormDefaults(manifest.config_schema, status.config_values))
@@ -182,13 +233,51 @@ export function PluginDetailPane({
     },
   })
 
+  const installVersionMutation = useMutation({
+    mutationFn: (wantedVersion: string) =>
+      installMarketPlugin({
+        source_id: marketEntry?.source_id,
+        id: manifest.id,
+        version: wantedVersion,
+      }),
+    onSuccess: async (plugin, wantedVersion) => {
+      setError('')
+      setNotice(
+        plugin.manifest.version === wantedVersion
+          ? `已安装「${plugin.manifest.name}」v${plugin.manifest.version}（旧版本已自动备份替换）`
+          : `已安装「${plugin.manifest.name}」v${plugin.manifest.version}`,
+      )
+      await invalidateAll()
+    },
+    onError: (err: Error) => {
+      setNotice('')
+      setError(err.message)
+    },
+  })
+
+  const uninstallMutation = useMutation({
+    mutationFn: () => uninstallMarketPlugin(manifest.id),
+    onSuccess: async () => {
+      setError('')
+      setConfirmingUninstall(false)
+      await invalidateAll()
+      onDeleted()
+    },
+    onError: (err: Error) => {
+      setConfirmingUninstall(false)
+      setNotice('')
+      setError(err.message)
+    },
+  })
+
   const busy =
     toggleMutation.isPending ||
     saveConfigMutation.isPending ||
     refreshMutation.isPending ||
-    removeMutation.isPending
+    removeMutation.isPending ||
+    installVersionMutation.isPending ||
+    uninstallMutation.isPending
 
-  const sops = manifest.sops ?? []
   const tools = manifest.tools ?? []
   const scripts = manifest.scripts ?? []
   const skillBody = detailQuery.data?.skill_body ?? record.skill_body
@@ -288,6 +377,73 @@ export function PluginDetailPane({
                 <Trash2 size={12} />
               </button>
             ))}
+
+          {marketEntry && (
+            <div className="inline-flex items-center gap-1">
+              {hasNewer && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  title={`升级到 v${latestVersion}`}
+                  onClick={() =>
+                    installVersionMutation.mutate(latestVersion ?? marketEntry.version)
+                  }
+                  className="inline-flex h-7 items-center gap-1 rounded-md border border-border-accent bg-background px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-foreground hover:text-background disabled:opacity-50 dark:bg-muted/40 dark:hover:bg-foreground"
+                >
+                  <ArrowUpCircle size={12} />
+                  <span>
+                    {installVersionMutation.isPending ? '升级中…' : `升级到 v${latestVersion}`}
+                  </span>
+                </button>
+              )}
+              {rollbackTarget && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  title={`回滚到 v${rollbackTarget}`}
+                  onClick={() => installVersionMutation.mutate(rollbackTarget)}
+                  className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-background px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-muted disabled:opacity-50 dark:bg-card"
+                >
+                  <History size={12} />
+                  <span>
+                    {installVersionMutation.isPending
+                      ? '回滚中…'
+                      : `回滚到 v${rollbackTarget}`}
+                  </span>
+                </button>
+              )}
+              {confirmingUninstall ? (
+                <div className="inline-flex items-center gap-1">
+                  <button
+                    type="button"
+                    disabled={uninstallMutation.isPending}
+                    onClick={() => uninstallMutation.mutate()}
+                    className="inline-flex h-7 items-center rounded-md bg-destructive px-2.5 text-xs font-white text-white"
+                  >
+                    {uninstallMutation.isPending ? '卸载中…' : '确认卸载'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmingUninstall(false)}
+                    className="inline-flex h-7 items-center rounded-md border border-border px-2 text-xs text-muted-foreground hover:bg-muted"
+                  >
+                    取消
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  disabled={busy}
+                  title="从市场卸载此插件（被 SOP 依赖时将拒绝）"
+                  onClick={() => setConfirmingUninstall(true)}
+                  className="inline-flex h-7 items-center gap-1 rounded-md border border-border px-2.5 text-xs text-muted-foreground transition-colors hover:border-destructive/50 hover:text-destructive disabled:opacity-50"
+                >
+                  <ArrowDownToLine size={12} />
+                  <span>卸载</span>
+                </button>
+              )}
+            </div>
+          )}
         </div>
       </div>
 
@@ -307,9 +463,14 @@ export function PluginDetailPane({
               <span className="rounded-md bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
                 {categoryLabel(manifest.category)}
               </span>
-              <span className="rounded-md bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
-                v{manifest.version}
-              </span>
+          <span className="rounded-md bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
+            v{manifest.version}
+          </span>
+          {hasNewer && (
+            <span className="rounded-md bg-emerald-500/12 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+              有新版 v{latestVersion}
+            </span>
+          )}
             </div>
 
             {manifest.description && (
@@ -350,23 +511,8 @@ export function PluginDetailPane({
               </p>
             )}
 
-            {(sops.length > 0 || tools.length > 0 || scripts.length > 0) && (
+            {(tools.length > 0 || scripts.length > 0) && (
               <div className="flex flex-wrap gap-3 border-t border-border/60 pt-3 text-[11px]">
-                {sops.length > 0 && (
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="text-muted-foreground">所属 SOP:</span>
-                    {sops.map((sopId) => (
-                      <button
-                        key={sopId}
-                        type="button"
-                        onClick={() => onSelectSop(sopId)}
-                        className="rounded-md border border-border bg-muted/40 px-2 py-0.5 font-mono text-[11px] text-foreground transition-colors hover:bg-muted"
-                      >
-                        {sopId}
-                      </button>
-                    ))}
-                  </div>
-                )}
                 {tools.length > 0 && (
                   <div className="flex flex-wrap items-center gap-1">
                     <Wrench size={11} className="text-muted-foreground" />

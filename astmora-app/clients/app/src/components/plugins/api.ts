@@ -30,7 +30,6 @@ export type PluginManifest = {
   removable: boolean
   config_schema: PluginConfigField[]
   origin: PluginOrigin
-  sops?: string[]
   tools?: string[]
   scripts?: string[]
   has_skill_doc?: boolean
@@ -81,7 +80,10 @@ export type PluginMarketSource = {
   branch: string
   builtin: boolean
   last_synced_at?: string
+  /** 面向用户的中文说明（不含本机路径与 git 原始报错）。 */
   last_error?: string
+  /** not_synced | stale_lock | network | auth | parse | config | unknown */
+  last_error_code?: string
 }
 
 export type MarketPluginEntry = {
@@ -101,22 +103,8 @@ export type MarketPluginEntry = {
   trained_target_count: number
   installed: boolean
   installed_version?: string
-}
-
-export type MarketSopEntry = {
-  id: string
-  source_id: string
-  source_name: string
-  name: string
-  version: string
-  category: string
-  tags: string[]
-  description: string
-  main_plugins: string[]
-  fork_plugins: string[]
-  requires_plugins: string[]
-  missing_plugins: string[]
-  installed: boolean
+  /** All published versions, ascending. Present when the source exposes them. */
+  available_versions?: string[]
 }
 
 export type MarketBlueprintEntry = {
@@ -127,7 +115,6 @@ export type MarketBlueprintEntry = {
   version: string
   category: string
   description: string
-  requires_sops: string[]
   requires_plugins: string[]
   permission_mode?: string
   installed: boolean
@@ -137,7 +124,6 @@ export type PluginMarketResponse = {
   ok: boolean
   sources: PluginMarketSource[]
   plugins: MarketPluginEntry[]
-  sops: MarketSopEntry[]
   blueprints: MarketBlueprintEntry[]
 }
 
@@ -151,20 +137,6 @@ export type UpsertSkillPluginPayload = {
   tools: string[]
   body: string
   config_schema?: PluginConfigField[]
-}
-
-export type UpsertSopPackPayload = {
-  id: string
-  name?: string
-  version?: string
-  category?: string
-  tags?: string[]
-  description?: string
-  main_plugins?: string[]
-  fork_plugins?: string[]
-  required_tools?: string[]
-  sop_md?: string
-  quality_bar_md?: string
 }
 
 export async function fetchPlugins(): Promise<PluginsListResponse> {
@@ -328,6 +300,7 @@ export async function addMarketSource(body: {
 export async function installMarketPlugin(body: {
   source_id?: string
   id: string
+  version?: string
 }): Promise<PluginRecord> {
   const response = await fetch(apiUrl('/api/plugins/market/install/plugin'), {
     method: 'POST',
@@ -346,11 +319,26 @@ export async function installMarketPlugin(body: {
   return payload.plugin
 }
 
-export async function installMarketSop(body: {
+export async function uninstallMarketPlugin(id: string): Promise<void> {
+  const response = await fetch(apiUrl('/api/plugins/market/uninstall/plugin'), {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      accept: 'application/json',
+    },
+    body: JSON.stringify({ id }),
+  })
+  const payload = (await response.json().catch(() => null)) as { error?: string } | null
+  if (!response.ok) {
+    throw new Error(payload?.error || '卸载插件失败')
+  }
+}
+
+export async function installMarketBlueprint(body: {
   source_id?: string
   id: string
 }): Promise<{ installed_plugins: string[] }> {
-  const response = await fetch(apiUrl('/api/plugins/market/install/sop'), {
+  const response = await fetch(apiUrl('/api/plugins/market/install/blueprint'), {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
@@ -362,72 +350,35 @@ export async function installMarketSop(body: {
     | { installed_plugins?: string[]; error?: string }
     | null
   if (!response.ok) {
-    throw new Error(payload?.error || '安装技能包失败')
-  }
-  return { installed_plugins: payload?.installed_plugins ?? [] }
-}
-
-export async function installMarketBlueprint(body: {
-  source_id?: string
-  id: string
-}): Promise<{ installed_sops: string[]; installed_plugins: string[] }> {
-  const response = await fetch(apiUrl('/api/plugins/market/install/blueprint'), {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      accept: 'application/json',
-    },
-    body: JSON.stringify(body),
-  })
-  const payload = (await response.json().catch(() => null)) as
-    | { installed_sops?: string[]; installed_plugins?: string[]; error?: string }
-    | null
-  if (!response.ok) {
     throw new Error(payload?.error || '安装角色模板失败')
   }
   return {
-    installed_sops: payload?.installed_sops ?? [],
     installed_plugins: payload?.installed_plugins ?? [],
   }
 }
 
-export async function createSopPack(payload: UpsertSopPackPayload): Promise<void> {
-  const response = await fetch(apiUrl('/api/capabilities/packs'), {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      accept: 'application/json',
-    },
-    body: JSON.stringify(payload),
-  })
-  const body = (await response.json().catch(() => null)) as { error?: string } | null
-  if (!response.ok) {
-    throw new Error(body?.error || '创建 SOP 技能包失败')
-  }
+/** 同步按钮与空态指引共用的可见文案（保持完全一致）。 */
+export const MARKET_SYNC_LABEL = '同步市场索引'
+export const MARKET_SYNCING_LABEL = '同步中…'
+
+/** 尚未同步（缓存为空）属于引导态，而不是错误态。 */
+export function isNotSyncedSource(source: PluginMarketSource): boolean {
+  return source.last_error_code === 'not_synced'
 }
 
-export async function updateSopPack(id: string, payload: UpsertSopPackPayload): Promise<void> {
-  const response = await fetch(apiUrl(`/api/capabilities/packs/${encodeURIComponent(id)}`), {
-    method: 'PUT',
-    headers: {
-      'content-type': 'application/json',
-      accept: 'application/json',
-    },
-    body: JSON.stringify(payload),
-  })
-  const body = (await response.json().catch(() => null)) as { error?: string } | null
-  if (!response.ok) {
-    throw new Error(body?.error || '更新 SOP 技能包失败')
-  }
+/** 真正同步失败的源（排除「尚未同步」引导态）。 */
+export function failedMarketSources(data?: PluginMarketResponse): PluginMarketSource[] {
+  return (data?.sources ?? []).filter((s) => Boolean(s.last_error) && !isNotSyncedSource(s))
 }
 
-export async function deleteSopPack(id: string): Promise<void> {
-  const response = await fetch(apiUrl(`/api/capabilities/packs/${encodeURIComponent(id)}`), {
-    method: 'DELETE',
-    headers: { accept: 'application/json' },
-  })
-  const body = (await response.json().catch(() => null)) as { error?: string } | null
-  if (!response.ok) {
-    throw new Error(body?.error || '删除 SOP 技能包失败')
-  }
+/** 成功提示：明确给出同步到的数量，便于与「成功但 0 条」区分。 */
+export function marketSyncSuccessMessage(data: PluginMarketResponse): string {
+  return `市场索引已同步：插件 ${data.plugins.length} / 模板 ${data.blueprints.length}`
+}
+
+/** 失败提示：只展示服务端分级后的中文说明，不含本机路径与 git 原始报错。 */
+export function marketSyncFailureMessage(data: PluginMarketResponse): string {
+  const failed = failedMarketSources(data)
+  if (failed.length === 0) return ''
+  return failed.map((s) => `${s.name}：${s.last_error}`).join('；')
 }

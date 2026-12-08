@@ -12,6 +12,7 @@ import {
   Hand,
   Laptop,
   Maximize2,
+  Moon,
   MoreHorizontal,
   Pencil,
   Plus,
@@ -39,7 +40,57 @@ import {
 } from 'react'
 
 import { BrowserAnnotator } from '@/components/browser-annotator'
-import { apiUrl, websocketUrl } from '@/server-base'
+import { BrowserPasswordPopover } from '@/components/browser-password-popover'
+import {
+  getWorkbenchNativeWorkspace,
+  saveWorkbenchNativeWorkspace,
+} from '@/lib/workbench-browser-store'
+import { apiUrl, isTauriDesktop, websocketUrl } from '@/server-base'
+
+const DEFAULT_BROWSER_AGENT_ID = 'intelligence-hub'
+
+function normalizeBrowserAgentId(raw?: string | null): string {
+  const trimmed = (raw ?? '').trim()
+  if (
+    !trimmed ||
+    trimmed.toLowerCase() === 'default' ||
+    trimmed.toLowerCase() === DEFAULT_BROWSER_AGENT_ID
+  ) {
+    return DEFAULT_BROWSER_AGENT_ID
+  }
+  let sanitized = ''
+  let prevUnderscore = false
+  for (const ch of trimmed) {
+    const mapped = /[a-zA-Z0-9_-]/.test(ch) ? ch : '_'
+    if (mapped === '_') {
+      if (prevUnderscore) continue
+      prevUnderscore = true
+    } else {
+      prevUnderscore = false
+    }
+    sanitized += mapped
+    if (sanitized.length >= 48) break
+  }
+  const cleaned = sanitized.replace(/^_+|_+$/g, '')
+  if (
+    !cleaned ||
+    cleaned.toLowerCase() === 'default' ||
+    cleaned.toLowerCase() === DEFAULT_BROWSER_AGENT_ID
+  ) {
+    return DEFAULT_BROWSER_AGENT_ID
+  }
+  return cleaned
+}
+
+function browserApiUrl(path: string, agentKey: string): string {
+  const sep = path.includes('?') ? '&' : '?'
+  return apiUrl(`${path}${sep}agent_id=${encodeURIComponent(agentKey)}`)
+}
+
+function browserWsUrl(path: string, agentKey: string): string {
+  const sep = path.includes('?') ? '&' : '?'
+  return websocketUrl(`${path}${sep}agent_id=${encodeURIComponent(agentKey)}`)
+}
 
 type BrowserTabSummary = {
   id: string
@@ -48,6 +99,38 @@ type BrowserTabSummary = {
   active: boolean
   consoleErrors?: number
   networkFailed?: number
+}
+
+/**
+ * `desktop_panel_browser` never reports a silent no-op as success: when the target child
+ * WebView is missing it resolves with `{ ok: false, code, label, hint }`.
+ */
+type PanelActionFailure = {
+  ok: false
+  code?: string
+  action?: string
+  label?: string
+  hint?: string
+  detail?: string
+}
+
+const PANEL_NOT_READY_HINT = '标签页尚未就绪，请重试'
+
+const isPanelActionFailure = (result: unknown): result is PanelActionFailure =>
+  Boolean(
+    result &&
+      typeof result === 'object' &&
+      (result as { ok?: unknown }).ok === false,
+  )
+
+/** Visible Chinese hint for a failed panel action — never swallow it silently. */
+const panelFailureHint = (result: unknown, fallback = PANEL_NOT_READY_HINT): string => {
+  if (isPanelActionFailure(result)) {
+    if (typeof result.hint === 'string' && result.hint.trim()) return result.hint
+    if (result.code === 'tab_gone') return '标签页视图已关闭或被回收，请重新打开'
+    return PANEL_NOT_READY_HINT
+  }
+  return fallback
 }
 
 type ViewportInfo = {
@@ -140,6 +223,12 @@ type NativeBrowserTab = {
   id: string
   url: string
   label: string
+  /**
+   * #34 passive-lifecycle state: `true` means the backend reclaimed this tab's native
+   * view (alive-cap eviction / idle reclaim). The card stays visible as a restorable
+   * "已休眠" tab — the URL/history is user property and must never silently vanish.
+   */
+  dormant?: boolean
 }
 
 type HistoryCursor = {
@@ -155,6 +244,10 @@ type RecentUrlEntry = {
 type TauriInvoke = (cmd: string, args?: Record<string, unknown>) => Promise<unknown>
 
 const MAX_NATIVE_TABS = 8
+/** Active native WebView cap enforced by the Rust backend (`MAX_ALIVE_WEBVIEWS`). */
+const MAX_ALIVE_NATIVE_TABS = 4
+/** Only passive close reasons flip a card to the restorable dormant state (#34). */
+const NATIVE_TAB_CLOSED_REASONS = ['evicted_over_limit', 'idle_reclaim'] as const
 const NATIVE_PREF_KEY = 'astmora-browser-native-webview'
 const RECENT_URLS_KEY = 'astmora-browser-recent-urls'
 // Overlay watchdog: poll interval while in native mode, and how long an overlay may keep the
@@ -306,6 +399,8 @@ const SPECIAL_KEY_MAP: Record<string, string> = {
 
 function getTauriInvoke(): TauriInvoke | null {
   if (typeof window === 'undefined') return null
+  // 受限上下文（面板浏览器等）没有桌面命令授权：降级为服务端 CDP 流式模式，不发 IPC。
+  if (!isTauriDesktop()) return null
   const win = window as Window & {
     __TAURI__?: { core?: { invoke?: TauriInvoke } }
     __TAURI_INTERNALS__?: { invoke?: TauriInvoke }
@@ -321,9 +416,11 @@ function getTauriInvoke(): TauriInvoke | null {
 
 function nextNativeTab(existing: NativeBrowserTab[]): NativeBrowserTab {
   const used = new Set(existing.map((tab) => tab.id))
+  const takenByDormant = new Set(existing.filter((tab) => tab.dormant).map((tab) => tab.id))
   for (let index = 1; index <= MAX_NATIVE_TABS; index += 1) {
     const id = `t${index}`
-    if (!used.has(id)) {
+    // A dormant card only holds UI state; its id may be reused by the fresh view.
+    if (!used.has(id) || takenByDormant.has(id)) {
       return { id, url: '', label: `标签 ${index}` }
     }
   }
@@ -472,6 +569,17 @@ export function WorkbenchBrowserPane({
 }) {
   const tauriInvoke = useMemo(() => getTauriInvoke(), [])
   const hasDesktopShell = Boolean(tauriInvoke)
+  const agentKey = useMemo(() => normalizeBrowserAgentId(agentId), [agentId])
+  const invokePanelBrowser = useCallback(
+    (params: Record<string, unknown>) => {
+      if (!tauriInvoke) return Promise.resolve(null)
+      return tauriInvoke('desktop_panel_browser', {
+        ...params,
+        ...(agentKey !== DEFAULT_BROWSER_AGENT_ID ? { agentId: agentKey } : {}),
+      })
+    },
+    [agentKey, tauriInvoke],
+  )
   // Desktop (Tauri) defaults to crisp native child WebView;
   // Web clients use lossless server Chromium CDP streaming.
   const [preferNativeWebview, setPreferNativeWebview] = useState<boolean>(() => {
@@ -511,7 +619,23 @@ export function WorkbenchBrowserPane({
   }, [])
   const [statusErrorExpanded, setStatusErrorExpanded] = useState(false)
 
-  const [addressDraft, setAddressDraft] = useState('')
+  const initialNativeWorkspaceRef = useRef<ReturnType<
+    typeof getWorkbenchNativeWorkspace<
+      HistoryCursor,
+      { loading: boolean; progress: number; canGoBack?: boolean; canGoForward?: boolean },
+      { console: ConsoleLogEntry[]; network: NetworkLogEntry[] }
+    >
+  > | null>(null)
+  if (initialNativeWorkspaceRef.current === null) {
+    initialNativeWorkspaceRef.current = getWorkbenchNativeWorkspace(agentKey)
+  }
+  const initialNativeWorkspace = initialNativeWorkspaceRef.current
+
+  const [addressDraft, setAddressDraft] = useState(
+    () =>
+      initialNativeWorkspace.tabs.find((tab) => tab.id === initialNativeWorkspace.activeId)?.url ??
+      '',
+  )
   const [addressFocused, setAddressFocused] = useState(false)
   const [pendingNewTab, setPendingNewTab] = useState(false)
   const [openMenu, setOpenMenu] = useState<'more' | null>(null)
@@ -519,23 +643,28 @@ export function WorkbenchBrowserPane({
   const addressInputRef = useRef<HTMLInputElement>(null)
   const stageRef = useRef<HTMLDivElement>(null)
 
-  const [nativeTabs, setNativeTabs] = useState<NativeBrowserTab[]>([
-    { id: 't1', url: '', label: '标签 1' },
-  ])
-  const [activeNativeId, setActiveNativeId] = useState('t1')
-  const [nativeHistory, setNativeHistory] = useState<Record<string, HistoryCursor>>({})
+  const [nativeTabs, setNativeTabs] = useState<NativeBrowserTab[]>(() => initialNativeWorkspace.tabs)
+  const [activeNativeId, setActiveNativeId] = useState(() => initialNativeWorkspace.activeId)
+  const [nativeHistory, setNativeHistory] = useState<Record<string, HistoryCursor>>(
+    () => initialNativeWorkspace.history,
+  )
   const [nativeLoadByTab, setNativeLoadByTab] = useState<
     Record<string, { loading: boolean; progress: number; canGoBack?: boolean; canGoForward?: boolean }>
-  >({})
-  const [nativeZoomByTab, setNativeZoomByTab] = useState<Record<string, number>>({})
+  >(() => initialNativeWorkspace.loadByTab)
+  const [nativeZoomByTab, setNativeZoomByTab] = useState<Record<string, number>>(
+    () => initialNativeWorkspace.zoomByTab,
+  )
   const [nativeNavSeq, setNativeNavSeq] = useState(0)
+  const [nativeShowRetrySeq, setNativeShowRetrySeq] = useState(0)
   const [nativeError, setNativeError] = useState('')
+  const [nativeTabsNotice, setNativeTabsNotice] = useState('')
   const [overlayOpen, setOverlayOpen] = useState(hasVisibleOverlay)
   const [overlayCause, setOverlayCause] = useState('')
   const overlaySinceRef = useRef(0)
   const nativeHostRef = useRef<HTMLDivElement>(null)
   const nudgeNativeStreamRef = useRef<(delayMs?: number, force?: boolean) => void>(() => {})
   const forceNavigateRef = useRef(false)
+  const needsShowOnBoundsRef = useRef(false)
   const nativePlaceRafRef = useRef(0)
   const nativeBridgeWsRef = useRef<WebSocket | null>(null)
   const nativeSnapshotRef = useRef<{
@@ -547,11 +676,82 @@ export function WorkbenchBrowserPane({
   } | null>(null)
   const [nativeLogsByTab, setNativeLogsByTab] = useState<
     Record<string, { console: ConsoleLogEntry[]; network: NetworkLogEntry[] }>
-  >({})
+  >(() => initialNativeWorkspace.logsByTab)
+  // #34: normalize a tab into the dormant (restorable) state — passive reclaim
+  // reconciliation. Returns true when the tab actually flipped (for notices).
+  const markNativeTabDormant = useCallback((tabId: string, fallbackUrl?: string) => {
+    let flipped = false
+    setNativeTabs((prev) => {
+      const target = prev.find((tab) => tab.id === tabId)
+      if (!target || target.dormant) return prev
+      flipped = true
+      const nextUrl = target.url || fallbackUrl?.trim() || ''
+      return prev.map((tab) =>
+        tab.id === tabId
+          ? { ...tab, dormant: true, url: nextUrl, label: tabHostLabel(nextUrl, '') }
+          : tab,
+      )
+    })
+    return flipped
+  }, [])
+
+  // #34: remove a tab card AND its per-tab state (logs / history / load / zoom).
+  // Used by the `user_close` broadcast so every surface holding the tab drops it.
+  const dropNativeTabState = useCallback((tabId: string) => {
+    setNativeLogsByTab((prev) => {
+      if (!prev[tabId]) return prev
+      const next = { ...prev }
+      delete next[tabId]
+      return next
+    })
+    setNativeHistory((prev) => {
+      if (!prev[tabId]) return prev
+      const next = { ...prev }
+      delete next[tabId]
+      return next
+    })
+    setNativeLoadByTab((prev) => {
+      if (!prev[tabId]) return prev
+      const next = { ...prev }
+      delete next[tabId]
+      return next
+    })
+    setNativeZoomByTab((prev) => {
+      if (prev[tabId] === undefined) return prev
+      const next = { ...prev }
+      delete next[tabId]
+      return next
+    })
+    setNativeTabs((prev) => {
+      if (!prev.some((tab) => tab.id === tabId)) return prev
+      if (prev.length <= 1) {
+        setAddressDraft('')
+        return [{ id: tabId, url: '', label: '标签 1' }]
+      }
+      const remaining = prev.filter((tab) => tab.id !== tabId)
+      if (activeNativeIdRef.current === tabId) {
+        setActiveNativeId(remaining[remaining.length - 1].id)
+      }
+      return remaining
+    })
+  }, [])
+  const [scopedAgentKey, setScopedAgentKey] = useState(agentKey)
   const nativeTabsRef = useRef(nativeTabs)
   nativeTabsRef.current = nativeTabs
   const activeNativeIdRef = useRef(activeNativeId)
   activeNativeIdRef.current = activeNativeId
+  const nativeHistoryRef = useRef(nativeHistory)
+  nativeHistoryRef.current = nativeHistory
+  const nativeLoadByTabRef = useRef(nativeLoadByTab)
+  nativeLoadByTabRef.current = nativeLoadByTab
+  const nativeZoomByTabRef = useRef(nativeZoomByTab)
+  nativeZoomByTabRef.current = nativeZoomByTab
+  const nativeLogsByTabRef = useRef(nativeLogsByTab)
+  nativeLogsByTabRef.current = nativeLogsByTab
+  const prevAgentKeyRef = useRef(agentKey)
+  // #34: distinguishes "native mode just turned on" (force navigate) from a plain
+  // tab switch or route remount (show only — never reload the page).
+  const prevInNativeModeRef = useRef(inNativeMode)
 
   const [tabs, setTabs] = useState<BrowserTabSummary[]>([])
   const [activeTab, setActiveTab] = useState<BrowserTabSummary | null>(null)
@@ -639,11 +839,104 @@ export function WorkbenchBrowserPane({
     setOpenMenu(null)
   }, [agentId, visible])
 
+  // Persist native tabs/workspace across route switches and right-workbench collapse/expand.
+  useEffect(() => {
+    if (scopedAgentKey !== agentKey) return
+    saveWorkbenchNativeWorkspace(agentKey, {
+      tabs: nativeTabs,
+      activeId: activeNativeId,
+      history: nativeHistory,
+      loadByTab: nativeLoadByTab,
+      zoomByTab: nativeZoomByTab,
+      logsByTab: nativeLogsByTab,
+    })
+  }, [
+    activeNativeId,
+    agentKey,
+    nativeHistory,
+    nativeLoadByTab,
+    nativeLogsByTab,
+    nativeTabs,
+    nativeZoomByTab,
+    scopedAgentKey,
+  ])
+
+  // Isolate native tabs, history, logs, zoom, and CDP view state cleanly per agent_id so
+  // switching chats never mixes tabs or triggers one agent's URL inside another agent's WebView.
+  useEffect(() => {
+    const prevKey = prevAgentKeyRef.current
+    if (prevKey === agentKey) return
+    saveWorkbenchNativeWorkspace(prevKey, {
+      tabs: nativeTabsRef.current,
+      activeId: activeNativeIdRef.current,
+      history: nativeHistoryRef.current,
+      loadByTab: nativeLoadByTabRef.current,
+      zoomByTab: nativeZoomByTabRef.current,
+      logsByTab: nativeLogsByTabRef.current,
+    })
+    const restored = getWorkbenchNativeWorkspace<
+      HistoryCursor,
+      { loading: boolean; progress: number; canGoBack?: boolean; canGoForward?: boolean },
+      { console: ConsoleLogEntry[]; network: NetworkLogEntry[] }
+    >(agentKey)
+    prevAgentKeyRef.current = agentKey
+    nativeTabsRef.current = restored.tabs
+    activeNativeIdRef.current = restored.activeId
+    nativeHistoryRef.current = restored.history
+    nativeLoadByTabRef.current = restored.loadByTab
+    nativeZoomByTabRef.current = restored.zoomByTab
+    nativeLogsByTabRef.current = restored.logsByTab
+    setNativeTabs(restored.tabs)
+    setActiveNativeId(restored.activeId)
+    setNativeHistory(restored.history)
+    setNativeLoadByTab(restored.loadByTab)
+    setNativeZoomByTab(restored.zoomByTab)
+    setNativeLogsByTab(restored.logsByTab)
+    setPickMode(false)
+    setPickedElement(null)
+    setHoveredElement(null)
+    setNativeError('')
+    setCdpMessage('')
+    setFallbackIframeUrl('')
+    nativeSnapshotRef.current = null
+    lastAutoResizeRef.current = ''
+    setTabs([])
+    setActiveTab(null)
+    setConsoleLogs([])
+    setNetworkLogs([])
+    setTelemetry({
+      consoleErrors: 0,
+      consoleWarnings: 0,
+      consoleTotal: 0,
+      networkFailed: 0,
+      networkTotal: 0,
+    })
+    setControl({
+      mode: 'agent',
+      owner: '',
+      reason: '',
+      active_action: null,
+    })
+    setPolicyMode('auto')
+    setScopedAgentKey(agentKey)
+    setNativeTabsNotice('')
+    if (restored.tabs.find((t) => t.id === restored.activeId)?.url) {
+      setNativeNavSeq((s) => s + 1)
+    }
+  }, [agentKey])
+
   useEffect(() => {
     if (!actionFeedback) return
     const timer = window.setTimeout(() => setActionFeedback(''), 2600)
     return () => window.clearTimeout(timer)
   }, [actionFeedback])
+
+  // #34: the dormant-tab notice is dismissible and auto-expires; it never outlives its subject.
+  useEffect(() => {
+    if (!nativeTabsNotice) return
+    const timer = window.setTimeout(() => setNativeTabsNotice(''), 6000)
+    return () => window.clearTimeout(timer)
+  }, [nativeTabsNotice])
 
   useEffect(() => {
     if (!openMenu) return
@@ -664,7 +957,11 @@ export function WorkbenchBrowserPane({
   }, [openMenu])
 
   useEffect(() => {
-    if (!inNativeMode || typeof document === 'undefined') return
+    if (!inNativeMode || !visible || typeof document === 'undefined') {
+      setOverlayOpen(false)
+      setOverlayCause('')
+      return
+    }
     const check = () => {
       const overlays = findVisibleOverlays()
       const open = overlays.length > 0
@@ -684,8 +981,16 @@ export function WorkbenchBrowserPane({
         setOverlayCause('')
       }
     }
+    let rafId = 0
+    const scheduleCheck = () => {
+      if (rafId !== 0) return
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0
+        check()
+      })
+    }
     check()
-    const observer = new MutationObserver(check)
+    const observer = new MutationObserver(scheduleCheck)
     observer.observe(document.body, {
       childList: true,
       subtree: true,
@@ -696,25 +1001,32 @@ export function WorkbenchBrowserPane({
     // the attribute filter above, so poll at low frequency so the view always comes back.
     const pollTimer = window.setInterval(check, OVERLAY_POLL_MS)
     return () => {
+      if (rafId !== 0) window.cancelAnimationFrame(rafId)
       observer.disconnect()
       window.clearInterval(pollTimer)
     }
-  }, [inNativeMode])
+  }, [inNativeMode, visible])
 
   // Switching (back) to "原生" must remount the WebView AND re-navigate: the Rust `show` action
   // only reveals an existing view without navigating, so force one `navigate` through the
-  // existing forceNavigateRef / nativeNavSeq path.
+  // existing forceNavigateRef / nativeNavSeq path. Activating a #34 dormant tab forces the
+  // same rebuild (its view was reclaimed); a plain tab switch must NOT reload the page.
   useEffect(() => {
+    const wasNative = prevInNativeModeRef.current
+    prevInNativeModeRef.current = inNativeMode
     if (!inNativeMode) return
-    const curUrl =
-      nativeTabsRef.current.find((tab) => tab.id === activeNativeIdRef.current)?.url ?? ''
+    const curTab = nativeTabsRef.current.find((tab) => tab.id === activeNativeIdRef.current)
+    const curUrl = curTab?.url ?? ''
     if (!curUrl) return
-    forceNavigateRef.current = true
-    setNativeNavSeq((seq) => seq + 1)
-  }, [inNativeMode])
+    if (!wasNative || curTab?.dormant) {
+      forceNavigateRef.current = true
+      setNativeNavSeq((seq) => seq + 1)
+    }
+  }, [inNativeMode, activeNativeId])
 
   const shouldShowNative =
     inNativeMode &&
+    scopedAgentKey === agentKey &&
     visible &&
     Boolean(activeNativeUrl) &&
     !overlayOpen &&
@@ -739,24 +1051,51 @@ export function WorkbenchBrowserPane({
   useEffect(() => {
     if (!tauriInvoke) return
     if (!shouldShowNative) {
-      void tauriInvoke('desktop_panel_browser', { action: 'hide' }).catch(() => {})
+      needsShowOnBoundsRef.current = false
+      void invokePanelBrowser({ action: 'hide' }).catch(() => {})
       return
     }
     let cancelled = false
     const frame = requestAnimationFrame(() => {
       if (cancelled) return
       const bounds = measureNativeBounds()
-      if (!bounds) return
+      if (!bounds) {
+        needsShowOnBoundsRef.current = true
+        return
+      }
+      needsShowOnBoundsRef.current = false
       const action = forceNavigateRef.current ? 'navigate' : 'show'
       forceNavigateRef.current = false
-      void tauriInvoke('desktop_panel_browser', {
+      void invokePanelBrowser({
         action,
         tabId: activeNativeTabId,
         url: activeNativeUrl,
         bounds,
       })
-        .then(() => {
-          if (!cancelled) setNativeError('')
+        .then((result: unknown) => {
+          if (cancelled) return
+          if (isPanelActionFailure(result)) {
+            // #34 reconciliation backstop: the view was really reclaimed -> the card
+            // becomes dormant (click to restore) instead of a dead card with a raw
+            // error banner the user cannot act on.
+            if (result.code === 'tab_gone') {
+              markNativeTabDormant(activeNativeTabId, activeNativeUrl)
+              setNativeTabsNotice('标签页视图已被回收，点击标签即可恢复')
+              setNativeError('')
+            } else {
+              setNativeError(panelFailureHint(result, '原生浏览器视图打开失败'))
+            }
+            return
+          }
+          // The view is alive again (recreated transparently): clear the dormant marker.
+          if ((result as { recreated?: unknown } | null)?.recreated === true) {
+            setNativeTabs((prev) =>
+              prev.map((tab) =>
+                tab.id === activeNativeTabId ? { ...tab, dormant: undefined } : tab,
+              ),
+            )
+          }
+          setNativeError('')
         })
         .catch((error: unknown) => {
           if (!cancelled) {
@@ -771,8 +1110,11 @@ export function WorkbenchBrowserPane({
   }, [
     activeNativeTabId,
     activeNativeUrl,
+    invokePanelBrowser,
+    markNativeTabDormant,
     measureNativeBounds,
     nativeNavSeq,
+    nativeShowRetrySeq,
     shouldShowNative,
     tauriInvoke,
   ])
@@ -787,7 +1129,12 @@ export function WorkbenchBrowserPane({
       nativePlaceRafRef.current = requestAnimationFrame(() => {
         const bounds = measureNativeBounds()
         if (!bounds) return
-        void tauriInvoke('desktop_panel_browser', {
+        if (needsShowOnBoundsRef.current) {
+          needsShowOnBoundsRef.current = false
+          setNativeShowRetrySeq((n) => n + 1)
+          return
+        }
+        void invokePanelBrowser({
           action: 'place',
           tabId: activeNativeTabId,
           bounds,
@@ -803,11 +1150,12 @@ export function WorkbenchBrowserPane({
       resizeObserver.disconnect()
       window.removeEventListener('resize', syncPlacement)
     }
-  }, [activeNativeTabId, measureNativeBounds, shouldShowNative, tauriInvoke])
+  }, [activeNativeTabId, invokePanelBrowser, measureNativeBounds, shouldShowNative, tauriInvoke])
 
   useEffect(() => {
     if (!tauriInvoke) return
     return () => {
+      needsShowOnBoundsRef.current = false
       void tauriInvoke('desktop_panel_browser', { action: 'hide' }).catch(() => {})
     }
   }, [tauriInvoke])
@@ -841,12 +1189,14 @@ export function WorkbenchBrowserPane({
 
     register(
       listen<{
+        agentId?: string
         tabId?: string
         url?: string
         title?: string
         canGoBack?: boolean
         canGoForward?: boolean
       }>('panel-browser:navigated', (ev) => {
+        if (normalizeBrowserAgentId(ev.payload?.agentId) !== agentKey) return
         const tabId = ev.payload?.tabId
         const url = ev.payload?.url
         const title = ev.payload?.title ?? ''
@@ -884,6 +1234,7 @@ export function WorkbenchBrowserPane({
 
     register(
       listen<{
+        agentId?: string
         tabId?: string
         loading?: boolean
         progress?: number
@@ -891,6 +1242,7 @@ export function WorkbenchBrowserPane({
         canGoForward?: boolean
         error?: string
       }>('panel-browser:load', (ev) => {
+        if (normalizeBrowserAgentId(ev.payload?.agentId) !== agentKey) return
         const tabId = ev.payload?.tabId
         if (!tabId || !tabId.startsWith('t')) return
         const loading = ev.payload?.loading === true
@@ -922,61 +1274,66 @@ export function WorkbenchBrowserPane({
     )
 
     register(
-      listen<{ tabId?: string; url?: string; title?: string }>('panel-browser:new_tab', (ev) => {
-        const srcTab = ev.payload?.tabId
-        if (srcTab && !srcTab.startsWith('t')) return
-        const url = ev.payload?.url?.trim()
-        if (!url) return
-        forceNavigateRef.current = true
-        setNativeError('')
-        setPickMode(false)
-        setPickedElement(null)
-        nativeSnapshotRef.current = null
-        setAddressDraft(url)
+      listen<{ agentId?: string; tabId?: string; url?: string; title?: string }>(
+        'panel-browser:new_tab',
+        (ev) => {
+          if (normalizeBrowserAgentId(ev.payload?.agentId) !== agentKey) return
+          const srcTab = ev.payload?.tabId
+          if (srcTab && !srcTab.startsWith('t')) return
+          const url = ev.payload?.url?.trim()
+          if (!url) return
+          forceNavigateRef.current = true
+          setNativeError('')
+          setPickMode(false)
+          setPickedElement(null)
+          nativeSnapshotRef.current = null
+          setAddressDraft(url)
 
-        const prev = nativeTabsRef.current
-        const existing = prev.find((t) => t.url === url)
-        let targetTabId = activeNativeIdRef.current
-        let nextTabs = prev
-        if (existing) {
-          targetTabId = existing.id
-        } else {
-          const empty = prev.find((t) => !t.url)
-          if (empty) {
-            targetTabId = empty.id
-            nextTabs = prev.map((t) =>
-              t.id === empty.id ? { ...t, url, label: tabHostLabel(url, '') } : t,
-            )
-          } else if (prev.length < MAX_NATIVE_TABS) {
-            const added = nextNativeTab(prev)
-            added.url = url
-            added.label = tabHostLabel(url, '')
-            targetTabId = added.id
-            nextTabs = [...prev, added]
+          const prev = nativeTabsRef.current
+          const existing = prev.find((t) => t.url === url)
+          let targetTabId = activeNativeIdRef.current
+          let nextTabs = prev
+          if (existing) {
+            targetTabId = existing.id
           } else {
-            const curId = activeNativeIdRef.current
-            targetTabId = curId
-            nextTabs = prev.map((t) =>
-              t.id === curId ? { ...t, url, label: tabHostLabel(url, '') } : t,
-            )
+            const empty = prev.find((t) => !t.url)
+            if (empty) {
+              targetTabId = empty.id
+              nextTabs = prev.map((t) =>
+                t.id === empty.id ? { ...t, url, label: tabHostLabel(url, '') } : t,
+              )
+            } else if (prev.length < MAX_NATIVE_TABS) {
+              const added = nextNativeTab(prev)
+              added.url = url
+              added.label = tabHostLabel(url, '')
+              targetTabId = added.id
+              nextTabs = [...prev, added]
+            } else {
+              const curId = activeNativeIdRef.current
+              targetTabId = curId
+              nextTabs = prev.map((t) =>
+                t.id === curId ? { ...t, url, label: tabHostLabel(url, '') } : t,
+              )
+            }
           }
-        }
-        nativeTabsRef.current = nextTabs
-        setNativeTabs(nextTabs)
-        setActiveNativeId(targetTabId)
-        setNativeHistory((hist) => ({
-          ...hist,
-          [targetTabId]: pushHistoryEntry(hist[targetTabId], url),
-        }))
-        recordRecentUrl(url)
-        setNativeNavSeq((s) => s + 1)
-      }),
+          nativeTabsRef.current = nextTabs
+          setNativeTabs(nextTabs)
+          setActiveNativeId(targetTabId)
+          setNativeHistory((hist) => ({
+            ...hist,
+            [targetTabId]: pushHistoryEntry(hist[targetTabId], url),
+          }))
+          recordRecentUrl(url)
+          setNativeNavSeq((s) => s + 1)
+        },
+      ),
     )
 
     register(
-      listen<{ tabId?: string; type?: string; payload?: Record<string, unknown> }>(
+      listen<{ agentId?: string; tabId?: string; type?: string; payload?: Record<string, unknown> }>(
         'panel-browser:bridge',
         (ev) => {
+          if (normalizeBrowserAgentId(ev.payload?.agentId) !== agentKey) return
           const kind = ev.payload?.type
           const data = ev.payload?.payload
           if (!kind || !data) return
@@ -990,7 +1347,7 @@ export function WorkbenchBrowserPane({
             // Capture crisp native snapshot immediately with its exact logical viewport dimensions
             // BEFORE the picked-element footer bar resizes nativeHostRef!
             if (tauriInvoke) {
-              void tauriInvoke('desktop_panel_browser', {
+              void invokePanelBrowser({
                 action: 'snapshot',
                 tabId: ev.payload?.tabId || activeNativeIdRef.current,
               })
@@ -1049,16 +1406,69 @@ export function WorkbenchBrowserPane({
       ),
     )
 
+    // #34 passive lifecycle reconciliation: every real tab close (alive-cap eviction /
+    // idle reclaim / user close) is broadcast, so the tab strip mirrors the backend
+    // instead of silently drifting into dead cards.
+    register(
+      listen<{
+        agentId?: string
+        tabId?: string
+        label?: string
+        url?: string
+        reason?: string
+      }>('panel-browser:tab_closed', (ev) => {
+        if (normalizeBrowserAgentId(ev.payload?.agentId) !== agentKey) return
+        const tabId = ev.payload?.tabId
+        if (!tabId || !tabId.startsWith('t')) return
+        const reason = ev.payload?.reason ?? ''
+        const closedUrl = ev.payload?.url?.trim() ?? ''
+        if (reason === 'user_close') {
+          // The user asked for it: drop the card (and its per-tab state) everywhere.
+          dropNativeTabState(tabId)
+          return
+        }
+        if (!NATIVE_TAB_CLOSED_REASONS.includes(reason as never)) return
+        // Passive close: keep the card + URL/history as a restorable dormant tab and
+        // surface a dismissible notice — never a silent drift nor a dead error card.
+        setNativeTabs((prev) => {
+          if (!prev.some((tab) => tab.id === tabId)) return prev
+          return prev.map((tab) => {
+            if (tab.id !== tabId) return tab
+            // Prefer the URL we already track (the page may have navigated further
+            // than the backend's last-known); fall back to the broadcast payload.
+            const nextUrl = tab.url || closedUrl
+            return { ...tab, dormant: true, url: nextUrl, label: tabHostLabel(nextUrl, '') }
+          })
+        })
+        if (tabId === activeNativeIdRef.current) {
+          nativeSnapshotRef.current = null
+        }
+        setNativeTabsNotice(
+          reason === 'evicted_over_limit'
+            ? `已达 ${MAX_ALIVE_NATIVE_TABS} 个活跃标签上限，最早未使用的标签已转入休眠`
+            : '隐藏标签长时间未使用已转入休眠，点击标签即可恢复',
+        )
+        nudgeNativeStreamRef.current(180, true)
+      }),
+    )
+
     return () => {
       cancelled = true
       for (const fn of unlisteners) fn()
     }
-  }, [inNativeMode, recordRecentUrl, tauriInvoke])
+  }, [
+    agentKey,
+    dropNativeTabState,
+    inNativeMode,
+    invokePanelBrowser,
+    recordRecentUrl,
+    tauriInvoke,
+  ])
 
   // Bidirectional Native WebView Bridge WS so Agent `browser_control` drives & visually highlights
-  // actions directly inside the Desktop Native WebView.
+  // actions directly inside this agent's isolated Desktop Native WebView.
   useEffect(() => {
-    if (!inNativeMode || !tauriInvoke) return
+    if (!inNativeMode || !tauriInvoke || scopedAgentKey !== agentKey) return
     let disposed = false
     let reconnectTimer: number | null = null
     // Consecutive failed attempts since the last successful open (see fallbackToManagedMode).
@@ -1100,7 +1510,7 @@ export function WorkbenchBrowserPane({
       }
       streamCapturing = true
       try {
-        const snap = (await tauriInvoke('desktop_panel_browser', {
+        const snap = (await invokePanelBrowser({
           action: 'snapshot',
           tabId,
         })) as {
@@ -1188,7 +1598,7 @@ export function WorkbenchBrowserPane({
     const connect = () => {
       if (disposed) return
       attempts += 1
-      const ws = new WebSocket(websocketUrl('/api/browser/native-bridge'))
+      const ws = new WebSocket(browserWsUrl('/api/browser/native-bridge', agentKey))
       nativeBridgeWsRef.current = ws
       ws.onopen = () => {
         if (disposed) return
@@ -1273,11 +1683,17 @@ export function WorkbenchBrowserPane({
             } else if (act === 'navigate') {
               const nav = String(params.nav_action ?? 'reload')
               if (nav === 'back' || nav === 'forward' || nav === 'reload') {
-                void tauriInvoke('desktop_panel_browser', {
+                void invokePanelBrowser({
                   action: nav,
                   tabId: activeNativeIdRef.current,
                 })
-                  .then(() => {
+                  .then((result: unknown) => {
+                    if (isPanelActionFailure(result)) {
+                      const hint = panelFailureHint(result)
+                      setNativeError(hint)
+                      reply(false, {}, hint)
+                      return
+                    }
                     reply(true, { ok: true, nav_action: nav })
                     nudgeNativeStreamRef.current(220, true)
                   })
@@ -1294,7 +1710,7 @@ export function WorkbenchBrowserPane({
               reply(true, { ok: true })
             } else if (act === 'screenshot') {
               const targetTab = String(params.tab_id ?? '') || activeNativeIdRef.current
-              void tauriInvoke('desktop_panel_browser', {
+              void invokePanelBrowser({
                 action: 'snapshot',
                 tabId: targetTab,
               })
@@ -1316,38 +1732,54 @@ export function WorkbenchBrowserPane({
               }
             } else if (act === 'close_tab') {
               const tid = String(params.tab_id ?? '').trim() || activeNativeIdRef.current
-              void tauriInvoke('desktop_panel_browser', { action: 'close', tabId: tid }).catch(
-                () => {},
-              )
-              setPickMode(false)
-              setPickedElement(null)
-              nativeSnapshotRef.current = null
-              setNativeLogsByTab((prev) => {
-                if (!prev[tid]) return prev
-                const next = { ...prev }
-                delete next[tid]
-                return next
-              })
-              setNativeHistory((prev) => {
-                if (!prev[tid]) return prev
-                const next = { ...prev }
-                delete next[tid]
-                return next
-              })
-              setNativeTabs((prev) => {
-                if (prev.length <= 1) {
-                  setAddressDraft('')
-                  return [{ id: tid, url: '', label: '标签 1' }]
-                }
-                const remaining = prev.filter((tab) => tab.id !== tid)
-                if (activeNativeIdRef.current === tid && remaining.length > 0) {
-                  setActiveNativeId(remaining[remaining.length - 1].id)
-                }
-                return remaining
-              })
-              reply(true, { ok: true, closed: tid })
+              const dropTabUi = () => {
+                setPickMode(false)
+                setPickedElement(null)
+                nativeSnapshotRef.current = null
+                setNativeLogsByTab((prev) => {
+                  if (!prev[tid]) return prev
+                  const next = { ...prev }
+                  delete next[tid]
+                  return next
+                })
+                setNativeHistory((prev) => {
+                  if (!prev[tid]) return prev
+                  const next = { ...prev }
+                  delete next[tid]
+                  return next
+                })
+                setNativeTabs((prev) => {
+                  if (prev.length <= 1) {
+                    setAddressDraft('')
+                    return [{ id: tid, url: '', label: '标签 1' }]
+                  }
+                  const remaining = prev.filter((tab) => tab.id !== tid)
+                  if (activeNativeIdRef.current === tid && remaining.length > 0) {
+                    setActiveNativeId(remaining[remaining.length - 1].id)
+                  }
+                  return remaining
+                })
+              }
+              // Only drop the UI tab once the backend confirms the native view is really
+              // closed (or already gone); otherwise report the failure instead of pretending.
+              void invokePanelBrowser({ action: 'close', tabId: tid })
+                .then((result: unknown) => {
+                  if (isPanelActionFailure(result) && result.code !== 'tab_gone') {
+                    const hint = panelFailureHint(result, '关闭标签页失败，请重试')
+                    setNativeError(hint)
+                    reply(false, {}, hint)
+                    return
+                  }
+                  dropTabUi()
+                  reply(true, { ok: true, closed: tid })
+                })
+                .catch((err: unknown) => {
+                  const hint = typeof err === 'string' ? err : '关闭标签页失败，请重试'
+                  setNativeError(hint)
+                  reply(false, {}, hint)
+                })
             } else {
-              void tauriInvoke('desktop_panel_browser', {
+              void invokePanelBrowser({
                 action: 'agent_action',
                 tabId: activeNativeIdRef.current,
                 reqId,
@@ -1394,7 +1826,7 @@ export function WorkbenchBrowserPane({
         ws.close()
       }
     }
-  }, [fallbackToManagedMode, inNativeMode, tauriInvoke])
+  }, [agentKey, fallbackToManagedMode, inNativeMode, invokePanelBrowser, scopedAgentKey, tauriInvoke])
 
   // Derive per-tab native Console/Network logs & telemetry cleanly so switching tabs isolates logs.
   useEffect(() => {
@@ -1453,7 +1885,9 @@ export function WorkbenchBrowserPane({
   const fetchCdpState = useCallback(async () => {
     if (inNativeMode) return
     try {
-      const response = await fetch(apiUrl('/api/browser/state'), { cache: 'no-store' })
+      const response = await fetch(browserApiUrl('/api/browser/state', agentKey), {
+        cache: 'no-store',
+      })
       const body = (await response.json().catch(() => null)) as {
         tabs?: unknown
         active?: unknown
@@ -1513,7 +1947,7 @@ export function WorkbenchBrowserPane({
       setTabs([])
       setActiveTab(null)
     }
-  }, [inNativeMode])
+  }, [agentKey, inNativeMode])
 
   const fetchDevtoolsLogs = useCallback(
     async (clear = false) => {
@@ -1521,6 +1955,7 @@ export function WorkbenchBrowserPane({
       setLogsLoading(true)
       try {
         const params = new URLSearchParams()
+        params.set('agent_id', agentKey)
         if (activeTab?.id) params.set('tab_id', activeTab.id)
         if (clear) params.set('clear', 'true')
         const qs = params.toString()
@@ -1543,7 +1978,7 @@ export function WorkbenchBrowserPane({
         setLogsLoading(false)
       }
     },
-    [activeTab?.id, inNativeMode],
+    [activeTab?.id, agentKey, inNativeMode],
   )
 
   useEffect(() => {
@@ -1551,12 +1986,21 @@ export function WorkbenchBrowserPane({
     void fetchCdpState()
   }, [fetchCdpState, inNativeMode, visible])
 
-  // Immediately sync whenever an Agent opens a page via `workbench_browser` or `browser_control`.
+  // Immediately sync whenever this Agent opens a page via `workbench_browser` or `browser_control`.
   useEffect(() => {
     const timers: number[] = []
     const onAgentOpen = (event: Event) => {
-      const detail = (event as CustomEvent<{ url?: string; display_url?: string; title?: string }>)
-        .detail
+      const detail = (
+        event as CustomEvent<{
+          agentId?: string
+          url?: string
+          display_url?: string
+          title?: string
+        }>
+      ).detail
+      if (detail?.agentId && normalizeBrowserAgentId(detail.agentId) !== agentKey) {
+        return
+      }
       if (inNativeMode) {
         const raw = detail?.url || detail?.display_url || ''
         const resolved = resolveNativeBrowserUrl(raw)
@@ -1605,7 +2049,7 @@ export function WorkbenchBrowserPane({
       window.removeEventListener('astmora:browser-open', onAgentOpen)
       for (const t of timers) window.clearTimeout(t)
     }
-  }, [activeNativeTabId, fetchCdpState, inNativeMode])
+  }, [activeNativeTabId, agentKey, fetchCdpState, inNativeMode])
 
   useEffect(() => {
     if (!devtoolsTab || inNativeMode || !visible) return
@@ -1650,14 +2094,14 @@ export function WorkbenchBrowserPane({
       if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: 'resize', width, height, dpr, mobile: false }))
       } else if (activeTab?.id) {
-        void fetch(apiUrl('/api/browser/resize'), {
+        void fetch(browserApiUrl('/api/browser/resize', agentKey), {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ width, height, dpr, mobile: false, tab_id: activeTab.id }),
         }).catch(() => {})
       }
     },
-    [activeTab?.id, inNativeMode, viewportMode],
+    [activeTab?.id, agentKey, inNativeMode, viewportMode],
   )
 
   const navigateNative = useCallback(
@@ -1706,43 +2150,64 @@ export function WorkbenchBrowserPane({
     setPickMode(false)
     setPickedElement(null)
     nativeSnapshotRef.current = null
-    void tauriInvoke?.('desktop_panel_browser', { action: 'close', tabId }).catch(() => {})
-    setNativeLogsByTab((prev) => {
-      if (!prev[tabId]) return prev
-      const next = { ...prev }
-      delete next[tabId]
-      return next
-    })
-    setNativeHistory((prev) => {
-      if (!prev[tabId]) return prev
-      const next = { ...prev }
-      delete next[tabId]
-      return next
-    })
-    setNativeLoadByTab((prev) => {
-      if (!prev[tabId]) return prev
-      const next = { ...prev }
-      delete next[tabId]
-      return next
-    })
-    setNativeZoomByTab((prev) => {
-      if (prev[tabId] === undefined) return prev
-      const next = { ...prev }
-      delete next[tabId]
-      return next
-    })
-    if (nativeTabs.length <= 1) {
-      setNativeTabs([{ id: tabId, url: '', label: '标签 1' }])
-      setAddressDraft('')
+    const dropTabUi = () => {
+      setNativeLogsByTab((prev) => {
+        if (!prev[tabId]) return prev
+        const next = { ...prev }
+        delete next[tabId]
+        return next
+      })
+      setNativeHistory((prev) => {
+        if (!prev[tabId]) return prev
+        const next = { ...prev }
+        delete next[tabId]
+        return next
+      })
+      setNativeLoadByTab((prev) => {
+        if (!prev[tabId]) return prev
+        const next = { ...prev }
+        delete next[tabId]
+        return next
+      })
+      setNativeZoomByTab((prev) => {
+        if (prev[tabId] === undefined) return prev
+        const next = { ...prev }
+        delete next[tabId]
+        return next
+      })
+      if (nativeTabs.length <= 1) {
+        setNativeTabs([{ id: tabId, url: '', label: '标签 1' }])
+        setAddressDraft('')
+        return
+      }
+      setNativeTabs((prev) => {
+        const remaining = prev.filter((tab) => tab.id !== tabId)
+        if (activeNativeTabId === tabId && remaining.length > 0) {
+          setActiveNativeId(remaining[remaining.length - 1].id)
+        }
+        return remaining
+      })
+    }
+    const invoke = tauriInvoke
+    if (!invoke) {
+      dropTabUi()
       return
     }
-    setNativeTabs((prev) => {
-      const remaining = prev.filter((tab) => tab.id !== tabId)
-      if (activeNativeTabId === tabId && remaining.length > 0) {
-        setActiveNativeId(remaining[remaining.length - 1].id)
-      }
-      return remaining
-    })
+    // The backend only reports `ok: true` when the native view was really closed.
+    // `tab_gone` means it was already reclaimed (safe to drop the UI tab); any other
+    // failure keeps the tab so the UI never diverges from the live WebView.
+    void invokePanelBrowser({ action: 'close', tabId })
+      .then((result: unknown) => {
+        if (isPanelActionFailure(result) && result.code !== 'tab_gone') {
+          setNativeError(panelFailureHint(result, '关闭标签页失败，请重试'))
+          return
+        }
+        setNativeError('')
+        dropTabUi()
+      })
+      .catch((error: unknown) => {
+        setNativeError(typeof error === 'string' ? error : '关闭标签页失败，请重试')
+      })
   }
 
   const openCdpUrl = useCallback(
@@ -1755,7 +2220,7 @@ export function WorkbenchBrowserPane({
       setPickedElement(null)
       lastAutoResizeRef.current = ''
       try {
-        const response = await fetch(apiUrl('/api/browser/open'), {
+        const response = await fetch(browserApiUrl('/api/browser/open', agentKey), {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ url, new_tab: newTab }),
@@ -1784,7 +2249,7 @@ export function WorkbenchBrowserPane({
         setOpening(false)
       }
     },
-    [backend.mode, fetchCdpState, recordRecentUrl, syncAutoFitViewport],
+    [agentKey, backend.mode, fetchCdpState, recordRecentUrl, syncAutoFitViewport],
   )
 
   // After the automatic native -> managed fallback, re-open the current native URL in the managed
@@ -1804,9 +2269,12 @@ export function WorkbenchBrowserPane({
       setCdpMessage('')
       lastAutoResizeRef.current = ''
       try {
-        const response = await fetch(apiUrl(`/api/browser/tabs/${encodeURIComponent(tabId)}/activate`), {
-          method: 'POST',
-        })
+        const response = await fetch(
+          browserApiUrl(`/api/browser/tabs/${encodeURIComponent(tabId)}/activate`, agentKey),
+          {
+            method: 'POST',
+          },
+        )
         if (!response.ok) {
           const body = (await response.json().catch(() => null)) as { error?: string } | null
           setCdpMessage(body?.error || '切换标签页失败')
@@ -1818,16 +2286,19 @@ export function WorkbenchBrowserPane({
         setCdpMessage('切换标签页失败')
       }
     },
-    [fetchCdpState, syncAutoFitViewport],
+    [agentKey, fetchCdpState, syncAutoFitViewport],
   )
 
   const handleCloseCdpTab = useCallback(
     async (tabId: string) => {
       setPickedElement(null)
       try {
-        const response = await fetch(apiUrl(`/api/browser/tabs/${encodeURIComponent(tabId)}`), {
-          method: 'DELETE',
-        })
+        const response = await fetch(
+          browserApiUrl(`/api/browser/tabs/${encodeURIComponent(tabId)}`, agentKey),
+          {
+            method: 'DELETE',
+          },
+        )
         if (response.ok) {
           lastAutoResizeRef.current = ''
           await fetchCdpState()
@@ -1836,7 +2307,7 @@ export function WorkbenchBrowserPane({
         setCdpMessage('关闭标签页失败')
       }
     },
-    [fetchCdpState],
+    [agentKey, fetchCdpState],
   )
 
   const handleCdpNavigate = useCallback(
@@ -1844,7 +2315,7 @@ export function WorkbenchBrowserPane({
       setCdpMessage('')
       setPickedElement(null)
       try {
-        const response = await fetch(apiUrl('/api/browser/navigate'), {
+        const response = await fetch(browserApiUrl('/api/browser/navigate', agentKey), {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ action, tab_id: activeTab?.id }),
@@ -1859,7 +2330,7 @@ export function WorkbenchBrowserPane({
         setCdpMessage('导航请求失败')
       }
     },
-    [activeTab?.id, fetchCdpState],
+    [activeTab?.id, agentKey, fetchCdpState],
   )
 
   const handleSelectViewportMode = useCallback(
@@ -1888,7 +2359,7 @@ export function WorkbenchBrowserPane({
         return
       }
       try {
-        const response = await fetch(apiUrl('/api/browser/resize'), {
+        const response = await fetch(browserApiUrl('/api/browser/resize', agentKey), {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -1912,32 +2383,35 @@ export function WorkbenchBrowserPane({
         setCdpMessage('调整视口失败')
       }
     },
-    [activeTab?.id, syncAutoFitViewport],
+    [activeTab?.id, agentKey, syncAutoFitViewport],
   )
 
-  const handleSetControlMode = useCallback(async (mode: 'agent' | 'human', reason = '') => {
-    setOpenMenu(null)
-    try {
-      const response = await fetch(apiUrl('/api/browser/control'), {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ mode, reason }),
-      })
-      const body = (await response.json().catch(() => null)) as { control?: ControlState } | null
-      if (response.ok && body?.control) {
-        setControl(body.control)
-        setActionFeedback(mode === 'human' ? '已接管浏览器，Agent 操作已暂停' : '已交还控制权给 Agent')
+  const handleSetControlMode = useCallback(
+    async (mode: 'agent' | 'human', reason = '') => {
+      setOpenMenu(null)
+      try {
+        const response = await fetch(browserApiUrl('/api/browser/control', agentKey), {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ mode, reason }),
+        })
+        const body = (await response.json().catch(() => null)) as { control?: ControlState } | null
+        if (response.ok && body?.control) {
+          setControl(body.control)
+          setActionFeedback(mode === 'human' ? '已接管浏览器，Agent 操作已暂停' : '已交还控制权给 Agent')
+        }
+      } catch {
+        setCdpMessage('更新控制权状态失败')
       }
-    } catch {
-      setCdpMessage('更新控制权状态失败')
-    }
-  }, [])
+    },
+    [agentKey],
+  )
 
   const handleSwitchBackend = useCallback(
     async (mode: BackendMode, cdpUrl?: string) => {
       setCdpMessage('')
       try {
-        const response = await fetch(apiUrl('/api/browser/backend'), {
+        const response = await fetch(browserApiUrl('/api/browser/backend', agentKey), {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ mode, cdp_url: cdpUrl }),
@@ -1960,25 +2434,28 @@ export function WorkbenchBrowserPane({
         setCdpMessage('切换浏览器后端失败')
       }
     },
-    [fetchCdpState],
+    [agentKey, fetchCdpState],
   )
 
-  const handleSetPolicy = useCallback(async (mode: PolicyMode) => {
-    try {
-      const response = await fetch(apiUrl('/api/browser/policy'), {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ mode }),
-      })
-      if (response.ok) {
-        setPolicyMode(mode)
-        const label = POLICY_OPTIONS.find((p) => p.id === mode)?.label ?? mode
-        setActionFeedback(`权限策略已更新为：${label}`)
+  const handleSetPolicy = useCallback(
+    async (mode: PolicyMode) => {
+      try {
+        const response = await fetch(browserApiUrl('/api/browser/policy', agentKey), {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ mode }),
+        })
+        if (response.ok) {
+          setPolicyMode(mode)
+          const label = POLICY_OPTIONS.find((p) => p.id === mode)?.label ?? mode
+          setActionFeedback(`权限策略已更新为：${label}`)
+        }
+      } catch {
+        setCdpMessage('更新权限策略失败')
       }
-    } catch {
-      setCdpMessage('更新权限策略失败')
-    }
-  }, [])
+    },
+    [agentKey],
+  )
 
   const hasLiveCdpPage =
     !inNativeMode && !fallbackIframeUrl && Boolean(activeTab?.url && activeTab.url !== 'about:blank')
@@ -2028,7 +2505,7 @@ export function WorkbenchBrowserPane({
 
     let disposed = false
     setStreamStatus('connecting')
-    const ws = new WebSocket(websocketUrl('/api/browser/stream'))
+    const ws = new WebSocket(browserWsUrl('/api/browser/stream', agentKey))
     ws.binaryType = 'arraybuffer'
     streamRef.current = ws
 
@@ -2169,6 +2646,7 @@ export function WorkbenchBrowserPane({
       }
     }
   }, [
+    agentKey,
     fetchCdpState,
     hasLiveCdpPage,
     iframeReloadSeq,
@@ -2195,7 +2673,7 @@ export function WorkbenchBrowserPane({
     setCdpMessage('')
     setHoveredElement(null)
     try {
-      const response = await fetch(apiUrl('/api/browser/inspect'), {
+      const response = await fetch(browserApiUrl('/api/browser/inspect', agentKey), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ x, y, tab_id: activeTab?.id }),
@@ -2219,7 +2697,7 @@ export function WorkbenchBrowserPane({
     if (!parentSel) return
     if (inNativeMode && tauriInvoke) {
       try {
-        await tauriInvoke('desktop_panel_browser', {
+        await invokePanelBrowser({
           action: 'agent_action',
           tabId: activeNativeTabId,
           reqId: `step_${Date.now()}`,
@@ -2232,7 +2710,7 @@ export function WorkbenchBrowserPane({
       return
     }
     try {
-      const response = await fetch(apiUrl('/api/browser/inspect'), {
+      const response = await fetch(browserApiUrl('/api/browser/inspect', agentKey), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ selector: parentSel, tab_id: activeTab?.id }),
@@ -2259,7 +2737,7 @@ export function WorkbenchBrowserPane({
       if (!snap && tauriInvoke) {
         try {
           const hostRect = nativeHostRef.current?.getBoundingClientRect()
-          const fresh = (await tauriInvoke('desktop_panel_browser', {
+          const fresh = (await invokePanelBrowser({
             action: 'snapshot',
             tabId: activeNativeTabId,
           })) as { dataUrl?: string; width?: number; height?: number } | null
@@ -2429,16 +2907,22 @@ export function WorkbenchBrowserPane({
       setPickedElement(null)
       nativeSnapshotRef.current = null
       if (inNativeMode && tauriInvoke) {
-        void tauriInvoke('desktop_panel_browser', {
+        void invokePanelBrowser({
           action: next ? 'pick_start' : 'pick_stop',
           tabId: activeNativeTabId,
-        }).catch((err: unknown) => {
-          setNativeError(typeof err === 'string' ? err : '切换元素拾取模式失败')
         })
+          .then((result: unknown) => {
+            if (isPanelActionFailure(result)) {
+              setNativeError(panelFailureHint(result, '切换元素拾取模式失败'))
+            }
+          })
+          .catch((err: unknown) => {
+            setNativeError(typeof err === 'string' ? err : '切换元素拾取模式失败')
+          })
       }
       return next
     })
-  }, [activeNativeTabId, inNativeMode, tauriInvoke])
+  }, [activeNativeTabId, inNativeMode, invokePanelBrowser, tauriInvoke])
 
   const handleStartAnnotate = async () => {
     if (inNativeMode) {
@@ -2447,7 +2931,7 @@ export function WorkbenchBrowserPane({
         return
       }
       try {
-        const snap = (await tauriInvoke('desktop_panel_browser', {
+        const snap = (await invokePanelBrowser({
           action: 'snapshot',
           tabId: activeNativeTabId,
         })) as { dataUrl?: string; width?: number; height?: number } | null
@@ -2542,7 +3026,7 @@ export function WorkbenchBrowserPane({
         hoverInspectTimerRef.current = null
         if (hoverInspectInFlightRef.current) return
         hoverInspectInFlightRef.current = true
-        void fetch(apiUrl('/api/browser/inspect'), {
+        void fetch(browserApiUrl('/api/browser/inspect', agentKey), {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ x: pos.x, y: pos.y, tab_id: activeTab?.id }),
@@ -2704,13 +3188,21 @@ export function WorkbenchBrowserPane({
       if (!inNativeMode || !tauriInvoke || !activeNativeUrl) return
       const clamped = Math.round(Math.min(2.5, Math.max(0.5, nextScale)) * 100) / 100
       setNativeZoomByTab((prev) => ({ ...prev, [activeNativeTabId]: clamped }))
-      void tauriInvoke('desktop_panel_browser', {
+      void invokePanelBrowser({
         action: 'zoom',
         tabId: activeNativeTabId,
         zoom: clamped,
-      }).catch(() => {})
+      })
+        .then((result: unknown) => {
+          if (isPanelActionFailure(result)) {
+            setNativeError(panelFailureHint(result, '缩放原生视图失败，请重试'))
+          }
+        })
+        .catch((error: unknown) => {
+          setNativeError(typeof error === 'string' ? error : '缩放原生视图失败，请重试')
+        })
     },
-    [activeNativeTabId, activeNativeUrl, inNativeMode, tauriInvoke],
+    [activeNativeTabId, activeNativeUrl, inNativeMode, invokePanelBrowser, tauriInvoke],
   )
 
   const handleBack = () => {
@@ -2718,11 +3210,17 @@ export function WorkbenchBrowserPane({
       if (!activeNativeUrl || !tauriInvoke) return
       const cur = activeNativeHistory
       const targetIndex = cur && cur.index > 0 ? cur.index - 1 : -1
-      void tauriInvoke('desktop_panel_browser', {
+      void invokePanelBrowser({
         action: 'back',
         tabId: activeNativeTabId,
       })
-        .then(() => {
+        .then((result: unknown) => {
+          // `ok: false` means the native view was not there: never fake the history move.
+          if (isPanelActionFailure(result)) {
+            setNativeError(panelFailureHint(result, '后退失败，请重试'))
+            return
+          }
+          setNativeError('')
           if (targetIndex >= 0 && cur) {
             const targetUrl = cur.stack[targetIndex]
             setNativeHistory((prev) => ({
@@ -2739,7 +3237,8 @@ export function WorkbenchBrowserPane({
             setAddressDraft(targetUrl)
           }
         })
-        .catch(() => {
+        .catch((error: unknown) => {
+          setNativeError(typeof error === 'string' ? error : '后退失败，请重试')
           if (targetIndex >= 0 && cur) {
             setNativeHistory((prev) => ({
               ...prev,
@@ -2759,11 +3258,16 @@ export function WorkbenchBrowserPane({
       if (!cur || cur.index >= cur.stack.length - 1 || !tauriInvoke) return
       const nextIndex = cur.index + 1
       const targetUrl = cur.stack[nextIndex]
-      void tauriInvoke('desktop_panel_browser', {
+      void invokePanelBrowser({
         action: 'forward',
         tabId: activeNativeTabId,
       })
-        .then(() => {
+        .then((result: unknown) => {
+          if (isPanelActionFailure(result)) {
+            setNativeError(panelFailureHint(result, '前进失败，请重试'))
+            return
+          }
+          setNativeError('')
           setNativeHistory((prev) => ({
             ...prev,
             [activeNativeTabId]: { stack: cur.stack, index: nextIndex },
@@ -2777,7 +3281,8 @@ export function WorkbenchBrowserPane({
           )
           setAddressDraft(targetUrl)
         })
-        .catch(() => {
+        .catch((error: unknown) => {
+          setNativeError(typeof error === 'string' ? error : '前进失败，请重试')
           setNativeHistory((prev) => ({
             ...prev,
             [activeNativeTabId]: { stack: cur.stack, index: nextIndex },
@@ -2793,19 +3298,33 @@ export function WorkbenchBrowserPane({
     if (inNativeMode) {
       if (!activeNativeUrl || !tauriInvoke) return
       if (activeNativeLoading) {
-        void tauriInvoke('desktop_panel_browser', {
+        void invokePanelBrowser({
           action: 'stop',
           tabId: activeNativeTabId,
-        }).catch(() => {})
+        })
+          .then((result: unknown) => {
+            if (isPanelActionFailure(result)) {
+              setNativeError(panelFailureHint(result, '停止加载失败，请重试'))
+            }
+          })
+          .catch((error: unknown) => {
+            setNativeError(typeof error === 'string' ? error : '停止加载失败，请重试')
+          })
         return
       }
       setNativeError('')
-      void tauriInvoke('desktop_panel_browser', {
+      void invokePanelBrowser({
         action: 'reload',
         tabId: activeNativeTabId,
-      }).catch((error: unknown) => {
-        setNativeError(typeof error === 'string' ? error : '刷新原生视图失败')
       })
+        .then((result: unknown) => {
+          if (isPanelActionFailure(result)) {
+            setNativeError(panelFailureHint(result, '刷新原生视图失败'))
+          }
+        })
+        .catch((error: unknown) => {
+          setNativeError(typeof error === 'string' ? error : '刷新原生视图失败')
+        })
       return
     }
     if (fallbackIframeUrl) {
@@ -3189,6 +3708,9 @@ export function WorkbenchBrowserPane({
             {inNativeMode
               ? nativeTabs.map((tab) => {
                   const active = tab.id === activeNativeTabId
+                  // #34: a dormant card keeps the URL visible (greyed, restorable) —
+                  // passive reclaim must never delete user tabs or their history.
+                  const dormant = Boolean(tab.dormant) && Boolean(tab.url)
                   const bucket = nativeLogsByTab[tab.id]
                   const errCount = bucket
                     ? bucket.console.filter((c) => c.level === 'error' || c.level === 'exception')
@@ -3203,25 +3725,54 @@ export function WorkbenchBrowserPane({
                           : 'text-muted-foreground hover:bg-muted/50 hover:text-foreground'
                       }`}
                     >
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (pickMode && tauriInvoke) {
-                            void tauriInvoke('desktop_panel_browser', {
-                              action: 'pick_stop',
-                              tabId: activeNativeTabId,
-                            }).catch(() => {})
-                          }
-                          setPickMode(false)
-                          setPickedElement(null)
-                          nativeSnapshotRef.current = null
-                          setActiveNativeId(tab.id)
-                        }}
-                        className="min-w-0 flex-1 truncate text-left"
-                        title={tab.url || tab.label}
-                      >
-                        {tab.url ? tab.label : `${tab.label}`}
-                      </button>
+                      {dormant ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            // Restore path: re-activate the card and force a navigate,
+                            // so the Rust side transparently rebuilds the view (#20 path).
+                            if (pickMode && tauriInvoke) {
+                              void invokePanelBrowser({
+                                action: 'pick_stop',
+                                tabId: activeNativeTabId,
+                              }).catch(() => {})
+                            }
+                            setPickMode(false)
+                            setPickedElement(null)
+                            nativeSnapshotRef.current = null
+                            setNativeError('')
+                            setActiveNativeId(tab.id)
+                          }}
+                          className="flex min-w-0 flex-1 items-center gap-1 text-left opacity-60 hover:opacity-100"
+                          title={`已休眠 · ${tab.url}（点击恢复）`}
+                        >
+                          <Moon size={10.5} strokeWidth={1.7} className="shrink-0" />
+                          <span className="min-w-0 truncate">{tab.label}</span>
+                          <span className="shrink-0 text-[10px] text-muted-foreground">
+                            已休眠·点击恢复
+                          </span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (pickMode && tauriInvoke) {
+                              void invokePanelBrowser({
+                                action: 'pick_stop',
+                                tabId: activeNativeTabId,
+                              }).catch(() => {})
+                            }
+                            setPickMode(false)
+                            setPickedElement(null)
+                            nativeSnapshotRef.current = null
+                            setActiveNativeId(tab.id)
+                          }}
+                          className="min-w-0 flex-1 truncate text-left"
+                          title={tab.url || tab.label}
+                        >
+                          {tab.url ? tab.label : `${tab.label}`}
+                        </button>
+                      )}
                       {errCount > 0 ? (
                         <span className="size-1.5 shrink-0 rounded-full bg-destructive" title={`${errCount} 条异常`} />
                       ) : null}
@@ -3388,6 +3939,14 @@ export function WorkbenchBrowserPane({
             {statusError && totalIssueCount === 0 ? '!' : totalIssueCount}
           </span>
         </button>
+
+        <BrowserPasswordPopover
+          url={activeTab?.url ?? ''}
+          agentId={agentKey}
+          tabId={activeTab?.id}
+          enabled={!inNativeMode && visible && hasLiveCdpPage}
+          onFeedback={(msg) => setActionFeedback(msg)}
+        />
 
         <button
           type="button"
@@ -3688,6 +4247,23 @@ export function WorkbenchBrowserPane({
       {actionFeedback && (
         <div className="border-b border-border/50 bg-primary/10 px-3 py-1 text-[11px] text-foreground">
           {actionFeedback}
+        </div>
+      )}
+
+      {nativeTabsNotice && (
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/50 bg-muted/60 px-3 py-1 text-[11px] text-foreground">
+          <span className="flex min-w-0 items-center gap-1.5">
+            <Moon size={12} className="shrink-0 text-muted-foreground" />
+            <span className="truncate">{nativeTabsNotice}</span>
+          </span>
+          <button
+            type="button"
+            aria-label="关闭提示"
+            onClick={() => setNativeTabsNotice('')}
+            className="shrink-0 text-muted-foreground hover:text-foreground"
+          >
+            <X size={12} />
+          </button>
         </div>
       )}
 

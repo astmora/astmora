@@ -165,6 +165,18 @@ export function SingleApprovalCard({
           </div>
           <ReviewDetailsBlock details={request.details} />
           <p className="mt-1.5 text-xs leading-5 text-muted-foreground">{request.reason}</p>
+          {request.gatekeeper_state === 'escalated_to_user' &&
+            (request.hub_summary || request.hub_recommendation) && (
+              <div className="mt-2 rounded-lg border border-sky-500/25 bg-sky-500/8 px-2.5 py-1.5 text-[11.5px] text-foreground">
+                <span className="font-medium text-sky-600 dark:text-sky-400">中枢预审：</span>
+                <span>{request.hub_summary}</span>
+                {request.hub_recommendation && (
+                  <span className="ml-1.5 font-medium text-foreground">
+                    （建议：{request.hub_recommendation}）
+                  </span>
+                )}
+              </div>
+            )}
         </div>
       </div>
 

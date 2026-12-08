@@ -1,5 +1,6 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { Link, useNavigate, useSearch } from '@tanstack/react-router'
+import { Link, useNavigate } from '@tanstack/react-router'
+import { useTabRouteSearch } from '@/lib/tab-route-context'
 import {
   ArrowLeft as WbArrowLeft,
   ArrowRight as WbArrowRight,
@@ -1352,7 +1353,7 @@ export function Files() {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
   const { open: sidebarOpen } = useSidebar()
-  const { path, client, line } = useSearch({ from: '/files' })
+  const { path, client, line } = useTabRouteSearch('/files')
   const clients = useQuery({ queryKey: ['clients'], queryFn: listClients, refetchInterval: 15_000 })
   const [query, setQuery] = useState('')
   const [manual, setManual] = useState<Record<string, boolean>>({})

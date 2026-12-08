@@ -12,6 +12,7 @@ type TauriInvoke = <T = unknown>(cmd: string, args?: Record<string, unknown>) =>
 
 function getTauriInvoke(): TauriInvoke | null {
   if (typeof window === 'undefined') return null
+  if (!isTauriDesktop()) return null
   const win = window as unknown as {
     __TAURI__?: { core?: { invoke?: TauriInvoke } }
     __TAURI_INTERNALS__?: { invoke?: TauriInvoke }

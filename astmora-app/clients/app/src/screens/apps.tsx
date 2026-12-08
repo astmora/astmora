@@ -1,7 +1,8 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { useNavigate, useRouterState } from '@tanstack/react-router'
+import { useNavigate } from '@tanstack/react-router'
 import {
   AppWindow,
+  Bookmark,
   Bot,
   Check,
   Clock,
@@ -66,9 +67,33 @@ import {
   type UpdatePrefsInput,
   type UpsertAppItemInput,
 } from '@/components/apps/api'
+import {
+  dropAppsWebTab,
+  ensureAppsTabsBackgroundSync,
+  getAppsTabsState,
+  openAppsWebTab,
+  setAppsActiveTabId,
+  setAppsSelectedGroupId,
+  updateAppsWebTab,
+  useAppsTabsState,
+} from '@/lib/apps-tabs-store'
+import { appendBrowserAgentQuery } from '@/lib/apps-cdp-browser'
+import { buildBookmarkImportToast } from '@/lib/apps-bookmarks'
+import {
+  countItemsByAppsSection,
+  defaultKindForAppsSection,
+  filterGroupsForAppsSection,
+  itemMatchesAppsSection,
+  readStoredAppsSection,
+  writeStoredAppsSection,
+  type AppsLaunchpadSection,
+} from '@/lib/apps-sections'
+import { isPanelActionFailure, panelFailureHint } from '@/lib/panel-action'
+import { apiUrl } from '@/server-base'
 import { AppTileIcon } from '@/components/apps/app-icon'
 import { AppItemModal } from '@/components/apps/app-item-modal'
 import { AppWebviewPane, type OpenWebAppTab } from '@/components/apps/app-webview-pane'
+import { BookmarkImportModal } from '@/components/apps/bookmark-import-modal'
 import { LocalAppsModal } from '@/components/apps/local-apps-modal'
 import { Button } from '@/components/ui/button'
 import {
@@ -81,6 +106,8 @@ import {
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { SidebarTrigger } from '@/components/ui/sidebar'
+import { isLegacyDevicesRoutePath } from '@/lib/settings-tabs'
+import { useTabRouteSearch } from '@/lib/tab-route-context'
 
 const WEEKDAYS = ['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六']
 
@@ -118,19 +145,10 @@ function kindBadgeLabel(item: AppItem, networkMode: AppNetworkMode): { text: str
   return null
 }
 
-let nextAppTabSeq = 1
-function allocateAppTabId(): string {
-  const id = `a${nextAppTabSeq}`
-  nextAppTabSeq += 1
-  return id
-}
-
 export function AppsScreen() {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
-  const routeSearch = useRouterState({
-    select: (s) => s.location.search as { launch?: string; group?: string },
-  })
+  const routeSearch = useTabRouteSearch('/apps')
 
   const stateQuery = useQuery({
     queryKey: APPS_QUERY_KEY,
@@ -144,17 +162,29 @@ export function AppsScreen() {
 
   const [now, setNow] = useState(() => new Date())
   const [search, setSearch] = useState('')
-  const [selectedGroupId, setSelectedGroupId] = useState<string>('all')
-  const [openTabs, setOpenTabs] = useState<OpenWebAppTab[]>([])
-  const openTabsRef = useRef<OpenWebAppTab[]>([])
-  openTabsRef.current = openTabs
-  const [activeTabId, setActiveTabId] = useState<string>('launchpad')
+  const [activeSection, setActiveSectionState] = useState<AppsLaunchpadSection>(() =>
+    readStoredAppsSection(),
+  )
+  const { openTabs, activeTabId, selectedGroupId } = useAppsTabsState()
+  const setActiveTabId = setAppsActiveTabId
+  const setSelectedGroupId = setAppsSelectedGroupId
+
+  const selectSection = useCallback((next: AppsLaunchpadSection) => {
+    setActiveSectionState(next)
+    writeStoredAppsSection(next)
+    setAppsSelectedGroupId('all')
+  }, [])
+
+  useEffect(() => {
+    ensureAppsTabsBackgroundSync({ getInvoke: getTauriInvoke })
+  }, [])
 
   // Modals & Popovers
   const [itemModalOpen, setItemModalOpen] = useState(false)
   const [editingItem, setEditingItem] = useState<AppItem | null>(null)
   const [modalDefaultGroupId, setModalDefaultGroupId] = useState<string>('')
   const [localModalOpen, setLocalModalOpen] = useState(false)
+  const [bookmarkModalOpen, setBookmarkModalOpen] = useState(false)
   const [appearanceOpen, setAppearanceOpen] = useState(false)
   const [groupModal, setGroupModal] = useState<{ open: boolean; editing: AppGroup | null }>({
     open: false,
@@ -213,6 +243,7 @@ export function AppsScreen() {
         activeTabId === 'launchpad' &&
         !itemModalOpen &&
         !localModalOpen &&
+        !bookmarkModalOpen &&
         !groupModal.open &&
         !(e.target instanceof HTMLInputElement) &&
         !(e.target instanceof HTMLTextAreaElement) &&
@@ -249,9 +280,17 @@ export function AppsScreen() {
   // Honor ?group=<id> route param if provided
   useEffect(() => {
     if (routeSearch?.group && groups.some((g) => g.id === routeSearch.group)) {
-      setSelectedGroupId(routeSearch.group)
+      const targetGroup = routeSearch.group
+      const hasInCurrentSection = items.some(
+        (it) => it.group_id === targetGroup && itemMatchesAppsSection(it.kind, activeSection),
+      )
+      if (activeSection !== 'all' && !hasInCurrentSection) {
+        setActiveSectionState('all')
+        writeStoredAppsSection('all')
+      }
+      setSelectedGroupId(targetGroup)
     }
-  }, [groups, routeSearch?.group])
+  }, [activeSection, groups, items, routeSearch?.group, setSelectedGroupId])
 
   const refreshState = useCallback(async () => {
     await queryClient.invalidateQueries({ queryKey: APPS_QUERY_KEY })
@@ -284,26 +323,7 @@ export function AppsScreen() {
       viaLan: boolean
       iconMeta?: OpenWebAppTab['iconMeta']
     }) => {
-      const current = openTabsRef.current
-      const existing = opts.itemId
-        ? current.find((t) => t.itemId === opts.itemId)
-        : current.find((t) => t.url === opts.url)
-      if (existing) {
-        setActiveTabId(existing.tabId)
-        return
-      }
-      const tabId = allocateAppTabId()
-      const nextTab: OpenWebAppTab = {
-        tabId,
-        itemId: opts.itemId,
-        title: opts.title,
-        url: opts.url,
-        viaLan: opts.viaLan,
-        iconMeta: opts.iconMeta,
-      }
-      openTabsRef.current = [...current, nextTab]
-      setOpenTabs(openTabsRef.current)
-      setActiveTabId(tabId)
+      openAppsWebTab(opts)
     },
     [],
   )
@@ -311,35 +331,47 @@ export function AppsScreen() {
   const closeWebTab = useCallback(
     (tabId: string) => {
       const invoke = getTauriInvoke()
-      if (invoke) {
-        void invoke('desktop_panel_browser', { action: 'close', tabId }).catch(() => {})
+      const dropTabUi = () => {
+        dropAppsWebTab(tabId)
       }
-      const current = openTabsRef.current
-      const idx = current.findIndex((t) => t.tabId === tabId)
-      const next = current.filter((t) => t.tabId !== tabId)
-      openTabsRef.current = next
-      setOpenTabs(next)
-      if (activeTabId === tabId) {
-        const fallback = next[Math.max(0, idx - 1)]
-        setActiveTabId(fallback ? fallback.tabId : 'launchpad')
+      if (invoke) {
+        // Only drop the UI tab once the backend confirms the native view is really closed
+        // (or already gone); a failed close would otherwise diverge from the live WebView.
+        void invoke('desktop_panel_browser', { action: 'close', tabId })
+          .then((result: unknown) => {
+            if (isPanelActionFailure(result) && result.code !== 'tab_gone') {
+              showToast(panelFailureHint(result, '关闭标签页失败，请重试'), true)
+              return
+            }
+            dropTabUi()
+          })
+          .catch(() => dropTabUi())
+      } else {
+        const closing = getAppsTabsState().openTabs.find((t) => t.tabId === tabId)
+        if (closing?.cdpTabId) {
+          void fetch(
+            apiUrl(appendBrowserAgentQuery(`/api/browser/tabs/${encodeURIComponent(closing.cdpTabId)}`)),
+            { method: 'DELETE' },
+          ).catch(() => {})
+        }
+        dropTabUi()
       }
     },
-    [activeTabId],
+    [showToast],
   )
 
   const updateWebTab = useCallback(
-    (tabId: string, patch: { url?: string; title?: string }) => {
-      setOpenTabs((prev) =>
-        prev.map((t) =>
-          t.tabId === tabId
-            ? {
-                ...t,
-                ...(patch.url ? { url: patch.url } : {}),
-                ...(patch.title ? { title: patch.title } : {}),
-              }
-            : t,
-        ),
-      )
+    (
+      tabId: string,
+      patch: {
+        url?: string
+        title?: string
+        canGoBack?: boolean
+        canGoForward?: boolean
+        cdpTabId?: string
+      },
+    ) => {
+      updateAppsWebTab(tabId, patch)
     },
     [],
   )
@@ -362,8 +394,8 @@ export function AppsScreen() {
         const path = item.target.trim() || '/home'
         if (path === '/files') {
           void navigate({ to: '/files', search: { path: '', client: '' } })
-        } else if (path === '/issues') {
-          void navigate({ to: '/issues', search: { id: undefined } })
+        } else if (path === '/kanban') {
+          void navigate({ to: '/kanban', search: {} })
         } else if (path === '/contacts') {
           void navigate({ to: '/contacts', search: { agent: '' } })
         } else if (path === '/projects') {
@@ -372,8 +404,8 @@ export function AppsScreen() {
           void navigate({ to: '/plugins', search: {} })
         } else if (path === '/library') {
           void navigate({ to: '/library' })
-        } else if (path === '/devices') {
-          void navigate({ to: '/devices' })
+        } else if (isLegacyDevicesRoutePath(path)) {
+          void navigate({ to: '/settings', search: { tab: 'devices' } })
         } else if (path === '/credentials') {
           void navigate({ to: '/credentials' })
         } else if (path === '/settings') {
@@ -604,33 +636,67 @@ export function AppsScreen() {
 
   // Filtered lists
   const searchNorm = search.trim().toLowerCase()
+  const sectionCounts = useMemo(() => countItemsByAppsSection(items), [items])
+
+  const sectionItems = useMemo(
+    () => items.filter((it) => itemMatchesAppsSection(it.kind, activeSection)),
+    [activeSection, items],
+  )
+
+  const sectionGroups = useMemo(
+    () => filterGroupsForAppsSection(groups, items, activeSection),
+    [activeSection, groups, items],
+  )
+
+  useEffect(() => {
+    if (
+      selectedGroupId !== 'all' &&
+      sectionGroups.length > 0 &&
+      !sectionGroups.some((g) => g.id === selectedGroupId)
+    ) {
+      setSelectedGroupId('all')
+    }
+  }, [sectionGroups, selectedGroupId, setSelectedGroupId])
+
   const filteredItems = useMemo(() => {
-    if (!searchNorm) return items
-    return items.filter(
+    if (!searchNorm) return sectionItems
+    return sectionItems.filter(
       (it) =>
         it.title.toLowerCase().includes(searchNorm) ||
         it.subtitle.toLowerCase().includes(searchNorm) ||
         it.target.toLowerCase().includes(searchNorm) ||
         it.lan_url.toLowerCase().includes(searchNorm),
     )
-  }, [items, searchNorm])
+  }, [searchNorm, sectionItems])
+
+  const crossSectionMatchCount = useMemo(() => {
+    if (!searchNorm || activeSection === 'all') return 0
+    return items.filter(
+      (it) =>
+        !itemMatchesAppsSection(it.kind, activeSection) &&
+        (it.title.toLowerCase().includes(searchNorm) ||
+          it.subtitle.toLowerCase().includes(searchNorm) ||
+          it.target.toLowerCase().includes(searchNorm) ||
+          it.lan_url.toLowerCase().includes(searchNorm)),
+    ).length
+  }, [activeSection, items, searchNorm])
 
   const pinnedItems = useMemo(
     () =>
-      items
+      sectionItems
         .filter((it) => it.pinned)
         .sort((a, b) => a.sort_order - b.sort_order),
-    [items],
+    [sectionItems],
   )
 
   const visibleGroups = useMemo(() => {
     const base =
       selectedGroupId === 'all'
-        ? groups
-        : groups.filter((g) => g.id === selectedGroupId)
+        ? sectionGroups
+        : sectionGroups.filter((g) => g.id === selectedGroupId)
     if (!searchNorm) return base
     return base.filter((g) => filteredItems.some((it) => it.group_id === g.id))
-  }, [filteredItems, groups, searchNorm, selectedGroupId])
+  }, [filteredItems, searchNorm, sectionGroups, selectedGroupId])
 
   const activeWebTab = useMemo(
     () => openTabs.find((t) => t.tabId === activeTabId) ?? null,
@@ -638,7 +704,12 @@ export function AppsScreen() {
   )
 
   const anyOverlayOpen =
-    itemModalOpen || localModalOpen || groupModal.open || appearanceOpen || contextMenu !== null
+    itemModalOpen ||
+    localModalOpen ||
+    bookmarkModalOpen ||
+    groupModal.open ||
+    appearanceOpen ||
+    contextMenu !== null
 
   const canScanLocal = isLocalBrowserContext()
   const activeWallpaperPreset = WALLPAPER_PRESETS.find((w) => w.id === prefs.wallpaper)
@@ -937,9 +1008,23 @@ export function AppsScreen() {
 
           <button
             type="button"
+            onClick={() => setBookmarkModalOpen(true)}
+            title="一键导入 Chrome / Chromium / Edge 书签或 HTML/JSON 文件"
+            className="inline-flex h-7 items-center gap-1.5 rounded-md border border-border/80 bg-background/75 px-2.5 text-[12px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+          >
+            <Bookmark size={13} />
+            <span className="hidden lg:inline">导入书签</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => {
               setEditingItem(null)
-              setModalDefaultGroupId(selectedGroupId !== 'all' ? selectedGroupId : groups[0]?.id ?? '')
+              setModalDefaultGroupId(
+                selectedGroupId !== 'all'
+                  ? selectedGroupId
+                  : sectionGroups[0]?.id ?? groups[0]?.id ?? '',
+              )
               setItemModalOpen(true)
             }}
             className="inline-flex h-7 items-center gap-1 rounded-md bg-foreground px-2.5 text-[12px] font-medium text-background transition-opacity hover:opacity-90"
@@ -1024,18 +1109,30 @@ export function AppsScreen() {
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 text-[12px] text-muted-foreground">
-                  <span className="inline-flex items-center gap-1.5 rounded-full border border-border/75 bg-card/65 px-2.5 py-1">
+                  <button
+                    type="button"
+                    onClick={() => selectSection('local')}
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 transition-colors ${
+                      activeSection === 'local'
+                        ? 'border-emerald-500/45 bg-emerald-500/12 text-foreground'
+                        : 'border-border/75 bg-card/65 hover:border-border-accent hover:text-foreground'
+                    }`}
+                  >
                     <AppWindow size={12} className="text-emerald-500" />
-                    <span className="tabular-nums">
-                      {items.filter((i) => i.kind === 'local').length} 个本机软件
-                    </span>
-                  </span>
-                  <span className="inline-flex items-center gap-1.5 rounded-full border border-border/75 bg-card/65 px-2.5 py-1">
+                    <span className="tabular-nums">{sectionCounts.local} 个本机软件</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => selectSection('web')}
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 transition-colors ${
+                      activeSection === 'web'
+                        ? 'border-sky-500/45 bg-sky-500/12 text-foreground'
+                        : 'border-border/75 bg-card/65 hover:border-border-accent hover:text-foreground'
+                    }`}
+                  >
                     <Globe size={12} className="text-sky-500" />
-                    <span className="tabular-nums">
-                      {items.filter((i) => i.kind === 'web').length} 个常用网页
-                    </span>
-                  </span>
+                    <span className="tabular-nums">{sectionCounts.web} 个常用网页</span>
+                  </button>
                   {openTabs.length > 0 && (
                     <button
                       type="button"
@@ -1049,6 +1146,80 @@ export function AppsScreen() {
                 </div>
               </div>
             )}
+
+            {/* Top-level Category Switcher: Web & Bookmarks vs Local Apps vs Workbench */}
+            <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2">
+              <div
+                role="tablist"
+                aria-label="应用大类切换"
+                className="inline-flex flex-wrap items-center gap-1 rounded-xl border border-border/80 bg-card/70 p-1"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeSection === 'web'}
+                  onClick={() => selectSection('web')}
+                  className={`inline-flex h-7 items-center gap-1.5 rounded-lg px-3 text-[12.5px] transition-colors ${
+                    activeSection === 'web'
+                      ? 'bg-foreground font-medium text-background shadow-2xs'
+                      : 'text-muted-foreground hover:bg-accent/70 hover:text-foreground'
+                  }`}
+                >
+                  <Globe size={13} className={activeSection === 'web' ? '' : 'text-sky-500'} />
+                  <span>网页书签</span>
+                  <span className="text-[11px] opacity-75 tabular-nums">{sectionCounts.web}</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeSection === 'local'}
+                  onClick={() => selectSection('local')}
+                  className={`inline-flex h-7 items-center gap-1.5 rounded-lg px-3 text-[12.5px] transition-colors ${
+                    activeSection === 'local'
+                      ? 'bg-foreground font-medium text-background shadow-2xs'
+                      : 'text-muted-foreground hover:bg-accent/70 hover:text-foreground'
+                  }`}
+                >
+                  <AppWindow size={13} className={activeSection === 'local' ? '' : 'text-emerald-500'} />
+                  <span>本地应用</span>
+                  <span className="text-[11px] opacity-75 tabular-nums">{sectionCounts.local}</span>
+                </button>
+                {(sectionCounts.workspace > 0 || activeSection === 'workspace') && (
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeSection === 'workspace'}
+                    onClick={() => selectSection('workspace')}
+                    className={`inline-flex h-7 items-center gap-1.5 rounded-lg px-3 text-[12.5px] transition-colors ${
+                      activeSection === 'workspace'
+                        ? 'bg-foreground font-medium text-background shadow-2xs'
+                        : 'text-muted-foreground hover:bg-accent/70 hover:text-foreground'
+                    }`}
+                  >
+                    <LayoutGrid size={13} />
+                    <span>工作台</span>
+                    <span className="text-[11px] opacity-75 tabular-nums">
+                      {sectionCounts.workspace}
+                    </span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeSection === 'all'}
+                  onClick={() => selectSection('all')}
+                  className={`inline-flex h-7 items-center gap-1.5 rounded-lg px-3 text-[12.5px] transition-colors ${
+                    activeSection === 'all'
+                      ? 'bg-foreground font-medium text-background shadow-2xs'
+                      : 'text-muted-foreground hover:bg-accent/70 hover:text-foreground'
+                  }`}
+                >
+                  <Compass size={13} />
+                  <span>全部</span>
+                  <span className="text-[11px] opacity-75 tabular-nums">{sectionCounts.all}</span>
+                </button>
+              </div>
+            </div>
 
             {/* Pinned Quick Dock */}
             {pinnedItems.length > 0 && !searchNorm && selectedGroupId === 'all' && (
@@ -1100,11 +1271,11 @@ export function AppsScreen() {
                 }`}
               >
                 <span>全部</span>
-                <span className="text-[11px] opacity-75 tabular-nums">{items.length}</span>
+                <span className="text-[11px] opacity-75 tabular-nums">{sectionItems.length}</span>
               </button>
 
-              {groups.map((g) => {
-                const count = items.filter((it) => it.group_id === g.id).length
+              {sectionGroups.map((g) => {
+                const count = sectionItems.filter((it) => it.group_id === g.id).length
                 const active = selectedGroupId === g.id
                 return (
                   <button
@@ -1160,10 +1331,59 @@ export function AppsScreen() {
               </div>
             ) : visibleGroups.length === 0 ? (
               <div className="rounded-xl border border-dashed border-border bg-card/40 py-14 text-center">
-                <p className="text-[13.5px] font-medium text-foreground">没有找到匹配的应用</p>
-                <p className="mt-1 text-[12px] text-muted-foreground">
-                  可以换个关键词搜索，或点击右上角「添加」固定新网页与本机软件。
+                <p className="text-[13.5px] font-medium text-foreground">
+                  {searchNorm
+                    ? '当前分类下没有找到匹配的应用'
+                    : activeSection === 'local'
+                      ? '还没有添加本地软件'
+                      : activeSection === 'web'
+                        ? '还没有添加网页或书签'
+                        : '没有找到匹配的应用'}
                 </p>
+                <p className="mt-1 text-[12px] text-muted-foreground">
+                  {searchNorm
+                    ? '可以换个关键词搜索，或切换到全部分类查找。'
+                    : activeSection === 'local'
+                      ? '可点击下方「扫描本机软件」一键添加常用软件，或手动添加启动命令。'
+                      : '可以点击右上角「导入书签」或「添加」来固定常用网站。'}
+                </p>
+                <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                  {crossSectionMatchCount > 0 && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => selectSection('all')}
+                    >
+                      在其他分类找到 {crossSectionMatchCount} 个匹配，切换到「全部」查看
+                    </Button>
+                  )}
+                  {!searchNorm && activeSection === 'local' && canScanLocal && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => setLocalModalOpen(true)}
+                    >
+                      <Monitor size={13} className="mr-1.5" />
+                      扫描本机软件
+                    </Button>
+                  )}
+                  {!searchNorm && activeSection === 'local' && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      onClick={() => {
+                        setEditingItem(null)
+                        setModalDefaultGroupId(groups[0]?.id ?? '')
+                        setItemModalOpen(true)
+                      }}
+                    >
+                      <Plus size={13} className="mr-1" />
+                      添加本地应用
+                    </Button>
+                  )}
+                </div>
               </div>
             ) : (
               <div className="space-y-7 pb-10">
@@ -1498,6 +1718,7 @@ export function AppsScreen() {
         onOpenChange={setItemModalOpen}
         groups={groups}
         defaultGroupId={modalDefaultGroupId}
+        defaultKind={defaultKindForAppsSection(activeSection)}
         editingItem={editingItem}
         onSubmit={handleSaveItem}
         onOpenLocalScanner={canScanLocal ? () => setLocalModalOpen(true) : undefined}
@@ -1512,6 +1733,20 @@ export function AppsScreen() {
         onAddApp={async (input) => {
           await createAppItem(input)
           await refreshState()
+        }}
+        onNotify={showToast}
+      />
+
+      {/* Browser Bookmark Import Modal */}
+      <BookmarkImportModal
+        open={bookmarkModalOpen}
+        onOpenChange={setBookmarkModalOpen}
+        canScanLocal={canScanLocal}
+        groups={groups}
+        existingItems={items}
+        onImported={(res) => {
+          queryClient.setQueryData(APPS_QUERY_KEY, res.state)
+          showToast(buildBookmarkImportToast(res))
         }}
         onNotify={showToast}
       />

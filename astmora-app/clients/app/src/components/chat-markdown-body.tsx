@@ -24,43 +24,48 @@ export type ChatFileLinkHandler = {
   fileHrefBuilder: (target: WorkspacePathTarget) => string
 }
 
-const CALLOUT_META: Record<
+export const CALLOUT_META: Record<
   string,
-  { label: string; border: string; accent: string; Icon: typeof Info }
+  { label: string; surface: string; accent: string; Icon: typeof Info }
 > = {
   NOTE: {
     label: '说明',
-    border: 'border-s-[var(--status-running)]',
-    accent: 'text-[var(--status-running)]',
+    surface:
+      'border-sky-500/25 bg-sky-500/[0.06] dark:border-sky-400/25 dark:bg-sky-400/[0.08]',
+    accent: 'text-sky-600 dark:text-sky-400',
     Icon: Info,
   },
   TIP: {
     label: '提示',
-    border: 'border-s-[var(--status-online)]',
-    accent: 'text-[var(--status-online)]',
+    surface:
+      'border-emerald-500/25 bg-emerald-500/[0.06] dark:border-emerald-400/25 dark:bg-emerald-400/[0.08]',
+    accent: 'text-emerald-600 dark:text-emerald-400',
     Icon: Lightbulb,
   },
   IMPORTANT: {
     label: '重要',
-    border: 'border-s-[var(--hl-function)]',
-    accent: 'text-[var(--hl-function)]',
+    surface:
+      'border-violet-500/25 bg-violet-500/[0.06] dark:border-violet-400/25 dark:bg-violet-400/[0.08]',
+    accent: 'text-violet-600 dark:text-violet-400',
     Icon: Sparkles,
   },
   WARNING: {
     label: '注意',
-    border: 'border-s-[var(--hl-class)]',
-    accent: 'text-[var(--hl-class)]',
+    surface:
+      'border-amber-500/30 bg-amber-500/[0.07] dark:border-amber-400/25 dark:bg-amber-400/[0.09]',
+    accent: 'text-amber-700 dark:text-amber-400',
     Icon: AlertTriangle,
   },
   CAUTION: {
     label: '警告',
-    border: 'border-s-[var(--hl-keyword)]',
-    accent: 'text-[var(--hl-keyword)]',
+    surface:
+      'border-rose-500/30 bg-rose-500/[0.07] dark:border-rose-400/25 dark:bg-rose-400/[0.09]',
+    accent: 'text-rose-600 dark:text-rose-400',
     Icon: ShieldAlert,
   },
 }
 
-function extractCallout(children: ReactNode): { kind: string; content: ReactNode[] } | null {
+export function extractCallout(children: ReactNode): { kind: string; content: ReactNode[] } | null {
   const nodes = Children.toArray(children)
   const firstIndex = nodes.findIndex((node) => isValidElement(node))
   if (firstIndex < 0) return null
@@ -92,28 +97,28 @@ export function buildChatMarkdownTheme(mine: boolean): MarkdownTheme {
   return {
     ...base,
     p: mine
-      ? 'mb-2 leading-[1.55] whitespace-pre-wrap [overflow-wrap:anywhere] last:mb-0'
-      : 'mb-2.5 leading-[1.6] whitespace-pre-wrap [overflow-wrap:anywhere] last:mb-0',
-    a: 'text-link hover:underline [overflow-wrap:anywhere]',
-    inlineCode: `rounded-[4px] px-1.5 py-[1px] font-mono text-[0.88em] [overflow-wrap:anywhere] ${
-      mine ? 'chat-inline-code-mine' : 'bg-code-bg'
+      ? 'mb-2 leading-[1.58] whitespace-pre-wrap [overflow-wrap:anywhere] last:mb-0'
+      : 'mb-2.5 leading-[1.66] whitespace-pre-wrap [overflow-wrap:anywhere] last:mb-0',
+    a: 'text-link underline-offset-3 hover:underline [overflow-wrap:anywhere]',
+    inlineCode: `rounded-[5px] px-1.5 py-[1px] font-mono text-[0.88em] [overflow-wrap:anywhere] ${
+      mine ? 'chat-inline-code-mine' : 'border border-border/65 bg-code-bg'
     }`,
-    code: 'my-2 max-w-full overflow-x-hidden rounded-lg bg-code-bg p-2 text-[12px] leading-5 whitespace-pre-wrap [overflow-wrap:anywhere]',
+    code: 'my-2.5 max-w-full overflow-x-hidden rounded-xl bg-code-bg p-2.5 text-[12px] leading-5 whitespace-pre-wrap [overflow-wrap:anywhere]',
     toolbar: 'hidden',
     copy: 'hidden',
     ul: 'mb-2.5 list-disc space-y-1 ps-5 last:mb-0',
     ol: 'mb-2.5 list-decimal space-y-1 ps-5 last:mb-0',
-    li: 'leading-[1.55] [overflow-wrap:anywhere]',
-    h1: 'mt-4 mb-2 text-[17px] font-semibold tracking-tight text-foreground first:mt-0',
-    h2: 'mt-3.5 mb-2 text-[15.5px] font-semibold tracking-tight text-foreground first:mt-0',
-    h3: 'mt-3 mb-1.5 text-[14.5px] font-semibold text-foreground first:mt-0',
+    li: 'leading-[1.6] [overflow-wrap:anywhere]',
+    h1: 'mt-4.5 mb-2 border-b border-border/60 pb-1.5 text-[17px] font-semibold tracking-tight text-foreground first:mt-0',
+    h2: 'mt-4 mb-2 text-[15.5px] font-semibold tracking-tight text-[var(--prose-heading-accent)] first:mt-0',
+    h3: 'mt-3.5 mb-1.5 text-[14.5px] font-semibold text-foreground first:mt-0',
     h4: 'mt-2.5 mb-1 text-sm font-medium text-foreground first:mt-0',
     h5: 'mt-2 mb-1 text-sm font-medium text-foreground first:mt-0',
     h6: 'mt-2 mb-1 text-sm font-medium text-muted-foreground first:mt-0',
     table: 'w-full border-collapse text-left text-[13px]',
-    th: 'border-b border-border bg-muted/65 px-3 py-2 text-xs font-medium text-foreground [overflow-wrap:anywhere]',
-    td: 'border-b border-border/50 px-3 py-2 align-top text-[13px] [overflow-wrap:anywhere]',
-    hr: 'my-4 border-border',
+    th: 'border-b border-border bg-muted/55 px-3 py-2 text-[11.5px] font-semibold tracking-wide text-muted-foreground [overflow-wrap:anywhere]',
+    td: 'border-b border-border/55 px-3 py-2 align-top text-[13px] text-foreground/92 [overflow-wrap:anywhere]',
+    hr: 'my-4 border-border/75',
   }
 }
 
@@ -278,7 +283,7 @@ export const ChatMarkdownBody = memo(function ChatMarkdownBody({
         )
       },
       table: ({ children }: { children?: ReactNode }) => (
-        <div className="my-3 overflow-x-auto rounded-lg border border-border bg-card/35">
+        <div className="my-3 overflow-x-auto rounded-xl border border-border/80 bg-card/55 shadow-[0_1px_2px_rgba(0,0,0,0.025)] dark:shadow-none">
           <table className="w-full border-collapse text-left text-[13px]">{children}</table>
         </div>
       ),
@@ -289,10 +294,13 @@ export const ChatMarkdownBody = memo(function ChatMarkdownBody({
           const { Icon } = meta
           return (
             <blockquote
-              className={`my-2.5 rounded-lg border border-border border-s-2 ${meta.border} bg-card/65 px-3.5 py-2.5 text-[14px] leading-relaxed text-foreground/90`}
+              data-callout={callout.kind.toLowerCase()}
+              className={`my-3 rounded-xl border px-3.5 py-2.5 text-[13.5px] leading-[1.65] text-foreground/92 ${meta.surface}`}
             >
-              <div className={`mb-1 flex items-center gap-1.5 text-xs font-medium ${meta.accent}`}>
-                <Icon size={14} strokeWidth={1.5} className="shrink-0" />
+              <div
+                className={`mb-1.5 flex items-center gap-1.5 text-[11.5px] font-semibold tracking-wide ${meta.accent}`}
+              >
+                <Icon size={14} strokeWidth={1.75} className="shrink-0" />
                 <span>{meta.label}</span>
               </div>
               {callout.content}
@@ -301,10 +309,10 @@ export const ChatMarkdownBody = memo(function ChatMarkdownBody({
         }
         return (
           <blockquote
-            className={`my-2.5 rounded-e-lg border-s-[3px] px-3.5 py-2 text-[14px] leading-relaxed ${
+            className={`my-3 rounded-e-xl border-s-[3px] px-3.5 py-2 text-[13.5px] leading-[1.65] ${
               mine
-                ? 'border-border-accent bg-black/[0.035] text-foreground/90 dark:bg-white/[0.04]'
-                : 'border-border-accent bg-card/55 text-foreground/85'
+                ? 'border-s-[var(--brand)]/50 bg-black/[0.03] text-foreground/90 dark:bg-white/[0.04]'
+                : 'border-s-[var(--brand)]/55 bg-muted/40 text-foreground/85'
             }`}
           >
             {children}

@@ -23,8 +23,8 @@ import {
   loadEmpowermentCatalog,
   type Agent,
   type CapabilityBlueprint,
-  type EmpowermentAxisOption,
 } from '@/api'
+import { AgentPluginSelector } from '@/components/plugins/agent-plugin-selector'
 import { isRemotePeerClient, listClients } from '@/client'
 import {
   Dialog,
@@ -52,7 +52,7 @@ export const STARTER_BLUEPRINTS: CapabilityBlueprint[] = [
     persona: 'pragmatic_owner',
     workflow: 'plan_implement_verify',
     trigger: 'event_only',
-    capabilityPacks: ['coding', 'research'],
+    plugins: [],
   },
   {
     id: 'frontend-designer',
@@ -62,7 +62,7 @@ export const STARTER_BLUEPRINTS: CapabilityBlueprint[] = [
     persona: 'creative_director',
     workflow: 'plan_implement_verify',
     trigger: 'event_only',
-    capabilityPacks: ['coding', 'visual-creative'],
+    plugins: [],
   },
   {
     id: 'chief-writer',
@@ -72,7 +72,7 @@ export const STARTER_BLUEPRINTS: CapabilityBlueprint[] = [
     persona: 'creative_director',
     workflow: 'outline_draft_audit',
     trigger: 'event_only',
-    capabilityPacks: ['writing', 'research'],
+    plugins: [],
   },
   {
     id: 'data-researcher',
@@ -82,7 +82,7 @@ export const STARTER_BLUEPRINTS: CapabilityBlueprint[] = [
     persona: 'skeptic_auditor',
     workflow: 'probe_verify_report',
     trigger: 'event_only',
-    capabilityPacks: ['research', 'office-documents'],
+    plugins: [],
   },
   {
     id: 'office-specialist',
@@ -92,7 +92,7 @@ export const STARTER_BLUEPRINTS: CapabilityBlueprint[] = [
     persona: 'skeptic_auditor',
     workflow: 'probe_verify_report',
     trigger: 'event_only',
-    capabilityPacks: ['office-documents', 'research'],
+    plugins: [],
   },
   {
     id: 'ops-guardian',
@@ -102,7 +102,7 @@ export const STARTER_BLUEPRINTS: CapabilityBlueprint[] = [
     persona: 'skeptic_auditor',
     workflow: 'probe_verify_report',
     trigger: 'condition_probe',
-    capabilityPacks: ['coding', 'research'],
+    plugins: [],
   },
   {
     id: 'personal-assistant',
@@ -112,24 +112,9 @@ export const STARTER_BLUEPRINTS: CapabilityBlueprint[] = [
     persona: 'warm_companion',
     workflow: 'companion_fast_slow',
     trigger: 'proactive_pulse',
-    capabilityPacks: ['life-device', 'research'],
+    plugins: [],
   },
 ]
-
-const STARTER_PACK_OPTIONS: EmpowermentAxisOption[] = [
-  { id: 'coding', label: '编程与全栈工程', summary: '需求拆解、架构实现、排障测试闭环' },
-  { id: 'research', label: '深度调研与情报', summary: '多源交叉核实、方案对比与证据提炼' },
-  { id: 'writing', label: '写作与内容创作', summary: '长文结构、祛 AI 味润色与专栏编辑' },
-  { id: 'office-documents', label: '办公文档处理', summary: 'PDF/Word/Excel/PPT 深度解析与生成' },
-  { id: 'visual-creative', label: '视觉与界面创意', summary: 'UI 原型设计、视觉规范与图像创作' },
-  { id: 'life-device', label: '生活管家与设备', summary: '日程提醒、生活决策与跨端设备协助' },
-  { id: 'media-production', label: '音视频制作', summary: '脚本分镜、配音配乐与剪辑成片' },
-]
-
-function basePackId(spec: string): string {
-  const idx = spec.indexOf('[')
-  return idx === -1 ? spec.trim() : spec.slice(0, idx).trim()
-}
 
 function makeUniqueAgentId(base: string, existingIds: Set<string>): string {
   const ascii = base
@@ -146,34 +131,7 @@ function makeUniqueAgentId(base: string, existingIds: Set<string>): string {
   return `${seed}-${n}`
 }
 
-function mergePackOptions(
-  serverPacks: EmpowermentAxisOption[],
-  blueprints: CapabilityBlueprint[],
-): EmpowermentAxisOption[] {
-  const byId = new Map<string, EmpowermentAxisOption>()
-  for (const item of serverPacks) {
-    if (item.id && !['session-compact'].includes(item.id)) {
-      byId.set(item.id, item)
-    }
-  }
-  if (byId.size === 0) {
-    for (const item of STARTER_PACK_OPTIONS) {
-      byId.set(item.id, item)
-    }
-  }
-  for (const bp of blueprints) {
-    for (const raw of bp.capabilityPacks) {
-      const id = basePackId(raw)
-      if (id && !byId.has(id)) {
-        const starter = STARTER_PACK_OPTIONS.find((s) => s.id === id)
-        byId.set(id, starter ?? { id, label: id, summary: '' })
-      }
-    }
-  }
-  return [...byId.values()]
-}
-
-function useBlueprintAndPackCatalog() {
+function useBlueprintCatalog() {
   const capQuery = useQuery({
     queryKey: ['capability-catalog'],
     queryFn: listCapabilityCatalog,
@@ -190,14 +148,8 @@ function useBlueprintAndPackCatalog() {
     return serverList.length > 0 ? serverList : STARTER_BLUEPRINTS
   }, [capQuery.data?.blueprints])
 
-  const packOptions = useMemo(
-    () => mergePackOptions(empowerQuery.data?.axes.skill_packs ?? [], blueprints),
-    [empowerQuery.data?.axes.skill_packs, blueprints],
-  )
-
   return {
     blueprints,
-    packOptions,
     empowerment: empowerQuery.data,
     isLoading: capQuery.isLoading && empowerQuery.isLoading,
   }
@@ -217,7 +169,7 @@ export function FirstAgentOnboarding({
   onCreated: (agent: Agent) => void
 }) {
   const queryClient = useQueryClient()
-  const { blueprints, packOptions } = useBlueprintAndPackCatalog()
+  const { blueprints } = useBlueprintCatalog()
   const existingIds = useMemo(() => new Set(existingAgents.map((a) => a.id)), [existingAgents])
 
   const [categoryFilter, setCategoryFilter] = useState('all')
@@ -225,7 +177,7 @@ export function FirstAgentOnboarding({
   const [agentName, setAgentName] = useState('')
   const [agentId, setAgentId] = useState('')
   const [idTouched, setIdTouched] = useState(false)
-  const [selectedPacks, setSelectedPacks] = useState<string[]>([])
+  const [selectedPlugins, setSelectedPlugins] = useState<string[]>([])
   const [error, setError] = useState('')
 
   const activeCategories = useMemo(() => {
@@ -249,7 +201,7 @@ export function FirstAgentOnboarding({
       setSelectedBpId(selectedBlueprint.id)
       setAgentName(selectedBlueprint.name)
       setAgentId(makeUniqueAgentId(selectedBlueprint.id, existingIds))
-      setSelectedPacks(selectedBlueprint.capabilityPacks.map(basePackId))
+      setSelectedPlugins([...selectedBlueprint.plugins])
     }
   }, [selectedBlueprint, selectedBpId, existingIds])
 
@@ -258,17 +210,13 @@ export function FirstAgentOnboarding({
     setAgentName(bp.name)
     setAgentId(makeUniqueAgentId(bp.id, existingIds))
     setIdTouched(false)
-    setSelectedPacks(bp.capabilityPacks.map(basePackId))
+    setSelectedPlugins([...bp.plugins])
     setError('')
   }
 
-  function togglePack(packId: string) {
-    setSelectedPacks((prev) =>
-      prev.includes(packId)
-        ? prev.length > 1
-          ? prev.filter((item) => item !== packId)
-          : prev
-        : [...prev, packId],
+  function togglePlugin(pluginId: string) {
+    setSelectedPlugins((prev) =>
+      prev.includes(pluginId) ? prev.filter((item) => item !== pluginId) : [...prev, pluginId],
     )
   }
 
@@ -280,23 +228,17 @@ export function FirstAgentOnboarding({
         ? agentId.trim()
         : makeUniqueAgentId(agentId.trim() || bp?.id || cleanName, existingIds)
 
-      // Preserve exact sub-skill selectors from blueprint when pack wasn't removed
-      const bpSpecByBase = new Map(
-        (bp?.capabilityPacks ?? []).map((spec) => [basePackId(spec), spec]),
-      )
-      const finalPacks = selectedPacks.map((id) => bpSpecByBase.get(id) ?? id)
-
       return createEmpoweredAgent({
         id: cleanId,
         name: cleanName,
-        description: bp?.description || `${cleanName}，按选定能力包协同交付任务。`,
+        description: bp?.description || `${cleanName}，按选定插件能力协同交付任务。`,
         category: bp?.category || 'engineering',
         empowerment: {
           preset: bp?.id || 'custom',
           category: bp?.category || 'engineering',
           persona: bp?.persona || 'pragmatic_owner',
           workflow: bp?.workflow || 'plan_implement_verify',
-          skill_packs: finalPacks,
+          plugins: selectedPlugins,
           trigger: bp?.trigger || 'event_only',
         },
       })
@@ -421,12 +363,12 @@ export function FirstAgentOnboarding({
                 {bp.description}
               </p>
               <div className="mt-2.5 flex flex-wrap gap-1">
-                {bp.capabilityPacks.map((spec) => (
+                {bp.plugins.map((pid) => (
                   <span
-                    key={spec}
+                    key={pid}
                     className="rounded bg-background/80 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground ring-1 ring-border"
                   >
-                    {basePackId(spec)}
+                    {pid}
                   </span>
                 ))}
               </div>
@@ -462,33 +404,7 @@ export function FirstAgentOnboarding({
             </label>
           </div>
 
-          <div className="space-y-1.5">
-            <div className="text-xs font-medium text-foreground">
-              挂载能力包
-              <span className="ms-1.5 font-normal text-muted-foreground">（可点击增减）</span>
-            </div>
-            <div className="flex flex-wrap gap-1.5">
-              {packOptions.map((pack) => {
-                const checked = selectedPacks.includes(pack.id)
-                return (
-                  <button
-                    key={pack.id}
-                    type="button"
-                    title={pack.summary || pack.id}
-                    onClick={() => togglePack(pack.id)}
-                    className={`inline-flex h-7 items-center gap-1 rounded-md border px-2.5 text-xs transition-colors ${
-                      checked
-                        ? 'border-foreground bg-foreground text-background'
-                        : 'border-border bg-background text-muted-foreground hover:border-border-accent hover:text-foreground'
-                    }`}
-                  >
-                    {checked && <Check size={11} strokeWidth={2.2} />}
-                    <span>{pack.label}</span>
-                  </button>
-                )
-              })}
-            </div>
-          </div>
+          <AgentPluginSelector selected={selectedPlugins} onToggle={togglePlugin} />
 
           {error && (
             <p className="text-xs text-destructive" role="alert">
@@ -849,7 +765,7 @@ export function AgentCreatorDialog({
   onCreated: (agent: Agent) => void
 }) {
   const queryClient = useQueryClient()
-  const { blueprints, packOptions, empowerment } = useBlueprintAndPackCatalog()
+  const { blueprints, empowerment } = useBlueprintCatalog()
   const projectsQuery = useQuery({
     queryKey: ['active-projects'],
     queryFn: listActiveProjects,
@@ -880,7 +796,7 @@ export function AgentCreatorDialog({
   const [selectedAcpAgent, setSelectedAcpAgent] = useState('')
   const [persona, setPersona] = useState('pragmatic_owner')
   const [workflow, setWorkflow] = useState('plan_implement_verify')
-  const [skillPacks, setSkillPacks] = useState<string[]>(['coding'])
+  const [selectedPlugins, setSelectedPlugins] = useState<string[]>([])
   const [trigger, setTrigger] = useState('event_only')
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [error, setError] = useState('')
@@ -914,7 +830,7 @@ export function AgentCreatorDialog({
     setDescription(bp.description)
     setPersona(bp.persona || 'pragmatic_owner')
     setWorkflow(bp.workflow || 'plan_implement_verify')
-    setSkillPacks(bp.capabilityPacks.length > 0 ? bp.capabilityPacks.map(basePackId) : ['coding'])
+    setSelectedPlugins([...bp.plugins])
     setTrigger(bp.trigger || 'event_only')
     setProject(bp.category === 'engineering' ? '__auto__' : '__none__')
     setError('')
@@ -928,13 +844,9 @@ export function AgentCreatorDialog({
     setError('')
   }
 
-  function togglePack(packId: string) {
-    setSkillPacks((prev) =>
-      prev.includes(packId)
-        ? prev.length > 1
-          ? prev.filter((item) => item !== packId)
-          : prev
-        : [...prev, packId],
+  function togglePlugin(pluginId: string) {
+    setSelectedPlugins((prev) =>
+      prev.includes(pluginId) ? prev.filter((item) => item !== pluginId) : [...prev, pluginId],
     )
   }
 
@@ -967,13 +879,6 @@ export function AgentCreatorDialog({
             ? [`projects/${cleanId}`]
             : [project]
 
-      const bpSpecByBase = new Map(
-        (mode === 'blueprint' ? selectedBp?.capabilityPacks ?? [] : []).map((spec) => [
-          basePackId(spec),
-          spec,
-        ]),
-      )
-      const finalPacks = skillPacks.map((packId) => bpSpecByBase.get(packId) ?? packId)
       const category = mode === 'blueprint' && selectedBp ? selectedBp.category : undefined
       const engineSubmission = buildAgentEngineSubmission({
         engineKind,
@@ -997,7 +902,7 @@ export function AgentCreatorDialog({
           category,
           persona,
           workflow,
-          skill_packs: finalPacks,
+          plugins: selectedPlugins,
           trigger,
         },
       })
@@ -1041,7 +946,7 @@ export function AgentCreatorDialog({
             <span>创建智能体 / 专家</span>
           </DialogTitle>
           <DialogDescription>
-            选择预设角色模板一键创建，或自由组合名称与能力包。
+            选择预设角色模板一键创建，或自由组合名称与插件。
           </DialogDescription>
           <div className="mt-2 grid grid-cols-2 gap-1.5 rounded-lg bg-muted/60 p-1">
             <button
@@ -1143,12 +1048,12 @@ export function AgentCreatorDialog({
                         {bp.description}
                       </p>
                       <div className="mt-2 flex flex-wrap gap-1">
-                        {bp.capabilityPacks.map((spec) => (
+                        {bp.plugins.map((pid) => (
                           <span
-                            key={spec}
+                            key={pid}
                             className="rounded bg-background px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground ring-1 ring-border"
                           >
-                            {basePackId(spec)}
+                            {pid}
                           </span>
                         ))}
                       </div>
@@ -1231,33 +1136,7 @@ export function AgentCreatorDialog({
             onSelectedAcpAgentChange={setSelectedAcpAgent}
           />
 
-          {/* Capability packs multi-select */}
-          <div className="space-y-1.5">
-            <div className="text-xs font-medium text-foreground">
-              能力包组合 <span className="font-normal text-muted-foreground">（至少选 1 项，可多选）</span>
-            </div>
-            <div className="flex flex-wrap gap-1.5">
-              {packOptions.map((item) => {
-                const checked = skillPacks.includes(item.id)
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    title={item.summary || item.id}
-                    onClick={() => togglePack(item.id)}
-                    className={`inline-flex h-7 items-center gap-1 rounded-md border px-2.5 text-xs transition-colors ${
-                      checked
-                        ? 'border-foreground bg-foreground text-background'
-                        : 'border-border bg-background text-muted-foreground hover:border-border-accent hover:text-foreground'
-                    }`}
-                  >
-                    {checked && <Check size={11} strokeWidth={2.2} />}
-                    <span>{item.label}</span>
-                  </button>
-                )
-              })}
-            </div>
-          </div>
+          <AgentPluginSelector selected={selectedPlugins} onToggle={togglePlugin} />
 
           {/* Advanced 4-axis & project binding */}
           <div className="rounded-lg border border-border bg-card/50">

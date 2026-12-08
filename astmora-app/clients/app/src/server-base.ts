@@ -17,13 +17,182 @@ export const DEFAULT_MESH_HUB_URL = ''
 const PROFILE_STORAGE_KEY = 'astmora.connection-profile'
 const DEFAULT_LOCAL_URL = 'http://127.0.0.1:8000'
 
-export function isTauriDesktop(): boolean {
-  if (typeof window === 'undefined') return false
-  const win = window as unknown as {
-    __TAURI_INTERNALS__?: { invoke?: unknown }
-    __TAURI__?: { core?: { invoke?: unknown } }
+type TauriGlobals = {
+  __TAURI_INTERNALS__?: {
+    invoke?: unknown
+    metadata?: {
+      currentWindow?: { label?: unknown }
+      currentWebview?: { label?: unknown }
+    }
   }
-  return Boolean(win.__TAURI_INTERNALS__?.invoke || win.__TAURI__?.core?.invoke)
+  __TAURI__?: { core?: { invoke?: unknown } }
+}
+
+function tauriGlobals(): TauriGlobals | null {
+  if (typeof window === 'undefined') return null
+  return window as unknown as TauriGlobals
+}
+
+/**
+ * 桌面控制命令（`get_desktop_web_access_state` / `list_shared_hosts` / `desktop_window_control` …）
+ * 只在 `capabilities/default.json` 授权的 webview label 上可用。
+ * 面板浏览器（`panel-*` 子 webview）、宠物窗等受限上下文同样注入了 Tauri 桥，但命令会被 ACL 拒绝，
+ * 因此「有桥」不等于「已授权」，必须分开判断。
+ */
+const DESKTOP_CONTROL_WEBVIEW_LABELS = new Set(['main'])
+
+let desktopCommandsDenied = false
+
+/** 桥是否存在（不保证命令被授权）。 */
+export function isTauriBridgePresent(): boolean {
+  const win = tauriGlobals()
+  if (!win) return false
+  return (
+    typeof win.__TAURI_INTERNALS__?.invoke === 'function' ||
+    typeof win.__TAURI__?.core?.invoke === 'function'
+  )
+}
+
+/** 当前 webview label（Tauri 主框架初始化脚本注入，未注入时为空串）。 */
+export function desktopWebviewLabel(): string {
+  const meta = tauriGlobals()?.__TAURI_INTERNALS__?.metadata
+  const webviewLabel = meta?.currentWebview?.label
+  if (typeof webviewLabel === 'string' && webviewLabel) return webviewLabel
+  const windowLabel = meta?.currentWindow?.label
+  return typeof windowLabel === 'string' ? windowLabel : ''
+}
+
+export type DesktopBridgeState = 'none' | 'restricted' | 'authorized'
+
+/**
+ * 桌面桥状态：
+ * - `none`：普通浏览器，没有 Tauri 注入；
+ * - `restricted`：有桥但当前上下文未获授权（面板浏览器 / 受限子 webview / iframe / 已被 ACL 拒绝）；
+ * - `authorized`：宿主桌面主窗口，可安全调用桌面命令。
+ */
+export function desktopBridgeState(): DesktopBridgeState {
+  if (!isTauriBridgePresent()) return 'none'
+  if (desktopCommandsDenied) return 'restricted'
+  if (typeof window !== 'undefined' && window.top && window.top !== window) return 'restricted'
+  const label = desktopWebviewLabel()
+  // 老版本外壳没有 metadata 时退回「有桥即视为可用」，仍由运行时 ACL 探测兜底。
+  if (!label) return 'authorized'
+  return DESKTOP_CONTROL_WEBVIEW_LABELS.has(label) ? 'authorized' : 'restricted'
+}
+
+/** 当前上下文是否被授权调用桌面控制命令。 */
+export function isTauriDesktopAuthorized(): boolean {
+  return desktopBridgeState() === 'authorized'
+}
+
+/** 一旦某条命令被 ACL 拒绝，后续所有桌面命令直接短路，避免 IPC 失败风暴。 */
+export function markDesktopCommandsDenied() {
+  desktopCommandsDenied = true
+}
+
+export function isDesktopCommandsDenied(): boolean {
+  return desktopCommandsDenied
+}
+
+/** 仅供测试 / 重新连接宿主时复位授权缓存。 */
+export function resetDesktopAuthCache() {
+  desktopCommandsDenied = false
+}
+
+/**
+ * 历史 API：语义收紧为「桌面控制能力已授权」。
+ * 受限上下文返回 false，让所有桌面专属卡片统一走 Web 降级分支。
+ */
+export function isTauriDesktop(): boolean {
+  return isTauriDesktopAuthorized()
+}
+
+/**
+ * 是否处于「纯 Web 浏览器」上下文（远程/局域网浏览器打开工作台）。
+ *
+ * 服务端 `web_access.rs` 的 `is_forbidden_web_control_route` 在 Web 访问模式下
+ * 对 `/api/pair/devices` 与 `/api/mesh/*`（除 `/api/mesh/status`）一律 403 —— 这是有意的
+ * 安全设计。前端在明知不可用的上下文里发请求只会产生注定失败的网络噪音（每次页面
+ * 加载 3 条 console error），因此控制类调用必须先经本守卫短路：
+ *
+ * - 授权桌面上下文（`isTauriDesktop()` 为 true，含主窗口）：照常请求；
+ * - 受限 Tauri 上下文（面板浏览器子 webview 等，`desktopBridgeState()==='restricted'`）：
+ *   同样无权访问控制类路由，短路；
+ * - 纯浏览器 / SSR / node 测试环境：短路。
+ *
+ * 注意这与 `components/apps/api.ts` 的 `isLocalBrowserContext` 语义相反（那个判定
+ * 「可扫描本机应用」），不要混用。
+ */
+export function isWebBrowserContext(): boolean {
+  return !isTauriDesktop()
+}
+
+/**
+ * 设备控制类 API 在浏览器上下文的统一降级文案（与 403 语义保持一致，
+ * 不暴露服务端内部路由细节）。
+ */
+export const DEVICE_CONTROL_WEB_ONLY_HINT =
+  '设备控制仅限宿主机器本机或原生桌面端查看，当前浏览器上下文已自动跳过该请求'
+
+function assertDesktopControlContext(caller: string): void {
+  if (isWebBrowserContext()) {
+    // 与服务端 403 的中文语义保持一致（见 listPairedDevices 的 403 分支）。
+    throw new ApiHttpError(403, `${caller}：${DEVICE_CONTROL_WEB_ONLY_HINT}`)
+  }
+}
+
+export class DesktopCommandDeniedError extends Error {
+  readonly code = 'desktop-command-denied'
+
+  constructor(message = '当前上下文不允许执行桌面控制命令') {
+    super(message)
+    this.name = 'DesktopCommandDeniedError'
+  }
+}
+
+const ACL_DENIED_PATTERN = /not allowed by ACL|not allowed on any window|Command .* not allowed/i
+
+export function errorText(caught: unknown): string {
+  if (typeof caught === 'string') return caught
+  if (caught instanceof Error) return caught.message || ''
+  if (caught && typeof caught === 'object' && 'message' in caught) {
+    return String((caught as { message?: unknown }).message ?? '')
+  }
+  return String(caught ?? '')
+}
+
+/** 错误是否属于「命令未被授权」（ACL 拒绝 / 受限上下文短路）。 */
+export function isDesktopCommandDenied(caught: unknown): boolean {
+  if (caught instanceof DesktopCommandDeniedError) return true
+  return ACL_DENIED_PATTERN.test(errorText(caught))
+}
+
+const INTERNAL_NOISE_PATTERNS: RegExp[] = [
+  /Command\s+\S+\s+not allowed by ACL/gi,
+  /not allowed by ACL/gi,
+  /panicked at[^\n]*/gi,
+  /called `[^`]*` on an? `[^`]*`/gi,
+  /(?<![:\w])(?:\/[\w.@+-]+){2,}\/?/g,
+]
+
+/** 抹掉内部实现细节（Rust 命令名、绝对路径、panic 文本），只留下可读的简短原因。 */
+export function sanitizeErrorText(raw: string, max = 60): string {
+  let text = (raw ?? '').split('\n')[0] ?? ''
+  for (const pattern of INTERNAL_NOISE_PATTERNS) {
+    text = text.replace(pattern, '')
+  }
+  text = text.replace(/\s{2,}/g, ' ').replace(/^[\s:：,，-]+|[\s:：,，-]+$/g, '')
+  if (text.length > max) text = `${text.slice(0, max)}…`
+  return text
+}
+
+/** 把任意 IPC / 网络异常归一化为可展示的中文短句，绝不外露内部报错原文。 */
+export function describeDesktopError(caught: unknown, fallback = '操作失败'): string {
+  if (isDesktopCommandDenied(caught)) {
+    return '当前上下文不允许执行该桌面操作，请在宿主机器的原生桌面端进行'
+  }
+  const brief = sanitizeErrorText(errorText(caught))
+  return brief ? `${fallback}：${brief}` : fallback
 }
 
 function normalizeBase(raw?: string | null): string {
@@ -54,7 +223,7 @@ export function getConnectionProfile(): ConnectionProfile | null {
     const mode: ConnectionMode = parsed.mode === 'local' ? 'local' : 'server'
     return {
       mode,
-      localUrl: normalizeBase(parsed.localUrl) || (isTauriDesktop() ? DEFAULT_LOCAL_URL : ''),
+      localUrl: normalizeBase(parsed.localUrl) || (isTauriBridgePresent() ? DEFAULT_LOCAL_URL : ''),
       serverUrl: normalizeBase(parsed.serverUrl) || '',
       workspace: typeof parsed.workspace === 'string' ? parsed.workspace : undefined,
       readOnly: parsed.readOnly === true,
@@ -92,7 +261,7 @@ export function activeRuntimeBaseUrl(): string {
       if (local) return local
       const envBase = normalizeBase(import.meta.env.VITE_API_BASE_URL)
       if (envBase) return envBase
-      return isTauriDesktop() ? DEFAULT_LOCAL_URL : ''
+      return isTauriBridgePresent() ? DEFAULT_LOCAL_URL : ''
     }
     const server = normalizeBase(profile.serverUrl)
     if (server) return server
@@ -101,7 +270,7 @@ export function activeRuntimeBaseUrl(): string {
   if (envBase) return envBase
   // Embedded Tauri desktop builds load from tauri://localhost or http://tauri.localhost
   // (no Vite /api proxy), so default directly to the local runtime before profile hydration.
-  if (isTauriDesktop()) {
+  if (isTauriBridgePresent()) {
     return DEFAULT_LOCAL_URL
   }
   return ''
@@ -113,7 +282,7 @@ export function localRuntimeBaseUrl(): string {
   if (local) return local
   const envBase = normalizeBase(import.meta.env.VITE_API_BASE_URL)
   if (envBase) return envBase
-  if (isTauriDesktop()) return DEFAULT_LOCAL_URL
+  if (isTauriBridgePresent()) return DEFAULT_LOCAL_URL
   return ''
 }
 
@@ -172,15 +341,27 @@ export type DesktopConnectionState = {
 }
 
 async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  // 受限上下文（面板浏览器 / 受限子 webview / 已被 ACL 拒绝）一律短路：不发 IPC、不产生 console error。
+  if (!isTauriDesktopAuthorized()) {
+    throw new DesktopCommandDeniedError()
+  }
   const win = window as unknown as {
     __TAURI__?: { core?: { invoke?: (c: string, a?: Record<string, unknown>) => Promise<T> } }
     __TAURI_INTERNALS__?: { invoke?: (c: string, a?: Record<string, unknown>) => Promise<T> }
   }
   const invoke = win.__TAURI__?.core?.invoke ?? win.__TAURI_INTERNALS__?.invoke
-  if (!invoke) {
-    throw new Error('Tauri IPC 不可用')
+  if (typeof invoke !== 'function') {
+    throw new DesktopCommandDeniedError('Tauri IPC 不可用')
   }
-  return invoke(cmd, args)
+  try {
+    return await invoke(cmd, args)
+  } catch (caught) {
+    if (isDesktopCommandDenied(caught)) {
+      markDesktopCommandsDenied()
+      throw new DesktopCommandDeniedError()
+    }
+    throw caught
+  }
 }
 
 export async function hydrateDesktopConnectionProfile(timeoutMs = 600): Promise<void> {
@@ -1229,6 +1410,7 @@ export async function logoutMeshHub(): Promise<MeshStatusView> {
 }
 
 export async function listMeshNodes(): Promise<MeshNodeSummary[]> {
+  assertDesktopControlContext('读取 Mesh 节点列表')
   const response = await fetch(localApiUrl('/api/mesh/nodes'), {
     headers: { accept: 'application/json' },
     cache: 'no-store',
@@ -1283,6 +1465,7 @@ export async function redeemMeshPairInvite(codeOrUri: string): Promise<MeshGrant
 }
 
 export async function listMeshGrants(): Promise<MeshGrantView[]> {
+  assertDesktopControlContext('读取 Mesh 授权列表')
   const response = await fetch(localApiUrl('/api/mesh/grants'), {
     headers: { accept: 'application/json' },
     cache: 'no-store',
@@ -1470,6 +1653,7 @@ export async function listPairedDevices(): Promise<{
   require_remote_auth: boolean
   devices: PairedDeviceView[]
 }> {
+  assertDesktopControlContext('读取已配对设备')
   const response = await fetch(apiUrl('/api/pair/devices'), {
     headers: {
       accept: 'application/json',

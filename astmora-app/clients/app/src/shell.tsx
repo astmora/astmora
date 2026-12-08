@@ -6,12 +6,14 @@ import { CommandMenu } from '@/components/command-menu'
 import { GlobalCredentialPromptModal } from '@/components/credential-prompt-modal'
 import { GlobalDecisionCenter } from '@/components/decision-modal'
 import { GlobalGroupNotifier } from '@/components/group-notifier'
-import { RemoteSpaceBanner } from '@/components/host-space-switcher'
+import { GlobalVirtualScreenPip } from '@/components/global-virtual-screen-pip'
 import { AppSidebar } from '@/components/layout/app-sidebar'
+import { DesktopStatusBar } from '@/components/layout/desktop-statusbar'
 import { DESKTOP_TITLEBAR_HEIGHT_PX, DesktopTitlebar } from '@/components/layout/desktop-titlebar'
 import { MobileTabBar } from '@/components/mobile-tab-bar'
 import { SidebarInset, SidebarProvider } from '@/components/ui/sidebar'
 import { DesktopUpdateController } from '@/components/update-manager'
+import { DESKTOP_STATUSBAR_HEIGHT_PX, useStatusBarVisible } from '@/lib/status-bar'
 import { registerWebBackHandler } from './interaction'
 import { fetchDesktopConnectionState } from './server-base'
 
@@ -43,6 +45,7 @@ export function Shell({ children }: { children: ReactNode }) {
   const locationRef = useRef(location)
   locationRef.current = location
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(readSidebarOpen)
+  const statusBarVisible = useStatusBarVisible()
 
   const handleSidebarOpenChange = (next: boolean) => {
     setSidebarOpen(next)
@@ -68,30 +71,49 @@ export function Shell({ children }: { children: ReactNode }) {
         void navigate({ to: '/', search: { agent: '', window: '' } })
         return true
       }
-      if (pathname.startsWith('/issues')) {
-        const raw = query.id
-        const id = typeof raw === 'number' ? raw : Number(raw)
-        if (Number.isInteger(id) && id > 0) {
-          void navigate({ to: '/issues', search: { id: undefined } })
+      if (pathname.startsWith('/kanban')) {
+        const task = typeof query.task === 'string' ? query.task : ''
+        const project = typeof query.project === 'string' ? query.project : ''
+        const mode = typeof query.mode === 'string' ? query.mode : ''
+        if (task) {
+          void navigate({
+            to: '/kanban',
+            search: {
+              ...(mode ? { mode: mode as 'topology' | 'board' | 'list' | 'runtime' } : {}),
+              ...(project ? { project } : {}),
+            },
+          })
+          return true
+        }
+        if (project || mode) {
+          void navigate({ to: '/kanban', search: {} })
+          return true
+        }
+        void navigate({ to: '/', search: { agent: '', window: '' } })
+        return true
+      }
+      if (pathname.startsWith('/projects')) {
+        const task = typeof query.task === 'string' ? query.task : ''
+        const project = typeof query.project === 'string' ? query.project : ''
+        const section = typeof query.section === 'string' ? query.section : ''
+        if (task) {
+          void navigate({
+            to: '/projects',
+            search: {
+              ...(project ? { project } : {}),
+              ...(section ? { section } : {}),
+            },
+          })
+          return true
+        }
+        if (project || section) {
+          void navigate({ to: '/projects', search: {} })
           return true
         }
         void navigate({ to: '/', search: { agent: '', window: '' } })
         return true
       }
       if (pathname.startsWith('/plugins')) {
-        const sopName = typeof query.name === 'string' ? query.name : ''
-        const agentId = typeof query.agent === 'string' ? query.agent : ''
-        if (sopName) {
-          void navigate({
-            to: '/plugins',
-            search: { tab: 'sops', ...(agentId ? { agent: agentId } : {}) },
-          })
-          return true
-        }
-        if (agentId && window.innerWidth < 768) {
-          void navigate({ to: '/plugins', search: { tab: 'sops' } })
-          return true
-        }
         void navigate({ to: '/', search: { agent: '', window: '' } })
         return true
       }
@@ -144,16 +166,20 @@ export function Shell({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     const mq = window.matchMedia('(min-width: 768px)')
-    const syncTitlebarHeight = () => {
+    const syncChromeHeights = () => {
       document.documentElement.style.setProperty(
         '--desktop-titlebar-height',
         mq.matches ? `${DESKTOP_TITLEBAR_HEIGHT_PX}px` : '0px',
       )
+      document.documentElement.style.setProperty(
+        '--desktop-statusbar-height',
+        mq.matches && statusBarVisible ? `${DESKTOP_STATUSBAR_HEIGHT_PX}px` : '0px',
+      )
     }
-    syncTitlebarHeight()
-    mq.addEventListener('change', syncTitlebarHeight)
-    return () => mq.removeEventListener('change', syncTitlebarHeight)
-  }, [])
+    syncChromeHeights()
+    mq.addEventListener('change', syncChromeHeights)
+    return () => mq.removeEventListener('change', syncChromeHeights)
+  }, [statusBarVisible])
 
   return (
     <div
@@ -181,7 +207,6 @@ export function Shell({ children }: { children: ReactNode }) {
       >
         <AppSidebar hideBrandLogo={true} />
         <SidebarInset className="min-h-0 overflow-hidden bg-background">
-          <RemoteSpaceBanner />
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden">{children}</div>
           <MobileTabBar />
         </SidebarInset>
@@ -189,8 +214,10 @@ export function Shell({ children }: { children: ReactNode }) {
         <GlobalCredentialPromptModal />
         <GlobalDecisionCenter />
         <GlobalGroupNotifier />
+        <GlobalVirtualScreenPip />
         <DesktopUpdateController />
       </SidebarProvider>
+      <DesktopStatusBar />
     </div>
   )
 }

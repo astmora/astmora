@@ -3,6 +3,7 @@ import { useNavigate } from '@tanstack/react-router'
 import {
   Archive,
   ArrowRightLeft,
+  ArrowUpRight,
   Bot,
   Briefcase,
   Building2,
@@ -23,20 +24,23 @@ import {
   FolderPlus,
   GitBranch,
   Globe,
+  Kanban,
   Layers,
   LayoutTemplate,
   ListTodo,
+  MessageSquare,
   MoreHorizontal,
   Plus,
   Rocket,
   RotateCcw,
   Search,
+  ShieldCheck,
   Sparkles,
   Star,
   Trash2,
   User,
 } from 'lucide-react'
-import { useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import {
   DEFAULT_WORKSPACE_ID,
@@ -73,6 +77,15 @@ import {
   type ProjectRecord,
   type ProjectWorkspace,
 } from '@/lib/project-api'
+import {
+  CREATE_PROJECT_DIALOG_TITLE_ID,
+  DIALOG_FOCUSABLE_SELECTOR,
+  dialogAriaProps,
+  isBackdropClick,
+  isFocusableElement,
+  nextFocusableIndex,
+  shouldDismissOnEscape,
+} from '@/lib/modal-dismiss'
 
 type HubSection =
   | { kind: 'all' }
@@ -113,6 +126,7 @@ export function ProjectHubView({
   const qc = useQueryClient()
   const navigate = useNavigate()
   const [section, setSection] = useState<HubSection>({ kind: 'all' })
+  const selectSection = setSection
   const [taskFilter, setTaskFilter] = useState<'all' | 'todo' | 'today' | 'overdue' | 'done'>('todo')
   const [tplCat, setTplCat] = useState('全部')
   const [quickTodoTitle, setQuickTodoTitle] = useState('')
@@ -132,11 +146,17 @@ export function ProjectHubView({
   const [createAutoOwner, setCreateAutoOwner] = useState(true)
   const [createAutoInit, setCreateAutoInit] = useState(true)
   const [createOwnerName, setCreateOwnerName] = useState('')
+  const [createAutoReviewer, setCreateAutoReviewer] = useState(true)
+  const [createAutoGroup, setCreateAutoGroup] = useState(true)
   const [probeLoading, setProbeLoading] = useState(false)
   const [probeResult, setProbeResult] = useState<ProbeDirResult | null>(null)
   const [probeErr, setProbeErr] = useState('')
   const [createBusy, setCreateBusy] = useState(false)
   const [createErr, setCreateErr] = useState('')
+  /** Element that opened the create dialog, so focus can return to it on close (工单 #17). */
+  const createTriggerRef = useRef<HTMLElement | null>(null)
+  const createDialogRef = useRef<HTMLDivElement | null>(null)
+  const createOpenPrevRef = useRef(false)
   const [menuProjId, setMenuProjId] = useState<string | null>(null)
   const [groupDraft, setGroupDraft] = useState<{ mode: 'add' | 'edit'; id?: string; name: string } | null>(null)
   const [wsMenuOpen, setWsMenuOpen] = useState(false)
@@ -209,7 +229,7 @@ export function ProjectHubView({
   const switchWorkspace = (wsId: string) => {
     setWsMenuOpen(false)
     if (section.kind === 'group') {
-      setSection({ kind: 'all' })
+      selectSection({ kind: 'all' })
     }
     onChangeWorkspace(wsId)
   }
@@ -275,11 +295,62 @@ export function ProjectHubView({
     setCreateAutoOwner(true)
     setCreateAutoInit(true)
     setCreateOwnerName('')
+    setCreateAutoReviewer(true)
+    setCreateAutoGroup(true)
     setProbeResult(null)
     setProbeErr('')
     setCreateErr('')
     setCreateOpen(true)
   }
+
+  /** Remember the button that opened the dialog (called from its onClick). */
+  const rememberCreateTrigger = (el: EventTarget | null) => {
+    createTriggerRef.current = el instanceof HTMLElement ? el : null
+  }
+
+  /** Close the create dialog and hand focus back to the trigger button. */
+  const closeCreateModal = useCallback(() => {
+    setCreateOpen(false)
+  }, [])
+
+  // Escape closes the dialog (unless creating/cloning) and Tab is trapped inside it.
+  useEffect(() => {
+    if (!createOpen) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return
+      if (shouldDismissOnEscape(e.key, createBusy)) {
+        e.preventDefault()
+        e.stopPropagation()
+        closeCreateModal()
+        return
+      }
+      if (e.key !== 'Tab') return
+      const root = createDialogRef.current
+      if (!root) return
+      const nodes = Array.from(root.querySelectorAll<HTMLElement>(DIALOG_FOCUSABLE_SELECTOR)).filter(
+        isFocusableElement,
+      )
+      const next = nextFocusableIndex(
+        nodes.indexOf(document.activeElement as HTMLElement),
+        nodes.length,
+        e.shiftKey,
+      )
+      if (next < 0) return
+      e.preventDefault()
+      nodes[next].focus()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [createOpen, createBusy, closeCreateModal])
+
+  // Focus returns to the trigger button once the dialog is dismissed.
+  useEffect(() => {
+    if (createOpenPrevRef.current && !createOpen) {
+      const trigger = createTriggerRef.current
+      if (trigger && document.contains(trigger)) trigger.focus()
+    }
+    createOpenPrevRef.current = createOpen
+  }, [createOpen])
 
   const handleProbeLocalDir = async () => {
     const path = createLocalPath.trim()
@@ -334,10 +405,15 @@ export function ProjectHubView({
         auto_create_owner: createAutoOwner,
         auto_init_owner: createAutoOwner && createAutoInit,
         owner_name: createAutoOwner && createOwnerName.trim() ? createOwnerName.trim() : undefined,
+        auto_create_reviewer: createAutoReviewer,
+        auto_create_group: createAutoGroup,
         skip_template_tasks: createAutoOwner,
       })
       invalidateHub()
       void qc.invalidateQueries({ queryKey: ['agents'] })
+      void qc.invalidateQueries({ queryKey: ['groups'] })
+      // Navigating away: do not pull focus back to the trigger button.
+      createTriggerRef.current = null
       setCreateOpen(false)
       onOpenProject(created.id, createDirMode === 'local' ? 'file' : undefined)
     } catch (e) {
@@ -456,7 +532,10 @@ export function ProjectHubView({
 
           <button
             type="button"
-            onClick={() => openCreateModal()}
+            onClick={(e) => {
+              rememberCreateTrigger(e.currentTarget)
+              openCreateModal()
+            }}
             className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md bg-primary px-2.5 text-xs font-medium text-primary-foreground hover:bg-primary/90"
           >
             <Plus size={13} />
@@ -646,26 +725,26 @@ export function ProjectHubView({
                     : '全部项目'
               }
               count={hub?.active.length}
-              onClick={() => setSection({ kind: 'all' })}
+              onClick={() => selectSection({ kind: 'all' })}
             />
             <HubNavRow
               active={section.kind === 'my-tasks'}
               icon={<ListTodo size={14} className="text-emerald-400" />}
               label="我的任务"
-              onClick={() => setSection({ kind: 'my-tasks' })}
+              onClick={() => selectSection({ kind: 'my-tasks' })}
             />
             <HubNavRow
               active={section.kind === 'calendar'}
               icon={<CalendarIcon size={14} className="text-amber-400" />}
               label="全局日程"
-              onClick={() => setSection({ kind: 'calendar' })}
+              onClick={() => selectSection({ kind: 'calendar' })}
             />
             <HubNavRow
               active={section.kind === 'fav'}
               icon={<Star size={14} className="text-amber-400" />}
               label="我的收藏"
               count={hub?.fav.length}
-              onClick={() => setSection({ kind: 'fav' })}
+              onClick={() => selectSection({ kind: 'fav' })}
             />
             {hub?.todo && (
               <HubNavRow
@@ -752,7 +831,7 @@ export function ProjectHubView({
                         icon={<Folder size={13.5} className="text-muted-foreground" />}
                         label={g.name}
                         count={hub?.active.filter((p) => p.group_id === g.id).length}
-                        onClick={() => setSection({ kind: 'group', groupId: g.id })}
+                        onClick={() => selectSection({ kind: 'group', groupId: g.id })}
                       />
                     </div>
                     <button
@@ -761,7 +840,7 @@ export function ProjectHubView({
                       onClick={() => {
                         void deleteGroupApi(g.id).then(() => {
                           if (section.kind === 'group' && section.groupId === g.id) {
-                            setSection({ kind: 'all' })
+                            selectSection({ kind: 'all' })
                           }
                           invalidateHub()
                         })
@@ -786,23 +865,36 @@ export function ProjectHubView({
               icon={<LayoutTemplate size={14} className="text-cyan-400" />}
               label="项目模板库"
               count={hub?.templates.length}
-              onClick={() => setSection({ kind: 'templates' })}
+              onClick={() => selectSection({ kind: 'templates' })}
             />
             <HubNavRow
               active={section.kind === 'archived'}
               icon={<Archive size={14} className="text-muted-foreground" />}
               label="已归档项目"
               count={hub?.archived.length}
-              onClick={() => setSection({ kind: 'archived' })}
+              onClick={() => selectSection({ kind: 'archived' })}
             />
             <HubNavRow
               active={section.kind === 'recycle'}
               icon={<Trash2 size={14} className="text-rose-400" />}
               label="回收站"
               count={hub?.recycle.length}
-              onClick={() => setSection({ kind: 'recycle' })}
+              onClick={() => selectSection({ kind: 'recycle' })}
             />
           </div>
+        </div>
+        <div className="shrink-0 border-t border-border p-2.5">
+          <button
+            type="button"
+            onClick={() => void navigate({ to: '/kanban', search: {} })}
+            className="flex w-full items-center justify-between rounded-lg border border-border/80 bg-background/70 px-2.5 py-1.5 text-xs text-muted-foreground transition-colors hover:border-border-accent hover:bg-accent hover:text-foreground"
+          >
+            <span className="inline-flex items-center gap-2">
+              <Kanban size={13.5} className="text-indigo-400" />
+              <span>全局看板</span>
+            </span>
+            <ArrowUpRight size={12} />
+          </button>
         </div>
       </aside>
 
@@ -1095,7 +1187,10 @@ export function ProjectHubView({
                         </button>
                         <button
                           type="button"
-                          onClick={() => openCreateModal(tpl.id, tpl.name)}
+                          onClick={(e) => {
+                            rememberCreateTrigger(e.currentTarget)
+                            openCreateModal(tpl.id, tpl.name)
+                          }}
                           className="inline-flex h-8 flex-1 items-center justify-center gap-1 rounded-lg bg-primary px-3 text-xs font-medium text-primary-foreground hover:bg-primary/90"
                         >
                           <Sparkles size={12.5} />
@@ -1153,7 +1248,10 @@ export function ProjectHubView({
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => openCreateModal('', '', 'local')}
+                  onClick={(e) => {
+                    rememberCreateTrigger(e.currentTarget)
+                    openCreateModal('', '', 'local')
+                  }}
                   className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border px-3 text-xs text-foreground hover:bg-accent"
                 >
                   <FolderInput size={13.5} />
@@ -1169,7 +1267,10 @@ export function ProjectHubView({
                 </button>
                 <button
                   type="button"
-                  onClick={() => openCreateModal()}
+                  onClick={(e) => {
+                    rememberCreateTrigger(e.currentTarget)
+                    openCreateModal()
+                  }}
                   className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-primary px-3 text-xs font-medium text-primary-foreground hover:bg-primary/90"
                 >
                   <Plus size={13.5} />
@@ -1192,7 +1293,10 @@ export function ProjectHubView({
                 <div className="flex gap-2">
                   <button
                     type="button"
-                    onClick={() => openCreateModal()}
+                    onClick={(e) => {
+                      rememberCreateTrigger(e.currentTarget)
+                      openCreateModal()
+                    }}
                     className="inline-flex h-8 items-center gap-1 rounded-lg bg-primary px-3 text-xs font-medium text-primary-foreground"
                   >
                     <Plus size={13} />
@@ -1480,9 +1584,25 @@ export function ProjectHubView({
 
       {/* Create Project Modal */}
       {createOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4">
-          <div className="flex max-h-[90vh] w-full max-w-md flex-col rounded-2xl border border-border-accent bg-popover p-5 text-xs shadow-2xl">
-            <h3 className="shrink-0 text-sm font-semibold text-foreground">
+        <div
+          data-testid="project-create-backdrop"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
+          onClick={(e) => {
+            if (createBusy) return
+            if (!isBackdropClick(e.target, e.currentTarget)) return
+            closeCreateModal()
+          }}
+        >
+          <div
+            ref={createDialogRef}
+            data-testid="project-create-dialog"
+            {...dialogAriaProps(CREATE_PROJECT_DIALOG_TITLE_ID)}
+            className="flex max-h-[90vh] w-full max-w-md flex-col rounded-2xl border border-border-accent bg-popover p-5 text-xs shadow-2xl"
+          >
+            <h3
+              id={CREATE_PROJECT_DIALOG_TITLE_ID}
+              className="shrink-0 text-sm font-semibold text-foreground"
+            >
               {createTplId ? '通过模板创建项目' : '新建项目'}
             </h3>
             <div className="mt-3 min-h-0 flex-1 space-y-3 overflow-y-auto pr-0.5">
@@ -1712,8 +1832,8 @@ export function ProjectHubView({
                 </div>
               </div>
 
-              {/* Project Owner ("One-Person Army") Auto-Provision */}
-              <div className="space-y-2 rounded-xl border border-violet-500/30 bg-violet-500/[0.06] p-3">
+              {/* Project Squad (Owner + Experience Officer + Project Group) Auto-Provision */}
+              <div className="space-y-2.5 rounded-xl border border-violet-500/30 bg-violet-500/[0.06] p-3">
                 <label className="flex cursor-pointer items-start gap-2">
                   <input
                     type="checkbox"
@@ -1724,15 +1844,15 @@ export function ProjectHubView({
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5 font-medium text-foreground">
                       <Bot size={13.5} className="text-violet-400" />
-                      <span>自动创建专属项目负责人（一人成军模式）</span>
+                      <span>自动创建专属项目负责人（研发交付）</span>
                     </div>
                     <p className="mt-0.5 text-[11px] text-muted-foreground">
-                      100% 掌控项目看板、任务、文件与研发交付，按需装配技能与 SOP，通过多窗口并发干活。
+                      100% 掌控项目看板、任务、文件与编码交付，按需装配技能与 SOP，通过多窗口并发干活。
                     </p>
                   </div>
                 </label>
                 {createAutoOwner && (
-                  <div className="space-y-2 pl-5 pt-1">
+                  <div className="space-y-2 pl-5 pt-0.5">
                     <input
                       value={createOwnerName}
                       onChange={(e) => setCreateOwnerName(e.target.value)}
@@ -1749,6 +1869,46 @@ export function ProjectHubView({
                     </label>
                   </div>
                 )}
+
+                <div className="border-t border-violet-500/20 pt-2">
+                  <label className="flex cursor-pointer items-start gap-2">
+                    <input
+                      type="checkbox"
+                      checked={createAutoReviewer}
+                      onChange={(e) => setCreateAutoReviewer(e.target.checked)}
+                      className="mt-0.5"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5 font-medium text-foreground">
+                        <ShieldCheck size={13.5} className="text-emerald-400" />
+                        <span>自动创建专属项目体验官（独立验收与测试）</span>
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-muted-foreground">
+                        与负责人分离的裁判角色，负责真实用户视角走查、测试用例与回归轮次验收及工单复测。
+                      </p>
+                    </div>
+                  </label>
+                </div>
+
+                <div className="border-t border-violet-500/20 pt-2">
+                  <label className="flex cursor-pointer items-start gap-2">
+                    <input
+                      type="checkbox"
+                      checked={createAutoGroup}
+                      onChange={(e) => setCreateAutoGroup(e.target.checked)}
+                      className="mt-0.5"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5 font-medium text-foreground">
+                        <MessageSquare size={13.5} className="text-sky-400" />
+                        <span>自动创建并绑定项目群</span>
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-muted-foreground">
+                        自动将负责人与体验官拉入「{createName.trim() || '项目名'} 项目群」，进入项目即可在右侧群聊面板 @ 派活。
+                      </p>
+                    </div>
+                  </label>
+                </div>
               </div>
               {createErr && <p className="text-destructive">{createErr}</p>}
             </div>
@@ -1756,7 +1916,7 @@ export function ProjectHubView({
               <button
                 type="button"
                 disabled={createBusy}
-                onClick={() => setCreateOpen(false)}
+                onClick={() => closeCreateModal()}
                 className="h-8 rounded-lg border border-border px-3 text-muted-foreground hover:bg-muted"
               >
                 取消
@@ -1883,12 +2043,16 @@ function HubNavRow({
   icon,
   label,
   count,
+  dot,
+  badge,
   onClick,
 }: {
   active: boolean
   icon: React.ReactNode
   label: string
   count?: number
+  dot?: 'running'
+  badge?: number
   onClick: () => void
 }) {
   return (
@@ -1903,11 +2067,17 @@ function HubNavRow({
     >
       <span className="shrink-0">{icon}</span>
       <span className="min-w-0 flex-1 truncate">{label}</span>
-      {typeof count === 'number' && count > 0 && (
+      {typeof badge === 'number' && badge > 0 ? (
+        <span className="shrink-0 rounded-full bg-destructive px-1.5 py-0.5 text-[10px] leading-none font-medium tabular-nums text-white">
+          {badge}
+        </span>
+      ) : dot === 'running' ? (
+        <span className="size-1.5 shrink-0 animate-pulse rounded-full bg-status-running" />
+      ) : typeof count === 'number' && count > 0 ? (
         <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] tabular-nums text-muted-foreground">
           {count}
         </span>
-      )}
+      ) : null}
     </button>
   )
 }

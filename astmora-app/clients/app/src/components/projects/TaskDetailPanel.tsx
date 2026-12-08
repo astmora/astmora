@@ -24,8 +24,9 @@ import {
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 
-import { listAgents, listWorkIssues } from '@/api'
+import { fetchIssueRuntime, listAgents } from '@/api'
 import { ViewerHost } from '@/components/files/viewers/ViewerHost'
+import { kindText, statusText } from '@/lib/work-issues'
 import {
   addTaskAttachmentApi,
   addTaskCommentApi,
@@ -99,12 +100,14 @@ export function TaskDetailPanel({
     queryFn: () => getTaskDetailApi(taskId),
     staleTime: 5_000,
   })
-  const agentsQuery = useQuery({ queryKey: ['agents'], queryFn: listAgents, staleTime: 30_000 })
-  const issuesQuery = useQuery({
-    queryKey: ['work-issues-all'],
-    queryFn: () => listWorkIssues({ limit: 100 }),
-    staleTime: 30_000,
+  const taskRuntimeQuery = useQuery({
+    queryKey: ['project-task-runtime', taskId],
+    queryFn: () => fetchIssueRuntime(taskId),
+    staleTime: 8_000,
+    refetchInterval: 10_000,
+    retry: false,
   })
+  const agentsQuery = useQuery({ queryKey: ['agents'], queryFn: listAgents, staleTime: 30_000 })
 
   const detail = detailQuery.data
   const task = detail?.task
@@ -194,20 +197,30 @@ export function TaskDetailPanel({
             </button>
           </div>
           {task && (
-            <select
-              value={task.list_id}
-              onChange={async (e) => {
-                await updateProjectTaskApi(task.id, { list_id: e.target.value })
-                invalidate()
-              }}
-              className="h-7 rounded border border-border bg-background px-2 text-xs outline-none"
-            >
-              {lists.map((l) => (
-                <option key={l.id} value={l.id}>
-                  {l.name}
-                </option>
-              ))}
-            </select>
+            <div className="flex items-center gap-1.5">
+              {task.seq > 0 && (
+                <span className="inline-flex items-center gap-1 rounded bg-primary/15 px-1.5 py-0.5 font-mono text-[11px] font-medium text-primary">
+                  {taskRuntimeQuery.data?.sessions?.some((s) => s.active) && (
+                    <span className="size-1.5 animate-pulse rounded-full bg-status-running" />
+                  )}
+                  #{task.seq}
+                </span>
+              )}
+              <select
+                value={task.list_id}
+                onChange={async (e) => {
+                  await updateProjectTaskApi(task.id, { list_id: e.target.value })
+                  invalidate()
+                }}
+                className="h-7 rounded border border-border bg-background px-2 text-xs outline-none"
+              >
+                {lists.map((l) => (
+                  <option key={l.id} value={l.id}>
+                    {l.name}
+                  </option>
+                ))}
+              </select>
+            </div>
           )}
           <div className="ms-auto flex items-center gap-1.5">
             {task && (
@@ -508,47 +521,121 @@ export function TaskDetailPanel({
                   )}
                 </div>
 
-                <div className="space-y-1.5">
+                <div className="space-y-2">
                   <div className="flex items-center gap-1.5 font-medium text-foreground">
                     <CircleDot size={13.5} className="text-emerald-400" />
-                    <span>关联工作区 Issue</span>
+                    <span>工作流与自治流转</span>
+                    {taskRuntimeQuery.data?.lane && (
+                      <span className="ms-auto rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                        泳道: {taskRuntimeQuery.data.lane}
+                      </span>
+                    )}
                   </div>
-                  <div className="flex gap-1.5">
+                  <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3">
                     <select
-                      value={task.linked_issue_id ?? ''}
+                      value={task.kind || 'task'}
                       onChange={async (e) => {
-                        const raw = e.target.value
-                        await updateProjectTaskApi(task.id, {
-                          linked_issue_id: raw ? Number(raw) : null,
-                        })
+                        await updateProjectTaskApi(task.id, { kind: e.target.value })
                         invalidate()
                       }}
-                      className="h-7 min-w-0 flex-1 rounded border border-border bg-background px-2 outline-none"
+                      title="任务种类"
+                      className="h-7 rounded border border-border bg-background px-2 outline-none"
                     >
-                      <option value="">不关联 Issue</option>
-                      {(issuesQuery.data ?? []).map((iss) => (
-                        <option key={iss.id} value={iss.id}>
-                          #{iss.id} {iss.title}
+                      <option value="task">普通任务</option>
+                      <option value="requirement">需求</option>
+                      <option value="feature">功能 (feature)</option>
+                      <option value="problem">问题 (problem)</option>
+                      <option value="bug">缺陷 (bug)</option>
+                      <option value="optimization">优化</option>
+                      <option value="chore">其他</option>
+                    </select>
+                    <select
+                      value={task.workflow_status || 'open'}
+                      onChange={async (e) => {
+                        const next = e.target.value
+                        const cur = task.workflow_status || 'open'
+                        // #72 裁决（用户拍板·2026-12-09）：人工路径一律豁免——
+                        // Web 面板状态变更显式带 allow_demote=true 放行（人工在
+                        // UI 的实时操作视为「已完成实时复核」）；闸门只拦智能体
+                        // 凭滞后队列快照的误降级。降级回退弹确认防误操作。
+                        const fromActive = [
+                          'handling',
+                          'review',
+                          'reviewing',
+                        ].includes(cur)
+                        const isDemotion = ['open', 'backlog', 'blocked'].includes(next)
+                        const needsConfirm = fromActive && isDemotion && next !== cur
+                        let confirmed = true
+                        if (needsConfirm) {
+                          confirmed = window.confirm(
+                            `任务当前为「${statusText(cur)}」，改为「${statusText(next)}」属于降级回退。\n\n` +
+                              '该操作通常意味着取消在途执行。确认要降级吗？\n' +
+                              '（人工操作视为已实时复核，将以「已人工复核」提交）',
+                          )
+                        }
+                        if (!confirmed) {
+                          // 用户取消：select 恢复显示当前真实状态（受控值来自服务端缓存）
+                          invalidate()
+                          return
+                        }
+                        try {
+                          await updateProjectTaskApi(task.id, {
+                            workflow_status: next,
+                            board_reopen: next === 'open' || next === 'handling',
+                            // 人工路径一律豁免：恒带 allow_demote=true（闸门只拦智能体）。
+                            allow_demote: true,
+                          })
+                          invalidate()
+                        } catch (err) {
+                          // 服务端闸门拒绝（如 handler 本人校验失败等）时给出可见反馈
+                          window.alert(
+                            err instanceof Error ? `状态修改失败：${err.message}` : '状态修改失败',
+                          )
+                          invalidate()
+                        }
+                      }}
+                      title="流转状态"
+                      className="h-7 rounded border border-border bg-background px-2 outline-none"
+                    >
+                      <option value="backlog">规划池 ({statusText('backlog')})</option>
+                      <option value="open">待分派 ({statusText('open')})</option>
+                      <option value="handling">执行中 ({statusText('handling')})</option>
+                      <option value="reviewing">待验收 ({statusText('reviewing')})</option>
+                      <option value="blocked">被挡住 ({statusText('blocked')})</option>
+                      <option value="done">已收口 ({statusText('done')})</option>
+                      <option value="duplicate">重复 ({statusText('duplicate')})</option>
+                      <option value="dismissed">已放下 ({statusText('dismissed')})</option>
+                    </select>
+                    <select
+                      value={task.handler}
+                      onChange={async (e) => {
+                        await updateProjectTaskApi(task.id, { handler: e.target.value })
+                        invalidate()
+                      }}
+                      title="当前自治处理智能体"
+                      className="h-7 rounded border border-border bg-background px-2 outline-none"
+                    >
+                      <option value="">未指派处理智能体</option>
+                      {agents.map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {a.name} ({kindText(task.kind || 'task')})
                         </option>
                       ))}
                     </select>
-                    {task.linked_issue_id && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onClose()
-                          void navigate({
-                            to: '/issues',
-                            search: { id: task.linked_issue_id ?? undefined },
-                          })
-                        }}
-                        className="inline-flex h-7 shrink-0 items-center gap-1 rounded border border-border px-2 text-foreground hover:bg-accent"
-                      >
-                        <span>打开</span>
-                        <ArrowUpRight size={11.5} />
-                      </button>
-                    )}
                   </div>
+                  {taskRuntimeQuery.data && (taskRuntimeQuery.data.sessions.length > 0 || taskRuntimeQuery.data.traces.length > 0) && (
+                    <div className="flex flex-wrap items-center gap-1.5 rounded border border-border/60 bg-background/60 px-2 py-1 text-[10.5px] text-muted-foreground">
+                      <span>绑定会话 {taskRuntimeQuery.data.sessions.length}</span>
+                      <span>·</span>
+                      <span>最近 Trace {taskRuntimeQuery.data.traces.length}</span>
+                      {taskRuntimeQuery.data.reject_count > 0 && (
+                        <>
+                          <span>·</span>
+                          <span className="text-amber-400">打回 {taskRuntimeQuery.data.reject_count} 次</span>
+                        </>
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -1105,7 +1192,7 @@ export function TaskDetailPanel({
                       }`}
                     >
                       <History size={12.5} />
-                      <span>操作动态 ({detail.activities.length})</span>
+                      <span>操作与流转 ({detail.activities.length + (detail.events?.length ?? 0)})</span>
                     </button>
                   </div>
 
@@ -1162,6 +1249,23 @@ export function TaskDetailPanel({
                     </div>
                   ) : (
                     <div className="space-y-1.5">
+                      {(detail.events ?? []).map((ev) => (
+                        <div key={`ev-${ev.id}`} className="flex items-center justify-between gap-2 text-[11px]">
+                          <span>
+                            <strong className="font-medium text-foreground">{ev.actor}</strong>{' '}
+                            <span className="text-muted-foreground">
+                              {ev.verb}
+                              {ev.from_status || ev.to_status
+                                ? ` (${ev.from_status || '—'} → ${ev.to_status || '—'})`
+                                : ''}
+                              {ev.note ? ` · ${ev.note}` : ''}
+                            </span>
+                          </span>
+                          <span className="shrink-0 font-mono text-muted-foreground">
+                            {new Date(ev.created_at).toLocaleString('zh-CN')}
+                          </span>
+                        </div>
+                      ))}
                       {detail.activities.map((a) => (
                         <div key={a.id} className="flex items-center justify-between gap-2 text-[11px]">
                           <span>

@@ -3,9 +3,6 @@ import {
   AlarmClock,
   ArrowRight,
   Check,
-  ChevronDown,
-  ChevronRight,
-  Play,
   RefreshCw,
   Sparkles,
   Star,
@@ -30,7 +27,6 @@ import {
 } from '@/api'
 import { DagGraphCard } from '@/components/dag-graph'
 
-const PROCESS_TASKS_COLLAPSED_KEY = 'astmora-process-tasks-collapsed'
 const PROCESS_SPLIT_RATIO_KEY = 'astmora-process-split-ratio'
 const MIN_SPLIT_RATIO = 0.16
 const MAX_SPLIT_RATIO = 0.72
@@ -74,23 +70,6 @@ function clampSplitRatio(value: number): number {
   return Math.min(MAX_SPLIT_RATIO, Math.max(MIN_SPLIT_RATIO, value))
 }
 
-function readTasksCollapsed(): boolean {
-  if (typeof window === 'undefined') return false
-  try {
-    return localStorage.getItem(PROCESS_TASKS_COLLAPSED_KEY) === '1'
-  } catch {
-    return false
-  }
-}
-
-function writeTasksCollapsed(collapsed: boolean): void {
-  try {
-    localStorage.setItem(PROCESS_TASKS_COLLAPSED_KEY, collapsed ? '1' : '0')
-  } catch {
-    // ignore storage errors
-  }
-}
-
 function readSplitRatio(): number | null {
   if (typeof window === 'undefined') return null
   try {
@@ -124,7 +103,7 @@ export function ProcessBoardSplit({
   runsCount = 0,
   liveUsageText = '',
   board,
-  defaultContextOpen = false,
+  defaultContextOpen: _defaultContextOpen = false,
   onInspectWindow,
   children,
 }: {
@@ -140,12 +119,9 @@ export function ProcessBoardSplit({
   children: ReactNode
 }) {
   const queryClient = useQueryClient()
-  const [collapsed, setCollapsed] = useState<boolean>(readTasksCollapsed)
   const [splitRatio, setSplitRatio] = useState<number | null>(readSplitRatio)
   const [activeTab, setActiveTab] = useState<BoardTab>('all')
-  const [showContextDetails, setShowContextDetails] = useState(defaultContextOpen)
-  const [showArchived, setShowArchived] = useState(false)
-  const [expandedPlanIds, setExpandedPlanIds] = useState<Record<string, boolean>>({})
+  const [manualRefreshing, setManualRefreshing] = useState(false)
   const [mutatingGoal, setMutatingGoal] = useState(false)
   const [goalError, setGoalError] = useState<string | null>(null)
   const [cancelingScheduleId, setCancelingScheduleId] = useState<string | null>(null)
@@ -159,8 +135,7 @@ export function ProcessBoardSplit({
   useEffect(() => {
     setActiveTab('all')
     setGoalError(null)
-    setShowContextDetails(defaultContextOpen)
-  }, [agentId, defaultContextOpen, normSid])
+  }, [agentId, normSid])
 
   const boardQuery = useQuery({
     queryKey: ['board', agentId],
@@ -218,26 +193,11 @@ export function ProcessBoardSplit({
     : budget?.softExceeded
       ? 'bg-amber-500'
       : 'bg-brand-bright/85'
-  const ringTone = budget?.hardExceeded
-    ? 'text-destructive'
-    : budget?.softExceeded
-      ? 'text-amber-500'
-      : 'text-brand-bright'
-  const pctTone = budget?.hardExceeded
-    ? 'text-destructive'
-    : budget?.softExceeded
-      ? 'text-amber-600 dark:text-amber-400'
-      : 'text-foreground/85'
   const pctBadgeTone = budget?.hardExceeded
     ? 'bg-destructive/15 text-destructive'
     : budget?.softExceeded
       ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
       : 'bg-muted text-foreground/85'
-
-  const toggleCollapsed = (next: boolean) => {
-    setCollapsed(next)
-    writeTasksCollapsed(next)
-  }
 
   const invalidateBoard = () => {
     void queryClient.invalidateQueries({ queryKey: ['board', agentId] })
@@ -366,29 +326,26 @@ export function ProcessBoardSplit({
     reversedStack.length > 0 ||
     schedules.length > 0 ||
     archivedDags.length > 0
-  const isExpandable = hasTaskListItems || showContextDetails
+  const hasResizableTasks = hasTaskListItems
 
   const allTabCount =
     activeDags.length + stack.length + otherBusyWindows.length + schedules.length
-  const plansTabCount = activeDags.length + otherBusyWindows.length
+  const plansTabCount = activeDags.length + otherBusyWindows.length + archivedDags.length
 
   const showPlans = !isMainSession ? false : activeTab === 'all' || activeTab === 'plans'
   const showStack = activeTab === 'all'
   const showSchedules = isMainSession && (activeTab === 'all' || activeTab === 'schedules')
 
   const hasVisibleActiveRows =
-    (showPlans && (activeDags.length > 0 || otherBusyWindows.length > 0)) ||
+    (showPlans &&
+      (activeDags.length > 0 || otherBusyWindows.length > 0 || archivedDags.length > 0)) ||
     (showStack && reversedStack.length > 0) ||
     (showSchedules && schedules.length > 0)
 
-  const contextTooltip = budget
-    ? `上下文用量：${fmtTokens(budget.totalTokens)} / ${fmtTokens(budget.contextTokens)} (${pct}%) · 消息 ${ctxQuery.data?.messageCount ?? 0} · 工具 ${ctxQuery.data?.toolNames.length ?? 0}`
-    : '正在采样上下文用量'
-
-  const topPaneStyle = !isExpandable
+  const topPaneStyle = !hasResizableTasks
     ? undefined
     : splitRatio === null
-      ? { maxHeight: '42%' }
+      ? { maxHeight: '38%' }
       : {
           height: `${Math.round(splitRatio * 1000) / 10}%`,
           minHeight: MIN_TOP_PX,
@@ -401,214 +358,121 @@ export function ProcessBoardSplit({
       ? 'bg-status-running animate-pulse'
       : 'bg-muted-foreground/50'
 
+  const handleManualRefresh = async () => {
+    if (manualRefreshing) return
+    setManualRefreshing(true)
+    try {
+      await Promise.allSettled([boardQuery.refetch(), ctxQuery.refetch()])
+    } finally {
+      setManualRefreshing(false)
+    }
+  }
+
   return (
     <div ref={splitRef} className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      {collapsed ? (
-        <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-border/75 bg-panel/25 px-2.5">
-          <button
-            type="button"
-            onClick={() => toggleCollapsed(false)}
-            title="展开状态面板"
-            className="flex min-w-0 flex-1 items-center gap-1.5 text-left transition-colors hover:text-foreground"
-          >
-            <ChevronRight size={13} className="shrink-0 text-muted-foreground" />
+      <section
+        ref={topPaneRef}
+        aria-label="会话状态面板"
+        style={topPaneStyle}
+        className={`flex shrink-0 flex-col bg-panel/25 ${
+          hasResizableTasks ? 'overflow-hidden' : 'overflow-y-auto border-b border-border/75'
+        }`}
+      >
+        {/* Layer 1: Fixed Header */}
+        <div className="flex shrink-0 items-center justify-between gap-2 px-2.5 pt-2 pb-1.5">
+          <div className="flex min-w-0 items-center gap-1.5">
             <span className={`size-1.5 shrink-0 rounded-full ${statusDotClass}`} />
-            <span className="truncate text-[12px] font-medium text-foreground/90">
-              {activeGoalText || '状态面板'}
-            </span>
-            {!isMainSession && !activeGoalText ? (
-              <span className="max-w-[76px] shrink-0 truncate rounded bg-muted px-1 py-0.5 font-mono text-[9.5px] text-muted-foreground uppercase">
+            <span className="truncate text-[11.5px] font-medium text-foreground/90">状态面板</span>
+
+            {!isMainSession ? (
+              <span className="max-w-[84px] shrink-0 truncate rounded bg-muted px-1 py-0.5 font-mono text-[9.5px] text-muted-foreground uppercase">
                 {normSid}
               </span>
             ) : null}
-          </button>
 
-          <div className="flex shrink-0 items-center gap-1.5">
-            {inProgressCount > 0 ? (
-              <span className="rounded-full bg-status-running/15 px-1.5 py-0.5 text-[10px] font-medium text-status-running tabular-nums">
-                {inProgressCount} 进行中
-              </span>
-            ) : null}
-            {pendingCount > 0 ? (
-              <span className="rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 tabular-nums dark:text-amber-400">
-                {pendingCount} 待处理
-              </span>
-            ) : null}
-            {budget ? (
-              <button
-                type="button"
-                title={contextTooltip}
-                onClick={() => {
-                  toggleCollapsed(false)
-                  setShowContextDetails(true)
-                }}
-                className="inline-flex h-6 items-center gap-1.5 rounded-full border border-border/80 bg-card/75 px-2 text-[10.5px] transition-colors hover:border-border-accent hover:bg-card"
-              >
-                <ContextRing ratio={ratio} toneClass={ringTone} />
-                <span className={`font-mono font-medium tabular-nums ${pctTone}`}>{pct}%</span>
-              </button>
+            {inProgressCount > 0 || pendingCount > 0 ? (
+              <div className="flex shrink-0 items-center gap-1 text-[10.5px] tabular-nums">
+                {inProgressCount > 0 ? (
+                  <span className="rounded-full bg-status-running/12 px-1.5 py-px font-medium text-status-running">
+                    {inProgressCount} 进行中
+                  </span>
+                ) : null}
+                {pendingCount > 0 ? (
+                  <span className="rounded-full bg-amber-500/12 px-1.5 py-px font-medium text-amber-700 dark:text-amber-300">
+                    {pendingCount} 待处理
+                  </span>
+                ) : null}
+              </div>
             ) : null}
           </div>
-        </div>
-      ) : (
-        <>
-          <section
-            ref={topPaneRef}
-            aria-label="会话状态面板"
-            style={topPaneStyle}
-            className={`flex shrink-0 flex-col bg-panel/25 ${
-              hasTaskListItems ? 'overflow-hidden' : 'overflow-y-auto'
-            } ${isExpandable ? '' : 'border-b border-border/75'}`}
+
+          <button
+            type="button"
+            title="刷新状态与上下文"
+            aria-label="刷新状态与上下文"
+            disabled={manualRefreshing}
+            onClick={() => void handleManualRefresh()}
+            className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted/70 hover:text-foreground disabled:opacity-50"
           >
-            {/* Layer 1: Compact Header */}
-            <div
-              className={`flex shrink-0 items-center justify-between gap-2 px-2.5 ${
-                !activeGoalText && !showContextDetails && !hasTaskListItems ? 'py-2' : 'pt-2 pb-1.5'
-              }`}
-            >
-              <div className="flex min-w-0 items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => toggleCollapsed(true)}
-                  title="折叠为单行"
-                  className="inline-flex min-w-0 items-center gap-1.5 rounded-md px-1 py-0.5 text-[11.5px] font-medium text-foreground/90 transition-colors hover:bg-muted/70"
-                >
-                  <ChevronDown size={13} className="shrink-0 text-muted-foreground" />
-                  <span className={`size-1.5 shrink-0 rounded-full ${statusDotClass}`} />
-                  <span className="truncate">状态面板</span>
-                </button>
+            <RefreshCw
+              size={12}
+              strokeWidth={1.75}
+              className={manualRefreshing ? 'animate-spin' : ''}
+            />
+          </button>
+        </div>
 
-                {!isMainSession ? (
-                  <span className="max-w-[84px] shrink-0 truncate rounded bg-muted px-1 py-0.5 font-mono text-[9.5px] text-muted-foreground uppercase">
-                    {normSid}
+        {/* Permanent Compact Context Telemetry Strip */}
+        <div className="shrink-0 px-2.5 pb-2">
+          <div className="rounded-lg border border-border/70 bg-card/70 px-2.5 py-1.5 shadow-2xs">
+            {budget ? (
+              <>
+                <div className="flex items-center gap-2">
+                  <span className="shrink-0 text-[10.5px] font-medium text-muted-foreground">
+                    上下文
                   </span>
-                ) : null}
-
-                {inProgressCount > 0 || pendingCount > 0 ? (
-                  <div className="flex shrink-0 items-center gap-1 text-[10.5px] tabular-nums">
-                    {inProgressCount > 0 ? (
-                      <span className="rounded-full bg-status-running/12 px-1.5 py-px font-medium text-status-running">
-                        {inProgressCount} 进行中
-                      </span>
-                    ) : null}
-                    {pendingCount > 0 ? (
-                      <span className="rounded-full bg-amber-500/12 px-1.5 py-px font-medium text-amber-700 dark:text-amber-300">
-                        {pendingCount} 待处理
-                      </span>
-                    ) : null}
+                  <div className="h-1 min-w-0 flex-1 overflow-hidden rounded-full bg-muted">
+                    <div
+                      className={`h-full rounded-full transition-all duration-300 ${barTone}`}
+                      style={{ width: `${Math.max(3, pct)}%` }}
+                    />
                   </div>
-                ) : null}
-              </div>
-
-              <div className="flex shrink-0 items-center gap-1">
-                <button
-                  type="button"
-                  title={contextTooltip}
-                  aria-label="展开或收起上下文详情"
-                  aria-expanded={showContextDetails}
-                  onClick={() => setShowContextDetails((prev) => !prev)}
-                  className={`inline-flex h-6 items-center gap-1.5 rounded-full border px-2 text-[10.5px] transition-colors ${
-                    showContextDetails
-                      ? 'border-border-accent bg-card text-foreground shadow-2xs'
-                      : 'border-border/80 bg-card/65 hover:border-border-accent hover:bg-card'
-                  }`}
-                >
-                  <ContextRing ratio={ratio} toneClass={ringTone} />
-                  <span className="text-muted-foreground">上下文</span>
-                  <span className={`font-mono font-medium tabular-nums ${pctTone}`}>
-                    {budget ? `${pct}%` : '—'}
+                  <span className="shrink-0 font-mono text-[10.5px] text-foreground/85 tabular-nums">
+                    {fmtTokens(budget.totalTokens)}
+                    <span className="text-muted-foreground">/{fmtTokens(budget.contextTokens)}</span>
                   </span>
-                </button>
-
-                <button
-                  type="button"
-                  title="刷新状态与上下文"
-                  aria-label="刷新状态与上下文"
-                  onClick={() => {
-                    void boardQuery.refetch()
-                    void ctxQuery.refetch()
-                  }}
-                  className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted/70 hover:text-foreground"
-                >
-                  <RefreshCw
-                    size={12}
-                    strokeWidth={1.75}
-                    className={boardQuery.isFetching || ctxQuery.isFetching ? 'animate-spin' : ''}
-                  />
-                </button>
+                  <span
+                    className={`shrink-0 rounded px-1.5 py-px font-mono text-[10px] font-medium tabular-nums ${pctBadgeTone}`}
+                  >
+                    {pct}%
+                  </span>
+                </div>
+                <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] text-muted-foreground tabular-nums">
+                  <span>消息 {ctxQuery.data?.messageCount ?? 0} 条</span>
+                  <span>·</span>
+                  <span>工具 {ctxQuery.data?.toolNames.length ?? 0} 个</span>
+                  {budget.hotMemoryTokens > 0 ? (
+                    <>
+                      <span>·</span>
+                      <span>热记忆 {fmtTokens(budget.hotMemoryTokens)}</span>
+                    </>
+                  ) : null}
+                  {budget.prunedSavedTokens > 0 ? (
+                    <span className="ms-auto inline-flex items-center gap-0.5 rounded bg-brand/10 px-1.5 py-px font-mono text-brand-bright">
+                      <Sparkles size={9.5} />
+                      已净化 -{fmtTokens(budget.prunedSavedTokens)}
+                    </span>
+                  ) : null}
+                </div>
+              </>
+            ) : (
+              <div className="flex h-[32px] items-center justify-between text-[10.5px] text-muted-foreground">
+                <span>上下文</span>
+                <span>采样中…</span>
               </div>
-            </div>
-
-            {/* Optional On-Demand Context Telemetry Card */}
-            {showContextDetails ? (
-              <div className="shrink-0 px-2.5 pb-2.5">
-                {budget ? (
-                  <div className="rounded-xl border border-border/80 bg-card/75 p-3 shadow-2xs">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-medium text-foreground/85">上下文窗口</span>
-                      <div className="flex items-center gap-1.5 font-mono text-[11px] tabular-nums">
-                        <span className="text-foreground/90">
-                          {fmtTokens(budget.totalTokens)}
-                          <span className="text-muted-foreground">
-                            {' '}
-                            / {fmtTokens(budget.contextTokens)}
-                          </span>
-                        </span>
-                        <span
-                          className={`rounded px-1.5 py-px text-[10px] font-medium ${pctBadgeTone}`}
-                        >
-                          {pct}%
-                        </span>
-                      </div>
-                    </div>
-
-                    <div className="mt-2 h-[3px] w-full overflow-hidden rounded-full bg-muted">
-                      <div
-                        className={`h-full rounded-full transition-all duration-300 ${barTone}`}
-                        style={{ width: `${Math.max(3, pct)}%` }}
-                      />
-                    </div>
-
-                    <div className="mt-2.5 grid grid-cols-3 gap-1.5 border-t border-border/50 pt-2.5">
-                      <div className="rounded-lg border border-border/45 bg-muted/50 px-2 py-1.5 dark:bg-muted/35">
-                        <div className="text-[10px] text-muted-foreground">消息</div>
-                        <div className="mt-0.5 font-mono text-[12px] font-medium text-foreground tabular-nums">
-                          {ctxQuery.data?.messageCount ?? 0} 条
-                        </div>
-                      </div>
-                      <div className="rounded-lg border border-border/45 bg-muted/50 px-2 py-1.5 dark:bg-muted/35">
-                        <div className="text-[10px] text-muted-foreground">工具</div>
-                        <div className="mt-0.5 font-mono text-[12px] font-medium text-foreground tabular-nums">
-                          {ctxQuery.data?.toolNames.length ?? 0} 个
-                        </div>
-                      </div>
-                      <div className="rounded-lg border border-border/45 bg-muted/50 px-2 py-1.5 dark:bg-muted/35">
-                        <div className="text-[10px] text-muted-foreground">热记忆</div>
-                        <div className="mt-0.5 font-mono text-[12px] font-medium text-foreground tabular-nums">
-                          {budget.hotMemoryTokens > 0 ? fmtTokens(budget.hotMemoryTokens) : '—'}
-                        </div>
-                      </div>
-                    </div>
-
-                    {budget.prunedSavedTokens > 0 ? (
-                      <div className="mt-2 flex items-center justify-between gap-2 rounded-lg bg-brand/10 px-2.5 py-1 text-[10.5px] text-brand-bright">
-                        <span className="inline-flex items-center gap-1">
-                          <Sparkles size={10.5} />
-                          已净化节省
-                        </span>
-                        <span className="font-mono font-medium tabular-nums">
-                          -{fmtTokens(budget.prunedSavedTokens)}
-                        </span>
-                      </div>
-                    ) : null}
-                  </div>
-                ) : (
-                  <p className="rounded-xl border border-border/80 bg-card/60 py-2.5 text-center text-[11px] text-muted-foreground">
-                    正在采样上下文…
-                  </p>
-                )}
-              </div>
-            ) : null}
+            )}
+          </div>
+        </div>
 
             {/* Layer 2: Current Goal Spotlight (auto-displayed when present) */}
             {activeGoalText ? (
@@ -725,64 +589,16 @@ export function ProcessBoardSplit({
                     <>
                       {/* Active Task Plans */}
                       {showPlans && activeDags.length > 0 ? (
-                        <div className="space-y-1">
+                        <div className="space-y-1.5">
                           <GroupDivider label="任务计划" />
-                          {activeDags.map((dag) => {
-                            const totalNodes = dag.nodes.length
-                            const doneNodes = dag.nodes.filter(
-                              (n) => n.status === 'completed',
-                            ).length
-                            const pctDone =
-                              totalNodes > 0 ? Math.round((doneNodes / totalNodes) * 100) : 0
-                            const isPlanOpen = Boolean(expandedPlanIds[dag.id])
-                            return (
-                              <div key={dag.id} className="space-y-1.5">
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setExpandedPlanIds((prev) => ({
-                                      ...prev,
-                                      [dag.id]: !prev[dag.id],
-                                    }))
-                                  }
-                                  className="group flex w-full items-center justify-between gap-2 rounded-lg px-1.5 py-1 text-left transition-colors hover:bg-menu-hover/65"
-                                >
-                                  <span className="flex min-w-0 flex-1 items-center gap-2">
-                                    <span className="size-1.5 shrink-0 rounded-full bg-status-running" />
-                                    <span className="inline-flex size-4 shrink-0 items-center justify-center rounded-[5px] border border-status-running/55 text-status-running">
-                                      {isPlanOpen ? (
-                                        <ChevronDown size={10} />
-                                      ) : (
-                                        <Play size={8.5} />
-                                      )}
-                                    </span>
-                                    <span className="truncate text-[12px] text-foreground/95">
-                                      {dag.title}
-                                    </span>
-                                  </span>
-                                  <span
-                                    className={`shrink-0 text-[11.5px] font-semibold tabular-nums ${
-                                      pctDone >= 100
-                                        ? 'text-status-online'
-                                        : 'text-rose-600 dark:text-rose-400'
-                                    }`}
-                                  >
-                                    {pctDone}%
-                                  </span>
-                                </button>
-
-                                {isPlanOpen ? (
-                                  <div className="pl-2">
-                                    <DagGraphCard
-                                      dag={dag}
-                                      compact
-                                      onInspectWindow={onInspectWindow}
-                                    />
-                                  </div>
-                                ) : null}
-                              </div>
-                            )
-                          })}
+                          {activeDags.map((dag) => (
+                            <DagGraphCard
+                              key={dag.id}
+                              dag={dag}
+                              compact
+                              onInspectWindow={onInspectWindow}
+                            />
+                          ))}
                         </div>
                       ) : null}
 
@@ -856,7 +672,7 @@ export function ProcessBoardSplit({
                                   type="button"
                                   disabled={mutatingGoal}
                                   onClick={() => void handleSetGoal(item.title)}
-                                  className="hidden rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 transition-colors hover:bg-amber-500/25 group-hover:inline-flex dark:text-amber-300"
+                                  className="inline-flex rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 opacity-0 transition-opacity hover:bg-amber-500/25 focus-visible:opacity-100 group-hover:opacity-100 dark:text-amber-300"
                                 >
                                   切换
                                 </button>
@@ -900,7 +716,7 @@ export function ProcessBoardSplit({
                                   disabled={cancelingScheduleId === item.id}
                                   onClick={() => void handleCancelSchedule(item.id)}
                                   title="取消这条定时提醒"
-                                  className="hidden items-center justify-center rounded-md p-0.5 text-muted-foreground transition-colors hover:bg-destructive/15 hover:text-destructive group-hover:inline-flex"
+                                  className="inline-flex items-center justify-center rounded-md p-0.5 text-muted-foreground opacity-0 transition-opacity hover:bg-destructive/15 hover:text-destructive focus-visible:opacity-100 group-hover:opacity-100"
                                 >
                                   <X size={11.5} />
                                 </button>
@@ -915,37 +731,19 @@ export function ProcessBoardSplit({
                       ) : null}
 
                       {/* Completed / Archived Plans */}
-                      {activeTab === 'all' && archivedDags.length > 0 ? (
+                      {showPlans && archivedDags.length > 0 ? (
                         <div className="space-y-1.5 pt-0.5">
-                          <button
-                            type="button"
-                            onClick={() => setShowArchived((v) => !v)}
-                            className="inline-flex items-center gap-1 text-[11px] text-muted-foreground transition-colors hover:text-foreground"
-                          >
-                            {showArchived ? (
-                              <ChevronDown size={11.5} />
-                            ) : (
-                              <ChevronRight size={11.5} />
-                            )}
-                            <span>
-                              {showArchived
-                                ? '收起已完成计划'
-                                : `展开已完成计划 (${archivedDags.length})`}
-                            </span>
-                          </button>
-
-                          {showArchived ? (
-                            <div className="space-y-2">
-                              {archivedDags.map((dag) => (
-                                <DagGraphCard
-                                  key={dag.id}
-                                  dag={dag}
-                                  compact
-                                  onInspectWindow={onInspectWindow}
-                                />
-                              ))}
-                            </div>
-                          ) : null}
+                          <GroupDivider label={`已完成计划 (${archivedDags.length})`} />
+                          <div className="space-y-2">
+                            {archivedDags.map((dag) => (
+                              <DagGraphCard
+                                key={dag.id}
+                                dag={dag}
+                                compact
+                                onInspectWindow={onInspectWindow}
+                              />
+                            ))}
+                          </div>
                         </div>
                       ) : null}
                     </>
@@ -955,8 +753,8 @@ export function ProcessBoardSplit({
             ) : null}
           </section>
 
-          {/* Draggable Horizontal Splitter when upper task list or context drawer is expandable */}
-          {isExpandable ? (
+          {/* Draggable Horizontal Splitter when upper task list is present */}
+          {hasResizableTasks ? (
             <div
               role="separator"
               aria-orientation="horizontal"
@@ -978,8 +776,6 @@ export function ProcessBoardSplit({
               <span className="absolute h-[3px] w-7 rounded-full bg-border-accent/80 transition-all group-hover:w-10 group-hover:bg-foreground/40 group-focus-visible:bg-foreground/50" />
             </div>
           ) : null}
-        </>
-      )}
 
       {/* Lower Pane: Execution Trajectory */}
       <div className="flex min-h-0 flex-1 flex-col">
@@ -1006,39 +802,6 @@ export function ProcessBoardSplit({
         {children}
       </div>
     </div>
-  )
-}
-
-function ContextRing({ ratio, toneClass }: { ratio: number; toneClass: string }) {
-  const clamped = Math.max(0, Math.min(1, ratio))
-  const radius = 5.5
-  const circumference = 2 * Math.PI * radius
-  const dashOffset = circumference * (1 - (clamped > 0 ? Math.max(0.04, clamped) : 0))
-
-  return (
-    <svg viewBox="0 0 16 16" className="size-3.5 shrink-0 -rotate-90" aria-hidden>
-      <circle
-        cx="8"
-        cy="8"
-        r={radius}
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.8"
-        className="text-muted-foreground/25"
-      />
-      <circle
-        cx="8"
-        cy="8"
-        r={radius}
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.8"
-        strokeDasharray={circumference}
-        strokeDashoffset={dashOffset}
-        strokeLinecap="round"
-        className={`transition-all duration-300 ${toneClass}`}
-      />
-    </svg>
   )
 }
 

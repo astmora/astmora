@@ -95,6 +95,48 @@ export type ReorderItemEntry = {
   sort_order: number
 }
 
+export type DiscoveredBookmark = {
+  id: string
+  title: string
+  url: string
+  folder: string
+  folder_path: string
+}
+
+export type DiscoveredBookmarkSource = {
+  id: string
+  browser: string
+  profile: string
+  source_path: string
+  bookmark_count: number
+  folders: string[]
+  bookmarks: DiscoveredBookmark[]
+}
+
+export type ImportBookmarkEntry = {
+  title: string
+  url: string
+  folder: string
+  folder_path: string
+}
+
+export type ImportBookmarksRequest = {
+  items: ImportBookmarkEntry[]
+  group_mode: 'by_folder' | 'single'
+  target_group_id?: string
+  fallback_group_name?: string
+  open_mode?: AppOpenMode
+  skip_duplicates?: boolean
+}
+
+export type ImportBookmarksResult = {
+  ok: boolean
+  imported_count: number
+  skipped_count: number
+  created_groups: AppGroup[]
+  state: AppsStateSnapshot
+}
+
 export const APPS_QUERY_KEY = ['apps-state'] as const
 
 export const DEFAULT_APP_PREFS: AppPrefs = {
@@ -111,6 +153,8 @@ type TauriInvoke = <T = unknown>(cmd: string, args?: Record<string, unknown>) =>
 
 export function getTauriInvoke(): TauriInvoke | null {
   if (typeof window === 'undefined') return null
+  // 受限上下文（面板浏览器等）没有桌面命令授权，直接短路。
+  if (!isTauriDesktop()) return null
   const win = window as unknown as {
     __TAURI__?: { core?: { invoke?: TauriInvoke } }
     __TAURI_INTERNALS__?: { invoke?: TauriInvoke }
@@ -328,6 +372,42 @@ export async function discoverLocalDesktopApps(): Promise<DiscoveredLocalApp[]> 
   }
   const res = await readJson<{ apps: DiscoveredLocalApp[] }>(apiUrl('/api/apps/local/discover'))
   return Array.isArray(res.apps) ? res.apps : []
+}
+
+export async function discoverLocalBrowserBookmarks(): Promise<DiscoveredBookmarkSource[]> {
+  const res = await readJson<{ sources: DiscoveredBookmarkSource[] }>(
+    apiUrl('/api/apps/bookmarks/discover'),
+  )
+  return Array.isArray(res.sources) ? res.sources : []
+}
+
+export async function parseBookmarkFileContent(
+  content: string,
+  filename?: string,
+): Promise<{ bookmarks: DiscoveredBookmark[]; folders: string[]; bookmark_count: number }> {
+  const res = await readJson<{
+    ok: boolean
+    bookmarks: DiscoveredBookmark[]
+    folders: string[]
+    bookmark_count: number
+  }>(apiUrl('/api/apps/bookmarks/parse-file'), {
+    method: 'POST',
+    body: JSON.stringify({ content, filename }),
+  })
+  return {
+    bookmarks: Array.isArray(res.bookmarks) ? res.bookmarks : [],
+    folders: Array.isArray(res.folders) ? res.folders : [],
+    bookmark_count: typeof res.bookmark_count === 'number' ? res.bookmark_count : 0,
+  }
+}
+
+export async function importAppBookmarks(
+  input: ImportBookmarksRequest,
+): Promise<ImportBookmarksResult> {
+  return readJson<ImportBookmarksResult>(apiUrl('/api/apps/bookmarks/import'), {
+    method: 'POST',
+    body: JSON.stringify(input),
+  })
 }
 
 export async function launchLocalDesktopApp(target: string): Promise<string> {

@@ -38,8 +38,7 @@ export function AgentPluginSelector({
       return (
         rec.manifest.id.toLowerCase().includes(needle) ||
         rec.manifest.name.toLowerCase().includes(needle) ||
-        rec.manifest.description.toLowerCase().includes(needle) ||
-        (rec.manifest.sops ?? []).some((s) => s.toLowerCase().includes(needle))
+        rec.manifest.description.toLowerCase().includes(needle)
       )
     })
     return filtered.sort((a, b) => {

@@ -8,13 +8,14 @@ import {
   Folder,
   FolderKanban,
   Home,
+  Kanban,
   KeyRound,
   Laptop,
-  Layers,
   LayoutGrid,
   MessageSquare,
   MonitorSmartphone,
   Palette as PaletteIcon,
+  PanelBottom,
   Plus,
   Puzzle,
   Server,
@@ -37,6 +38,7 @@ import {
 } from '@/components/ui/command'
 import { Face } from '@/face'
 import { searchWorkspaceFilesApi, type FileSearchHit } from '@/lib/file-ops'
+import { toggleStatusBarVisible, useStatusBarVisible } from '@/lib/status-bar'
 import { displayName, sortAgents, subtitle } from '@/people'
 import {
   activeSpaceSummary,
@@ -74,6 +76,7 @@ export function CommandMenu() {
   const [searchingFiles, setSearchingFiles] = useState(false)
   const navigate = useNavigate()
   const { theme, setTheme } = useTheme()
+  const statusBarVisible = useStatusBarVisible()
   const [savedHosts, setSavedHosts] = useState<SavedHostProfile[]>(() => listSavedHosts())
   const [currentSpace, setCurrentSpace] = useState<ActiveSpaceSummary>(() => activeSpaceSummary())
   const fileClient = useRouterState({
@@ -389,7 +392,29 @@ export function CommandMenu() {
             <span>文件管理</span>
           </CommandItem>
           <CommandItem
-            value="项目管理 项目 看板 甘特图 任务 todo projects kanban gantt"
+            value="全局看板 跨项目 工单 流转 列表 board kanban issues"
+            onSelect={() => {
+              setOpen(false)
+              void navigate({ to: '/kanban', search: {} })
+            }}
+          >
+            <Kanban size={16} strokeWidth={1.5} className="text-muted-foreground" />
+            <span>全局看板</span>
+            <span className="ms-auto truncate text-xs text-muted-foreground">跨项目工单流转、列表与实时运行态</span>
+          </CommandItem>
+          <CommandItem
+            value="运行态驾驶舱 全局态势 泳道 自治 门禁 runtime autonomy"
+            onSelect={() => {
+              setOpen(false)
+              void navigate({ to: '/kanban', search: { mode: 'runtime' } })
+            }}
+          >
+            <CircleDot size={16} strokeWidth={1.5} className="text-muted-foreground" />
+            <span>运行态驾驶舱</span>
+            <span className="ms-auto truncate text-xs text-muted-foreground">自治泳道、防弯路门禁与全局运行态势</span>
+          </CommandItem>
+          <CommandItem
+            value="项目管理 项目 甘特图 任务 日程 todo projects gantt"
             onSelect={() => {
               setOpen(false)
               void navigate({ to: '/projects', search: {} })
@@ -397,17 +422,7 @@ export function CommandMenu() {
           >
             <FolderKanban size={16} strokeWidth={1.5} className="text-muted-foreground" />
             <span>项目管理</span>
-            <span className="ms-auto truncate text-xs text-muted-foreground">看板、甘特图、日历与燃尽概况</span>
-          </CommandItem>
-          <CommandItem
-            value="问题和优化 issues"
-            onSelect={() => {
-              setOpen(false)
-              void navigate({ to: '/issues', search: { id: undefined } })
-            }}
-          >
-            <CircleDot size={16} strokeWidth={1.5} className="text-muted-foreground" />
-            <span>问题和优化</span>
+            <span className="ms-auto truncate text-xs text-muted-foreground">项目中心、甘特、日程与工作区</span>
           </CommandItem>
           <CommandItem
             value="资料库 记忆 知识库 文档 媒体 星图 library memory vault kb media"
@@ -421,18 +436,7 @@ export function CommandMenu() {
             <span className="ms-auto truncate text-xs text-muted-foreground">记忆流水线、文档知识与媒体库</span>
           </CommandItem>
           <CommandItem
-            value="技能包 SOP 能力中心 工作指导 blueprints packs skills"
-            onSelect={() => {
-              setOpen(false)
-              void navigate({ to: '/plugins', search: { tab: 'sops' } })
-            }}
-          >
-            <Layers size={16} strokeWidth={1.5} className="text-muted-foreground" />
-            <span>技能包（SOP 工作指导）</span>
-            <span className="ms-auto truncate text-xs text-muted-foreground">SOP 组合、角色模板与 MCP</span>
-          </CommandItem>
-          <CommandItem
-            value="插件管理 外部服务 插件 plugins external mcp"
+            value="插件管理 外部服务 插件 plugins external blueprints mcp"
             onSelect={() => {
               setOpen(false)
               void navigate({ to: '/plugins' })
@@ -440,7 +444,7 @@ export function CommandMenu() {
           >
             <Puzzle size={16} strokeWidth={1.5} className="text-muted-foreground" />
             <span>插件管理</span>
-            <span className="ms-auto truncate text-xs text-muted-foreground">插件管理与外部服务接入</span>
+            <span className="ms-auto truncate text-xs text-muted-foreground">插件管理、角色模板与外部服务</span>
           </CommandItem>
           <CommandItem
             value="凭证管理 密钥 外部系统 token secret credentials vault"
@@ -464,14 +468,15 @@ export function CommandMenu() {
             <span>通讯录</span>
           </CommandItem>
           <CommandItem
-            value="设备管理 devices"
+            value="设备管理 算力分享 devices hosts compute share"
             onSelect={() => {
               setOpen(false)
-              void navigate({ to: '/devices' })
+              void navigate({ to: '/settings', search: { tab: 'devices' } })
             }}
           >
             <MonitorSmartphone size={16} strokeWidth={1.5} className="text-muted-foreground" />
             <span>设备管理</span>
+            <span className="ms-auto truncate text-xs text-muted-foreground">设置 · 多设备接入与算力分享</span>
           </CommandItem>
           <CommandItem
             value="设置 settings"
@@ -486,6 +491,19 @@ export function CommandMenu() {
         </CommandGroup>
         <CommandSeparator />
         <CommandGroup heading="外观">
+          <CommandItem
+            value="底部栏 状态栏 statusbar bottom bar 切换 显示 隐藏"
+            onSelect={() => {
+              toggleStatusBarVisible()
+              setOpen(false)
+            }}
+          >
+            <PanelBottom size={16} strokeWidth={1.5} className="text-muted-foreground" />
+            <span>{statusBarVisible ? '隐藏底部状态栏' : '显示底部状态栏'}</span>
+            <span className="ms-auto text-xs text-muted-foreground">
+              {statusBarVisible ? '已开启' : '已隐藏'}
+            </span>
+          </CommandItem>
           {WORKBENCH_THEMES.map((item) => (
             <CommandItem
               key={item.id}

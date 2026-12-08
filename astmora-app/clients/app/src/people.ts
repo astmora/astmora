@@ -3,6 +3,8 @@ import type { Agent } from './api'
 const HUB = 'intelligence-hub'
 
 export function baseDisplayName(agent: Agent) {
+  const nick = agent.nickname?.trim()
+  if (nick) return nick
   const name = agent.name.trim()
   if (name && name !== agent.id) return name
   return agent.roleName.trim() || name || agent.id
@@ -51,6 +53,10 @@ export function subtitle(agent: Agent) {
   const baseTitle = baseDisplayName(agent)
   const role = agent.roleName.trim()
   if (role && role !== baseTitle) return role
+  const origName = agent.name.trim()
+  if (agent.nickname?.trim() && origName && origName !== baseTitle && origName !== agent.id) {
+    return origName
+  }
   if (agent.status === 'running') return '正在忙'
   if (agent.status === 'failed') return '出错了'
   return ''

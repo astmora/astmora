@@ -1,32 +1,18 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from 'react'
 
-export type Theme =
-  | 'light'
-  | 'dark'
-  | 'system'
-  | 'zinc'
-  | 'midnight'
-  | 'terracotta'
-  | 'slate'
-  | 'pureBlack'
+import {
+  VALID_THEMES,
+  WORKBENCH_THEMES,
+  isLightTheme,
+  nextCycleTheme,
+  resolveIsDarkTheme,
+  type Theme,
+  type WorkbenchThemeEntry,
+} from '@/lib/theme-presets'
 
-export const WORKBENCH_THEMES: Array<{
-  id: Theme
-  label: string
-  group: 'primary' | 'variant'
-  swatch?: string
-}> = [
-  { id: 'light', label: '浅色', group: 'primary', swatch: '#ffffff' },
-  { id: 'dark', label: '深色', group: 'primary', swatch: '#2D8B62' },
-  { id: 'system', label: '跟随系统', group: 'primary' },
-  { id: 'zinc', label: '冷灰', group: 'variant', swatch: '#808080' },
-  { id: 'midnight', label: '午夜', group: 'variant', swatch: '#4A6BA8' },
-  { id: 'terracotta', label: '暖陶', group: 'variant', swatch: '#D97757' },
-  { id: 'slate', label: '雾蓝', group: 'variant', swatch: '#8caaee' },
-  { id: 'pureBlack', label: '纯黑', group: 'variant', swatch: '#000000' },
-]
+export { WORKBENCH_THEMES, isLightTheme, nextCycleTheme, resolveIsDarkTheme }
+export type { Theme, WorkbenchThemeEntry }
 
-const VALID_THEMES = new Set<string>(WORKBENCH_THEMES.map((item) => item.id))
 const KEY = 'astmora-theme'
 
 function storedTheme(): Theme {
@@ -36,9 +22,10 @@ function storedTheme(): Theme {
 }
 
 function applyTheme(theme: Theme) {
-  const dark =
-    theme !== 'light' &&
-    (theme !== 'system' || window.matchMedia('(prefers-color-scheme: dark)').matches)
+  const dark = resolveIsDarkTheme(
+    theme,
+    window.matchMedia('(prefers-color-scheme: dark)').matches,
+  )
   document.documentElement.classList.toggle('dark', dark)
   document.documentElement.dataset.theme = theme
   delete document.documentElement.dataset.palette

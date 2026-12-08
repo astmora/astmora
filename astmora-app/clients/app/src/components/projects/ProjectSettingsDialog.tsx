@@ -120,7 +120,9 @@ export function ProjectSettingsDialog({
     'gantt',
     'calendar',
     'file',
+    'testcase',
     'analysis',
+    'roadmap',
     'activity',
   ]
 

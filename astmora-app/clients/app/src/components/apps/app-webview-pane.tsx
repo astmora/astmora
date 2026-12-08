@@ -3,6 +3,8 @@ import {
   ChevronRight,
   ExternalLink,
   Globe,
+  Maximize2,
+  Minimize2,
   RotateCw,
   ShieldAlert,
   Wifi,
@@ -11,22 +13,35 @@ import {
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 
 import {
+  AppCdpStage,
+  type AppCdpStageHandle,
+  type AppCdpStageStatus,
+} from '@/components/apps/app-cdp-stage'
+import { BrowserPasswordPopover } from '@/components/browser-password-popover'
+import {
   getTauriInvoke,
   normalizeWebUrl,
   openExternalUrl,
-  type AppItem,
 } from '@/components/apps/api'
+import {
+  APPS_BROWSER_AGENT_ID,
+  readAppsWebRenderMode,
+  writeAppsWebRenderMode,
+  type AppsWebRenderMode,
+} from '@/lib/apps-cdp-browser'
+import { isPanelActionFailure, panelFailureHint } from '@/lib/panel-action'
+import type { OpenWebAppTab } from '@/lib/apps-tabs-store'
 
-export type OpenWebAppTab = {
-  tabId: string
-  itemId?: string
-  title: string
-  url: string
-  viaLan: boolean
-  iconMeta?: Pick<
-    AppItem,
-    'title' | 'kind' | 'target' | 'lan_url' | 'icon_kind' | 'icon_value' | 'accent_color'
-  >
+export type { OpenWebAppTab }
+
+function isNodeVisiblyRendered(node: Element): boolean {
+  if (!node.isConnected) return false
+  const style = window.getComputedStyle(node)
+  if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') {
+    return false
+  }
+  const rect = node.getBoundingClientRect()
+  return rect.width > 10 && rect.height > 10
 }
 
 function hasVisibleModalOverlay(): boolean {
@@ -40,8 +55,14 @@ function hasVisibleModalOverlay(): boolean {
   for (const sel of selectors) {
     const nodes = document.querySelectorAll(sel)
     for (const node of nodes) {
-      const rect = node.getBoundingClientRect()
-      if (rect.width > 10 && rect.height > 10) {
+      if (
+        sel === '[data-radix-popper-content-wrapper]' &&
+        node.querySelector('[role="tooltip"]') &&
+        !node.querySelector('[role="menu"], [role="listbox"], [role="dialog"]')
+      ) {
+        continue
+      }
+      if (isNodeVisiblyRendered(node)) {
         return true
       }
     }
@@ -58,30 +79,58 @@ export function AppWebviewPane({
 }: {
   tab: OpenWebAppTab
   hidden: boolean
-  onUpdateTab: (tabId: string, patch: { url?: string; title?: string }) => void
+  onUpdateTab: (
+    tabId: string,
+    patch: {
+      url?: string
+      title?: string
+      canGoBack?: boolean
+      canGoForward?: boolean
+      cdpTabId?: string
+    },
+  ) => void
   onOpenNewTab: (url: string, title?: string) => void
   onCloseTab: (tabId: string) => void
 }) {
   const tauriInvoke = getTauriInvoke()
   const isNative = tauriInvoke !== null
+  const paneRef = useRef<HTMLDivElement | null>(null)
   const hostRef = useRef<HTMLDivElement | null>(null)
   const placeRafRef = useRef(0)
   const forceNavigateRef = useRef(false)
+  const needsShowOnBoundsRef = useRef(false)
+  const nativeFsActiveRef = useRef(false)
+
+  const [isFullscreen, setIsFullscreen] = useState(false)
 
   const [addressDraft, setAddressDraft] = useState(tab.url)
   const [navSeq, setNavSeq] = useState(0)
+  const [showRetrySeq, setShowRetrySeq] = useState(0)
   const [iframeReloadSeq, setIframeReloadSeq] = useState(0)
   const [nativeError, setNativeError] = useState('')
   const [nativeLoading, setNativeLoading] = useState(false)
   const [nativeProgress, setNativeProgress] = useState(0)
-  const [canGoBack, setCanGoBack] = useState(false)
-  const [canGoForward, setCanGoForward] = useState(false)
+  const [canGoBack, setCanGoBack] = useState(Boolean(tab.canGoBack))
+  const [canGoForward, setCanGoForward] = useState(Boolean(tab.canGoForward))
   const [overlayBlocked, setOverlayBlocked] = useState(false)
   const [showIframeHint, setShowIframeHint] = useState(true)
+  const [webRenderMode, setWebRenderMode] = useState<AppsWebRenderMode>(() =>
+    readAppsWebRenderMode(),
+  )
+  const [cdpNavSeq, setCdpNavSeq] = useState(0)
+  const [cdpStatus, setCdpStatus] = useState<AppCdpStageStatus>('connecting')
+  const [cdpFallbackHint, setCdpFallbackHint] = useState('')
+  const cdpStageRef = useRef<AppCdpStageHandle | null>(null)
+  const inCdpMode = !isNative && webRenderMode === 'cdp'
 
   useEffect(() => {
     setAddressDraft(tab.url)
   }, [tab.tabId, tab.url])
+
+  useEffect(() => {
+    setCanGoBack(Boolean(tab.canGoBack))
+    setCanGoForward(Boolean(tab.canGoForward))
+  }, [tab.canGoBack, tab.canGoForward, tab.tabId])
 
   // Watch for Radix modals (e.g. Ctrl+K CommandMenu) so native GTK/WebView2 child never covers them
   useEffect(() => {
@@ -120,6 +169,7 @@ export function AppWebviewPane({
   useEffect(() => {
     if (!tauriInvoke) return
     if (!shouldShowNative) {
+      needsShowOnBoundsRef.current = false
       void tauriInvoke('desktop_panel_browser', { action: 'hide' }).catch(() => {})
       return
     }
@@ -127,7 +177,11 @@ export function AppWebviewPane({
     const frame = requestAnimationFrame(() => {
       if (cancelled) return
       const bounds = measureBounds()
-      if (!bounds) return
+      if (!bounds) {
+        needsShowOnBoundsRef.current = true
+        return
+      }
+      needsShowOnBoundsRef.current = false
       const action = forceNavigateRef.current ? 'navigate' : 'show'
       forceNavigateRef.current = false
       void tauriInvoke('desktop_panel_browser', {
@@ -136,8 +190,14 @@ export function AppWebviewPane({
         url: tab.url,
         bounds,
       })
-        .then(() => {
-          if (!cancelled) setNativeError('')
+        .then((result: unknown) => {
+          if (cancelled) return
+          // Resolve-channel failure: `ok: false` must not be treated as success.
+          if (isPanelActionFailure(result)) {
+            setNativeError(panelFailureHint(result, '原生内嵌视图打开失败，请尝试外部打开'))
+            return
+          }
+          setNativeError('')
         })
         .catch((err: unknown) => {
           if (!cancelled) {
@@ -149,7 +209,7 @@ export function AppWebviewPane({
       cancelled = true
       cancelAnimationFrame(frame)
     }
-  }, [measureBounds, navSeq, shouldShowNative, tab.tabId, tab.url, tauriInvoke])
+  }, [measureBounds, navSeq, shouldShowNative, showRetrySeq, tab.tabId, tab.url, tauriInvoke])
 
   useEffect(() => {
     if (!tauriInvoke || !shouldShowNative) return
@@ -161,6 +221,11 @@ export function AppWebviewPane({
       placeRafRef.current = requestAnimationFrame(() => {
         const bounds = measureBounds()
         if (!bounds) return
+        if (needsShowOnBoundsRef.current) {
+          needsShowOnBoundsRef.current = false
+          setShowRetrySeq((n) => n + 1)
+          return
+        }
         void tauriInvoke('desktop_panel_browser', {
           action: 'place',
           tabId: tab.tabId,
@@ -169,6 +234,7 @@ export function AppWebviewPane({
       })
     }
 
+    syncPlacement()
     const ro = new ResizeObserver(syncPlacement)
     ro.observe(node)
     window.addEventListener('resize', syncPlacement)
@@ -177,11 +243,47 @@ export function AppWebviewPane({
       ro.disconnect()
       window.removeEventListener('resize', syncPlacement)
     }
-  }, [measureBounds, shouldShowNative, tab.tabId, tauriInvoke])
+  }, [isFullscreen, measureBounds, shouldShowNative, tab.tabId, tauriInvoke])
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return
+    const onFullscreenChange = () => {
+      const node = paneRef.current
+      if (!node) return
+      if (document.fullscreenElement === node) {
+        nativeFsActiveRef.current = true
+        setIsFullscreen(true)
+      } else if (nativeFsActiveRef.current) {
+        nativeFsActiveRef.current = false
+        setIsFullscreen(false)
+      }
+    }
+    document.addEventListener('fullscreenchange', onFullscreenChange)
+    return () => {
+      document.removeEventListener('fullscreenchange', onFullscreenChange)
+      if (paneRef.current && document.fullscreenElement === paneRef.current) {
+        void document.exitFullscreen().catch(() => {})
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!hidden || !isFullscreen) return
+    nativeFsActiveRef.current = false
+    setIsFullscreen(false)
+    if (
+      typeof document !== 'undefined' &&
+      paneRef.current &&
+      document.fullscreenElement === paneRef.current
+    ) {
+      void document.exitFullscreen().catch(() => {})
+    }
+  }, [hidden, isFullscreen])
 
   useEffect(() => {
     if (!tauriInvoke) return
     return () => {
+      needsShowOnBoundsRef.current = false
       void tauriInvoke('desktop_panel_browser', { action: 'hide' }).catch(() => {})
     }
   }, [tauriInvoke])
@@ -227,11 +329,19 @@ export function AppWebviewPane({
         const nextTitle = ev.payload?.title?.trim()
         if (typeof ev.payload?.canGoBack === 'boolean') setCanGoBack(ev.payload.canGoBack)
         if (typeof ev.payload?.canGoForward === 'boolean') setCanGoForward(ev.payload.canGoForward)
-        if (nextUrl) {
-          setAddressDraft(nextUrl)
+        if (
+          nextUrl ||
+          typeof ev.payload?.canGoBack === 'boolean' ||
+          typeof ev.payload?.canGoForward === 'boolean'
+        ) {
+          if (nextUrl) setAddressDraft(nextUrl)
           onUpdateTab(tid, {
-            url: nextUrl,
+            ...(nextUrl ? { url: nextUrl } : {}),
             ...(nextTitle ? { title: nextTitle } : {}),
+            ...(typeof ev.payload?.canGoBack === 'boolean' ? { canGoBack: ev.payload.canGoBack } : {}),
+            ...(typeof ev.payload?.canGoForward === 'boolean'
+              ? { canGoForward: ev.payload.canGoForward }
+              : {}),
           })
         }
       }),
@@ -253,6 +363,17 @@ export function AppWebviewPane({
         setNativeProgress(typeof ev.payload?.progress === 'number' ? ev.payload.progress : loading ? 0.25 : 1)
         if (typeof ev.payload?.canGoBack === 'boolean') setCanGoBack(ev.payload.canGoBack)
         if (typeof ev.payload?.canGoForward === 'boolean') setCanGoForward(ev.payload.canGoForward)
+        if (
+          typeof ev.payload?.canGoBack === 'boolean' ||
+          typeof ev.payload?.canGoForward === 'boolean'
+        ) {
+          onUpdateTab(tid, {
+            ...(typeof ev.payload?.canGoBack === 'boolean' ? { canGoBack: ev.payload.canGoBack } : {}),
+            ...(typeof ev.payload?.canGoForward === 'boolean'
+              ? { canGoForward: ev.payload.canGoForward }
+              : {}),
+          })
+        }
         if (ev.payload?.error) setNativeError(ev.payload.error)
         else if (loading) setNativeError('')
       }),
@@ -279,54 +400,127 @@ export function AppWebviewPane({
     e.preventDefault()
     const normalized = normalizeWebUrl(addressDraft)
     if (!/^https?:\/\//i.test(normalized)) return
+    if (inCdpMode) {
+      onUpdateTab(tab.tabId, { url: normalized })
+      setCdpNavSeq((n) => n + 1)
+      return
+    }
     forceNavigateRef.current = true
     onUpdateTab(tab.tabId, { url: normalized })
     setNavSeq((n) => n + 1)
   }
 
   const handleBack = () => {
+    if (inCdpMode) {
+      void cdpStageRef.current?.navigate('back')
+      return
+    }
     if (tauriInvoke) {
-      void tauriInvoke('desktop_panel_browser', { action: 'back', tabId: tab.tabId }).catch(
-        () => {},
-      )
+      void tauriInvoke('desktop_panel_browser', { action: 'back', tabId: tab.tabId })
+        .then((result: unknown) => {
+          if (isPanelActionFailure(result)) {
+            setNativeError(panelFailureHint(result, '后退失败，请重试'))
+          }
+        })
+        .catch(() => {})
     }
   }
 
   const handleForward = () => {
+    if (inCdpMode) {
+      void cdpStageRef.current?.navigate('forward')
+      return
+    }
     if (tauriInvoke) {
-      void tauriInvoke('desktop_panel_browser', { action: 'forward', tabId: tab.tabId }).catch(
-        () => {},
-      )
+      void tauriInvoke('desktop_panel_browser', { action: 'forward', tabId: tab.tabId })
+        .then((result: unknown) => {
+          if (isPanelActionFailure(result)) {
+            setNativeError(panelFailureHint(result, '前进失败，请重试'))
+          }
+        })
+        .catch(() => {})
     }
   }
 
   const handleReload = () => {
+    if (inCdpMode) {
+      void cdpStageRef.current?.navigate('reload')
+      return
+    }
     if (tauriInvoke) {
       if (nativeLoading) {
-        void tauriInvoke('desktop_panel_browser', { action: 'stop', tabId: tab.tabId }).catch(
-          () => {},
-        )
+        void tauriInvoke('desktop_panel_browser', { action: 'stop', tabId: tab.tabId })
+          .then((result: unknown) => {
+            if (isPanelActionFailure(result)) {
+              setNativeError(panelFailureHint(result, '停止加载失败，请重试'))
+            }
+          })
+          .catch(() => {})
         return
       }
       setNativeError('')
-      void tauriInvoke('desktop_panel_browser', { action: 'reload', tabId: tab.tabId }).catch(
-        () => {},
-      )
+      void tauriInvoke('desktop_panel_browser', { action: 'reload', tabId: tab.tabId })
+        .then((result: unknown) => {
+          if (isPanelActionFailure(result)) {
+            setNativeError(panelFailureHint(result, '刷新原生视图失败'))
+          }
+        })
+        .catch(() => {})
     } else {
       setIframeReloadSeq((n) => n + 1)
     }
   }
 
+  const handleToggleWebRenderMode = () => {
+    if (inCdpMode) {
+      writeAppsWebRenderMode('iframe')
+      setWebRenderMode('iframe')
+      setShowIframeHint(true)
+      return
+    }
+    setCdpFallbackHint('')
+    writeAppsWebRenderMode('cdp')
+    setWebRenderMode('cdp')
+  }
+
+  const handleToggleFullscreen = () => {
+    const node = paneRef.current
+    if (isFullscreen) {
+      nativeFsActiveRef.current = false
+      setIsFullscreen(false)
+      if (typeof document !== 'undefined' && node && document.fullscreenElement === node) {
+        void document.exitFullscreen().catch(() => {})
+      }
+      return
+    }
+    setIsFullscreen(true)
+    if (!isNative && node && typeof node.requestFullscreen === 'function') {
+      void node
+        .requestFullscreen()
+        .then(() => {
+          nativeFsActiveRef.current = true
+        })
+        .catch(() => {})
+    }
+  }
+
   return (
-    <div className="flex min-h-0 flex-1 flex-col bg-background">
+    <div
+      ref={paneRef}
+      className={
+        isFullscreen
+          ? 'fixed inset-0 z-[45] flex flex-col bg-background'
+          : 'flex min-h-0 flex-1 flex-col bg-background'
+      }
+    >
       {/* Slim built-in browser toolbar */}
       <div className="relative flex h-10 shrink-0 items-center gap-1.5 border-b border-border bg-[var(--panel)]/85 px-3">
         <div className="flex items-center gap-0.5">
-          {isNative && (
+          {(isNative || inCdpMode) && (
             <>
               <button
                 type="button"
-                disabled={!canGoBack}
+                disabled={isNative ? !canGoBack : false}
                 onClick={handleBack}
                 title="后退"
                 className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:pointer-events-none disabled:opacity-35"
@@ -335,7 +529,7 @@ export function AppWebviewPane({
               </button>
               <button
                 type="button"
-                disabled={!canGoForward}
+                disabled={isNative ? !canGoForward : false}
                 onClick={handleForward}
                 title="前进"
                 className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:pointer-events-none disabled:opacity-35"
@@ -375,9 +569,63 @@ export function AppWebviewPane({
           </div>
         </form>
 
-        <span className="hidden shrink-0 items-center rounded-md border border-border/70 bg-background/60 px-2 py-0.5 text-[11px] text-muted-foreground sm:inline-flex">
-          {isNative ? '原生内嵌' : '网页预览'}
-        </span>
+        {inCdpMode && (
+          <BrowserPasswordPopover
+            url={tab.url}
+            agentId={APPS_BROWSER_AGENT_ID}
+            tabId={tab.cdpTabId}
+            enabled={inCdpMode && !hidden}
+          />
+        )}
+
+        <button
+          type="button"
+          onClick={handleToggleFullscreen}
+          aria-label={isFullscreen ? '退出全屏' : '全屏显示'}
+          title={isFullscreen ? '退出全屏' : '全屏显示当前页面'}
+          className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border px-2 text-[11.5px] transition-colors ${
+            isFullscreen
+              ? 'border-primary/45 bg-primary/12 font-medium text-primary hover:bg-primary/18'
+              : 'border-border/80 bg-background/70 text-muted-foreground hover:bg-accent hover:text-foreground'
+          }`}
+        >
+          {isFullscreen ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+          <span className="hidden sm:inline">{isFullscreen ? '退出全屏' : '全屏'}</span>
+        </button>
+
+        {isNative ? (
+          <span className="hidden shrink-0 items-center rounded-md border border-border/70 bg-background/60 px-2 py-0.5 text-[11px] text-muted-foreground sm:inline-flex">
+            原生内嵌
+          </span>
+        ) : (
+          <button
+            type="button"
+            onClick={handleToggleWebRenderMode}
+            title={
+              inCdpMode
+                ? '当前由服务端 Chromium 内核托管渲染（支持任意站点登录态），点击切为直连 iframe'
+                : '当前为直连 iframe 预览，点击切回服务端托管 Chromium 内核'
+            }
+            className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border px-2 text-[11px] font-medium transition-colors ${
+              inCdpMode
+                ? 'border-primary/40 bg-primary/10 text-primary hover:bg-primary/15'
+                : 'border-border/80 bg-background/70 text-muted-foreground hover:bg-accent hover:text-foreground'
+            }`}
+          >
+            {inCdpMode && (
+              <span
+                className={`size-1.5 rounded-full ${
+                  cdpStatus === 'live'
+                    ? 'bg-emerald-500'
+                    : cdpStatus === 'error'
+                      ? 'bg-destructive'
+                      : 'bg-amber-400 animate-pulse'
+                }`}
+              />
+            )}
+            <span>{inCdpMode ? '托管内核' : '直连 iframe'}</span>
+          </button>
+        )}
 
         <button
           type="button"
@@ -409,21 +657,37 @@ export function AppWebviewPane({
       </div>
 
       {/* Browser mode subtle hint for X-Frame-Options sites */}
-      {!isNative && showIframeHint && (
+      {!isNative && webRenderMode === 'iframe' && showIframeHint && (
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/70 bg-muted/40 px-3 py-1.5 text-[11.5px] text-muted-foreground">
           <div className="flex min-w-0 items-center gap-1.5">
             <ShieldAlert size={13} className="shrink-0 text-amber-500/80" />
             <span className="truncate">
-              部分站点（如 GitHub 等）限制浏览器 iframe 嵌入；若显示空白，请点右上角「外部打开」或在 Astmora 桌面客户端中无限制内嵌使用。
+              {cdpFallbackHint ||
+                '部分站点（如 GitHub 等）限制浏览器 iframe 嵌入；若显示空白，请切换「托管内核」、点右上角「外部打开」或在 Astmora 桌面客户端中使用。'}
             </span>
           </div>
-          <button
-            type="button"
-            onClick={() => setShowIframeHint(false)}
-            className="shrink-0 rounded px-1.5 py-0.5 text-[11px] hover:bg-accent hover:text-foreground"
-          >
-            知道了
-          </button>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {cdpFallbackHint && (
+              <button
+                type="button"
+                onClick={() => {
+                  setCdpFallbackHint('')
+                  writeAppsWebRenderMode('cdp')
+                  setWebRenderMode('cdp')
+                }}
+                className="shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium text-primary hover:bg-accent"
+              >
+                重试托管内核
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setShowIframeHint(false)}
+              className="shrink-0 rounded px-1.5 py-0.5 text-[11px] hover:bg-accent hover:text-foreground"
+            >
+              知道了
+            </button>
+          </div>
         </div>
       )}
 
@@ -449,6 +713,28 @@ export function AppWebviewPane({
               <p className="text-[12.5px]">正在加载 {tab.title}…</p>
             )}
           </div>
+        ) : inCdpMode ? (
+          <AppCdpStage
+            ref={cdpStageRef}
+            tab={tab}
+            hidden={hidden}
+            navSeq={cdpNavSeq}
+            onSyncTabMeta={(patch) => onUpdateTab(tab.tabId, patch)}
+            onUnavailable503={(msg) => {
+              setCdpFallbackHint(
+                `${msg}，已自动回退为直连 iframe（部分站点可能限制嵌入）。`,
+              )
+              setWebRenderMode('iframe')
+              setShowIframeHint(true)
+            }}
+            onSwitchToIframe={() => {
+              writeAppsWebRenderMode('iframe')
+              setWebRenderMode('iframe')
+              setShowIframeHint(true)
+            }}
+            onOpenExternal={() => void openExternalUrl(tab.url).catch(() => {})}
+            onStatusChange={setCdpStatus}
+          />
         ) : (
           <iframe
             key={`${tab.tabId}:${iframeReloadSeq}:${tab.url}`}
@@ -456,6 +742,7 @@ export function AppWebviewPane({
             title={tab.title}
             className="h-full w-full border-0 bg-white"
             allow="clipboard-read; clipboard-write; fullscreen"
+            allowFullScreen
             referrerPolicy="no-referrer-when-downgrade"
           />
         )}

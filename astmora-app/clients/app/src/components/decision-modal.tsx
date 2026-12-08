@@ -35,6 +35,7 @@ import {
   requestBrowserNotificationPermission,
   syncDocumentDecisionBadge,
 } from '@/lib/decision-notifications'
+import { useStatusBarVisible } from '@/lib/status-bar'
 
 const OPEN_DECISION_MODAL_EVENT = 'astmora:open-decision-modal'
 
@@ -94,6 +95,7 @@ export function GlobalDecisionCenter() {
   const [canAskBrowserNotify, setCanAskBrowserNotify] = useState(
     canRequestBrowserNotificationPermission,
   )
+  const statusBarVisible = useStatusBarVisible()
 
   useEffect(() => {
     const stopWs = watchEvents(() => {}, {
@@ -144,24 +146,26 @@ export function GlobalDecisionCenter() {
   const agentNameById = useMemo(() => {
     const map = new Map<string, string>()
     for (const agent of agentsQuery.data ?? []) {
-      if (agent.id) map.set(agent.id, agent.name || agent.id)
+      if (agent.id) map.set(agent.id, agent.nickname?.trim() || agent.name || agent.id)
     }
     return map
   }, [agentsQuery.data])
 
   const items = useMemo<UnifiedDecisionItem[]>(() => {
-    const approvals: UnifiedDecisionItem[] = (approvalsQuery.data?.items ?? []).map((req) => ({
-      kind: 'approval',
-      key: `approval:${req.id}`,
-      id: req.id,
-      agentId: req.agent_id,
-      sessionId: req.session_id || 'main',
-      createdAt: req.created_at || '',
-      priority: riskPriority(req.risk),
-      request: req,
-    }))
+    const approvals: UnifiedDecisionItem[] = (approvalsQuery.data?.items ?? [])
+      .filter((req) => req.gatekeeper_state !== 'hub_reviewing')
+      .map((req) => ({
+        kind: 'approval',
+        key: `approval:${req.id}`,
+        id: req.id,
+        agentId: req.agent_id,
+        sessionId: req.session_id || 'main',
+        createdAt: req.created_at || '',
+        priority: riskPriority(req.risk),
+        request: req,
+      }))
     const choices: UnifiedDecisionItem[] = (choicesQuery.data?.items ?? [])
-      .filter((card) => card.status === 'pending')
+      .filter((card) => card.status === 'pending' && card.gatekeeper_state !== 'hub_reviewing')
       .map((card) => ({
         kind: 'choice',
         key: `choice:${card.id}`,
@@ -465,7 +469,11 @@ export function GlobalDecisionCenter() {
       )}
 
       {!activeItem && (
-        <div className="fixed bottom-16 right-4 z-50 flex items-center gap-1.5 md:bottom-4">
+        <div
+          className={`fixed bottom-16 right-4 z-50 flex items-center gap-1.5 ${
+            statusBarVisible ? 'md:hidden' : 'md:bottom-4'
+          }`}
+        >
           {canAskBrowserNotify && (
             <button
               type="button"

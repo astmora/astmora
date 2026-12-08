@@ -8,7 +8,6 @@ import {
   Folder,
   FolderOpen,
   FolderPlus,
-  Hash,
   Image as ImageIcon,
   Inbox,
   Layers,
@@ -24,6 +23,8 @@ import {
   Wrench,
 } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
+
+import { getTagTone } from '@/lib/tag-colors'
 
 import type {
   CoreMemoryStats,
@@ -61,9 +62,9 @@ export type LibrarySection =
   | { kind: 'maintenance'; tab?: 'health' | 'mirror' | 'index' }
 
 const ACTIVE_NAV_CLASS =
-  'bg-background text-foreground font-medium shadow-[0_1px_2px_rgba(0,0,0,0.05)] ring-1 ring-border/80 dark:bg-muted dark:ring-border'
+  'bg-[var(--list-selected)] text-foreground font-medium shadow-[0_1px_2px_rgba(0,0,0,0.035)] ring-1 ring-[var(--list-selected-border)] dark:shadow-none'
 const INACTIVE_NAV_CLASS =
-  'text-muted-foreground hover:bg-background/60 hover:text-foreground dark:hover:bg-muted/50'
+  'text-muted-foreground hover:bg-background/70 hover:text-foreground dark:hover:bg-muted/55'
 
 type Props = {
   section: LibrarySection
@@ -252,19 +253,19 @@ export function LibrarySidebar({
           onUploadMedia(e.dataTransfer.files)
         }
       }}
-      className={`flex h-full w-[248px] shrink-0 flex-col border-r border-border bg-panel select-none transition ${
+      className={`my-2 ml-2 mr-1 flex h-[calc(100%-1rem)] w-[250px] shrink-0 flex-col rounded-2xl border border-border/80 bg-panel/90 shadow-[0_2px_12px_-6px_rgba(0,0,0,0.09)] select-none transition dark:bg-panel dark:shadow-none ${
         dragOver ? 'ring-2 ring-inset ring-[var(--brand)]' : ''
       }`}
     >
       {/* Header + Quick Primary Actions */}
-      <div className="shrink-0 px-3.5 pt-3 pb-2">
+      <div className="shrink-0 px-3.5 pt-3.5 pb-2">
         <div className="mb-2.5 flex items-center justify-between">
           <span className="text-[15px] font-semibold tracking-tight text-foreground">资料库</span>
           <button
             type="button"
             title="刷新资料库"
             onClick={onRefresh}
-            className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition hover:bg-muted hover:text-foreground"
+            className="inline-flex size-7 items-center justify-center rounded-lg text-muted-foreground transition hover:bg-background/80 hover:text-foreground dark:hover:bg-muted"
           >
             <RefreshCw className={`size-3.5 ${loading ? 'animate-spin' : ''}`} />
           </button>
@@ -281,7 +282,7 @@ export function LibrarySidebar({
                   template: 'blank',
                 })
               }
-              className="inline-flex h-8 min-w-0 flex-1 items-center justify-center gap-1 rounded-l-lg bg-primary px-1.5 text-xs font-medium text-primary-foreground shadow-xs transition hover:opacity-90"
+              className="inline-flex h-8 min-w-0 flex-1 items-center justify-center gap-1 rounded-l-xl bg-primary px-1.5 text-xs font-medium text-primary-foreground shadow-xs transition hover:opacity-90"
             >
               <Plus className="size-3.5 shrink-0" />
               <span className="truncate">新建文档</span>
@@ -291,7 +292,7 @@ export function LibrarySidebar({
               title="从模板新建文档"
               aria-label="从模板新建文档"
               onClick={() => setTemplateMenuOpen((v) => !v)}
-              className="inline-flex h-8 w-6 shrink-0 items-center justify-center rounded-r-lg border-l border-primary-foreground/20 bg-primary text-primary-foreground shadow-xs transition hover:opacity-90"
+              className="inline-flex h-8 w-6 shrink-0 items-center justify-center rounded-r-xl border-l border-primary-foreground/20 bg-primary text-primary-foreground shadow-xs transition hover:opacity-90"
             >
               <ChevronDown className="size-3" />
             </button>
@@ -350,7 +351,7 @@ export function LibrarySidebar({
           <button
             type="button"
             onClick={() => uploadInputRef.current?.click()}
-            className="inline-flex h-8 items-center justify-center gap-1 rounded-lg border border-border bg-background px-2 text-xs text-foreground transition hover:bg-muted"
+            className="inline-flex h-8 items-center justify-center gap-1 rounded-xl border border-border/80 bg-background/90 px-2 text-xs text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.025)] transition hover:bg-background dark:bg-card/70 dark:shadow-none"
           >
             <Upload className="size-3.5 text-muted-foreground" />
             <span>上传素材</span>
@@ -784,21 +785,24 @@ export function LibrarySidebar({
                   <div className="space-y-0.5">
                     {filteredTags.slice(0, 24).map((t) => {
                       const active = selectedTagSet.has(t.tag.toLowerCase())
+                      const tone = getTagTone(t.tag)
                       return (
                         <button
                           key={t.tag}
                           type="button"
                           title="单击筛选该标签；Ctrl/Cmd+点击可多选交叉过滤"
                           onClick={(e) => handleTagClick(t.tag, e.metaKey || e.ctrlKey)}
-                          className={`flex w-full items-center justify-between rounded-md px-2 py-1 text-[12px] transition ${
+                          className={`flex w-full items-center justify-between rounded-lg px-2 py-1 text-[12px] transition ${
                             active ? ACTIVE_NAV_CLASS : INACTIVE_NAV_CLASS
                           }`}
                         >
-                          <span className="flex min-w-0 items-center gap-1.5">
-                            <Hash className="size-3 shrink-0 opacity-65" />
+                          <span className="flex min-w-0 items-center gap-2">
+                            <span className={`size-2 shrink-0 rounded-full ${tone.dot}`} />
                             <span className="truncate">{t.tag}</span>
                           </span>
-                          <span className="text-[10.5px] text-muted-foreground">{t.total}</span>
+                          <span className="text-[10.5px] tabular-nums text-muted-foreground">
+                            {t.total}
+                          </span>
                         </button>
                       )
                     })}
@@ -811,7 +815,7 @@ export function LibrarySidebar({
       </div>
 
       {/* Bottom Slim Governance & Engineering Entry */}
-      <div className="shrink-0 border-t border-border p-2">
+      <div className="shrink-0 border-t border-border/75 p-2">
         <button
           type="button"
           onClick={() => onSelect({ kind: 'maintenance', tab: 'health' })}

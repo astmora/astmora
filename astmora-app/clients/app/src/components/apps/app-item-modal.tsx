@@ -41,11 +41,11 @@ import { displayName, sortAgents } from '@/people'
 
 const WORKSPACE_ROUTES: Array<{ path: string; label: string; icon: string; color: string }> = [
   { path: '/files', label: '文件工作区', icon: 'folder', color: '#0ea5e9' },
+  { path: '/kanban', label: '全局看板', icon: 'kanban', color: '#6366f1' },
   { path: '/projects', label: '项目管理', icon: 'folder-kanban', color: '#8b5cf6' },
   { path: '/library', label: '资料库', icon: 'book-open', color: '#10b981' },
-  { path: '/issues', label: '问题和优化', icon: 'zap', color: '#f59e0b' },
   { path: '/plugins', label: '插件与能力', icon: 'sparkles', color: '#ec4899' },
-  { path: '/devices', label: '设备管理', icon: 'monitor-smartphone', color: '#14b8a6' },
+  { path: '/settings?tab=devices', label: '设备管理', icon: 'monitor-smartphone', color: '#14b8a6' },
   { path: '/credentials', label: '凭证管理', icon: 'shield', color: '#64748b' },
   { path: '/settings', label: '系统设置', icon: 'wrench', color: '#64748b' },
 ]
@@ -55,6 +55,7 @@ export function AppItemModal({
   onOpenChange,
   groups,
   defaultGroupId,
+  defaultKind,
   editingItem,
   onSubmit,
   onOpenLocalScanner,
@@ -63,6 +64,7 @@ export function AppItemModal({
   onOpenChange: (open: boolean) => void
   groups: AppGroup[]
   defaultGroupId?: string
+  defaultKind?: AppKind
   editingItem: AppItem | null
   onSubmit: (input: UpsertAppItemInput, editingId?: string) => Promise<void>
   onOpenLocalScanner?: () => void
@@ -108,20 +110,21 @@ export function AppItemModal({
       setOsHint(editingItem.os_hint || 'all')
       setPinned(editingItem.pinned)
     } else {
-      setKind('web')
+      const initialKind = defaultKind ?? 'web'
+      setKind(initialKind)
       setGroupId(defaultGroupId || groups[0]?.id || '')
       setTitle('')
       setSubtitle('')
       setTarget('')
       setLanUrl('')
-      setOpenMode('embed')
+      setOpenMode(initialKind === 'local' ? 'external' : 'embed')
       setIconKind('auto')
       setIconValue('')
-      setAccentColor('#3370ff')
+      setAccentColor(initialKind === 'local' ? '#07c160' : '#3370ff')
       setOsHint('all')
       setPinned(false)
     }
-  }, [defaultGroupId, editingItem, groups, open])
+  }, [defaultGroupId, defaultKind, editingItem, groups, open])
 
   const applyPreset = (preset: AppPreset) => {
     setKind(preset.kind)
@@ -462,7 +465,7 @@ export function AppItemModal({
                       setAccentColor(r.color)
                     }}
                     className={`rounded-md border px-2 py-1.5 text-left text-[12px] transition-colors ${
-                      target === r.path
+                      target === r.path || (r.path === '/settings?tab=devices' && target === '/devices')
                         ? 'border-foreground/40 bg-accent font-medium text-foreground'
                         : 'border-border/70 bg-background/60 text-muted-foreground hover:text-foreground'
                     }`}

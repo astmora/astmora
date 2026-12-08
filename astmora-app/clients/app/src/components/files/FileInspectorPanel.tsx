@@ -436,12 +436,12 @@ export function FileInspectorPanel({
               ) : (
                 meta.relations.issues.map((iss) => (
                   <Link
-                    key={iss.id}
-                    to="/issues"
-                    search={{ id: iss.id }}
+                    key={iss.task_id ?? iss.id}
+                    to="/kanban"
+                    search={{ task: String(iss.seq ?? iss.id) }}
                     className="block rounded-lg border border-border bg-card/50 p-2 hover:bg-accent"
                   >
-                    <div className="font-medium text-foreground">#{iss.id} {iss.title}</div>
+                    <div className="font-medium text-foreground">#{iss.seq ?? iss.id} {iss.title}</div>
                     <div className="text-[10.5px] text-muted-foreground">{iss.kind} · {iss.status}</div>
                   </Link>
                 ))

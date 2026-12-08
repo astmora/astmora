@@ -12,15 +12,23 @@ import {
 import { useEffect, useState } from 'react'
 
 import {
+  describeDesktopError,
+  desktopBridgeState,
   fetchDesktopWebAccessState,
-  isTauriDesktop,
+  isDesktopCommandDenied,
+  sanitizeErrorText,
   setDesktopWebAccess,
   type DesktopWebAccessState,
 } from '@/server-base'
 
+const ACL_DENIED_HINT =
+  '当前上下文不允许控制 Web 访问，请在宿主机器的原生桌面端或用 astmora web 操作'
+
 export function WebAccessCard() {
-  const desktop = isTauriDesktop()
+  const [bridge, setBridge] = useState(() => desktopBridgeState())
+  const desktop = bridge === 'authorized'
   const [state, setState] = useState<DesktopWebAccessState | null>(null)
+  const [loading, setLoading] = useState(desktop)
   const [portInput, setPortInput] = useState('3000')
   const [allowLan, setAllowLan] = useState(true)
   const [requireToken, setRequireToken] = useState(false)
@@ -31,6 +39,26 @@ export function WebAccessCard() {
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
 
+  const load = () => {
+    if (!desktop) return
+    setLoading(true)
+    setError('')
+    void fetchDesktopWebAccessState()
+      .then((res) => {
+        if (res) syncFromState(res)
+      })
+      .catch((caught) => {
+        // 授权探测失败（面板浏览器等受限上下文）：立即降级为纯 Web 说明卡，不再重试。
+        if (isDesktopCommandDenied(caught)) {
+          setBridge('restricted')
+          setState(null)
+          return
+        }
+        setError(describeDesktopError(caught, '读取 Web 访问状态失败'))
+      })
+      .finally(() => setLoading(false))
+  }
+
   const syncFromState = (next: DesktopWebAccessState) => {
     setState(next)
     setPortInput(String(next.port))
@@ -40,14 +68,8 @@ export function WebAccessCard() {
   }
 
   useEffect(() => {
-    if (!desktop) return
-    void fetchDesktopWebAccessState()
-      .then((res) => {
-        if (res) syncFromState(res)
-      })
-      .catch((caught) => {
-        setError(caught instanceof Error ? caught.message : String(caught))
-      })
+    load()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [desktop])
 
   const copyText = async (key: string, value: string) => {
@@ -85,7 +107,13 @@ export function WebAccessCard() {
           : 'Web 访问已关闭，浏览器无法继续访问',
       )
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : String(caught))
+      if (isDesktopCommandDenied(caught)) {
+        setBridge('restricted')
+        setState(null)
+        setError('')
+        return
+      }
+      setError(describeDesktopError(caught, '设置 Web 访问失败'))
     } finally {
       setSaving(false)
     }
@@ -105,9 +133,21 @@ export function WebAccessCard() {
             <Globe size={14} strokeWidth={1.6} />
           </span>
           <div className="min-w-0 space-y-0.5">
-            <p className="font-medium text-foreground">当前通过 Web 浏览器连接</p>
+            <p className="font-medium text-foreground">
+              {bridge === 'restricted' ? '当前上下文无法控制 Web 访问' : '当前通过 Web 浏览器连接'}
+            </p>
             <p className="leading-relaxed">
-              启停与访问口令仅限宿主机器原生桌面端或 CLI（<span className="font-mono">astmora web</span>）控制；原生端退出后监听自动停止。
+              {bridge === 'restricted' ? (
+                <>
+                  {ACL_DENIED_HINT}。启停与访问口令仅限宿主机器原生桌面端或 CLI（
+                  <span className="font-mono">astmora web</span>）控制；原生端退出后监听自动停止。
+                </>
+              ) : (
+                <>
+                  启停与访问口令仅限宿主机器原生桌面端或 CLI（
+                  <span className="font-mono">astmora web</span>）控制；原生端退出后监听自动停止。
+                </>
+              )}
             </p>
           </div>
         </div>
@@ -115,7 +155,8 @@ export function WebAccessCard() {
     )
   }
 
-  const running = state?.running ?? false
+  const known = state !== null
+  const running = known && state.running
 
   return (
     <section className="space-y-3" aria-label="Web 访问控制">
@@ -136,16 +177,38 @@ export function WebAccessCard() {
                 }`}
               />
               <p className="text-sm font-normal text-foreground">
-                {running ? 'Web 访问已开启' : 'Web 访问已关闭'}
+                {loading && !known
+                  ? '正在读取 Web 访问状态…'
+                  : !known
+                    ? '暂时无法读取 Web 访问状态'
+                    : running
+                      ? 'Web 访问已开启'
+                      : 'Web 访问已关闭'}
               </p>
             </div>
             <p className="text-xs text-muted-foreground">
-              {running
-                ? `正在监听 ${state?.bind_address} · 端口 ${portInput} · ${requireToken ? '口令保护' : '无口令'}`
-                : `端口 ${portInput} · ${allowLan ? '局域网 / 组网' : '仅本机'} · 浏览器无法访问`}
+              {loading && !known
+                ? '正在向宿主桌面端确认当前监听配置，请稍候'
+                : !known
+                  ? '未取得宿主状态，暂不显示端口与开关；可稍后重试'
+                  : running
+                    ? `正在监听 ${state.bind_address} · 端口 ${portInput} · ${requireToken ? '口令保护' : '无口令'}`
+                    : `端口 ${portInput} · ${allowLan ? '局域网 / 组网' : '仅本机'} · 浏览器暂不可访问`}
             </p>
           </div>
           <div className="flex shrink-0 items-center gap-2">
+            {!known && !loading && (
+              <button
+                type="button"
+                onClick={() => load()}
+                className="inline-flex h-8 items-center gap-1 rounded-md border border-border bg-background px-2.5 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+              >
+                <RefreshCw size={12} />
+                <span>重试</span>
+              </button>
+            )}
+            {known && (
+              <>
             <button
               type="button"
               aria-expanded={showConfig}
@@ -175,6 +238,8 @@ export function WebAccessCard() {
               )}
               <span>{running ? '关闭 Web 访问' : '开启 Web 访问'}</span>
             </button>
+              </>
+            )}
           </div>
         </div>
 
@@ -330,8 +395,11 @@ export function WebAccessCard() {
         {(notice || error || state?.last_error) && (
           <div className="px-4 py-2 text-xs">
             {notice && <p className="text-brand">{notice}</p>}
-            {(error || state?.last_error) && (
-              <p className="text-destructive">{error || state?.last_error}</p>
+            {error && <p className="text-destructive">{error}</p>}
+            {!error && state?.last_error && (
+              <p className="text-destructive">
+                {`Web 访问异常：${sanitizeErrorText(state.last_error)}`}
+              </p>
             )}
           </div>
         )}

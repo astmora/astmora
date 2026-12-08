@@ -22,6 +22,7 @@ import {
   RefreshCw,
   Search,
   Send,
+  ShieldCheck,
   Sparkles,
   Sun,
   Sunset,
@@ -34,12 +35,18 @@ import {
   type Agent,
   createSchedule,
   getBoardSnapshot,
+  getHubGatekeeper,
   listAgents,
+  listLlmProviders,
+  loadModelCatalog,
   listSchedules,
   listServiceNotices,
   SERVICE_NOTICES_ID,
 } from '@/api'
 import { isMoraLinkClient, listClients } from '@/client'
+import { resolveLlmReadiness } from '@/lib/llm-readiness'
+import { LlmSetupBanner } from '@/components/llm-setup-banner'
+import { HubGatekeeperDialog } from '@/components/home/hub-gatekeeper-dialog'
 import { openCommandMenu } from '@/components/command-menu'
 import {
   ActivityWaveChart,
@@ -50,6 +57,7 @@ import {
 import { api as libraryApi } from '@/components/library/api'
 import { fetchPlugins } from '@/components/plugins/api'
 import { SidebarTrigger } from '@/components/ui/sidebar'
+import { isLegacyDevicesRoutePath } from '@/lib/settings-tabs'
 import { deviceId } from '@/device'
 import {
   type HomeCanvasMode,
@@ -173,6 +181,7 @@ export function Home() {
   const [selectedAgentId, setSelectedAgentId] = useState('')
   const [sendingCommand, setSendingCommand] = useState(false)
   const [commandError, setCommandError] = useState<string | null>(null)
+  const [gatekeeperOpen, setGatekeeperOpen] = useState(false)
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(new Date()), 1000)
@@ -197,6 +206,25 @@ export function Home() {
     queryFn: listAgents,
     staleTime: 10_000,
     refetchInterval: 20_000,
+  })
+  const llmProvidersQuery = useQuery({
+    queryKey: ['llm-providers'],
+    queryFn: listLlmProviders,
+    staleTime: 15_000,
+    retry: false,
+  })
+  const modelCatalogQuery = useQuery({
+    queryKey: ['model-catalog'],
+    queryFn: () => loadModelCatalog(),
+    staleTime: 30_000,
+    retry: false,
+  })
+  const llmReadiness = resolveLlmReadiness({
+    providersPending: llmProvidersQuery.isLoading,
+    providersCount: llmProvidersQuery.data?.length ?? 0,
+    providersError: llmProvidersQuery.isError,
+    envModels: modelCatalogQuery.data?.models ?? [],
+    acpAvailable: (modelCatalogQuery.data?.acpAgents ?? []).filter((agent) => agent.available).length,
   })
   const clientsQuery = useQuery({
     queryKey: ['clients'],
@@ -234,6 +262,20 @@ export function Home() {
     staleTime: 20_000,
     retry: false,
   })
+  const gatekeeperQuery = useQuery({
+    queryKey: ['hub-gatekeeper'],
+    queryFn: getHubGatekeeper,
+    staleTime: 10_000,
+    retry: false,
+  })
+
+  useEffect(() => {
+    const onSignal = () => {
+      void queryClient.invalidateQueries({ queryKey: ['hub-gatekeeper'] })
+    }
+    window.addEventListener('astmora:hub-gatekeeper', onSignal)
+    return () => window.removeEventListener('astmora:hub-gatekeeper', onSignal)
+  }, [queryClient])
 
   const sortedAgents = useMemo(() => sortAgents(agentsQuery.data ?? []), [agentsQuery.data])
   const primaryAgent: Agent | null = useMemo(() => {
@@ -513,14 +555,18 @@ export function Home() {
       void navigate({ to: '/files', search: { path: '', client: '' } })
     } else if (item.target === '/contacts') {
       void navigate({ to: '/contacts', search: { agent: '' } })
-    } else if (item.target === '/issues') {
-      void navigate({ to: '/issues', search: { id: undefined } })
+    } else if (item.target === '/kanban') {
+      void navigate({ to: '/kanban', search: {} })
     } else if (item.target === '/') {
       void navigate({ to: '/', search: { agent: '', window: '' } })
     } else if (item.target === '/projects') {
       void navigate({ to: '/projects', search: {} })
+    } else if (isLegacyDevicesRoutePath(item.target)) {
+      void navigate({ to: '/settings', search: { tab: 'devices' } })
+    } else if (item.target === '/settings') {
+      void navigate({ to: '/settings', search: {} })
     } else {
-      void navigate({ to: item.target as '/library' | '/plugins' | '/devices' | '/settings' })
+      void navigate({ to: item.target as '/library' | '/plugins' | '/settings' })
     }
   }
 
@@ -569,6 +615,7 @@ export function Home() {
       </header>
 
       <div className="mx-auto flex w-full max-w-[1440px] flex-1 flex-col gap-5 px-4 py-4 md:px-7 md:py-6">
+        {llmReadiness === 'missing' && <LlmSetupBanner />}
         <div className="grid grid-cols-1 items-stretch gap-5 lg:grid-cols-[minmax(310px,33%)_1fr]">
           {/* ================= BLOCK 1: Top-Left Ambient Hero Card ================= */}
           <section
@@ -592,7 +639,7 @@ export function Home() {
                     />
                   ) : null}
                 </span>
-                <div>
+                <div className="flex flex-wrap items-center gap-1.5">
                   <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-secondary/75 px-2.5 py-0.5 text-[11px] font-medium text-muted-foreground">
                     <span
                       className={`size-1.5 rounded-full ${
@@ -603,6 +650,30 @@ export function Home() {
                       ? `${runningAgents.length} 个任务运行中`
                       : `${greeting.zh} · 中枢就绪`}
                   </span>
+                  <button
+                    type="button"
+                    onClick={() => setGatekeeperOpen(true)}
+                    title="配置智能中枢平衡守护与决策台账"
+                    className="home-frosted-pill inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium text-foreground transition hover:border-link/45"
+                  >
+                    <ShieldCheck
+                      size={12}
+                      className={
+                        gatekeeperQuery.data?.policy.enabled
+                          ? 'text-emerald-500'
+                          : 'text-muted-foreground'
+                      }
+                    />
+                    <span>
+                      中枢守护
+                      {gatekeeperQuery.data?.policy.enabled ? ' · 平衡' : ' · 关闭'}
+                    </span>
+                    {(gatekeeperQuery.data?.recent_auto_count ?? 0) > 0 && (
+                      <span className="tabular-nums text-[10px] text-muted-foreground">
+                        {gatekeeperQuery.data?.recent_auto_count}
+                      </span>
+                    )}
+                  </button>
                 </div>
               </div>
 
@@ -639,7 +710,7 @@ export function Home() {
             <div className="space-y-2 border-t border-border pt-3.5 text-xs">
               <button
                 type="button"
-                onClick={() => void navigate({ to: '/devices' })}
+                onClick={() => void navigate({ to: '/settings', search: { tab: 'devices' } })}
                 className="flex w-full items-center justify-between gap-2 rounded-lg py-0.5 text-left text-muted-foreground transition hover:text-foreground"
               >
                 <span className="flex min-w-0 items-center gap-2">
@@ -798,7 +869,7 @@ export function Home() {
 
               <button
                 type="button"
-                onClick={() => void navigate({ to: '/devices' })}
+                onClick={() => void navigate({ to: '/settings', search: { tab: 'devices' } })}
                 className="home-sub-card flex items-center justify-between gap-3 px-4 py-3 text-left"
               >
                 <div className="min-w-0">
@@ -1301,7 +1372,9 @@ export function Home() {
                     onNavigate={(path) =>
                       path === '/projects'
                         ? void navigate({ to: '/projects', search: {} })
-                        : void navigate({ to: path })
+                        : path === '/devices'
+                          ? void navigate({ to: '/settings', search: { tab: 'devices' } })
+                          : void navigate({ to: path })
                     }
                   />
 
@@ -1329,7 +1402,7 @@ export function Home() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => void navigate({ to: '/devices' })}
+                      onClick={() => void navigate({ to: '/settings', search: { tab: 'devices' } })}
                       className="home-frosted-pill flex items-center gap-2 px-3 py-1.5 text-xs text-foreground transition hover:border-link/45"
                     >
                       <Cpu size={12.5} className="text-status-online" />
@@ -1403,10 +1476,10 @@ export function Home() {
                       <option value="">选择站内页面...</option>
                       <option value="/library">资料库 (/library)</option>
                       <option value="/files">文件管理 (/files)</option>
+                      <option value="/kanban">全局看板 (/kanban)</option>
                       <option value="/projects">项目管理 (/projects)</option>
                       <option value="/plugins">插件与能力 (/plugins)</option>
-                      <option value="/devices">设备管理 (/devices)</option>
-                      <option value="/issues">问题与优化 (/issues)</option>
+                      <option value="/settings?tab=devices">设备管理 (设置)</option>
                       <option value="/settings">系统设置 (/settings)</option>
                     </select>
                   )}
@@ -1506,6 +1579,7 @@ export function Home() {
           </section>
         </div>
       </div>
+      <HubGatekeeperDialog open={gatekeeperOpen} onOpenChange={setGatekeeperOpen} />
     </main>
   )
 }
