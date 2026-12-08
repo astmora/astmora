@@ -155,4 +155,71 @@ class WorkbenchProcessTest {
         assertEquals(4, gitDiff.lines.size)
         assertTrue(gitDiff.lines.any { it.type == DiffLineType.Add && diffLineCode(it) == "newToken" })
     }
+
+    @Test
+    fun formatElapsedTenthsFromTimestampsMatchesWebPrecision() {
+        assertEquals("0.0s", formatElapsedTenths(startedAtMs = 1_000L, nowMs = 1_000L))
+        assertEquals("0.0s", formatElapsedTenths(startedAtMs = 2_000L, nowMs = 1_500L))
+        assertEquals("2.3s", formatElapsedTenths(startedAtMs = 1_000L, nowMs = 3_340L))
+        assertEquals("2.4s", formatElapsedTenths(startedAtMs = 1_000L, nowMs = 3_350L))
+        assertEquals("1m 0.0s", formatElapsedTenths(startedAtMs = 0L, nowMs = 59_950L))
+        assertEquals("1m 2.3s", formatElapsedTenths(startedAtMs = 0L, nowMs = 62_300L))
+    }
+
+    @Test
+    fun pixelWaveChevronDelaysAndAlphaWaveMatchWebSpec() {
+        assertEquals(
+            listOf(90, 180, 270, 0, 90, 180, 90, 180, 270),
+            PIXEL_WAVE_CHEVRON_DELAYS_MS.toList(),
+        )
+        // Center-left dot (delay 0ms) reaches full brightness inside 18%..42% and dims after 62%.
+        assertEquals(1f, pixelWaveDotAlpha(cycleProgress = 0.25f, delayMs = 0), 0.001f)
+        assertEquals(0.16f, pixelWaveDotAlpha(cycleProgress = 0.80f, delayMs = 0), 0.001f)
+        // Trailing corner dot (delay 270ms) lags behind the leading center-left dot.
+        assertTrue(pixelWaveDotAlpha(cycleProgress = 0.20f, delayMs = 0) > pixelWaveDotAlpha(cycleProgress = 0.20f, delayMs = 270))
+    }
+
+    @Test
+    fun liveTurnStatusAndAvatarActivityAlignWithWebSemantics() {
+        assertEquals(AvatarActivity.Idle, inferAvatarActivity(running = false, composing = true))
+        assertEquals(AvatarActivity.Composing, inferAvatarActivity(running = true, composing = true, latestToolName = "read_file"))
+        assertEquals(AvatarActivity.Working, inferAvatarActivity(running = true, latestToolName = "web_search"))
+        assertEquals(AvatarActivity.Thinking, inferAvatarActivity(running = true, actionText = "正在思考", thinking = true))
+
+        val initialThinking = resolveLiveTurnStatus(steps = emptyList(), composing = false)
+        assertEquals("正在思考", initialThinking.headline)
+        assertEquals("", initialThinking.detail)
+        assertEquals(AvatarActivity.Thinking, initialThinking.activity)
+
+        val runningTools = listOf(
+            TraceStep(
+                id = "s1",
+                title = "搜索",
+                summary = "web_search",
+                body = "web_search\n{\"query\":\"compose nested scroll\"}",
+                toolName = "web_search",
+            ),
+            TraceStep(
+                id = "t1",
+                title = "读取",
+                summary = "WorkbenchRoot.kt",
+                body = "read_file\n{\"path\":\"WorkbenchRoot.kt\"}",
+                toolName = "read_file",
+            ),
+        )
+        val workingStatus = resolveLiveTurnStatus(steps = runningTools, composing = false)
+        assertEquals("正在进行 1 次搜索 · 使用 1 个工具", workingStatus.headline)
+        assertTrue(workingStatus.detail.contains("read_file"))
+        assertTrue(workingStatus.detailMonospace)
+        assertEquals(AvatarActivity.Working, workingStatus.activity)
+
+        val composingStatus = resolveLiveTurnStatus(steps = runningTools, composing = true)
+        assertEquals("回复中", composingStatus.headline)
+        assertEquals("已完成 1 次搜索 · 1 个工具", composingStatus.detail)
+        assertEquals(AvatarActivity.Composing, composingStatus.activity)
+
+        assertEquals("已完成 2 次搜索", formatCompletedToolSummary(searchCount = 2, toolCount = 0))
+        assertEquals("已使用 3 个工具", formatCompletedToolSummary(searchCount = 0, toolCount = 3))
+        assertEquals("", formatCompletedToolSummary(searchCount = 0, toolCount = 0))
+    }
 }

@@ -83,7 +83,7 @@ class WorkbenchApiParsingTest {
                 "persona": "hub_orchestrator",
                 "workflow": "hub_meta",
                 "trigger": "event_only",
-                "capability_packs": ["coding", "life-device"],
+                "plugins": ["coding", "life-device"],
                 "status": "idle",
                 "model": "doubao-pro",
                 "updated_at": "2026-11-25T16:00:00Z"
@@ -111,8 +111,10 @@ class WorkbenchApiParsingTest {
         assertNotNull(profile)
         assertEquals("智能中枢", profile!!.title)
         assertEquals(4, profile.windows.size)
-        assertEquals(1, profile.memories.size)
-        assertTrue(profile.facts.any { it.label == "能力包" && it.items == listOf("coding", "life-device") })
+        assertEquals("# 关键记忆\n偏好极简中文回复", profile.hotMemory)
+        assertEquals(1, profile.memoryCount)
+        assertTrue(profile.memories.isEmpty())
+        assertTrue(profile.facts.any { it.label == "插件" && it.items == listOf("coding", "life-device") })
 
         val historyJson = """
             {
@@ -154,17 +156,11 @@ class WorkbenchApiParsingTest {
         assertEquals(1, notices.unreadCount)
         assertEquals("L3", notices.items.single().attentionLevel)
 
-        val packs = parseCapabilityPacksJson(
-            """{"packs":[{"id":"life-device","name":"生活管家包","version":"0.1.0","description":"手机操控","source":"app","reserved":false,"main_skills":["device-quick"],"fork_skills":["phone-autopilot"],"required_tools":["bash"],"skill_count":2}]}""",
-        )
-        assertEquals(1, packs.size)
-        assertEquals("life-device", packs.single().id)
-        assertEquals(listOf("phone-autopilot"), packs.single().forkSkills)
-
         val blueprints = parseCapabilityBlueprintsJson(
-            """{"blueprints":[{"id":"software-lead","name":"软件项目负责人","description":"全栈研发","persona":"pragmatic_owner","workflow":"lead_engineering","trigger":"event_only","capability_packs":["coding"]}]}""",
+            """{"blueprints":[{"id":"software-lead","name":"软件项目负责人","description":"全栈研发","persona":"pragmatic_owner","workflow":"lead_engineering","trigger":"event_only","plugins":["coding"]}]}""",
         )
         assertEquals("software-lead", blueprints.single().id)
+        assertEquals(listOf("coding"), blueprints.single().plugins)
 
         val ctx = parseSessionContextJson(
             """{"budget":{"estimated_tokens":6400,"max_tokens":128000,"soft_threshold_tokens":83200},"message_count":4,"tool_names":["read","bash"]}""",
@@ -371,8 +367,14 @@ class WorkbenchApiParsingTest {
         assertEquals("助", faceText("私人助理", "personal-assistant"))
         assertEquals("路", faceText("路径程序员", "realpath-programmer"))
         assertEquals("A", faceText("astmora", "astmora"))
-        assertEquals(Color(0xFF8F7838), faceColor("alpha"))
-        assertEquals(Color(0xFF5179B0), faceColor("intelligence-hub"))
+        assertEquals(Color(0xFFFF4D5E), faceColor("alpha"))
+        assertEquals(Color(0xFF00C972), faceColor("intelligence-hub"))
+        assertEquals(0x5D8B6DABu, hashAvatarSeed("alpha"))
+        assertEquals(0x60E8FBC4u, hashAvatarSeed("intelligence-hub"))
+        assertEquals(1, resolveAvatarShapeIndex("intelligence-hub"))
+        assertEquals(2, resolveAvatarShapeIndex("alpha"))
+        assertEquals(Color(0xFF121316), resolveAvatarEyeInk(Color(0xFFFFAF38), Color.White))
+        assertEquals(Color.White, resolveAvatarEyeInk(Color(0xFF6366F1), Color.White))
 
         val profileDoc = """
             {
@@ -421,9 +423,10 @@ class WorkbenchApiParsingTest {
 
         val issuesJson = """
             {
-              "items": [
-                {"id": 12, "kind": "bug", "status": "open", "title": "修复语音弹窗", "detail": "排查细节", "project": "astmora", "handler": "coder"},
-                {"id": 0, "kind": "bug", "status": "open", "title": "invalid"}
+              "ok": true,
+              "tasks": [
+                {"id": "task_001", "seq": 12, "kind": "bug", "workflow_status": "open", "status": "active", "title": "修复语音弹窗", "description": "排查细节", "project_slug": "astmora", "handler": "coder", "note": "已接单排查实现", "duplicate_of": 1, "blocked_by": 0},
+                {"id": "task_invalid", "seq": 0, "kind": "bug", "workflow_status": "open", "title": "invalid"}
               ]
             }
         """.trimIndent()
@@ -431,12 +434,16 @@ class WorkbenchApiParsingTest {
         assertEquals(1, issues.size)
         assertEquals(12, issues.single().id)
         assertEquals("open", issues.single().status)
+        // 关联/备注字段是搜索 haystack 的数据前提，必须稳定解析（含 0 视为无关联）
+        assertEquals("已接单排查实现", issues.single().note)
+        assertEquals(1, issues.single().duplicateOf)
+        assertEquals(null, issues.single().blockedBy)
 
         val detailJson = """
             {
-              "item": {"id": 12, "kind": "bug", "status": "fixed", "title": "修复语音弹窗", "detail": "已完成", "project": "astmora"},
+              "task": {"id": "task_001", "seq": 12, "kind": "bug", "workflow_status": "fixed", "status": "active", "title": "修复语音弹窗", "description": "已完成", "project_slug": "astmora"},
               "events": [
-                {"id": 101, "issue_id": 12, "actor": "coder", "verb": "fixed", "from_status": "open", "to_status": "fixed", "note": "验证通过", "created_at": "2026-11-22T04:10:00Z"}
+                {"id": 101, "task_id": "task_001", "task_seq": 12, "actor": "coder", "verb": "fixed", "from_status": "open", "to_status": "fixed", "note": "验证通过", "created_at": "2026-11-22T04:10:00Z"}
               ]
             }
         """.trimIndent()
@@ -762,5 +769,239 @@ class WorkbenchApiParsingTest {
         assertEquals("dag_old", b.archivedDags.single().id)
         assertEquals("每日晨间巡检", b.schedules.single().content)
         assertNull(parseBoardSnapshotJson("invalid"))
+    }
+
+    @Test
+    fun parseHistoryMessagesJsonFoldsToolRowsAndGroupsMultiRoundSteps() {
+        val historyJson = """
+            {
+              "history": [
+                {
+                  "seq": 1,
+                  "role": "user",
+                  "content": "查一下后台压缩任务状态",
+                  "created_at": "2026-12-07T13:18:50Z"
+                },
+                {
+                  "seq": 2,
+                  "role": "assistant",
+                  "content": "",
+                  "tool_calls": [
+                    {
+                      "id": "call_tasks_1",
+                      "name": "hub_task_list",
+                      "arguments": {"kind": "session_compact", "status": "failed"}
+                    }
+                  ],
+                  "created_at": "2026-12-07T13:18:52Z"
+                },
+                {
+                  "seq": 3,
+                  "role": "tool",
+                  "tool_call_id": "call_tasks_1",
+                  "tool_name": "hub_task_list",
+                  "content": "{\"ok\":true,\"tasks\":[{\"id\":\"task_2796e26437\",\"kind\":\"session_compact\",\"status\":\"failed\"}]}",
+                  "created_at": "2026-12-07T13:18:55Z"
+                },
+                {
+                  "seq": 4,
+                  "role": "assistant",
+                  "content": "",
+                  "tool_calls": [
+                    {
+                      "id": "call_retry_2",
+                      "name": "mcp__astmora-core__bash",
+                      "arguments": {"command": "echo check"}
+                    }
+                  ],
+                  "created_at": "2026-12-07T13:18:56Z"
+                },
+                {
+                  "seq": 5,
+                  "role": "tool",
+                  "tool_call_id": "call_retry_2",
+                  "tool_name": "mcp__astmora-core__bash",
+                  "content": "{\"ok\":false,\"error\":\"boom\"}",
+                  "created_at": "2026-12-07T13:18:57Z"
+                },
+                {
+                  "seq": 6,
+                  "role": "system",
+                  "content": "internal system note",
+                  "created_at": "2026-12-07T13:18:58Z"
+                },
+                {
+                  "seq": 7,
+                  "role": "assistant",
+                  "content": "已经查到一条失败的压缩任务，我已准备重试。",
+                  "created_at": "2026-12-07T13:19:00Z"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        assertEquals(7, countHistoryRowsJson(historyJson))
+        val parsed = parseHistoryMessagesJson(historyJson)
+        // Empty tool-call assistant rows & system rows are skipped: [user, tool1, tool2, assistant]
+        assertEquals(4, parsed.size)
+        assertEquals("user", parsed[0].kind)
+        assertEquals("tool", parsed[1].kind)
+        assertFalse(parsed[1].mine)
+        assertTrue(parsed[1].detail.contains("hub_task_list"))
+        assertEquals(true, parsed[1].ok)
+        assertEquals("tool", parsed[2].kind)
+        assertTrue(parsed[2].detail.startsWith("bash · echo check"))
+        assertEquals(false, parsed[2].ok)
+        assertEquals("assistant", parsed[3].kind)
+
+        val lines = threadLines(parsed)
+        assertEquals(2, lines.size)
+        assertEquals(MessageSide.Mine, lines[0].side)
+        assertEquals(MessageSide.Theirs, lines[1].side)
+        assertEquals("已经查到一条失败的压缩任务，我已准备重试。", lines[1].text)
+        assertEquals(2, lines[1].steps.size)
+        assertFalse(lines[1].steps[0].failed)
+        assertTrue(lines[1].steps[1].failed)
+        assertFalse(lines.any { it.side == MessageSide.Theirs && it.text.trimStart().startsWith("{\"ok\":true,\"tasks\"") })
+    }
+
+    @Test
+    fun legacyCachedToolResultRowsFoldSafelyWithoutLeakingRawJson() {
+        val staleCacheJson = encodeJournalCacheJson(
+            JournalPage(
+                messages = listOf(
+                    ChatMessage(
+                        id = "1",
+                        mine = true,
+                        text = "帮我查任务",
+                        at = "2026-12-07T13:18:50Z",
+                        kind = "user",
+                    ),
+                    ChatMessage(
+                        id = "2",
+                        mine = false,
+                        text = "",
+                        at = "2026-12-07T13:18:51Z",
+                        kind = "assistant",
+                    ),
+                    ChatMessage(
+                        id = "3",
+                        mine = false,
+                        text = "{\"ok\":true,\"tasks\":[{\"id\":\"task_1\"}]}",
+                        at = "2026-12-07T13:18:52Z",
+                        kind = "tool_result",
+                    ),
+                    ChatMessage(
+                        id = "4",
+                        mine = false,
+                        text = "已汇总结果",
+                        at = "2026-12-07T13:18:55Z",
+                        kind = "assistant",
+                    ),
+                ),
+                hasMore = false,
+            ),
+        )
+        val decoded = decodeJournalCacheJson(staleCacheJson)
+        assertNotNull(decoded)
+        assertEquals("tool", decoded!!.messages[2].kind)
+
+        val lines = threadLines(decoded.messages)
+        assertEquals(2, lines.size)
+        assertEquals(MessageSide.Mine, lines[0].side)
+        assertEquals(MessageSide.Theirs, lines[1].side)
+        assertEquals("已汇总结果", lines[1].text)
+        assertEquals(1, lines[1].steps.size)
+        assertEquals("工具调用", lines[1].steps.single().title)
+    }
+
+    @Test
+    fun toTranscriptSearchHitFiltersToolsWakesAndJsonReceipts() {
+        val toolRow = ServerHistorySearchHit(
+            agentId = "hub",
+            sessionId = "main",
+            role = "tool",
+            content = """{"ok":true,"peers":["intelligence-hub"]}""",
+            createdAt = "2026-12-08T01:00:00Z",
+        )
+        assertNull(toTranscriptSearchHit(toolRow, "intelligence-hub"))
+
+        val toolResultRow = toolRow.copy(role = "tool_result")
+        assertNull(toTranscriptSearchHit(toolResultRow, "intelligence-hub"))
+
+        val systemRow = toolRow.copy(role = "system", content = "intelligence-hub booted")
+        assertNull(toTranscriptSearchHit(systemRow, "intelligence-hub"))
+
+        val leakedReceiptInAssistant = ServerHistorySearchHit(
+            agentId = "hub",
+            sessionId = "main",
+            role = "assistant",
+            content = """{"match_lines":58,"ok":true,"output":"intelligence-hub"}""",
+            createdAt = "2026-12-08T01:00:01Z",
+        )
+        assertNull(toTranscriptSearchHit(leakedReceiptInAssistant, "intelligence-hub"))
+
+        val wakeRow = ServerHistorySearchHit(
+            agentId = "hub",
+            sessionId = "main",
+            role = "user",
+            content = "[系统唤醒] intelligence-hub 待处理消息",
+            createdAt = "2026-12-08T01:00:02Z",
+        )
+        assertNull(toTranscriptSearchHit(wakeRow, "intelligence-hub"))
+
+        val assistantRow = ServerHistorySearchHit(
+            agentId = "hub",
+            sessionId = "chat-c30c0f37",
+            role = "assistant",
+            content = "已通过 **intelligence-hub** 完成构建与端到端回归检查，请查看 [报告](file:///tmp/r.md)。",
+            createdAt = "2026-12-08T01:00:03Z",
+        )
+        val hit = toTranscriptSearchHit(assistantRow, "intelligence-hub")
+        assertNotNull(hit)
+        assertEquals("hub", hit!!.agentId)
+        assertEquals("chat-c30c0f37", hit.sessionId)
+        assertFalse(hit.snippet.contains("**"))
+        assertFalse(hit.snippet.contains("file://"))
+        assertTrue(hit.snippet.contains("intelligence-hub"))
+    }
+
+    @Test
+    fun parseAgentSummaryExtractsSessionGoalTitlesAndNickname() {
+        val body = """
+            {
+              "agent": {
+                "id": "intelligence-hub",
+                "name": "智能中枢",
+                "nickname": "阿莫总控",
+                "role": {"name": "编排总控"},
+                "status": "idle"
+              },
+              "sessions": [
+                {"id": "main", "goal": null, "status": "active"},
+                {"id": "chat-c30c0f37", "goal": "个人微信 · Maxen", "status": "active"},
+                {"id": "chat-11223344", "title": "显式标题", "goal": "备用目标", "status": "active"},
+                {"id": "fork-aabbccdd", "goal": {"text": "对象目标标题"}, "status": "active"},
+                {"id": "review", "status": "active"}
+              ]
+            }
+        """.trimIndent()
+        val parsed = parseAgentSummaryJson(body)
+        assertNotNull(parsed)
+        assertEquals("阿莫总控", parsed!!.nickname)
+        assertEquals("阿莫总控", displayName(parsed))
+        assertEquals("主会话", sessionLabel(parsed.id, "main", parsed.windowTitles))
+        assertEquals("统筹调度脑", sessionLabel(parsed.id, "mind-tactical", parsed.windowTitles))
+        assertEquals("守门自愈脑", sessionLabel(parsed.id, "mind-ops", parsed.windowTitles))
+        assertEquals("战略反思脑", sessionLabel(parsed.id, "mind-strategy", parsed.windowTitles))
+        assertEquals("个人微信 · Maxen", sessionLabel(parsed.id, "chat-c30c0f37", parsed.windowTitles))
+        assertEquals("显式标题", sessionLabel(parsed.id, "chat-11223344", parsed.windowTitles))
+        assertEquals("对象目标标题", sessionLabel(parsed.id, "fork-aabbccdd", parsed.windowTitles))
+        assertEquals("审校会话", sessionLabel(parsed.id, "review", emptyMap()))
+        assertEquals("会话 chat-9", sessionLabel(parsed.id, "chat-chat-999", emptyMap()))
+        assertEquals("分叉 a1b2c3", sessionLabel(parsed.id, "fork-a1b2c3d4", emptyMap()))
+
+        val withoutNickname = parsed.copy(nickname = "  ")
+        assertEquals("智能中枢", displayName(withoutNickname))
     }
 }

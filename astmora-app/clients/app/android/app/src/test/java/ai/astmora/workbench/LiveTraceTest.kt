@@ -188,3 +188,52 @@ class SharedRunFrameTest {
     }
 }
 
+class LiveActivitySummaryTest {
+    @Test
+    fun `classifies search tools and summarizes live steps with redacted preview`() {
+        assertTrue(isSearchToolName("web_search"))
+        assertTrue(isSearchToolName("system_grep"))
+        assertTrue(isSearchToolName("glob"))
+        assertFalse(isSearchToolName("read_file"))
+        assertFalse(isSearchToolName("search_and_replace"))
+
+        val redacted = formatLiveToolPreview(
+            rawName = "read_file",
+            rawArguments = """{"target_file":"D:\\work\\app.rs","api_key":"sk-secret"}""",
+        )
+        assertTrue(redacted.startsWith("read_file "))
+        assertFalse(redacted.contains("sk-secret"))
+        assertTrue(redacted.contains("***"))
+
+        var steps = listOf(TraceStep("think-0", "正在思考", "", "分析中"))
+        steps = startLiveToolTraceSteps(
+            steps = steps,
+            calls = listOf(
+                ChatStreamToolCall(
+                    callId = "c1",
+                    name = "grep",
+                    detail = "搜索 agent_typing",
+                    arguments = """{"pattern":"agent_typing"}""",
+                ),
+                ChatStreamToolCall(
+                    callId = "c2",
+                    name = "read_file",
+                    detail = "读取 groups.rs",
+                    arguments = """{"target_file":"server/src/groups.rs"}""",
+                ),
+            ),
+        )
+
+        val summary = summarizeLiveStepsActivity(steps)
+        assertEquals(1, summary.searchCount)
+        assertEquals(1, summary.toolCount)
+        assertEquals("read_file", summary.latestToolName)
+        assertTrue(summary.latestToolPreview.startsWith("read_file "))
+        assertEquals(
+            "正在进行 1 次搜索 · 使用 1 个工具",
+            formatLiveToolHeadline(summary.searchCount, summary.toolCount, compact = true),
+        )
+    }
+}
+
+

@@ -68,4 +68,13 @@ class LocalRootServerControllerTest {
         assertFalse(malformed.moduleInstalled)
         assertEquals("not valid json", malformed.error)
     }
+
+    @Test
+    fun `friendlyRootError maps unrooted su errors to friendly Chinese hint`() {
+        val expected = "设备未开启 Root 或未在 KernelSU 中授权 Astmora"
+        assertEquals(expected, friendlyRootError("Cannot run program \"su\": error=13, Permission denied"))
+        assertEquals(expected, friendlyRootError("Cannot run program \"su\": error=2, No such file or directory"))
+        assertEquals(expected, friendlyRootError("   "))
+        assertEquals("模块脚本校验失败：端口 8000 被占用", friendlyRootError("模块脚本校验失败：端口 8000 被占用"))
+    }
 }

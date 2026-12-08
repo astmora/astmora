@@ -233,6 +233,7 @@ class WorkbenchMarkdownAndCacheTest {
             AgentSummary(
                 id = "coder",
                 name = "Coder",
+                nickname = "代码主程",
                 role = "Engineer",
                 status = "idle",
                 model = "gpt-5.4",
@@ -459,5 +460,36 @@ class WorkbenchMarkdownAndCacheTest {
         }
         val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
         assertTrue("Expected linear-time markdown parsing (<500ms), took ${elapsedMs}ms", elapsedMs < 500L)
+    }
+
+    @Test
+    fun parseAgentProfileJsonReadsNicknameGoalTitlesAndAvoidsDuplicateHotMemoryCard() {
+        val raw = """
+            {
+              "agent": {
+                "id": "intelligence-hub",
+                "name": "智能中枢",
+                "nickname": "阿莫管家",
+                "role": {"name": "编排官", "description": "统筹全局"},
+                "status": "idle"
+              },
+              "sessions": [
+                {"id": "main", "goal": null, "status": "active"},
+                {"id": "chat-c30c0f37", "goal": "qa-title-check", "status": "active"}
+              ],
+              "hot_memory": "## ★ 核心置顶\n- **偏好**：直接执行",
+              "memory": {"items": []}
+            }
+        """.trimIndent()
+        val profile = parseAgentProfileJson(raw, "intelligence-hub")
+        assertNotNull(profile)
+        assertEquals("阿莫管家", profile!!.title)
+        assertEquals("阿莫管家", profile.nickname)
+        assertEquals("智能中枢", profile.name)
+        assertTrue(profile.facts.any { it.label == "昵称" && it.value == "阿莫管家" })
+        assertTrue(profile.facts.any { it.label == "原名" && it.value == "智能中枢" })
+        assertEquals("qa-title-check", profile.windows.first { it.id == "chat-c30c0f37" }.title)
+        assertTrue("Expected no duplicate synthesized card below MEMORY.md", profile.memories.isEmpty())
+        assertEquals(1, profile.memoryCount)
     }
 }

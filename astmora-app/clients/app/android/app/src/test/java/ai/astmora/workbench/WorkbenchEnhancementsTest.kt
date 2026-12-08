@@ -65,8 +65,7 @@ class WorkbenchEnhancementsTest {
             {
               "sources": [{"id": "official", "name": "Official", "builtin": true, "last_synced_at": "2026-11-29T06:00:00Z"}],
               "plugins": [{"id": "p1", "source_id": "official", "source_name": "Official", "name": "Plugin One", "version": "0.9.1", "category": "dev", "tags": ["git"], "installed": true, "installed_version": "0.9.1"}],
-              "sops": [{"id": "sop1", "source_id": "official", "name": "Release SOP", "main_plugins": ["p1"], "fork_plugins": [], "missing_plugins": [], "installed": false}],
-              "blueprints": [{"id": "bp1", "source_id": "official", "name": "Reviewer", "requires_sops": ["sop1"], "requires_plugins": ["p1"], "installed": false}]
+              "blueprints": [{"id": "bp1", "source_id": "official", "name": "Reviewer", "requires_plugins": ["p1"], "installed": false}]
             }
         """.trimIndent()
         val market = parsePluginMarketJson(marketJson)
@@ -74,10 +73,8 @@ class WorkbenchEnhancementsTest {
         assertEquals("official", market.sources.first().id)
         assertEquals(1, market.plugins.size)
         assertTrue(market.plugins.first().installed)
-        assertEquals(1, market.sops.size)
-        assertEquals(listOf("p1"), market.sops.first().mainPlugins)
         assertEquals(1, market.blueprints.size)
-        assertEquals(listOf("sop1"), market.blueprints.first().requiresSops)
+        assertEquals(listOf("p1"), market.blueprints.first().requiresPlugins)
 
         assertEquals(PluginsCatalogData(), parsePluginsCatalogJson("{}"))
         assertEquals(PluginsCatalogData(), parsePluginsCatalogJson("not-json"))
