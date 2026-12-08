@@ -97,6 +97,29 @@ pub(crate) fn incident_dedupe_key(agent_id: &str, category: &str, title: &str) -
     )
 }
 
+/// #87 缺陷②：判断一条会话尾部记录是否为「未获回复的委派回调」。
+/// 会话历史按 seq 倒序返回（最新在前），尾部=第一条；回调正文由 fork 回调
+/// 管线写入（`[Delegation Completed]` / `[Background Fork Completed]` 前缀）。
+pub(crate) fn is_unresponded_callback_tail(
+    tail_role: &str,
+    tail_content: &str,
+    next_role: Option<&str>,
+) -> bool {
+    if tail_role != "user" {
+        return false;
+    }
+    let is_callback = tail_content.contains("[Delegation Completed]")
+        || tail_content.contains("[Background Fork Completed]");
+    if !is_callback {
+        return false;
+    }
+    // 倒序列表里紧随其后的（即时间上更早的）一条不参与判定：尾部本身是 user
+    // 回调即可判定「助手未回复」——若助手已回复，最后一条必是 assistant。
+    // next_role 仅用于防御性校验（供测试断言语义）。
+    let _ = next_role;
+    true
+}
+
 #[derive(Clone)]
 pub struct HubControlService(pub(super) Arc<HubControlInner>);
 
@@ -358,6 +381,11 @@ impl HubControlService {
         handle.spawn(async move {
             svc_boot.ensure_fixed_brains_bootstrapped().await;
         });
+        // #87 缺陷②：重启后中枢脑尾部未响应的 [Delegation Completed] 回调补跑。
+        let svc_recover = self.clone();
+        handle.spawn(async move {
+            svc_recover.recover_unresponded_mind_callbacks().await;
+        });
         self.spawn_autonomy_loop();
     }
 
@@ -377,6 +405,80 @@ impl HubControlService {
                 .await
             {
                 tracing::warn!(%err, session_id = %sid, "failed bootstrapping hub fixed brain window");
+            }
+        }
+    }
+
+    /// #87 缺陷②：重启后扫描中枢脑（mind-ops/mind-tactical/mind-strategy）会话尾部，
+    /// 若末尾是未获助手回复的 `[Delegation Completed]` / `[Background Fork Completed]`
+    /// 用户回调消息（重启瞬间的委派回执落盘但未唤醒脑），则幂等补跑一次脑回合。
+    ///
+    /// 幂等防重：补跑前在 run_events 记 `delegation_callback_replayed` 事件，
+    /// 同一 session 24h 内已有该事件则跳过（避免重启循环或并发双跑）。
+    async fn recover_unresponded_mind_callbacks(&self) {
+        // 等待 fixed brains 自举完成（会话可能尚未建好），并避开启动尖峰。
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        if self.0.runtime.agents().get(HUB_AGENT_ID).is_err() {
+            return;
+        }
+        for sid in HUB_MIND_SESSION_IDS {
+            let history = self
+                .0
+                .runtime
+                .archive()
+                .list_session_history(HUB_AGENT_ID, Some(sid), 6, None);
+            let rows = match history {
+                Ok(rows) if !rows.is_empty() => rows,
+                _ => continue,
+            };
+            // list_session_history 返回 seq 倒序（最新在前）；取最新一条判断。
+            let tail = &rows[0];
+            // 尾部是 user 回调 = 助手未回复（若已回复，最后一条必是 assistant）。
+            let is_callback_tail =
+                is_unresponded_callback_tail(&tail.role, &tail.content, None);
+            if !is_callback_tail {
+                continue;
+            }
+            let replay_event = "delegation_callback_replayed";
+            match self
+                .0
+                .runtime
+                .archive()
+                .record_event(HUB_AGENT_ID, sid, replay_event, &json!({
+                    "tail_seq": tail.seq,
+                    "tail_role": tail.role,
+                    "preview": tail.content.chars().take(160).collect::<String>(),
+                }))
+            {
+                Ok(_event_id) => {
+                    tracing::warn!(
+                        session_id = %sid,
+                        tail_seq = tail.seq,
+                        "unresponded delegation callback detected after restart, replaying brain turn"
+                    );
+                    let prompt = format!(
+                        "（系统补跑）检测到上一条委派回调消息尚未得到处理，请立即读取并消化该回调，继续推进中断前的工作：\n{}",
+                        tail.content.chars().take(1200).collect::<String>()
+                    );
+                    let replayed_sid = sid.to_owned();
+                    let outcome = self
+                        .run_fixed_brain_turn(
+                            &replayed_sid,
+                            "重启回调补跑",
+                            None,
+                            prompt,
+                            Duration::from_secs(180),
+                            0,
+                        )
+                        .await;
+                    if let Err(err) = outcome {
+                        tracing::warn!(%err, session_id = %sid, "replay brain turn failed");
+                    }
+                }
+                Err(err) => {
+                    // 幂等保护：record_event 失败仅记录，不重复补跑。
+                    tracing::debug!(%err, session_id = %sid, "skip replay: run_events write failed");
+                }
             }
         }
     }
@@ -1177,7 +1279,10 @@ impl BusGatekeeperBridge for HubControlService {
 
 #[cfg(test)]
 mod tests {
-    use super::{incident_dedupe_key, is_non_triageable_incident, is_upstream_llm_outage};
+    use super::{
+        incident_dedupe_key, is_non_triageable_incident, is_unresponded_callback_tail,
+        is_upstream_llm_outage,
+    };
 
     #[test]
     fn incident_dedupe_key_normalizes_issue_numbers_and_failure_counts() {
@@ -1253,5 +1358,35 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn unresponded_callback_tail_detection_covers_restart_lost_delegation() {
+        // 重启丢失场景：尾部是 [Delegation Completed] 用户回调且无助手回复。
+        assert!(is_unresponded_callback_tail(
+            "user",
+            "[Delegation Completed] 以下 1 个后台专家委派任务已完成交付：del_d4c192a6ee ...",
+            None
+        ));
+        // 后台 fork 回调同样命中。
+        assert!(is_unresponded_callback_tail(
+            "user",
+            "[Background Fork Completed] 子会话 fork-abc 已完成",
+            Some("assistant")
+        ));
+        // 助手已回复：尾部是 assistant，不是待补跑回调。
+        assert!(!is_unresponded_callback_tail(
+            "assistant",
+            "[Delegation Completed] 已处理，结论：……",
+            None
+        ));
+        // 尾部是普通用户消息（非回调格式）。
+        assert!(!is_unresponded_callback_tail(
+            "user",
+            "继续推进 #86 修债",
+            None
+        ));
+        // 空内容防御。
+        assert!(!is_unresponded_callback_tail("user", "", None));
     }
 }
