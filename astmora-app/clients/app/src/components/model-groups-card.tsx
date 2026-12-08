@@ -163,7 +163,11 @@ export function ModelGroupsCard() {
         .filter(Boolean),
       capability_tags: draft.capability_tags,
       fallback_policy: draft.fallback_policy,
-      fallback_group: draft.fallback_group.trim(),
+      // Task #88: only submit fallback_group under the fallback_group policy;
+      // any stale value under other policies is trimmed to empty so it can
+      // never land in the DB as a dormant cycle / dangling reference.
+      fallback_group:
+        draft.fallback_policy === 'fallback_group' ? draft.fallback_group.trim() : '',
       enabled: draft.enabled,
     })
   }

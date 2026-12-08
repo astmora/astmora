@@ -627,7 +627,7 @@ const ALLOWED_FALLBACK_POLICIES: [&str; 3] =
 async fn validate_model_group(
     store: &crate::llm::LlmStore,
     client: &crate::llm::ApiLlmClient,
-    group: &ModelGroupConfig,
+    group: &mut ModelGroupConfig,
     editing_id: &str,
 ) -> Result<(), ApiError> {
     // Known model universe: DB-configured models + env-default/discovered IDs.
@@ -656,6 +656,13 @@ async fn validate_model_group(
         return Err(bad_request(format!(
             "fallback_policy '{policy}' 不合法，允许值：same_group_only / allow_cross_group / fallback_group"
         )));
+    }
+    // Task #88: fallback_group is only meaningful under the FallbackGroup
+    // policy. Stale values from other policies would bypass every check below
+    // and land in the DB as dormant cycles / dangling references, so trim them
+    // to empty here instead of rejecting the save (self-heal, not a dead end).
+    if group.fallback_policy != crate::llm::FallbackPolicy::FallbackGroup {
+        group.fallback_group = String::new();
     }
     if group.fallback_policy == crate::llm::FallbackPolicy::FallbackGroup {
         let target = group.fallback_group.trim();
@@ -765,7 +772,8 @@ pub async fn upsert_model_group(
             "LLM persistent store is not configured",
         )
     })?;
-    validate_model_group(store, state.llm.api(), &group, &group.id).await?;
+    let editing_id = group.id.clone();
+    validate_model_group(store, state.llm.api(), &mut group, &editing_id).await?;
     store.upsert_model_group(&group)?;
     Ok(Json(json!({ "group": group })))
 }
@@ -785,9 +793,10 @@ pub async fn delete_model_group(
         .list_model_groups()?
         .into_iter()
         .filter(|g| {
-            g.fallback_policy == crate::llm::FallbackPolicy::FallbackGroup
-                && g.fallback_group.trim() == id.trim()
-                && g.id != id.trim()
+            // Task #88: reference protection must not depend on the policy —
+            // a stale (non-FallbackGroup) fallback_group is still a persisted
+            // reference and must block deletion the same way.
+            g.fallback_group.trim() == id.trim() && g.id != id.trim()
         })
         .map(|g| g.id)
         .collect();
@@ -1116,6 +1125,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::llm::FallbackPolicy;
 
     trait ResultExt<T> {
         fn unwrap_ok(self) -> T;
@@ -1696,6 +1706,222 @@ mod tests {
             .unwrap_ok();
         assert_eq!(resp.0["model"]["id"], json!("m1"));
         assert_eq!(resp.0["model"]["provider_id"], json!("p1"));
+    }
+
+    /// Seed a provider + model so group members resolve in the known-model
+    /// universe (validate_model_group checks DB models + discovered routes).
+    async fn seed_member_model(state: &AppState) {
+        upsert_provider(
+            State(state.clone()),
+            Json(provider(
+                "p1",
+                "http://127.0.0.1:11434/v1",
+                "sk-1",
+                json!({}),
+            )),
+        )
+        .await
+        .unwrap_ok();
+        let model = ModelConfig {
+            id: "local-test-model".to_owned(),
+            provider_id: "p1".to_owned(),
+            upstream_model: "gpt-x".to_owned(),
+            protocol: Protocol::OpenAiChat,
+            endpoint_path: None,
+            context_tokens: 8192,
+            enabled: true,
+        };
+        let _ = upsert_model(State(state.clone()), Json(model)).await.unwrap_ok();
+    }
+
+    fn group(
+        id: &str,
+        policy: FallbackPolicy,
+        fallback_group: &str,
+    ) -> ModelGroupConfig {
+        ModelGroupConfig {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            description: String::new(),
+            members: vec!["local-test-model".to_owned()],
+            capability_tags: vec![],
+            fallback_policy: policy,
+            fallback_group: fallback_group.to_owned(),
+            enabled: true,
+        }
+    }
+
+    /// Task #88 regression: a stale `fallback_group` under a non-FallbackGroup
+    /// policy must be sanitized (emptied) on save — probes A/B/C from the card
+    /// (dangling / two-node cycle / self-reference) can no longer land in the DB.
+    #[tokio::test]
+    async fn upsert_model_group_sanitizes_stale_fallback_group_for_non_fallback_policy() {
+        let dir = tempdir().unwrap();
+        let state = test_state(&dir);
+        seed_member_model(&state).await;
+
+        // Probe A: dangling target under default policy (card case: no
+        // fallback_policy + fallback_group=nonexistent group) -> 200, and the
+        // persisted row must carry an empty fallback_group.
+        let resp = upsert_model_group(
+            State(state.clone()),
+            Json(group("e2e-pxo-a", FallbackPolicy::SameGroupOnly, "coding-strong")),
+        )
+        .await
+        .unwrap_ok();
+        assert_eq!(resp.0["group"]["fallback_group"], json!(""));
+        let saved = state
+            .llm
+            .api()
+            .store()
+            .unwrap()
+            .list_model_groups()
+            .unwrap()
+            .into_iter()
+            .find(|g| g.id == "e2e-pxo-a")
+            .unwrap();
+        assert_eq!(saved.fallback_group, "");
+        assert_eq!(saved.fallback_policy, FallbackPolicy::SameGroupOnly);
+
+        // Probe C: self-reference under default policy must also be sanitized.
+        upsert_model_group(
+            State(state.clone()),
+            Json(group("e2e-pxo-c", FallbackPolicy::SameGroupOnly, "e2e-pxo-c")),
+        )
+        .await
+        .unwrap_ok();
+        let saved_c = state
+            .llm
+            .api()
+            .store()
+            .unwrap()
+            .list_model_groups()
+            .unwrap()
+            .into_iter()
+            .find(|g| g.id == "e2e-pxo-c")
+            .unwrap();
+        assert_eq!(saved_c.fallback_group, "");
+
+        // Control 1: the correct posture (policy=FallbackGroup) with an empty
+        // target must stay rejected.
+        upsert_model_group(
+            State(state.clone()),
+            Json(group("coding-strong", FallbackPolicy::FallbackGroup, "")),
+        )
+        .await
+        .err()
+        .expect("FallbackGroup policy with empty target must stay rejected");
+
+        // Control 2: dangling target under the FallbackGroup policy must stay
+        // rejected (the pre-#88 validation keeps working).
+        let err = upsert_model_group(
+            State(state.clone()),
+            Json(group("e2e-pxo-b", FallbackPolicy::FallbackGroup, "nonexistent-group")),
+        )
+        .await
+        .err()
+        .expect("dangling fallback target must stay rejected under FallbackGroup policy");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+        // Control 3: a real two-node cycle must stay rejected. First create a
+        // valid chain e2e-pxo-a -> coding-strong, then point coding-strong
+        // back at e2e-pxo-a.
+        upsert_model_group(
+            State(state.clone()),
+            Json(group("coding-strong", FallbackPolicy::FallbackGroup, "e2e-pxo-a")),
+        )
+        .await
+        .unwrap_ok();
+        let err = upsert_model_group(
+            State(state.clone()),
+            Json(group("e2e-pxo-a", FallbackPolicy::FallbackGroup, "coding-strong")),
+        )
+        .await
+        .err()
+        .expect("real cycle must stay rejected");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    }
+
+    /// Task #88 regression: cycles must stay impossible even when smuggled in
+    /// via a stale (lazy) fallback_group field.
+    #[tokio::test]
+    async fn upsert_model_group_rejects_cycle_smuggled_via_stale_fallback_group() {
+        let dir = tempdir().unwrap();
+        let state = test_state(&dir);
+        seed_member_model(&state).await;
+
+        // Probe B (card case): try to smuggle a two-node cycle by pointing a
+        // default-policy group at a live group with a stale fallback field —
+        // the stale field must be sanitized, so the persisted row cannot
+        // participate in any cycle.
+        upsert_model_group(
+            State(state.clone()),
+            Json(group("e2e-pxo-b", FallbackPolicy::SameGroupOnly, "e2e-pxo-a")),
+        )
+        .await
+        .unwrap_ok();
+        // coding-strong -> e2e-pxo-b is a valid one-hop chain.
+        upsert_model_group(
+            State(state.clone()),
+            Json(group("coding-strong", FallbackPolicy::FallbackGroup, "e2e-pxo-b")),
+        )
+        .await
+        .unwrap_ok();
+        let groups = state.llm.api().store().unwrap().list_model_groups().unwrap();
+        let b = groups.iter().find(|g| g.id == "e2e-pxo-b").unwrap();
+        assert_eq!(b.fallback_group, "");
+
+        // Flipping e2e-pxo-b to the FallbackGroup policy while pointing back
+        // at coding-strong would close the ring (B -> strong -> B) and must
+        // stay rejected.
+        let err = upsert_model_group(
+            State(state.clone()),
+            Json(group("e2e-pxo-b", FallbackPolicy::FallbackGroup, "coding-strong")),
+        )
+        .await
+        .err()
+        .expect("real cycle must stay rejected");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    }
+
+    /// Task #88 regression: delete reference protection must fire regardless
+    /// of the referencing group's policy (stale references block deletion too).
+    #[tokio::test]
+    async fn delete_model_group_blocks_stale_references_across_policies() {
+        let dir = tempdir().unwrap();
+        let state = test_state(&dir);
+        seed_member_model(&state).await;
+
+        // Create the "victim" group first (deletion needs an existing row).
+        upsert_model_group(
+            State(state.clone()),
+            Json(group("victim", FallbackPolicy::SameGroupOnly, "")),
+        )
+        .await
+        .unwrap_ok();
+        // Simulate a legacy row (pre-#88 DB) whose stale fallback_group points
+        // at "victim" — written via the store directly, bypassing the API
+        // sanitizer, exactly like data persisted before this fix.
+        let store = state.llm.api().store().unwrap();
+        let legacy = group("legacy-holder", FallbackPolicy::SameGroupOnly, "victim");
+        store.upsert_model_group(&legacy).unwrap();
+
+        let err = delete_model_group(State(state.clone()), Path("victim".to_owned()))
+            .await
+            .err()
+            .expect("legacy stale reference must block deletion");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+        // Once the stale reference is cleared (holder updated through the API
+        // sanitizes it; legacy-holder cleaned manually), deletion succeeds.
+        let mut cleaned = group("legacy-holder", FallbackPolicy::SameGroupOnly, "");
+        store.upsert_model_group(&cleaned).unwrap();
+        cleaned.fallback_group = String::new();
+        let _ = delete_model_group(State(state.clone()), Path("victim".to_owned()))
+            .await
+            .unwrap_ok();
+        let remaining = store.list_model_groups().unwrap();
+        assert!(remaining.iter().all(|g| g.id != "victim"));
     }
 
     #[test]
