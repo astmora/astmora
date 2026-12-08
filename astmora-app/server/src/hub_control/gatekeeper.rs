@@ -120,6 +120,41 @@ pub(crate) fn is_unresponded_callback_tail(
     true
 }
 
+/// #87 缺陷①：run_events `hub_delegated` 在途委派账本条目（重启排空 fail-safe 的扫描对象）。
+#[derive(Clone, Debug)]
+pub(crate) struct DelegationLedgerEntry {
+    pub task_id: String,
+    pub target_agent_id: String,
+    /// 委派发起时所在的中枢脑会话（`hub_delegated` 事件的 session_id）。
+    pub callback_session_id: String,
+    pub task_text: String,
+    pub created_at: String,
+}
+
+/// #87 缺陷① fail-safe 状态词：在途 delegation / brain turn 因重启被取消时的可恢复标记，
+/// 复用 Triad run 的 `aborted_on_restart` 语义先例（triad/mod.rs recover_on_startup 同词）。
+pub(crate) const DELEGATION_ABORTED_ON_RESTART: &str = "delegation_aborted_on_restart";
+
+/// 纯函数核心（#87 缺陷①）：判定哪些在途委派因重启丢失，须标记 `aborted_on_restart`
+/// 并交由重启后恢复器 `recover_aborted_delegations_on_restart` 自动续派，而非静默丢失：
+/// - `delivered_task_ids`：已回投完成回调（`fork_callback_delivered` 的 fork_session_ids /
+///   `collab_reply` 的 task_id）的委派 → 已闭环，不判丢失；
+/// - `already_marked_task_ids`：已落 `delegation_aborted_on_restart` 标记的委派 →
+   /// 幂等防重（重启循环 / 并发双跑不会触发第二次续派）。
+pub(crate) fn classify_lost_delegations(
+    delegated: &[DelegationLedgerEntry],
+    delivered_task_ids: &HashSet<String>,
+    already_marked_task_ids: &HashSet<String>,
+) -> Vec<DelegationLedgerEntry> {
+    delegated
+        .iter()
+        .filter(|e| !e.task_id.trim().is_empty())
+        .filter(|e| !delivered_task_ids.contains(&e.task_id))
+        .filter(|e| !already_marked_task_ids.contains(&e.task_id))
+        .cloned()
+        .collect()
+}
+
 #[derive(Clone)]
 pub struct HubControlService(pub(super) Arc<HubControlInner>);
 
@@ -386,6 +421,13 @@ impl HubControlService {
         handle.spawn(async move {
             svc_recover.recover_unresponded_mind_callbacks().await;
         });
+        // #87 缺陷①：重启排空 fail-safe——重启丢失的在途委派标记 aborted_on_restart 并自动续派。
+        let svc_drain_recover = self.clone();
+        handle.spawn(async move {
+            svc_drain_recover
+                .recover_aborted_delegations_on_restart()
+                .await;
+        });
         self.spawn_autonomy_loop();
     }
 
@@ -480,6 +522,174 @@ impl HubControlService {
                     tracing::debug!(%err, session_id = %sid, "skip replay: run_events write failed");
                 }
             }
+        }
+    }
+
+    /// #87 缺陷①：重启排空 fail-safe。Dev 换版/重启会硬杀在途 delegation / brain turn
+    /// （graceful shutdown 仅 `stop_all` 广播 cancel，不落任何可恢复标记，被取消的在途
+    /// 委派就此静默丢失）。本恢复器与缺陷②恢复器同一挂载点（spawn_background_hooks）：
+    /// 启动 15s 后扫描 run_events —— `hub_delegated` 记录在途委派，
+    /// `fork_callback_delivered` / `collab_reply` 记录完成回调；两者不闭环即在途委派被
+    /// 重启吞掉 → 先幂等落 `delegation_aborted_on_restart` 标记（明确可恢复，绝不静默），
+    /// 再唤醒守门自愈脑（mind-ops）一次性续派/重派。排空超时由 deploy-dev 的
+    /// idle_wait_secs 上限兜底；超时强制重启后由本恢复器兜住被取消的在途任务。
+    async fn recover_aborted_delegations_on_restart(&self) {
+        // 晚于缺陷②回调补跑（5s）执行，避开启动尖峰与 fixed brains 自举。
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        if self.0.runtime.agents().get(HUB_AGENT_ID).is_err() {
+            return;
+        }
+        let cutoff = (Utc::now() - chrono::Duration::hours(24)).to_rfc3339();
+        let (delegated, delivered, marked) = {
+            let db = self.0.decisions.shared_db();
+            let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+            let mut delegated: Vec<DelegationLedgerEntry> = Vec::new();
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT session_id, payload_json, created_at FROM run_events
+                 WHERE kind = 'hub_delegated' AND created_at >= ?1
+                 ORDER BY id DESC LIMIT 50",
+            ) {
+                if let Ok(rows) = stmt.query_map(rusqlite::params![cutoff], |row| {
+                    Ok((
+                        row.get::<_, String>(0).unwrap_or_default(),
+                        row.get::<_, String>(1).unwrap_or_default(),
+                        row.get::<_, String>(2).unwrap_or_default(),
+                    ))
+                }) {
+                    for (session_id, payload, created_at) in rows.flatten() {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&payload) {
+                            delegated.push(DelegationLedgerEntry {
+                                task_id: v["task_id"].as_str().unwrap_or_default().to_owned(),
+                                target_agent_id: v["target_agent_id"]
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                                callback_session_id: session_id,
+                                task_text: v["task"].as_str().unwrap_or_default().to_owned(),
+                                created_at,
+                            });
+                        }
+                    }
+                }
+            }
+            let mut delivered: HashSet<String> = HashSet::new();
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT kind, payload_json FROM run_events
+                 WHERE kind IN ('fork_callback_delivered', 'collab_reply') AND created_at >= ?1",
+            ) {
+                if let Ok(rows) = stmt.query_map(rusqlite::params![cutoff], |row| {
+                    Ok((
+                        row.get::<_, String>(0).unwrap_or_default(),
+                        row.get::<_, String>(1).unwrap_or_default(),
+                    ))
+                }) {
+                    for (kind, payload) in rows.flatten() {
+                        let Ok(v) = serde_json::from_str::<serde_json::Value>(&payload) else {
+                            continue;
+                        };
+                        if kind == "collab_reply" {
+                            if let Some(tid) = v["task_id"].as_str() {
+                                delivered.insert(tid.to_owned());
+                            }
+                        } else if let Some(ids) = v["fork_session_ids"].as_array() {
+                            for id in ids {
+                                if let Some(tid) = id.as_str() {
+                                    delivered.insert(tid.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let mut marked: HashSet<String> = HashSet::new();
+            if let Ok(mut stmt) = conn
+                .prepare("SELECT payload_json FROM run_events WHERE kind = 'delegation_aborted_on_restart'")
+            {
+                if let Ok(rows) =
+                    stmt.query_map([], |row| Ok(row.get::<_, String>(0).unwrap_or_default()))
+                {
+                    for payload in rows.flatten() {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&payload) {
+                            if let Some(tid) = v["task_id"].as_str() {
+                                marked.insert(tid.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            (delegated, delivered, marked)
+        };
+
+        let lost = classify_lost_delegations(&delegated, &delivered, &marked);
+        if lost.is_empty() {
+            // 无在途任务被重启吞掉 → 正常重启，零副作用（无标记、无唤醒）。
+            tracing::info!(
+                "restart drain fail-safe: no in-flight delegations lost to restart"
+            );
+            return;
+        }
+        tracing::warn!(
+            count = lost.len(),
+            "in-flight delegations lost to restart; marking aborted_on_restart and re-dispatching"
+        );
+        let mut briefing = String::from(
+            "（系统续派 · 重启排空 fail-safe）以下在途委派被服务重启中断，已标记 aborted_on_restart，请立即重新派发或亲自接管并推进：\n",
+        );
+        let mut redispatch_count = 0usize;
+        for entry in &lost {
+            // 幂等留痕：先落 delegation_aborted_on_restart 标记，写失败则跳过（宁漏不重）。
+            match self
+                .0
+                .runtime
+                .archive()
+                .record_event(
+                    HUB_AGENT_ID,
+                    &entry.callback_session_id,
+                    DELEGATION_ABORTED_ON_RESTART,
+                    &json!({
+                        "task_id": entry.task_id,
+                        "target_agent_id": entry.target_agent_id,
+                        "callback_session_id": entry.callback_session_id,
+                        "reason": "interrupted by server restart",
+                        "delegated_at": entry.created_at,
+                    }),
+                )
+            {
+                Ok(_event_id) => {
+                    redispatch_count += 1;
+                    briefing.push_str(&format!(
+                        "- `{}` → `{}`（源自 {} · 委派于 {}）：{}\n",
+                        entry.task_id,
+                        entry.target_agent_id,
+                        entry.callback_session_id,
+                        entry.created_at,
+                        entry.task_text.chars().take(400).collect::<String>()
+                    ));
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        %err,
+                        task_id = %entry.task_id,
+                        "skip re-dispatch: aborted_on_restart marker write failed"
+                    );
+                }
+            }
+        }
+        if redispatch_count == 0 {
+            return;
+        }
+        let outcome = self
+            .run_fixed_brain_turn(
+                MIND_OPS_SESSION_ID,
+                "重启丢失委派续派",
+                None,
+                briefing,
+                Duration::from_secs(180),
+                0,
+            )
+            .await;
+        if let Err(err) = outcome {
+            tracing::warn!(%err, "re-dispatch brain turn failed");
         }
     }
 
@@ -1388,5 +1598,53 @@ mod tests {
         ));
         // 空内容防御。
         assert!(!is_unresponded_callback_tail("user", "", None));
+    }
+
+    #[test]
+    fn inflight_delegation_hit_restart_is_marked_aborted_and_recoverable() {
+        use std::collections::HashSet;
+        use super::{classify_lost_delegations, DelegationLedgerEntry};
+        let ledger = |task_id: &str, target: &str, sid: &str| DelegationLedgerEntry {
+            task_id: task_id.to_owned(),
+            target_agent_id: target.to_owned(),
+            callback_session_id: sid.to_owned(),
+            task_text: "【Astmora #87 缺陷①】重启排空 fail-safe".to_owned(),
+            created_at: "2026-12-08T22:01:42Z".to_owned(),
+        };
+        // 在途任务遇重启：委派 del_d4c192a6ee（22:01 换版强杀事故现场）无任何完成回调
+        // → 判丢失，恢复器标记 aborted_on_restart 并可识别续派；已闭环 del_ok 不误伤。
+        let delegated = vec![
+            ledger("del_d4c192a6ee", "product-experience-officer", "mind-tactical"),
+            ledger("del_ok", "proj-astmora", "mind-ops"),
+        ];
+        let delivered: HashSet<String> = ["del_ok".to_owned()].into_iter().collect();
+        let lost = classify_lost_delegations(&delegated, &delivered, &HashSet::new());
+        assert_eq!(lost.len(), 1);
+        assert_eq!(lost[0].task_id, "del_d4c192a6ee");
+        assert_eq!(lost[0].callback_session_id, "mind-tactical");
+        // 幂等防重：已标记 aborted_on_restart 的委派不再重复续派（重启循环防护）。
+        let marked: HashSet<String> = ["del_d4c192a6ee".to_owned()].into_iter().collect();
+        assert!(classify_lost_delegations(&delegated, &delivered, &marked).is_empty());
+        // 空 task_id 防御（payload 解析残缺不进恢复队列）。
+        let bad = vec![ledger("", "proj-astmora", "mind-ops")];
+        assert!(classify_lost_delegations(&bad, &HashSet::new(), &HashSet::new()).is_empty());
+    }
+
+    #[test]
+    fn no_inflight_delegations_restart_is_side_effect_free() {
+        use std::collections::HashSet;
+        use super::{classify_lost_delegations, DelegationLedgerEntry};
+        // 无在途任务 → 正常重启零副作用（恢复器零标记、零唤醒）。
+        assert!(classify_lost_delegations(&[], &HashSet::new(), &HashSet::new()).is_empty());
+        // 全部已回调闭环 → 同样零副作用。
+        let delegated = vec![DelegationLedgerEntry {
+            task_id: "del_x".to_owned(),
+            target_agent_id: "proj-astmora".to_owned(),
+            callback_session_id: "mind-ops".to_owned(),
+            task_text: "t".to_owned(),
+            created_at: "t".to_owned(),
+        }];
+        let delivered: HashSet<String> = ["del_x".to_owned()].into_iter().collect();
+        assert!(classify_lost_delegations(&delegated, &delivered, &HashSet::new()).is_empty());
     }
 }
