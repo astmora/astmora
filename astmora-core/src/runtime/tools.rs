@@ -68,20 +68,11 @@ pub fn classify_tool_safety(name: &str, arguments: &Value) -> ToolSafetyClass {
         .to_ascii_lowercase();
 
     match name {
-        "read"
-        | "glob"
-        | "grep"
-        | "web_search"
-        | "web_fetch"
-        | "memory_recall"
-        | "memory_deep_recall"
-        | "kb_search"
-        | "kb_read_section"
-        | "kb_deep_research"
-        | "session_status"
-        | "hub_session_list"
-        | "hub_task_list"
-        | "hub_task_get" => ToolSafetyClass::ReadOnlySpeculative,
+        "read" | "glob" | "grep" | "web_search" | "web_fetch" | "memory_recall"
+        | "memory_deep_recall" | "kb_tree" | "kb_search" | "kb_read_section" | "kb_deep_research"
+        | "session_status" | "hub_session_list" | "hub_task_list" | "hub_task_get" => {
+            ToolSafetyClass::ReadOnlySpeculative
+        }
         "schedule" if action == "list" => ToolSafetyClass::ReadOnlySpeculative,
         "window_attention" if matches!(action.as_str(), "" | "get" | "status") => {
             ToolSafetyClass::ReadOnlySpeculative
@@ -89,20 +80,7 @@ pub fn classify_tool_safety(name: &str, arguments: &Value) -> ToolSafetyClass {
         "dag_board" if matches!(action.as_str(), "" | "list" | "snapshot") => {
             ToolSafetyClass::ReadOnlySpeculative
         }
-        "capability_registry" if matches!(action.as_str(), "list" | "inspect") => {
-            ToolSafetyClass::ReadOnlySpeculative
-        }
-        "capability_pkg"
-            if matches!(
-                action.as_str(),
-                "tap_list"
-                    | "search"
-                    | "inspect"
-                    | "doctor"
-                    | "telemetry_candidates"
-                    | "audit_log"
-            ) =>
-        {
+        "capability_registry" if matches!(action.as_str(), "list" | "inspect" | "search") => {
             ToolSafetyClass::ReadOnlySpeculative
         }
         "agent_foundry" if matches!(action.as_str(), "list" | "inspect") => {
@@ -233,6 +211,81 @@ pub fn resolve_path(raw: &str, base_cwd: &Path) -> PathBuf {
     } else {
         base_cwd.join(p)
     }
+}
+
+/// 平台级路径歧义告警（任务 #4 / task_7edfbfa94e43）。
+///
+/// 工作机历史上存在两棵同名项目树：`<workspace_root>/projects/<name>`（平台注册真源）与
+/// `<home>/ai-workbench/projects/<name>`（陈旧镜像）。相对路径一旦解析到镜像，read/grep/glob
+/// 会**静默**返回「文件不存在 / 0 命中 / 无 WIP」的假阴性（已造成两次取证误判）。
+///
+/// 本守卫不改变路径语义（不拒绝、不改写），只在以下两种情形追加显式告警：
+/// 1. 解析结果落在 `<home>/ai-workbench/projects/` 前缀下（历史镜像区）；
+/// 2. 解析结果不是绝对路径（cwd 漂移）。
+///
+/// 返回 `None` 表示无需告警。
+pub fn workspace_path_ambiguity_warning(
+    resolved: &Path,
+    workspace_root: &Path,
+    home_dir: &Path,
+) -> Option<String> {
+    if !resolved.is_absolute() {
+        return Some(format!(
+            "⚠️ 路径未解析为绝对路径：{}（cwd 可能漂移；跨项目取证请使用绝对路径）",
+            resolved.display()
+        ));
+    }
+
+    let ws_root = workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    let resolved_canon = resolved
+        .canonicalize()
+        .unwrap_or_else(|_| resolved.to_path_buf());
+    if resolved_canon.starts_with(&ws_root) {
+        return None;
+    }
+
+    // 历史镜像区：`<home>/ai-workbench/projects/...`（与 workspace_root 的 `projects/` 同名分叉）
+    let mirror_root = home_dir.join("ai-workbench").join("projects");
+    if resolved_canon.starts_with(&mirror_root) {
+        let rel = resolved_canon
+            .strip_prefix(&mirror_root)
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let project_name = rel.split('/').next().unwrap_or_default().to_owned();
+        let truth_source = ws_root.join("projects").join(project_name);
+        return Some(format!(
+            "⚠️ 命中历史镜像目录：{}。该目录不是平台注册的项目真源（陈旧、无在途改动），\
+             read/grep/glob 的「文件不存在 / 0 命中」结论可能为假阴性。项目真源应使用：{}。\
+             跨项目取证请改用绝对路径并配合 git status/git show 交叉核对。",
+            resolved_canon.display(),
+            truth_source.display()
+        ));
+    }
+
+    None
+}
+
+/// read/grep/glob 通用告警注入：把 [workspace_path_ambiguity_warning] 的结果合并进 ok payload。
+/// 失败分支（ok:false）直接透传，不吞错误。
+pub fn attach_path_ambiguity_warning_public(
+    mut out: ToolExecutionOutput,
+    resolved: &Path,
+    workspace_root: &Path,
+    home_dir: &Path,
+) -> ToolExecutionOutput {
+    if !out.ok {
+        return out;
+    }
+    if let Some(warn) = workspace_path_ambiguity_warning(resolved, workspace_root, home_dir) {
+        out.content = {
+            let mut v: Value = serde_json::from_str(&out.content).unwrap_or(json!({}));
+            v["warning"] = json!(warn);
+            v.to_string()
+        };
+    }
+    out
 }
 
 fn read_file_tail_lines(
@@ -407,6 +460,11 @@ pub fn execute_read(args: &Value, base_cwd: &Path) -> ToolExecutionOutput {
         return execute_read_procfs_nul_text(args, file, &canonical, sep);
     }
 
+    let raw_mode = args.get("raw").and_then(Value::as_bool).unwrap_or(false);
+    if raw_mode {
+        return execute_read_raw(args, file, file_bytes, &canonical);
+    }
+
     if let Some(tail_count) = args
         .get("tail_lines")
         .and_then(Value::as_u64)
@@ -432,8 +490,11 @@ pub fn execute_read(args: &Value, base_cwd: &Path) -> ToolExecutionOutput {
                 .filter(|&n| n > 0)
                 .map(|limit| start.saturating_add(limit as usize).saturating_sub(1))
         });
-    let has_explicit_range =
-        requested_end.is_some() || args.get("start_line").or_else(|| args.get("offset")).is_some();
+    let has_explicit_range = requested_end.is_some()
+        || args
+            .get("start_line")
+            .or_else(|| args.get("offset"))
+            .is_some();
     let line_cap = if has_explicit_range {
         MAX_READ_LINES
     } else {
@@ -560,6 +621,88 @@ pub fn execute_read(args: &Value, base_cwd: &Path) -> ToolExecutionOutput {
     }
 }
 
+fn execute_read_raw(
+    args: &Value,
+    file: File,
+    file_bytes: u64,
+    canonical: &str,
+) -> ToolExecutionOutput {
+    const MAX_RAW_READ_BYTES: usize = 2 * 1024 * 1024;
+    let start = args
+        .get("start_line")
+        .or_else(|| args.get("offset"))
+        .and_then(Value::as_u64)
+        .map(|n| n.max(1) as usize)
+        .unwrap_or(1);
+    let requested_end = args
+        .get("end_line")
+        .and_then(Value::as_u64)
+        .map(|n| n.max(start as u64) as usize)
+        .or_else(|| {
+            args.get("limit")
+                .and_then(Value::as_u64)
+                .filter(|&n| n > 0)
+                .map(|limit| start.saturating_add(limit as usize).saturating_sub(1))
+        });
+
+    let mut reader = BufReader::new(file);
+    let mut raw_line = Vec::new();
+    let mut line_no = 0usize;
+    let mut out = String::new();
+    let mut truncated = false;
+
+    loop {
+        raw_line.clear();
+        let n = match reader.read_until(b'\n', &mut raw_line) {
+            Ok(n) => n,
+            Err(e) => return ToolExecutionOutput::err(format!("read file failed: {e}")),
+        };
+        if n == 0 {
+            break;
+        }
+        line_no += 1;
+        if line_no <= 4 && raw_line.iter().take(4096).any(|&b| b == 0) {
+            return ToolExecutionOutput::err(format!(
+                "refusing to read binary file ({file_bytes} bytes): {canonical}"
+            ));
+        }
+        if line_no < start {
+            continue;
+        }
+        if requested_end.is_some_and(|end| line_no > end) {
+            truncated = true;
+            break;
+        }
+        let piece = String::from_utf8_lossy(&raw_line);
+        if out.len() + piece.len() > MAX_RAW_READ_BYTES && !out.is_empty() {
+            truncated = true;
+            break;
+        }
+        out.push_str(&piece);
+    }
+
+    ToolExecutionOutput {
+        ok: true,
+        content: json!({
+            "ok": true,
+            "kind": "text",
+            "raw": true,
+            "path": canonical,
+            "bytes": file_bytes,
+            "truncated": truncated,
+            "content": out,
+        })
+        .to_string(),
+        images: Vec::new(),
+        tool_path: Some(canonical.to_owned()),
+        tool_paths: Vec::new(),
+        fork_done_summary: None,
+        compact_applied: None,
+        error_code: None,
+        spilled_path: None,
+    }
+}
+
 fn procfs_nul_text_separator(path: &Path) -> Option<u8> {
     #[cfg(unix)]
     {
@@ -655,8 +798,11 @@ fn execute_read_procfs_nul_text(
                     .filter(|&n| n > 0)
                     .map(|limit| start.saturating_add(limit as usize).saturating_sub(1))
             });
-        let has_explicit_range =
-            requested_end.is_some() || args.get("start_line").or_else(|| args.get("offset")).is_some();
+        let has_explicit_range = requested_end.is_some()
+            || args
+                .get("start_line")
+                .or_else(|| args.get("offset"))
+                .is_some();
         let line_cap = if has_explicit_range {
             MAX_READ_LINES
         } else {
@@ -737,11 +883,7 @@ pub fn execute_write(args: &Value, base_cwd: &Path) -> ToolExecutionOutput {
     if let Err(err) = atomic_write_bytes(&path, content.as_bytes()) {
         return ToolExecutionOutput::err(format!("write failed: {err}"));
     }
-    let canonical = path
-        .canonicalize()
-        .unwrap_or(path)
-        .display()
-        .to_string();
+    let canonical = path.canonicalize().unwrap_or(path).display().to_string();
     ToolExecutionOutput {
         ok: true,
         content: json!({
@@ -817,7 +959,11 @@ pub fn execute_edit(args: &Value, base_cwd: &Path) -> ToolExecutionOutput {
     } else if !replace_all {
         match relaxed_unique_replace(&existing, old_text, new_text) {
             Ok(Some(next)) => (next, 1, true),
-            Ok(None) => return ToolExecutionOutput::err(format_edit_not_found_error(&path, &existing, old_text)),
+            Ok(None) => {
+                return ToolExecutionOutput::err(format_edit_not_found_error(
+                    &path, &existing, old_text,
+                ))
+            }
             Err(ambiguous_msg) => {
                 return ToolExecutionOutput::err(format!("{ambiguous_msg} in {}", path.display()))
             }
@@ -828,11 +974,7 @@ pub fn execute_edit(args: &Value, base_cwd: &Path) -> ToolExecutionOutput {
     if let Err(err) = atomic_write_bytes(&path, updated.as_bytes()) {
         return ToolExecutionOutput::err(format!("write failed: {err}"));
     }
-    let canonical = path
-        .canonicalize()
-        .unwrap_or(path)
-        .display()
-        .to_string();
+    let canonical = path.canonicalize().unwrap_or(path).display().to_string();
     let mut payload = json!({
         "ok": true,
         "path": canonical,
@@ -1093,8 +1235,12 @@ pub async fn execute_bash_streaming(
     let status = match wait_outcome {
         Ok(Ok(status)) => status,
         Ok(Err(err)) => {
-            if let Some(h) = stdout_task.take() { h.abort(); }
-            if let Some(h) = stderr_task.take() { h.abort(); }
+            if let Some(h) = stdout_task.take() {
+                h.abort();
+            }
+            if let Some(h) = stderr_task.take() {
+                h.abort();
+            }
             return ToolExecutionOutput::err(format!("bash failed: {err}"));
         }
         Err(_) => {
@@ -1102,15 +1248,25 @@ pub async fn execute_bash_streaming(
             pg_guard.kill_group(9);
             let _ = child.kill().await;
             let _ = tokio::time::timeout(Duration::from_millis(150), async {
-                if let Some(h) = stdout_task.as_mut() { let _ = h.await; }
-                if let Some(h) = stderr_task.as_mut() { let _ = h.await; }
+                if let Some(h) = stdout_task.as_mut() {
+                    let _ = h.await;
+                }
+                if let Some(h) = stderr_task.as_mut() {
+                    let _ = h.await;
+                }
             })
             .await;
-            if let Some(h) = stdout_task.take() { h.abort(); }
-            if let Some(h) = stderr_task.take() { h.abort(); }
+            if let Some(h) = stdout_task.take() {
+                h.abort();
+            }
+            if let Some(h) = stderr_task.take() {
+                h.abort();
+            }
 
-            let stdout_bytes = std::mem::take(&mut *stdout_buf.lock().unwrap_or_else(|e| e.into_inner()));
-            let stderr_bytes = std::mem::take(&mut *stderr_buf.lock().unwrap_or_else(|e| e.into_inner()));
+            let stdout_bytes =
+                std::mem::take(&mut *stdout_buf.lock().unwrap_or_else(|e| e.into_inner()));
+            let stderr_bytes =
+                std::mem::take(&mut *stderr_buf.lock().unwrap_or_else(|e| e.into_inner()));
             let content = format_bash_output_payload(
                 &stdout_bytes,
                 &stderr_bytes,
@@ -1145,18 +1301,28 @@ pub async fn execute_bash_streaming(
     //   Fallback: writers escaped the group (`setsid`) or non-unix — abort drain tasks, keep the
     //             output captured so far and flag `detached_pipe_fds: true`.
     let mut detached_pipe_fds = false;
-    if tokio::time::timeout(POST_EXIT_PIPE_GRACE, await_stream_tasks(&mut stdout_task, &mut stderr_task))
-        .await
-        .is_err()
+    if tokio::time::timeout(
+        POST_EXIT_PIPE_GRACE,
+        await_stream_tasks(&mut stdout_task, &mut stderr_task),
+    )
+    .await
+    .is_err()
     {
         #[cfg(unix)]
         pg_guard.kill_group(9);
-        if tokio::time::timeout(POST_EXIT_KILL_DRAIN, await_stream_tasks(&mut stdout_task, &mut stderr_task))
-            .await
-            .is_err()
+        if tokio::time::timeout(
+            POST_EXIT_KILL_DRAIN,
+            await_stream_tasks(&mut stdout_task, &mut stderr_task),
+        )
+        .await
+        .is_err()
         {
-            if let Some(h) = stdout_task.take() { h.abort(); }
-            if let Some(h) = stderr_task.take() { h.abort(); }
+            if let Some(h) = stdout_task.take() {
+                h.abort();
+            }
+            if let Some(h) = stderr_task.take() {
+                h.abort();
+            }
             detached_pipe_fds = true;
         }
     }
@@ -1576,12 +1742,7 @@ pub fn execute_glob(args: &Value, base_cwd: &Path) -> ToolExecutionOutput {
         {
             candidate_cap_hit = res.truncated;
             let mut rows = Vec::with_capacity(res.lines.len());
-            for rel in res
-                .lines
-                .iter()
-                .map(|l| l.trim())
-                .filter(|l| !l.is_empty())
-            {
+            for rel in res.lines.iter().map(|l| l.trim()).filter(|l| !l.is_empty()) {
                 let mtime = std::fs::metadata(search_root.join(rel))
                     .and_then(|m| m.modified())
                     .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
@@ -1707,8 +1868,20 @@ pub fn execute_grep(args: &Value, base_cwd: &Path) -> ToolExecutionOutput {
     };
 
     let mut cmd = std::process::Command::new("rg");
-    cmd.args(["--line-number", "--no-heading", "--color=never", "--with-filename"])
-        .args(["--glob", "!.git/**", "--glob", "!.data/**", "--glob", "!.astmora/**"]);
+    cmd.args([
+        "--line-number",
+        "--no-heading",
+        "--color=never",
+        "--with-filename",
+    ])
+    .args([
+        "--glob",
+        "!.git/**",
+        "--glob",
+        "!.data/**",
+        "--glob",
+        "!.astmora/**",
+    ]);
     if case_insensitive {
         cmd.arg("-i");
     }
@@ -1731,35 +1904,30 @@ pub fn execute_grep(args: &Value, base_cwd: &Path) -> ToolExecutionOutput {
         cmd.current_dir(&target);
     }
 
-    let (raw_lines, scan_truncated) = match run_rg_streaming(
-        cmd,
-        scan_line_cap,
-        scan_byte_cap,
-        GREP_RG_TIMEOUT,
-        true,
-    ) {
-        Ok(res)
-            if res.exit_code == Some(0)
-                || res.exit_code == Some(1)
-                || res.truncated
-                || !res.lines.is_empty() =>
-        {
-            (res.lines, res.truncated)
-        }
-        Ok(res) => {
-            let stderr = res.stderr.trim();
-            return ToolExecutionOutput::err(format!("grep failed: {stderr}"));
-        }
-        Err(_) => fallback_grep(
-            &target,
-            pattern,
-            glob_filter,
-            case_insensitive,
-            fixed_strings,
-            scan_line_cap,
-            scan_byte_cap,
-        ),
-    };
+    let (raw_lines, scan_truncated) =
+        match run_rg_streaming(cmd, scan_line_cap, scan_byte_cap, GREP_RG_TIMEOUT, true) {
+            Ok(res)
+                if res.exit_code == Some(0)
+                    || res.exit_code == Some(1)
+                    || res.truncated
+                    || !res.lines.is_empty() =>
+            {
+                (res.lines, res.truncated)
+            }
+            Ok(res) => {
+                let stderr = res.stderr.trim();
+                return ToolExecutionOutput::err(format!("grep failed: {stderr}"));
+            }
+            Err(_) => fallback_grep(
+                &target,
+                pattern,
+                glob_filter,
+                case_insensitive,
+                fixed_strings,
+                scan_line_cap,
+                scan_byte_cap,
+            ),
+        };
 
     if !is_dir_search {
         return ToolExecutionOutput::ok_json(json!({
@@ -1794,8 +1962,11 @@ pub fn execute_grep(args: &Value, base_cwd: &Path) -> ToolExecutionOutput {
     ordered_groups.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
 
     let distinct_files = ordered_groups.len();
-    let total_raw_lines: usize =
-        ordered_groups.iter().map(|(_, _, ls)| ls.len()).sum::<usize>() + unkeyed.len();
+    let total_raw_lines: usize = ordered_groups
+        .iter()
+        .map(|(_, _, ls)| ls.len())
+        .sum::<usize>()
+        + unkeyed.len();
 
     if total_raw_lines > 40 && distinct_files >= 4 {
         let mut ranked_summary: Vec<(u8, usize, &str)> = ordered_groups
@@ -1946,7 +2117,9 @@ fn walk_files_for_glob(
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .replace('\\', "/");
-            if glob_matches(pattern, &rel) || (!pattern.contains('/') && glob_matches(pattern, &name_str)) {
+            if glob_matches(pattern, &rel)
+                || (!pattern.contains('/') && glob_matches(pattern, &name_str))
+            {
                 let mtime = entry
                     .metadata()
                     .and_then(|m| m.modified())
@@ -2202,7 +2375,11 @@ fn relaxed_unique_replace(
     old_text: &str,
     new_text: &str,
 ) -> Result<Option<String>, String> {
-    let eol = if existing.contains("\r\n") { "\r\n" } else { "\n" };
+    let eol = if existing.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
 
     // Pass 1: CRLF normalization when line-ending styles differ.
     if eol == "\r\n" && !old_text.contains("\r\n") && old_text.contains('\n') {
@@ -2300,7 +2477,11 @@ fn write_exec_spill_log(stdout: &str, stderr: &str) -> Option<PathBuf> {
     Some(path)
 }
 
-fn find_head_tail_split(input: &str, head_bytes: usize, tail_bytes: usize) -> Option<(usize, usize)> {
+fn find_head_tail_split(
+    input: &str,
+    head_bytes: usize,
+    tail_bytes: usize,
+) -> Option<(usize, usize)> {
     if input.len() <= head_bytes.saturating_add(tail_bytes) {
         return None;
     }
@@ -2629,7 +2810,10 @@ mod tests {
             ToolSafetyClass::ReadOnlySpeculative
         );
         assert_eq!(
-            classify_tool_safety("capability_registry", &json!({ "action": "inspect", "pack_id": "coding" })),
+            classify_tool_safety(
+                "capability_registry",
+                &json!({ "action": "inspect", "plugin_id": "browser" })
+            ),
             ToolSafetyClass::ReadOnlySpeculative
         );
         assert_eq!(
@@ -2668,7 +2852,10 @@ mod tests {
             ToolSafetyClass::ReadOnlySpeculative
         );
         assert_eq!(
-            classify_tool_safety("mcp_call", &json!({ "action": "list_tools", "mcp_id": "demo" })),
+            classify_tool_safety(
+                "mcp_call",
+                &json!({ "action": "list_tools", "mcp_id": "demo" })
+            ),
             ToolSafetyClass::ReadOnlySpeculative
         );
         assert_eq!(
@@ -2703,7 +2890,10 @@ mod tests {
             ToolSafetyClass::ReadOnlySpeculative
         );
         assert_eq!(
-            classify_tool_safety("apply_patch", &json!({ "patch": "*** Begin Patch\n*** End Patch" })),
+            classify_tool_safety(
+                "apply_patch",
+                &json!({ "patch": "*** Begin Patch\n*** End Patch" })
+            ),
             ToolSafetyClass::ExclusiveSerial
         );
         assert_eq!(
@@ -2711,7 +2901,10 @@ mod tests {
             ToolSafetyClass::ReadOnlySpeculative
         );
         assert_eq!(
-            classify_tool_safety("pty", &json!({ "action": "write", "pty_id": "pty-1", "input": "ls\n" })),
+            classify_tool_safety(
+                "pty",
+                &json!({ "action": "write", "pty_id": "pty-1", "input": "ls\n" })
+            ),
             ToolSafetyClass::ExclusiveSerial
         );
     }
@@ -2721,10 +2914,22 @@ mod tests {
         let dir = tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("src/sub")).unwrap();
         std::fs::create_dir_all(dir.path().join(".git")).unwrap();
-        std::fs::write(dir.path().join("src/main.rs"), "fn main() {\n    println!(\"HELLO_GREP_TOKEN\");\n}\n").unwrap();
-        std::fs::write(dir.path().join("src/sub/helper.rs"), "pub fn helper() -> i32 { 42 }\n").unwrap();
+        std::fs::write(
+            dir.path().join("src/main.rs"),
+            "fn main() {\n    println!(\"HELLO_GREP_TOKEN\");\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("src/sub/helper.rs"),
+            "pub fn helper() -> i32 { 42 }\n",
+        )
+        .unwrap();
         std::fs::write(dir.path().join("README.md"), "HELLO_GREP_TOKEN in readme\n").unwrap();
-        std::fs::write(dir.path().join(".git/ignored.rs"), "HELLO_GREP_TOKEN secret\n").unwrap();
+        std::fs::write(
+            dir.path().join(".git/ignored.rs"),
+            "HELLO_GREP_TOKEN secret\n",
+        )
+        .unwrap();
 
         let g = execute_glob(&json!({ "pattern": "**/*.rs" }), dir.path());
         assert!(g.ok, "glob failed: {}", g.content);
@@ -2735,7 +2940,11 @@ mod tests {
             .iter()
             .filter_map(Value::as_str)
             .collect();
-        assert_eq!(files.len(), 2, "must find 2 rs files and skip .git: {files:?}");
+        assert_eq!(
+            files.len(),
+            2,
+            "must find 2 rs files and skip .git: {files:?}"
+        );
         assert!(files.iter().any(|f| f.ends_with("main.rs")));
         assert!(files.iter().any(|f| f.ends_with("helper.rs")));
 
@@ -2808,7 +3017,10 @@ mod tests {
             .as_str()
             .expect("truncated exec must expose full_output_path");
         let full = std::fs::read_to_string(full_path).unwrap();
-        assert!(full.contains("mid-00200-"), "full spill file must preserve omitted middle lines");
+        assert!(
+            full.contains("mid-00200-"),
+            "full spill file must preserve omitted middle lines"
+        );
         let _ = std::fs::remove_file(full_path);
     }
 
@@ -2893,8 +3105,11 @@ mod tests {
 
         // `read` and already-spilled bash outputs are skipped cleanly.
         assert!(externalize_large_tool_output(data_dir, "s1", "read", "c1", &payload).is_none());
-        let bash_spilled = format!("{{\"full_output_path\":\"/tmp/x.log\",\"stdout\":\"{payload}\"}}");
-        assert!(externalize_large_tool_output(data_dir, "s1", "bash", "c2", &bash_spilled).is_none());
+        let bash_spilled =
+            format!("{{\"full_output_path\":\"/tmp/x.log\",\"stdout\":\"{payload}\"}}");
+        assert!(
+            externalize_large_tool_output(data_dir, "s1", "bash", "c2", &bash_spilled).is_none()
+        );
 
         // Oversized MCP/web output is spilled losslessly to disk and compacted to head+tail+pointer.
         let (compacted, path) =
@@ -3097,7 +3312,9 @@ mod tests {
             body.starts_with("src/pkg/engine.py:"),
             "expected src/pkg/engine.py first, got:\n{body}"
         );
-        let summary = v["files_summary"].as_array().expect("expected files_summary on >40 matches / >=4 files");
+        let summary = v["files_summary"]
+            .as_array()
+            .expect("expected files_summary on >40 matches / >=4 files");
         assert_eq!(summary[0]["path"], "src/pkg/engine.py");
         assert_eq!(summary[0]["matches"], 1);
         assert_eq!(v["distinct_files"], 4);
@@ -3110,7 +3327,10 @@ mod tests {
         let lines: Vec<String> = (1..=300).map(|i| format!("line-{i:03}")).collect();
         std::fs::write(&p, lines.join("\n") + "\n").unwrap();
 
-        let tail = execute_read(&json!({ "path": "sample.log", "tail_lines": 15 }), dir.path());
+        let tail = execute_read(
+            &json!({ "path": "sample.log", "tail_lines": 15 }),
+            dir.path(),
+        );
         assert!(tail.ok, "{}", tail.content);
         let tj: Value = serde_json::from_str(&tail.content).unwrap();
         assert_eq!(tj["total_lines"], 300);
@@ -3193,7 +3413,10 @@ mod tests {
         assert!(out.ok, "read('/proc/self/cmdline') failed: {}", out.content);
         let payload: Value = serde_json::from_str(&out.content).unwrap();
         let content = payload["content"].as_str().unwrap_or("");
-        assert!(!content.trim().is_empty(), "expected non-empty /proc/self/cmdline");
+        assert!(
+            !content.trim().is_empty(),
+            "expected non-empty /proc/self/cmdline"
+        );
     }
 
     // ---- 工单 #8: bounded post-exit pipe drain (orphan inheriting stdio must not hang) ----
@@ -3244,13 +3467,26 @@ mod tests {
         .expect("execute_bash must not block on post-exit pipe drain (orphan holds stdio pipes)");
         assert!(out.ok, "bash failed: {}", out.content);
         let parsed: Value = serde_json::from_str(&out.content).unwrap();
-        assert!(parsed["stdout"].as_str().unwrap().contains("STARTED"), "{parsed}");
-        assert!(parsed.get("detached_pipe_fds").is_none(), "same-pg orphan must be reaped by SIGKILL: {parsed}");
-        assert!(started.elapsed() < Duration::from_secs(3), "took {:?}", started.elapsed());
+        assert!(
+            parsed["stdout"].as_str().unwrap().contains("STARTED"),
+            "{parsed}"
+        );
+        assert!(
+            parsed.get("detached_pipe_fds").is_none(),
+            "same-pg orphan must be reaped by SIGKILL: {parsed}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "took {:?}",
+            started.elapsed()
+        );
 
         let pid = read_pid_file(&pid_file);
         tokio::time::sleep(Duration::from_millis(80)).await;
-        assert!(!unix_kill0_alive(pid), "orphan PID {pid} survived execute_bash exit!");
+        assert!(
+            !unix_kill0_alive(pid),
+            "orphan PID {pid} survived execute_bash exit!"
+        );
     }
 
     #[cfg(unix)]
@@ -3272,12 +3508,24 @@ mod tests {
         .expect("execute_bash must not block on single-pipe stderr leak");
         assert!(out.ok, "bash failed: {}", out.content);
         let parsed: Value = serde_json::from_str(&out.content).unwrap();
-        assert!(parsed["stdout"].as_str().unwrap().contains("ONLY_STDERR_LEAK"), "{parsed}");
-        assert!(parsed.get("detached_pipe_fds").is_none(), "same-pg orphan must be reaped: {parsed}");
+        assert!(
+            parsed["stdout"]
+                .as_str()
+                .unwrap()
+                .contains("ONLY_STDERR_LEAK"),
+            "{parsed}"
+        );
+        assert!(
+            parsed.get("detached_pipe_fds").is_none(),
+            "same-pg orphan must be reaped: {parsed}"
+        );
 
         let pid = read_pid_file(&pid_file);
         tokio::time::sleep(Duration::from_millis(80)).await;
-        assert!(!unix_kill0_alive(pid), "orphan PID {pid} survived execute_bash exit!");
+        assert!(
+            !unix_kill0_alive(pid),
+            "orphan PID {pid} survived execute_bash exit!"
+        );
     }
 
     #[cfg(unix)]
@@ -3300,13 +3548,188 @@ mod tests {
         .expect("execute_bash must not block on setsid-detached stderr holder");
         assert!(out.ok, "bash failed: {}", out.content);
         let parsed: Value = serde_json::from_str(&out.content).unwrap();
-        assert!(parsed["stdout"].as_str().unwrap().contains("DETACHED_OK"), "{parsed}");
-        assert_eq!(parsed["detached_pipe_fds"], json!(true), "expected detached_pipe_fds=true: {parsed}");
+        assert!(
+            parsed["stdout"].as_str().unwrap().contains("DETACHED_OK"),
+            "{parsed}"
+        );
+        assert_eq!(
+            parsed["detached_pipe_fds"],
+            json!(true),
+            "expected detached_pipe_fds=true: {parsed}"
+        );
 
         // Cleanup: the detached process is outside our pgid, so kill it explicitly.
         let pid = read_pid_file(&pid_file);
         unix_sigkill(pid);
         tokio::time::sleep(Duration::from_millis(50)).await;
         let _ = unix_kill0_alive(pid); // best-effort; zombie reaping is init's job
+    }
+
+    // ── 任务 #4（task_7edfbfa94e43）：历史镜像目录路径歧义守卫 ─────────────────────
+    //
+    // 复现线上事故形态：`<home>/ai-workbench/projects/<name>`（陈旧镜像）与
+    // `<workspace_root>/projects/<name>`（真源）同名并存，read/grep/glob 静默命中镜像。
+    #[test]
+    fn path_ambiguity_warning_flags_legacy_mirror_tree() {
+        let home = tempdir().unwrap(); // 充当 $HOME
+        let workspace = tempdir().unwrap(); // 充当 workspace_root（真源）
+        let mirror_root = home.path().join("ai-workbench").join("projects");
+        let mirror_astmora_link = mirror_root.join("astmora-link");
+        std::fs::create_dir_all(mirror_root.join("astmora-link/src")).unwrap();
+
+        // 1) 镜像目录树命中 → 必须给出告警并指回真源
+        let warn = workspace_path_ambiguity_warning(
+            &mirror_astmora_link.join("README.md"),
+            workspace.path(),
+            home.path(),
+        )
+        .expect("mirror hit must produce a warning");
+        assert!(
+            warn.contains("历史镜像") && warn.contains("astmora-link"),
+            "warning should name the mirror: {warn}"
+        );
+        assert!(
+            warn.contains(
+                &workspace
+                    .path()
+                    .join("projects")
+                    .join("astmora-link")
+                    .display()
+                    .to_string()
+            ),
+            "warning should point at the truth source: {warn}"
+        );
+
+        // 2) 镜像子目录（含未 canonicalize 的相对段）同样命中
+        let warn_sub = workspace_path_ambiguity_warning(
+            &mirror_astmora_link.join("src/./client.rs"),
+            workspace.path(),
+            home.path(),
+        );
+        assert!(warn_sub.is_some(), "subdir under mirror must also warn");
+
+        // 3) workspace 真源内路径 → 无告警（安静，不打扰正常路径）
+        std::fs::create_dir_all(workspace.path().join("projects/astmora-link/src")).unwrap();
+        assert!(workspace_path_ambiguity_warning(
+            &workspace.path().join("projects/astmora-link/src/client.rs"),
+            workspace.path(),
+            home.path(),
+        )
+        .is_none());
+
+        // 4) 其他无关目录（如 /tmp、别的仓库）→ 无告警，避免误报噪音
+        assert!(workspace_path_ambiguity_warning(
+            Path::new("/tmp/some-unrelated-file.rs"),
+            workspace.path(),
+            home.path(),
+        )
+        .is_none());
+
+        // 5) 相对路径（cwd 漂移）→ 给出独立告警
+        let rel = workspace_path_ambiguity_warning(
+            Path::new("projects/astmora-link/src/client.rs"),
+            workspace.path(),
+            home.path(),
+        )
+        .expect("relative path must warn");
+        assert!(
+            rel.contains("绝对路径"),
+            "relative warning should mention absolute path: {rel}"
+        );
+    }
+
+    #[test]
+    fn path_ambiguity_warning_attaches_to_ok_payload_only() {
+        let home = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let mirror_root = home.path().join("ai-workbench").join("projects");
+        let mirror_link = mirror_root.join("astmora-link");
+        std::fs::create_dir_all(mirror_link.join("src")).unwrap();
+        std::fs::write(mirror_link.join("src/client.rs"), "fn client_marker() {}\n").unwrap();
+
+        // read 命中镜像内的文件（cwd 落在镜像树内，相对路径解析到镜像）：ok:true，但 payload 必须带 warning
+        let out = attach_path_ambiguity_warning_public(
+            execute_read(&json!({ "path": "src/client.rs" }), &mirror_link),
+            &mirror_link,
+            workspace.path(),
+            home.path(),
+        );
+        assert!(
+            out.ok,
+            "read should still succeed (guard must not break semantics)"
+        );
+        let parsed: Value = serde_json::from_str(&out.content).unwrap();
+        assert!(
+            parsed["warning"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("历史镜像"),
+            "ok payload must carry mirror warning: {parsed}"
+        );
+
+        // 失败分支（文件不存在）必须原样透传，不被守卫吞掉或改写
+        let miss = attach_path_ambiguity_warning_public(
+            execute_read(&json!({ "path": "src/nope.rs" }), &mirror_link),
+            &mirror_link,
+            workspace.path(),
+            home.path(),
+        );
+        assert!(!miss.ok);
+        let parsed_miss: Value = serde_json::from_str(&miss.content).unwrap();
+        assert!(
+            parsed_miss.get("warning").is_none(),
+            "error payload must be passed through untouched: {parsed_miss}"
+        );
+
+        // 真源路径：ok:true 且无 warning 字段（零噪音）
+        std::fs::create_dir_all(workspace.path().join("projects/x/src")).unwrap();
+        std::fs::write(workspace.path().join("projects/x/src/a.rs"), "fn a() {}\n").unwrap();
+        let truth = attach_path_ambiguity_warning_public(
+            execute_read(
+                &json!({ "path": "src/a.rs" }),
+                &workspace.path().join("projects/x"),
+            ),
+            &workspace.path().join("projects/x"),
+            workspace.path(),
+            home.path(),
+        );
+        assert!(truth.ok);
+        let parsed_truth: Value = serde_json::from_str(&truth.content).unwrap();
+        assert!(
+            parsed_truth.get("warning").is_none(),
+            "truth source must stay quiet: {parsed_truth}"
+        );
+    }
+
+    #[test]
+    fn grep_and_glob_carry_mirror_warning_via_resolve_path() {
+        let home = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let mirror_root = home.path().join("ai-workbench").join("projects");
+        let mirror_link = mirror_root.join("astmora-link");
+        std::fs::create_dir_all(mirror_link.join("src")).unwrap();
+        std::fs::write(mirror_link.join("src/client.rs"), "WIP_MARKER_TOKEN\n").unwrap();
+
+        // 相对路径 + cwd 在镜像树 → 解析结果落在镜像 → 必须告警
+        let resolved = resolve_path("astmora-link/src/client.rs", &mirror_root);
+        let warn = workspace_path_ambiguity_warning(&resolved, workspace.path(), home.path());
+        assert!(warn.is_some(), "grep/glob mirror resolution must warn");
+
+        // grep 在镜像树里命中 0 条（复现「假阴性」形态）：守卫仍要挂 warning（ok:true 0 命中）
+        let grep_out = attach_path_ambiguity_warning_public(
+            execute_grep(&json!({ "pattern": "NOT_PRESENT_ANYWHERE" }), &mirror_link),
+            &mirror_link,
+            workspace.path(),
+            home.path(),
+        );
+        assert!(grep_out.ok);
+        let parsed: Value = serde_json::from_str(&grep_out.content).unwrap();
+        assert!(
+            parsed["warning"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("历史镜像"),
+            "0-hit grep on mirror must still warn: {parsed}"
+        );
     }
 }

@@ -24,6 +24,7 @@ impl Runtime {
     pub(in crate::runtime) async fn exec_hub_orchestrate(
         &self,
         hub: &AgentConfig,
+        caller_session: &HotSession,
         args: &Value,
         events: Option<&mpsc::UnboundedSender<RuntimeEvent>>,
         cancel_rx: &mut watch::Receiver<bool>,
@@ -77,6 +78,11 @@ impl Runtime {
                 let model_override = str_arg(args, "model").map(ToOwned::to_owned);
                 let dag_id = str_arg(args, "dag_id").map(ToOwned::to_owned);
                 let dag_node_id = str_arg(args, "dag_node_id").map(ToOwned::to_owned);
+                let callback_session_id = crate::runtime::fork::resolve_async_callback_session(
+                    &hub.id,
+                    &caller_session.id,
+                    str_arg(args, "callback_session"),
+                );
 
                 if collab_trace.hops >= MAX_COLLAB_HOPS {
                     return ToolExecutionOutput::err(format!(
@@ -104,7 +110,7 @@ impl Runtime {
 
                 let _ = self.archive.record_event(
                     &hub.id,
-                    MAIN_SESSION_ID,
+                    &caller_session.id,
                     "hub_delegated",
                     &json!({
                         "task_id": task_id,
@@ -146,6 +152,7 @@ impl Runtime {
                     let capability_owned = capability.clone();
                     let dag_id_owned = dag_id.clone();
                     let dag_node_id_owned = dag_node_id.clone();
+                    let callback_sid_owned = callback_session_id.clone();
 
                     let bg_guard = self.begin_background_job();
                     tokio::spawn(async move {
@@ -194,11 +201,11 @@ impl Runtime {
                             },
                         );
                         // Route completion through the shared coalescing callback queue so multiple
-                        // specialists finishing concurrently merge cleanly into one hub wakeup
-                        // without ever interrupting an active user chat turn.
+                        // specialists finishing concurrently merge cleanly into the target mind brain
+                        // (or explicitly requested session) without flooding `main`.
                         runtime.enqueue_parent_callback(
                             &hub_id,
-                            MAIN_SESSION_ID,
+                            &callback_sid_owned,
                             PendingForkCallback {
                                 session_id: task_id_owned,
                                 engine: mode_owned,
@@ -218,10 +225,11 @@ impl Runtime {
                         "task_id": task_id,
                         "target_agent_id": target_id,
                         "session_mode": session_mode,
+                        "callback_session": callback_session_id,
                         "dag_id": dag_id,
                         "dag_node_id": dag_node_id,
                         "background": true,
-                        "message": "Delegated asynchronously; the specialist's deliverable will flow back to intelligence-hub automatically upon completion.",
+                        "message": format!("Delegated asynchronously; the specialist's deliverable will flow back to session `{callback_session_id}` automatically upon completion (keeping `main` clean for human conversation)."),
                     }));
                 }
 
@@ -437,6 +445,7 @@ impl Runtime {
                 agent_id: target_agent.id.clone(),
                 kind: SessionKind::Background,
                 engine: SessionEngine::Api,
+                model: None,
                 target_device: None,
                 acp_device: None,
                 acp_host_device: None,

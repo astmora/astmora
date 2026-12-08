@@ -171,7 +171,12 @@ fn make_basis_vec(primary_dim: usize, secondary_dim: Option<usize>) -> Vec<f32> 
     vec
 }
 
-fn make_agent(id: &str, workspace: &std::path::Path, owned: Vec<String>, is_hub: bool) -> AgentConfig {
+fn make_agent(
+    id: &str,
+    workspace: &std::path::Path,
+    owned: Vec<String>,
+    is_hub: bool,
+) -> AgentConfig {
     let mut cfg = AgentConfig::default_hub();
     cfg.id = id.to_owned();
     cfg.name = format!("Bench {id}");
@@ -243,7 +248,8 @@ async fn bench_1_hot_demotion_and_retention() -> MemoryBenchScenarioOutcome {
     let started = Instant::now();
     let res: Result<(bool, Value, String), String> = (|| {
         let dir = tempdir().map_err(|e| e.to_string())?;
-        let store = MemoryStore::open(DataPaths::from_data_dir(dir.path())).map_err(|e| e.to_string())?;
+        let store =
+            MemoryStore::open(DataPaths::from_data_dir(dir.path())).map_err(|e| e.to_string())?;
         let scope = MemoryScope::parse("domain:bench-hot").map_err(|e| e.to_string())?;
 
         for i in 0..10 {
@@ -274,8 +280,12 @@ async fn bench_1_hot_demotion_and_retention() -> MemoryBenchScenarioOutcome {
                 .map_err(|e| e.to_string())?;
             liked_ids.push(rec.id);
         }
-        store.touch_recall_hits(&liked_ids).map_err(|e| e.to_string())?;
-        store.touch_recall_hits(&liked_ids).map_err(|e| e.to_string())?;
+        store
+            .touch_recall_hits(&liked_ids)
+            .map_err(|e| e.to_string())?;
+        store
+            .touch_recall_hits(&liked_ids)
+            .map_err(|e| e.to_string())?;
 
         for i in 0..460 {
             store
@@ -299,7 +309,10 @@ async fn bench_1_hot_demotion_and_retention() -> MemoryBenchScenarioOutcome {
 
         let stats = store.stats().map_err(|e| e.to_string())?;
         let md = store.read_hot(&scope).map_err(|e| e.to_string())?;
-        let final_hot_items = *stats.hot_items_by_scope.get("domain:bench-hot").unwrap_or(&0);
+        let final_hot_items = *stats
+            .hot_items_by_scope
+            .get("domain:bench-hot")
+            .unwrap_or(&0);
         let final_hot_chars = md.chars().count();
         let pinned_kept = (0..10)
             .filter(|i| md.contains(&format!("hot_pinned_rule_{i}:")))
@@ -413,7 +426,10 @@ async fn bench_2_scale_recall_latency_and_semantic_lift(
                 .write_memory(
                     &scope,
                     MemoryKind::Fact,
-                    &format!("canary_target_{k}: pgbouncer session pooler ceiling set to {}", 30 + k),
+                    &format!(
+                        "canary_target_{k}: pgbouncer session pooler ceiling set to {}",
+                        30 + k
+                    ),
                     MemoryTier::Archive,
                 )
                 .map_err(|e| e.to_string())?;
@@ -1081,19 +1097,25 @@ async fn bench_6_bitemporal_conflict_and_scope_isolation() -> MemoryBenchScenari
         let chains = 20usize;
 
         for i in 0..chains {
-            let scope = MemoryScope::parse(&format!("domain:svc-{i}")).map_err(|e| e.to_string())?;
+            let scope =
+                MemoryScope::parse(&format!("domain:svc-{i}")).map_err(|e| e.to_string())?;
             let scopes = vec![scope.as_key()];
             let v1 = store
                 .write_memory(
                     &scope,
                     MemoryKind::Fact,
-                    &format!("service svc_{i} HTTP endpoint listens on staging port {}", 3100 + i),
+                    &format!(
+                        "service svc_{i} HTTP endpoint listens on staging port {}",
+                        3100 + i
+                    ),
                     MemoryTier::Hot,
                 )
                 .map_err(|e| e.to_string())?;
 
-            let v2_text =
-                format!("service svc_{i} HTTP endpoint moved to staging port {}", 4100 + i);
+            let v2_text = format!(
+                "service svc_{i} HTTP endpoint moved to staging port {}",
+                4100 + i
+            );
             let sim1 = store
                 .find_similar_active(&scope, &v2_text, None, None, 3)
                 .map_err(|e| e.to_string())?;
@@ -1113,8 +1135,10 @@ async fn bench_6_bitemporal_conflict_and_scope_isolation() -> MemoryBenchScenari
                 )
                 .map_err(|e| e.to_string())?;
 
-            let v3_text =
-                format!("service svc_{i} HTTP endpoint now runs on production port {}", 8100 + i);
+            let v3_text = format!(
+                "service svc_{i} HTTP endpoint now runs on production port {}",
+                8100 + i
+            );
             let sim2 = store
                 .find_similar_active(&scope, &v3_text, None, None, 3)
                 .map_err(|e| e.to_string())?;
@@ -1598,16 +1622,66 @@ pub async fn run_live_memory_cognitive_bench() -> Result<LiveMemoryBenchReport, 
 
     // 2. Paraphrase & long-horizon retention queries (10 cases).
     let queries = [
-        ("p1", "paraphrase_recall", "数据库单实例最大并发连接数上限是多少", "pg"),
-        ("p2", "paraphrase_recall", "灰度切流上线支付服务之前要做什么健康校验", "deploy"),
-        ("p3", "long_horizon_pref", "回答架构方案时的语言格式有什么偏好习惯", "lang"),
-        ("p4", "paraphrase_recall", "where is the distributed in-memory cache failover coordinated", "redis"),
-        ("p5", "paraphrase_recall", "how is encrypted transport handled at the edge ingress", "tls"),
-        ("p6", "paraphrase_recall", "账单异步失败任务重试等待的最大上限", "queue"),
-        ("p7", "paraphrase_recall", "容器探活接口路径和周期是什么", "k8s"),
-        ("p8", "long_horizon_pref", "rotating secrets compliance logging requirement", "audit"),
-        ("p9", "long_horizon_pref", "Node 前端项目安装依赖用什么包管理工具", "vite"),
-        ("p10", "paraphrase_recall", "local relational storage durability pragma settings", "sqlite"),
+        (
+            "p1",
+            "paraphrase_recall",
+            "数据库单实例最大并发连接数上限是多少",
+            "pg",
+        ),
+        (
+            "p2",
+            "paraphrase_recall",
+            "灰度切流上线支付服务之前要做什么健康校验",
+            "deploy",
+        ),
+        (
+            "p3",
+            "long_horizon_pref",
+            "回答架构方案时的语言格式有什么偏好习惯",
+            "lang",
+        ),
+        (
+            "p4",
+            "paraphrase_recall",
+            "where is the distributed in-memory cache failover coordinated",
+            "redis",
+        ),
+        (
+            "p5",
+            "paraphrase_recall",
+            "how is encrypted transport handled at the edge ingress",
+            "tls",
+        ),
+        (
+            "p6",
+            "paraphrase_recall",
+            "账单异步失败任务重试等待的最大上限",
+            "queue",
+        ),
+        (
+            "p7",
+            "paraphrase_recall",
+            "容器探活接口路径和周期是什么",
+            "k8s",
+        ),
+        (
+            "p8",
+            "long_horizon_pref",
+            "rotating secrets compliance logging requirement",
+            "audit",
+        ),
+        (
+            "p9",
+            "long_horizon_pref",
+            "Node 前端项目安装依赖用什么包管理工具",
+            "vite",
+        ),
+        (
+            "p10",
+            "paraphrase_recall",
+            "local relational storage durability pragma settings",
+            "sqlite",
+        ),
     ];
 
     let mut fts_hits = 0usize;
@@ -1649,7 +1723,10 @@ pub async fn run_live_memory_cognitive_bench() -> Result<LiveMemoryBenchReport, 
             id: cid.into(),
             category: cat.into(),
             passed: h_pos.is_some(),
-            detail: format!("target={tag}, fts5_hit={}, hybrid_rank={h_pos:?}", f_res.iter().any(|r| &r.id == target_id)),
+            detail: format!(
+                "target={tag}, fts5_hit={}, hybrid_rank={h_pos:?}",
+                f_res.iter().any(|r| &r.id == target_id)
+            ),
         });
     }
 
@@ -1657,13 +1734,30 @@ pub async fn run_live_memory_cognitive_bench() -> Result<LiveMemoryBenchReport, 
     let mut update_ok = 0usize;
     let mut conflict_ok = 0usize;
     let updates = [
-        ("u1", "billing gRPC server binds 9090", "billing gRPC server migrated to 9443"),
-        ("u2", "analytics cron runs at 02:00 UTC", "analytics cron rescheduled to 04:30 UTC"),
-        ("u3", "checkout worker pool concurrency is 8", "checkout worker pool concurrency raised to 24"),
-        ("u4", "artifact bucket lives in us-east-1", "artifact bucket moved to ap-southeast-1"),
+        (
+            "u1",
+            "billing gRPC server binds 9090",
+            "billing gRPC server migrated to 9443",
+        ),
+        (
+            "u2",
+            "analytics cron runs at 02:00 UTC",
+            "analytics cron rescheduled to 04:30 UTC",
+        ),
+        (
+            "u3",
+            "checkout worker pool concurrency is 8",
+            "checkout worker pool concurrency raised to 24",
+        ),
+        (
+            "u4",
+            "artifact bucket lives in us-east-1",
+            "artifact bucket moved to ap-southeast-1",
+        ),
     ];
     for (uid, old_c, new_c) in updates {
-        let old_rec = store.write_memory(&domain_scope, MemoryKind::Fact, old_c, MemoryTier::Hot)?;
+        let old_rec =
+            store.write_memory(&domain_scope, MemoryKind::Fact, old_c, MemoryTier::Hot)?;
         if embedder.is_enabled() {
             if let Some(old_vec) = embedder
                 .embed_text_with_timeout(old_c, Duration::from_secs(3))
@@ -1716,7 +1810,10 @@ pub async fn run_live_memory_cognitive_bench() -> Result<LiveMemoryBenchReport, 
     let abstains = [
         ("a1", "CERN LHC superconducting magnet quench threshold"),
         ("a2", "火星探测器着陆降落伞开伞海拔是多少"),
-        ("a3", "Sovereign quantum cryptography lattice modulus parameters"),
+        (
+            "a3",
+            "Sovereign quantum cryptography lattice modulus parameters",
+        ),
     ];
     let mut fp_count = 0usize;
     for (aid, aq) in abstains {
@@ -1742,7 +1839,9 @@ pub async fn run_live_memory_cognitive_bench() -> Result<LiveMemoryBenchReport, 
     }
 
     // 5. Real LLM distillation precision & noise rejection (4 sessions when LLM is configured).
-    let (distill_precision, distill_noise_rate) = if let Some(client) = api_llm.filter(|_| llm_enabled) {
+    let (distill_precision, distill_noise_rate) = if let Some(client) =
+        api_llm.filter(|_| llm_enabled)
+    {
         let agents = AgentStore::new(paths.clone());
         let mut agent_cfg = make_agent("live-eval-agent", &ws, vec![], false);
         agent_cfg.model = None;
@@ -1833,7 +1932,9 @@ pub async fn run_live_memory_cognitive_bench() -> Result<LiveMemoryBenchReport, 
                 tool_path: None,
                 created_at: Utc::now(),
             })?;
-            let rep = rt.distill_session_memory("live-eval-agent", sid, true).await?;
+            let rep = rt
+                .distill_session_memory("live-eval-agent", sid, true)
+                .await?;
             let emitted = rep.added + rep.superseded;
             total_emitted += emitted;
             let case_ok = if expect_signal {
@@ -1846,7 +1947,10 @@ pub async fn run_live_memory_cognitive_bench() -> Result<LiveMemoryBenchReport, 
                 id: did.into(),
                 category: "live_distillation".into(),
                 passed: case_ok,
-                detail: format!("expect_signal={expect_signal}, added={}, rejected_noise={}", rep.added, rep.rejected_noise),
+                detail: format!(
+                    "expect_signal={expect_signal}, added={}, rejected_noise={}",
+                    rep.added, rep.rejected_noise
+                ),
             });
         }
         let prec = if total_emitted == 0 {

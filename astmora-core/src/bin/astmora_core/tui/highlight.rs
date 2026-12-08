@@ -43,11 +43,7 @@ fn normalize_lang(raw: &str) -> Lang {
 
 /// Infer a highlighter language tag from a repository relative file path.
 pub fn lang_from_path(path: &str) -> &'static str {
-    let ext = path
-        .rsplit('.')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {
         "rs" => "rust",
         "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => "ts",
@@ -163,7 +159,10 @@ pub fn highlight_diff_line_spans(
 /// paired deleted line and added line (after expanding tabs to 4 spaces) for surgical intra-line
 /// diff highlighting. Returns `None` if lines are completely different (almost 100% changed) so
 /// whole-line rewrites don't look overly loud.
-pub fn compute_intraline_diff(old_line: &str, new_line: &str) -> Option<((usize, usize), (usize, usize))> {
+pub fn compute_intraline_diff(
+    old_line: &str,
+    new_line: &str,
+) -> Option<((usize, usize), (usize, usize))> {
     let a: Vec<char> = old_line.replace('\t', "    ").chars().collect();
     let b: Vec<char> = new_line.replace('\t', "    ").chars().collect();
     if a.is_empty() || b.is_empty() {
@@ -175,9 +174,7 @@ pub fn compute_intraline_diff(old_line: &str, new_line: &str) -> Option<((usize,
         prefix += 1;
     }
     let mut suffix = 0usize;
-    while suffix < (min_len - prefix)
-        && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix]
-    {
+    while suffix < (min_len - prefix) && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix] {
         suffix += 1;
     }
     // Snap prefix/suffix out of the middle of an ASCII identifier/number token so edits like
@@ -927,11 +924,9 @@ mod tests {
         assert_eq!(lang_from_path("web/app.tsx"), "ts");
         assert_eq!(lang_from_path("README.md"), "");
 
-        let (del_r, add_r) = compute_intraline_diff(
-            "const LINE_48: i32 = 48;",
-            "const LINE_48: i32 = 4800;",
-        )
-        .expect("should detect surgical numeric edit");
+        let (del_r, add_r) =
+            compute_intraline_diff("const LINE_48: i32 = 48;", "const LINE_48: i32 = 4800;")
+                .expect("should detect surgical numeric edit");
         assert_eq!(del_r, (21, 23));
         assert_eq!(add_r, (21, 25));
 
@@ -946,9 +941,9 @@ mod tests {
             false,
         );
         // `const` highlighted as keyword on base diff bg, `4800` emphasized on DIFF_ADD_EMPH_BG!
-        assert!(spans
-            .iter()
-            .any(|s| s.content == "const" && s.style.fg == Some(PINK) && s.style.bg == Some(DIFF_ADD_BG)));
+        assert!(spans.iter().any(|s| s.content == "const"
+            && s.style.fg == Some(PINK)
+            && s.style.bg == Some(DIFF_ADD_BG)));
         assert!(spans
             .iter()
             .any(|s| s.content == "4800" && s.style.bg == Some(DIFF_ADD_EMPH_BG)));
@@ -966,6 +961,9 @@ mod tests {
         );
         let text: String = scrolled.iter().map(|s| s.content.as_ref()).collect();
         assert!(text.starts_with("LINE_48"), "got={text:?}");
-        assert!(text.ends_with('…'), "expected right-clip indicator, got={text:?}");
+        assert!(
+            text.ends_with('…'),
+            "expected right-clip indicator, got={text:?}"
+        );
     }
 }

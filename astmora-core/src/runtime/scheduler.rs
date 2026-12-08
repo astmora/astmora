@@ -11,18 +11,15 @@ use uuid::Uuid;
 
 use crate::{
     domain::{
-        format_local_time, parse_run_at, AgentConfig, CreateScheduleRequest, DelayUnit,
-        DomainError, HotSession, NewHistoryEntry, Schedule, ScheduleDelay, ScheduleTarget,
-        SessionEngine, SessionEntry, SessionKind, SessionStatus, TriggerMode, MAIN_SESSION_ID,
+        format_local_time, is_hub_mind_session_id, parse_run_at, AgentConfig, CreateScheduleRequest,
+        DelayUnit, DomainError, HotSession, NewHistoryEntry, Schedule, ScheduleDelay,
+        ScheduleTarget, SessionEngine, SessionEntry, SessionKind, SessionStatus, TriggerMode,
+        HUB_AGENT_ID, MAIN_SESSION_ID,
     },
     llm::MessageRole,
 };
 
-use super::{
-    engine::Runtime,
-    events::RuntimeEvent,
-    tools::ToolExecutionOutput,
-};
+use super::{engine::Runtime, events::RuntimeEvent, tools::ToolExecutionOutput};
 
 const DEFAULT_TICK_SECS: u64 = 5;
 const DEFAULT_PROBE_INTERVAL_SECS: u64 = 60;
@@ -213,11 +210,15 @@ impl Runtime {
                 if let Err(err) = runtime.deliver_due_schedules_at(now).await {
                     tracing::warn!(%err, "scheduler failed to deliver due schedules");
                 }
-                if let Err(err) = runtime.run_condition_probes_at(now, config.probe_interval).await
+                if let Err(err) = runtime
+                    .run_condition_probes_at(now, config.probe_interval)
+                    .await
                 {
                     tracing::warn!(%err, "scheduler failed running condition probes");
                 }
-                if let Err(err) = runtime.run_proactive_pulses_at(now, config.pulse_interval).await
+                if let Err(err) = runtime
+                    .run_proactive_pulses_at(now, config.pulse_interval)
+                    .await
                 {
                     tracing::warn!(%err, "scheduler failed running proactive pulses");
                 }
@@ -351,10 +352,7 @@ impl Runtime {
                         RuntimeEvent::TriggerFired {
                             trigger: "condition_probe".into(),
                             session_id: MAIN_SESSION_ID.into(),
-                            reason: format!(
-                                "patrol scheduled {} compact task(s)",
-                                tasks.len()
-                            ),
+                            reason: format!("patrol scheduled {} compact task(s)", tasks.len()),
                         },
                     );
                 }
@@ -585,6 +583,7 @@ impl Runtime {
             agent_id: agent.id.clone(),
             kind: SessionKind::Background,
             engine: SessionEngine::Api,
+            model: None,
             target_device: None,
             acp_device: None,
             acp_host_device: None,
@@ -686,6 +685,7 @@ impl Runtime {
             agent_id: agent.id.clone(),
             kind: SessionKind::Background,
             engine: SessionEngine::Api,
+            model: None,
             target_device: None,
             acp_device: None,
             acp_host_device: None,
@@ -793,6 +793,10 @@ impl Runtime {
     ) -> Result<(), DomainError> {
         let session = if session_id == MAIN_SESSION_ID {
             self.sessions.load_or_create_main(agent_id).await?
+        } else if agent_id == HUB_AGENT_ID && is_hub_mind_session_id(session_id) {
+            self.sessions
+                .load_or_create_hub_mind(agent_id, session_id)
+                .await?
         } else {
             self.sessions.get(agent_id, session_id).await?
         };

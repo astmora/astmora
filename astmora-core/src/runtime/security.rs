@@ -375,7 +375,10 @@ impl ApprovalBroker {
         session_id: &str,
         approval_key: &str,
     ) -> bool {
-        let guard = self.session_allowlist.lock().expect("approval allowlist poisoned");
+        let guard = self
+            .session_allowlist
+            .lock()
+            .expect("approval allowlist poisoned");
         guard
             .get(&(agent_id.to_owned(), session_id.to_owned()))
             .is_some_and(|keys| keys.contains(approval_key))
@@ -383,8 +386,7 @@ impl ApprovalBroker {
 
     pub fn list_pending(&self) -> Vec<ApprovalRequest> {
         let guard = self.pending.lock().expect("pending approvals poisoned");
-        let mut out: Vec<ApprovalRequest> =
-            guard.values().map(|p| p.request.clone()).collect();
+        let mut out: Vec<ApprovalRequest> = guard.values().map(|p| p.request.clone()).collect();
         out.sort_by_key(|r| r.created_at);
         out
     }
@@ -806,9 +808,7 @@ fn match_project_deny_rules(
                     if matched {
                         return Some(GuardVerdict::Deny {
                             risk: RiskLevel::High,
-                            reason: format!(
-                                "command blocked by project deny rule `{rule}`"
-                            ),
+                            reason: format!("command blocked by project deny rule `{rule}`"),
                             summary: preview_cmd(cmd),
                         });
                     }
@@ -1152,8 +1152,9 @@ fn evaluate_pty_security(
             if policy.mode == PermissionMode::ReadOnly {
                 return GuardVerdict::Deny {
                     risk: RiskLevel::Medium,
-                    reason: "interactive shell `pty(action=\"start\")` is disabled in `read_only` mode"
-                        .to_owned(),
+                    reason:
+                        "interactive shell `pty(action=\"start\")` is disabled in `read_only` mode"
+                            .to_owned(),
                     summary: "pty start (interactive bash)".to_owned(),
                 };
             }
@@ -1275,11 +1276,7 @@ fn lexical_normalize(path: &Path) -> PathBuf {
     out
 }
 
-fn is_path_within_allowed_roots(
-    canon: &Path,
-    ws_canon: &Path,
-    extra_canons: &[PathBuf],
-) -> bool {
+fn is_path_within_allowed_roots(canon: &Path, ws_canon: &Path, extra_canons: &[PathBuf]) -> bool {
     if canon.starts_with(ws_canon) {
         return true;
     }
@@ -1580,8 +1577,7 @@ fn parse_shell_segments(input: &str) -> Vec<ShellSegment> {
         // Write redirection operators: `>`, `>>`, `1>`, `2>`, `&>`
         if ch == '>' {
             // Strip optional leading fd digits (`1`, `2`, `&`) attached to `>`
-            let is_fd_prefix =
-                cur_tok.len() == 1 && matches!(cur_tok.as_str(), "1" | "2" | "&");
+            let is_fd_prefix = cur_tok.len() == 1 && matches!(cur_tok.as_str(), "1" | "2" | "&");
             if is_fd_prefix {
                 cur_tok.clear();
             } else {
@@ -1793,8 +1789,16 @@ pub fn classify_shell_command(
         if bin.starts_with("mkfs")
             || matches!(
                 bin,
-                "fdisk" | "parted" | "wipefs" | "shutdown" | "reboot" | "poweroff" | "halt"
-                    | "diskpart" | "bcdedit" | "format.com"
+                "fdisk"
+                    | "parted"
+                    | "wipefs"
+                    | "shutdown"
+                    | "reboot"
+                    | "poweroff"
+                    | "halt"
+                    | "diskpart"
+                    | "bcdedit"
+                    | "format.com"
             )
         {
             return ShellRiskAssessment {
@@ -1914,10 +1918,17 @@ pub fn classify_shell_command(
         if bin == "git" {
             let sub = first_git_subcommand(args);
             match sub {
-                Some("status" | "log" | "diff" | "show" | "rev-parse" | "describe" | "ls-files" | "blame" | "grep") => {
+                Some(
+                    "status" | "log" | "diff" | "show" | "rev-parse" | "describe" | "ls-files"
+                    | "blame" | "grep",
+                ) => {
                     // Pure read-only git inspection
                 }
-                Some("branch") if !args.iter().any(|a| matches!(a.as_str(), "-d" | "-D" | "-m" | "-M")) => {
+                Some("branch")
+                    if !args
+                        .iter()
+                        .any(|a| matches!(a.as_str(), "-d" | "-D" | "-m" | "-M")) =>
+                {
                     // Listing branches is read-only
                 }
                 Some("push") => {
@@ -1976,8 +1987,18 @@ pub fn classify_shell_command(
         // System package managers & external state mutators
         if matches!(
             bin,
-            "apt" | "apt-get" | "yum" | "dnf" | "pacman" | "apk" | "brew" | "systemctl" | "service"
-                | "crontab" | "iptables" | "ufw"
+            "apt"
+                | "apt-get"
+                | "yum"
+                | "dnf"
+                | "pacman"
+                | "apk"
+                | "brew"
+                | "systemctl"
+                | "service"
+                | "crontab"
+                | "iptables"
+                | "ufw"
         ) {
             let sub = args
                 .iter()
@@ -2033,13 +2054,19 @@ pub fn classify_shell_command(
         }
 
         if bin == "docker"
-            && args
-                .first()
-                .is_some_and(|s| matches!(s.as_str(), "rm" | "rmi" | "prune" | "system" | "stop" | "kill"))
+            && args.first().is_some_and(|s| {
+                matches!(
+                    s.as_str(),
+                    "rm" | "rmi" | "prune" | "system" | "stop" | "kill"
+                )
+            })
         {
             highest.raise(
                 RiskLevel::Medium,
-                format!("container lifecycle command `docker {}` requires approval", args[0]),
+                format!(
+                    "container lifecycle command `docker {}` requires approval",
+                    args[0]
+                ),
                 format!("bash:docker_{}", args[0]),
                 false,
             );
@@ -2047,13 +2074,19 @@ pub fn classify_shell_command(
         }
 
         if bin == "kubectl"
-            && args
-                .first()
-                .is_some_and(|s| matches!(s.as_str(), "delete" | "apply" | "patch" | "scale" | "rollout"))
+            && args.first().is_some_and(|s| {
+                matches!(
+                    s.as_str(),
+                    "delete" | "apply" | "patch" | "scale" | "rollout"
+                )
+            })
         {
             highest.raise(
                 RiskLevel::Medium,
-                format!("cluster mutation command `kubectl {}` requires approval", args[0]),
+                format!(
+                    "cluster mutation command `kubectl {}` requires approval",
+                    args[0]
+                ),
                 format!("bash:kubectl_{}", args[0]),
                 false,
             );
@@ -2182,8 +2215,19 @@ fn is_catastrophic_rm_target(raw: &str, cwd_canon: &Path) -> bool {
     let canon = canonicalize_for_guard(&resolved);
     if matches!(
         canon.to_string_lossy().as_ref(),
-        "/" | "/etc" | "/usr" | "/bin" | "/sbin" | "/lib" | "/lib64" | "/boot" | "/var" | "/home"
-            | "/root" | "/sys" | "/proc" | "/dev"
+        "/" | "/etc"
+            | "/usr"
+            | "/bin"
+            | "/sbin"
+            | "/lib"
+            | "/lib64"
+            | "/boot"
+            | "/var"
+            | "/home"
+            | "/root"
+            | "/sys"
+            | "/proc"
+            | "/dev"
     ) {
         return true;
     }
@@ -2218,7 +2262,10 @@ fn preview_cmd_for_key(cmd: &str, approval_key: &str) -> String {
 
     if let Some(tok) = needle {
         if let Some(matched_line) = cmd.lines().map(str::trim).find(|line| {
-            !line.is_empty() && !line.starts_with('#') && !line.starts_with("echo ") && line.contains(tok)
+            !line.is_empty()
+                && !line.starts_with('#')
+                && !line.starts_with("echo ")
+                && line.contains(tok)
         }) {
             return preview_cmd(matched_line);
         }
@@ -2348,7 +2395,8 @@ mod tests {
         let data_c = canonicalize_for_guard(&data);
 
         // Chained catastrophic command after innocent `ls`
-        let r1 = classify_shell_command("ls -la && rm -rf /", &ws_c, &ws_c, &data_c, &[], true, true);
+        let r1 =
+            classify_shell_command("ls -la && rm -rf /", &ws_c, &ws_c, &data_c, &[], true, true);
         assert_eq!(r1.risk, RiskLevel::Critical);
 
         // Command substitution hiding `rm -rf ~`
@@ -2368,20 +2416,52 @@ mod tests {
         assert_eq!(r3.risk, RiskLevel::Critical);
 
         // Escalated git force push
-        let r4 = classify_shell_command("git status && git push --force", &ws_c, &ws_c, &data_c, &[], true, true);
+        let r4 = classify_shell_command(
+            "git status && git push --force",
+            &ws_c,
+            &ws_c,
+            &data_c,
+            &[],
+            true,
+            true,
+        );
         assert_eq!(r4.risk, RiskLevel::High);
 
         // Redirection escaping workspace
-        let r5 = classify_shell_command("echo hacked > /etc/hosts", &ws_c, &ws_c, &data_c, &[], true, true);
+        let r5 = classify_shell_command(
+            "echo hacked > /etc/hosts",
+            &ws_c,
+            &ws_c,
+            &data_c,
+            &[],
+            true,
+            true,
+        );
         assert_eq!(r5.risk, RiskLevel::High);
         assert!(r5.needs_outside_write);
 
         // Safe dev workflow inside workspace stays Low + readonly flag accurate
-        let r6 = classify_shell_command("git status && rg -n main src/", &ws_c, &ws_c, &data_c, &[], true, true);
+        let r6 = classify_shell_command(
+            "git status && rg -n main src/",
+            &ws_c,
+            &ws_c,
+            &data_c,
+            &[],
+            true,
+            true,
+        );
         assert_eq!(r6.risk, RiskLevel::Low);
         assert!(r6.strictly_readonly);
 
-        let r7 = classify_shell_command("cargo test --lib && echo done > /dev/null", &ws_c, &ws_c, &data_c, &[], true, true);
+        let r7 = classify_shell_command(
+            "cargo test --lib && echo done > /dev/null",
+            &ws_c,
+            &ws_c,
+            &data_c,
+            &[],
+            true,
+            true,
+        );
         assert_eq!(r7.risk, RiskLevel::Low);
         assert!(!r7.strictly_readonly);
     }
@@ -2396,7 +2476,14 @@ mod tests {
         let ro = SecurityPolicy::read_only();
 
         assert!(matches!(
-            evaluate_tool_security(&ro, "write", &json!({"path": "a.txt", "content": "x"}), &ws, &ws, &data),
+            evaluate_tool_security(
+                &ro,
+                "write",
+                &json!({"path": "a.txt", "content": "x"}),
+                &ws,
+                &ws,
+                &data
+            ),
             GuardVerdict::Deny { .. }
         ));
         assert!(matches!(
@@ -2404,7 +2491,14 @@ mod tests {
             GuardVerdict::Allow { sandbox: Some(sb) } if sb.level == SandboxLevel::ReadOnly
         ));
         assert!(matches!(
-            evaluate_tool_security(&ro, "bash", &json!({"command": "touch new_file"}), &ws, &ws, &data),
+            evaluate_tool_security(
+                &ro,
+                "bash",
+                &json!({"command": "touch new_file"}),
+                &ws,
+                &ws,
+                &data
+            ),
             GuardVerdict::Deny { .. }
         ));
     }
@@ -2471,17 +2565,41 @@ mod tests {
             "systemctl show astmora-frontend.service -p MainPID",
             "systemctl --user is-active astmora-frontend.service",
         ] {
-            let v = evaluate_tool_security(&policy, "bash", &json!({ "command": cmd }), &ws, &ws, &data);
-            assert!(matches!(v, GuardVerdict::Allow { .. }), "expected Allow for `{cmd}`, got {v:?}");
+            let v = evaluate_tool_security(
+                &policy,
+                "bash",
+                &json!({ "command": cmd }),
+                &ws,
+                &ws,
+                &data,
+            );
+            assert!(
+                matches!(v, GuardVerdict::Allow { .. }),
+                "expected Allow for `{cmd}`, got {v:?}"
+            );
         }
 
         // Mutating systemctl in a multi-line script must ask approval AND display the offending line, not `echo`.
         let multi = "echo \"=== STEP 2 ===\"\nsystemctl --user restart astmora-server.service";
-        let v = evaluate_tool_security(&policy, "bash", &json!({ "command": multi }), &ws, &ws, &data);
+        let v = evaluate_tool_security(
+            &policy,
+            "bash",
+            &json!({ "command": multi }),
+            &ws,
+            &ws,
+            &data,
+        );
         match v {
-            GuardVerdict::AskApproval { summary, approval_key, .. } => {
+            GuardVerdict::AskApproval {
+                summary,
+                approval_key,
+                ..
+            } => {
                 assert_eq!(approval_key, "bash:systemctl");
-                assert!(summary.contains("systemctl"), "summary should highlight trigger line, got: {summary}");
+                assert!(
+                    summary.contains("systemctl"),
+                    "summary should highlight trigger line, got: {summary}"
+                );
             }
             other => panic!("expected AskApproval, got {other:?}"),
         }

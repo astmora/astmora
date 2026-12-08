@@ -27,6 +27,7 @@ const OUTPUT_SETTLE_MS: u64 = 120;
 #[cfg(unix)]
 mod unix_pty {
     use std::{
+        collections::VecDeque,
         ffi::{c_char, c_int, c_ulong, CString},
         fs::File,
         io::{self, Read, Write},
@@ -36,7 +37,6 @@ mod unix_pty {
             atomic::{AtomicBool, AtomicU64, Ordering},
             Arc, Mutex,
         },
-        collections::VecDeque,
     };
 
     use tokio::sync::Notify;
@@ -326,12 +326,10 @@ mod unix_pty {
             if rc != 0 {
                 return Err(io::Error::from_raw_os_error(rc));
             }
-            let nul_pos = buf
-                .iter()
-                .position(|&b| b == 0)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unterminated ptsname"))?;
-            CString::new(&buf[..nul_pos])
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+            let nul_pos = buf.iter().position(|&b| b == 0).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "unterminated ptsname")
+            })?;
+            CString::new(&buf[..nul_pos]).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -748,7 +746,9 @@ impl PtyManager {
                 ));
             }
             if let Err(err) = s.proc.write_input(input.as_bytes()) {
-                return ToolExecutionOutput::err(format!("failed writing to pty `{pty_id}`: {err}"));
+                return ToolExecutionOutput::err(format!(
+                    "failed writing to pty `{pty_id}`: {err}"
+                ));
             }
         }
 
@@ -1182,7 +1182,10 @@ mod tests {
         assert!(w2.ok, "pty write2 failed: {}", w2.content);
         let w2p: Value = serde_json::from_str(&w2.content).unwrap();
         assert!(
-            w2p["output"].as_str().unwrap().contains("VALUE=hello_state_42"),
+            w2p["output"]
+                .as_str()
+                .unwrap()
+                .contains("VALUE=hello_state_42"),
             "expected preserved env var in PTY output, got: {}",
             w2p["output"]
         );
@@ -1312,7 +1315,10 @@ mod tests {
             "Landlock must deny outside write inside PTY! output={text}"
         );
         assert_eq!(std::fs::read_to_string(&ok_file).unwrap().trim(), "ok");
-        assert!(!escape_file.exists(), "outside file must not exist under PTY Landlock");
+        assert!(
+            !escape_file.exists(),
+            "outside file must not exist under PTY Landlock"
+        );
         mgr.close_all();
     }
 
@@ -1348,7 +1354,10 @@ mod tests {
 
         let secret = TempSecretFile::create("pty_reap_selftest", b"super-secret-token").unwrap();
         let secret_path = secret.path().to_path_buf();
-        assert!(secret_path.exists(), "precondition: temp secret file must exist");
+        assert!(
+            secret_path.exists(),
+            "precondition: temp secret file must exist"
+        );
 
         let mut env = BTreeMap::new();
         env.insert(
@@ -1380,7 +1389,11 @@ mod tests {
             "one-shot command must have exited: {}",
             out.content
         );
-        assert_eq!(parsed["exit_code"], 0, "unexpected exit code: {}", out.content);
+        assert_eq!(
+            parsed["exit_code"], 0,
+            "unexpected exit code: {}",
+            out.content
+        );
         assert!(
             parsed["output"].as_str().unwrap().contains("ONE_SHOT_OK"),
             "expected ONE_SHOT_OK in output, got: {}",
@@ -1538,11 +1551,17 @@ mod tests {
         assert!(out.ok, "pty start failed: {}", out.content);
         let parsed: Value = serde_json::from_str(&out.content).unwrap();
         assert!(
-            parsed["output"].as_str().unwrap().contains("FAST_WAKE_MARKER"),
+            parsed["output"]
+                .as_str()
+                .unwrap()
+                .contains("FAST_WAKE_MARKER"),
             "expected FAST_WAKE_MARKER in output, got: {}",
             out.content
         );
-        assert_eq!(parsed["running"], false, "one-shot command must have exited");
+        assert_eq!(
+            parsed["running"], false,
+            "one-shot command must have exited"
+        );
         assert!(
             elapsed < Duration::from_millis(1500),
             "wait_and_drain must not block until the 5s deadline (lost wakeup); took {elapsed:?}"

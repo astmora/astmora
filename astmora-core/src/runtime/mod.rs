@@ -40,13 +40,17 @@ pub mod web;
 pub mod worktree;
 
 #[cfg(test)]
+mod acp_parity_tests;
+#[cfg(test)]
 mod tests;
 
 pub use board_ops::{BoardContextMode, BoardCounts, BoardSnapshot, WindowAttentionView};
 pub use checkpoint::{
     CheckpointStore, CheckpointSummary, FileSnapshot, RewindReport, TurnCheckpoint,
 };
-pub use compact::{CompactPolicy, SessionHealthReport, SESSION_COMPACT_PACK_ID};
+pub use compact::{
+    render_compact_prompt, CompactPolicy, SessionHealthReport, SESSION_COMPACT_CAPABILITY_ID,
+};
 pub use context::{
     AssembleOptions, AssembledContext, ContextBudget, ContextManager, ContextPolicy,
     EmergencyPrefixAnchor,
@@ -64,34 +68,28 @@ pub use events::{BroadcastEvent, RuntimeEvent};
 pub use extensions::{
     EpisodeIngestPayload, EpisodeToolObservation, ExtensionRegistry, KnowledgeCapabilities,
     KnowledgeHit, KnowledgeProvider, KnowledgeSearchRequest, KnowledgeSectionContent,
-    KnowledgeSectionRequest, MemoryCapabilities, MemoryProvider, MemoryRecallRequest,
-    MemoryScopeContext, MemoryWriteRequest, MemoryWriteResult, PreTurnRecallRequest,
-    RecalledMemoryItem, RemoteAcpExecutor, RemoteDeviceContext, RemoteWorkspaceExecutor,
-    RuntimeHook, ToolApprovalPrompt, ToolContext, ToolHookDecision, ToolProvider,
+    KnowledgeSectionRequest, KnowledgeTreeRequest, MemoryCapabilities, MemoryProvider,
+    MemoryRecallRequest, MemoryScopeContext, MemoryWriteRequest, MemoryWriteResult,
+    PreTurnRecallRequest, RecalledMemoryItem, RemoteAcpExecutor, RemoteDeviceContext,
+    RemoteWorkspaceExecutor, RuntimeHook, ToolApprovalPrompt, ToolContext, ToolHookDecision,
+    ToolProvider,
 };
 pub use fork::{ForkRunRecord, ForkRunStatus};
 pub use git::{
     DiffFile, DiffHunk, DiffLine, DiffLineKind, GitCommitSummary, GitFileKind, GitFileStatus,
     GitRepoStatus, GitWorktreeListEntry,
 };
-pub use hooks::{ProjectHookRunner, PROJECT_HOOKS_EXTENSION_ID};
 pub use harness_eval::{
     run_harness_eval, run_tier2_golden_eval, EvalSuiteScope, GoldenCaseSpec, GoldenManifest,
     HarnessEvalOptions, HarnessEvalReport, Tier2CaseOutcome, Tier2EvalReport,
 };
-pub use kernel_bench::{
-    run_sealed_kernel_bench, KernelBenchReport, KernelBenchScenarioOutcome,
-};
-pub use related_tests::find_related_tests_hint;
-pub use steering::{
-    classify_turn_intent, evaluate_focus_nudge, is_discovery_bash_command,
-    is_readonly_bash_command, TurnFrictionTracker, TurnIntent,
-};
-pub use loop_guard::{DoomLoopDetector, LoopGuardAction};
+pub use hooks::{ProjectHookRunner, PROJECT_HOOKS_EXTENSION_ID};
+pub use kernel_bench::{run_sealed_kernel_bench, KernelBenchReport, KernelBenchScenarioOutcome};
 pub use lifecycle::{
     process_panic_count, read_soul_snapshot, record_process_panic, soul_snapshot_path,
     write_soul_snapshot, PendingTaskCarryover, RuntimeStatus, SoulSnapshot,
 };
+pub use loop_guard::{DoomLoopDetector, LoopGuardAction};
 pub use lsp::{EditDiagnostic, LspLanguage, LspManager};
 pub use mcp_bridge::{McpBridgeContext, McpBridgeResponse, McpHandsMode, MCP_PROTOCOL_VERSION};
 pub use memory_bench::{
@@ -104,11 +102,16 @@ pub use policy_file::{
     HookEvent, HookRule, LoadedProjectPolicy, PolicyFileConfig,
 };
 pub use pty::PtyManager;
+pub use related_tests::find_related_tests_hint;
 pub use sandbox::{probe_sandbox_status, SandboxConfig, SandboxLevel, SandboxStatus};
 pub use scheduler::SchedulerConfig;
 pub use security::{
     ApprovalBroker, ApprovalDecision, ApprovalRequest, GuardVerdict, PermissionMode,
     ReviewStageSpec, RiskLevel, SecurityPolicy,
+};
+pub use steering::{
+    classify_turn_intent, evaluate_focus_nudge, is_discovery_bash_command,
+    is_non_coding_walkthrough_category, is_readonly_bash_command, TurnFrictionTracker, TurnIntent,
 };
 pub use symbols::{DiagnosticEntry, SourceLang, SymbolEntry};
 pub use tool_defs::{bridge_hands_tool_definitions, bridge_tool_definitions, ToolSurfaceMode};

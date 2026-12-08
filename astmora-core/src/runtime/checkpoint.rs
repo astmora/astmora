@@ -121,11 +121,23 @@ impl CheckpointStore {
     fn file_path(&self, agent_id: &str, session_id: &str) -> PathBuf {
         let safe_agent: String = agent_id
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
         let safe_sid: String = session_id
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
         self.root_dir
             .join(safe_agent)
@@ -176,7 +188,10 @@ impl CheckpointStore {
             capture.git_root = Some(git_root);
         }
 
-        let mut guard = self.active.lock().expect("checkpoint active mutex poisoned");
+        let mut guard = self
+            .active
+            .lock()
+            .expect("checkpoint active mutex poisoned");
         guard.insert((agent_id.to_owned(), session_id.to_owned()), capture);
     }
 
@@ -190,7 +205,10 @@ impl CheckpointStore {
         parent_session_id: Option<&str>,
         target_path: &Path,
     ) {
-        let mut guard = self.active.lock().expect("checkpoint active mutex poisoned");
+        let mut guard = self
+            .active
+            .lock()
+            .expect("checkpoint active mutex poisoned");
         let capture = if guard.contains_key(&(agent_id.to_owned(), session_id.to_owned())) {
             guard.get_mut(&(agent_id.to_owned(), session_id.to_owned()))
         } else if let Some(parent_sid) = parent_session_id {
@@ -226,7 +244,10 @@ impl CheckpointStore {
     /// and persist the checkpoint if at least one file changed.
     pub fn finish_turn(&self, agent_id: &str, session_id: &str) -> Option<CheckpointSummary> {
         let mut cap = {
-            let mut guard = self.active.lock().expect("checkpoint active mutex poisoned");
+            let mut guard = self
+                .active
+                .lock()
+                .expect("checkpoint active mutex poisoned");
             guard.remove(&(agent_id.to_owned(), session_id.to_owned()))?
         };
 
@@ -254,7 +275,9 @@ impl CheckpointStore {
                 }
             }
 
-            if !cap.pre_dirty.is_empty() || !cap.pre_untracked.is_empty() || cap.before_tree.is_none()
+            if !cap.pre_dirty.is_empty()
+                || !cap.pre_untracked.is_empty()
+                || cap.before_tree.is_none()
             {
                 let (post_dirty, post_untracked) = scan_git_status(git_root);
 
@@ -327,7 +350,10 @@ impl CheckpointStore {
         };
         let summary = CheckpointSummary::from(&checkpoint);
 
-        let _lock = self.store_lock.lock().expect("checkpoint store lock poisoned");
+        let _lock = self
+            .store_lock
+            .lock()
+            .expect("checkpoint store lock poisoned");
         let mut list = self.load_unlocked(agent_id, session_id);
         list.push(checkpoint);
         if list.len() > MAX_CHECKPOINTS_PER_SESSION {
@@ -340,13 +366,19 @@ impl CheckpointStore {
 
     /// Discard an active capture without saving (e.g. if turn failed before doing work).
     pub fn cancel_turn(&self, agent_id: &str, session_id: &str) {
-        let mut guard = self.active.lock().expect("checkpoint active mutex poisoned");
+        let mut guard = self
+            .active
+            .lock()
+            .expect("checkpoint active mutex poisoned");
         guard.remove(&(agent_id.to_owned(), session_id.to_owned()));
     }
 
     /// Return checkpoint summaries for `(agent_id, session_id)`, newest first.
     pub fn list(&self, agent_id: &str, session_id: &str) -> Vec<CheckpointSummary> {
-        let _lock = self.store_lock.lock().expect("checkpoint store lock poisoned");
+        let _lock = self
+            .store_lock
+            .lock()
+            .expect("checkpoint store lock poisoned");
         let list = self.load_unlocked(agent_id, session_id);
         list.iter().rev().map(CheckpointSummary::from).collect()
     }
@@ -359,7 +391,10 @@ impl CheckpointStore {
         session_id: &str,
         checkpoint_id: Option<&str>,
     ) -> Result<RewindReport, DomainError> {
-        let _lock = self.store_lock.lock().expect("checkpoint store lock poisoned");
+        let _lock = self
+            .store_lock
+            .lock()
+            .expect("checkpoint store lock poisoned");
         let mut list = self.load_unlocked(agent_id, session_id);
         if list.is_empty() {
             return Err(DomainError::InvalidInput(
@@ -367,9 +402,10 @@ impl CheckpointStore {
             ));
         }
         let target_idx = match checkpoint_id.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(id) => list.iter().position(|cp| cp.id == id).ok_or_else(|| {
-                DomainError::InvalidInput(format!("未找到回滚快照 `{id}`"))
-            })?,
+            Some(id) => list
+                .iter()
+                .position(|cp| cp.id == id)
+                .ok_or_else(|| DomainError::InvalidInput(format!("未找到回滚快照 `{id}`")))?,
             None => list.len() - 1,
         };
 
@@ -387,7 +423,9 @@ impl CheckpointStore {
 
         // Fast, lossless Shadow Git Tree restore when available (covers bash/cargo fmt/rm/ACP edits too!).
         let mut used_shadow_tree = false;
-        if let (Some(git_root), Some(before_tree)) = (target_git_root.as_deref(), target_before_tree.as_deref()) {
+        if let (Some(git_root), Some(before_tree)) =
+            (target_git_root.as_deref(), target_before_tree.as_deref())
+        {
             if git_root.is_dir() {
                 let scratch = self.root_dir.join("_shadow_tmp");
                 if let Ok((restored, deleted)) =
@@ -443,7 +481,10 @@ impl CheckpointStore {
         session_id: &str,
         checkpoint_id: Option<&str>,
     ) -> Result<(CheckpointSummary, Vec<super::git::DiffFile>), String> {
-        let _lock = self.store_lock.lock().expect("checkpoint store lock poisoned");
+        let _lock = self
+            .store_lock
+            .lock()
+            .expect("checkpoint store lock poisoned");
         let list = self.load_unlocked(agent_id, session_id);
         if list.is_empty() {
             return Err("当前会话暂无回合改动快照".into());
@@ -521,10 +562,7 @@ fn display_rel_path(abs: &Path, workspace_root: &Path) -> String {
     let ws = workspace_root
         .canonicalize()
         .unwrap_or_else(|_| workspace_root.to_path_buf());
-    abs.strip_prefix(&ws)
-        .unwrap_or(abs)
-        .display()
-        .to_string()
+    abs.strip_prefix(&ws).unwrap_or(abs).display().to_string()
 }
 
 fn read_capped_bytes(path: &Path) -> Option<Vec<u8>> {
@@ -688,13 +726,33 @@ mod tests {
         let tmp = tempdir().unwrap();
         let ws = tmp.path().join("repo");
         std::fs::create_dir_all(&ws).unwrap();
-        Command::new("git").args(["init", "-q"]).current_dir(&ws).status().unwrap();
-        Command::new("git").args(["config", "user.email", "t@t.local"]).current_dir(&ws).status().unwrap();
-        Command::new("git").args(["config", "user.name", "Test"]).current_dir(&ws).status().unwrap();
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["config", "user.email", "t@t.local"])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["config", "user.name", "Test"])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
         let tracked = ws.join("lib.rs");
         std::fs::write(&tracked, "fn main() {}\n").unwrap();
-        Command::new("git").args(["add", "."]).current_dir(&ws).status().unwrap();
-        Command::new("git").args(["commit", "-q", "-m", "init"]).current_dir(&ws).status().unwrap();
+        Command::new("git")
+            .args(["add", "."])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-q", "-m", "init"])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
 
         let store = CheckpointStore::new(tmp.path().join(".data"));
         store.begin_turn("hub", "main", "acp:codex", "refactor lib", 4, &ws, true);
@@ -717,19 +775,43 @@ mod tests {
         let tmp = tempdir().unwrap();
         let ws = tmp.path().join("repo");
         std::fs::create_dir_all(&ws).unwrap();
-        Command::new("git").args(["init", "-q"]).current_dir(&ws).status().unwrap();
-        Command::new("git").args(["config", "user.email", "t@t.local"]).current_dir(&ws).status().unwrap();
-        Command::new("git").args(["config", "user.name", "Test"]).current_dir(&ws).status().unwrap();
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["config", "user.email", "t@t.local"])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["config", "user.name", "Test"])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
         let tracked = ws.join("app.rs");
         let staged_only = ws.join("staged.txt");
         std::fs::write(&tracked, "fn run() -> i32 { 1 }\n").unwrap();
         std::fs::write(&staged_only, "v1\n").unwrap();
-        Command::new("git").args(["add", "."]).current_dir(&ws).status().unwrap();
-        Command::new("git").args(["commit", "-q", "-m", "init"]).current_dir(&ws).status().unwrap();
+        Command::new("git")
+            .args(["add", "."])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-q", "-m", "init"])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
 
         // User already staged a change in `.git/index` before the turn starts.
         std::fs::write(&staged_only, "v2-staged\n").unwrap();
-        Command::new("git").args(["add", "staged.txt"]).current_dir(&ws).status().unwrap();
+        Command::new("git")
+            .args(["add", "staged.txt"])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
 
         let store = CheckpointStore::new(tmp.path().join(".data"));
         // Normal API turn (`capture_git_baseline = false`): shell/bash edits tracked file & creates untracked file
@@ -748,13 +830,19 @@ mod tests {
         let paths: Vec<&str> = diff_files.iter().map(|f| f.path.as_str()).collect();
         assert!(paths.contains(&"app.rs"), "paths={paths:?}");
         assert!(paths.contains(&"generated.txt"), "paths={paths:?}");
-        assert!(!paths.contains(&"staged.txt"), "unrelated file leaked: {paths:?}");
+        assert!(
+            !paths.contains(&"staged.txt"),
+            "unrelated file leaked: {paths:?}"
+        );
 
         // Rewind restores app.rs, deletes generated.txt, and leaves user's staged.txt intact in index!
         let report = store.rewind("hub", "main", Some(&cp.id)).unwrap();
         assert_eq!(report.restored_files, vec!["app.rs".to_owned()]);
         assert_eq!(report.deleted_files, vec!["generated.txt".to_owned()]);
-        assert_eq!(std::fs::read_to_string(&tracked).unwrap(), "fn run() -> i32 { 1 }\n");
+        assert_eq!(
+            std::fs::read_to_string(&tracked).unwrap(),
+            "fn run() -> i32 { 1 }\n"
+        );
         assert!(!created.exists());
         let cached = Command::new("git")
             .args(["diff", "--cached", "--name-only"])

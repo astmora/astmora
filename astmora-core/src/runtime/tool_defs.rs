@@ -13,6 +13,7 @@ pub const OPTIONAL_TOOL_GROUPS: &[&str] = &[
     "orchestration",
     "project",
     "parallel",
+    "group",
 ];
 
 /// Controls default tool schema exposure in `ContextManager::assemble`:
@@ -59,7 +60,6 @@ pub struct ToolAssemblyProfile {
     pub has_mcp_servers: bool,
     pub allow_direct_exec: bool,
     pub mode: RuntimeMode,
-    pub capability_plugin_enabled: bool,
     pub include_web_tools: bool,
     pub include_browser_tools: bool,
     pub include_credential_tool: bool,
@@ -128,7 +128,7 @@ pub fn tool_definitions_for_session_with_options(
     has_mcp_servers: bool,
     allow_direct_exec: bool,
     mode: RuntimeMode,
-    capability_plugin_enabled: bool,
+    _capability_plugin_enabled: bool,
 ) -> Vec<ToolDefinition> {
     tool_definitions_for_profile(&ToolAssemblyProfile {
         kind,
@@ -137,7 +137,6 @@ pub fn tool_definitions_for_session_with_options(
         has_mcp_servers,
         allow_direct_exec,
         mode,
-        capability_plugin_enabled,
         include_web_tools: true,
         include_browser_tools: true,
         include_credential_tool: true,
@@ -155,8 +154,6 @@ pub fn tool_definitions_for_session_with_options(
 /// Prefix order invariant for KV cache stability:
 /// `[core orthogonal tools] -> [hub core tools (if Hub)] -> [activate_tools (if enabled)] -> [baseline optional groups in canonical order] -> [mcp_call (if MCP servers)] -> [activated optional groups strictly appended at the tail in activation order]`.
 pub fn tool_definitions_for_profile(p: &ToolAssemblyProfile) -> Vec<ToolDefinition> {
-    let expose_capability_pkg =
-        p.mode != RuntimeMode::ConsumerApp || p.capability_plugin_enabled;
     if p.kind == SessionKind::Compact {
         return vec![def_session_compact_inspect(), def_session_compact_apply()];
     }
@@ -197,12 +194,12 @@ pub fn tool_definitions_for_profile(p: &ToolAssemblyProfile) -> Vec<ToolDefiniti
     if p.is_hub && p.kind == SessionKind::Fork {
         defs.push(def_capability_registry_for_mode(p.mode));
         defs.push(def_capability_forge_for_mode(p.mode));
-    } else if p.is_hub && matches!(p.kind, SessionKind::Main | SessionKind::Background) && p.include_orchestration_tools {
+    } else if p.is_hub
+        && matches!(p.kind, SessionKind::Main | SessionKind::Background)
+        && p.include_orchestration_tools
+    {
         defs.push(def_capability_registry_for_mode(p.mode));
         defs.push(def_capability_forge_for_mode(p.mode));
-        if expose_capability_pkg {
-            defs.push(def_capability_pkg_for_mode(p.mode));
-        }
         defs.push(def_agent_foundry());
         defs.push(def_hub_orchestrate());
         defs.push(def_hub_session_list());
@@ -269,7 +266,11 @@ fn push_if_missing_name(defs: &mut Vec<ToolDefinition>, tool: ToolDefinition) {
 /// tail of `defs`, honoring the profile's `include_*` guards and deduplicating by tool `name`.
 /// Public so `ContextManager::assemble` can append activated groups in exact activation order
 /// while keeping Round-0 definitions byte-identical (KV cache prefix invariance).
-pub fn append_optional_tool_group(defs: &mut Vec<ToolDefinition>, p: &ToolAssemblyProfile, group: &str) {
+pub fn append_optional_tool_group(
+    defs: &mut Vec<ToolDefinition>,
+    p: &ToolAssemblyProfile,
+    group: &str,
+) {
     let group = group.trim();
     match group {
         "web" if p.include_web_tools => {
@@ -298,7 +299,9 @@ pub fn append_optional_tool_group(defs: &mut Vec<ToolDefinition>, p: &ToolAssemb
             }
             _ => {}
         },
-        "parallel" if p.allow_fork && matches!(p.kind, SessionKind::Main | SessionKind::Background) => {
+        "parallel"
+            if p.allow_fork && matches!(p.kind, SessionKind::Main | SessionKind::Background) =>
+        {
             push_if_missing_name(defs, def_session_open());
             push_if_missing_name(defs, def_session_status());
             push_if_missing_name(defs, def_session_close());
@@ -319,6 +322,10 @@ pub fn append_optional_tool_group(defs: &mut Vec<ToolDefinition>, p: &ToolAssemb
                     }
                 }
                 SessionKind::Background => {
+                    push_if_missing_name(defs, def_schedule());
+                    if p.is_hub {
+                        push_if_missing_name(defs, def_dag_board());
+                    }
                     if p.allow_fork {
                         push_if_missing_name(defs, def_session_open());
                         push_if_missing_name(defs, def_session_status());
@@ -338,7 +345,7 @@ pub fn append_optional_tool_group(defs: &mut Vec<ToolDefinition>, p: &ToolAssemb
 fn def_activate_tools() -> ToolDefinition {
     ToolDefinition {
         name: "activate_tools".into(),
-        description: "On-demand mount deferred tool groups at tail for next round: project (overview/board/workspace/equip SOP), parallel (session_open/status/close), memory (recall/write/kb), web, browser, credential, pty, orchestration.".into(),
+        description: "On-demand mount deferred tool groups at tail for next round: group (group chat history/search/members/post/tasks), project (overview/board/workspace/equip SOP), parallel (session_open/status/close), memory (recall/write/kb), web, browser, credential, pty, orchestration.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -346,7 +353,7 @@ fn def_activate_tools() -> ToolDefinition {
                     "type": "array",
                     "items": {
                         "type": "string",
-                        "enum": ["project", "parallel", "memory", "web", "browser", "credential", "pty", "orchestration"]
+                        "enum": ["group", "project", "parallel", "memory", "web", "browser", "credential", "pty", "orchestration"]
                     }
                 }
             },
@@ -377,6 +384,97 @@ pub fn bridge_tool_definitions() -> Vec<ToolDefinition> {
     defs.extend(pluggable_knowledge_tool_definitions(false));
     defs.push(def_collab_send());
     defs
+}
+
+/// Tools an ACP engine sees on `tools/list`. Everything else stays behind `mcp_call`.
+pub fn bridge_advertised_tool_definitions() -> Vec<ToolDefinition> {
+    bridge_advertised_tool_definitions_for_context(false, false)
+}
+
+/// Context-aware advertised bridge tools: workspace fallback actions (`read`/`write`/`bash`/...)
+/// are only advertised in Brain/Hands split mode (`include_hands_fallback == true`), and mutating
+/// actions are omitted when `read_only == true`.
+pub fn bridge_advertised_tool_definitions_for_context(
+    include_hands_fallback: bool,
+    read_only: bool,
+) -> Vec<ToolDefinition> {
+    vec![
+        def_memory_recall(),
+        def_memory_write(),
+        def_schedule(),
+        def_bridge_catalog_with_options(include_hands_fallback, read_only),
+    ]
+}
+
+fn def_bridge_catalog_with_options(include_hands_fallback: bool, read_only: bool) -> ToolDefinition {
+    let mut actions = vec![
+        "list_servers",
+        "list_tools",
+        "list_host",
+        "describe_host",
+        "call_host",
+    ];
+    if !read_only {
+        actions.insert(2, "call_tool");
+    }
+    if include_hands_fallback {
+        actions.extend(["read", "glob", "grep"]);
+        if !read_only {
+            actions.extend(["write", "edit", "apply_patch", "bash"]);
+        }
+    }
+
+    let mut props = json!({
+        "action": {
+            "type": "string",
+            "enum": actions
+        },
+        "mcp_id": { "type": "string", "description": "Plugin MCP id from list_servers." },
+        "tool_name": { "type": "string", "description": "Plugin tool or host tool name." },
+        "arguments": { "type": "object", "description": "Tool arguments object (supported for call_tool, call_host, and hands fallback actions)." },
+        "refresh": { "type": "boolean" },
+        "timeout_sec": { "type": "integer", "minimum": 1, "maximum": 180 }
+    });
+    if include_hands_fallback {
+        if let Some(map) = props.as_object_mut() {
+            map.insert("path".into(), json!({ "type": "string" }));
+            map.insert("start_line".into(), json!({ "type": "integer", "minimum": 1 }));
+            map.insert("end_line".into(), json!({ "type": "integer", "minimum": 1 }));
+            map.insert("tail_lines".into(), json!({ "type": "integer", "minimum": 1, "maximum": 800 }));
+            map.insert("pattern".into(), json!({ "type": "string" }));
+            map.insert("glob".into(), json!({ "type": "string" }));
+            map.insert("case_insensitive".into(), json!({ "type": "boolean" }));
+            map.insert("fixed_strings".into(), json!({ "type": "boolean" }));
+            map.insert("context_lines".into(), json!({ "type": "integer", "minimum": 0, "maximum": 5 }));
+            map.insert("limit".into(), json!({ "type": "integer", "minimum": 1, "maximum": 2000 }));
+            if !read_only {
+                map.insert("content".into(), json!({ "type": "string" }));
+                map.insert("old_text".into(), json!({ "type": "string" }));
+                map.insert("new_text".into(), json!({ "type": "string" }));
+                map.insert("replace_all".into(), json!({ "type": "boolean" }));
+                map.insert("patch".into(), json!({ "type": "string" }));
+                map.insert("command".into(), json!({ "type": "string" }));
+                map.insert("cwd".into(), json!({ "type": "string" }));
+                map.insert("timeout".into(), json!({ "type": "integer", "minimum": 1, "maximum": 300 }));
+            }
+        }
+    }
+
+    let description = if include_hands_fallback {
+        "On-demand catalog for plugins and host tools. list_servers returns each plugin id and a one-line description with no schema; list_tools loads one plugin's schema; call_tool runs one plugin tool. list_host / describe_host / call_host do the same for unlisted host tools. In Brain/Hands split mode, read, write, edit, apply_patch, glob, grep, and bash run on the hands host when the engine has no built-in file or terminal tool (pass fields either top-level or inside `arguments`)."
+    } else {
+        "On-demand catalog for plugins and host tools. list_servers returns each plugin id and a one-line description with no schema; list_tools loads one plugin's schema; call_tool runs one plugin tool. list_host / describe_host / call_host do the same for host tools that are not already listed (memory and schedule)."
+    };
+
+    ToolDefinition {
+        name: "mcp_call".into(),
+        description: description.into(),
+        parameters: json!({
+            "type": "object",
+            "properties": props,
+            "required": ["action"]
+        }),
+    }
 }
 
 /// Target Hands workspace/shell tools dynamically exposed over the MCP bridge when Brain != Hands
@@ -919,13 +1017,27 @@ pub fn pluggable_memory_tool_definitions(supports_deep_recall: bool) -> Vec<Tool
 pub fn pluggable_knowledge_tool_definitions(supports_deep_research: bool) -> Vec<ToolDefinition> {
     let mut defs = vec![
         ToolDefinition {
+            name: "kb_tree".into(),
+            description: "Browse mounted Knowledge Base collections and directory tree with compact L0/L1 summaries before opening L2 sections (`kb_search` / `kb_read_section`).".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "collection_id": { "type": "string", "description": "Optional KB collection filter." },
+                    "path_prefix": { "type": "string", "description": "Optional subdirectory path prefix (e.g. 'projects/acme/' or 'infra/db')." },
+                    "depth": { "type": "integer", "minimum": 1, "maximum": 6, "description": "Max directory depth to expand (default 2)." },
+                    "include_docs": { "type": "boolean", "description": "Include per-document L0/L1 entries inside directories (default true)." }
+                }
+            }),
+        },
+        ToolDefinition {
             name: "kb_search".into(),
-            description: "Search mounted Knowledge Base documents (hierarchical TOC + hybrid FTS5/vector) with exact section citations and cross-linked memory caveats.".into(),
+            description: "Search mounted Knowledge Base documents (hierarchical TOC + hybrid FTS5/vector) with exact section citations, optional `path_prefix` directory scoping, and cross-linked memory caveats.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "query": { "type": "string" },
                     "collection_id": { "type": "string", "description": "Optional KB collection filter." },
+                    "path_prefix": { "type": "string", "description": "Optional directory/file path prefix to scope search to a subtree (e.g. 'projects/acme/')." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 20 }
                 },
                 "required": ["query"]
@@ -954,6 +1066,7 @@ pub fn pluggable_knowledge_tool_definitions(supports_deep_research: bool) -> Vec
                 "properties": {
                     "query": { "type": "string" },
                     "collection_id": { "type": "string" },
+                    "path_prefix": { "type": "string", "description": "Optional directory/file path prefix filter." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 20 }
                 },
                 "required": ["query"]
@@ -1012,7 +1125,8 @@ pub(crate) fn def_session_open() -> ToolDefinition {
                 "keep_open": { "type": "boolean" },
                 "worktree": { "type": "boolean", "description": "Isolate this Fork inside its own git worktree branch (OS sandbox locked to worktree; auto-cleaned if unchanged)." },
                 "dag_id": { "type": "string", "description": "Optional Main-Session DAG ID to bind this execution window to." },
-                "dag_node_id": { "type": "string", "description": "Optional DAG node ID inside `dag_id` executed by this window." }
+                "dag_node_id": { "type": "string", "description": "Optional DAG node ID inside `dag_id` executed by this window." },
+                "reuse_session_id": { "type": "string", "description": "Optional archived/closed Fork `session_id` (discovered via `session_status`) to reopen and continue a recent related subtask. Enforces entry-count & TTL bounds and falls back cleanly to a fresh Fork if ineligible." }
             },
             "required": ["goal"]
         }),
@@ -1022,11 +1136,13 @@ pub(crate) fn def_session_open() -> ToolDefinition {
 pub(crate) fn def_session_status() -> ToolDefinition {
     ToolDefinition {
         name: "session_status".into(),
-        description: "Get status/summary of a Fork (`session_id`) or list all Forks.".into(),
+        description: "Get status/summary of a Fork (`session_id`) or list active and recent reusable archived Forks.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
-                "session_id": { "type": "string" }
+                "session_id": { "type": "string" },
+                "include_archived": { "type": "boolean", "description": "Include recent reusable archived Fork windows within TTL & size bounds (default true when `session_id` is omitted)." },
+                "limit": { "type": "integer", "description": "Max archived reusable windows to list (default 10, max 30)." }
             }
         }),
     }
@@ -1049,11 +1165,12 @@ fn def_session_done() -> ToolDefinition {
 pub(crate) fn def_session_close() -> ToolDefinition {
     ToolDefinition {
         name: "session_close".into(),
-        description: "Cancel and remove a Fork sub-session's hot file (transcript stays archived).".into(),
+        description: "Cancel and clean up a Fork sub-session, or soft-archive it (`archive: true`) for bounded later reuse.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
-                "session_id": { "type": "string" }
+                "session_id": { "type": "string" },
+                "archive": { "type": "boolean", "description": "When true, soft-archive the Fork (`SessionStatus::Closed`, preserving warm context for later `session_open(reuse_session_id=...)`) instead of removing the hot file." }
             },
             "required": ["session_id"]
         }),
@@ -1102,16 +1219,20 @@ fn def_capability_registry_for_mode(mode: RuntimeMode) -> ToolDefinition {
     if mode == RuntimeMode::ConsumerApp {
         return ToolDefinition {
             name: "capability_registry".into(),
-            description: "Hub meta-tool (ConsumerApp read-only): list or inspect locally installed capability packs, global skills, MCP servers, and expert blueprints.".into(),
+            description: "Hub meta-tool (ConsumerApp read-only): search, list, or inspect locally installed plugins, global skills, MCP servers, and expert blueprints.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["list", "inspect"],
-                        "description": "Read-only registry inspection."
+                        "enum": ["search", "list", "inspect"],
+                        "description": "Read-only registry discovery (`search` returns compact top-K matches; `list` dumps full inventory; `inspect` reads full detail)."
                     },
-                    "pack_id": { "type": "string", "description": "Capability pack ID to inspect." },
+                    "query": { "type": "string", "description": "Natural-language task or capability query for `search`." },
+                    "kind": { "type": "string", "enum": ["all", "plugin", "skill", "blueprint"], "description": "Optional capability kind filter for `search`." },
+                    "category": { "type": "string", "description": "Optional domain category filter for `search` (e.g. media, engineering, operations, office, life)." },
+                    "limit": { "type": "integer", "description": "Maximum search hits to return (default 6, max 20)." },
+                    "plugin_id": { "type": "string", "description": "Plugin ID to inspect." },
                     "skill_id": { "type": "string", "description": "Global skill ID when inspecting a shared skill." },
                     "blueprint_id": { "type": "string", "description": "Blueprint ID when inspecting a specialist blueprint." }
                 },
@@ -1125,35 +1246,32 @@ fn def_capability_registry_for_mode(mode: RuntimeMode) -> ToolDefinition {
 fn def_capability_registry() -> ToolDefinition {
     ToolDefinition {
         name: "capability_registry".into(),
-        description: "Hub meta-tool: list or inspect capability packs, global skills, MCP servers, and expert blueprints; register or update capability packs (`PACK.yaml`/`PROMPT.md`/`QUALITY_BAR.md`) and save reusable agent blueprints.".into(),
+        description: "Hub meta-tool: search, list, or inspect plugins, global skills, MCP servers, and expert blueprints; save reusable agent blueprints.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["list", "inspect", "register_pack", "update_pack", "save_blueprint"],
-                    "description": "Registry operation."
+                    "enum": ["search", "list", "inspect", "save_blueprint"],
+                    "description": "Registry operation (`search` for targeted top-K discovery, `list` for full inventory, `inspect` for detail, `save_blueprint` to persist)."
                 },
-                "pack_id": { "type": "string", "description": "Capability pack ID (e.g. 'coding', 'infra-telemetry')." },
+                "query": { "type": "string", "description": "Natural-language task or capability query for `search`." },
+                "kind": { "type": "string", "enum": ["all", "plugin", "skill", "blueprint"], "description": "Optional capability kind filter for `search`." },
+                "limit": { "type": "integer", "description": "Maximum search hits to return (default 6, max 20)." },
+                "plugin_id": { "type": "string", "description": "Plugin ID (e.g. 'browser', 'web', 'product-experience')." },
                 "skill_id": { "type": "string", "description": "Global skill ID when inspecting a shared skill." },
                 "blueprint_id": { "type": "string", "description": "Blueprint ID when inspecting or saving a specialist blueprint." },
-                "name": { "type": "string", "description": "Human-readable name for the pack or blueprint." },
-                "version": { "type": "string", "description": "Semantic version (default '0.1.0')." },
+                "name": { "type": "string", "description": "Human-readable name for the blueprint." },
+                "version": { "type": "string", "description": "Semantic version (default '1.0.0')." },
                 "category": {
                     "type": "string",
                     "enum": ["office", "media", "creative", "data", "engineering", "operations", "life", "meta"],
                     "description": "Canonical domain category (office=办公与文档, media=视频与音画, creative=视觉与写作, data=数据与科研, engineering=研发与工程, operations=运维与自动化, life=生活与跨端, meta=内核与自进化)."
                 },
-                "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional fine-grained capability tags (e.g. ['pdf', 'excel', 'word'])." },
                 "description": { "type": "string", "description": "Concise purpose statement." },
-                "main_skills": { "type": "array", "items": { "type": "string" }, "description": "Lightweight skill IDs mounted in Main windows." },
-                "fork_skills": { "type": "array", "items": { "type": "string" }, "description": "Heavy execution skill IDs mounted in Fork windows." },
-                "required_tools": { "type": "array", "items": { "type": "string" }, "description": "Required atomic tools." },
-                "prompt_md": { "type": "string", "description": "Markdown contents for `PROMPT.md`." },
-                "quality_bar_md": { "type": "string", "description": "Markdown contents for `QUALITY_BAR.md`." },
                 "persona": { "type": "string", "description": "Optional legacy persona hint (prefer concise role guidance in `system_prompt`)." },
                 "workflow": { "type": "string", "description": "Optional legacy workflow hint." },
-                "capability_packs": { "type": "array", "items": { "type": "string" }, "description": "Blueprint capability packs (supports subset syntax like 'coding[fix-bug]' and optional '@version')." },
+                "plugins": { "type": "array", "items": { "type": "string" }, "description": "Blueprint mounted plugin IDs." },
                 "extra_skills": { "type": "array", "items": { "type": "string" }, "description": "Blueprint optional extra skills." },
                 "trigger": { "type": "string", "enum": ["event_only", "condition_probe", "proactive_pulse"], "description": "Blueprint trigger mode." },
                 "owned_projects": { "type": "array", "items": { "type": "string" }, "description": "Blueprint default owned projects." },
@@ -1172,7 +1290,9 @@ fn def_capability_forge_for_mode(mode: RuntimeMode) -> ToolDefinition {
     if mode == RuntimeMode::ConsumerApp {
         return ToolDefinition {
             name: "capability_forge".into(),
-            description: "Hub meta-tool (ConsumerApp): connect local/private MCP servers (`connect_mcp`).".into(),
+            description:
+                "Hub meta-tool (ConsumerApp): connect local/private MCP servers (`connect_mcp`)."
+                    .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1200,22 +1320,21 @@ fn def_capability_forge_for_mode(mode: RuntimeMode) -> ToolDefinition {
 fn def_capability_forge() -> ToolDefinition {
     ToolDefinition {
         name: "capability_forge".into(),
-        description: "Hub meta-tool: forge standard `agentskills.io` `SKILL.md` documents, write executable deterministic scripts (`scripts/`), register declarative MCP server bridges (`connect_mcp`), and run structural + live smoke verification (`verify_pack`) before shipping.".into(),
+        description: "Hub meta-tool: forge standard `SKILL.md` documents, write executable deterministic scripts (`scripts/`), and register declarative MCP server bridges (`connect_mcp`).".into(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["write_skill", "write_script", "connect_mcp", "verify_pack"],
+                    "enum": ["write_skill", "write_script", "connect_mcp"],
                     "description": "Forge operation."
                 },
-                "pack_id": { "type": "string", "description": "Target capability pack ID (omit in `write_skill` to write a global shared skill)." },
+                "plugin_id": { "type": "string", "description": "Target plugin ID (omit in `write_skill` to write a global shared skill)." },
                 "skill_id": { "type": "string", "description": "Target skill ID." },
                 "name": { "type": "string", "description": "Display name for `SKILL.md` frontmatter." },
                 "description": { "type": "string", "description": "One-line description for `SKILL.md` or MCP server." },
                 "tools": { "type": "array", "items": { "type": "string" }, "description": "Tool names referenced by this skill." },
-                "body": { "type": "string", "description": "Markdown SOP body for `SKILL.md`." },
-                "slot": { "type": "string", "enum": ["main", "fork"], "description": "When writing a pack skill, auto-register `skill_id` into `main_skills` or `fork_skills` in `PACK.yaml`." },
+                "body": { "type": "string", "description": "Markdown body for `SKILL.md`." },
                 "filename": { "type": "string", "description": "Script filename for `write_script` (e.g. 'probe.py', 'verify.sh')." },
                 "content": { "type": "string", "description": "Full script source code for `write_script`." },
                 "mcp_id": { "type": "string", "description": "Unique MCP server ID for `connect_mcp`." },
@@ -1224,102 +1343,7 @@ fn def_capability_forge() -> ToolDefinition {
                 "args": { "type": "array", "items": { "type": "string" }, "description": "CLI arguments for stdio MCP server." },
                 "url": { "type": "string", "description": "Endpoint URL for HTTP MCP server." },
                 "env_keys": { "type": "array", "items": { "type": "string" }, "description": "Environment variable names required by the MCP server (names only, never raw secrets)." },
-                "enabled": { "type": "boolean", "description": "Whether the MCP server is enabled (default true)." },
-                "smoke_command": { "type": "string", "description": "Optional live shell command executed during `verify_pack` to verify real output and exit code 0." },
-                "cwd": { "type": "string", "description": "Optional working directory for `smoke_command`." },
-                "timeout_sec": { "type": "integer", "minimum": 1, "maximum": 180, "description": "Timeout in seconds for `smoke_command` (default 60)." }
-            },
-            "required": ["action"]
-        }),
-    }
-}
-
-fn def_capability_pkg_for_mode(mode: RuntimeMode) -> ToolDefinition {
-    if mode == RuntimeMode::ConsumerApp {
-        return ToolDefinition {
-            name: "capability_pkg".into(),
-            description: "Hub meta-tool (ConsumerApp): manage Capability Pack & Blueprint Tap repositories (`tap_*`, `search`, `search_blueprints`, `inspect`, `doctor`), zero-trust staging & audit installation (`fetch_to_staging`, `audit_staging`, `approve_staging`, `reject_staging`, `adapt_staging`, `install_blueprint`, `rollback_pack`), and telemetry degradation inspection (`telemetry_candidates`, `audit_log`).".into(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": [
-                            "tap_list", "tap_add", "tap_remove", "tap_update",
-                            "search", "search_blueprints", "inspect", "doctor",
-                            "fetch_to_staging", "audit_staging", "approve_staging", "reject_staging", "adapt_staging",
-                            "install_blueprint", "rollback_pack",
-                            "telemetry_candidates", "audit_log"
-                        ]
-                    },
-                    "tap_name": { "type": "string" },
-                    "url": { "type": "string" },
-                    "branch": { "type": "string" },
-                    "trust_tier": { "type": "string" },
-                    "query": { "type": "string" },
-                    "spec": { "type": "string", "description": "Pack or blueprint spec like 'ops-triage', 'official/ops-triage@^1.0', or 'official/ops-guardian'." },
-                    "pack_id": { "type": "string" },
-                    "blueprint_id": { "type": "string", "description": "Blueprint ID for `install_blueprint`." },
-                    "auto_install_packs": { "type": "boolean", "description": "For `install_blueprint`: automatically zero-trust install missing dependency packs declared by the blueprint (default true)." },
-                    "staging_id": { "type": "string" },
-                    "target_pack_id": { "type": "string" },
-                    "rewritten_skills": { "type": "object" },
-                    "notes": { "type": "string" },
-                    "model": { "type": "string" },
-                    "llm_audit": { "type": "boolean" },
-                    "source_tap": { "type": "string" },
-                    "git_tag": { "type": "string" },
-                    "git_commit": { "type": "string" }
-                },
-                "required": ["action"]
-            }),
-        };
-    }
-    def_capability_pkg()
-}
-
-fn def_capability_pkg() -> ToolDefinition {
-    ToolDefinition {
-        name: "capability_pkg".into(),
-        description: "Hub meta-tool: manage Homebrew/npm-style Capability Pack & Blueprint Taps, zero-trust staging & 3-stage anti-injection audit (approve/adapt/reject), blueprint installation & publishing (`search_blueprints`/`install_blueprint`/`publish_blueprint`), multi-model eval (`eval_pack`), dependency doctor, overlay promotion, sanitized Git publishing, rollback, and telemetry-driven candidate inspection.".into(),
-        parameters: json!({
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": [
-                        "tap_list", "tap_add", "tap_remove", "tap_update",
-                        "search", "search_blueprints", "inspect", "doctor",
-                        "fetch_to_staging", "audit_staging", "approve_staging", "reject_staging", "adapt_staging",
-                        "install_blueprint", "publish_blueprint",
-                        "eval_pack", "promote_overlay", "publish_pack", "rollback_pack", "export_pack",
-                        "telemetry_candidates", "audit_log"
-                    ]
-                },
-                "tap_name": { "type": "string" },
-                "url": { "type": "string" },
-                "branch": { "type": "string" },
-                "trust_tier": { "type": "string" },
-                "query": { "type": "string" },
-                "spec": { "type": "string", "description": "Pack or blueprint spec like 'ops-triage', 'official/ops-triage@^1.0', or local path/tarball." },
-                "pack_id": { "type": "string" },
-                "blueprint_id": { "type": "string", "description": "Blueprint ID for install_blueprint / publish_blueprint." },
-                "auto_install_packs": { "type": "boolean", "description": "For install_blueprint: automatically zero-trust install missing dependency packs declared by the blueprint (default true)." },
-                "skill_id": { "type": "string" },
-                "staging_id": { "type": "string" },
-                "target_pack_id": { "type": "string" },
-                "rewritten_skills": { "type": "object", "description": "Map of skill_id -> clean rewritten SKILL.md for adapt_staging." },
-                "notes": { "type": "string" },
-                "model": { "type": "string", "description": "Target LLM model ID for eval_pack / doctor." },
-                "llm_audit": { "type": "boolean", "description": "Run Pass 2 isolated zero-tool LLM audit during staging verification." },
-                "force_generic": { "type": "boolean" },
-                "bump": { "type": "string", "description": "SemVer bump for publish_pack: patch|minor|major|none|<explicit>" },
-                "changelog": { "type": "string" },
-                "format": { "type": "string", "enum": ["astpack", "agentskills"] },
-                "output_path": { "type": "string" },
-                "source_tap": { "type": "string" },
-                "git_tag": { "type": "string" },
-                "git_commit": { "type": "string" }
+                "enabled": { "type": "boolean", "description": "Whether the MCP server is enabled (default true)." }
             },
             "required": ["action"]
         }),
@@ -1329,7 +1353,7 @@ fn def_capability_pkg() -> ToolDefinition {
 fn def_agent_foundry() -> ToolDefinition {
     ToolDefinition {
         name: "agent_foundry".into(),
-        description: "Hub meta-tool: list/inspect agents, spawn new specialist agents (`create` or `create_from_blueprint`), incrementally sync an existing specialist with an upgraded blueprint (`sync_from_blueprint`), hot-patch capability packs/skills without restart (`patch_capabilities`), update config (`update`), or retire derived agents with zero domain asset loss (`retire`).".into(),
+        description: "Hub meta-tool: list/inspect agents, spawn new specialist agents (`create` or `create_from_blueprint`), incrementally sync an existing specialist with an upgraded blueprint (`sync_from_blueprint`), hot-patch plugins/skills without restart (`patch_capabilities`), update config (`update`), or retire derived agents with zero domain asset loss (`retire`).".into(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -1346,22 +1370,28 @@ fn def_agent_foundry() -> ToolDefinition {
                 "category": {
                     "type": "string",
                     "enum": ["office", "media", "creative", "data", "engineering", "operations", "life", "meta"],
-                    "description": "Canonical domain category (office|media|creative|data|engineering|operations|life|meta). Auto-inferred from blueprint or capability_packs if omitted."
+                    "description": "Canonical domain category (office|media|creative|data|engineering|operations|life|meta). Auto-inferred from blueprint or plugins if omitted."
                 },
                 "persona": { "type": "string", "description": "Axis 1: persona (e.g. 'pragmatic_owner', 'warm_companion', 'skeptic_auditor')." },
                 "workflow": { "type": "string", "description": "Axis 2: workflow cadence." },
-                "capability_packs": { "type": "array", "items": { "type": "string" }, "description": "Axis 3: mounted capability packs (supports subset syntax like 'writing[copy-polish]')." },
-                "extra_skills": { "type": "array", "items": { "type": "string" }, "description": "Additional fine-grained skills." },
-                "add_packs": { "type": "array", "items": { "type": "string" }, "description": "Packs to hot-add in `patch_capabilities` or `create_from_blueprint`." },
-                "remove_packs": { "type": "array", "items": { "type": "string" }, "description": "Packs to hot-remove in `patch_capabilities`." },
-                "set_packs": { "type": "array", "items": { "type": "string" }, "description": "Replace entire `capability_packs` list in `patch_capabilities`." },
+                "extra_skills": { "type": "array", "items": { "type": "string" }, "description": "Additional fine-grained standalone skills." },
+                "plugins": { "type": "array", "items": { "type": "string" }, "description": "Explicitly authorized plugin IDs (e.g. ['browser', 'web', 'product-experience', 'moralink'])." },
                 "add_skills": { "type": "array", "items": { "type": "string" }, "description": "Extra skills to hot-add." },
                 "remove_skills": { "type": "array", "items": { "type": "string" }, "description": "Extra skills to hot-remove." },
                 "set_skills": { "type": "array", "items": { "type": "string" }, "description": "Replace entire `extra_skills` list." },
+                "add_plugins": { "type": "array", "items": { "type": "string" }, "description": "Plugins to hot-add in `patch_capabilities` or `create_from_blueprint`." },
+                "remove_plugins": { "type": "array", "items": { "type": "string" }, "description": "Plugins to hot-remove in `patch_capabilities`." },
+                "set_plugins": { "type": "array", "items": { "type": "string" }, "description": "Replace entire `plugins` list in `patch_capabilities`." },
                 "trigger": { "type": "string", "enum": ["event_only", "condition_probe", "proactive_pulse"], "description": "Axis 4: wakeup trigger mode (default 'event_only')." },
                 "owned_projects": { "type": "array", "items": { "type": "string" }, "description": "Owned project/domain paths bound to this specialist." },
                 "collab_peers": { "type": "array", "items": { "type": "string" }, "description": "Static direct collaboration peer allowlist." },
+                "device_id": { "type": "string", "description": "Bound P2P remote device ID for file/shell tools (pass empty string '' to run on local host)." },
+                "workspace": { "type": "string", "description": "Soft-default working directory on the bound device (pass empty string '' to clear)." },
                 "model": { "type": "string", "description": "Optional model override." },
+                "review_enabled": { "type": "boolean", "description": "Whether async Triad self-evolution is enabled for this agent." },
+                "reviewer_model": { "type": "string", "description": "Optional dedicated model for Triad Reviewer (A); pass empty string '' to clear." },
+                "guardian_model": { "type": "string", "description": "Optional dedicated model for Triad Guardian (B); pass empty string '' to clear." },
+                "builder_model": { "type": "string", "description": "Optional dedicated model for Triad Builder (C); pass empty string '' to clear." },
                 "reasoning_effort": { "type": "string", "description": "Optional reasoning effort override." },
                 "engine": { "type": "string", "description": "Optional default execution engine for main session: 'api' (default) or 'acp:<agent_id>' (e.g. 'acp:claude', 'acp:codex')." },
                 "permission_mode": { "type": "string", "enum": ["read_only", "workspace_write"], "description": "Optional downward-only per-agent permission ceiling ('read_only' or 'workspace_write'; pass empty string in `update` to inherit host policy)." },
@@ -1388,7 +1418,8 @@ fn def_hub_orchestrate() -> ToolDefinition {
                 "target_agent_id": { "type": "string", "description": "Derived specialist agent ID for `delegate`." },
                 "task": { "type": "string", "description": "Self-contained delegation objective and context for `delegate`." },
                 "session_mode": { "type": "string", "enum": ["main", "isolated"], "description": "Run delegation on target's `main` session (default) or an ephemeral `isolated` background session." },
-                "background": { "type": "boolean", "description": "Run delegation asynchronously and callback to intelligence-hub when done (default false)." },
+                "background": { "type": "boolean", "description": "Run delegation asynchronously and route completion callback to `callback_session` (default false)." },
+                "callback_session": { "type": "string", "enum": ["mind-tactical", "mind-ops", "mind-strategy", "main"], "description": "Target hub session to receive async delegation callback. Defaults to the calling hub mind session, or `mind-tactical` when called from `main` so human dialogue stays uncluttered; pass `main` only if an explicit foreground follow-up in the user chat is required." },
                 "capability": { "type": "string", "description": "Optional single capability mounted when `session_mode='isolated'`." },
                 "model": { "type": "string", "description": "Optional model override for the delegated turn." },
                 "dag_id": { "type": "string", "description": "Optional Main-Session DAG ID to bind this delegated window to." },
@@ -1410,11 +1441,13 @@ fn def_hub_orchestrate() -> ToolDefinition {
 fn def_hub_session_list() -> ToolDefinition {
     ToolDefinition {
         name: "hub_session_list".into(),
-        description: "Inspect active sessions across all agents (or a specific agent), returning entry count, estimated tokens, watermark_seq, usage_ratio, inflight compact status, and whether compaction is recommended.".into(),
+        description: "Inspect sessions across all agents (or a specific agent), returning entry count, estimated tokens, watermark_seq, usage_ratio, inflight compact status, and whether compaction is recommended. Sorted by updated_at (newest first) and paginated by `limit` (default 15, max 100); `total_sessions` carries the full count. `active_only=true` keeps only sessions that need attention (needs_compact or usage_ratio >= 0.5).".into(),
         parameters: json!({
             "type": "object",
             "properties": {
-                "agent_id": { "type": "string", "description": "Optional agent ID filter; omit to inspect all agents." }
+                "agent_id": { "type": "string", "description": "Optional agent ID filter; omit to inspect all agents." },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 15, "description": "Page size (newest first)." },
+                "active_only": { "type": "boolean", "default": false, "description": "Only sessions needing attention (needs_compact or usage_ratio >= 0.5)." }
             }
         }),
     }
@@ -1439,7 +1472,9 @@ fn def_hub_task_list() -> ToolDefinition {
 fn def_hub_task_get() -> ToolDefinition {
     ToolDefinition {
         name: "hub_task_get".into(),
-        description: "Fetch the full status, worker_session_id, and compaction result of a Hub task by ID.".into(),
+        description:
+            "Fetch the full status, worker_session_id, and compaction result of a Hub task by ID."
+                .into(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -1547,7 +1582,6 @@ mod kv_prefix_invariance_tests {
             has_mcp_servers: has_mcp,
             allow_direct_exec: true,
             mode: RuntimeMode::Standalone,
-            capability_plugin_enabled: true,
             include_web_tools: false,
             include_browser_tools: false,
             include_credential_tool: include_credential,
@@ -1578,7 +1612,8 @@ mod kv_prefix_invariance_tests {
             "activated web group must be mounted"
         );
         assert_eq!(
-            &after[..n], &before[..],
+            &after[..n],
+            &before[..],
             "activating a group must keep the entire Round-0 tool prefix structurally identical"
         );
         let pos = |n_: &str| after.iter().position(|t| t.name == n_).unwrap();
@@ -1602,7 +1637,11 @@ mod kv_prefix_invariance_tests {
         after_p.include_credential_tool = true; // assemble flips this flag on activation
         let after = tool_definitions_for_profile(&after_p);
         let n = before.len();
-        assert_eq!(&after[..n], &before[..], "prefix must stay structurally identical");
+        assert_eq!(
+            &after[..n],
+            &before[..],
+            "prefix must stay structurally identical"
+        );
         let bash_before = before.iter().find(|t| t.name == "bash").unwrap();
         let bash_after = after.iter().find(|t| t.name == "bash").unwrap();
         assert_eq!(
@@ -1611,9 +1650,39 @@ mod kv_prefix_invariance_tests {
             "bash schema must be byte-identical after credential activation"
         );
         assert!(
-            bash_after.parameters["properties"].get("credentials").is_none(),
+            bash_after.parameters["properties"]
+                .get("credentials")
+                .is_none(),
             "empty-vault bash must still omit credentials"
         );
         assert_eq!(after.last().unwrap().name, "credential");
+    }
+
+    #[test]
+    fn hub_background_profile_exposes_strategic_autonomy_tools() {
+        let mut p = profile(false, false, &[]);
+        p.kind = SessionKind::Background;
+        p.is_hub = true;
+        p.allow_direct_exec = false;
+        p.include_orchestration_tools = true;
+        p.include_web_tools = true;
+        p.include_memory_tools = true;
+        let defs = tool_definitions_for_profile(&p);
+        let tool_names = names(&defs);
+        for expected in [
+            "schedule",
+            "dag_board",
+            "session_open",
+            "hub_orchestrate",
+            "capability_forge",
+            "agent_foundry",
+            "web_search",
+            "memory_write",
+        ] {
+            assert!(
+                tool_names.contains(&expected),
+                "hub background profile missing `{expected}`: {tool_names:?}"
+            );
+        }
     }
 }

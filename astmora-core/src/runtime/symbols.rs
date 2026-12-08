@@ -229,12 +229,7 @@ fn execute_outline(args: &Value, base_cwd: &Path, workspace_root: &Path) -> Tool
         "truncated": truncated,
         "symbols": symbols,
     }));
-    out.tool_path = Some(
-        path.canonicalize()
-            .unwrap_or(path)
-            .display()
-            .to_string(),
-    );
+    out.tool_path = Some(path.canonicalize().unwrap_or(path).display().to_string());
     out
 }
 
@@ -323,10 +318,19 @@ fn execute_definition(args: &Value, base_cwd: &Path, workspace_root: &Path) -> T
         }
     }
 
-    ranked.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)).then(a.3.cmp(&b.3)));
+    ranked.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then(a.1.cmp(&b.1))
+            .then(a.2.cmp(&b.2))
+            .then(a.3.cmp(&b.3))
+    });
     let total = ranked.len();
     let truncated = total > limit;
-    let definitions: Vec<Value> = ranked.into_iter().take(limit).map(|(_, _, _, _, v)| v).collect();
+    let definitions: Vec<Value> = ranked
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, _, _, v)| v)
+        .collect();
 
     ToolExecutionOutput::ok_json(json!({
         "ok": true,
@@ -474,7 +478,9 @@ async fn execute_diagnostics(
         .unwrap_or(45)
         .clamp(5, 120);
 
-    let Some((tool, root, program, cmd_args)) = detect_diagnostics_toolchain(&start_dir, workspace_root, &target) else {
+    let Some((tool, root, program, cmd_args)) =
+        detect_diagnostics_toolchain(&start_dir, workspace_root, &target)
+    else {
         return ToolExecutionOutput::err(format!(
             "no supported diagnostics toolchain detected near `{}` (supported: Cargo.toml, tsconfig.json, go.mod, Python files)",
             start_dir.display()
@@ -632,14 +638,12 @@ fn detect_diagnostics_toolchain(
                 Vec::new()
             };
             let effective_tsconfig = super::lsp::resolve_effective_tsconfig(dir, &edited);
-            let tsc_root = effective_tsconfig
-                .parent()
-                .unwrap_or(dir)
-                .to_path_buf();
+            let tsc_root = effective_tsconfig.parent().unwrap_or(dir).to_path_buf();
             let tsconfig_arg = effective_tsconfig.display().to_string();
-            if let Some(tsc_bin) = super::lsp::find_workspace_local_bin(&tsc_root, workspace_root, "tsc")
-                .or_else(|| super::lsp::find_workspace_local_bin(dir, workspace_root, "tsc"))
-                .or_else(|| super::lsp::find_binary_in_path("tsc"))
+            if let Some(tsc_bin) =
+                super::lsp::find_workspace_local_bin(&tsc_root, workspace_root, "tsc")
+                    .or_else(|| super::lsp::find_workspace_local_bin(dir, workspace_root, "tsc"))
+                    .or_else(|| super::lsp::find_binary_in_path("tsc"))
             {
                 return Some((
                     "tsc",
@@ -730,7 +734,10 @@ pub fn parse_cargo_json_diagnostics(
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim();
-        if text.is_empty() || text.starts_with("aborting due to") || text.ends_with("warnings emitted") {
+        if text.is_empty()
+            || text.starts_with("aborting due to")
+            || text.ends_with("warnings emitted")
+        {
             continue;
         }
         let code = msg
@@ -788,7 +795,10 @@ pub fn parse_tsc_diagnostics(
         let Some((line_s, col_s)) = coords.split_once(',') else {
             continue;
         };
-        let (Ok(line_no), Ok(col_no)) = (line_s.trim().parse::<usize>(), col_s.trim().parse::<usize>()) else {
+        let (Ok(line_no), Ok(col_no)) = (
+            line_s.trim().parse::<usize>(),
+            col_s.trim().parse::<usize>(),
+        ) else {
             continue;
         };
         let (severity, rest) = if let Some(r) = rhs.strip_prefix("error ") {
@@ -1069,7 +1079,11 @@ fn parse_rust_decl(
 
     if let Some(rest) = s.strip_prefix("fn ") {
         let name = take_ident(rest)?;
-        let kind = if current_parent.is_some() { "method" } else { "fn" };
+        let kind = if current_parent.is_some() {
+            "method"
+        } else {
+            "fn"
+        };
         return Some((kind, name, false, None));
     }
     if let Some(rest) = s.strip_prefix("struct ") {
@@ -1196,10 +1210,7 @@ fn extract_rust_impl_target(header: &str) -> Option<String> {
             s = s[end..].trim();
         }
     }
-    let clean = s
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let clean = s.split_whitespace().collect::<Vec<_>>().join(" ");
     if clean.is_empty() {
         None
     } else {
@@ -1222,7 +1233,11 @@ fn parse_ts_js_decl(
         }
     }
     if let Some(rest) = s.strip_prefix("function") {
-        let rest = rest.trim_start().strip_prefix('*').unwrap_or(rest).trim_start();
+        let rest = rest
+            .trim_start()
+            .strip_prefix('*')
+            .unwrap_or(rest)
+            .trim_start();
         let name = take_ident(rest)?;
         return Some(("fn", name, false, None));
     }
@@ -1232,7 +1247,12 @@ fn parse_ts_js_decl(
     }
     if let Some(rest) = s.strip_prefix("interface ") {
         let name = take_ident(rest)?;
-        return Some(("interface", name.clone(), true, Some(format!("interface {name}"))));
+        return Some((
+            "interface",
+            name.clone(),
+            true,
+            Some(format!("interface {name}")),
+        ));
     }
     if let Some(rest) = s.strip_prefix("type ") {
         let name = take_ident(rest)?;
@@ -1275,7 +1295,10 @@ fn parse_ts_js_decl(
         }
         if let Some(name) = take_ident(ms) {
             let after = ms[name.len()..].trim_start();
-            if !is_control_keyword(&name) && (after.starts_with('(') || after.starts_with('<')) && cleaned.contains('{') {
+            if !is_control_keyword(&name)
+                && (after.starts_with('(') || after.starts_with('<'))
+                && cleaned.contains('{')
+            {
                 return Some(("method", name, false, None));
             }
         }
@@ -1290,12 +1313,7 @@ fn parse_go_decl(cleaned: &str) -> Option<(&'static str, String, bool, Option<St
             if let Some((recv, after_recv)) = after_open.split_once(')') {
                 let name = take_ident(after_recv.trim_start())?;
                 let recv_type = recv.split_whitespace().last().unwrap_or(recv).trim();
-                return Some((
-                    "method",
-                    name,
-                    false,
-                    Some(format!("({recv_type})")),
-                ));
+                return Some(("method", name, false, Some(format!("({recv_type})"))));
             }
         }
         let name = take_ident(rest)?;
@@ -1311,7 +1329,12 @@ fn parse_go_decl(cleaned: &str) -> Option<(&'static str, String, bool, Option<St
         } else {
             "type"
         };
-        return Some((kind, name.clone(), matches!(kind, "struct" | "interface"), Some(name)));
+        return Some((
+            kind,
+            name.clone(),
+            matches!(kind, "struct" | "interface"),
+            Some(name),
+        ));
     }
     None
 }
@@ -1320,7 +1343,8 @@ fn parse_kotlin_decl(
     cleaned: &str,
     current_parent: Option<&str>,
 ) -> Option<(&'static str, String, bool, Option<String>)> {
-    if cleaned.starts_with('@') || cleaned.starts_with("import ") || cleaned.starts_with("package ") {
+    if cleaned.starts_with('@') || cleaned.starts_with("import ") || cleaned.starts_with("package ")
+    {
         return None;
     }
     let mut s = cleaned.trim_start();
@@ -1362,7 +1386,11 @@ fn parse_kotlin_decl(
         let header = r.split('(').next().unwrap_or(r).trim();
         let raw_name = header.rsplit('.').next().unwrap_or(header).trim();
         let name = take_ident(raw_name)?;
-        let kind = if current_parent.is_some() { "method" } else { "fn" };
+        let kind = if current_parent.is_some() {
+            "method"
+        } else {
+            "fn"
+        };
         return Some((kind, name, false, None));
     }
     if let Some(rest) = s.strip_prefix("class ") {
@@ -1371,7 +1399,12 @@ fn parse_kotlin_decl(
     }
     if let Some(rest) = s.strip_prefix("interface ") {
         let name = take_ident(rest)?;
-        return Some(("interface", name.clone(), true, Some(format!("interface {name}"))));
+        return Some((
+            "interface",
+            name.clone(),
+            true,
+            Some(format!("interface {name}")),
+        ));
     }
     if let Some(rest) = s.strip_prefix("object ") {
         let name = take_ident(rest)?;
@@ -1388,7 +1421,8 @@ fn parse_java_decl(
     cleaned: &str,
     current_parent: Option<&str>,
 ) -> Option<(&'static str, String, bool, Option<String>)> {
-    if cleaned.starts_with('@') || cleaned.starts_with("import ") || cleaned.starts_with("package ") {
+    if cleaned.starts_with('@') || cleaned.starts_with("import ") || cleaned.starts_with("package ")
+    {
         return None;
     }
     let mut s = cleaned.trim_start();
@@ -1415,7 +1449,12 @@ fn parse_java_decl(
     }
     if let Some(rest) = s.strip_prefix("interface ") {
         let name = take_ident(rest)?;
-        return Some(("interface", name.clone(), true, Some(format!("interface {name}"))));
+        return Some((
+            "interface",
+            name.clone(),
+            true,
+            Some(format!("interface {name}")),
+        ));
     }
     if let Some(rest) = s.strip_prefix("enum ") {
         let name = take_ident(rest)?;
@@ -1425,7 +1464,10 @@ fn parse_java_decl(
         let name = take_ident(rest)?;
         return Some(("record", name.clone(), true, Some(format!("record {name}"))));
     }
-    if current_parent.is_some() && cleaned.contains('(') && (cleaned.contains('{') || cleaned.ends_with(')')) {
+    if current_parent.is_some()
+        && cleaned.contains('(')
+        && (cleaned.contains('{') || cleaned.ends_with(')'))
+    {
         if let Some(before_paren) = s.split('(').next() {
             let candidate = before_paren.split_whitespace().last()?;
             let name = take_ident(candidate)?;
@@ -1466,16 +1508,28 @@ fn parse_c_cpp_decl(
     if let Some(rest) = cleaned.strip_prefix("namespace ") {
         if cleaned.contains('{') {
             let name = take_ident(rest)?;
-            return Some(("namespace", name.clone(), true, Some(format!("namespace {name}"))));
+            return Some((
+                "namespace",
+                name.clone(),
+                true,
+                Some(format!("namespace {name}")),
+            ));
         }
     }
     if cleaned.contains('(') && cleaned.contains('{') && !cleaned.contains(';') {
         if let Some(before_paren) = cleaned.split('(').next() {
-            let raw = before_paren.split_whitespace().last()?.trim_start_matches('*');
+            let raw = before_paren
+                .split_whitespace()
+                .last()?
+                .trim_start_matches('*');
             let raw = raw.rsplit("::").next().unwrap_or(raw);
             let name = take_ident(raw)?;
             if !is_control_keyword(&name) && !before_paren.contains('=') {
-                let kind = if current_parent.is_some() { "method" } else { "fn" };
+                let kind = if current_parent.is_some() {
+                    "method"
+                } else {
+                    "fn"
+                };
                 return Some((kind, name, false, None));
             }
         }
@@ -1512,7 +1566,11 @@ fn extract_python_symbols(source: &str) -> Vec<SymbolEntry> {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let indent = raw.chars().take_while(|c| *c == ' ' || *c == '\t').map(|c| if c == '\t' { 4 } else { 1 }).sum::<usize>();
+        let indent = raw
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .map(|c| if c == '\t' { 4 } else { 1 })
+            .sum::<usize>();
 
         while let Some(&(si, top_indent, _)) = stack.last() {
             if indent <= top_indent {
@@ -1750,10 +1808,7 @@ fn is_control_keyword(ident: &str) -> bool {
 }
 
 fn clean_signature(trimmed: &str) -> String {
-    let stripped = trimmed
-        .trim_end_matches('{')
-        .trim_end_matches(':')
-        .trim();
+    let stripped = trimmed.trim_end_matches('{').trim_end_matches(':').trim();
     truncate_chars(stripped, 140)
 }
 
@@ -1862,7 +1917,14 @@ fn collect_source_files(root: &Path) -> Vec<(PathBuf, SourceLang)> {
             3
         } else if matches!(
             seg,
-            "doc" | "docs" | "changelog" | "changelogs" | "bench" | "benchmarks" | "example" | "examples"
+            "doc"
+                | "docs"
+                | "changelog"
+                | "changelogs"
+                | "bench"
+                | "benchmarks"
+                | "example"
+                | "examples"
         ) {
             4
         } else {
@@ -1909,18 +1971,16 @@ fn collect_source_files(root: &Path) -> Vec<(PathBuf, SourceLang)> {
         }
     }
     out.sort_by(|a, b| {
-        let rel_a = a
-            .0
-            .strip_prefix(root)
-            .unwrap_or(&a.0)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let rel_b = b
-            .0
-            .strip_prefix(root)
-            .unwrap_or(&b.0)
-            .to_string_lossy()
-            .replace('\\', "/");
+        let rel_a =
+            a.0.strip_prefix(root)
+                .unwrap_or(&a.0)
+                .to_string_lossy()
+                .replace('\\', "/");
+        let rel_b =
+            b.0.strip_prefix(root)
+                .unwrap_or(&b.0)
+                .to_string_lossy()
+                .replace('\\', "/");
         super::context::repo_path_priority_tier(&rel_a)
             .cmp(&super::context::repo_path_priority_tier(&rel_b))
             .then_with(|| rel_a.cmp(&rel_b))
@@ -1929,8 +1989,8 @@ fn collect_source_files(root: &Path) -> Vec<(PathBuf, SourceLang)> {
 }
 
 fn read_utf8_source(path: &Path) -> Result<String, String> {
-    let meta = std::fs::metadata(path)
-        .map_err(|e| format!("failed to stat `{}`: {e}", path.display()))?;
+    let meta =
+        std::fs::metadata(path).map_err(|e| format!("failed to stat `{}`: {e}", path.display()))?;
     if meta.len() > MAX_SOURCE_FILE_BYTES {
         return Err(format!(
             "file `{}` exceeds 1MB symbol index limit ({} bytes)",
@@ -1938,8 +1998,8 @@ fn read_utf8_source(path: &Path) -> Result<String, String> {
             meta.len()
         ));
     }
-    let bytes = std::fs::read(path)
-        .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
     if bytes.iter().take(4096).any(|&b| b == 0) {
         return Err(format!("binary file skipped: {}", path.display()));
     }
@@ -1951,10 +2011,7 @@ fn display_rel_path(path: &Path, workspace_root: &Path) -> String {
         .canonicalize()
         .unwrap_or_else(|_| workspace_root.to_path_buf());
     let p = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    p.strip_prefix(&ws)
-        .unwrap_or(&p)
-        .display()
-        .to_string()
+    p.strip_prefix(&ws).unwrap_or(&p).display().to_string()
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -2012,7 +2069,8 @@ pub enum Status {
 
     #[test]
     fn extracts_python_ts_go_kotlin_and_markdown_symbols() {
-        let py = "class Worker:\n    def start(self):\n        return 1\n\nasync def top():\n    pass\n";
+        let py =
+            "class Worker:\n    def start(self):\n        return 1\n\nasync def top():\n    pass\n";
         let py_syms = extract_symbols(py, SourceLang::Python);
         assert_eq!(py_syms.len(), 3, "{py_syms:?}");
         assert_eq!(py_syms[0].name, "Worker");
@@ -2023,20 +2081,34 @@ pub enum Status {
 
         let ts = "export interface Config {\n  host: string;\n}\nexport class Client {\n  async fetch(url: string) {\n    return url;\n  }\n}\nexport const helper = (x: number) => x + 1;\n";
         let ts_syms = extract_symbols(ts, SourceLang::TypeScript);
-        assert!(ts_syms.iter().any(|s| s.kind == "interface" && s.name == "Config"));
-        assert!(ts_syms.iter().any(|s| s.kind == "class" && s.name == "Client"));
-        assert!(ts_syms.iter().any(|s| s.kind == "method" && s.name == "fetch" && s.parent.as_deref() == Some("class Client")));
+        assert!(ts_syms
+            .iter()
+            .any(|s| s.kind == "interface" && s.name == "Config"));
+        assert!(ts_syms
+            .iter()
+            .any(|s| s.kind == "class" && s.name == "Client"));
+        assert!(ts_syms.iter().any(|s| s.kind == "method"
+            && s.name == "fetch"
+            && s.parent.as_deref() == Some("class Client")));
         assert!(ts_syms.iter().any(|s| s.kind == "fn" && s.name == "helper"));
 
         let go = "type Server struct {\n\tport int\n}\nfunc (s *Server) Start() error {\n\treturn nil\n}\n";
         let go_syms = extract_symbols(go, SourceLang::Go);
-        assert!(go_syms.iter().any(|s| s.kind == "struct" && s.name == "Server"));
-        assert!(go_syms.iter().any(|s| s.kind == "method" && s.name == "Start"));
+        assert!(go_syms
+            .iter()
+            .any(|s| s.kind == "struct" && s.name == "Server"));
+        assert!(go_syms
+            .iter()
+            .any(|s| s.kind == "method" && s.name == "Start"));
 
         let kt = "class Repo {\n  suspend fun load(id: String) {\n  }\n}\n";
         let kt_syms = extract_symbols(kt, SourceLang::Kotlin);
-        assert!(kt_syms.iter().any(|s| s.kind == "class" && s.name == "Repo"));
-        assert!(kt_syms.iter().any(|s| s.kind == "method" && s.name == "load" && s.parent.as_deref() == Some("class Repo")));
+        assert!(kt_syms
+            .iter()
+            .any(|s| s.kind == "class" && s.name == "Repo"));
+        assert!(kt_syms.iter().any(|s| s.kind == "method"
+            && s.name == "load"
+            && s.parent.as_deref() == Some("class Repo")));
 
         let md = "# Intro\n```bash\n# not a heading\n```\n## Details\ntext\n";
         let md_syms = extract_symbols(md, SourceLang::Markdown);
@@ -2090,8 +2162,12 @@ pub enum Status {
         let ref_val: Value = serde_json::from_str(&ref_out.content).unwrap();
         let refs = ref_val["references"].as_array().unwrap();
         assert_eq!(refs.len(), 2, "{refs:?}");
-        assert!(refs.iter().any(|r| r["path"] == "src/math.rs" && r["is_definition"] == true));
-        assert!(refs.iter().any(|r| r["path"] == "src/main.rs" && r["line"] == 3 && r["is_definition"] == false));
+        assert!(refs
+            .iter()
+            .any(|r| r["path"] == "src/math.rs" && r["is_definition"] == true));
+        assert!(refs
+            .iter()
+            .any(|r| r["path"] == "src/main.rs" && r["line"] == 3 && r["is_definition"] == false));
     }
 
     #[test]
@@ -2104,7 +2180,8 @@ pub enum Status {
         assert_eq!(cargo_diags[0].file, "src/lib.rs");
         assert_eq!(cargo_diags[0].line, 12);
 
-        let tsc_out = "src/app.tsx(42,10): error TS2322: Type 'number' is not assignable to type 'string'.\n";
+        let tsc_out =
+            "src/app.tsx(42,10): error TS2322: Type 'number' is not assignable to type 'string'.\n";
         let tsc_diags = parse_tsc_diagnostics(tsc_out, "", ws, ws);
         assert_eq!(tsc_diags.len(), 1);
         assert_eq!(tsc_diags[0].code.as_deref(), Some("TS2322"));

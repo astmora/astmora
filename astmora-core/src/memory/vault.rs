@@ -316,9 +316,18 @@ pub fn materialize_memory_vault(
 
     let mut scope_summary_rows = Vec::new();
     for (scope, items) in by_scope {
-        let pinned_cnt = items.iter().filter(|r| r.status == "active" && r.pinned).count();
-        let hot_cnt = items.iter().filter(|r| r.status == "active" && !r.pinned && r.tier == "hot").count();
-        let archive_cnt = items.iter().filter(|r| r.status == "active" && !r.pinned && r.tier != "hot").count();
+        let pinned_cnt = items
+            .iter()
+            .filter(|r| r.status == "active" && r.pinned)
+            .count();
+        let hot_cnt = items
+            .iter()
+            .filter(|r| r.status == "active" && !r.pinned && r.tier == "hot")
+            .count();
+        let archive_cnt = items
+            .iter()
+            .filter(|r| r.status == "active" && !r.pinned && r.tier != "hot")
+            .count();
         let hist_cnt = items.iter().filter(|r| r.status != "active").count();
         let active_count = pinned_cnt + hot_cnt + archive_cnt;
 
@@ -387,7 +396,10 @@ pub fn parse_scope_markdown(
 
     // Parse optional YAML frontmatter (`--- ... ---`).
     let trimmed_start = markdown.trim_start_matches('\u{feff}');
-    if let Some(after_open) = trimmed_start.strip_prefix("---\n").or_else(|| trimmed_start.strip_prefix("---\r\n")) {
+    if let Some(after_open) = trimmed_start
+        .strip_prefix("---\n")
+        .or_else(|| trimmed_start.strip_prefix("---\r\n"))
+    {
         if let Some(end_idx) = after_open.find("\n---") {
             let fm = &after_open[..end_idx];
             for line in fm.lines() {
@@ -488,7 +500,11 @@ fn parse_memory_bullet_line(
                     }
                 }
             }
-            s = format!("{}{}", s[..start].trim_end(), s[start + end_rel + 3..].trim_start());
+            s = format!(
+                "{}{}",
+                s[..start].trim_end(),
+                s[start + end_rel + 3..].trim_start()
+            );
         }
     }
 
@@ -518,9 +534,11 @@ fn parse_memory_bullet_line(
 
     // 4. Optional leading `**[rule]**` or `**[rule · origin]**` or `[rule]`
     let prefix_extracted = if let Some(rest) = s.strip_prefix("**[") {
-        rest.find("]**").map(|end| (&rest[..end], rest[end + 3..].trim_start()))
+        rest.find("]**")
+            .map(|end| (&rest[..end], rest[end + 3..].trim_start()))
     } else if let Some(rest) = s.strip_prefix('[') {
-        rest.find(']').map(|end| (&rest[..end], rest[end + 1..].trim_start()))
+        rest.find(']')
+            .map(|end| (&rest[..end], rest[end + 1..].trim_start()))
     } else {
         None
     };
@@ -587,26 +605,23 @@ fn is_hashtag_token(tok: &str) -> bool {
     if rest.is_empty() || rest.starts_with('#') || rest.len() > 48 {
         return false;
     }
-    rest.chars().all(|c| {
-        c.is_alphanumeric() || matches!(c, '-' | '_' | ':' | '/' | '.')
-    })
+    rest.chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ':' | '/' | '.'))
 }
 
 /// Safely resolve a canonical relative memory vault path (`_ai/memory/...`) inside the
 /// unified Workspace / Vault root (preventing directory traversal).
-pub fn resolve_vault_markdown_path(paths: &DataPaths, rel_path: &str) -> Result<PathBuf, DomainError> {
+pub fn resolve_vault_markdown_path(
+    paths: &DataPaths,
+    rel_path: &str,
+) -> Result<PathBuf, DomainError> {
     let clean = rel_path.trim().trim_start_matches('/');
-    if clean.is_empty()
-        || clean.contains("..")
-        || clean.contains('\\')
-        || !clean.ends_with(".md")
-    {
+    if clean.is_empty() || clean.contains("..") || clean.contains('\\') || !clean.ends_with(".md") {
         return Err(DomainError::InvalidInput(format!(
             "invalid memory vault path: '{rel_path}'"
         )));
     }
-    let allowed = clean == "_ai/memory/INDEX.md"
-        || infer_scope_from_rel_path(clean).is_some();
+    let allowed = clean == "_ai/memory/INDEX.md" || infer_scope_from_rel_path(clean).is_some();
     if !allowed {
         return Err(DomainError::InvalidInput(format!(
             "memory vault path outside canonical _ai/memory scopes: '{rel_path}'"

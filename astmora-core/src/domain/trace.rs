@@ -218,7 +218,9 @@ pub struct SanitizedReplayBundle {
 pub fn scrub_replay_json_value(value: &Value, max_str_chars: usize) -> Value {
     match value {
         Value::Null | Value::Bool(_) | Value::Number(_) => value.clone(),
-        Value::String(s) => Value::String(crate::capability::scrub_telemetry_text(s, max_str_chars)),
+        Value::String(s) => {
+            Value::String(crate::capability::scrub_telemetry_text(s, max_str_chars))
+        }
         Value::Array(items) => Value::Array(
             items
                 .iter()
@@ -317,7 +319,11 @@ pub fn build_session_trace_summary(
         .into_iter()
         .map(|(error_code, count)| ErrorCodeCount { error_code, count })
         .collect();
-    error_codes.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.error_code.cmp(&b.error_code)));
+    error_codes.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| a.error_code.cmp(&b.error_code))
+    });
 
     SessionTraceSummary {
         agent_id: agent_id.to_owned(),

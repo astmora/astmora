@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
-use crate::domain::{AgentConfig, HotSession, HUB_AGENT_ID, MAIN_SESSION_ID};
+use crate::domain::{AgentConfig, HotSession, HUB_AGENT_ID};
 
 use super::str_arg;
 use crate::runtime::{
@@ -64,10 +64,7 @@ impl Runtime {
 
         let mut peers = Vec::new();
         // Always list `intelligence-hub` first as the default star-topology escalation hub.
-        if let Some(hub) = all_agents
-            .iter()
-            .find(|a| a.is_hub || a.id == HUB_AGENT_ID)
-        {
+        if let Some(hub) = all_agents.iter().find(|a| a.is_hub || a.id == HUB_AGENT_ID) {
             peers.push(json!({
                 "agent_id": hub.id,
                 "name": hub.name,
@@ -269,6 +266,12 @@ impl Runtime {
             let mode_owned = session_mode.clone();
             let capability_owned = capability.clone();
             let message_owned = message_text.to_owned();
+            let callback_session_id = crate::runtime::fork::resolve_async_callback_session(
+                &caller.id,
+                &caller_session.id,
+                None,
+            );
+            let callback_sid_owned = callback_session_id.clone();
 
             let bg_guard = self.begin_background_job();
             tokio::spawn(async move {
@@ -292,7 +295,7 @@ impl Runtime {
                 };
                 let _ = runtime.archive.record_event(
                     &caller_id,
-                    MAIN_SESSION_ID,
+                    &callback_sid_owned,
                     "collab_reply",
                     &json!({
                         "from_agent_id": target_id_owned,
@@ -316,12 +319,11 @@ impl Runtime {
                         reply: reply_text.clone(),
                     },
                 );
-                // Always route async collaboration callbacks to the caller's persistent `main`
-                // session via the shared coalescing queue (safe even if caller ran in an ephemeral
-                // `bg-*` session or currently has an active user chat turn).
+                // Route async collaboration callbacks via resolve_async_callback_session so Hub
+                // callbacks land in the calling mind brain (or `mind-tactical`) instead of `main`.
                 runtime.enqueue_parent_callback(
                     &caller_id,
-                    MAIN_SESSION_ID,
+                    &callback_sid_owned,
                     PendingForkCallback {
                         session_id: task_id_owned,
                         engine: format!("collab:{route_owned}:{mode_owned}"),
@@ -344,24 +346,24 @@ impl Runtime {
                 "task_id": task_id,
                 "link_id": link_id,
                 "session_mode": session_mode,
+                "callback_session": callback_session_id,
                 "background": true,
-                "message": "Collaboration message sent asynchronously; the reply will flow back to your main session automatically upon completion.",
+                "message": format!("Collaboration message sent asynchronously; the reply will flow back to session `{callback_session_id}` automatically upon completion."),
             }));
         }
 
-        match self
-            .run_delegated_turn(
-                target_agent,
-                &session_mode,
-                &envelope,
-                capability.as_deref(),
-                None,
-                Some(cancel_rx),
-                next_trace,
-                None,
-                None,
-            )
-            .await
+        match Box::pin(self.run_delegated_turn(
+            target_agent,
+            &session_mode,
+            &envelope,
+            capability.as_deref(),
+            None,
+            Some(cancel_rx),
+            next_trace,
+            None,
+            None,
+        ))
+        .await
         {
             Ok((target_sid, reply)) => {
                 let _ = self.archive.record_event(

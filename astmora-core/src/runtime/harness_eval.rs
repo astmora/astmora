@@ -220,9 +220,8 @@ pub fn resolve_default_golden_dir(explicit: Option<&Path>) -> Result<PathBuf, Do
 pub fn load_golden_manifest(golden_dir: &Path) -> Result<GoldenManifest, DomainError> {
     let manifest_path = golden_dir.join("manifest.json");
     let raw = fs::read_to_string(&manifest_path)?;
-    serde_json::from_str::<GoldenManifest>(&raw).map_err(|e| {
-        DomainError::InvalidInput(format!("parse {}: {e}", manifest_path.display()))
-    })
+    serde_json::from_str::<GoldenManifest>(&raw)
+        .map_err(|e| DomainError::InvalidInput(format!("parse {}: {e}", manifest_path.display())))
 }
 
 pub fn filter_manifest_cases(
@@ -374,9 +373,8 @@ async fn run_single_tier2_case(
     let followups: Vec<String> = match case.followups_file.as_deref() {
         Some(rel) => {
             let raw = fs::read_to_string(golden_dir.join(rel))?;
-            serde_json::from_str::<Vec<String>>(&raw).map_err(|e| {
-                DomainError::InvalidInput(format!("parse followups {rel}: {e}"))
-            })?
+            serde_json::from_str::<Vec<String>>(&raw)
+                .map_err(|e| DomainError::InvalidInput(format!("parse followups {rel}: {e}")))?
         }
         None => Vec::new(),
     };
@@ -411,7 +409,6 @@ async fn run_single_tier2_case(
     coder.engine = SessionEngine::Api;
     coder.workspace = Some(workdir.display().to_string());
     coder.category = "engineering".to_owned();
-    coder.capability_packs.clear();
     coder.extra_skills.clear();
     coder.plugins.clear();
     coder.system_prompt = Some("You are a disciplined software engineer working in an offline local git repository (no internet access). Batch parallel read/grep calls to inspect relevant source and test files quickly, apply minimal surgical edits with apply_patch or edit once you understand the bug, verify ONLY with the focused tests requested via bash, never run git commit/stash/push or edit changelogs/docs unless asked, and stop immediately once all requirements and requested tests pass.".to_owned());
@@ -480,7 +477,10 @@ async fn run_single_tier2_case(
                 break;
             }
             Err(_) => {
-                turn_error = Some(format!("turn {turns_executed} timed out after {}s", case.timeout_secs));
+                turn_error = Some(format!(
+                    "turn {turns_executed} timed out after {}s",
+                    case.timeout_secs
+                ));
                 break;
             }
         }
@@ -625,7 +625,9 @@ async fn run_single_tier2_case(
     })
 }
 
-pub async fn run_tier2_golden_eval(opts: &HarnessEvalOptions) -> Result<Tier2EvalReport, DomainError> {
+pub async fn run_tier2_golden_eval(
+    opts: &HarnessEvalOptions,
+) -> Result<Tier2EvalReport, DomainError> {
     ensure_default_llm_env();
     let golden_dir = resolve_default_golden_dir(opts.golden_dir.as_deref())?;
     let manifest = load_golden_manifest(&golden_dir)?;

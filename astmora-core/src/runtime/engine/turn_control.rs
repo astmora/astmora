@@ -1,5 +1,19 @@
 use super::*;
 
+struct ActiveCancelDropGuard<'a> {
+    runtime: &'a Runtime,
+    agent_id: String,
+    session_id: String,
+    turn_id: u64,
+}
+
+impl Drop for ActiveCancelDropGuard<'_> {
+    fn drop(&mut self) {
+        self.runtime
+            .clear_cancel(&self.agent_id, &self.session_id, self.turn_id);
+    }
+}
+
 impl Runtime {
     /// Wait without busy-polling until every active turn, background fork, async delegation,
     /// collab worker, callback delivery, and in-flight compaction finishes.
@@ -47,13 +61,18 @@ impl Runtime {
         }
     }
 
-    pub(in crate::runtime) fn cleanup_closed_session_state(&self, agent_id: &str, session_id: &str) {
+    pub(in crate::runtime) fn cleanup_closed_session_state(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+    ) {
         self.store_prefix_anchor(agent_id, session_id, None);
-        self.store_pack_snapshot(agent_id, session_id, None);
+        self.store_capability_snapshot(agent_id, session_id, None);
         self.clear_session_ephemeral_state(agent_id, session_id);
         self.approvals.clear_session(agent_id, session_id);
         self.distill_state.clear_session(agent_id, session_id);
         if session_id != MAIN_SESSION_ID {
+            let _ = self.board.clear_attention(agent_id, session_id);
             let mut map = self
                 .session_turn_locks
                 .lock()
@@ -212,6 +231,42 @@ impl Runtime {
         res
     }
 
+    /// Archive an idle non-main, non-Triad session by marking it `SessionStatus::Closed` and
+    /// releasing any pooled ACP subprocess/PTY while preserving the full transcript JSON and
+    /// SQLite `chat_history` for inspection or related-task window reuse.
+    /// Returns `Ok(true)` if the session transitioned from `Active` to `Closed`.
+    pub async fn archive_session(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+    ) -> Result<bool, DomainError> {
+        if session_id == crate::domain::MAIN_SESSION_ID
+            || crate::domain::is_triad_session_id(session_id)
+            || crate::domain::is_hub_mind_session_id(session_id)
+        {
+            return Ok(false);
+        }
+        if self.is_session_active(agent_id, session_id) {
+            return Ok(false);
+        }
+        let existing = match self.sessions.get(agent_id, session_id).await {
+            Ok(s) => s,
+            Err(DomainError::SessionNotFound { .. }) => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        if existing.status == crate::domain::SessionStatus::Closed {
+            return Ok(false);
+        }
+        self.close_acp_window_on_host(existing.acp_host_device.as_deref(), agent_id, session_id)
+            .await;
+        self.acp.close_window(agent_id, session_id).await;
+        self.ptys.close_for_session(agent_id, session_id);
+        let _ = self.worktrees.finalize_after_fork(session_id);
+        self.sessions.mark_closed(agent_id, session_id).await?;
+        self.cleanup_closed_session_state(agent_id, session_id);
+        Ok(true)
+    }
+
     pub(in crate::runtime) fn register_cancel(
         &self,
         agent_id: &str,
@@ -284,7 +339,11 @@ impl Runtime {
         self.notify_idle_change();
     }
 
-    pub(in crate::runtime) fn session_turn_lock(&self, agent_id: &str, session_id: &str) -> Arc<AsyncMutex<()>> {
+    pub(in crate::runtime) fn session_turn_lock(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+    ) -> Arc<AsyncMutex<()>> {
         let mut map = self
             .session_turn_locks
             .lock()
@@ -332,6 +391,12 @@ impl Runtime {
 
         let (turn_id, mut cancel_rx, mut wait_guard) =
             self.register_user_cancel(&agent.id, &session_id);
+        let _cancel_drop_guard = ActiveCancelDropGuard {
+            runtime: self,
+            agent_id: agent.id.clone(),
+            session_id: session_id.clone(),
+            turn_id,
+        };
         let turn_lock = self.session_turn_lock(&agent.id, &session_id);
         let result = {
             let _turn_guard = turn_lock.lock().await;
@@ -349,7 +414,13 @@ impl Runtime {
                 let session = if session_id == MAIN_SESSION_ID {
                     self.sessions.load_or_create_main(&agent.id).await?
                 } else if crate::domain::is_triad_session_id(&session_id) {
-                    self.sessions.load_or_create_triad(&agent.id, &session_id).await?
+                    self.sessions
+                        .load_or_create_triad(&agent.id, &session_id)
+                        .await?
+                } else if crate::domain::is_hub_mind_session_id(&session_id) {
+                    self.sessions
+                        .load_or_create_hub_mind(&agent.id, &session_id)
+                        .await?
                 } else {
                     self.sessions.get(&agent.id, &session_id).await?
                 };
@@ -412,8 +483,10 @@ impl Runtime {
 
         match &result {
             Ok(outcome) => {
-                // Hard anti-recursion guard: Triad governance & Compact sessions NEVER fire turn-complete hooks.
+                // Hard anti-recursion guard: Triad governance, hub fixed brains & Compact sessions
+                // NEVER fire turn-complete hooks.
                 let is_internal_session = crate::domain::is_triad_session_id(&session_id)
+                    || crate::domain::is_hub_mind_session_id(&session_id)
                     || session_id.starts_with("compact-");
                 if !is_internal_session {
                     self.extensions.notify_turn_complete(&agent, outcome).await;
@@ -439,5 +512,4 @@ impl Runtime {
         }
         result
     }
-
 }

@@ -23,8 +23,7 @@ use astmora_core::{
         UpsertCredentialRequest, HUB_AGENT_ID, MAIN_SESSION_ID,
     },
     llm::{
-        AcpRuntime, CompletionRequest, CompletionResponse, EventSink, LlmClient, LlmError,
-        ToolCall,
+        AcpRuntime, CompletionRequest, CompletionResponse, EventSink, LlmClient, LlmError, ToolCall,
     },
     memory::MemoryStore,
     runtime::{
@@ -60,13 +59,18 @@ impl LlmClient for ScriptedLlm {
         _cancel: Option<&mut watch::Receiver<bool>>,
     ) -> Result<CompletionResponse, LlmError> {
         self.captured_requests.lock().unwrap().push(req);
-        let next = self.responses.lock().unwrap().pop_front().unwrap_or(CompletionResponse {
-            id: "done".into(),
-            model: "mock".into(),
-            provider_id: "mock".into(),
-            content: "finished".into(),
-            ..Default::default()
-        });
+        let next = self
+            .responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(CompletionResponse {
+                id: "done".into(),
+                model: "mock".into(),
+                provider_id: "mock".into(),
+                content: "finished".into(),
+                ..Default::default()
+            });
         Ok(next)
     }
 }
@@ -108,7 +112,7 @@ async fn build_runtime(
     specialist.id = "ops-agent".into();
     specialist.name = "运维专员".into();
     specialist.is_hub = false;
-    specialist.capability_packs = vec!["coding".into()];
+    specialist.plugins = vec!["coding".into()];
     agents.create(specialist).unwrap();
 
     let sessions = SessionStore::new(paths.clone());
@@ -149,22 +153,24 @@ async fn start_mock_external_api() -> (String, MockExtState) {
     let app = Router::new()
         .route(
             "/v1/whoami",
-            get(|State(st): State<MockExtState>, headers: HeaderMap| async move {
-                let auth = headers
-                    .get("authorization")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("")
-                    .to_owned();
-                st.seen_auth.lock().unwrap().push(auth.clone());
-                // Deliberately echo the auth header back to verify automatic secret redaction!
-                (
-                    StatusCode::OK,
-                    Json(json!({
-                        "user": "astmora-bot",
-                        "echoed_auth": auth,
-                    })),
-                )
-            }),
+            get(
+                |State(st): State<MockExtState>, headers: HeaderMap| async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_owned();
+                    st.seen_auth.lock().unwrap().push(auth.clone());
+                    // Deliberately echo the auth header back to verify automatic secret redaction!
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "user": "astmora-bot",
+                            "echoed_auth": auth,
+                        })),
+                    )
+                },
+            ),
         )
         .route(
             "/v1/oauth/refresh",
@@ -336,9 +342,13 @@ async fn credential_tool_http_redaction_ssrf_block_and_blind_token_rotation() {
         .context()
         .assemble(&agent, &sess, Default::default())
         .unwrap();
-    assert!(assembled.system_prompt.contains("Saved External Credentials"));
+    assert!(assembled
+        .system_prompt
+        .contains("Saved External Credentials"));
     assert!(assembled.system_prompt.contains("`ext-api`"));
-    assert!(!assembled.system_prompt.contains("tok_rotated_brand_new_887766"));
+    assert!(!assembled
+        .system_prompt
+        .contains("tok_rotated_brand_new_887766"));
     drop(next_llm);
 
     // Audit trail recorded every operation
@@ -394,7 +404,10 @@ async fn bash_and_pty_inject_credentials_wipe_ssh_key_and_redact_outputs() {
             id: "api-cred".into(),
             kind: Some(CredentialKind::BearerToken),
             system: Some("ext".into()),
-            secrets: Some(BTreeMap::from([("token".into(), "super_secret_bash_token_777".into())])),
+            secrets: Some(BTreeMap::from([(
+                "token".into(),
+                "super_secret_bash_token_777".into(),
+            )])),
             env_mapping: Some(BTreeMap::from([("token".into(), "MY_EXT_TOKEN".into())])),
             ..Default::default()
         })
@@ -453,9 +466,15 @@ async fn bash_and_pty_inject_credentials_wipe_ssh_key_and_redact_outputs() {
     // Bash output: secret token scrubbed, SSH key file had 0600 permissions, and temp file is now deleted!
     let bash_json: Value = serde_json::from_str(tool_msgs[0]).unwrap();
     let stdout = bash_json["stdout"].as_str().unwrap();
-    assert!(stdout.contains("tok=[REDACTED:api-cred]"), "stdout was: {stdout}");
+    assert!(
+        stdout.contains("tok=[REDACTED:api-cred]"),
+        "stdout was: {stdout}"
+    );
     assert!(!stdout.contains("super_secret_bash_token_777"));
-    assert!(stdout.contains("mode=600"), "SSH key temp file must be 0600: {stdout}");
+    assert!(
+        stdout.contains("mode=600"),
+        "SSH key temp file must be 0600: {stdout}"
+    );
 
     // Extract temp key path and verify it was automatically cleaned up after bash finished.
     let key_path = stdout
@@ -519,7 +538,10 @@ async fn protected_credential_triggers_interactive_approval_and_readonly_blocks_
             system: Some("prod".into()),
             base_url: Some(base_url),
             scope: Some(CredentialScope::Global),
-            secrets: Some(BTreeMap::from([("token".into(), "tok_prod_secret_9999".into())])),
+            secrets: Some(BTreeMap::from([(
+                "token".into(),
+                "tok_prod_secret_9999".into(),
+            )])),
             require_approval: Some(true),
             ..Default::default()
         })
@@ -601,10 +623,7 @@ async fn protected_credential_triggers_interactive_approval_and_readonly_blocks_
         "expected read_only block, got: {}",
         ro_tool_msg.content
     );
-    assert_eq!(
-        rt_ro.security_policy().mode,
-        PermissionMode::ReadOnly
-    );
+    assert_eq!(rt_ro.security_policy().mode, PermissionMode::ReadOnly);
 }
 
 #[tokio::test]
@@ -904,7 +923,10 @@ async fn missing_credential_in_bash_auto_pops_modal_supports_choose_existing_and
     let stdout = bash_json["stdout"].as_str().unwrap();
     assert!(stdout.contains("host=bastion.internal"), "stdout: {stdout}");
     assert!(stdout.contains("user=ops"), "stdout: {stdout}");
-    assert!(stdout.contains("[REDACTED:corp-bastion]"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("[REDACTED:corp-bastion]"),
+        "stdout: {stdout}"
+    );
     assert!(!stdout.contains("bastion_super_pass_98765"));
 
     assert!(

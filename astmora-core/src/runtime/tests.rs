@@ -28,25 +28,8 @@ use crate::{
 
 use super::{
     CompactPolicy, ForkRunStatus, RemoteAcpExecutor, RemoteWorkspaceExecutor, Runtime,
-    RuntimeEvent, ToolContext, ToolExecutionOutput, TurnRequest, SESSION_COMPACT_PACK_ID,
+    RuntimeEvent, ToolContext, ToolExecutionOutput, TurnRequest, SESSION_COMPACT_CAPABILITY_ID,
 };
-
-fn copy_fixture_tree(src: &std::path::Path, dst: &std::path::Path) {
-    if !src.is_dir() {
-        return;
-    }
-    std::fs::create_dir_all(dst).unwrap();
-    for entry in std::fs::read_dir(src).unwrap() {
-        let entry = entry.unwrap();
-        let path = entry.path();
-        let target = dst.join(entry.file_name());
-        if path.is_dir() {
-            copy_fixture_tree(&path, &target);
-        } else if path.is_file() {
-            std::fs::copy(&path, &target).unwrap();
-        }
-    }
-}
 
 fn dev_fixture_capabilities() -> CapabilityRegistry {
     static FIXTURE_CAPS_DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
@@ -54,35 +37,29 @@ fn dev_fixture_capabilities() -> CapabilityRegistry {
         let tmp = tempfile::tempdir().unwrap();
         let cap_root = tmp.path();
 
-        let compact_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("capabilities/packs/session-compact");
-        if compact_src.is_dir() {
-            copy_fixture_tree(&compact_src, &cap_root.join("packs/session-compact"));
-        }
-
-        let coding_dir = cap_root.join("packs/coding");
+        let coding_dir = cap_root.join("plugins/coding");
         std::fs::create_dir_all(&coding_dir).unwrap();
         std::fs::write(
-            coding_dir.join("SOP.yaml"),
-            "schema_version: 2\nid: coding\nname: Coding\nversion: \"1.0.0\"\ncategory: engineering\nmain_plugins: [product-spec, arch-plan, code-lookup]\nfork_plugins: [feature-dev, ui-craft, fix-bug, refactor, test-verify, webapp-qa]\nrequired_tools: [read, write, edit, apply_patch, bash]\n",
+            coding_dir.join("PLUGIN.yaml"),
+            "schema_version: 2\nid: coding\nname: Coding\nversion: \"1.0.0\"\ncategory: engineering\nrequired_tools: [read, write, edit, apply_patch, bash]\n",
         )
         .unwrap();
         std::fs::write(
-            coding_dir.join("SOP.md"),
-            "Coding SOP fixture for runtime tests.\n",
+            coding_dir.join("SKILL.md"),
+            "---\nname: coding\ndescription: Coding capability fixture\n---\nCoding fixture for runtime tests.\n",
         )
         .unwrap();
 
-        let research_dir = cap_root.join("packs/research");
+        let research_dir = cap_root.join("plugins/research");
         std::fs::create_dir_all(&research_dir).unwrap();
         std::fs::write(
-            research_dir.join("SOP.yaml"),
-            "schema_version: 2\nid: research\nname: Research\nversion: \"1.0.0\"\ncategory: data\nmain_plugins: [brief-compare]\nfork_plugins: [web-search-deep]\nrequired_tools: [read, bash]\n",
+            research_dir.join("PLUGIN.yaml"),
+            "schema_version: 2\nid: research\nname: Research\nversion: \"1.0.0\"\ncategory: data\nrequired_tools: [read, bash]\n",
         )
         .unwrap();
         std::fs::write(
-            research_dir.join("SOP.md"),
-            "Research SOP fixture for runtime tests.\n",
+            research_dir.join("SKILL.md"),
+            "---\nname: research\ndescription: Research capability fixture\n---\nResearch fixture for runtime tests.\n",
         )
         .unwrap();
 
@@ -114,12 +91,12 @@ fn dev_fixture_capabilities() -> CapabilityRegistry {
         std::fs::create_dir_all(&bp_dir).unwrap();
         std::fs::write(
             bp_dir.join("software-lead.yaml"),
-            "id: software-lead\nname: 软件项目负责人\nversion: \"1.1.0\"\ncategory: engineering\ndefault_engine: api\npermission_mode: workspace_write\ncapability_packs:\n  - coding\n  - research[brief-compare,web-search-deep]\ntrigger: event_only\n",
+            "id: software-lead\nname: 软件项目负责人\nversion: \"1.1.0\"\ncategory: engineering\ndefault_engine: api\npermission_mode: workspace_write\nplugins:\n  - coding\n  - research\n  - brief-compare\n  - web-search-deep\ntrigger: event_only\n",
         )
         .unwrap();
         std::fs::write(
             bp_dir.join("frontend-designer.yaml"),
-            "id: frontend-designer\nname: 前端体验与界面设计师\nversion: \"1.0.0\"\ncategory: engineering\ndefault_engine: api\npermission_mode: workspace_write\ncapability_packs:\n  - coding[product-spec,ui-craft,feature-dev,webapp-qa]\n  - research[brief-compare]\ntrigger: event_only\n",
+            "id: frontend-designer\nname: 前端体验与界面设计师\nversion: \"1.0.0\"\ncategory: engineering\ndefault_engine: api\npermission_mode: workspace_write\nplugins:\n  - product-spec\n  - ui-craft\n  - feature-dev\n  - webapp-qa\n  - brief-compare\ntrigger: event_only\n",
         )
         .unwrap();
 
@@ -228,7 +205,10 @@ impl LlmClient for CompactAwareMockLlm {
                 .find(|m| m.role == MessageRole::Tool)
                 .and_then(|m| serde_json::from_str(&m.content).ok())
                 .unwrap_or_else(|| json!({}));
-            let entries = inspect_val["entries"].as_array().cloned().unwrap_or_default();
+            let entries = inspect_val["entries"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
             let mut evict = Vec::new();
             let mut fold = Vec::new();
             for e in entries {
@@ -531,7 +511,7 @@ async fn host_triggers_nonblocking_hub_compact_when_main_session_hits_threshold(
     assert_eq!(task.created_by, "host_threshold");
     assert_eq!(task.target_agent_id, HUB_AGENT_ID);
     assert_eq!(task.target_session_id, MAIN_SESSION_ID);
-    assert_eq!(task.skill_pack.as_deref(), Some(SESSION_COMPACT_PACK_ID));
+    assert_eq!(task.skill_pack.as_deref(), Some(SESSION_COMPACT_CAPABILITY_ID));
     let worker_sid = task
         .worker_session_id
         .clone()
@@ -848,7 +828,7 @@ async fn startup_recovery_clears_stale_inflight_tasks_and_orphan_compact_files()
             target_agent_id: HUB_AGENT_ID.into(),
             target_session_id: MAIN_SESSION_ID.into(),
             watermark_seq: 10,
-            skill_pack: SESSION_COMPACT_PACK_ID.into(),
+            skill_pack: SESSION_COMPACT_CAPABILITY_ID.into(),
             payload: json!({}),
         })
         .unwrap()
@@ -864,6 +844,7 @@ async fn startup_recovery_clears_stale_inflight_tasks_and_orphan_compact_files()
             agent_id: HUB_AGENT_ID.into(),
             kind: SessionKind::Compact,
             engine: SessionEngine::Api,
+            model: None,
             target_device: None,
             acp_device: None,
             acp_host_device: None,
@@ -874,7 +855,7 @@ async fn startup_recovery_clears_stale_inflight_tasks_and_orphan_compact_files()
             parent_session_id: Some(MAIN_SESSION_ID.into()),
             goal: Some("stale".into()),
             cwd: None,
-            capability: Some(SESSION_COMPACT_PACK_ID.into()),
+            capability: Some(SESSION_COMPACT_CAPABILITY_ID.into()),
             background: true,
             keep_open: false,
             status: SessionStatus::Active,
@@ -893,6 +874,7 @@ async fn startup_recovery_clears_stale_inflight_tasks_and_orphan_compact_files()
             agent_id: HUB_AGENT_ID.into(),
             kind: SessionKind::Fork,
             engine: SessionEngine::Api,
+            model: None,
             target_device: None,
             acp_device: None,
             acp_host_device: None,
@@ -903,7 +885,7 @@ async fn startup_recovery_clears_stale_inflight_tasks_and_orphan_compact_files()
             parent_session_id: Some(MAIN_SESSION_ID.into()),
             goal: Some("stale background fork".into()),
             cwd: None,
-            capability: Some(SESSION_COMPACT_PACK_ID.into()),
+            capability: Some(SESSION_COMPACT_CAPABILITY_ID.into()),
             background: true,
             keep_open: false,
             status: SessionStatus::Active,
@@ -941,7 +923,10 @@ async fn startup_recovery_clears_stale_inflight_tasks_and_orphan_compact_files()
     assert!(!tasks
         .has_inflight_compact(HUB_AGENT_ID, MAIN_SESSION_ID)
         .unwrap());
-    assert!(sessions.get(HUB_AGENT_ID, "compact-deadbeef").await.is_err());
+    assert!(sessions
+        .get(HUB_AGENT_ID, "compact-deadbeef")
+        .await
+        .is_err());
     assert!(sessions.get(HUB_AGENT_ID, "fork-deadbeef").await.is_err());
 
     let updated = tasks.get(&created.id).unwrap().unwrap();
@@ -1322,7 +1307,10 @@ async fn background_fork_runs_nonblocking_and_delivers_completion_callback() {
             }
         }
     }
-    assert!(saw_bg_forked, "expected SessionForked(background=true) on bus");
+    assert!(
+        saw_bg_forked,
+        "expected SessionForked(background=true) on bus"
+    );
     assert!(
         saw_bg_finished,
         "expected SessionFinished(background=true, ok=true) on bus"
@@ -1331,7 +1319,10 @@ async fn background_fork_runs_nonblocking_and_delivers_completion_callback() {
         saw_callback_delivered,
         "expected ForkCallbackDelivered(triggered_turn=true) on bus"
     );
-    assert!(saw_callback_done, "expected Main callback Done event on bus");
+    assert!(
+        saw_callback_done,
+        "expected Main callback Done event on bus"
+    );
 
     // Hot fork file cleaned up; registry shows Completed; Main hot JSON contains both user chat & callback report!
     assert!(sessions.get(HUB_AGENT_ID, &fork_sid).await.is_err());
@@ -1618,9 +1609,21 @@ async fn concurrent_background_forks_coalesce_without_cancelling_active_user_tur
     tokio::time::sleep(Duration::from_millis(60)).await;
 
     let prompts = callback_prompts.lock().unwrap();
-    assert_eq!(prompts.len(), 1, "expected 2 completed forks coalesced into 1 callback turn: {prompts:?}");
-    assert!(prompts[0].contains("Alpha finished cleanly"), "prompts[0] = {}", prompts[0]);
-    assert!(prompts[0].contains("Beta finished cleanly"), "prompts[0] = {}", prompts[0]);
+    assert_eq!(
+        prompts.len(),
+        1,
+        "expected 2 completed forks coalesced into 1 callback turn: {prompts:?}"
+    );
+    assert!(
+        prompts[0].contains("Alpha finished cleanly"),
+        "prompts[0] = {}",
+        prompts[0]
+    );
+    assert!(
+        prompts[0].contains("Beta finished cleanly"),
+        "prompts[0] = {}",
+        prompts[0]
+    );
 }
 
 #[tokio::test]
@@ -1767,38 +1770,38 @@ async fn single_capability_windows_isolate_prompts_and_chain_serially_via_main()
     let cap_root = tmp.path().join("capabilities");
 
     // Create two distinct capabilities: `research` and `writing`.
-    let res_dir = cap_root.join("packs/research");
-    std::fs::create_dir_all(res_dir.join("skills/web-search")).unwrap();
+    let res_dir = cap_root.join("plugins/research");
+    std::fs::create_dir_all(&res_dir).unwrap();
     std::fs::write(
-        res_dir.join("PACK.yaml"),
-        "id: research\nname: Research\nmain_skills: []\nfork_skills: [web-search]\n",
+        res_dir.join("PLUGIN.yaml"),
+        "id: research\nname: Research\nversion: \"1.0.0\"\n",
     )
     .unwrap();
     std::fs::write(res_dir.join("PROMPT.md"), "RESEARCH_PROMPT_TOKEN").unwrap();
     std::fs::write(
-        res_dir.join("skills/web-search/SKILL.md"),
-        "---\nname: web-search\ndescription: Verify primary facts\n---\nRESEARCH_SKILL_SOP\n",
+        res_dir.join("SKILL.md"),
+        "---\nname: research\ndescription: Verify primary facts\n---\nRESEARCH_SKILL_SOP\n",
     )
     .unwrap();
 
-    let wrt_dir = cap_root.join("packs/writing");
-    std::fs::create_dir_all(wrt_dir.join("skills/draft")).unwrap();
+    let wrt_dir = cap_root.join("plugins/writing");
+    std::fs::create_dir_all(&wrt_dir).unwrap();
     std::fs::write(
-        wrt_dir.join("PACK.yaml"),
-        "id: writing\nname: Writing\nmain_skills: []\nfork_skills: [draft]\n",
+        wrt_dir.join("PLUGIN.yaml"),
+        "id: writing\nname: Writing\nversion: \"1.0.0\"\n",
     )
     .unwrap();
     std::fs::write(wrt_dir.join("PROMPT.md"), "WRITING_PROMPT_TOKEN").unwrap();
     std::fs::write(
-        wrt_dir.join("skills/draft/SKILL.md"),
-        "---\nname: draft\ndescription: Turn notes into clean article\n---\nWRITING_SKILL_SOP\n",
+        wrt_dir.join("SKILL.md"),
+        "---\nname: writing\ndescription: Turn notes into clean article\n---\nWRITING_SKILL_SOP\n",
     )
     .unwrap();
 
     let paths = DataPaths::from_data_dir(tmp.path().join(".data"));
     let agents = AgentStore::new(paths.clone());
     let mut hub = agents.ensure_hub_bootstrapped().unwrap();
-    hub.capability_packs = vec!["research".into(), "writing".into()];
+    hub.plugins = vec!["research".into(), "writing".into()];
     agents.save(&hub).unwrap();
 
     let sessions = SessionStore::new(paths.clone());
@@ -1993,12 +1996,12 @@ async fn single_capability_windows_isolate_prompts_and_chain_serially_via_main()
 
     let forks = runtime.list_forks(Some(HUB_AGENT_ID));
     assert_eq!(forks.len(), 2);
-    assert!(forks
-        .iter()
-        .any(|f| f.capability.as_deref() == Some("research") && f.status == ForkRunStatus::Completed));
-    assert!(forks
-        .iter()
-        .any(|f| f.capability.as_deref() == Some("writing") && f.status == ForkRunStatus::Completed));
+    assert!(forks.iter().any(
+        |f| f.capability.as_deref() == Some("research") && f.status == ForkRunStatus::Completed
+    ));
+    assert!(forks.iter().any(
+        |f| f.capability.as_deref() == Some("writing") && f.status == ForkRunStatus::Completed
+    ));
 }
 
 #[tokio::test]
@@ -2103,9 +2106,7 @@ async fn agent_autonomously_schedules_10min_wakeup_and_host_delivers_on_main() {
     let mut saw_wake_done = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while tokio::time::Instant::now() < deadline && !(saw_schedule_fired && saw_wake_done) {
-        if let Ok(Ok(ev)) =
-            tokio::time::timeout(Duration::from_millis(200), bus_rx.recv()).await
-        {
+        if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(200), bus_rx.recv()).await {
             match ev.event {
                 RuntimeEvent::ScheduleFired {
                     schedule_id,
@@ -2123,7 +2124,10 @@ async fn agent_autonomously_schedules_10min_wakeup_and_host_delivers_on_main() {
         }
     }
     assert!(saw_schedule_fired, "expected ScheduleFired event on bus");
-    assert!(saw_wake_done, "expected woken main session Done event on bus");
+    assert!(
+        saw_wake_done,
+        "expected woken main session Done event on bus"
+    );
 
     let stored = runtime.schedules().get(&sched.id).unwrap().unwrap();
     assert_eq!(stored.status, ScheduleStatus::Completed);
@@ -2203,9 +2207,7 @@ async fn background_schedule_runs_isolated_session_and_cleans_hot_file() {
     let mut bg_sid = None;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while tokio::time::Instant::now() < deadline && bg_sid.is_none() {
-        if let Ok(Ok(ev)) =
-            tokio::time::timeout(Duration::from_millis(200), bus_rx.recv()).await
-        {
+        if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(200), bus_rx.recv()).await {
             if let RuntimeEvent::Done {
                 session_id,
                 content,
@@ -2232,9 +2234,7 @@ async fn background_schedule_runs_isolated_session_and_cleans_hot_file() {
     let hist = archive
         .list_session_history(HUB_AGENT_ID, Some(&bg_sid), 10, None)
         .unwrap();
-    assert!(hist
-        .iter()
-        .any(|row| row.content.contains("后台巡检完成")));
+    assert!(hist.iter().any(|row| row.content.contains("后台巡检完成")));
 }
 
 #[tokio::test]
@@ -2305,17 +2305,14 @@ async fn trigger_modes_respect_event_only_condition_probe_and_proactive_pulse() 
     let mut saw_pulse_done = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while tokio::time::Instant::now() < deadline && !(saw_trigger_fired && saw_pulse_done) {
-        if let Ok(Ok(ev)) =
-            tokio::time::timeout(Duration::from_millis(200), bus_rx.recv()).await
-        {
+        if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(200), bus_rx.recv()).await {
             if ev.agent_id == "companion" {
                 match ev.event {
-                    RuntimeEvent::TriggerFired { trigger, .. }
-                        if trigger == "proactive_pulse" =>
-                    {
+                    RuntimeEvent::TriggerFired { trigger, .. } if trigger == "proactive_pulse" => {
                         saw_trigger_fired = true;
                     }
-                    RuntimeEvent::Done { content, .. } if content.contains("周期脉冲检查完毕") => {
+                    RuntimeEvent::Done { content, .. } if content.contains("周期脉冲检查完毕") =>
+                    {
                         saw_pulse_done = true;
                     }
                     _ => {}
@@ -2328,7 +2325,7 @@ async fn trigger_modes_respect_event_only_condition_probe_and_proactive_pulse() 
 }
 
 #[tokio::test]
-async fn hub_forges_capability_pack_verifies_smoke_and_spawns_specialist_from_blueprint() {
+async fn hub_forges_plugin_skill_script_mcp_and_spawns_specialist_from_blueprint() {
     let tmp = tempdir().unwrap();
     let workspace = tmp.path().join("ws");
     std::fs::create_dir_all(&workspace).unwrap();
@@ -2341,9 +2338,21 @@ async fn hub_forges_capability_pack_verifies_smoke_and_spawns_specialist_from_bl
     let memory = MemoryStore::open(paths.clone()).unwrap();
     let tasks = HubTaskStore::open(paths.clone()).unwrap();
     let caps = CapabilityRegistry::new(tmp.path().join("caps"));
+    let telemetry_plugin_dir = caps.plugins_dir().join("telemetry-kit");
+    std::fs::create_dir_all(&telemetry_plugin_dir).unwrap();
+    std::fs::write(
+        telemetry_plugin_dir.join("PLUGIN.yaml"),
+        "id: telemetry-kit\nname: 主机遥测与巡检插件\nversion: 1.0.0\ndescription: 确定性脚本采集主机与服务状态\n",
+    )
+    .unwrap();
+    std::fs::write(
+        telemetry_plugin_dir.join("SKILL.md"),
+        "---\nname: telemetry-kit\ndescription: 主机遥测与巡检技能\n---\n优先运行 scripts/probe.py 获取真实 JSON 状态，严禁猜数据。\n",
+    )
+    .unwrap();
 
     let llm = Arc::new(ScriptedLlm::new(vec![
-        // Round 1: register pack + write skill + write deterministic python script + connect MCP.
+        // Round 1: write skill + write deterministic python script + connect MCP.
         CompletionResponse {
             id: "f1".into(),
             model: "mock".into(),
@@ -2351,28 +2360,15 @@ async fn hub_forges_capability_pack_verifies_smoke_and_spawns_specialist_from_bl
             content: String::new(),
             tool_calls: vec![
                 ToolCall {
-                    id: "c1".into(),
-                    name: "capability_registry".into(),
-                    arguments: json!({
-                        "action": "register_pack",
-                        "pack_id": "telemetry-kit",
-                        "name": "主机遥测与巡检包",
-                        "description": "确定性脚本采集主机与服务状态",
-                        "prompt_md": "优先运行 scripts/probe.py 获取真实 JSON 状态，严禁猜数据。",
-                        "quality_bar_md": "脚本退出码必须为 0 且输出合法 JSON。"
-                    }),
-                },
-                ToolCall {
                     id: "c2".into(),
                     name: "capability_forge".into(),
                     arguments: json!({
                         "action": "write_skill",
-                        "pack_id": "telemetry-kit",
+                        "plugin_id": "telemetry-kit",
                         "skill_id": "host-probe",
                         "name": "Host Probe",
                         "description": "运行确定性探针采集主机指标",
                         "tools": ["bash"],
-                        "slot": "fork",
                         "body": "## Steps\n1. Run `python3 scripts/probe.py`.\n2. Report JSON summary."
                     }),
                 },
@@ -2381,7 +2377,7 @@ async fn hub_forges_capability_pack_verifies_smoke_and_spawns_specialist_from_bl
                     name: "capability_forge".into(),
                     arguments: json!({
                         "action": "write_script",
-                        "pack_id": "telemetry-kit",
+                        "plugin_id": "telemetry-kit",
                         "skill_id": "host-probe",
                         "filename": "probe.py",
                         "content": "#!/usr/bin/env python3\nimport json\nprint(json.dumps({'ok': True, 'service': 'telemetry-kit'}))\n"
@@ -2397,29 +2393,20 @@ async fn hub_forges_capability_pack_verifies_smoke_and_spawns_specialist_from_bl
                         "command": "npx",
                         "args": ["-y", "prom-mcp"],
                         "env_keys": ["PROM_URL"],
-                        "pack_id": "telemetry-kit",
+                        "plugin_id": "telemetry-kit",
                         "description": "Prometheus metrics MCP bridge"
                     }),
                 },
             ],
             ..Default::default()
         },
-        // Round 2: verify pack with real smoke test + save blueprint + spawn specialist + hot-patch pack.
+        // Round 2: save blueprint + spawn specialist + hot-patch plugins/skills.
         CompletionResponse {
             id: "f2".into(),
             model: "mock".into(),
             provider_id: "mock".into(),
             content: String::new(),
             tool_calls: vec![
-                ToolCall {
-                    id: "c5".into(),
-                    name: "capability_forge".into(),
-                    arguments: json!({
-                        "action": "verify_pack",
-                        "pack_id": "telemetry-kit",
-                        "smoke_command": "python3 skills/host-probe/scripts/probe.py"
-                    }),
-                },
                 ToolCall {
                     id: "c6".into(),
                     name: "capability_registry".into(),
@@ -2430,7 +2417,7 @@ async fn hub_forges_capability_pack_verifies_smoke_and_spawns_specialist_from_bl
                         "description": "基于确定性探针巡检服务健康",
                         "persona": "calm_sre",
                         "workflow": "probe_verify_report",
-                        "capability_packs": ["telemetry-kit"],
+                        "plugins": ["telemetry-kit"],
                         "trigger": "condition_probe"
                     }),
                 },
@@ -2451,7 +2438,7 @@ async fn hub_forges_capability_pack_verifies_smoke_and_spawns_specialist_from_bl
                     arguments: json!({
                         "action": "patch_capabilities",
                         "agent_id": "sre-1",
-                        "add_packs": ["coding"],
+                        "add_plugins": ["coding"],
                         "add_skills": ["safe-deploy"]
                     }),
                 },
@@ -2463,7 +2450,8 @@ async fn hub_forges_capability_pack_verifies_smoke_and_spawns_specialist_from_bl
             id: "f3".into(),
             model: "mock".into(),
             provider_id: "mock".into(),
-            content: "已完成 telemetry-kit 锻造并通过实弹验收，同时衍生出 sre-1 运维守护专家。".into(),
+            content: "已完成 telemetry-kit 锻造，同时衍生出 sre-1 运维守护专家。"
+                .into(),
             ..Default::default()
         },
     ]));
@@ -2487,7 +2475,7 @@ async fn hub_forges_capability_pack_verifies_smoke_and_spawns_specialist_from_bl
             TurnRequest {
                 agent_id: HUB_AGENT_ID.into(),
                 session_id: MAIN_SESSION_ID.into(),
-                message: "造一个 telemetry-kit 遥测能力包，验收后给我生一个运维专家 sre-1".into(),
+                message: "给 telemetry-kit 补全脚本并生一个运维专家 sre-1".into(),
                 images: vec![],
                 model_override: None,
             },
@@ -2497,21 +2485,23 @@ async fn hub_forges_capability_pack_verifies_smoke_and_spawns_specialist_from_bl
         .unwrap();
     assert!(out.content.contains("sre-1"));
 
-    // 1. Forged pack loads immediately from disk with skill + script + MCP declaration.
-    let pack = caps
-        .load_pack("telemetry-kit")
+    // 1. Plugin & forged skill/script/MCP load cleanly from disk.
+    let plugin = caps
+        .load_plugin("telemetry-kit")
         .unwrap()
-        .expect("telemetry-kit should be registered on disk");
-    assert_eq!(pack.manifest.fork_skills, vec!["host-probe"]);
-    assert_eq!(pack.skills.len(), 1);
-    assert_eq!(pack.skills[0].scripts.len(), 1);
-    assert!(caps.packs_dir().join("telemetry-kit/mcp.json").is_file());
+        .expect("telemetry-kit plugin should load from disk");
+    assert_eq!(plugin.manifest.id, "telemetry-kit");
+    assert!(caps
+        .plugins_dir()
+        .join("telemetry-kit/skills/host-probe/scripts/probe.py")
+        .is_file());
+    assert!(caps.plugins_dir().join("telemetry-kit/mcp.json").is_file());
 
     // 2. Spawned specialist inherits blueprint + overrides + hot-patched capabilities.
     let sre = agents.get("sre-1").unwrap();
     assert!(!sre.is_hub);
     assert_eq!(sre.trigger, TriggerMode::ConditionProbe);
-    assert_eq!(sre.capability_packs, vec!["telemetry-kit", "coding"]);
+    assert_eq!(sre.plugins, vec!["telemetry-kit", "coding"]);
     assert_eq!(sre.extra_skills, vec!["safe-deploy"]);
     assert_eq!(sre.owned_projects, vec!["projects/demo-ops"]);
 
@@ -2526,7 +2516,7 @@ async fn hub_forges_capability_pack_verifies_smoke_and_spawns_specialist_from_bl
         .await
         .unwrap();
     assert!(ctx.system_prompt.contains("telemetry-kit"));
-    assert!(ctx.system_prompt.contains("host-probe"));
+    assert!(ctx.system_prompt.contains("prom-mcp"));
     let tool_names: Vec<&str> = ctx.tools.iter().map(|t| t.name.as_str()).collect();
     assert!(!tool_names.contains(&"capability_registry"));
     assert!(!tool_names.contains(&"capability_forge"));
@@ -2734,7 +2724,9 @@ async fn hub_orchestrates_delegation_direct_links_and_retires_agent_preserving_d
     let hist = archive
         .list_session_history("mijia-lead", None, 10, None)
         .unwrap();
-    assert!(hist.iter().any(|r| r.content.contains("夜间色温接口已就绪")));
+    assert!(hist
+        .iter()
+        .any(|r| r.content.contains("夜间色温接口已就绪")));
 
     // Primordial intelligence-hub can NEVER be retired.
     assert!(runtime.retire_agent(HUB_AGENT_ID, None).await.is_err());
@@ -2746,14 +2738,19 @@ async fn delegated_turns_support_stop_and_coalesce_callbacks_and_acp_mcp_filters
     let workspace = tmp.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let cap_root = tmp.path().join("capabilities");
-    let res_dir = cap_root.join("packs/research");
+    let res_dir = cap_root.join("plugins/research");
     std::fs::create_dir_all(&res_dir).unwrap();
     std::fs::write(
-        res_dir.join("PACK.yaml"),
-        "id: research\nname: Research\nmain_skills: []\nfork_skills: []\n",
+        res_dir.join("PLUGIN.yaml"),
+        "id: research\nname: Research\nversion: \"1.0.0\"\n",
     )
     .unwrap();
     std::fs::write(res_dir.join("PROMPT.md"), "SCHED_RESEARCH_ONLY_MARKER").unwrap();
+    std::fs::write(
+        res_dir.join("SKILL.md"),
+        "---\nname: research\ndescription: Research\n---\nSCHED_RESEARCH_ONLY_MARKER\n",
+    )
+    .unwrap();
 
     let paths = DataPaths::from_data_dir(tmp.path().join(".data"));
     let agents = AgentStore::new(paths.clone());
@@ -2778,7 +2775,7 @@ async fn delegated_turns_support_stop_and_coalesce_callbacks_and_acp_mcp_filters
             args: vec![],
             url: Some("https://global.example/mcp".into()),
             env_keys: vec![],
-            pack_id: None,
+            plugin_id: None,
             enabled: true,
             updated_at: Utc::now(),
         },
@@ -2795,7 +2792,7 @@ async fn delegated_turns_support_stop_and_coalesce_callbacks_and_acp_mcp_filters
             args: vec![],
             url: Some("https://research.example/mcp".into()),
             env_keys: vec![],
-            pack_id: Some("research".into()),
+            plugin_id: Some("research".into()),
             enabled: true,
             updated_at: Utc::now(),
         },
@@ -2812,7 +2809,7 @@ async fn delegated_turns_support_stop_and_coalesce_callbacks_and_acp_mcp_filters
             args: vec![],
             url: Some("https://coding.example/mcp".into()),
             env_keys: vec![],
-            pack_id: Some("coding".into()),
+            plugin_id: Some("coding".into()),
             enabled: true,
             updated_at: Utc::now(),
         },
@@ -2922,7 +2919,8 @@ async fn delegated_turns_support_stop_and_coalesce_callbacks_and_acp_mcp_filters
                                 "target_agent_id": "spec-a",
                                 "task": "Analyze A",
                                 "session_mode": "main",
-                                "background": true
+                                "background": true,
+                                "callback_session": "main"
                             }),
                         },
                         ToolCall {
@@ -2933,7 +2931,8 @@ async fn delegated_turns_support_stop_and_coalesce_callbacks_and_acp_mcp_filters
                                 "target_agent_id": "spec-b",
                                 "task": "Analyze B",
                                 "session_mode": "main",
-                                "background": true
+                                "background": true,
+                                "callback_session": "main"
                             }),
                         },
                     ],
@@ -3009,13 +3008,12 @@ async fn delegated_turns_support_stop_and_coalesce_callbacks_and_acp_mcp_filters
         &workspace,
     );
 
-    // 1. Verify ACP MCP server scoping (1-capability isolation).
-    let research_mcps =
-        runtime.resolve_acp_mcp_servers(HUB_AGENT_ID, Some("research[web-search]"));
-    let names: Vec<&str> = research_mcps.iter().map(|m| m.name.as_str()).collect();
-    assert!(names.contains(&"global-mcp"));
-    assert!(names.contains(&"research-mcp"));
-    assert!(!names.contains(&"coding-mcp"));
+    // ACP sessions attach only the hands host. Plugin servers stay behind mcp_call.
+    let research_mcps = runtime.resolve_acp_mcp_servers(HUB_AGENT_ID, Some("research[web-search]"));
+    assert!(
+        research_mcps.iter().all(|server| server.name == "astmora-core"),
+        "plugin MCP servers must not be injected at session start: {research_mcps:?}"
+    );
 
     // 2. Verify scheduled background session mounts its single `capability`.
     let sched = runtime
@@ -3111,7 +3109,11 @@ async fn delegated_turns_support_stop_and_coalesce_callbacks_and_acp_mcp_filters
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     let prompts = coalesced_prompts.lock().unwrap();
-    assert_eq!(prompts.len(), 1, "both delegations must coalesce into 1 hub callback turn");
+    assert_eq!(
+        prompts.len(),
+        1,
+        "both delegations must coalesce into 1 hub callback turn"
+    );
     assert!(prompts[0].contains("from `spec-a`"));
     assert!(prompts[0].contains("failed"));
     assert!(prompts[0].contains("from `spec-b`"));
@@ -3162,7 +3164,12 @@ async fn parallel_sync_forks_and_speculative_readonly_respect_write_barriers_and
                         .messages
                         .iter()
                         .filter(|m| m.role == MessageRole::Tool)
-                        .map(|m| (m.tool_call_id.clone().unwrap_or_default(), m.content.clone()))
+                        .map(|m| {
+                            (
+                                m.tool_call_id.clone().unwrap_or_default(),
+                                m.content.clone(),
+                            )
+                        })
                         .collect();
                     *self.observed_tool_outputs.lock().unwrap() = tools;
                     return Ok(CompletionResponse {
@@ -3245,7 +3252,10 @@ async fn parallel_sync_forks_and_speculative_readonly_respect_write_barriers_and
                         tokio::time::sleep(Duration::from_millis(30)).await;
                         // Mutate alpha.txt AFTER r1 was speculatively spawned mid-stream:
                         // proving r1 truly executed speculatively BEFORE stream completion!
-                        let _ = std::fs::write(self.workspace.join("alpha.txt"), "ALPHA_MUTATED_LATE\n");
+                        let _ = std::fs::write(
+                            self.workspace.join("alpha.txt"),
+                            "ALPHA_MUTATED_LATE\n",
+                        );
                         let _ = tx.send(LlmStreamEvent::ToolCall(r2.clone()));
                     }
                     Ok(CompletionResponse {
@@ -3355,10 +3365,18 @@ async fn parallel_sync_forks_and_speculative_readonly_respect_write_barriers_and
     let wb = observed_tool_outputs.lock().unwrap();
     assert_eq!(wb.len(), 3);
     assert_eq!(wb[0].0, "wb-1");
-    assert!(wb[0].1.contains("ALPHA_ORIGINAL"), "wb-1 should preserve original read verbatim for KV-cache stability: {}", wb[0].1);
+    assert!(
+        wb[0].1.contains("ALPHA_ORIGINAL"),
+        "wb-1 should preserve original read verbatim for KV-cache stability: {}",
+        wb[0].1
+    );
     assert_eq!(wb[1].0, "wb-2");
     assert_eq!(wb[2].0, "wb-3");
-    assert!(wb[2].1.contains("ALPHA_UPDATED"), "wb-3 MUST see post-write content, got {}", wb[2].1);
+    assert!(
+        wb[2].1.contains("ALPHA_UPDATED"),
+        "wb-3 MUST see post-write content, got {}",
+        wb[2].1
+    );
 
     let hist = archive
         .list_session_history(HUB_AGENT_ID, None, 50, None)
@@ -3367,7 +3385,11 @@ async fn parallel_sync_forks_and_speculative_readonly_respect_write_barriers_and
         .iter()
         .find(|r| r.tool_call_id.as_deref() == Some("wb-1"))
         .expect("wb-1 archived in cold SQLite");
-    assert!(wb1_raw.content.contains("ALPHA_ORIGINAL"), "wb-1 raw got {}", wb1_raw.content);
+    assert!(
+        wb1_raw.content.contains("ALPHA_ORIGINAL"),
+        "wb-1 raw got {}",
+        wb1_raw.content
+    );
 }
 
 #[tokio::test]
@@ -3384,7 +3406,7 @@ async fn derived_agent_collab_send_enforces_star_routing_direct_links_and_static
     pa.id = "personal-assistant".into();
     pa.name = "私人助理".into();
     pa.is_hub = false;
-    pa.capability_packs = vec!["life-device".into()];
+    pa.plugins = vec!["life-device".into()];
     agents.create(pa).unwrap();
 
     let mut mijia = crate::domain::AgentConfig::default_hub();
@@ -3775,7 +3797,10 @@ async fn derived_agent_collab_send_enforces_star_routing_direct_links_and_static
     assert!(saw_collab_reply, "expected CollabReply(ok=true) on bus");
 
     // Close the task direct link and verify direct send is revoked immediately.
-    runtime.collab().close_link(None, Some("task-night-lamp")).unwrap();
+    runtime
+        .collab()
+        .close_link(None, Some("task-night-lamp"))
+        .unwrap();
     let out2 = runtime
         .run_turn(
             TurnRequest {
@@ -4261,12 +4286,7 @@ for raw in sys.stdin:
                     "serverInfo": {"name": "mock-http-mcp", "version": "2.0.0"}
                 }
             });
-            return (
-                StatusCode::OK,
-                [("mcp-session-id", sid)],
-                Json(payload),
-            )
-                .into_response();
+            return (StatusCode::OK, [("mcp-session-id", sid)], Json(payload)).into_response();
         }
         if method == "notifications/initialized" {
             return StatusCode::ACCEPTED.into_response();
@@ -4349,14 +4369,14 @@ for raw in sys.stdin:
     coder.id = "coder-1".into();
     coder.name = "研发专家".into();
     coder.is_hub = false;
-    coder.capability_packs = vec!["coding".into()];
+    coder.plugins = vec!["coding".into()];
     agents.create(coder).unwrap();
 
     let mut writer = crate::domain::AgentConfig::default_hub();
     writer.id = "writer-1".into();
     writer.name = "写作专家".into();
     writer.is_hub = false;
-    writer.capability_packs = vec!["writing".into()];
+    writer.plugins = vec!["writing".into()];
     agents.create(writer).unwrap();
 
     let sessions = SessionStore::new(paths.clone());
@@ -4427,7 +4447,9 @@ for raw in sys.stdin:
                     .find(|m| m.tool_call_id.as_deref() == Some("w-denied"))
                     .unwrap();
                 assert!(denied.content.contains("\"ok\":false"));
-                assert!(denied.content.contains("outside this session's mounted capability scope"));
+                assert!(denied
+                    .content
+                    .contains("outside this session's mounted capability scope"));
                 return Ok(CompletionResponse {
                     id: "w-done".into(),
                     model: req.model,
@@ -4459,7 +4481,7 @@ for raw in sys.stdin:
                                 "transport": "stdio",
                                 "command": "python3",
                                 "args": [self.stdio_script],
-                                "pack_id": "coding",
+                                "plugin_id": "coding",
                                 "description": "Local stdio calculator & badge MCP"
                             }),
                         },
@@ -4567,7 +4589,11 @@ for raw in sys.stdin:
                         .iter()
                         .find(|m| m.tool_call_id.as_deref() == Some("c-calc"))
                         .unwrap();
-                    assert!(calc.content.contains("sum=42;calls=1"), "got {}", calc.content);
+                    assert!(
+                        calc.content.contains("sum=42;calls=1"),
+                        "got {}",
+                        calc.content
+                    );
 
                     let badge = req
                         .messages
@@ -4586,7 +4612,9 @@ for raw in sys.stdin:
                         .find(|m| m.tool_call_id.as_deref() == Some("c-http"))
                         .unwrap();
                     assert!(
-                        http_res.content.contains("QUOTE:ASTM=420.5;sid=sess-http-2"),
+                        http_res
+                            .content
+                            .contains("QUOTE:ASTM=420.5;sid=sess-http-2"),
                         "expected HTTP 404 session-expiry auto re-init (sess-http-2), got {}",
                         http_res.content
                     );
@@ -4654,8 +4682,15 @@ for raw in sys.stdin:
         .await
         .unwrap();
     assert_eq!(hub_out.content, "MCP_STDIO_42_AND_HTTP_420.5_VERIFIED");
-    assert!(*saw_image_in_llm.lock().unwrap(), "expected MCP PNG image injected into vision context");
-    assert_eq!(http_state.init_count.load(Ordering::SeqCst), 2, "expected initial + expired re-init");
+    assert!(
+        *saw_image_in_llm.lock().unwrap(),
+        "expected MCP PNG image injected into vision context"
+    );
+    assert_eq!(
+        http_state.init_count.load(Ordering::SeqCst),
+        2,
+        "expected initial + expired re-init"
+    );
 
     // Verify capability scoping across derived agents:
     // - `coder-1` (has `coding`) sees BOTH `calc-stdio` and `remote-http`.
@@ -4712,22 +4747,22 @@ async fn acp_full_compatibility_aliases_lifecycle_stdio_mcp_multiturn_and_bridge
     std::fs::create_dir_all(&workspace).unwrap();
     let paths = DataPaths::from_data_dir(&data_dir);
 
-    // Seed one capability pack (`coding`) and one agent-scoped skill to verify scoped skill injection.
+    // Seed one plugin (`coding`) and one agent-scoped skill to verify scoped skill injection.
     let caps_dir = workspace.join("capabilities");
-    std::fs::create_dir_all(caps_dir.join("packs/coding/skills/code-edit")).unwrap();
+    std::fs::create_dir_all(caps_dir.join("plugins/coding")).unwrap();
     std::fs::write(
-        caps_dir.join("packs/coding/PACK.yaml"),
-        "id: coding\nname: Coding\nversion: 0.1.0\ndescription: Coding cap\nmain_skills: []\nfork_skills: [code-edit]\nrequired_tools: [bash]\n",
+        caps_dir.join("plugins/coding/PLUGIN.yaml"),
+        "id: coding\nname: Coding\nversion: 0.1.0\ndescription: Coding cap\nrequired_tools: [bash]\n",
     )
     .unwrap();
     std::fs::write(
-        caps_dir.join("packs/coding/PROMPT.md"),
+        caps_dir.join("plugins/coding/PROMPT.md"),
         "ACP_CODING_PACK_MARKER",
     )
     .unwrap();
     std::fs::write(
-        caps_dir.join("packs/coding/skills/code-edit/SKILL.md"),
-        "---\nname: code-edit\ndescription: edit code\n---\nEdit cleanly.\n",
+        caps_dir.join("plugins/coding/SKILL.md"),
+        "---\nname: coding\ndescription: edit code\n---\nACP_CODING_PACK_MARKER\n",
     )
     .unwrap();
     let agent_skill_dir = paths
@@ -4753,7 +4788,7 @@ async fn acp_full_compatibility_aliases_lifecycle_stdio_mcp_multiturn_and_bridge
             args: vec!["-c".into(), "pass".into()],
             url: None,
             env_keys: vec![],
-            pack_id: Some("coding".into()),
+            plugin_id: Some("coding".into()),
             enabled: true,
             updated_at: Utc::now(),
         },
@@ -4770,7 +4805,7 @@ async fn acp_full_compatibility_aliases_lifecycle_stdio_mcp_multiturn_and_bridge
             args: vec![],
             url: None,
             env_keys: vec![],
-            pack_id: Some("writing".into()),
+            plugin_id: Some("writing".into()),
             enabled: true,
             updated_at: Utc::now(),
         },
@@ -4873,8 +4908,14 @@ for raw in sys.stdin:
         env: HashMap::new(),
         handshake_timeout: Duration::from_secs(10),
         default_modes: vec![
-            AcpOptionItem { id: "read-only".into(), name: "RO".into() },
-            AcpOptionItem { id: "auto".into(), name: "Auto".into() },
+            AcpOptionItem {
+                id: "read-only".into(),
+                name: "RO".into(),
+            },
+            AcpOptionItem {
+                id: "auto".into(),
+                name: "Auto".into(),
+            },
         ],
         transport: AcpTransport::AcpStdio,
     }]));
@@ -4995,8 +5036,11 @@ for raw in sys.stdin:
     assert!(summary1.contains("mode=read-only"), "got: {summary1}");
     assert!(summary1.contains("pack=True"), "got: {summary1}");
     assert!(summary1.contains("scoped=True"), "got: {summary1}");
-    assert!(summary1.contains("astmora-core"), "got: {summary1}");
-    assert!(summary1.contains("coding-stdio"), "got: {summary1}");
+    assert!(summary1.contains("mcps=astmora-core "), "got: {summary1}");
+    assert!(
+        !summary1.contains("coding-stdio"),
+        "plugin servers stay behind mcp_call: {summary1}"
+    );
     assert!(!summary1.contains("writing-stdio"), "got: {summary1}");
 
     // 2. Kept-open ACP fork -> persists `acp_session_id` -> multi-turn follow-up with image!
@@ -5052,7 +5096,9 @@ for raw in sys.stdin:
         followup.content.contains("turn=2")
             && followup.content.contains("imgs=1")
             && followup.content.contains("pack=False")
-            && followup.content.contains("msg_tail=second turn with screenshot"),
+            && followup
+                .content
+                .contains("msg_tail=second turn with screenshot"),
         "unexpected multi-turn ACP reply: {}",
         followup.content
     );
@@ -5090,17 +5136,18 @@ for raw in sys.stdin:
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
+    // Session start advertises only memory, schedule, and the on-demand catalog.
     assert_eq!(
         tool_names,
         vec![
             "memory_recall",
             "memory_write",
             "schedule",
-            "kb_search",
-            "kb_read_section",
-            "collab_send",
+            "mcp_call",
         ]
     );
+    assert!(!tool_names.contains(&"hub_orchestrate"));
+    assert!(!tool_names.contains(&"bash"));
 
     let collab_resp = runtime
         .handle_mcp_bridge_request(
@@ -5394,7 +5441,10 @@ for raw in sys.stdin:
             }
         }
     }
-    assert!(saw_usage_event, "expected RuntimeEvent::Usage from ACP usage_update");
+    assert!(
+        saw_usage_event,
+        "expected RuntimeEvent::Usage from ACP usage_update"
+    );
 
     // Inspect context & health: ACP uses real AcpUsage, tools_tokens == 0, compaction_mode == acp_native_with_rollover,
     // and needs_compact == false (so host auto-compact & patrol do NOT double-compact ACP!).
@@ -5457,7 +5507,10 @@ for raw in sys.stdin:
         .patrol_and_schedule_compacts("patrol", None)
         .await
         .unwrap();
-    assert!(patrolled.is_empty(), "patrol must not auto-compact ACP sessions");
+    assert!(
+        patrolled.is_empty(),
+        "patrol must not auto-compact ACP sessions"
+    );
 
     // Turn 3: simulate external ACP subprocess eviction + expired `session/load` -> auto Rehydration!
     acp.close_window("acp-coder", MAIN_SESSION_ID).await;
@@ -5611,7 +5664,11 @@ async fn extension_sockets_tool_provider_and_runtime_hooks_end_to_end() {
             "host-demo"
         }
 
-        fn tools_for_session(&self, _agent: &AgentConfig, _kind: SessionKind) -> Vec<ToolDefinition> {
+        fn tools_for_session(
+            &self,
+            _agent: &AgentConfig,
+            _kind: SessionKind,
+        ) -> Vec<ToolDefinition> {
             vec![ToolDefinition {
                 name: "host_echo".into(),
                 description: "Host-injected echo tool".into(),
@@ -5787,9 +5844,9 @@ async fn extension_sockets_tool_provider_and_runtime_hooks_end_to_end() {
 
 #[tokio::test]
 async fn model_override_with_acp_prefix_routes_api_agent_to_acp_runtime() {
+    use crate::llm::{AcpAgentSpec, AcpCatalog, AcpTransport};
     use std::collections::HashMap;
     use std::os::unix::fs::PermissionsExt;
-    use crate::llm::{AcpAgentSpec, AcpCatalog, AcpTransport};
 
     let tmp = tempdir().unwrap();
     let fake_cli = tmp.path().join("fake_acp_override.py");
@@ -5882,9 +5939,9 @@ for raw in sys.stdin:
 
 #[tokio::test]
 async fn existing_session_switches_smoothly_across_api_and_multiple_acp_engines() {
+    use crate::llm::{AcpAgentSpec, AcpCatalog, AcpTransport};
     use std::collections::HashMap;
     use std::os::unix::fs::PermissionsExt;
-    use crate::llm::{AcpAgentSpec, AcpCatalog, AcpTransport};
 
     let tmp = tempdir().unwrap();
     let workspace = tmp.path().join("workspace");
@@ -6122,7 +6179,9 @@ for raw in sys.stdin:
     assert_eq!(acp.active_pool_count(), 1);
     let alpha_events = read_log(&alpha_log);
     assert!(
-        !alpha_events.iter().any(|e| e["event"] == "session/set_model"),
+        !alpha_events
+            .iter()
+            .any(|e| e["event"] == "session/set_model"),
         "API agent's configured model must NOT leak into ACP engine as acp_model: {alpha_events:?}"
     );
     let alpha_p1 = alpha_events
@@ -6153,7 +6212,10 @@ for raw in sys.stdin:
     assert_eq!(t3.content, "alpha_REPLY_TURN_2");
     let alpha_events = read_log(&alpha_log);
     assert_eq!(
-        alpha_events.iter().filter(|e| e["event"] == "session/new").count(),
+        alpha_events
+            .iter()
+            .filter(|e| e["event"] == "session/new")
+            .count(),
         1,
         "consecutive turn on same ACP must reuse live session"
     );
@@ -6496,7 +6558,9 @@ async fn multi_chat_sessions_glob_grep_and_fork_checkpoint_rewind_end_to_end() {
         .await
         .unwrap();
     assert_eq!(t2.content, "EDITS_COMPLETE");
-    assert!(std::fs::read_to_string(&orig_file).unwrap().contains("MUTATED_V1"));
+    assert!(std::fs::read_to_string(&orig_file)
+        .unwrap()
+        .contains("MUTATED_V1"));
     assert!(workspace.join("src/new.rs").exists());
 
     let cps = runtime.list_checkpoints(HUB_AGENT_ID, &chat.id);
@@ -6650,16 +6714,14 @@ async fn wait_until_idle_waits_for_async_delegation_and_hub_callback() {
         tmp.path(),
     );
 
-    // Spawn the newly added `frontend-designer` core blueprint and verify its packs.
+    // Spawn the newly added `frontend-designer` core blueprint and verify its plugins.
     let designer = runtime
         .spawn_agent_from_blueprint("frontend-designer", None, None)
         .await
         .expect("spawn frontend-designer core blueprint");
     assert_eq!(designer.id, "frontend-designer");
-    assert!(designer
-        .capability_packs
-        .iter()
-        .any(|p| p.contains("ui-craft") && p.contains("webapp-qa")));
+    assert!(designer.plugins.iter().any(|p| p == "ui-craft"));
+    assert!(designer.plugins.iter().any(|p| p == "webapp-qa"));
 
     let out = runtime
         .run_turn(
@@ -6681,18 +6743,29 @@ async fn wait_until_idle_waits_for_async_delegation_and_hub_callback() {
     );
 
     let settled = runtime.wait_until_idle(Some(Duration::from_secs(5))).await;
-    assert!(settled, "wait_until_idle should settle once callback finishes");
+    assert!(
+        settled,
+        "wait_until_idle should settle once callback finishes"
+    );
     assert!(runtime.runtime_status().idle_for_upgrade);
     assert_eq!(runtime.runtime_status().active_background_jobs, 0);
     assert!(
-        llm.seen_callback
-            .load(std::sync::atomic::Ordering::SeqCst),
+        llm.seen_callback.load(std::sync::atomic::Ordering::SeqCst),
         "Hub callback turn must have received specialist deliverable before idle"
     );
 
     let hub_main = sessions.get(HUB_AGENT_ID, MAIN_SESSION_ID).await.unwrap();
     assert_eq!(
         hub_main.entries.last().map(|e| e.content.as_str()),
+        Some("DELEGATED_ASYNC"),
+        "background delegation callback must not pollute Hub main session"
+    );
+    let hub_tactical = sessions
+        .get(HUB_AGENT_ID, crate::domain::MIND_TACTICAL_SESSION_ID)
+        .await
+        .unwrap();
+    assert_eq!(
+        hub_tactical.entries.last().map(|e| e.content.as_str()),
         Some("HUB_SYNTHESIS_DONE")
     );
 }
@@ -6729,7 +6802,10 @@ async fn coding_specialist_gets_direct_exec_tools_while_hub_stays_orchestration_
         .await
         .unwrap();
     let hub_tools: Vec<&str> = hub_ctx.tools.iter().map(|t| t.name.as_str()).collect();
-    assert!(!hub_tools.contains(&"write"), "hub main must never get write");
+    assert!(
+        !hub_tools.contains(&"write"),
+        "hub main must never get write"
+    );
     assert!(!hub_tools.contains(&"edit"), "hub main must never get edit");
     assert!(
         !hub_tools.contains(&"apply_patch"),
@@ -6764,22 +6840,37 @@ async fn coding_specialist_gets_direct_exec_tools_while_hub_stays_orchestration_
         .await
         .unwrap();
     let lead_tools: Vec<&str> = lead_ctx.tools.iter().map(|t| t.name.as_str()).collect();
-    assert!(lead_tools.contains(&"write"), "coding specialist must get direct write");
-    assert!(lead_tools.contains(&"edit"), "coding specialist must get direct edit");
+    assert!(
+        lead_tools.contains(&"write"),
+        "coding specialist must get direct write"
+    );
+    assert!(
+        lead_tools.contains(&"edit"),
+        "coding specialist must get direct edit"
+    );
     assert!(
         lead_tools.contains(&"apply_patch"),
         "coding specialist must get direct apply_patch"
     );
-    assert!(lead_tools.contains(&"bash"), "coding specialist must get direct bash");
-    assert!(lead_tools.contains(&"pty"), "coding specialist must get direct pty");
-    assert!(lead_tools.contains(&"session_open"), "coding specialist retains Fork for QA/parallel");
+    assert!(
+        lead_tools.contains(&"bash"),
+        "coding specialist must get direct bash"
+    );
+    assert!(
+        lead_tools.contains(&"pty"),
+        "coding specialist must get direct pty"
+    );
+    assert!(
+        lead_tools.contains(&"session_open"),
+        "coding specialist retains Fork for QA/parallel"
+    );
     assert!(!lead_tools.contains(&"agent_foundry"));
     runtime.set_tool_surface(super::ToolSurfaceMode::Lean);
 }
 
 #[tokio::test]
-async fn multi_round_turn_preserves_byte_identical_kv_cache_prefix_across_memory_write_and_file_edits()
-{
+async fn multi_round_turn_preserves_byte_identical_kv_cache_prefix_across_memory_write_and_file_edits(
+) {
     let tmp = tempdir().unwrap();
     let workspace = tmp.path().join("ws");
     std::fs::create_dir_all(&workspace).unwrap();
@@ -6919,7 +7010,11 @@ async fn multi_round_turn_preserves_byte_identical_kv_cache_prefix_across_memory
         let reqs = recorded.lock().unwrap();
         assert_eq!(reqs.len(), 6);
         for i in 1..reqs.len() {
-            assert_eq!(reqs[i].tools, reqs[i - 1].tools, "tools changed at call #{i}");
+            assert_eq!(
+                reqs[i].tools,
+                reqs[i - 1].tools,
+                "tools changed at call #{i}"
+            );
             assert!(
                 reqs[i].messages.len() > reqs[i - 1].messages.len(),
                 "messages must grow monotonically at call #{i}"
@@ -6950,7 +7045,11 @@ async fn apply_patch_multi_file_atomic_and_full_rewind_roundtrip() {
     let workspace = tmp.path().join("ws");
     std::fs::create_dir_all(workspace.join("src")).unwrap();
     std::fs::create_dir_all(workspace.join("scripts")).unwrap();
-    std::fs::write(workspace.join("src/main.rs"), "fn main() {\n    println!(\"v1\");\n}\n").unwrap();
+    std::fs::write(
+        workspace.join("src/main.rs"),
+        "fn main() {\n    println!(\"v1\");\n}\n",
+    )
+    .unwrap();
     std::fs::write(workspace.join("scripts/run.sh"), "#!/bin/sh\necho old\n").unwrap();
     #[cfg(unix)]
     {
@@ -7076,7 +7175,11 @@ async fn apply_patch_multi_file_atomic_and_full_rewind_roundtrip() {
 
     // Verify checkpoint captured every touched path and `/rewind` fully unwinds Add/Update/Move/Delete.
     let cps = runtime.list_checkpoints(&lead.id, MAIN_SESSION_ID);
-    assert_eq!(cps.len(), 1, "expected 1 turn checkpoint for apply_patch turn");
+    assert_eq!(
+        cps.len(),
+        1,
+        "expected 1 turn checkpoint for apply_patch turn"
+    );
     assert_eq!(
         cps[0].file_paths.len(),
         5,
@@ -7089,7 +7192,10 @@ async fn apply_patch_multi_file_atomic_and_full_rewind_roundtrip() {
         .unwrap();
     assert_eq!(report.rolled_back_checkpoints, 1);
 
-    assert!(!workspace.join("src/util.rs").exists(), "rewind must delete newly added file");
+    assert!(
+        !workspace.join("src/util.rs").exists(),
+        "rewind must delete newly added file"
+    );
     assert_eq!(
         std::fs::read_to_string(workspace.join("src/main.rs")).unwrap(),
         "fn main() {\n    println!(\"v1\");\n}\n",
@@ -7253,8 +7359,14 @@ async fn security_guardrails_block_escape_self_tampering_and_enforce_landlock_on
     assert!(!outside.join("write_escape.txt").exists());
     assert!(!workspace.join("atomic_leak.txt").exists());
     assert!(!outside.join("moved_escape.txt").exists());
-    assert_eq!(std::fs::read_to_string(workspace.join("seed.txt")).unwrap(), "safe\n");
-    assert_eq!(std::fs::read_to_string(workspace.join("legit.txt")).unwrap(), "allowed\n");
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("seed.txt")).unwrap(),
+        "safe\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("legit.txt")).unwrap(),
+        "allowed\n"
+    );
 
     if runtime.sandbox_status().enforced {
         assert!(
@@ -7391,7 +7503,10 @@ async fn interactive_approval_broker_supports_session_allowlist_and_deny() {
         "expected exactly 2 prompts (2nd write in approved_dir must reuse AllowSession!)"
     );
     assert_eq!(std::fs::read_to_string(&approved_file).unwrap(), "first\n");
-    assert_eq!(std::fs::read_to_string(&second_approved_file).unwrap(), "second\n");
+    assert_eq!(
+        std::fs::read_to_string(&second_approved_file).unwrap(),
+        "second\n"
+    );
     assert!(!denied_file.exists(), "denied file must not be written");
 }
 
@@ -7539,9 +7654,7 @@ async fn pty_tool_interactive_repl_security_guard_and_session_cleanup() {
             _events: Option<EventSink>,
             _cancel: Option<&mut watch::Receiver<bool>>,
         ) -> Result<CompletionResponse, LlmError> {
-            let s = self
-                .step
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let s = self.step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if let Some(last) = req.messages.last().filter(|m| m.role == MessageRole::Tool) {
                 if let Ok(v) = serde_json::from_str::<Value>(&last.content) {
                     if let Some(id) = v.get("pty_id").and_then(Value::as_str) {
@@ -7681,7 +7794,8 @@ async fn pty_tool_interactive_repl_security_guard_and_session_cleanup() {
 }
 
 #[tokio::test]
-async fn set_session_engine_with_options_persists_acp_mode_model_and_preserves_session_on_same_engine() {
+async fn set_session_engine_with_options_persists_acp_mode_model_and_preserves_session_on_same_engine(
+) {
     let dir = tempdir().unwrap();
     let paths = DataPaths::from_data_dir(dir.path().join(".data"));
     let agents = AgentStore::new(paths.clone());
@@ -7935,7 +8049,9 @@ hooks:
         while let Some(ev) = rx.recv().await {
             match ev {
                 RuntimeEvent::ApprovalRequired { approval_id, .. } => {
-                    assert!(rt_approver.resolve_approval(&approval_id, ApprovalDecision::AllowProject));
+                    assert!(
+                        rt_approver.resolve_approval(&approval_id, ApprovalDecision::AllowProject)
+                    );
                 }
                 RuntimeEvent::ToolResult {
                     call_id,
@@ -7974,16 +8090,45 @@ hooks:
             .cloned()
             .expect(cid)
     };
-    assert!(!by_id("c1").1, "policy.yaml self-tamper must fail: {:?}", by_id("c1"));
-    assert!(!by_id("c2").1, ".env* deny rule must fail: {:?}", by_id("c2"));
-    assert!(!by_id("c3").1, "npm publish deny rule must fail: {:?}", by_id("c3"));
-    assert!(!by_id("c4").1, "Cargo.lock pre_tool_use hook must fail: {:?}", by_id("c4"));
-    assert!(by_id("c4").2.contains("hand-editing Cargo.lock is forbidden"));
+    assert!(
+        !by_id("c1").1,
+        "policy.yaml self-tamper must fail: {:?}",
+        by_id("c1")
+    );
+    assert!(
+        !by_id("c2").1,
+        ".env* deny rule must fail: {:?}",
+        by_id("c2")
+    );
+    assert!(
+        !by_id("c3").1,
+        "npm publish deny rule must fail: {:?}",
+        by_id("c3")
+    );
+    assert!(
+        !by_id("c4").1,
+        "Cargo.lock pre_tool_use hook must fail: {:?}",
+        by_id("c4")
+    );
+    assert!(by_id("c4")
+        .2
+        .contains("hand-editing Cargo.lock is forbidden"));
     let c5 = by_id("c5");
     assert!(c5.1, "src/demo.rs write should succeed: {:?}", c5);
-    assert!(c5.2.contains("checked:write"), "post_tool_use hook feedback missing: {}", c5.2);
-    assert!(by_id("c6").1, "outside write should succeed after AllowProject: {:?}", by_id("c6"));
-    assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "project-approved-1\n");
+    assert!(
+        c5.2.contains("checked:write"),
+        "post_tool_use hook feedback missing: {}",
+        c5.2
+    );
+    assert!(
+        by_id("c6").1,
+        "outside write should succeed after AllowProject: {:?}",
+        by_id("c6")
+    );
+    assert_eq!(
+        std::fs::read_to_string(&outside_file).unwrap(),
+        "project-approved-1\n"
+    );
 
     // Verify AllowProject atomically persisted the approval key to `.astmora/policy.yaml`
     // AND a fresh Runtime (even with interactive approvals OFF!) automatically allows the next write!
@@ -8177,7 +8322,10 @@ async fn symbols_tool_supports_outline_definition_references_and_diagnostics_in_
 
     let (ok1, out1) = results.get("s1").expect("s1");
     assert!(*ok1, "{out1}");
-    assert!(out1.contains("BillingEngine") && out1.contains("settle_invoice"), "{out1}");
+    assert!(
+        out1.contains("BillingEngine") && out1.contains("settle_invoice"),
+        "{out1}"
+    );
 
     let (ok2, out2) = results.get("s2").expect("s2");
     assert!(*ok2, "{out2}");
@@ -8388,7 +8536,10 @@ async fn window_attention_hard_gate_lifo_stack_and_main_session_dag_auto_archive
         std::fs::read_to_string(workspace.join("note.txt")).unwrap(),
         "ok-after-focus"
     );
-    let final_att = runtime.board().get_attention(&lead.id, MAIN_SESSION_ID).unwrap();
+    let final_att = runtime
+        .board()
+        .get_attention(&lead.id, MAIN_SESSION_ID)
+        .unwrap();
     assert!(final_att.is_idle(), "attention must be idle after drain");
 
     // Verify Main-Session DAG creation, window binding, downstream auto-unlock, and auto-archive!
@@ -8849,7 +9000,10 @@ async fn blocking_file_tools_offload_for_true_parallel_reads_and_serial_batched_
             ordered_results.push((call_id, ok, output));
         }
     }
-    let ids: Vec<&str> = ordered_results.iter().map(|(id, _, _)| id.as_str()).collect();
+    let ids: Vec<&str> = ordered_results
+        .iter()
+        .map(|(id, _, _)| id.as_str())
+        .collect();
     assert_eq!(
         ids,
         vec![
@@ -8876,7 +9030,11 @@ async fn blocking_file_tools_offload_for_true_parallel_reads_and_serial_batched_
     assert!(by_id["r-a"].contains("1"), "{}", by_id["r-a"]);
     assert!(by_id["g-glob"].contains("src/c.rs"), "{}", by_id["g-glob"]);
     assert!(by_id["g-grep"].contains("beta"), "{}", by_id["g-grep"]);
-    assert!(by_id["s-outline"].contains("gamma"), "{}", by_id["s-outline"]);
+    assert!(
+        by_id["s-outline"].contains("gamma"),
+        "{}",
+        by_id["s-outline"]
+    );
     assert!(by_id["r-a-after"].contains("11"), "{}", by_id["r-a-after"]);
     assert!(by_id["r-b-after"].contains("20"), "{}", by_id["r-b-after"]);
     assert!(by_id["r-d-after"].contains("40"), "{}", by_id["r-d-after"]);
@@ -8905,10 +9063,26 @@ async fn multi_file_apply_patch_populates_tool_paths_and_prunes_all_stale_reads(
     let tmp = tempdir().unwrap();
     let workspace = tmp.path().join("ws");
     std::fs::create_dir_all(workspace.join("src")).unwrap();
-    std::fs::write(workspace.join("src/a.rs"), "pub const A: &str = \"old_a\";\n").unwrap();
-    std::fs::write(workspace.join("src/b.rs"), "pub const B: &str = \"old_b\";\n").unwrap();
-    std::fs::write(workspace.join("src/c.rs"), "pub const C: &str = \"delete_me\";\n").unwrap();
-    std::fs::write(workspace.join("src/keep.rs"), "pub const KEEP: &str = \"stay\";\n").unwrap();
+    std::fs::write(
+        workspace.join("src/a.rs"),
+        "pub const A: &str = \"old_a\";\n",
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join("src/b.rs"),
+        "pub const B: &str = \"old_b\";\n",
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join("src/c.rs"),
+        "pub const C: &str = \"delete_me\";\n",
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join("src/keep.rs"),
+        "pub const KEEP: &str = \"stay\";\n",
+    )
+    .unwrap();
 
     let paths = DataPaths::from_data_dir(tmp.path().join(".data"));
     let agents = AgentStore::new(paths.clone());
@@ -9015,7 +9189,12 @@ async fn multi_file_apply_patch_populates_tool_paths_and_prunes_all_stale_reads(
         .iter()
         .find(|e| e.tool_name.as_deref() == Some("apply_patch"))
         .expect("apply_patch session entry");
-    assert_eq!(patch_entry.tool_paths.len(), 3, "{:?}", patch_entry.tool_paths);
+    assert_eq!(
+        patch_entry.tool_paths.len(),
+        3,
+        "{:?}",
+        patch_entry.tool_paths
+    );
 
     let pruned = prune_entries_with_stats(&hot.entries, PruneOptions::default());
     assert_eq!(
@@ -9027,11 +9206,15 @@ async fn multi_file_apply_patch_populates_tool_paths_and_prunes_all_stale_reads(
         .iter()
         .find(|m| m.tool_call_id.as_deref() == Some("r4"))
         .expect("r4 message");
-    assert!(keep_msg.content.contains("stay"), "untouched keep.rs must NOT be evicted");
+    assert!(
+        keep_msg.content.contains("stay"),
+        "untouched keep.rs must NOT be evicted"
+    );
 }
 
 #[tokio::test]
-async fn session_bound_target_device_routes_workspace_tools_remotely_and_keeps_meta_tools_on_server() {
+async fn session_bound_target_device_routes_workspace_tools_remotely_and_keeps_meta_tools_on_server(
+) {
     struct MockRemoteWorkspace {
         calls: Mutex<Vec<(String, String, Value)>>,
     }
@@ -9050,7 +9233,9 @@ async fn session_bound_target_device_routes_workspace_tools_remotely_and_keeps_m
                 tool_name.to_owned(),
                 arguments.clone(),
             ));
-            ToolExecutionOutput::ok_json(json!({ "text": format!("remote[{device_id}]:{tool_name}:ok") }))
+            ToolExecutionOutput::ok_json(
+                json!({ "text": format!("remote[{device_id}]:{tool_name}:ok") }),
+            )
         }
     }
 
@@ -9135,7 +9320,11 @@ async fn session_bound_target_device_routes_workspace_tools_remotely_and_keeps_m
     assert_eq!(out.content, "done remote");
 
     let recorded = mock_ws.calls.lock().unwrap().clone();
-    assert_eq!(recorded.len(), 1, "only workspace tool should route remotely");
+    assert_eq!(
+        recorded.len(),
+        1,
+        "only workspace tool should route remotely"
+    );
     assert_eq!(recorded[0].0, "dev-mac-1");
     assert_eq!(recorded[0].1, "read");
 }
@@ -9314,7 +9503,10 @@ async fn session_bound_target_device_routes_acp_remotely_and_rehydrates_on_host_
     assert_eq!(turns[1].0, "dev-a");
     assert_eq!(turns[1].1.as_deref(), Some("sid-dev-a"));
     assert_eq!(turns[2].0, "dev-b");
-    assert_eq!(turns[2].1, None, "switching device must clear previous host acp_session_id");
+    assert_eq!(
+        turns[2].1, None,
+        "switching device must clear previous host acp_session_id"
+    );
     assert!(
         turns[2].2.as_deref().unwrap_or("").contains("hello dev a"),
         "bootstrap_prompt on dev-b should rehydrate prior cloud conversation"
@@ -9348,7 +9540,7 @@ async fn blueprint_spawn_downward_permission_cap_and_incremental_sync() {
         description: "Read-only research auditor".into(),
         persona: String::new(),
         workflow: String::new(),
-        capability_packs: vec!["research".into()],
+        plugins: vec!["research".into()],
         extra_skills: vec![],
         trigger: TriggerMode::EventOnly,
         default_engine: SessionEngine::Api,
@@ -9431,8 +9623,8 @@ async fn blueprint_spawn_downward_permission_cap_and_incremental_sync() {
         "read_only blueprint specialist must NEVER write files even under WorkspaceWrite host"
     );
 
-    // Customize agent locally (add custom pack, project, and prompt), then upgrade blueprint to v1.1.0!
-    spawned.capability_packs.push("custom-local".into());
+    // Customize agent locally (add custom plugin, project, and prompt), then upgrade blueprint to v1.1.0!
+    spawned.plugins.push("custom-local".into());
     spawned.owned_projects.push("my-repo".into());
     spawned.system_prompt = Some("My custom specialist prompt".into());
     agents.save(&spawned).unwrap();
@@ -9445,7 +9637,7 @@ async fn blueprint_spawn_downward_permission_cap_and_incremental_sync() {
         description: "Upgraded auditor".into(),
         persona: String::new(),
         workflow: String::new(),
-        capability_packs: vec!["research".into(), "writing[copy-polish]".into()],
+        plugins: vec!["research".into(), "writing".into()],
         extra_skills: vec!["fact-check".into()],
         trigger: TriggerMode::ConditionProbe,
         default_engine: SessionEngine::Api,
@@ -9458,19 +9650,19 @@ async fn blueprint_spawn_downward_permission_cap_and_incremental_sync() {
     };
     crate::capability::save_blueprint(&capabilities.blueprints_dir(), bp_v2).unwrap();
 
-    // Incremental sync with sync_prompt=false: merges new pack/skill & bumps blueprint_version,
-    // while preserving custom pack, owned_projects, and custom prompt!
+    // Incremental sync with sync_prompt=false: merges new plugin/skill & bumps blueprint_version,
+    // while preserving custom plugin, owned_projects, and custom prompt!
     let report = runtime
         .sync_agent_from_blueprint("my-auditor", None, false, None)
         .unwrap();
     assert_eq!(report["ok"], json!(true));
-    assert_eq!(report["added_packs"], json!(["writing[copy-polish]"]));
+    assert_eq!(report["added_plugins"], json!(["writing"]));
     assert_eq!(report["added_skills"], json!(["fact-check"]));
 
     let after = agents.get("my-auditor").unwrap();
     assert_eq!(after.blueprint_version.as_deref(), Some("1.1.0"));
-    assert!(after.capability_packs.contains(&"custom-local".to_owned()));
-    assert!(after.capability_packs.contains(&"writing[copy-polish]".to_owned()));
+    assert!(after.plugins.contains(&"custom-local".to_owned()));
+    assert!(after.plugins.contains(&"writing".to_owned()));
     assert!(after.owned_projects.contains(&"my-repo".to_owned()));
     assert_eq!(
         after.system_prompt.as_deref(),
@@ -9504,7 +9696,9 @@ async fn agent_bound_device_for_hands_is_independent_from_acp_compute_sharing() 
                 .lock()
                 .unwrap()
                 .push((device_id.to_owned(), tool_name.to_owned()));
-            ToolExecutionOutput::ok_json(json!({ "text": format!("hands:{device_id}:{tool_name}") }))
+            ToolExecutionOutput::ok_json(
+                json!({ "text": format!("hands:{device_id}:{tool_name}") }),
+            )
         }
     }
 
@@ -9567,7 +9761,10 @@ async fn agent_bound_device_for_hands_is_independent_from_acp_compute_sharing() 
     agents.create(specialist).unwrap();
 
     let sessions = SessionStore::new(paths.clone());
-    sessions.load_or_create_main("dev-specialist").await.unwrap();
+    sessions
+        .load_or_create_main("dev-specialist")
+        .await
+        .unwrap();
     let archive = ArchiveStore::open(paths.db_path()).unwrap();
     let memory = MemoryStore::open(paths.clone()).unwrap();
     let tasks = HubTaskStore::open(paths.clone()).unwrap();
@@ -9646,7 +9843,12 @@ async fn agent_bound_device_for_hands_is_independent_from_acp_compute_sharing() 
         .unwrap();
     assert_eq!(updated.acp_device.as_deref(), Some("ml:dev-compute"));
     assert_eq!(
-        runtime.agents().get("dev-specialist").unwrap().device_id.as_deref(),
+        runtime
+            .agents()
+            .get("dev-specialist")
+            .unwrap()
+            .device_id
+            .as_deref(),
         Some("ml:dev-hands")
     );
     let acp_turn = runtime
@@ -9663,7 +9865,10 @@ async fn agent_bound_device_for_hands_is_independent_from_acp_compute_sharing() 
         .await
         .unwrap();
     assert_eq!(acp_turn.content, "acp:ml:dev-compute");
-    assert_eq!(acp.0.lock().unwrap().as_slice(), &["ml:dev-compute".to_owned()]);
+    assert_eq!(
+        acp.0.lock().unwrap().as_slice(),
+        &["ml:dev-compute".to_owned()]
+    );
 }
 
 #[tokio::test]
@@ -9699,17 +9904,16 @@ async fn remote_bound_agent_prompt_omits_host_paths_and_excludes_symbols() {
     let tmp = tempfile::tempdir().unwrap();
     let workspace = tmp.path().join("host-linux-ws");
     let cap_root = workspace.join("_ai/plugins/coding");
-    let skill_dir = cap_root.join("skills/code-lookup");
-    let scripts_dir = skill_dir.join("scripts");
+    let scripts_dir = cap_root.join("scripts");
     std::fs::create_dir_all(&scripts_dir).unwrap();
     std::fs::write(
-        cap_root.join("PACK.yaml"),
-        "id: coding\nname: Coding\nversion: 0.1.0\ndescription: Coding pack\nmain_skills:\n  - code-lookup\nrequired_tools:\n  - read\n  - bash\n",
+        cap_root.join("PLUGIN.yaml"),
+        "id: coding\nname: Coding\nversion: 0.1.0\ndescription: Coding plugin\nrequired_tools:\n  - read\n  - bash\n",
     )
     .unwrap();
     std::fs::write(
-        skill_dir.join("SKILL.md"),
-        "---\nname: code-lookup\ndescription: Lookup code\n---\nBody\n",
+        cap_root.join("SKILL.md"),
+        "---\nname: coding\ndescription: Lookup code\n---\nBody\n",
     )
     .unwrap();
     std::fs::write(scripts_dir.join("probe.py"), "print('ok')\n").unwrap();
@@ -9721,7 +9925,7 @@ async fn remote_bound_agent_prompt_omits_host_paths_and_excludes_symbols() {
     lead.id = "software-lead".into();
     lead.name = "软件项目负责人".into();
     lead.is_hub = false;
-    lead.capability_packs = vec!["coding".into()];
+    lead.plugins = vec!["coding".into()];
     lead.device_id = Some("dev-win-b".into());
     agents.create(lead).unwrap();
 
@@ -9836,7 +10040,9 @@ async fn remote_bound_agent_prompt_omits_host_paths_and_excludes_symbols() {
         tool_msgs
     );
     assert!(
-        tool_msgs.iter().any(|c| c.contains("only available on the local host")),
+        tool_msgs
+            .iter()
+            .any(|c| c.contains("only available on the local host")),
         "direct pty call must be rejected cleanly: {:?}",
         tool_msgs
     );
@@ -10018,16 +10224,18 @@ for raw in sys.stdin:
     let memory = MemoryStore::open(paths.clone()).unwrap();
     let tasks = HubTaskStore::open(paths.clone()).unwrap();
     let capabilities = CapabilityRegistry::discover(&workspace);
-    let acp_rt = AcpRuntime::new(crate::llm::AcpCatalog::new(vec![crate::llm::AcpAgentSpec {
-        id: "mock-acp".into(),
-        name: "MockACP".into(),
-        program: Some(mock_acp_path),
-        args: Vec::new(),
-        env: std::collections::HashMap::new(),
-        handshake_timeout: Duration::from_secs(10),
-        default_modes: Vec::new(),
-        transport: crate::llm::AcpTransport::AcpStdio,
-    }]));
+    let acp_rt = AcpRuntime::new(crate::llm::AcpCatalog::new(vec![
+        crate::llm::AcpAgentSpec {
+            id: "mock-acp".into(),
+            name: "MockACP".into(),
+            program: Some(mock_acp_path),
+            args: Vec::new(),
+            env: std::collections::HashMap::new(),
+            handshake_timeout: Duration::from_secs(10),
+            default_modes: Vec::new(),
+            transport: crate::llm::AcpTransport::AcpStdio,
+        },
+    ]));
 
     let runtime = Runtime::with_custom_client(
         Arc::new(ScriptedLlm::new(vec![])),
@@ -10079,8 +10287,12 @@ for raw in sys.stdin:
         .unwrap();
     assert_eq!(res.content, "local-acp-split-ok");
 
-    let cap: Value = serde_json::from_str(&std::fs::read_to_string(&captured_json).unwrap()).unwrap();
-    assert_eq!(cap["terminal_cap"], false, "split mode must disable local terminal cap");
+    let cap: Value =
+        serde_json::from_str(&std::fs::read_to_string(&captured_json).unwrap()).unwrap();
+    assert_eq!(
+        cap["terminal_cap"], true,
+        "the ACP client advertises terminal and routes it to the hands host"
+    );
     assert!(
         cap["cwd"].as_str().unwrap().ends_with("acp-remote-scratch"),
         "split local ACP must run in empty scratch dir, got {}",
@@ -10093,7 +10305,8 @@ for raw in sys.stdin:
     );
     let prompt_str = cap["prompt"].as_str().unwrap();
     assert!(prompt_str.contains("WORK-M") && prompt_str.contains("windows"));
-    assert!(prompt_str.contains("hands_bash") && prompt_str.contains("hands_read"));
+    assert!(prompt_str.contains("ACP client") || prompt_str.contains("mcp_call"));
+    assert!(prompt_str.contains("Read"));
     assert!(
         !prompt_str.contains(workspace.to_string_lossy().as_ref()),
         "split prompt for Windows agent must not leak host Linux workspace path"
@@ -10118,8 +10331,11 @@ for raw in sys.stdin:
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    assert!(tool_names.contains(&"hands_read"));
-    assert!(tool_names.contains(&"hands_bash"));
+    assert!(tool_names.contains(&"memory_recall"));
+    assert!(tool_names.contains(&"schedule"));
+    assert!(tool_names.contains(&"mcp_call"));
+    assert!(!tool_names.contains(&"hands_read"));
+    assert!(!tool_names.contains(&"hands_bash"));
 
     let call_resp = runtime
         .handle_mcp_bridge_request_with_context(
@@ -10180,7 +10396,7 @@ for raw in sys.stdin:
             "http://127.0.0.1:8123/api/mcp/win-coder?session=main&hands=dev-win-b"
         );
         let bp = req.bootstrap_prompt.as_deref().unwrap();
-        assert!(bp.contains("workstation") && bp.contains("WORK-M") && bp.contains("hands_bash"));
+        assert!(bp.contains("workstation") && bp.contains("WORK-M") && bp.contains("mcp_call"));
     }
 
     // Case 3: Local Center Host agent (`host-coder`) running ACP on remote `dev-linux-compute`.
@@ -10220,7 +10436,7 @@ for raw in sys.stdin:
             "http://127.0.0.1:8123/api/mcp/host-coder?session=main&hands=local"
         );
         let bp = req.bootstrap_prompt.as_deref().unwrap();
-        assert!(bp.contains("center-host") && bp.contains("hands_read"));
+        assert!(bp.contains("center-host") && bp.contains("mcp_call"));
     }
 
     // MCP bridge with `?session=main&hands=local` reads Center Host local workspace!
@@ -10498,9 +10714,11 @@ async fn runtime_steer_injects_between_rounds_and_bash_streams_output_deltas() {
                     ..Default::default()
                 });
             }
-            if req.messages.iter().any(|m| {
-                m.role == MessageRole::User && m.content.contains("MID_TURN_STEER_NOTE")
-            }) {
+            if req
+                .messages
+                .iter()
+                .any(|m| m.role == MessageRole::User && m.content.contains("MID_TURN_STEER_NOTE"))
+            {
                 *self.saw_steer_in_messages.lock().unwrap() = true;
             }
             let reply = "STEER_AND_STREAM_DONE".to_owned();
@@ -10675,7 +10893,10 @@ async fn startup_recovery_repairs_dangling_tail_tool_calls_and_running_dag_nodes
     assert_eq!(tail.tool_call_id.as_deref(), Some("c_crash"));
 
     let dag_after = runtime.board().get_dag(&dag.id).unwrap().unwrap();
-    assert_eq!(dag_after.nodes[0].status, crate::domain::DagNodeStatus::Ready);
+    assert_eq!(
+        dag_after.nodes[0].status,
+        crate::domain::DagNodeStatus::Ready
+    );
 }
 
 #[tokio::test]
@@ -10733,9 +10954,14 @@ async fn chat_session_compaction_triggers_and_early_error_marks_task_failed() {
 
     // Give background compact spawn a moment to enqueue task (or fail cleanly), then verify task recorded for chat-subwindow.
     tokio::time::sleep(Duration::from_millis(60)).await;
-    let tasks = runtime.tasks().list(None, None, Some(HUB_AGENT_ID), 20).unwrap();
+    let tasks = runtime
+        .tasks()
+        .list(None, None, Some(HUB_AGENT_ID), 20)
+        .unwrap();
     assert!(
-        tasks.iter().any(|t| t.target_session_id == "chat-subwindow"),
+        tasks
+            .iter()
+            .any(|t| t.target_session_id == "chat-subwindow"),
         "expected chat-subwindow to trigger session_compact scheduling"
     );
 
@@ -10748,7 +10974,7 @@ async fn chat_session_compaction_triggers_and_early_error_marks_task_failed() {
             target_agent_id: HUB_AGENT_ID.into(),
             target_session_id: "chat-nonexistent".into(),
             watermark_seq: 1,
-            skill_pack: SESSION_COMPACT_PACK_ID.into(),
+            skill_pack: SESSION_COMPACT_CAPABILITY_ID.into(),
             payload: json!({}),
         })
         .unwrap();
@@ -10814,7 +11040,10 @@ async fn pluggable_memory_and_knowledge_providers_preserve_kv_prefix_and_route_t
                 score: 0.9,
             }])
         }
-        async fn recall(&self, _req: &MemoryRecallRequest) -> Result<Vec<RecalledMemoryItem>, String> {
+        async fn recall(
+            &self,
+            _req: &MemoryRecallRequest,
+        ) -> Result<Vec<RecalledMemoryItem>, String> {
             Ok(Vec::new())
         }
         async fn deep_recall(&self, req: &MemoryRecallRequest) -> Result<String, String> {
@@ -10824,7 +11053,10 @@ async fn pluggable_memory_and_knowledge_providers_preserve_kv_prefix_and_route_t
             Ok(MemoryWriteResult {
                 action: "ADD".to_owned(),
                 item_id: "mem_stub_new".to_owned(),
-                scope: req.target_scope.clone().unwrap_or_else(|| "user".to_owned()),
+                scope: req
+                    .target_scope
+                    .clone()
+                    .unwrap_or_else(|| "user".to_owned()),
                 kind: req.kind.clone(),
                 content: req.content.clone(),
                 superseded_id: None,
@@ -11107,7 +11339,7 @@ async fn api_turn_records_kernel_metrics_including_doom_loop_and_tokens() {
     coder.name = "Coder".into();
     coder.is_hub = false;
     coder.category = "engineering".into();
-    coder.capability_packs = vec!["coding".into()];
+    coder.plugins = vec!["coding".into()];
     agents.create(coder).unwrap();
 
     let sessions = SessionStore::new(paths.clone());
@@ -11203,7 +11435,9 @@ async fn api_turn_records_kernel_metrics_including_doom_loop_and_tokens() {
         )
         .await
         .unwrap();
-    assert!(out2.content.contains("Stopped turn after repeated tool loop"));
+    assert!(out2
+        .content
+        .contains("Stopped turn after repeated tool loop"));
 
     let rows = archive.recent_kernel_metrics(10).unwrap();
     assert_eq!(rows.len(), 2);
@@ -11263,7 +11497,10 @@ async fn acp_turn_wires_mind_recall_core_memory_ingest_episode_and_kernel_metric
                 score: 0.95,
             }])
         }
-        async fn recall(&self, _req: &MemoryRecallRequest) -> Result<Vec<RecalledMemoryItem>, String> {
+        async fn recall(
+            &self,
+            _req: &MemoryRecallRequest,
+        ) -> Result<Vec<RecalledMemoryItem>, String> {
             Ok(vec![])
         }
         async fn deep_recall(&self, _req: &MemoryRecallRequest) -> Result<String, String> {
@@ -11293,10 +11530,16 @@ async fn acp_turn_wires_mind_recall_core_memory_ingest_episode_and_kernel_metric
         fn capabilities(&self) -> KnowledgeCapabilities {
             KnowledgeCapabilities::default()
         }
-        async fn mounted_collections_summary(&self, _scope: &MemoryScopeContext) -> Result<String, String> {
+        async fn mounted_collections_summary(
+            &self,
+            _scope: &MemoryScopeContext,
+        ) -> Result<String, String> {
             Ok("- `docs` (Docs): 2 docs".to_owned())
         }
-        async fn pre_turn_hints(&self, _req: &PreTurnRecallRequest) -> Result<Vec<KnowledgeHit>, String> {
+        async fn pre_turn_hints(
+            &self,
+            _req: &PreTurnRecallRequest,
+        ) -> Result<Vec<KnowledgeHit>, String> {
             Ok(vec![KnowledgeHit {
                 doc_id: "doc_acp_1".into(),
                 collection_id: "docs".into(),
@@ -11316,7 +11559,10 @@ async fn acp_turn_wires_mind_recall_core_memory_ingest_episode_and_kernel_metric
         async fn search(&self, _req: &KnowledgeSearchRequest) -> Result<Vec<KnowledgeHit>, String> {
             Ok(vec![])
         }
-        async fn read_section(&self, _req: &KnowledgeSectionRequest) -> Result<KnowledgeSectionContent, String> {
+        async fn read_section(
+            &self,
+            _req: &KnowledgeSectionRequest,
+        ) -> Result<KnowledgeSectionContent, String> {
             Err("unused".into())
         }
         async fn deep_research(&self, _req: &KnowledgeSearchRequest) -> Result<String, String> {
@@ -11479,7 +11725,10 @@ async fn acp_turn_wires_mind_recall_core_memory_ingest_episode_and_kernel_metric
     assert!(reqs[0].prompt.contains("<kb-hints>"));
 
     let eps = ingested.lock().unwrap();
-    assert!(eps.is_empty(), "MemoryProvider episode ingestion must stay disabled");
+    assert!(
+        eps.is_empty(),
+        "MemoryProvider episode ingestion must stay disabled"
+    );
 
     let metrics = archive.recent_kernel_metrics(5).unwrap();
     assert_eq!(metrics.len(), 1);
@@ -11608,18 +11857,34 @@ async fn lean_task_window_skips_attention_friction_and_activate_tools_unlocks_ne
         .unwrap();
 
     assert_eq!(out.content, "done cleanly");
-    assert_eq!(std::fs::read_to_string(workspace.join("hello.txt")).unwrap(), "hi\n");
-    assert!(!*llm.saw_attention_error.lock().unwrap(), "lean window must NOT trigger [Attention Gate]");
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("hello.txt")).unwrap(),
+        "hi\n"
+    );
+    assert!(
+        !*llm.saw_attention_error.lock().unwrap(),
+        "lean window must NOT trigger [Attention Gate]"
+    );
 
     let rounds = llm.round_tools.lock().unwrap();
     assert_eq!(rounds.len(), 2);
     assert!(!rounds[0].iter().any(|t| t == "web_search"));
     assert!(rounds[0].iter().any(|t| t == "activate_tools"));
-    assert!(rounds[1].iter().any(|t| t == "web_search"), "round 2 must unlock web_search: {:?}", rounds[1]);
+    assert!(
+        rounds[1].iter().any(|t| t == "web_search"),
+        "round 2 must unlock web_search: {:?}",
+        rounds[1]
+    );
     assert!(rounds[1].iter().any(|t| t == "web_fetch"));
 
-    let att = runtime.board.get_attention(&coder.id, &chat_sess.id).unwrap();
-    assert!(att.is_idle(), "auto-focus must auto-clear cleanly at end of turn: {att:?}");
+    let att = runtime
+        .board
+        .get_attention(&coder.id, &chat_sess.id)
+        .unwrap();
+    assert!(
+        att.is_idle(),
+        "auto-focus must auto-clear cleanly at end of turn: {att:?}"
+    );
 }
 
 #[tokio::test]
@@ -12015,15 +12280,16 @@ async fn memory_write_and_compact_dual_write_with_local_core_hot_memory() {
     assert!(writes.lock().unwrap().is_empty());
 
     let user_md = memory.read_hot(&MemoryScope::User).unwrap();
-    assert!(!user_md.contains("3000"), "superseded entry leaked in hot md: {user_md}");
+    assert!(
+        !user_md.contains("3000"),
+        "superseded entry leaked in hot md: {user_md}"
+    );
     assert!(user_md.contains("8200"));
 
     // Verify round-3 tool output returned both active 8200 and superseded historical 3000
     let reqs = recorded_reqs.lock().unwrap();
-    let recall_reply: Value = serde_json::from_str(
-        &reqs[3].messages.last().unwrap().content,
-    )
-    .unwrap();
+    let recall_reply: Value =
+        serde_json::from_str(&reqs[3].messages.last().unwrap().content).unwrap();
     assert_eq!(recall_reply["provider"], "core");
     let mems = recall_reply["memories"].as_array().unwrap();
     assert_eq!(mems.len(), 2);
@@ -12176,7 +12442,11 @@ async fn memory_scope_authorization_blocks_cross_agent_and_foreign_domain_access
                 id: format!("auth-{step}"),
                 model: "mock".into(),
                 provider_id: "mock".into(),
-                content: if tool_calls.is_empty() { "done".into() } else { String::new() },
+                content: if tool_calls.is_empty() {
+                    "done".into()
+                } else {
+                    String::new()
+                },
                 tool_calls,
                 ..Default::default()
             })
@@ -12231,16 +12501,25 @@ async fn memory_scope_authorization_blocks_cross_agent_and_foreign_domain_access
     assert!(tool_msgs[5].contains("permission denied"));
 
     // Untouched foreign/peer records still active and intact
-    assert_eq!(memory.get_record(&b_secret.id).unwrap().unwrap().status, "active");
-    assert_eq!(memory.get_record(&foreign_secret.id).unwrap().unwrap().status, "active");
+    assert_eq!(
+        memory.get_record(&b_secret.id).unwrap().unwrap().status,
+        "active"
+    );
+    assert_eq!(
+        memory
+            .get_record(&foreign_secret.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        "active"
+    );
 }
 
 #[tokio::test]
 async fn multi_turn_kv_prefix_stays_byte_identical_across_memory_write_and_pre_turn_hints() {
     use super::extensions::{
         KnowledgeCapabilities, KnowledgeHit, KnowledgeProvider, KnowledgeSearchRequest,
-        KnowledgeSectionContent, KnowledgeSectionRequest, MemoryScopeContext,
-        PreTurnRecallRequest,
+        KnowledgeSectionContent, KnowledgeSectionRequest, MemoryScopeContext, PreTurnRecallRequest,
     };
 
     struct HintKb;
@@ -12252,10 +12531,16 @@ async fn multi_turn_kv_prefix_stays_byte_identical_across_memory_write_and_pre_t
         fn capabilities(&self) -> KnowledgeCapabilities {
             KnowledgeCapabilities::default()
         }
-        async fn mounted_collections_summary(&self, _scope: &MemoryScopeContext) -> Result<String, String> {
+        async fn mounted_collections_summary(
+            &self,
+            _scope: &MemoryScopeContext,
+        ) -> Result<String, String> {
             Ok("- `runbook` (运维手册): 1 doc".into())
         }
-        async fn pre_turn_hints(&self, req: &PreTurnRecallRequest) -> Result<Vec<KnowledgeHit>, String> {
+        async fn pre_turn_hints(
+            &self,
+            req: &PreTurnRecallRequest,
+        ) -> Result<Vec<KnowledgeHit>, String> {
             Ok(vec![KnowledgeHit {
                 doc_id: "doc_1".into(),
                 collection_id: "runbook".into(),
@@ -12275,7 +12560,10 @@ async fn multi_turn_kv_prefix_stays_byte_identical_across_memory_write_and_pre_t
         async fn search(&self, _req: &KnowledgeSearchRequest) -> Result<Vec<KnowledgeHit>, String> {
             Ok(vec![])
         }
-        async fn read_section(&self, _req: &KnowledgeSectionRequest) -> Result<KnowledgeSectionContent, String> {
+        async fn read_section(
+            &self,
+            _req: &KnowledgeSectionRequest,
+        ) -> Result<KnowledgeSectionContent, String> {
             Err("unused".into())
         }
     }
@@ -12620,7 +12908,10 @@ for raw in sys.stdin:
         )
         .await
         .unwrap();
-    assert!(!invoked_marker.exists(), "mock ACP must not run on blocked drift");
+    assert!(
+        !invoked_marker.exists(),
+        "mock ACP must not run on blocked drift"
+    );
 
     // 2. User mentions `acp`, but requested CLI binary is unavailable -> blocked with clear error.
     runtime
@@ -12651,7 +12942,10 @@ for raw in sys.stdin:
         )
         .await
         .unwrap();
-    assert!(invoked_marker.exists(), "explicitly requested ACP fork must run");
+    assert!(
+        invoked_marker.exists(),
+        "explicitly requested ACP fork must run"
+    );
 
     let mut tool_results = Vec::new();
     while let Ok(ev) = ev_rx.try_recv() {
@@ -12667,7 +12961,9 @@ for raw in sys.stdin:
     }
     assert_eq!(tool_results.len(), 3);
     assert!(!tool_results[0].1);
-    assert!(tool_results[0].2.contains("blocked unrequested engine switch"));
+    assert!(tool_results[0]
+        .2
+        .contains("blocked unrequested engine switch"));
     assert!(!tool_results[1].1);
     assert!(tool_results[1].2.contains("not installed or available"));
     assert!(tool_results[2].1);
@@ -12680,9 +12976,18 @@ async fn resolve_max_turn_tokens_and_budget_fuse_stops_loop_cleanly() {
     use crate::llm::{AcpCatalog, TokenUsage};
 
     // 1. Pure env-parsing helper semantics across Main / Fork / Background.
-    assert_eq!(resolve_max_turn_tokens_from(None, None, SessionKind::Main), None);
-    assert_eq!(resolve_max_turn_tokens_from(Some("0"), Some("0"), SessionKind::Fork), None);
-    assert_eq!(resolve_max_turn_tokens_from(None, Some("not-a-num"), SessionKind::Main), None);
+    assert_eq!(
+        resolve_max_turn_tokens_from(None, None, SessionKind::Main),
+        None
+    );
+    assert_eq!(
+        resolve_max_turn_tokens_from(Some("0"), Some("0"), SessionKind::Fork),
+        None
+    );
+    assert_eq!(
+        resolve_max_turn_tokens_from(None, Some("not-a-num"), SessionKind::Main),
+        None
+    );
     assert_eq!(
         resolve_max_turn_tokens_from(Some("12000"), Some("50000"), SessionKind::Main),
         Some(50_000)
@@ -12771,7 +13076,9 @@ async fn resolve_max_turn_tokens_and_budget_fuse_stops_loop_cleanly() {
         .unwrap();
 
     assert!(
-        outcome.content.contains("max_turn_tokens budget (600 >= 500 tokens)"),
+        outcome
+            .content
+            .contains("max_turn_tokens budget (600 >= 500 tokens)"),
         "expected token_budget fuse message, got: {}",
         outcome.content
     );
@@ -12789,7 +13096,8 @@ async fn resolve_max_turn_tokens_and_budget_fuse_stops_loop_cleanly() {
 }
 
 #[tokio::test]
-async fn memory_write_returns_similar_existing_hints_and_hybrid_pre_turn_recall_works_with_mock_embedder() {
+async fn memory_write_returns_similar_existing_hints_and_hybrid_pre_turn_recall_works_with_mock_embedder(
+) {
     use crate::{domain::AgentConfig, llm::AcpCatalog};
     use axum::{routing::post, Json, Router};
 
@@ -12843,6 +13151,7 @@ async fn memory_write_returns_similar_existing_hints_and_hybrid_pre_turn_recall_
         .create(AgentConfig {
             id: HUB_AGENT_ID.into(),
             name: "Hub".into(),
+            nickname: None,
             description: "hub".into(),
             is_hub: true,
             model: Some("mock".into()),
@@ -12861,7 +13170,6 @@ async fn memory_write_returns_similar_existing_hints_and_hybrid_pre_turn_recall_
             persona: String::new(),
             workflow: String::new(),
             system_prompt: Some("You are helpful.".into()),
-            capability_packs: Vec::new(),
             extra_skills: Vec::new(),
             plugins: Vec::new(),
             owned_projects: Vec::new(),
@@ -12909,7 +13217,12 @@ async fn memory_write_returns_similar_existing_hints_and_hybrid_pre_turn_recall_
             _cancel: Option<&mut watch::Receiver<bool>>,
         ) -> Result<CompletionResponse, LlmError> {
             self.requests.lock().unwrap().push(req);
-            Ok(self.responses.lock().unwrap().pop_front().unwrap_or_default())
+            Ok(self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_default())
         }
     }
 
@@ -13062,7 +13375,8 @@ async fn memory_write_returns_similar_existing_hints_and_hybrid_pre_turn_recall_
 }
 
 #[tokio::test]
-async fn session_memory_distiller_extracts_preferences_rejects_noise_and_persists_restart_safe_watermark() {
+async fn session_memory_distiller_extracts_preferences_rejects_noise_and_persists_restart_safe_watermark(
+) {
     use crate::{domain::AgentConfig, llm::AcpCatalog};
 
     struct DistillMockLlm {
@@ -13145,6 +13459,7 @@ async fn session_memory_distiller_extracts_preferences_rejects_noise_and_persist
         .create(AgentConfig {
             id: "coder".into(),
             name: "Coder".into(),
+            nickname: None,
             description: "rust coder".into(),
             is_hub: false,
             model: Some("mock".into()),
@@ -13163,7 +13478,6 @@ async fn session_memory_distiller_extracts_preferences_rejects_noise_and_persist
             persona: String::new(),
             workflow: String::new(),
             system_prompt: Some("You code cleanly.".into()),
-            capability_packs: Vec::new(),
             extra_skills: Vec::new(),
             plugins: Vec::new(),
             owned_projects: Vec::new(),
@@ -13257,8 +13571,16 @@ async fn session_memory_distiller_extracts_preferences_rejects_noise_and_persist
     assert_eq!(saved.len(), 1);
     assert_eq!(saved[0].origin, "distiller");
     assert!(saved[0].pinned);
-    assert!(runtime.memory().recall("test result", None, 5).unwrap().is_empty());
-    assert!(runtime.memory().recall("other-secret", None, 5).unwrap().is_empty());
+    assert!(runtime
+        .memory()
+        .recall("test result", None, 5)
+        .unwrap()
+        .is_empty());
+    assert!(runtime
+        .memory()
+        .recall("other-secret", None, 5)
+        .unwrap()
+        .is_empty());
 
     // Simulate process restart with a fresh `Runtime` over the exact same SQLite DB:
     // watermark persists, so calling distill again must NOT spend an LLM call!
@@ -13268,7 +13590,10 @@ async fn session_memory_distiller_extracts_preferences_rejects_noise_and_persist
         .await
         .unwrap();
     assert!(!rep2.executed);
-    assert_eq!(rep2.skip_reason, Some(super::DistillSkipReason::NoNewHistory));
+    assert_eq!(
+        rep2.skip_reason,
+        Some(super::DistillSkipReason::NoNewHistory)
+    );
     assert_eq!(
         llm.distill_calls.load(std::sync::atomic::Ordering::SeqCst),
         1
@@ -13276,7 +13601,122 @@ async fn session_memory_distiller_extracts_preferences_rejects_noise_and_persist
 }
 
 #[tokio::test]
-async fn endurance_maintenance_sweeps_closed_session_maps_and_prunes_telemetry_without_touching_chat_history() {
+async fn distill_session_memory_requests_expanded_output_budget_and_low_effort() {
+    use crate::domain::AgentConfig;
+
+    struct CaptureDistillLlm {
+        distill_requests: Mutex<Vec<CompletionRequest>>,
+    }
+
+    #[async_trait]
+    impl LlmClient for CaptureDistillLlm {
+        async fn complete(
+            &self,
+            req: CompletionRequest,
+            _events: Option<EventSink>,
+            _cancel: Option<&mut watch::Receiver<bool>>,
+        ) -> Result<CompletionResponse, LlmError> {
+            if req.window_id.as_deref() == Some("distill:main") {
+                self.distill_requests.lock().unwrap().push(req);
+                return Ok(CompletionResponse {
+                    id: "distill-cap".into(),
+                    model: "glm-5.3".into(),
+                    provider_id: "mock".into(),
+                    content: r#"{"operations": []}"#.into(),
+                    ..Default::default()
+                });
+            }
+            Ok(CompletionResponse {
+                id: "chat".into(),
+                model: "glm-5.3".into(),
+                provider_id: "mock".into(),
+                content: "收到。".into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    let tmp = tempdir().unwrap();
+    let llm = Arc::new(CaptureDistillLlm {
+        distill_requests: Mutex::new(Vec::new()),
+    });
+    let (runtime, workspace) =
+        build_custom_runtime_for_test(&tmp, llm.clone(), CompactPolicy::default());
+    runtime
+        .agents()
+        .create(AgentConfig {
+            id: "coder".into(),
+            name: "Coder".into(),
+            nickname: None,
+            description: "rust coder".into(),
+            is_hub: false,
+            model: Some("glm-5.3".into()),
+            review_enabled: false,
+            reviewer_model: None,
+            guardian_model: None,
+            builder_model: None,
+            reasoning_effort: None,
+            engine: SessionEngine::Api,
+            device_id: None,
+            workspace: Some(workspace.display().to_string()),
+            category: "engineering".into(),
+            blueprint_id: None,
+            blueprint_version: None,
+            permission_mode: None,
+            persona: String::new(),
+            workflow: String::new(),
+            system_prompt: Some("You code cleanly.".into()),
+            extra_skills: Vec::new(),
+            plugins: Vec::new(),
+            owned_projects: Vec::new(),
+            collab_peers: Vec::new(),
+            trigger: TriggerMode::EventOnly,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        })
+        .unwrap();
+    runtime
+        .sessions()
+        .load_or_create_main("coder")
+        .await
+        .unwrap();
+
+    for msg in ["请记住：前端统一用 pnpm", "好的，跑一下检查"] {
+        runtime
+            .run_turn(
+                TurnRequest {
+                    agent_id: "coder".into(),
+                    session_id: MAIN_SESSION_ID.into(),
+                    message: msg.into(),
+                    images: vec![],
+                    model_override: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    let mut cfg = super::MemoryDistillConfig::default();
+    cfg.idle_after_secs = 0;
+    cfg.cooldown_secs = 0;
+    runtime.set_memory_distill_config(cfg);
+
+    let rep = runtime
+        .distill_session_memory("coder", MAIN_SESSION_ID, true)
+        .await
+        .unwrap();
+    assert!(rep.executed);
+
+    let captured = llm.distill_requests.lock().unwrap();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].max_output_tokens, Some(16_384));
+    assert_eq!(captured[0].reasoning_effort.as_deref(), Some("low"));
+}
+
+#[tokio::test]
+async fn endurance_maintenance_sweeps_closed_session_maps_and_prunes_telemetry_without_touching_chat_history(
+) {
     use crate::{domain::AgentConfig, llm::AcpCatalog};
 
     let dir = tempdir().unwrap();
@@ -13289,6 +13729,7 @@ async fn endurance_maintenance_sweeps_closed_session_maps_and_prunes_telemetry_w
         .create(AgentConfig {
             id: HUB_AGENT_ID.into(),
             name: "Hub".into(),
+            nickname: None,
             description: "hub".into(),
             is_hub: true,
             model: Some("mock".into()),
@@ -13307,7 +13748,6 @@ async fn endurance_maintenance_sweeps_closed_session_maps_and_prunes_telemetry_w
             persona: String::new(),
             workflow: String::new(),
             system_prompt: None,
-            capability_packs: Vec::new(),
             extra_skills: Vec::new(),
             plugins: Vec::new(),
             owned_projects: Vec::new(),
@@ -13541,7 +13981,11 @@ async fn acp_session_turn_persists_tool_calls_and_outputs_in_archive_and_hot_ses
     let rows = archive
         .list_session_history("acp-trace-coder", Some(MAIN_SESSION_ID), 20, None)
         .unwrap();
-    assert_eq!(rows.len(), 5, "expected user, assistant(tool_calls), 2x tool, assistant(final)");
+    assert_eq!(
+        rows.len(),
+        5,
+        "expected user, assistant(tool_calls), 2x tool, assistant(final)"
+    );
     assert_eq!(rows[0].role, "user");
     assert_eq!(rows[1].role, "assistant");
     assert_eq!(rows[1].tool_calls.len(), 2);
@@ -13549,8 +13993,14 @@ async fn acp_session_turn_persists_tool_calls_and_outputs_in_archive_and_hot_ses
     assert_eq!(rows[1].tool_calls[0].arguments["command"], "uname -a");
     assert_eq!(rows[2].role, "tool");
     assert_eq!(rows[2].tool_call_id.as_deref(), Some("call_bash_1"));
-    assert_eq!(rows[2].tool_name.as_deref(), Some("mcp__astmora-core__hands_bash"));
-    assert_eq!(rows[2].tool_path, None, "bash command must not populate tool_path");
+    assert_eq!(
+        rows[2].tool_name.as_deref(),
+        Some("mcp__astmora-core__hands_bash")
+    );
+    assert_eq!(
+        rows[2].tool_path, None,
+        "bash command must not populate tool_path"
+    );
     assert_eq!(rows[2].content, "Linux workstation 6.12");
     assert_eq!(rows[3].role, "tool");
     assert_eq!(rows[3].tool_call_id.as_deref(), Some("call_read_2"));
@@ -13560,7 +14010,10 @@ async fn acp_session_turn_persists_tool_calls_and_outputs_in_archive_and_hot_ses
     assert_eq!(err_json["error"], "No such file or directory");
     assert_eq!(rows[4].role, "assistant");
     assert_eq!(rows[4].content, "Done checking.");
-    assert_eq!(rows[4].thinking.as_deref(), Some("Checking remote system info"));
+    assert_eq!(
+        rows[4].thinking.as_deref(),
+        Some("Checking remote system info")
+    );
 
     let hot = sessions
         .get("acp-trace-coder", MAIN_SESSION_ID)
@@ -13708,7 +14161,10 @@ async fn lean_main_session_skips_attention_gate_and_uses_task_discipline() {
         "static system prompt must stay byte-identical across activate_tools"
     );
 
-    let att = runtime.board.get_attention(&coder.id, MAIN_SESSION_ID).unwrap();
+    let att = runtime
+        .board
+        .get_attention(&coder.id, MAIN_SESSION_ID)
+        .unwrap();
     assert!(att.is_idle(), "auto-focus must auto-clear cleanly: {att:?}");
 }
 
@@ -13881,9 +14337,7 @@ for raw in sys.stdin:
     let mut seen_done = None;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while tokio::time::Instant::now() < deadline && seen_done.is_none() {
-        if let Ok(Ok(ev)) =
-            tokio::time::timeout(Duration::from_millis(200), bus_rx.recv()).await
-        {
+        if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(200), bus_rx.recv()).await {
             if let RuntimeEvent::Done {
                 agent_id,
                 session_id,
@@ -14153,25 +14607,50 @@ async fn llm_call_spans_report_cached_tokens_presence_and_prefix_hash_stability(
         .unwrap();
     let mut llm: Vec<_> = spans.iter().filter(|s| s.kind == "llm_call").collect();
     llm.sort_by_key(|s| (s.round, s.id)); // archive lists newest-first; order chronologically
-    assert_eq!(llm.len(), 2, "expected exactly two llm_call spans, got {}", llm.len());
+    assert_eq!(
+        llm.len(),
+        2,
+        "expected exactly two llm_call spans, got {}",
+        llm.len()
+    );
     let m0 = &llm[0].metrics;
     let m1 = &llm[1].metrics;
     assert_eq!(m0["cached_tokens_reported"], json!(false));
     assert_eq!(m1["cached_tokens_reported"], json!(true));
-    assert!(m0["prefix_stable_vs_prev"].is_null(), "first round must be null: {m0}");
+    assert!(
+        m0["prefix_stable_vs_prev"].is_null(),
+        "first round must be null: {m0}"
+    );
     assert_eq!(m1["prefix_stable_vs_prev"], json!(true));
     let is_sha = |v: &serde_json::Value| {
-        v.as_str().is_some_and(|s| s.len() == 12 && s.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()))
+        v.as_str().is_some_and(|s| {
+            s.len() == 12
+                && s.chars()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        })
     };
-    assert!(is_sha(&m0["system_prefix_sha"]) && is_sha(&m0["tools_prefix_sha"]), "non-empty 12-hex: {m0}");
-    assert_eq!(m0["system_prefix_sha"], m1["system_prefix_sha"], "system prefix must be stable across rounds");
-    assert_eq!(m0["tools_prefix_sha"], m1["tools_prefix_sha"], "tools prefix must be stable across rounds");
+    assert!(
+        is_sha(&m0["system_prefix_sha"]) && is_sha(&m0["tools_prefix_sha"]),
+        "non-empty 12-hex: {m0}"
+    );
+    assert_eq!(
+        m0["system_prefix_sha"], m1["system_prefix_sha"],
+        "system prefix must be stable across rounds"
+    );
+    assert_eq!(
+        m0["tools_prefix_sha"], m1["tools_prefix_sha"],
+        "tools prefix must be stable across rounds"
+    );
     assert_eq!(m1["cached_tokens"], json!(0), "existing field preserved");
 
     let turn: Vec<_> = spans.iter().filter(|s| s.kind == "turn").collect();
     assert_eq!(turn.len(), 1);
     let tm = &turn[0].metrics;
-    assert_eq!(tm["cached_tokens_reported_rounds"], json!(1), "only round 1 reported: {tm}");
+    assert_eq!(
+        tm["cached_tokens_reported_rounds"],
+        json!(1),
+        "only round 1 reported: {tm}"
+    );
     assert_eq!(tm["prefix_breaks"], json!(0));
     assert_eq!(tm["rounds"], json!(2));
 }
@@ -14187,7 +14666,15 @@ async fn board_snapshot_does_not_mark_stale_focus_as_running() {
 
     // Persisted zombie focus (e.g. a crashed `chat-*` turn) with NO live cancel_state entry.
     runtime
-        .set_window_focus(HUB_AGENT_ID, MAIN_SESSION_ID, "stale main", None, None, None, None)
+        .set_window_focus(
+            HUB_AGENT_ID,
+            MAIN_SESSION_ID,
+            "stale main",
+            None,
+            None,
+            None,
+            None,
+        )
         .unwrap();
     runtime
         .set_window_focus(
@@ -14209,7 +14696,10 @@ async fn board_snapshot_does_not_mark_stale_focus_as_running() {
             .find(|w| w.session_id == sid)
             .unwrap_or_else(|| panic!("missing window {sid}: {snap:?}"));
         assert!(!w.running, "stale focus must not report running: {w:?}");
-        assert!(w.current_focus.is_some(), "persisted focus must survive: {w:?}");
+        assert!(
+            w.current_focus.is_some(),
+            "persisted focus must survive: {w:?}"
+        );
     }
 }
 
@@ -14240,7 +14730,10 @@ async fn board_snapshot_tracks_live_chat_session_without_polluting_main() {
         .iter()
         .find(|w| w.session_id == MAIN_SESSION_ID)
         .expect("main window");
-    assert!(!main.running, "sibling chat turn must not pollute main: {main:?}");
+    assert!(
+        !main.running,
+        "sibling chat turn must not pollute main: {main:?}"
+    );
 }
 
 #[tokio::test]
@@ -14261,11 +14754,8 @@ async fn lean_task_clears_auto_focus_on_llm_error() {
     }
 
     let tmp = tempdir().unwrap();
-    let (runtime, _ws) = build_custom_runtime_for_test(
-        &tmp,
-        Arc::new(ErrorLlm),
-        CompactPolicy::default(),
-    );
+    let (runtime, _ws) =
+        build_custom_runtime_for_test(&tmp, Arc::new(ErrorLlm), CompactPolicy::default());
 
     let mut cfg = crate::domain::AgentConfig::default_hub();
     cfg.id = "coder-err".into();
@@ -14292,7 +14782,10 @@ async fn lean_task_clears_auto_focus_on_llm_error() {
         .await;
     assert!(res.is_err(), "turn must fail on upstream error");
 
-    let att = runtime.board().get_attention("coder-err", &chat.id).unwrap();
+    let att = runtime
+        .board()
+        .get_attention("coder-err", &chat.id)
+        .unwrap();
     assert!(
         att.current_focus.is_none(),
         "kernel auto focus must be released on error exit: {att:?}"
@@ -14376,7 +14869,10 @@ async fn lean_task_preserves_manual_deferred_stack_on_exit() {
     let (res, ()) = tokio::join!(turn, manual);
     assert!(res.is_err(), "turn must fail on upstream error");
 
-    let att = runtime.board().get_attention("coder-manual", &chat.id).unwrap();
+    let att = runtime
+        .board()
+        .get_attention("coder-manual", &chat.id)
+        .unwrap();
     assert_eq!(
         att.current_focus.as_ref().map(|f| f.title.as_str()),
         Some("manual focus"),
@@ -14503,10 +14999,22 @@ async fn freehand_project_owner_dynamic_project_and_parallel_activation_preserve
         "KV-cache prefix must remain strictly invariant after activation"
     );
     let tail = &names1[names0.len()..];
-    let pos_open = tail.iter().position(|n| n == "session_open").expect("session_open appended");
-    let pos_status = tail.iter().position(|n| n == "session_status").expect("session_status appended");
-    let pos_close = tail.iter().position(|n| n == "session_close").expect("session_close appended");
-    let pos_equip = tail.iter().position(|n| n == "project_equip").expect("project_equip appended");
+    let pos_open = tail
+        .iter()
+        .position(|n| n == "session_open")
+        .expect("session_open appended");
+    let pos_status = tail
+        .iter()
+        .position(|n| n == "session_status")
+        .expect("session_status appended");
+    let pos_close = tail
+        .iter()
+        .position(|n| n == "session_close")
+        .expect("session_close appended");
+    let pos_equip = tail
+        .iter()
+        .position(|n| n == "project_equip")
+        .expect("project_equip appended");
     let pos_overview = tail
         .iter()
         .position(|n| n == "project_overview")
@@ -14560,7 +15068,11 @@ async fn freehand_ephemeral_steering_evicted_across_turns_but_active_tail_preser
             vec![
                 mk(1, MessageRole::User, "fix bug A"),
                 mk(2, MessageRole::Assistant, ""),
-                mk(3, MessageRole::User, "[System continuation] emit one tool call now"),
+                mk(
+                    3,
+                    MessageRole::User,
+                    "[System continuation] emit one tool call now",
+                ),
             ],
         )
         .await
@@ -14605,8 +15117,14 @@ async fn freehand_ephemeral_steering_evicted_across_turns_but_active_tail_preser
         "superseded ephemeral steering prompts must be evicted across turns"
     );
     assert!(
-        ctx_evicted.messages.iter().any(|m| m.content.contains("fix bug A"))
-            && ctx_evicted.messages.iter().any(|m| m.content.contains("now fix bug B")),
+        ctx_evicted
+            .messages
+            .iter()
+            .any(|m| m.content.contains("fix bug A"))
+            && ctx_evicted
+                .messages
+                .iter()
+                .any(|m| m.content.contains("now fix bug B")),
         "genuine user turns must remain intact"
     );
 }
@@ -14683,8 +15201,7 @@ async fn freehand_context_trim_tool_meters_and_trims_preserving_tool_call_id_and
         },
     ]));
 
-    let (runtime, ws) =
-        build_custom_runtime_for_test(&tmp, scripted, CompactPolicy::default());
+    let (runtime, ws) = build_custom_runtime_for_test(&tmp, scripted, CompactPolicy::default());
     std::fs::write(ws.join("big.log"), &big_body).unwrap();
 
     let mut owner = crate::domain::AgentConfig::default_hub();
@@ -14727,7 +15244,9 @@ async fn freehand_context_trim_tool_meters_and_trims_preserving_tool_call_id_and
         .find(|e| e.tool_call_id.as_deref() == Some("tc-read-big"))
         .expect("tc-read-big entry preserved");
     assert!(
-        trimmed_read.content.contains("big.log inspected: 120 identical log lines"),
+        trimmed_read
+            .content
+            .contains("big.log inspected: 120 identical log lines"),
         "hot session entry should contain trim summary, got: {}",
         trimmed_read.content
     );
@@ -14753,7 +15272,8 @@ async fn freehand_context_trim_tool_meters_and_trims_preserving_tool_call_id_and
 }
 
 #[tokio::test]
-async fn plugin_declarative_and_script_review_flows_enforce_decisions_downgrade_multistage_and_after_redact() {
+async fn plugin_declarative_and_script_review_flows_enforce_decisions_downgrade_multistage_and_after_redact(
+) {
     use super::{ApprovalDecision, SecurityPolicy};
 
     let tmp = tempdir().unwrap();
@@ -15033,8 +15553,12 @@ else:
 
     // 2. Multi-stage emitted 2 stages: (1, 2) and (2, 2).
     let seen = seen_events.lock().unwrap().clone();
-    assert!(seen.iter().any(|(t, i, tot)| t == "Multi-Stage Privacy Review" && *i == Some(1) && *tot == Some(2)));
-    assert!(seen.iter().any(|(t, i, tot)| t == "Multi-Stage Privacy Review" && *i == Some(2) && *tot == Some(2)));
+    assert!(seen
+        .iter()
+        .any(|(t, i, tot)| t == "Multi-Stage Privacy Review" && *i == Some(1) && *tot == Some(2)));
+    assert!(seen
+        .iter()
+        .any(|(t, i, tot)| t == "Multi-Stage Privacy Review" && *i == Some(2) && *tot == Some(2)));
 
     // 3. Check persisted history for rewritten downgrade + after_tool redaction + post-gate withhold.
     let archived = runtime
@@ -15045,24 +15569,48 @@ else:
         .iter()
         .find(|e| e.tool_call_id.as_deref() == Some("c-down"))
         .expect("c-down tool result");
-    assert!(down_entry.content.contains("--mask"), "{}", down_entry.content);
-    assert!(!down_entry.content.contains("13812345678"), "raw mobile leaked: {}", down_entry.content);
-    assert!(down_entry.content.contains("138****5678"), "{}", down_entry.content);
+    assert!(
+        down_entry.content.contains("--mask"),
+        "{}",
+        down_entry.content
+    );
+    assert!(
+        !down_entry.content.contains("13812345678"),
+        "raw mobile leaked: {}",
+        down_entry.content
+    );
+    assert!(
+        down_entry.content.contains("138****5678"),
+        "{}",
+        down_entry.content
+    );
 
     let post_entry = archived
         .iter()
         .find(|e| e.tool_call_id.as_deref() == Some("c-post"))
         .expect("c-post tool result");
-    assert!(!post_entry.content.contains("SECRET_RAW"), "raw output leaked: {}", post_entry.content);
-    assert!(post_entry.content.contains("withhold sensitive result"), "{}", post_entry.content);
+    assert!(
+        !post_entry.content.contains("SECRET_RAW"),
+        "raw output leaked: {}",
+        post_entry.content
+    );
+    assert!(
+        post_entry.content.contains("withhold sensitive result"),
+        "{}",
+        post_entry.content
+    );
 
     // 4. Verify SQLite review_tickets recorded all 4 review flows accurately.
     let tickets = runtime
         .list_review_tickets(Some("review-tester"), None, 20)
         .unwrap();
     assert_eq!(tickets.len(), 4);
-    assert!(tickets.iter().any(|t| t.title == "Declarative Gate" && t.status == "approved"));
-    assert!(tickets.iter().any(|t| t.title == "Unmask Query Review" && t.status == "downgraded"));
+    assert!(tickets
+        .iter()
+        .any(|t| t.title == "Declarative Gate" && t.status == "approved"));
+    assert!(tickets
+        .iter()
+        .any(|t| t.title == "Unmask Query Review" && t.status == "downgraded"));
     let multi = tickets
         .iter()
         .find(|t| t.title == "Multi-Stage Privacy Review")
@@ -15070,6 +15618,2291 @@ else:
     assert_eq!(multi.status, "approved");
     assert_eq!(multi.stage_total, 2);
     assert_eq!(multi.stages_history.as_array().map(|a| a.len()), Some(2));
-    assert!(tickets.iter().any(|t| t.title == "Post-Tool Output Gate" && t.status == "rejected"));
+    assert!(tickets
+        .iter()
+        .any(|t| t.title == "Post-Tool Output Gate" && t.status == "rejected"));
 }
 
+#[tokio::test]
+async fn agent_foundry_manages_plugins_triad_models_and_protects_governance_officers() {
+    let tmp = tempdir().unwrap();
+    let paths = DataPaths::from_data_dir(tmp.path().join(".data"));
+    let agents = AgentStore::new(paths.clone());
+    agents.ensure_hub_bootstrapped().unwrap();
+    agents.ensure_governance_agents_bootstrapped().unwrap();
+    let sessions = SessionStore::new(paths.clone());
+    sessions.load_or_create_main(HUB_AGENT_ID).await.unwrap();
+    let archive = ArchiveStore::open(paths.db_path()).unwrap();
+    let memory = MemoryStore::open(paths.clone()).unwrap();
+    let tasks = HubTaskStore::open(paths.clone()).unwrap();
+    let caps = dev_fixture_capabilities();
+
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        CompletionResponse {
+            id: "r1".into(),
+            model: "mock".into(),
+            provider_id: "mock".into(),
+            tool_calls: vec![
+                ToolCall {
+                    id: "c1".into(),
+                    name: "agent_foundry".into(),
+                    arguments: json!({
+                        "action": "create",
+                        "agent_id": "ops-specialist",
+                        "name": "运维专家",
+                        "plugins": ["moralink"],
+                        "device_id": "dev-184",
+                        "workspace": "/srv/ops"
+                    }),
+                },
+                ToolCall {
+                    id: "c2".into(),
+                    name: "agent_foundry".into(),
+                    arguments: json!({
+                        "action": "patch_capabilities",
+                        "agent_id": "ops-specialist",
+                        "add_plugins": ["moraops", "moralink"],
+                        "remove_plugins": ["moralink"]
+                    }),
+                },
+                ToolCall {
+                    id: "c3".into(),
+                    name: "agent_foundry".into(),
+                    arguments: json!({
+                        "action": "update",
+                        "agent_id": "ops-specialist",
+                        "review_enabled": false,
+                        "reviewer_model": "model-a",
+                        "guardian_model": "model-b",
+                        "builder_model": "model-c"
+                    }),
+                },
+            ],
+            ..Default::default()
+        },
+        CompletionResponse {
+            id: "r2".into(),
+            model: "mock".into(),
+            provider_id: "mock".into(),
+            content: "configured".into(),
+            ..Default::default()
+        },
+    ]));
+
+    let runtime = Runtime::with_custom_client(
+        llm,
+        AcpRuntime::default(),
+        "mock",
+        agents.clone(),
+        sessions,
+        archive,
+        memory,
+        tasks,
+        caps,
+        CompactPolicy::default(),
+        tmp.path(),
+    );
+
+    let out = runtime
+        .run_turn(
+            TurnRequest {
+                agent_id: HUB_AGENT_ID.into(),
+                session_id: MAIN_SESSION_ID.into(),
+                message: "configure specialist".into(),
+                images: Vec::new(),
+                model_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.content, "configured");
+
+    let spec = agents.get("ops-specialist").unwrap();
+    assert_eq!(spec.plugins, vec!["moraops".to_owned()]);
+    assert_eq!(spec.device_id.as_deref(), Some("dev-184"));
+    assert_eq!(spec.workspace.as_deref(), Some("/srv/ops"));
+    assert!(!spec.review_enabled);
+    assert_eq!(spec.reviewer_model.as_deref(), Some("model-a"));
+    assert_eq!(spec.guardian_model.as_deref(), Some("model-b"));
+    assert_eq!(spec.builder_model.as_deref(), Some("model-c"));
+
+    // Intelligence hub cannot be retired; legacy governance officers are not bootstrapped.
+    assert!(runtime.retire_agent(HUB_AGENT_ID, None).await.is_err());
+    for officer_id in crate::domain::GOVERNANCE_AGENT_IDS {
+        assert!(agents.get(officer_id).is_err());
+    }
+}
+
+struct ForkReuseMockLlm {
+    recorded: Arc<Mutex<Vec<CompletionRequest>>>,
+    handler: Box<dyn Fn(usize, &CompletionRequest) -> CompletionResponse + Send + Sync>,
+}
+
+impl ForkReuseMockLlm {
+    fn new(
+        handler: impl Fn(usize, &CompletionRequest) -> CompletionResponse + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            recorded: Arc::new(Mutex::new(Vec::new())),
+            handler: Box::new(handler),
+        }
+    }
+}
+
+#[async_trait]
+impl LlmClient for ForkReuseMockLlm {
+    async fn complete(
+        &self,
+        req: CompletionRequest,
+        events: Option<EventSink>,
+        _cancel: Option<&mut watch::Receiver<bool>>,
+    ) -> Result<CompletionResponse, LlmError> {
+        let idx = {
+            let mut guard = self.recorded.lock().unwrap();
+            let i = guard.len();
+            guard.push(req.clone());
+            i
+        };
+        let resp = (self.handler)(idx, &req);
+        if let Some(tx) = events {
+            if !resp.content.is_empty() {
+                let _ = tx.send(LlmStreamEvent::ContentDelta(resp.content.clone()));
+            }
+        }
+        Ok(resp)
+    }
+}
+
+fn last_tool_json(req: &CompletionRequest) -> Option<Value> {
+    req.messages
+        .iter()
+        .rev()
+        .find(|m| m.role == MessageRole::Tool)
+        .and_then(|m| serde_json::from_str::<Value>(&m.content).ok())
+}
+
+#[tokio::test]
+async fn session_open_warm_reuses_archived_keep_open_fork_and_preserves_context() {
+    let tmp = tempdir().unwrap();
+    let workspace = tmp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let paths = DataPaths::from_data_dir(tmp.path().join(".data"));
+
+    let agents = AgentStore::new(paths.clone());
+    agents.ensure_hub_bootstrapped().unwrap();
+    let sessions = SessionStore::new(paths.clone());
+    let archive = ArchiveStore::open(paths.db_path()).unwrap();
+    let memory = MemoryStore::open(paths.clone()).unwrap();
+    let tasks = HubTaskStore::open(paths.clone()).unwrap();
+    let caps = dev_fixture_capabilities();
+
+    let saved_sid = Arc::new(Mutex::new(None::<String>));
+    let status_snapshot = Arc::new(Mutex::new(None::<Value>));
+    let second_open_result = Arc::new(Mutex::new(None::<Value>));
+
+    let sid_ref = saved_sid.clone();
+    let status_ref = status_snapshot.clone();
+    let open2_ref = second_open_result.clone();
+
+    let mock = Arc::new(ForkReuseMockLlm::new(move |idx, req| {
+        let wid = req.window_id.as_deref().unwrap_or("");
+        if wid == "main" {
+            match idx {
+                0 => CompletionResponse {
+                    id: "m0".into(),
+                    model: "mock".into(),
+                    provider_id: "mock".into(),
+                    content: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "tc0".into(),
+                        name: "session_open".into(),
+                        arguments: json!({
+                            "goal": "Phase 1 auth middleware inspection",
+                            "engine": "api",
+                            "keep_open": true
+                        }),
+                    }],
+                    ..Default::default()
+                },
+                2 => {
+                    let tool_out = last_tool_json(req).expect("session_open output");
+                    let sid = tool_out["session_id"].as_str().unwrap().to_owned();
+                    *sid_ref.lock().unwrap() = Some(sid);
+                    CompletionResponse {
+                        id: "m1".into(),
+                        model: "mock".into(),
+                        provider_id: "mock".into(),
+                        content: String::new(),
+                        tool_calls: vec![ToolCall {
+                            id: "tc1".into(),
+                            name: "session_status".into(),
+                            arguments: json!({ "include_archived": true }),
+                        }],
+                        ..Default::default()
+                    }
+                }
+                3 => {
+                    let tool_out = last_tool_json(req).expect("session_status output");
+                    *status_ref.lock().unwrap() = Some(tool_out);
+                    CompletionResponse {
+                        id: "m2".into(),
+                        model: "mock".into(),
+                        provider_id: "mock".into(),
+                        content: "Phase 1 archived warm.".into(),
+                        ..Default::default()
+                    }
+                }
+                4 => {
+                    let reuse_sid = sid_ref.lock().unwrap().clone().unwrap();
+                    CompletionResponse {
+                        id: "m3".into(),
+                        model: "mock".into(),
+                        provider_id: "mock".into(),
+                        content: String::new(),
+                        tool_calls: vec![ToolCall {
+                            id: "tc2".into(),
+                            name: "session_open".into(),
+                            arguments: json!({
+                                "goal": "Phase 2 refresh token endpoint check",
+                                "engine": "api",
+                                "reuse_session_id": reuse_sid,
+                                "keep_open": false
+                            }),
+                        }],
+                        ..Default::default()
+                    }
+                }
+                _ => {
+                    if let Some(tool_out) = last_tool_json(req) {
+                        *open2_ref.lock().unwrap() = Some(tool_out);
+                    }
+                    CompletionResponse {
+                        id: "m4".into(),
+                        model: "mock".into(),
+                        provider_id: "mock".into(),
+                        content: "Phase 2 reused warm fork.".into(),
+                        ..Default::default()
+                    }
+                }
+            }
+        } else if wid.starts_with("fork-") && idx == 1 {
+            CompletionResponse {
+                id: "f1".into(),
+                model: "mock".into(),
+                provider_id: "mock".into(),
+                content: "Token verification is in middleware/auth.rs:verify_bearer.".into(),
+                ..Default::default()
+            }
+        } else {
+            CompletionResponse {
+                id: "f2".into(),
+                model: "mock".into(),
+                provider_id: "mock".into(),
+                content: "Refresh endpoint confirmed reusing auth middleware findings.".into(),
+                ..Default::default()
+            }
+        }
+    }));
+
+    let recorded = mock.recorded.clone();
+    let runtime = Runtime::with_custom_client(
+        mock,
+        AcpRuntime::default(),
+        "mock",
+        agents,
+        sessions.clone(),
+        archive,
+        memory,
+        tasks,
+        caps,
+        CompactPolicy::default(),
+        &workspace,
+    );
+
+    runtime
+        .run_turn(
+            TurnRequest {
+                agent_id: HUB_AGENT_ID.into(),
+                session_id: MAIN_SESSION_ID.into(),
+                message: "先查一下 auth middleware".into(),
+                images: Vec::new(),
+                model_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let fork1_sid = saved_sid.lock().unwrap().clone().expect("fork1 sid");
+    // keep_open=true keeps warm hot session until closed without archive.
+    assert!(sessions.get(HUB_AGENT_ID, &fork1_sid).await.is_ok());
+
+    let status_val = status_snapshot.lock().unwrap().clone().expect("status");
+    let archived_list = status_val
+        .get("archived_reusable")
+        .or_else(|| status_val.get("reusable_archived"))
+        .and_then(|v| v.as_array())
+        .expect("archived_reusable array");
+    let warm_item = archived_list
+        .iter()
+        .find(|v| v["session_id"].as_str() == Some(fork1_sid.as_str()))
+        .expect("fork1 present in archived_reusable");
+    assert_eq!(warm_item["reuse_source"].as_str(), Some("warm_hot"));
+
+    runtime
+        .run_turn(
+            TurnRequest {
+                agent_id: HUB_AGENT_ID.into(),
+                session_id: MAIN_SESSION_ID.into(),
+                message: "顺着刚才的结论继续查 refresh".into(),
+                images: Vec::new(),
+                model_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let open2 = second_open_result.lock().unwrap().clone().expect("open2");
+    assert_eq!(open2["reused"].as_bool(), Some(true));
+    assert_eq!(open2["reuse_mode"].as_str(), Some("warm_reopened"));
+    assert_eq!(
+        open2["reused_from_session_id"].as_str(),
+        Some(fork1_sid.as_str())
+    );
+    assert_eq!(open2["session_id"].as_str(), Some(fork1_sid.as_str()));
+
+    let reqs = recorded.lock().unwrap();
+    let fork2_req = reqs
+        .iter()
+        .filter(|r| r.window_id.as_deref() == Some(fork1_sid.as_str()))
+        .nth(1)
+        .expect("second completion request on same fork session_id");
+    let joined_msgs = fork2_req
+        .messages
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        joined_msgs.contains("middleware/auth.rs:verify_bearer"),
+        "reused warm fork must carry prior assistant finding, got:\n{joined_msgs}"
+    );
+    assert!(
+        joined_msgs.contains("Phase 2 refresh token endpoint check"),
+        "reused warm fork must receive new goal"
+    );
+
+    // Phase 2 ran with keep_open=false, so hot file is cleaned up again cleanly.
+    assert!(sessions.get(HUB_AGENT_ID, &fork1_sid).await.is_err());
+    assert_eq!(sessions.list(HUB_AGENT_ID).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn session_open_cold_hydrates_cleaned_one_shot_fork_from_sqlite_archive() {
+    let tmp = tempdir().unwrap();
+    let workspace = tmp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let paths = DataPaths::from_data_dir(tmp.path().join(".data"));
+
+    let agents = AgentStore::new(paths.clone());
+    agents.ensure_hub_bootstrapped().unwrap();
+    let sessions = SessionStore::new(paths.clone());
+    let archive = ArchiveStore::open(paths.db_path()).unwrap();
+    let memory = MemoryStore::open(paths.clone()).unwrap();
+    let tasks = HubTaskStore::open(paths.clone()).unwrap();
+    let caps = dev_fixture_capabilities();
+
+    let saved_sid = Arc::new(Mutex::new(None::<String>));
+    let status_snapshot = Arc::new(Mutex::new(None::<Value>));
+    let cold_open_result = Arc::new(Mutex::new(None::<Value>));
+    let seeded_open_result = Arc::new(Mutex::new(None::<Value>));
+
+    let sid_ref = saved_sid.clone();
+    let status_ref = status_snapshot.clone();
+    let cold_ref = cold_open_result.clone();
+    let seeded_ref = seeded_open_result.clone();
+
+    let mock = Arc::new(ForkReuseMockLlm::new(move |idx, req| {
+        let wid = req.window_id.as_deref().unwrap_or("");
+        if wid == "main" {
+            match idx {
+                0 => CompletionResponse {
+                    id: "c0".into(),
+                    model: "mock".into(),
+                    provider_id: "mock".into(),
+                    content: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "tc0".into(),
+                        name: "session_open".into(),
+                        arguments: json!({
+                            "goal": "Cold pass 1 invoice rules audit",
+                            "engine": "api",
+                            "keep_open": false
+                        }),
+                    }],
+                    ..Default::default()
+                },
+                2 => {
+                    let tool_out = last_tool_json(req).expect("first session_open out");
+                    *sid_ref.lock().unwrap() =
+                        Some(tool_out["session_id"].as_str().unwrap().to_owned());
+                    CompletionResponse {
+                        id: "c1".into(),
+                        model: "mock".into(),
+                        provider_id: "mock".into(),
+                        content: String::new(),
+                        tool_calls: vec![ToolCall {
+                            id: "tc1".into(),
+                            name: "session_status".into(),
+                            arguments: json!({ "include_archived": true }),
+                        }],
+                        ..Default::default()
+                    }
+                }
+                3 => {
+                    *status_ref.lock().unwrap() = last_tool_json(req);
+                    CompletionResponse {
+                        id: "c2".into(),
+                        model: "mock".into(),
+                        provider_id: "mock".into(),
+                        content: "One-shot finished and cleaned.".into(),
+                        ..Default::default()
+                    }
+                }
+                4 => {
+                    let reuse_sid = sid_ref.lock().unwrap().clone().unwrap();
+                    CompletionResponse {
+                        id: "c3".into(),
+                        model: "mock".into(),
+                        provider_id: "mock".into(),
+                        content: String::new(),
+                        tool_calls: vec![ToolCall {
+                            id: "tc2".into(),
+                            name: "session_open".into(),
+                            arguments: json!({
+                                "goal": "Cold pass 2 discount edge cases",
+                                "engine": "api",
+                                "reuse_session_id": reuse_sid,
+                                "keep_open": false
+                            }),
+                        }],
+                        ..Default::default()
+                    }
+                }
+                5 => CompletionResponse {
+                    id: "c4".into(),
+                    model: "mock".into(),
+                    provider_id: "mock".into(),
+                    content: "wait".into(),
+                    ..Default::default()
+                },
+                6 => {
+                    *cold_ref.lock().unwrap() = last_tool_json(req);
+                    CompletionResponse {
+                        id: "c5".into(),
+                        model: "mock".into(),
+                        provider_id: "mock".into(),
+                        content: "Cold pass 2 complete.".into(),
+                        ..Default::default()
+                    }
+                }
+                7 => CompletionResponse {
+                    id: "c6".into(),
+                    model: "mock".into(),
+                    provider_id: "mock".into(),
+                    content: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "tc3".into(),
+                        name: "session_open".into(),
+                        arguments: json!({
+                            "goal": "Verify tail compaction on cold seed",
+                            "engine": "api",
+                            "reuse_session_id": "fork-cold-seed",
+                            "keep_open": false
+                        }),
+                    }],
+                    ..Default::default()
+                },
+                _ => {
+                    if let Some(out) = last_tool_json(req) {
+                        *seeded_ref.lock().unwrap() = Some(out);
+                    }
+                    CompletionResponse {
+                        id: "c7".into(),
+                        model: "mock".into(),
+                        provider_id: "mock".into(),
+                        content: "Seeded cold hydration verified.".into(),
+                        ..Default::default()
+                    }
+                }
+            }
+        } else if idx == 1 {
+            CompletionResponse {
+                id: "f1".into(),
+                model: "mock".into(),
+                provider_id: "mock".into(),
+                content: "Invoice tax uses bps integer column invoice_tax_bps.".into(),
+                ..Default::default()
+            }
+        } else {
+            CompletionResponse {
+                id: "f2".into(),
+                model: "mock".into(),
+                provider_id: "mock".into(),
+                content: "Checked cold-rehydrated follow-up.".into(),
+                ..Default::default()
+            }
+        }
+    }));
+
+    let recorded = mock.recorded.clone();
+    let runtime = Runtime::with_custom_client(
+        mock,
+        AcpRuntime::default(),
+        "mock",
+        agents,
+        sessions.clone(),
+        archive.clone(),
+        memory,
+        tasks,
+        caps,
+        CompactPolicy::default(),
+        &workspace,
+    );
+
+    // Turn 1: one-shot fork cleans up hot file on finish.
+    runtime
+        .run_turn(
+            TurnRequest {
+                agent_id: HUB_AGENT_ID.into(),
+                session_id: MAIN_SESSION_ID.into(),
+                message: "一次性审计发票规则".into(),
+                images: Vec::new(),
+                model_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let fork1_sid = saved_sid.lock().unwrap().clone().expect("fork1 sid");
+    assert!(
+        sessions.get(HUB_AGENT_ID, &fork1_sid).await.is_err(),
+        "one-shot keep_open=false must clean hot JSON file"
+    );
+    assert_eq!(sessions.list(HUB_AGENT_ID).unwrap().len(), 1);
+
+    let status_val = status_snapshot.lock().unwrap().clone().expect("status");
+    let archived_list = status_val
+        .get("archived_reusable")
+        .or_else(|| status_val.get("reusable_archived"))
+        .and_then(|v| v.as_array())
+        .expect("archived_reusable array");
+    let cold_item = archived_list
+        .iter()
+        .find(|v| v["session_id"].as_str() == Some(fork1_sid.as_str()))
+        .expect("cleaned one-shot fork listed for cold archive reuse");
+    assert_eq!(cold_item["reuse_source"].as_str(), Some("cold_archive"));
+
+    // Turn 2: cold hydrate cleaned one-shot fork.
+    runtime
+        .run_turn(
+            TurnRequest {
+                agent_id: HUB_AGENT_ID.into(),
+                session_id: MAIN_SESSION_ID.into(),
+                message: "冷恢复刚才的一次性子窗口继续查折扣".into(),
+                images: Vec::new(),
+                model_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let cold_out = cold_open_result.lock().unwrap().clone().expect("cold out");
+    assert_eq!(cold_out["reused"].as_bool(), Some(true));
+    assert_eq!(cold_out["reuse_mode"].as_str(), Some("cold_hydrated"));
+    assert_eq!(
+        cold_out["reused_from_session_id"].as_str(),
+        Some(fork1_sid.as_str())
+    );
+    assert_eq!(sessions.list(HUB_AGENT_ID).unwrap().len(), 1);
+
+    // Pre-seed 12 clean messages + 2 tool-call rows into SQLite archive for `fork-cold-seed`
+    // to verify tail truncation (<=8 clean entries) + summary digest + tool_call exclusion.
+    for i in 1..=14 {
+        let is_tool_row = i == 3 || i == 4;
+        let role = if is_tool_row {
+            if i == 3 {
+                MessageRole::Assistant
+            } else {
+                MessageRole::Tool
+            }
+        } else if i % 2 == 1 {
+            MessageRole::User
+        } else {
+            MessageRole::Assistant
+        };
+        let tool_calls = if i == 3 {
+            vec![ToolCall {
+                id: "tc_seed".into(),
+                name: "read".into(),
+                arguments: json!({ "path": "foo.rs" }),
+            }]
+        } else {
+            Vec::new()
+        };
+        let content = if i == 3 {
+            String::new()
+        } else if i == 4 {
+            "raw tool output marker SKIP_THIS_TOOL_ROW".into()
+        } else {
+            format!("cold seed clean line {i}")
+        };
+        archive
+            .append(&NewHistoryEntry {
+                agent_id: HUB_AGENT_ID,
+                session_id: "fork-cold-seed",
+                session_kind: SessionKind::Fork,
+                role,
+                content: &content,
+                thinking: None,
+                tool_calls: &tool_calls,
+                tool_call_id: if i == 4 { Some("tc_seed") } else { None },
+                tool_name: if i == 4 { Some("read") } else { None },
+                tool_path: None,
+                created_at: Utc::now(),
+            })
+            .unwrap();
+    }
+
+    runtime
+        .run_turn(
+            TurnRequest {
+                agent_id: HUB_AGENT_ID.into(),
+                session_id: MAIN_SESSION_ID.into(),
+                message: "冷恢复 fork-cold-seed验证摘要与尾部窗口".into(),
+                images: Vec::new(),
+                model_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let seeded_out = seeded_open_result
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("seeded out");
+    assert_eq!(seeded_out["reused"].as_bool(), Some(true));
+    assert_eq!(seeded_out["reuse_mode"].as_str(), Some("cold_hydrated"));
+
+    let reqs = recorded.lock().unwrap();
+    let fork1_cold_req = reqs
+        .iter()
+        .filter(|r| r.window_id.as_deref() == Some(fork1_sid.as_str()))
+        .nth(1)
+        .expect("cold-hydrated request for fork1");
+    let fork1_text = fork1_cold_req
+        .messages
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        fork1_text.contains("invoice_tax_bps"),
+        "cold hydration must restore prior assistant conclusion: {fork1_text}"
+    );
+
+    let seeded_req = reqs
+        .iter()
+        .find(|r| r.window_id.as_deref() == Some("fork-cold-seed"))
+        .expect("cold-hydrated request for fork-cold-seed");
+    let seeded_all = seeded_req
+        .messages
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !seeded_all.contains("SKIP_THIS_TOOL_ROW"),
+        "tool rows must not pollute hydrated history"
+    );
+    assert!(
+        seeded_all.contains("cold seed clean line 14"),
+        "recent tail messages must be present"
+    );
+    assert!(
+        seeded_all.contains("早期对话摘要:") && seeded_all.contains("cold seed clean line 1"),
+        "earlier clean lines beyond tail must be folded into summary"
+    );
+}
+
+#[tokio::test]
+async fn session_open_reuse_enforces_guardrails_and_falls_back_cleanly() {
+    let tmp = tempdir().unwrap();
+    let workspace = tmp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let paths = DataPaths::from_data_dir(tmp.path().join(".data"));
+
+    let agents = AgentStore::new(paths.clone());
+    agents.ensure_hub_bootstrapped().unwrap();
+    let sessions = SessionStore::new(paths.clone());
+    let archive = ArchiveStore::open(paths.db_path()).unwrap();
+    let memory = MemoryStore::open(paths.clone()).unwrap();
+    let tasks = HubTaskStore::open(paths.clone()).unwrap();
+    let caps = dev_fixture_capabilities();
+
+    let now = Utc::now();
+    let base_entry = |seq: i64, content: &str| SessionEntry {
+        seq,
+        role: if seq % 2 == 1 {
+            MessageRole::User
+        } else {
+            MessageRole::Assistant
+        },
+        content: content.to_owned(),
+        thinking: None,
+        images: Vec::new(),
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+        tool_name: None,
+        tool_path: None,
+        tool_paths: Vec::new(),
+        responses_output: Vec::new(),
+        created_at: now,
+    };
+
+    // 1. Oversized closed fork (>40 entries)
+    sessions
+        .create(&HotSession {
+            id: "fork-oversized".into(),
+            agent_id: HUB_AGENT_ID.into(),
+            kind: SessionKind::Fork,
+            engine: SessionEngine::Api,
+            model: None,
+            target_device: None,
+            acp_device: None,
+            acp_host_device: None,
+            acp_session_id: None,
+            acp_mode: None,
+            acp_model: None,
+            acp_usage: None,
+            parent_session_id: Some(MAIN_SESSION_ID.into()),
+            goal: Some("big".into()),
+            cwd: Some(workspace.display().to_string()),
+            capability: None,
+            background: false,
+            keep_open: true,
+            status: SessionStatus::Closed,
+            summary: None,
+            watermark_seq: 0,
+            activated_tool_groups: Vec::new(),
+            entries: (1..=45)
+                .map(|i| base_entry(i, &format!("msg {i}")))
+                .collect(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+    // 2. Expired TTL closed fork (48h old)
+    let stale_ts = now - chrono::Duration::hours(48);
+    sessions
+        .create(&HotSession {
+            id: "fork-stale-ttl".into(),
+            agent_id: HUB_AGENT_ID.into(),
+            kind: SessionKind::Fork,
+            engine: SessionEngine::Api,
+            model: None,
+            target_device: None,
+            acp_device: None,
+            acp_host_device: None,
+            acp_session_id: None,
+            acp_mode: None,
+            acp_model: None,
+            acp_usage: None,
+            parent_session_id: Some(MAIN_SESSION_ID.into()),
+            goal: Some("stale".into()),
+            cwd: Some(workspace.display().to_string()),
+            capability: None,
+            background: false,
+            keep_open: true,
+            status: SessionStatus::Closed,
+            summary: None,
+            watermark_seq: 0,
+            activated_tool_groups: Vec::new(),
+            entries: vec![base_entry(1, "old msg")],
+            created_at: stale_ts,
+            updated_at: stale_ts,
+        })
+        .await
+        .unwrap();
+
+    // 3. Engine mismatch closed fork (ACP vs API)
+    sessions
+        .create(&HotSession {
+            id: "fork-acp-engine".into(),
+            agent_id: HUB_AGENT_ID.into(),
+            kind: SessionKind::Fork,
+            engine: SessionEngine::Acp {
+                agent_id: "codex".into(),
+            },
+            model: None,
+            target_device: None,
+            acp_device: None,
+            acp_host_device: None,
+            acp_session_id: None,
+            acp_mode: None,
+            acp_model: None,
+            acp_usage: None,
+            parent_session_id: Some(MAIN_SESSION_ID.into()),
+            goal: Some("acp".into()),
+            cwd: Some(workspace.display().to_string()),
+            capability: None,
+            background: false,
+            keep_open: true,
+            status: SessionStatus::Closed,
+            summary: None,
+            watermark_seq: 0,
+            activated_tool_groups: Vec::new(),
+            entries: vec![base_entry(1, "acp msg")],
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+    let outputs = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let outs_ref = outputs.clone();
+    let targets = Arc::new(Mutex::new(VecDeque::from([
+        "main".to_owned(),
+        "bg-999".to_owned(),
+        "fork-oversized".to_owned(),
+        "fork-stale-ttl".to_owned(),
+        "fork-acp-engine".to_owned(),
+        "fork-nonexistent".to_owned(),
+    ])));
+    let targets_ref = targets.clone();
+    let active_target = Arc::new(Mutex::new(None::<String>));
+    let active_ref = active_target.clone();
+
+    let mock = Arc::new(ForkReuseMockLlm::new(move |_idx, req| {
+        let wid = req.window_id.as_deref().unwrap_or("");
+        if wid == "main" {
+            if let Some(last_out) = last_tool_json(req) {
+                if let Some(prev) = active_ref.lock().unwrap().take() {
+                    outs_ref.lock().unwrap().push((prev, last_out));
+                }
+            }
+            if let Some(next_sid) = targets_ref.lock().unwrap().pop_front() {
+                *active_ref.lock().unwrap() = Some(next_sid.clone());
+                CompletionResponse {
+                    id: format!("g-{next_sid}"),
+                    model: "mock".into(),
+                    provider_id: "mock".into(),
+                    content: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: format!("tc-{next_sid}"),
+                        name: "session_open".into(),
+                        arguments: json!({
+                            "goal": format!("Try reusing {next_sid}"),
+                            "engine": "api",
+                            "reuse_session_id": next_sid,
+                            "keep_open": false
+                        }),
+                    }],
+                    ..Default::default()
+                }
+            } else {
+                CompletionResponse {
+                    id: "g-done".into(),
+                    model: "mock".into(),
+                    provider_id: "mock".into(),
+                    content: "All guardrail checks finished.".into(),
+                    ..Default::default()
+                }
+            }
+        } else {
+            CompletionResponse {
+                id: "gf".into(),
+                model: "mock".into(),
+                provider_id: "mock".into(),
+                content: "Fallback fresh fork executed cleanly.".into(),
+                ..Default::default()
+            }
+        }
+    }));
+
+    let runtime = Runtime::with_custom_client(
+        mock,
+        AcpRuntime::default(),
+        "mock",
+        agents,
+        sessions.clone(),
+        archive,
+        memory,
+        tasks,
+        caps,
+        CompactPolicy::default(),
+        &workspace,
+    );
+
+    runtime
+        .run_turn(
+            TurnRequest {
+                agent_id: HUB_AGENT_ID.into(),
+                session_id: MAIN_SESSION_ID.into(),
+                message: "测试所有复用拦截规则".into(),
+                images: Vec::new(),
+                model_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let results = outputs.lock().unwrap();
+    assert_eq!(results.len(), 6);
+    for (requested, val) in results.iter() {
+        assert_eq!(
+            val["reused"].as_bool(),
+            Some(false),
+            "expected {requested} reuse to be rejected, got {val}"
+        );
+        assert_eq!(
+            val["reuse_mode"].as_str(),
+            Some("fresh_fallback"),
+            "expected fresh_fallback for {requested}, got {val}"
+        );
+        let new_sid = val["session_id"].as_str().unwrap();
+        assert_ne!(new_sid, requested);
+        assert!(new_sid.starts_with("fork-"));
+        assert!(
+            val["reuse_rejected_reason"]
+                .as_str()
+                .is_some_and(|r| !r.is_empty()),
+            "expected non-empty rejection reason for {requested}"
+        );
+    }
+
+    // Main session remains untouched and intact.
+    let main_hot = sessions.get(HUB_AGENT_ID, MAIN_SESSION_ID).await.unwrap();
+    assert_eq!(main_hot.kind, SessionKind::Main);
+}
+
+#[tokio::test]
+async fn session_close_archive_preserves_warm_fork_for_reuse() {
+    let tmp = tempdir().unwrap();
+    let workspace = tmp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let paths = DataPaths::from_data_dir(tmp.path().join(".data"));
+
+    let agents = AgentStore::new(paths.clone());
+    agents.ensure_hub_bootstrapped().unwrap();
+    let sessions = SessionStore::new(paths.clone());
+    let archive = ArchiveStore::open(paths.db_path()).unwrap();
+    let memory = MemoryStore::open(paths.clone()).unwrap();
+    let tasks = HubTaskStore::open(paths.clone()).unwrap();
+    let caps = dev_fixture_capabilities();
+
+    let now = Utc::now();
+    for sid in ["fork-warm-a", "fork-warm-b"] {
+        sessions
+            .create(&HotSession {
+                id: sid.into(),
+                agent_id: HUB_AGENT_ID.into(),
+                kind: SessionKind::Fork,
+                engine: SessionEngine::Api,
+                model: None,
+                target_device: None,
+                acp_device: None,
+                acp_host_device: None,
+                acp_session_id: None,
+                acp_mode: None,
+                acp_model: None,
+                acp_usage: None,
+                parent_session_id: Some(MAIN_SESSION_ID.into()),
+                goal: Some(format!("goal {sid}")),
+                cwd: Some(workspace.display().to_string()),
+                capability: None,
+                background: false,
+                keep_open: false,
+                status: SessionStatus::Active,
+                summary: None,
+                watermark_seq: 0,
+                activated_tool_groups: Vec::new(),
+                entries: vec![SessionEntry {
+                    seq: 1,
+                    role: MessageRole::User,
+                    content: format!("work in {sid}"),
+                    thinking: None,
+                    images: Vec::new(),
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                    tool_name: None,
+                    tool_path: None,
+                    tool_paths: Vec::new(),
+                    responses_output: Vec::new(),
+                    created_at: now,
+                }],
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+    }
+
+    let close_a_out = Arc::new(Mutex::new(None::<Value>));
+    let close_b_out = Arc::new(Mutex::new(None::<Value>));
+    let status_out = Arc::new(Mutex::new(None::<Value>));
+    let ca_ref = close_a_out.clone();
+    let cb_ref = close_b_out.clone();
+    let st_ref = status_out.clone();
+
+    let mock = Arc::new(ForkReuseMockLlm::new(move |idx, req| match idx {
+        0 => CompletionResponse {
+            id: "s0".into(),
+            model: "mock".into(),
+            provider_id: "mock".into(),
+            content: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "ca".into(),
+                name: "session_close".into(),
+                arguments: json!({
+                    "session_id": "fork-warm-a",
+                    "archive": true
+                }),
+            }],
+            ..Default::default()
+        },
+        1 => {
+            *ca_ref.lock().unwrap() = last_tool_json(req);
+            CompletionResponse {
+                id: "s1".into(),
+                model: "mock".into(),
+                provider_id: "mock".into(),
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "cb".into(),
+                    name: "session_close".into(),
+                    arguments: json!({
+                        "session_id": "fork-warm-b",
+                        "archive": false
+                    }),
+                }],
+                ..Default::default()
+            }
+        }
+        2 => {
+            *cb_ref.lock().unwrap() = last_tool_json(req);
+            CompletionResponse {
+                id: "s2".into(),
+                model: "mock".into(),
+                provider_id: "mock".into(),
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "st".into(),
+                    name: "session_status".into(),
+                    arguments: json!({ "include_archived": true }),
+                }],
+                ..Default::default()
+            }
+        }
+        _ => {
+            *st_ref.lock().unwrap() = last_tool_json(req);
+            CompletionResponse {
+                id: "s3".into(),
+                model: "mock".into(),
+                provider_id: "mock".into(),
+                content: "Closed forks handled.".into(),
+                ..Default::default()
+            }
+        }
+    }));
+
+    let runtime = Runtime::with_custom_client(
+        mock,
+        AcpRuntime::default(),
+        "mock",
+        agents,
+        sessions.clone(),
+        archive,
+        memory,
+        tasks,
+        caps,
+        CompactPolicy::default(),
+        &workspace,
+    );
+
+    runtime
+        .run_turn(
+            TurnRequest {
+                agent_id: HUB_AGENT_ID.into(),
+                session_id: MAIN_SESSION_ID.into(),
+                message: "关闭 fork-warm-a 并软归档，彻底关闭 fork-warm-b".into(),
+                images: Vec::new(),
+                model_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let ca = close_a_out.lock().unwrap().clone().expect("close a");
+    assert_eq!(ca["ok"].as_bool(), Some(true));
+    assert_eq!(ca["archived_session_id"].as_str(), Some("fork-warm-a"));
+    assert_eq!(ca["archived"].as_bool(), Some(true));
+    assert_eq!(ca["warm_reusable"].as_bool(), Some(true));
+    let hot_a = sessions.get(HUB_AGENT_ID, "fork-warm-a").await.unwrap();
+    assert_eq!(hot_a.status, SessionStatus::Closed);
+
+    let cb = close_b_out.lock().unwrap().clone().expect("close b");
+    assert_eq!(cb["ok"].as_bool(), Some(true));
+    assert_eq!(cb["closed_session_id"].as_str(), Some("fork-warm-b"));
+    assert!(cb.get("warm_reusable").is_none());
+    assert!(sessions.get(HUB_AGENT_ID, "fork-warm-b").await.is_err());
+
+    let st = status_out.lock().unwrap().clone().expect("status");
+    let archived_list = st
+        .get("archived_reusable")
+        .or_else(|| st.get("reusable_archived"))
+        .and_then(|v| v.as_array())
+        .expect("archived_reusable list");
+    assert!(archived_list
+        .iter()
+        .any(|v| v["session_id"].as_str() == Some("fork-warm-a")
+            && v["reuse_source"].as_str() == Some("warm_hot")));
+    assert!(!archived_list
+        .iter()
+        .any(|v| v["session_id"].as_str() == Some("fork-warm-b")));
+}
+
+async fn setup_glm_compact_test_task(
+    tmp: &tempfile::TempDir,
+    llm: Arc<dyn LlmClient>,
+    session_id: &str,
+) -> (Runtime, crate::domain::HubTask) {
+    let (runtime, _) = build_custom_runtime_for_test(
+        tmp,
+        llm,
+        CompactPolicy {
+            context_tokens: 1_200,
+            soft_watermark_ratio: 0.40,
+            keep_recent_entries: 2,
+            min_compactable_entries: 2,
+        },
+    );
+    let mut hub = runtime.agents().get(HUB_AGENT_ID).unwrap();
+    hub.model = Some("glm-5.3".into());
+    hub.reasoning_effort = None;
+    runtime.agents().save(&hub).unwrap();
+
+    let mut chat = HotSession::new_main(HUB_AGENT_ID);
+    chat.id = session_id.to_owned();
+    let now = Utc::now();
+    for seq in 1..=6 {
+        chat.entries.push(SessionEntry {
+            seq,
+            role: if seq % 2 == 1 {
+                MessageRole::User
+            } else {
+                MessageRole::Assistant
+            },
+            content: format!("compact turn {seq} {}", "payload ".repeat(20)),
+            thinking: None,
+            images: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+            tool_path: None,
+            tool_paths: Vec::new(),
+            responses_output: Vec::new(),
+            created_at: now,
+        });
+    }
+    runtime.sessions().create(&chat).await.unwrap();
+
+    let task = match runtime
+        .tasks()
+        .enqueue_compact(CreateCompactTaskRequest {
+            created_by: "test".into(),
+            target_agent_id: HUB_AGENT_ID.into(),
+            target_session_id: session_id.to_owned(),
+            watermark_seq: 4,
+            skill_pack: SESSION_COMPACT_CAPABILITY_ID.into(),
+            payload: json!({}),
+        })
+        .unwrap()
+    {
+        crate::domain::EnqueueTaskOutcome::Created(t) => t,
+        _ => panic!("expected created compact task"),
+    };
+    (runtime, task)
+}
+
+#[tokio::test]
+async fn compact_session_sets_model_aware_max_output_tokens_and_recovers_from_output_ceiling() {
+    struct CompactCeilingMockLlm {
+        step: Mutex<usize>,
+    }
+
+    #[async_trait]
+    impl LlmClient for CompactCeilingMockLlm {
+        async fn complete(
+            &self,
+            req: CompletionRequest,
+            _events: Option<EventSink>,
+            _cancel: Option<&mut watch::Receiver<bool>>,
+        ) -> Result<CompletionResponse, LlmError> {
+            let mut guard = self.step.lock().unwrap();
+            let step = *guard;
+            *guard += 1;
+            drop(guard);
+
+            match step {
+                0 => {
+                    assert_eq!(req.max_output_tokens, Some(16_384));
+                    Ok(CompletionResponse {
+                        id: "cmp-inspect".into(),
+                        model: req.model,
+                        provider_id: "mock".into(),
+                        content: String::new(),
+                        tool_calls: vec![ToolCall {
+                            id: "sc-inspect".into(),
+                            name: "session_compact_inspect".into(),
+                            arguments: json!({ "upto_seq": 4 }),
+                        }],
+                        ..Default::default()
+                    })
+                }
+                1 => {
+                    assert_eq!(req.max_output_tokens, Some(16_384));
+                    Ok(CompletionResponse {
+                        id: "cmp-ceiling".into(),
+                        model: req.model,
+                        provider_id: "mock".into(),
+                        content: "后半".into(),
+                        thinking: "long reasoning...".into(),
+                        usage: ceiling_usage(16_384),
+                        ..Default::default()
+                    })
+                }
+                2 => {
+                    assert_eq!(req.max_output_tokens, Some(32_768));
+                    let last_user = req
+                        .messages
+                        .iter()
+                        .rev()
+                        .find(|m| m.role == MessageRole::User)
+                        .map(|m| m.content.as_str())
+                        .unwrap_or("");
+                    assert!(
+                        last_user.contains("[System continuation]"),
+                        "expected continuation nudge, got: {last_user}"
+                    );
+                    Ok(CompletionResponse {
+                        id: "cmp-apply".into(),
+                        model: req.model,
+                        provider_id: "mock".into(),
+                        content: String::new(),
+                        tool_calls: vec![ToolCall {
+                            id: "sc-apply".into(),
+                            name: "session_compact_apply".into(),
+                            arguments: json!({
+                                "evict_seqs": [1, 2],
+                                "fold_seqs": [3, 4],
+                                "summary": "### 已定结论\n- 压缩上限升级与续跑恢复验证通过。"
+                            }),
+                        }],
+                        ..Default::default()
+                    })
+                }
+                other => panic!("unexpected extra compact call #{other}"),
+            }
+        }
+    }
+
+    let tmp = tempdir().unwrap();
+    let llm = Arc::new(CompactCeilingMockLlm {
+        step: Mutex::new(0),
+    });
+    let (runtime, task) =
+        setup_glm_compact_test_task(&tmp, llm.clone(), "chat-compact-ceiling").await;
+    let finished = runtime.execute_compact_task(task, None).await.unwrap();
+    assert_eq!(finished.status, HubTaskStatus::Completed);
+    assert_eq!(*llm.step.lock().unwrap(), 3);
+}
+
+#[tokio::test]
+async fn compact_session_plain_text_without_truncation_still_fails_immediately() {
+    struct PlainTextCompactLlm {
+        calls: Mutex<usize>,
+    }
+
+    #[async_trait]
+    impl LlmClient for PlainTextCompactLlm {
+        async fn complete(
+            &self,
+            req: CompletionRequest,
+            _events: Option<EventSink>,
+            _cancel: Option<&mut watch::Receiver<bool>>,
+        ) -> Result<CompletionResponse, LlmError> {
+            *self.calls.lock().unwrap() += 1;
+            assert_eq!(req.max_output_tokens, Some(16_384));
+            Ok(CompletionResponse {
+                id: "cmp-plain".into(),
+                model: req.model,
+                provider_id: "mock".into(),
+                content: "I am done.".into(),
+                thinking: String::new(),
+                usage: ceiling_usage(20),
+                ..Default::default()
+            })
+        }
+    }
+
+    let tmp = tempdir().unwrap();
+    let llm = Arc::new(PlainTextCompactLlm {
+        calls: Mutex::new(0),
+    });
+    let (runtime, task) =
+        setup_glm_compact_test_task(&tmp, llm.clone(), "chat-compact-plain-fail").await;
+    let updated = runtime.execute_compact_task(task, None).await.unwrap();
+    assert_eq!(updated.status, HubTaskStatus::Failed);
+    assert!(updated
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .contains("compact session ended without calling session_compact_apply"));
+    assert_eq!(*llm.calls.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn system_prompt_includes_agent_nickname_and_preserves_original_role_name() {
+    let tmp = tempdir().unwrap();
+    let paths = DataPaths::from_data_dir(tmp.path().join(".data"));
+    let agents = AgentStore::new(paths.clone());
+    agents.ensure_hub_bootstrapped().unwrap();
+    let sessions = SessionStore::new(paths);
+
+    let mut hub = agents.get(HUB_AGENT_ID).unwrap();
+    hub.nickname = Some("阿墨".into());
+    agents.save(&hub).unwrap();
+    let hub_session = sessions.load_or_create_main(HUB_AGENT_ID).await.unwrap();
+    let hub_prompt =
+        super::prompt::build_system_prompt(&hub, &hub_session, "", tmp.path(), &[], None);
+    assert!(
+        hub_prompt.contains("# Role: 阿墨（原名：智能中枢） (`intelligence-hub`)"),
+        "hub prompt missing nickname heading:\n{hub_prompt}"
+    );
+
+    let mut specialist = crate::domain::AgentConfig::default_hub();
+    specialist.id = "coder".into();
+    specialist.name = "研发专家".into();
+    specialist.nickname = Some("小码".into());
+    specialist.is_hub = false;
+    agents.create(specialist.clone()).unwrap();
+    let spec_session = sessions.load_or_create_main("coder").await.unwrap();
+    let spec_prompt =
+        super::prompt::build_system_prompt(&specialist, &spec_session, "", tmp.path(), &[], None);
+    assert!(
+        spec_prompt.contains("# Role: 小码（原名：研发专家） (`coder`)"),
+        "specialist prompt missing nickname heading:\n{spec_prompt}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// #61 session_compact consecutive-failure circuit breaker + retired sessions
+// ---------------------------------------------------------------------------
+
+/// Store-level: `compact_failure_streak` counts consecutive failures newest-first,
+/// breaks the streak on the newest completed task, and isolates per (agent, session).
+#[test]
+fn compact_failure_streak_counts_consecutive_and_breaks_on_success() {
+    let tmp = tempdir().unwrap();
+    let paths = DataPaths::from_data_dir(tmp.path().join(".data"));
+    let store = HubTaskStore::open(paths.clone()).unwrap();
+
+    let mk = |n: i64, session: &str| CreateCompactTaskRequest {
+        created_by: "test".into(),
+        target_agent_id: HUB_AGENT_ID.into(),
+        target_session_id: session.into(),
+        watermark_seq: n,
+        skill_pack: SESSION_COMPACT_CAPABILITY_ID.into(),
+        payload: json!({}),
+    };
+    let created = |req: CreateCompactTaskRequest| match store.enqueue_compact(req).unwrap() {
+        crate::domain::EnqueueTaskOutcome::Created(t) => t,
+        crate::domain::EnqueueTaskOutcome::AlreadyInflight(_) => panic!("expected new task"),
+    };
+
+    // Two failures for "chat-a" interleaved with one failure for "chat-b" (isolation).
+    // (enqueue -> finish one task before enqueuing the next for the same target:
+    // `enqueue_compact` deduplicates against pending/running tasks.)
+    let t1 = created(mk(1, "chat-a"));
+    store.mark_failed(&t1.id, "boom 1").unwrap();
+    let tb = created(mk(1, "chat-b"));
+    store.mark_failed(&tb.id, "boom b").unwrap();
+    let t2 = created(mk(2, "chat-a"));
+    store.mark_failed(&t2.id, "boom 2").unwrap();
+
+    let streak_a = store.compact_failure_streak(HUB_AGENT_ID, "chat-a").unwrap();
+    assert_eq!(streak_a.consecutive_failures, 2);
+    assert_eq!(streak_a.total_failures, 2);
+    let streak_b = store.compact_failure_streak(HUB_AGENT_ID, "chat-b").unwrap();
+    assert_eq!(streak_b.consecutive_failures, 1);
+
+    // A later success breaks the streak.
+    let t3 = created(mk(3, "chat-a"));
+    store.mark_completed(&t3.id, json!({ "ok": true })).unwrap();
+    let streak_a = store.compact_failure_streak(HUB_AGENT_ID, "chat-a").unwrap();
+    assert_eq!(streak_a.consecutive_failures, 0, "success must clear the streak");
+    assert_eq!(streak_a.total_failures, 2, "total failures are still recorded");
+}
+
+/// Runtime-level: after two consecutive compaction failures, host/patrol scheduling
+/// must refuse to create a new task (circuit breaker), while a fresh session still compacts.
+#[tokio::test]
+async fn compact_circuit_breaker_blocks_rescheduling_after_two_consecutive_failures() {
+    let tmp = tempdir().unwrap();
+    let (runtime, _) = build_custom_runtime_for_test(
+        &tmp,
+        Arc::new(ScriptedLlm::new(vec![])),
+        CompactPolicy {
+            context_tokens: 1_200,
+            soft_watermark_ratio: 0.40,
+            keep_recent_entries: 2,
+            min_compactable_entries: 2,
+        },
+    );
+
+    // Seed a heavy "chat-stuck" session so patrol would want to compact it.
+    let mut stuck = HotSession::new_main(HUB_AGENT_ID);
+    stuck.id = "chat-stuck".to_owned();
+    let now = Utc::now();
+    for seq in 1..=8 {
+        stuck.entries.push(SessionEntry {
+            seq,
+            role: if seq % 2 == 1 { MessageRole::User } else { MessageRole::Assistant },
+            content: format!("stuck turn {seq} {}", "payload ".repeat(80)),
+            thinking: None,
+            images: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+            tool_path: None,
+            tool_paths: Vec::new(),
+            responses_output: Vec::new(),
+            created_at: now,
+        });
+    }
+    runtime.sessions().create(&stuck).await.unwrap();
+
+    // Two consecutive failures recorded directly in the task store (simulating the
+    // "compact session exceeded max rounds" history of chat-5961ea8a).
+    for n in 1..=2 {
+        let req = CreateCompactTaskRequest {
+            created_by: "host_threshold".into(),
+            target_agent_id: HUB_AGENT_ID.into(),
+            target_session_id: "chat-stuck".into(),
+            watermark_seq: n,
+            skill_pack: SESSION_COMPACT_CAPABILITY_ID.into(),
+            payload: json!({}),
+        };
+        let task = match runtime.tasks().enqueue_compact(req).unwrap() {
+            crate::domain::EnqueueTaskOutcome::Created(t) => t,
+            crate::domain::EnqueueTaskOutcome::AlreadyInflight(_) => panic!("expected new task"),
+        };
+        runtime
+            .tasks()
+            .mark_failed(&task.id, "compact session exceeded max rounds (12) without applying patch")
+            .unwrap();
+    }
+
+    // Patrol must NOT create a third task for the tripped target.
+    let created = runtime
+        .patrol_and_schedule_compacts("hub_patrol", None)
+        .await
+        .unwrap();
+    assert!(
+        !created.iter().any(|t| t.target_session_id == "chat-stuck"),
+        "circuit breaker must stop patrol from re-scheduling the tripped session"
+    );
+
+    // Direct scheduling is rejected with a structured reason (manual callers see why).
+    let err = runtime
+        .schedule_compact_task(HUB_AGENT_ID, "chat-stuck", "manual", None, None, None)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("circuit breaker"),
+        "expected circuit-breaker reason, got: {err}"
+    );
+
+    // The breaker must be scoped: another healthy session still schedules normally.
+    let mut healthy = HotSession::new_main(HUB_AGENT_ID);
+    healthy.id = "chat-healthy".to_owned();
+    for seq in 1..=8 {
+        healthy.entries.push(SessionEntry {
+            seq,
+            role: if seq % 2 == 1 { MessageRole::User } else { MessageRole::Assistant },
+            content: format!("healthy turn {seq} {}", "payload ".repeat(80)),
+            thinking: None,
+            images: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+            tool_path: None,
+            tool_paths: Vec::new(),
+            responses_output: Vec::new(),
+            created_at: now,
+        });
+    }
+    runtime.sessions().create(&healthy).await.unwrap();
+    let (task, created_flag) = runtime
+        .schedule_compact_task(HUB_AGENT_ID, "chat-healthy", "manual", None, None, None)
+        .await
+        .unwrap();
+    assert!(created_flag, "healthy session must still be schedulable");
+    assert_eq!(task.target_session_id, "chat-healthy");
+}
+
+/// Runtime-level: a tripped circuit whose cooldown has already expired must open again
+/// (cooldown is a 24h window anchored at the last failure, not a permanent block).
+#[tokio::test]
+async fn compact_circuit_breaker_reopens_after_cooldown_expires() {
+    let tmp = tempdir().unwrap();
+    let (runtime, _) = build_custom_runtime_for_test(
+        &tmp,
+        Arc::new(ScriptedLlm::new(vec![])),
+        CompactPolicy {
+            context_tokens: 1_200,
+            soft_watermark_ratio: 0.40,
+            keep_recent_entries: 2,
+            min_compactable_entries: 2,
+        },
+    );
+
+    let mut stuck = HotSession::new_main(HUB_AGENT_ID);
+    stuck.id = "chat-stale".to_owned();
+    let now = Utc::now();
+    for seq in 1..=8 {
+        stuck.entries.push(SessionEntry {
+            seq,
+            role: if seq % 2 == 1 { MessageRole::User } else { MessageRole::Assistant },
+            content: format!("stale turn {seq} {}", "payload ".repeat(80)),
+            thinking: None,
+            images: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+            tool_path: None,
+            tool_paths: Vec::new(),
+            responses_output: Vec::new(),
+            created_at: now,
+        });
+    }
+    runtime.sessions().create(&stuck).await.unwrap();
+
+    // Two failures whose finish time is already 25h in the past (cooldown expired).
+    let long_ago = Utc::now() - chrono::Duration::hours(25);
+    for n in 1..=2 {
+        let req = CreateCompactTaskRequest {
+            created_by: "host_threshold".into(),
+            target_agent_id: HUB_AGENT_ID.into(),
+            target_session_id: "chat-stale".into(),
+            watermark_seq: n,
+            skill_pack: SESSION_COMPACT_CAPABILITY_ID.into(),
+            payload: json!({}),
+        };
+        let task = match runtime.tasks().enqueue_compact(req).unwrap() {
+            crate::domain::EnqueueTaskOutcome::Created(t) => t,
+            crate::domain::EnqueueTaskOutcome::AlreadyInflight(_) => panic!("expected new task"),
+        };
+        // Fail, then backdate finished_at through the store's SQLite handle (test-only
+        // surgery) so the 24h cooldown window has already expired.
+        let _failed = runtime
+            .tasks()
+            .mark_failed(&task.id, "old failure")
+            .unwrap();
+        {
+            let conn = runtime.tasks().conn_for_tests();
+            conn.execute(
+                "UPDATE hub_tasks SET finished_at = ?1 WHERE id = ?2",
+                rusqlite::params![long_ago.to_rfc3339(), task.id],
+            )
+            .unwrap();
+        }
+    }
+
+    let (task, created_flag) = runtime
+        .schedule_compact_task(HUB_AGENT_ID, "chat-stale", "manual", None, None, None)
+        .await
+        .expect("expired cooldown must allow scheduling again");
+    assert!(created_flag);
+    assert_eq!(task.target_session_id, "chat-stale");
+}
+
+/// Runtime-level: retired sessions are excluded from patrol inspection and can never
+/// be scheduled (business has migrated to a successor session).
+#[tokio::test]
+async fn retired_sessions_are_excluded_from_patrol_and_scheduling() {
+    let tmp = tempdir().unwrap();
+    let (runtime, _) = build_custom_runtime_for_test(
+        &tmp,
+        Arc::new(ScriptedLlm::new(vec![])),
+        CompactPolicy {
+            context_tokens: 1_200,
+            soft_watermark_ratio: 0.40,
+            keep_recent_entries: 2,
+            min_compactable_entries: 2,
+        },
+    );
+
+    let mut migrated = HotSession::new_main(HUB_AGENT_ID);
+    migrated.id = "chat-migrated".to_owned();
+    let now = Utc::now();
+    for seq in 1..=8 {
+        migrated.entries.push(SessionEntry {
+            seq,
+            role: if seq % 2 == 1 { MessageRole::User } else { MessageRole::Assistant },
+            content: format!("migrated turn {seq} {}", "payload ".repeat(80)),
+            thinking: None,
+            images: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+            tool_path: None,
+            tool_paths: Vec::new(),
+            responses_output: Vec::new(),
+            created_at: now,
+        });
+    }
+    runtime.sessions().create(&migrated).await.unwrap();
+
+    let retired = runtime
+        .retire_session(HUB_AGENT_ID, "chat-migrated", Some("business moved to chat-successor"))
+        .await
+        .unwrap();
+    assert_eq!(retired.status, SessionStatus::Retired);
+
+    // Patrol inspection skips it entirely.
+    let reports = runtime.inspect_sessions(Some(HUB_AGENT_ID)).await.unwrap();
+    assert!(
+        !reports.iter().any(|r| r.session_id == "chat-migrated"),
+        "retired sessions must not appear in patrol inspection"
+    );
+
+    // Direct scheduling is rejected with the retired reason.
+    let err = runtime
+        .schedule_compact_task(HUB_AGENT_ID, "chat-migrated", "manual", None, None, None)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("retired"),
+        "expected retired rejection reason, got: {err}"
+    );
+
+    // Main session can never be retired.
+    let err = runtime
+        .retire_session(HUB_AGENT_ID, MAIN_SESSION_ID, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, crate::domain::DomainError::ProtectedMainSession));
+}
+
+/// Runtime-level: executing a failing compact task twice trips the breaker and publishes
+/// `CompactCooldown` on the second failure so the server can surface a human notice.
+#[tokio::test]
+async fn compact_task_failure_publishes_cooldown_event_when_threshold_tripped() {
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel::<RuntimeEvent>();
+    let tmp = tempdir().unwrap();
+    let (runtime, _) = build_custom_runtime_for_test(
+        &tmp,
+        Arc::new(ScriptedLlm::new(vec![])),
+        CompactPolicy {
+            context_tokens: 1_200,
+            soft_watermark_ratio: 0.40,
+            keep_recent_entries: 2,
+            min_compactable_entries: 2,
+        },
+    );
+
+    // A session with enough entries to be compactable.
+    let mut session = HotSession::new_main(HUB_AGENT_ID);
+    session.id = "chat-cooldown".to_owned();
+    let now = Utc::now();
+    for seq in 1..=8 {
+        session.entries.push(SessionEntry {
+            seq,
+            role: if seq % 2 == 1 { MessageRole::User } else { MessageRole::Assistant },
+            content: format!("cooldown turn {seq} {}", "payload ".repeat(80)),
+            thinking: None,
+            images: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+            tool_path: None,
+            tool_paths: Vec::new(),
+            responses_output: Vec::new(),
+            created_at: now,
+        });
+    }
+    runtime.sessions().create(&session).await.unwrap();
+
+    // Seed one prior failure FIRST so this execution's failure becomes the 2nd consecutive.
+    let prior = CreateCompactTaskRequest {
+        created_by: "test".into(),
+        target_agent_id: HUB_AGENT_ID.into(),
+        target_session_id: "chat-cooldown".into(),
+        watermark_seq: 2,
+        skill_pack: SESSION_COMPACT_CAPABILITY_ID.into(),
+        payload: json!({}),
+    };
+    let prior_task = match runtime.tasks().enqueue_compact(prior).unwrap() {
+        crate::domain::EnqueueTaskOutcome::Created(t) => t,
+        crate::domain::EnqueueTaskOutcome::AlreadyInflight(_) => panic!("expected new task"),
+    };
+    runtime
+        .tasks()
+        .mark_failed(&prior_task.id, "compact session exceeded max rounds (12) without applying patch")
+        .unwrap();
+
+    let req = CreateCompactTaskRequest {
+        created_by: "test".into(),
+        target_agent_id: HUB_AGENT_ID.into(),
+        target_session_id: "chat-cooldown".into(),
+        watermark_seq: 4,
+        skill_pack: SESSION_COMPACT_CAPABILITY_ID.into(),
+        payload: json!({}),
+    };
+    let task = match runtime.tasks().enqueue_compact(req).unwrap() {
+        crate::domain::EnqueueTaskOutcome::Created(t) => t,
+        crate::domain::EnqueueTaskOutcome::AlreadyInflight(_) => panic!("expected new task"),
+    };
+
+    // Execute with an LLM that never calls session_compact_apply -> task fails.
+    let updated = runtime
+        .execute_compact_task(task, Some(events_tx))
+        .await
+        .unwrap();
+    assert_eq!(updated.status, HubTaskStatus::Failed);
+
+    // The CompactCooldown event must have been published on the runtime-wide bus.
+    let mut saw_cooldown = false;
+    while let Ok(ev) = events_rx.try_recv() {
+        if let RuntimeEvent::CompactCooldown {
+            target_session_id,
+            consecutive_failures,
+            ..
+        } = ev
+        {
+            assert_eq!(target_session_id, "chat-cooldown");
+            assert_eq!(consecutive_failures, 2);
+            saw_cooldown = true;
+        }
+    }
+    assert!(
+        saw_cooldown,
+        "expected RuntimeEvent::CompactCooldown when the threshold is tripped"
+    );
+
+    // And the breaker now blocks further scheduling.
+    let err = runtime
+        .schedule_compact_task(HUB_AGENT_ID, "chat-cooldown", "hub_patrol", None, None, None)
+        .await
+        .err()
+        .expect("breaker must now block scheduling");
+    assert!(err.to_string().contains("circuit breaker"));
+}
+
+#[tokio::test]
+async fn board_snapshot_prunes_dead_ephemeral_bg_and_compact_attentions() {
+    let tmp = tempdir().unwrap();
+    let (runtime, _ws) = build_custom_runtime_for_test(
+        &tmp,
+        Arc::new(ScriptedLlm::new(vec![])),
+        CompactPolicy::default(),
+    );
+
+    // Dead ephemeral workers left behind after crash/restart (not in cancel_state).
+    runtime
+        .set_window_focus(
+            HUB_AGENT_ID,
+            "bg-gatekeeper-incident-dead1",
+            "zombie triage",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    runtime
+        .set_window_focus(
+            HUB_AGENT_ID,
+            "compact-dead2",
+            "zombie compact",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    // Persisted focus on a normal chat window (must be preserved even when idle).
+    runtime
+        .set_window_focus(
+            HUB_AGENT_ID,
+            "chat-alive",
+            "persistent user focus",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    // Live running background worker (must remain visible while running).
+    let (_tid, _rx) = runtime.register_cancel(HUB_AGENT_ID, "bg-gatekeeper-incident-live1");
+    runtime
+        .set_window_focus(
+            HUB_AGENT_ID,
+            "bg-gatekeeper-incident-live1",
+            "live triage",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+    let snap = runtime.board_snapshot(Some(HUB_AGENT_ID)).unwrap();
+    assert!(
+        snap.windows
+            .iter()
+            .any(|w| w.session_id == "bg-gatekeeper-incident-live1" && w.running),
+        "live background triage window should remain visible: {snap:?}"
+    );
+    assert!(
+        snap.windows
+            .iter()
+            .any(|w| w.session_id == "chat-alive" && !w.running && w.current_focus.is_some()),
+        "normal chat window focus must be preserved: {snap:?}"
+    );
+    assert!(
+        !snap
+            .windows
+            .iter()
+            .any(|w| w.session_id == "bg-gatekeeper-incident-dead1"
+                || w.session_id == "compact-dead2"),
+        "dead ephemeral bg-/compact- windows must be pruned: {snap:?}"
+    );
+    assert_eq!(snap.counts.busy_windows, 2);
+
+    // Verify dead rows were deleted from SQLite as well.
+    assert!(runtime
+        .board()
+        .get_attention(HUB_AGENT_ID, "bg-gatekeeper-incident-dead1")
+        .unwrap()
+        .is_idle());
+    assert!(runtime
+        .board()
+        .get_attention(HUB_AGENT_ID, "compact-dead2")
+        .unwrap()
+        .is_idle());
+}
+
+#[tokio::test]
+async fn recover_on_startup_clears_orphan_ephemeral_window_attentions() {
+    let tmp = tempdir().unwrap();
+    let (runtime, _ws) = build_custom_runtime_for_test(
+        &tmp,
+        Arc::new(ScriptedLlm::new(vec![])),
+        CompactPolicy::default(),
+    );
+
+    runtime
+        .set_window_focus(
+            HUB_AGENT_ID,
+            "bg-gatekeeper-incident-old",
+            "old triage",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    runtime
+        .set_window_focus(
+            HUB_AGENT_ID,
+            MAIN_SESSION_ID,
+            "main goal",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+    runtime.recover_on_startup().await.unwrap();
+
+    assert!(runtime
+        .board()
+        .get_attention(HUB_AGENT_ID, "bg-gatekeeper-incident-old")
+        .unwrap()
+        .is_idle());
+    assert!(runtime
+        .board()
+        .get_attention(HUB_AGENT_ID, MAIN_SESSION_ID)
+        .unwrap()
+        .current_focus
+        .is_some());
+}
+
+#[tokio::test]
+async fn close_session_clears_non_main_window_attention() {
+    let tmp = tempdir().unwrap();
+    let (runtime, _ws) = build_custom_runtime_for_test(
+        &tmp,
+        Arc::new(ScriptedLlm::new(vec![])),
+        CompactPolicy::default(),
+    );
+
+    let sess = runtime
+        .create_chat_session(HUB_AGENT_ID, Some("temp"))
+        .await
+        .unwrap();
+    let sid = sess.id.as_str();
+    runtime
+        .set_window_focus(HUB_AGENT_ID, sid, "working on temp", None, None, None, None)
+        .unwrap();
+    assert!(runtime
+        .board()
+        .get_attention(HUB_AGENT_ID, sid)
+        .unwrap()
+        .current_focus
+        .is_some());
+
+    let _ = runtime.close_session(HUB_AGENT_ID, sid).await;
+    assert!(runtime
+        .board()
+        .get_attention(HUB_AGENT_ID, sid)
+        .unwrap()
+        .is_idle());
+}
+
+#[tokio::test]
+async fn hub_mind_windows_bind_independent_api_models_without_leaking_to_acp() {
+    use crate::domain::{
+        MIND_OPS_SESSION_ID, MIND_STRATEGY_SESSION_ID, MIND_TACTICAL_SESSION_ID,
+    };
+
+    struct ModelRecordingLlm {
+        seen_models: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl LlmClient for ModelRecordingLlm {
+        async fn complete(
+            &self,
+            req: CompletionRequest,
+            _events: Option<EventSink>,
+            _cancel: Option<&mut watch::Receiver<bool>>,
+        ) -> Result<CompletionResponse, LlmError> {
+            self.seen_models.lock().unwrap().push(req.model.clone());
+            Ok(CompletionResponse {
+                id: "model-rec".into(),
+                model: req.model,
+                provider_id: "mock".into(),
+                content: "ok".into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    let tmp = tempdir().unwrap();
+    let seen_models = Arc::new(Mutex::new(Vec::new()));
+    let (runtime, _ws) = build_custom_runtime_for_test(
+        &tmp,
+        Arc::new(ModelRecordingLlm {
+            seen_models: seen_models.clone(),
+        }),
+        CompactPolicy::default(),
+    );
+
+    let mut hub_cfg = runtime.agents().get(HUB_AGENT_ID).unwrap();
+    hub_cfg.model = Some("default-api-model".into());
+    runtime.agents().save(&hub_cfg).unwrap();
+
+    // Bind distinct API models to mind-tactical & mind-strategy; leave mind-ops unset (inherits default-api-model).
+    let tac = runtime
+        .set_session_acp_config(
+            HUB_AGENT_ID,
+            MIND_TACTICAL_SESSION_ID,
+            SessionEngine::Api,
+            None,
+            Some(Some("tactical-fast-model".into())),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(tac.model.as_deref(), Some("tactical-fast-model"));
+    assert_eq!(tac.acp_model, None);
+
+    let strat = runtime
+        .set_session_acp_config(
+            HUB_AGENT_ID,
+            MIND_STRATEGY_SESSION_ID,
+            SessionEngine::Api,
+            None,
+            Some(Some("strategy-reasoning-model".into())),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(strat.model.as_deref(), Some("strategy-reasoning-model"));
+    assert_eq!(strat.acp_model, None);
+
+    runtime
+        .sessions()
+        .load_or_create_hub_mind(HUB_AGENT_ID, MIND_OPS_SESSION_ID)
+        .await
+        .unwrap();
+
+    for sid in [
+        MIND_TACTICAL_SESSION_ID,
+        MIND_STRATEGY_SESSION_ID,
+        MIND_OPS_SESSION_ID,
+    ] {
+        runtime
+            .run_turn(
+                TurnRequest {
+                    agent_id: HUB_AGENT_ID.into(),
+                    session_id: sid.into(),
+                    message: format!("hello {sid}"),
+                    images: Vec::new(),
+                    model_override: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    let recorded = seen_models.lock().unwrap().clone();
+    assert_eq!(
+        recorded,
+        vec![
+            "tactical-fast-model".to_owned(),
+            "strategy-reasoning-model".to_owned(),
+            "default-api-model".to_owned(),
+        ]
+    );
+
+    // SessionSummary exposes persisted window model overrides.
+    let list = runtime.sessions().list(HUB_AGENT_ID).unwrap();
+    assert_eq!(
+        list.iter()
+            .find(|s| s.id == MIND_TACTICAL_SESSION_ID)
+            .and_then(|s| s.model.as_deref()),
+        Some("tactical-fast-model")
+    );
+    assert_eq!(
+        list.iter()
+            .find(|s| s.id == MIND_OPS_SESSION_ID)
+            .and_then(|s| s.model.as_deref()),
+        None
+    );
+
+    // Switching mind-tactical to ACP without acp_model MUST NOT leak session.model into acp_model.
+    let acp_switched = runtime
+        .set_session_acp_config(
+            HUB_AGENT_ID,
+            MIND_TACTICAL_SESSION_ID,
+            SessionEngine::Acp {
+                agent_id: "claude".into(),
+            },
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(acp_switched.acp_model, None);
+    assert_eq!(acp_switched.model.as_deref(), Some("tactical-fast-model"));
+}
+
+#[tokio::test]
+async fn hub_background_delegation_defaults_callback_to_mind_tactical_keeping_main_clean() {
+    use crate::domain::{MIND_OPS_SESSION_ID, MIND_TACTICAL_SESSION_ID};
+
+    struct CallbackRoutingLlm {
+        callback_sessions: Arc<Mutex<Vec<String>>>,
+        callback_done: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl LlmClient for CallbackRoutingLlm {
+        async fn complete(
+            &self,
+            req: CompletionRequest,
+            _events: Option<EventSink>,
+            _cancel: Option<&mut watch::Receiver<bool>>,
+        ) -> Result<CompletionResponse, LlmError> {
+            let aid = req.agent_id.clone().unwrap_or_default();
+            let sid = req.window_id.clone().unwrap_or_default();
+            if aid == "spec-1" {
+                return Ok(CompletionResponse {
+                    id: "spec-1-done".into(),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    content: "spec-1 deliverable ok".into(),
+                    ..Default::default()
+                });
+            }
+            let last = req.messages.last().unwrap();
+            if last.role == MessageRole::Tool {
+                return Ok(CompletionResponse {
+                    id: "hub-delegated".into(),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    content: "已后台派发".into(),
+                    ..Default::default()
+                });
+            }
+            if last.content.contains("[Delegation Completed]") {
+                self.callback_sessions.lock().unwrap().push(sid);
+                self.callback_done.notify_one();
+                return Ok(CompletionResponse {
+                    id: "hub-cb-ack".into(),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    content: "已接收后台交付".into(),
+                    ..Default::default()
+                });
+            }
+            if last.content.contains("委派任务") {
+                return Ok(CompletionResponse {
+                    id: "hub-call".into(),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    tool_calls: vec![ToolCall {
+                        id: "call-del".into(),
+                        name: "hub_orchestrate".into(),
+                        arguments: json!({
+                            "action": "delegate",
+                            "target_agent_id": "spec-1",
+                            "task": "run background task",
+                            "session_mode": "isolated",
+                            "background": true
+                        }),
+                    }],
+                    ..Default::default()
+                });
+            }
+            Ok(CompletionResponse {
+                id: "default".into(),
+                model: req.model,
+                provider_id: "mock".into(),
+                content: "ok".into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    let tmp = tempdir().unwrap();
+    let callback_sessions = Arc::new(Mutex::new(Vec::new()));
+    let callback_done = Arc::new(Notify::new());
+    let (runtime, _ws) = build_custom_runtime_for_test(
+        &tmp,
+        Arc::new(CallbackRoutingLlm {
+            callback_sessions: callback_sessions.clone(),
+            callback_done: callback_done.clone(),
+        }),
+        CompactPolicy::default(),
+    );
+    let mut spec_cfg = crate::domain::AgentConfig::default_hub();
+    spec_cfg.id = "spec-1".into();
+    spec_cfg.name = "spec-1".into();
+    spec_cfg.is_hub = false;
+    runtime.agents().create(spec_cfg).unwrap();
+
+    // 1. Delegated from `main` without explicit `callback_session` -> callback goes to `mind-tactical`.
+    runtime
+        .run_turn(
+            TurnRequest {
+                agent_id: HUB_AGENT_ID.into(),
+                session_id: MAIN_SESSION_ID.into(),
+                message: "委派任务 from main".into(),
+                images: vec![],
+                model_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), callback_done.notified())
+        .await
+        .expect("callback from main delegation must complete");
+
+    // 2. Delegated from `mind-ops` -> callback returns to `mind-ops`.
+    runtime
+        .sessions()
+        .load_or_create_hub_mind(HUB_AGENT_ID, MIND_OPS_SESSION_ID)
+        .await
+        .unwrap();
+    runtime
+        .run_turn(
+            TurnRequest {
+                agent_id: HUB_AGENT_ID.into(),
+                session_id: MIND_OPS_SESSION_ID.into(),
+                message: "委派任务 from mind-ops".into(),
+                images: vec![],
+                model_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), callback_done.notified())
+        .await
+        .expect("callback from mind-ops delegation must complete");
+
+    let recorded = callback_sessions.lock().unwrap().clone();
+    assert_eq!(
+        recorded,
+        vec![
+            MIND_TACTICAL_SESSION_ID.to_owned(),
+            MIND_OPS_SESSION_ID.to_owned(),
+        ]
+    );
+
+    let main_sess = runtime
+        .sessions()
+        .get(HUB_AGENT_ID, MAIN_SESSION_ID)
+        .await
+        .unwrap();
+    assert!(
+        !main_sess
+            .entries
+            .iter()
+            .any(|e| e.content.contains("[Delegation Completed]")),
+        "main human session must remain free of background delegation callbacks"
+    );
+
+    let tactical_sess = runtime
+        .sessions()
+        .get(HUB_AGENT_ID, MIND_TACTICAL_SESSION_ID)
+        .await
+        .unwrap();
+    assert!(
+        tactical_sess
+            .entries
+            .iter()
+            .any(|e| e.content.contains("[Delegation Completed]")),
+        "mind-tactical must receive callbacks triggered from main"
+    );
+}

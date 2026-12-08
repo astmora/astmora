@@ -55,7 +55,9 @@ impl Runtime {
         // Enforce per-credential `require_approval` flags across `credential`, `bash`, `pty`, and `browser_control`.
         if let GuardVerdict::Allow { ref sandbox } = verdict {
             if policy.mode != PermissionMode::DangerFullAccess {
-                let ref_ids = crate::runtime::credential_ops::extract_referenced_credential_ids(tool_name, args);
+                let ref_ids = crate::runtime::credential_ops::extract_referenced_credential_ids(
+                    tool_name, args,
+                );
                 for cred_id in ref_ids {
                     if let Ok(Some(view)) = self.credentials.get_view(&cred_id) {
                         if view.require_approval {
@@ -416,7 +418,9 @@ impl Runtime {
                                 reason: Some(err_msg.clone()),
                             },
                         );
-                        Err(format!("security approval failed for `{tool_name}`: {err_msg}"))
+                        Err(format!(
+                            "security approval failed for `{tool_name}`: {err_msg}"
+                        ))
                     }
                 }
             }
@@ -832,8 +836,9 @@ impl Runtime {
                         let now_done = Utc::now().to_rfc3339();
                         ticket.status = "rejected".to_owned();
                         ticket.final_decision = Some("deny".to_owned());
-                        ticket.decision_reason =
-                            Some("downgrade requested but no downgrade arguments defined".to_owned());
+                        ticket.decision_reason = Some(
+                            "downgrade requested but no downgrade arguments defined".to_owned(),
+                        );
                         ticket.stages_history = Value::Array(stages_history);
                         ticket.updated_at = now_done.clone();
                         ticket.resolved_at = Some(now_done);
@@ -1019,7 +1024,9 @@ impl Runtime {
             }
         }
 
-        Err(format!("review flow exhausted without decision for `{tool_name}`"))
+        Err(format!(
+            "review flow exhausted without decision for `{tool_name}`"
+        ))
     }
 }
 

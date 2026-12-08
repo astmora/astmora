@@ -187,15 +187,24 @@ pub fn classify_turn_intent(user_text: &str) -> TurnIntent {
 ///
 /// Hard invariant: `TurnIntent::InvestigateOrQuery` NEVER receives an "apply_patch / edit files"
 /// nudge, preventing false-positive scolding on pure DB/log troubleshooting sessions.
+///
+/// `agent_category` is the agent's effective domain category (e.g. `engineering`, `product`).
+/// Non-coding walkthrough roles (product/office/media/creative/life/meta/general) are exempt
+/// from the edit nudge entirely: their job is inspecting UIs and answering questions, so
+/// "zero file edits" is normal and the nudge is a false positive.
 pub fn evaluate_focus_nudge(
     intent: TurnIntent,
     round: usize,
     has_edit_or_delegation: bool,
+    agent_category: &str,
 ) -> Option<&'static str> {
     if has_edit_or_delegation {
         return None;
     }
     if intent == TurnIntent::InvestigateOrQuery {
+        return None;
+    }
+    if is_non_coding_walkthrough_category(agent_category) {
         return None;
     }
     // Only nudge explicit ImplementOrFix turns at rounds 8 & 13 (0-indexed 7 & 12),
@@ -209,6 +218,18 @@ pub fn evaluate_focus_nudge(
         ),
         _ => None,
     }
+}
+
+/// Non-coding agent categories that never receive "apply your edit" focus nudges.
+/// `engineering` / `operations` / `data` remain nudge-eligible: engineering work is expected to
+/// produce file edits, while ops/data agents may run scripts or data pipelines that mutate
+/// workspaces and can still legitimately stall on inspection.
+pub fn is_non_coding_walkthrough_category(category: &str) -> bool {
+    let cat = category.trim().to_ascii_lowercase();
+    matches!(
+        cat.as_str(),
+        "product" | "office" | "media" | "creative" | "life" | "meta" | "general"
+    )
 }
 
 /// Heuristic detector for exploratory / cold-start discovery shell commands
@@ -325,8 +346,7 @@ impl TurnFrictionTracker {
             }
             if batch_len == 1 && duration_ms >= 2_000 && is_readonly_bash_command(cmd) {
                 self.consecutive_slow_ro_bash += 1;
-                self.total_slow_ro_bash_ms =
-                    self.total_slow_ro_bash_ms.saturating_add(duration_ms);
+                self.total_slow_ro_bash_ms = self.total_slow_ro_bash_ms.saturating_add(duration_ms);
                 if self.consecutive_slow_ro_bash > self.max_consecutive_slow_ro_bash {
                     self.max_consecutive_slow_ro_bash = self.consecutive_slow_ro_bash;
                 }
@@ -442,11 +462,11 @@ mod tests {
             let intent = classify_turn_intent(prompt);
             assert_eq!(intent, TurnIntent::InvestigateOrQuery, "prompt: {prompt}");
             assert!(
-                evaluate_focus_nudge(intent, 7, false).is_none(),
+                evaluate_focus_nudge(intent, 7, false, "engineering").is_none(),
                 "must never nudge edit on round 8 for investigation: {prompt}"
             );
             assert!(
-                evaluate_focus_nudge(intent, 12, false).is_none(),
+                evaluate_focus_nudge(intent, 12, false, "engineering").is_none(),
                 "must never nudge edit on round 13 for investigation: {prompt}"
             );
         }
@@ -462,8 +482,67 @@ mod tests {
         for prompt in cases {
             let intent = classify_turn_intent(prompt);
             assert_eq!(intent, TurnIntent::ImplementOrFix, "prompt: {prompt}");
-            assert!(evaluate_focus_nudge(intent, 7, false).is_some());
-            assert!(evaluate_focus_nudge(intent, 7, true).is_none());
+            assert!(evaluate_focus_nudge(intent, 7, false, "engineering").is_some());
+            assert!(evaluate_focus_nudge(intent, 7, true, "engineering").is_none());
+        }
+    }
+
+    #[test]
+    fn product_role_is_exempt_from_edit_nudge_at_all_stall_rounds() {
+        // Regression for #80: product-experience-officer (category "product") doing 8+ rounds
+        // of browser walkthrough screenshots must NEVER be scolded for "zero file edits".
+        let intent = classify_turn_intent("对项目工作台做真实浏览器走查并复测体验问题");
+        for round in [0usize, 7, 12, 15, 20] {
+            assert!(
+                evaluate_focus_nudge(intent, round, false, "product").is_none(),
+                "product role must not receive edit nudge at round {round}"
+            );
+        }
+        // Even an explicit implement-intent prompt delivered to a product agent is exempt:
+        // product agents do not edit source code, the delegate to engineers instead.
+        let implement_intent = classify_turn_intent("修复这个 bug 并补单测");
+        assert_eq!(implement_intent, TurnIntent::ImplementOrFix);
+        for round in [7usize, 12] {
+            assert!(
+                evaluate_focus_nudge(implement_intent, round, false, "product").is_none(),
+                "product role must not receive edit nudge even on implement intent at round {round}"
+            );
+        }
+    }
+
+    #[test]
+    fn engineering_role_still_nudges_at_rounds_8_and_13() {
+        let intent = TurnIntent::ImplementOrFix;
+        assert!(evaluate_focus_nudge(intent, 7, false, "engineering").is_some());
+        assert!(evaluate_focus_nudge(intent, 12, false, "engineering").is_some());
+        // Non-lean / non-trigger rounds stay silent.
+        assert!(evaluate_focus_nudge(intent, 8, false, "engineering").is_none());
+        assert!(evaluate_focus_nudge(intent, 11, false, "engineering").is_none());
+    }
+
+    #[test]
+    fn non_coding_walkthrough_categories_matcher_is_explicit() {
+        for cat in [
+            "product",
+            "Product",
+            " PRODUCT ",
+            "office",
+            "media",
+            "creative",
+            "life",
+            "meta",
+            "general",
+        ] {
+            assert!(
+                is_non_coding_walkthrough_category(cat),
+                "category {cat:?} should be a non-coding walkthrough category"
+            );
+        }
+        for cat in ["engineering", "operations", "data", ""] {
+            assert!(
+                !is_non_coding_walkthrough_category(cat),
+                "category {cat:?} should remain nudge-eligible"
+            );
         }
     }
 

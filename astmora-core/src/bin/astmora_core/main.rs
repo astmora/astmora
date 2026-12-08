@@ -1,6 +1,5 @@
 mod attach;
 mod bridge;
-mod pack_cli;
 #[cfg(feature = "tui")]
 mod tui;
 
@@ -41,9 +40,7 @@ fn usage() {
                                                                   Resume session history and attach to a running astmora daemon\n\
            astmora-core status                                    Print runtime status JSON\n\
            astmora-core agents                                    List configured agents\n\
-           astmora-core packs                                     List discovered capability packs\n\
-           astmora-core tap <list|add|remove|update> ...          Manage Git capability pack taps\n\
-           astmora-core pack <search|inspect|install|upgrade|audit|mount|doctor|eval|rollback|promote|publish|export|resolve> ...\n\
+           astmora-core plugins                                   List discovered plugins\n\
            astmora-core kernel-bench                              Run sealed 12-scenario offline kernel benchmark
            astmora-core harness-eval [--tier 1|2] [--suite smoke|full] [--model <m>] [--cases <csv>] [--surface lean|full] [--golden-dir <dir>] [--replays-dir <dir>] [--out <json>]
                                                                   Run dual-tier harness benchmark suite (Tier 1 offline / Tier 2 real-model)\n\
@@ -54,7 +51,7 @@ fn usage() {
            astmora-core web <status|search|fetch> ...             Pure-Rust web/GitHub search & clean Markdown fetch\n\
            astmora-core trace <list|show|export-replay|diagnose> ...
                                                                   Inspect span trace timeline, diagnose pain points, & export replay\n\
-           astmora-core blueprints [list|search|install|sync] ... Manage specialist agent blueprints & sync agents\n\
+           astmora-core blueprints [list|inspect|spawn] ...       List, inspect, and spawn specialist agent blueprints\n\
            astmora-core cred <list|inspect|set|delete|test|audit> Manage encrypted external credentials\n\
            astmora-core rpc                                       Headless JSONL RPC over stdin/stdout\n\n\
          PERMISSION MODES (--permission-mode / ASTMORA_PERMISSION_MODE):\n\
@@ -180,8 +177,7 @@ async fn boot_runtime(enable_scheduler: bool) -> CoreBootstrap {
         MemoryStore::from_shared(paths.clone(), shared_db.clone()).expect("init memory schema");
     let tasks =
         HubTaskStore::from_shared(paths.clone(), shared_db.clone()).expect("init hub_tasks schema");
-    let schedules =
-        ScheduleStore::from_shared(shared_db.clone()).expect("init schedules schema");
+    let schedules = ScheduleStore::from_shared(shared_db.clone()).expect("init schedules schema");
     let collab = CollabStore::from_shared(shared_db.clone()).expect("init collab schema");
     let credentials = CredentialStore::from_shared(paths.data_dir(), shared_db)
         .expect("init credentials vault schema");
@@ -247,20 +243,18 @@ async fn main() {
         "-h" | "--help" | "help" => {
             usage();
         }
-        "kernel-bench" => {
-            match astmora_core::runtime::run_sealed_kernel_bench().await {
-                Ok(report) => {
-                    println!("{}", serde_json::to_string_pretty(&report).unwrap());
-                    if !report.all_passed {
-                        std::process::exit(1);
-                    }
-                }
-                Err(err) => {
-                    eprintln!("kernel-bench error: {err}");
+        "kernel-bench" => match astmora_core::runtime::run_sealed_kernel_bench().await {
+            Ok(report) => {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                if !report.all_passed {
                     std::process::exit(1);
                 }
             }
-        }
+            Err(err) => {
+                eprintln!("kernel-bench error: {err}");
+                std::process::exit(1);
+            }
+        },
         "harness-eval" => {
             let code = handle_harness_eval_command(&args).await;
             if code != 0 {
@@ -361,8 +355,9 @@ async fn main() {
                 eprintln!("error: database not found at {}", db_path.display());
                 std::process::exit(1);
             }
-            match astmora_core::domain::ArchiveStore::diagnose_kernel_health_readonly(&db_path, window)
-            {
+            match astmora_core::domain::ArchiveStore::diagnose_kernel_health_readonly(
+                &db_path, window,
+            ) {
                 Ok(diag) => {
                     println!("{}", serde_json::to_string_pretty(&diag).unwrap());
                 }
@@ -455,7 +450,7 @@ async fn main() {
         "status" => {
             let boot = boot_runtime(false).await;
             let agents = boot.runtime.agents().list().unwrap_or_default();
-            let packs = boot.runtime.capabilities().list_packs().unwrap_or_default();
+            let plugins = boot.runtime.capabilities().list_plugins().unwrap_or_default();
             let blueprints = boot
                 .runtime
                 .capabilities()
@@ -480,10 +475,10 @@ async fn main() {
                     .collect::<Vec<_>>(),
                 "default_model": catalog.default_model,
                 "agent_count": agents.len(),
-                "pack_count": packs.len(),
+                "plugin_count": plugins.len(),
                 "blueprint_count": blueprints.len(),
                 "agents": agents.iter().map(|a| &a.id).collect::<Vec<_>>(),
-                "packs": packs.iter().map(|p| &p.id).collect::<Vec<_>>(),
+                "plugins": plugins.iter().map(|p| &p.id).collect::<Vec<_>>(),
                 "blueprints": blueprints.iter().map(|b| &b.id).collect::<Vec<_>>(),
             });
             println!("{}", serde_json::to_string_pretty(&payload).unwrap());
@@ -495,41 +490,29 @@ async fn main() {
             for a in agents {
                 let role = if a.is_hub { "hub" } else { "agent" };
                 println!(
-                    "{:<24} {:<6} packs={:?}  {}",
-                    a.id, role, a.capability_packs, a.description
+                    "{:<24} {:<6} plugins={:?}  {}",
+                    a.id, role, a.plugins, a.description
                 );
             }
             boot.shutdown().await;
         }
-        "packs" => {
+        "plugins" => {
             let boot = boot_runtime(false).await;
-            let packs = boot.runtime.capabilities().list_packs().unwrap_or_default();
-            for p in packs {
+            let plugins = boot.runtime.capabilities().list_plugins().unwrap_or_default();
+            for p in plugins {
                 println!(
                     "{:<20} v{:<7} skills={:<2} {}",
                     p.id,
-                    if p.version.is_empty() { "0.1.0" } else { &p.version },
+                    if p.version.is_empty() {
+                        "1.0.0"
+                    } else {
+                        &p.version
+                    },
                     p.skill_count,
                     p.description
                 );
             }
             boot.shutdown().await;
-        }
-        "tap" => {
-            let boot = boot_runtime(false).await;
-            let code = pack_cli::handle_tap_command(&args, &boot).await;
-            boot.shutdown().await;
-            if code != 0 {
-                std::process::exit(code);
-            }
-        }
-        "pack" => {
-            let boot = boot_runtime(false).await;
-            let code = pack_cli::handle_pack_command(&args, &boot).await;
-            boot.shutdown().await;
-            if code != 0 {
-                std::process::exit(code);
-            }
         }
         "cred" | "credentials" => {
             let boot = boot_runtime(false).await;
@@ -555,9 +538,9 @@ async fn main() {
                 "status" => {
                     println!(
                         "{}",
-                        serde_json::to_string_pretty(&astmora_core::runtime::inspect_web_providers(
-                            ctx.db_path.as_deref()
-                        ))
+                        serde_json::to_string_pretty(
+                            &astmora_core::runtime::inspect_web_providers(ctx.db_path.as_deref())
+                        )
                         .unwrap()
                     );
                     0
@@ -686,7 +669,59 @@ async fn main() {
         }
         "blueprints" | "blueprint" => {
             let boot = boot_runtime(false).await;
-            let code = pack_cli::handle_blueprint_command(&args, &boot).await;
+            let sub = args.get(1).map(String::as_str).unwrap_or("list");
+            let mut code = 0;
+            match sub {
+                "list" => {
+                    for bp in boot.runtime.capabilities().list_blueprints().unwrap_or_default() {
+                        println!(
+                            "{:<24} v{:<7} plugins={:?}  {}",
+                            bp.id, bp.version, bp.plugins, bp.description
+                        );
+                    }
+                }
+                "inspect" => {
+                    let Some(id) = args.get(2).map(String::as_str) else {
+                        eprintln!("usage: astmora-core blueprints inspect <blueprint_id>");
+                        boot.shutdown().await;
+                        std::process::exit(2);
+                    };
+                    match boot.runtime.capabilities().load_blueprint(id) {
+                        Ok(Some(bp)) => println!("{}", serde_json::to_string_pretty(&bp).unwrap()),
+                        Ok(None) => {
+                            eprintln!("blueprint not found: {id}");
+                            code = 1;
+                        }
+                        Err(e) => {
+                            eprintln!("error loading blueprint `{id}`: {e}");
+                            code = 1;
+                        }
+                    }
+                }
+                "spawn" => {
+                    let Some(id) = args.get(2).map(String::as_str) else {
+                        eprintln!("usage: astmora-core blueprints spawn <blueprint_id> [agent_id]");
+                        boot.shutdown().await;
+                        std::process::exit(2);
+                    };
+                    let custom_id = args.get(3).map(String::as_str);
+                    match boot
+                        .runtime
+                        .spawn_agent_from_blueprint(id, custom_id, None)
+                        .await
+                    {
+                        Ok(agent) => println!("{}", serde_json::to_string_pretty(&agent).unwrap()),
+                        Err(e) => {
+                            eprintln!("error spawning agent from `{id}`: {e}");
+                            code = 1;
+                        }
+                    }
+                }
+                other => {
+                    eprintln!("unknown blueprints subcommand `{other}` (expected list|inspect|spawn)");
+                    code = 2;
+                }
+            }
             boot.shutdown().await;
             if code != 0 {
                 std::process::exit(code);
@@ -828,9 +863,7 @@ async fn main() {
                                             if ok { "done" } else { "err" }
                                         );
                                     }
-                                    RuntimeEvent::SessionFinished {
-                                        session_id, ok, ..
-                                    } => {
+                                    RuntimeEvent::SessionFinished { session_id, ok, .. } => {
                                         eprintln!(
                                             "[bg:{}:fork:{}] {session_id}",
                                             ev.agent_id,
@@ -868,10 +901,7 @@ async fn main() {
                             eprintln!("[tool:start] {name}");
                         }
                         RuntimeEvent::ToolResult { name, ok, .. } => {
-                            eprintln!(
-                                "[tool:{}] {name}",
-                                if ok { "ok" } else { "err" }
-                            );
+                            eprintln!("[tool:{}] {name}", if ok { "ok" } else { "err" });
                         }
                         RuntimeEvent::SecurityBlocked {
                             tool_name,
@@ -945,10 +975,7 @@ async fn main() {
                     continue;
                 }
                 let Ok(req) = serde_json::from_str::<Value>(trimmed) else {
-                    println!(
-                        "{}",
-                        json!({"type": "error", "error": "invalid json line"})
-                    );
+                    println!("{}", json!({"type": "error", "error": "invalid json line"}));
                     continue;
                 };
                 let req_id = req.get("id").cloned().unwrap_or(Value::Null);
@@ -981,10 +1008,7 @@ async fn main() {
                         })
                     }
                     "security.set_mode" => {
-                        let raw_mode = params
-                            .get("mode")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
+                        let raw_mode = params.get("mode").and_then(Value::as_str).unwrap_or("");
                         match raw_mode.parse::<PermissionMode>() {
                             Ok(mode) => {
                                 let mut policy = boot.runtime.security_policy();
@@ -1019,7 +1043,9 @@ async fn main() {
                         {
                             "allow_once" => ApprovalDecision::AllowOnce,
                             "allow_session" => ApprovalDecision::AllowSession,
-                            "allow_project" | "project" | "always" => ApprovalDecision::AllowProject,
+                            "allow_project" | "project" | "always" => {
+                                ApprovalDecision::AllowProject
+                            }
                             "downgrade" => ApprovalDecision::Downgrade {
                                 reason: params
                                     .get("reason")
@@ -1050,8 +1076,8 @@ async fn main() {
                         Ok(agents) => json!({ "id": req_id, "ok": true, "result": agents }),
                         Err(e) => json!({ "id": req_id, "ok": false, "error": e.to_string() }),
                     },
-                    "capabilities.list" => match boot.runtime.capabilities().list_packs() {
-                        Ok(packs) => json!({ "id": req_id, "ok": true, "result": packs }),
+                    "capabilities.list" => match boot.runtime.capabilities().list_plugins() {
+                        Ok(plugins) => json!({ "id": req_id, "ok": true, "result": plugins }),
                         Err(e) => json!({ "id": req_id, "ok": false, "error": e.to_string() }),
                     },
                     "blueprints.list" => match boot.runtime.capabilities().list_blueprints() {
@@ -1170,10 +1196,7 @@ async fn main() {
                             .get("session_id")
                             .and_then(Value::as_str)
                             .unwrap_or(MAIN_SESSION_ID);
-                        let message = params
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
+                        let message = params.get("message").and_then(Value::as_str).unwrap_or("");
                         let pending_count =
                             boot.runtime
                                 .steer(agent_id, session_id, message, Vec::new());
@@ -1258,9 +1281,9 @@ async fn main() {
                                                 })
                                             );
                                         }
-                                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                                            continue
-                                        }
+                                        Err(tokio::sync::broadcast::error::RecvError::Lagged(
+                                            _,
+                                        )) => continue,
                                         Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                                             break
                                         }
@@ -1568,7 +1591,16 @@ async fn handle_cred_command(args: &[String], boot: &CoreBootstrap) -> i32 {
             };
             match store.delete(id) {
                 Ok(true) => {
-                    let _ = store.record_usage(id, "cli", "", "delete", id, true, "deleted via CLI", false);
+                    let _ = store.record_usage(
+                        id,
+                        "cli",
+                        "",
+                        "delete",
+                        id,
+                        true,
+                        "deleted via CLI",
+                        false,
+                    );
                     println!("{}", json!({ "ok": true, "deleted": id }));
                     0
                 }
@@ -1588,7 +1620,11 @@ async fn handle_cred_command(args: &[String], boot: &CoreBootstrap) -> i32 {
                 return 2;
             };
             let path_or_url = args.get(3).map(String::as_str);
-            match boot.runtime.test_credential_http(id, None, path_or_url, 15).await {
+            match boot
+                .runtime
+                .test_credential_http(id, None, path_or_url, 15)
+                .await
+            {
                 Ok(val) => {
                     println!("{}", serde_json::to_string_pretty(&val).unwrap());
                     if val.get("ok").and_then(Value::as_bool) == Some(true) {
@@ -1617,7 +1653,9 @@ async fn handle_cred_command(args: &[String], boot: &CoreBootstrap) -> i32 {
             }
         }
         other => {
-            eprintln!("unknown cred subcommand: {other} (expected list|inspect|set|delete|test|audit)");
+            eprintln!(
+                "unknown cred subcommand: {other} (expected list|inspect|set|delete|test|audit)"
+            );
             2
         }
     }
@@ -1696,10 +1734,10 @@ fn handle_trace_command(args: &[String], boot: &CoreBootstrap) -> i32 {
                     }
                 }
             } else {
-                let summary = boot
-                    .runtime
-                    .archive()
-                    .summarize_session_trace(&agent_id, &session_id, limit);
+                let summary =
+                    boot.runtime
+                        .archive()
+                        .summarize_session_trace(&agent_id, &session_id, limit);
                 let spans = boot
                     .runtime
                     .archive()
@@ -1746,7 +1784,10 @@ fn handle_trace_command(args: &[String], boot: &CoreBootstrap) -> i32 {
                             eprintln!("error writing {}: {e}", path.display());
                             return 1;
                         }
-                        println!("{}", json!({ "ok": true, "path": path, "spans": bundle.spans.len() }));
+                        println!(
+                            "{}",
+                            json!({ "ok": true, "path": path, "spans": bundle.spans.len() })
+                        );
                     } else {
                         println!("{body}");
                     }
@@ -1760,7 +1801,11 @@ fn handle_trace_command(args: &[String], boot: &CoreBootstrap) -> i32 {
         }
         "diagnose" => {
             let sess_limit = if limit == 200 { 20 } else { limit.min(50) };
-            match boot.runtime.archive().diagnose_trace_pain_points(days, sess_limit) {
+            match boot
+                .runtime
+                .archive()
+                .diagnose_trace_pain_points(days, sess_limit)
+            {
                 Ok(report) => {
                     println!("{}", serde_json::to_string_pretty(&report).unwrap());
                     0
@@ -1772,14 +1817,18 @@ fn handle_trace_command(args: &[String], boot: &CoreBootstrap) -> i32 {
             }
         }
         other => {
-            eprintln!("unknown trace subcommand `{other}` (expected list|show|export-replay|diagnose)");
+            eprintln!(
+                "unknown trace subcommand `{other}` (expected list|show|export-replay|diagnose)"
+            );
             2
         }
     }
 }
 
 async fn handle_harness_eval_command(args: &[String]) -> i32 {
-    use astmora_core::runtime::{run_harness_eval, EvalSuiteScope, HarnessEvalOptions, ToolSurfaceMode};
+    use astmora_core::runtime::{
+        run_harness_eval, EvalSuiteScope, HarnessEvalOptions, ToolSurfaceMode,
+    };
 
     let mut opts = HarnessEvalOptions::default();
     let mut out_path: Option<PathBuf> = None;

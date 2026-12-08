@@ -36,7 +36,9 @@ where
 
 /// Validate an optional blueprint/agent permission ceiling (`read_only` | `workspace_write`).
 /// Blueprints are NEVER allowed to declare `danger_full_access` to prevent privilege escalation.
-pub fn normalize_blueprint_permission_mode(raw: Option<&str>) -> Result<Option<String>, DomainError> {
+pub fn normalize_blueprint_permission_mode(
+    raw: Option<&str>,
+) -> Result<Option<String>, DomainError> {
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
@@ -57,7 +59,7 @@ pub fn normalize_blueprint_permission_mode(raw: Option<&str>) -> Result<Option<S
 }
 
 /// Reusable specialist agent recipe stored in `capabilities/blueprints/<id>.yaml`.
-/// Keeps role assembly razor-thin: capability pack mounts, wakeup cadence, real executable
+/// Keeps role assembly razor-thin: plugin & skill mounts, wakeup cadence, real executable
 /// defaults (`default_engine`, `permission_mode`, `version`), and concise role positioning.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AgentBlueprint {
@@ -75,9 +77,9 @@ pub struct AgentBlueprint {
     /// Optional legacy workflow slug (omitted when blank).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub workflow: String,
-    /// Mounted capability packs (supports subset syntax `pack[skill]` and optional version hint `pack@^1.0`).
-    #[serde(default)]
-    pub capability_packs: Vec<String>,
+    /// Mounted capability plugins (`capabilities/plugins/<id>` or built-in plugin slugs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_skills: Vec<String>,
     #[serde(default)]
@@ -115,7 +117,9 @@ pub struct BlueprintSummary {
     pub persona: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub workflow: String,
-    pub capability_packs: Vec<String>,
+    pub plugins: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extra_skills: Vec<String>,
     pub trigger: TriggerMode,
     pub default_engine: SessionEngine,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -136,7 +140,7 @@ impl AgentBlueprint {
         if !self.category.trim().is_empty() {
             return self.category.trim().to_ascii_lowercase();
         }
-        infer_agent_category(false, &self.id, &self.capability_packs)
+        infer_agent_category(false, &self.id, &self.plugins)
     }
 
     pub fn summary(&self) -> BlueprintSummary {
@@ -148,7 +152,8 @@ impl AgentBlueprint {
             description: self.description.clone(),
             persona: self.persona.clone(),
             workflow: self.workflow.clone(),
-            capability_packs: self.capability_packs.clone(),
+            plugins: self.plugins.clone(),
+            extra_skills: self.extra_skills.clone(),
             trigger: self.trigger,
             default_engine: self.default_engine.clone(),
             permission_mode: self.permission_mode.clone(),

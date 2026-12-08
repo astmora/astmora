@@ -368,7 +368,7 @@ enum SidebarGitHit {
 
 struct TelemetrySnapshot {
     budget: Option<ContextBudget>,
-    packs: Vec<String>,
+    plugins: Vec<String>,
     forks: Vec<ForkRunRecord>,
     hub_tasks: Vec<HubTask>,
     window_attention: Option<WindowAttention>,
@@ -515,7 +515,7 @@ impl Screen {
             acp_probe_tx: None,
             telemetry: TelemetrySnapshot {
                 budget: None,
-                packs: Vec::new(),
+                plugins: Vec::new(),
                 forks: Vec::new(),
                 hub_tasks: Vec::new(),
                 window_attention: None,
@@ -672,10 +672,8 @@ impl Screen {
         if !self.sub_dock_dismissed {
             self.show_sub_dock = true;
         }
-        self.sub_windows.insert(
-            0,
-            SubWindow::new(agent_id, session_id, badge, title),
-        );
+        self.sub_windows
+            .insert(0, SubWindow::new(agent_id, session_id, badge, title));
         self.sub_dock_offset = 0;
         if self.sub_windows.len() > SUB_WIN_MAX_WINDOWS {
             // Prefer evicting oldest completed window first.
@@ -751,7 +749,11 @@ impl Screen {
                 session_id,
                 ..
             } => {
-                let target_agent = if ev_agent.is_empty() { agent_id } else { ev_agent.as_str() };
+                let target_agent = if ev_agent.is_empty() {
+                    agent_id
+                } else {
+                    ev_agent.as_str()
+                };
                 if target_agent == self.agent_id && session_id == &self.session_id {
                     return;
                 }
@@ -820,7 +822,8 @@ impl Screen {
                 } else {
                     SubLogKind::ToolErr
                 };
-                let short_out = summarize_sub_tool_output(output, *ok, tool_path.as_deref(), &ws_root);
+                let short_out =
+                    summarize_sub_tool_output(output, *ok, tool_path.as_deref(), &ws_root);
                 if let Some(existing) = win
                     .logs
                     .iter_mut()
@@ -855,11 +858,9 @@ impl Screen {
                 ..
             } => {
                 // Informational note if a compact worker session is already tracked.
-                if let Some(win) = self
-                    .sub_windows
-                    .iter_mut()
-                    .find(|w| w.session_id.starts_with("compact-") && w.status == SubWindowStatus::Running)
-                {
+                if let Some(win) = self.sub_windows.iter_mut().find(|w| {
+                    w.session_id.starts_with("compact-") && w.status == SubWindowStatus::Running
+                }) {
                     if win.title.is_empty() {
                         win.title = format!("整理 {target_agent_id}/{target_session_id}");
                     }
@@ -904,7 +905,11 @@ impl Screen {
                 content,
                 ..
             } => {
-                let target_agent = if ev_agent.is_empty() { agent_id } else { ev_agent.as_str() };
+                let target_agent = if ev_agent.is_empty() {
+                    agent_id
+                } else {
+                    ev_agent.as_str()
+                };
                 if target_agent == self.agent_id && session_id == &self.session_id {
                     return;
                 }
@@ -914,10 +919,9 @@ impl Screen {
                         win.finished_at = Some(Utc::now());
                     }
                     let summary = strip_workspace_prefix(content, &ws_root);
-                    let already_has_content = win
-                        .logs
-                        .last()
-                        .is_some_and(|l| matches!(l.kind, SubLogKind::Content | SubLogKind::ResultOk));
+                    let already_has_content = win.logs.last().is_some_and(|l| {
+                        matches!(l.kind, SubLogKind::Content | SubLogKind::ResultOk)
+                    });
                     if !summary.is_empty() && !already_has_content {
                         win.push_log(SubLogEntry {
                             key: None,
@@ -1081,15 +1085,19 @@ impl Screen {
         }
         let mut think_idx = 0u64;
         for row in rows {
-            let at = Some(row.created_at.with_timezone(&Local).format("%H:%M").to_string());
+            let at = Some(
+                row.created_at
+                    .with_timezone(&Local)
+                    .format("%H:%M")
+                    .to_string(),
+            );
             match row.role.as_str() {
                 "user" => {
                     self.turn += 1;
                     self.notes.push(Note::user(row.content.clone(), at));
                 }
                 "assistant" => {
-                    if let Some(thinking) =
-                        row.thinking.as_deref().filter(|t| !t.trim().is_empty())
+                    if let Some(thinking) = row.thinking.as_deref().filter(|t| !t.trim().is_empty())
                     {
                         think_idx += 1;
                         self.notes.push(Note::thinking(
@@ -1133,7 +1141,11 @@ impl Screen {
                         summary,
                         args_pretty,
                         diff,
-                        if ok { StepState::Done } else { StepState::Failed },
+                        if ok {
+                            StepState::Done
+                        } else {
+                            StepState::Failed
+                        },
                     );
                     note.output = format_tool_output(&row.content, ok);
                     self.notes.push(note);
@@ -1166,11 +1178,9 @@ impl Screen {
             }
             RuntimeEvent::ThinkingDelta { delta, .. } => {
                 if let Some(last) = self.notes.last_mut() {
-                    if last
-                        .trace
-                        .as_ref()
-                        .is_some_and(|t| t.key.starts_with("thinking-") && t.state == StepState::Running)
-                    {
+                    if last.trace.as_ref().is_some_and(|t| {
+                        t.key.starts_with("thinking-") && t.state == StepState::Running
+                    }) {
                         last.text.push_str(&delta);
                         return;
                     }
@@ -1216,13 +1226,14 @@ impl Screen {
                     StepState::Running,
                 ));
             }
-            RuntimeEvent::ToolOutputDelta {
-                call_id, delta, ..
-            } => {
+            RuntimeEvent::ToolOutputDelta { call_id, delta, .. } => {
                 if !delta.is_empty() {
-                    if let Some(existing) = self.notes.iter_mut().rev().find(|n| {
-                        n.trace.as_ref().is_some_and(|t| t.key == call_id)
-                    }) {
+                    if let Some(existing) = self
+                        .notes
+                        .iter_mut()
+                        .rev()
+                        .find(|n| n.trace.as_ref().is_some_and(|t| t.key == call_id))
+                    {
                         const MAX_LIVE_OUTPUT_BYTES: usize = 32 * 1024;
                         let out = existing.output.get_or_insert_with(String::new);
                         if out.len() < MAX_LIVE_OUTPUT_BYTES {
@@ -1239,13 +1250,18 @@ impl Screen {
                 tool_path,
                 ..
             } => {
-                let state = if ok { StepState::Done } else { StepState::Failed };
+                let state = if ok {
+                    StepState::Done
+                } else {
+                    StepState::Failed
+                };
                 let formatted_out = format_tool_output(&output, ok);
-                if let Some(existing) = self.notes.iter_mut().rev().find(|n| {
-                    n.trace
-                        .as_ref()
-                        .is_some_and(|t| t.key == call_id)
-                }) {
+                if let Some(existing) = self
+                    .notes
+                    .iter_mut()
+                    .rev()
+                    .find(|n| n.trace.as_ref().is_some_and(|t| t.key == call_id))
+                {
                     if let Some(t) = existing.trace.as_mut() {
                         t.state = state;
                     }
@@ -1377,7 +1393,9 @@ impl Screen {
                 pending_count,
                 ..
             } => {
-                self.push_system(format!("◆ 已加入插队指令（待处理 {pending_count} 条）：{message}"));
+                self.push_system(format!(
+                    "◆ 已加入插队指令（待处理 {pending_count} 条）：{message}"
+                ));
             }
             RuntimeEvent::SteerApplied { message, .. } => {
                 self.push_system(format!("◆ 已注入插队指令：{message}"));
@@ -1713,9 +1731,9 @@ async fn refresh_telemetry(runtime: &Runtime, screen: &mut Screen) {
         .get(&screen.agent_id)
         .map(|a| a.is_hub)
         .unwrap_or(false);
-    screen.telemetry.packs = runtime
+    screen.telemetry.plugins = runtime
         .capabilities()
-        .list_packs()
+        .list_plugins()
         .map(|list| list.into_iter().map(|p| p.id).collect())
         .unwrap_or_default();
     screen.telemetry.forks = runtime.list_forks(Some(&screen.agent_id));
@@ -1812,9 +1830,7 @@ fn handle_paste(screen: &mut Screen, text: &str) {
         return;
     }
     // Auto-attach dragged/pasted single local image path!
-    let candidate = cleaned
-        .trim()
-        .trim_matches(|c| c == '\'' || c == '"');
+    let candidate = cleaned.trim().trim_matches(|c| c == '\'' || c == '"');
     if !candidate.is_empty() && !candidate.contains('\n') {
         if let Some((label, img)) = load_local_image_attachment(candidate, &screen.workspace_root) {
             screen.pending_images.push((label.clone(), img));
@@ -1881,7 +1897,8 @@ fn handle_mouse(screen: &mut Screen, mouse: MouseEvent) -> Option<SidebarGitHit>
                     .is_some_and(|r| rect_contains(r, mouse.column, mouse.row))
             }) {
                 screen.sub_windows.remove(idx);
-                if screen.sub_dock_offset >= screen.sub_windows.len() && !screen.sub_windows.is_empty()
+                if screen.sub_dock_offset >= screen.sub_windows.len()
+                    && !screen.sub_windows.is_empty()
                 {
                     screen.sub_dock_offset = screen.sub_windows.len() - 1;
                 }
@@ -2072,8 +2089,18 @@ async fn handle_key(
             }
             DiffViewerAction::SubmitPrompt { prompt, toast } => {
                 refresh_telemetry(runtime, screen).await;
-                let summary_display = format!("[◇ 已附 {} 条 Diff 行级审阅批注发送修改]", viewer.comments.len());
-                dispatch_agent_turn(runtime, screen, turn_tx, prompt, summary_display, Vec::new());
+                let summary_display = format!(
+                    "[◇ 已附 {} 条 Diff 行级审阅批注发送修改]",
+                    viewer.comments.len()
+                );
+                dispatch_agent_turn(
+                    runtime,
+                    screen,
+                    turn_tx,
+                    prompt,
+                    summary_display,
+                    Vec::new(),
+                );
                 screen.show_toast(toast);
             }
         }
@@ -2093,7 +2120,14 @@ async fn handle_key(
                 prompt,
                 display_label,
             } => {
-                dispatch_agent_turn(runtime, screen, turn_tx, prompt, display_label.clone(), Vec::new());
+                dispatch_agent_turn(
+                    runtime,
+                    screen,
+                    turn_tx,
+                    prompt,
+                    display_label.clone(),
+                    Vec::new(),
+                );
                 screen.show_toast(format!("已发起独立只读审阅：{display_label}"));
             }
         }
@@ -2271,7 +2305,10 @@ async fn handle_key(
                 KeyCode::Tab | KeyCode::Enter if !shift && !alt => {
                     let picked = &at_matches[screen.at_selected.min(at_matches.len() - 1)];
                     let replacement = format!("@{picked} ");
-                    screen.draft.text.replace_range(at_start..at_end, &replacement);
+                    screen
+                        .draft
+                        .text
+                        .replace_range(at_start..at_end, &replacement);
                     screen.draft.cursor = at_start + replacement.len();
                     screen.at_selected = 0;
                     screen.at_dismissed = false;
@@ -2403,7 +2440,14 @@ async fn handle_key(
             } else {
                 format!("{effective_msg}\n[◆ 附带 {} 张图片]", images.len())
             };
-            dispatch_agent_turn(runtime, screen, turn_tx, effective_msg, display_user_msg, images);
+            dispatch_agent_turn(
+                runtime,
+                screen,
+                turn_tx,
+                effective_msg,
+                display_user_msg,
+                images,
+            );
         }
         KeyCode::Char(c) if !ctrl => {
             screen.quit_hint = None;
@@ -2452,7 +2496,9 @@ fn apply_permission_mode(runtime: &Runtime, screen: &mut Screen, mode: Permissio
     runtime.set_security_policy(policy);
     screen.telemetry.permission_mode = mode;
     let (label, _) = permission_mode_pill(mode);
-    screen.show_toast(format!("已切换权限档位：[{label}] {mode}（Shift+Tab 循环切换）"));
+    screen.show_toast(format!(
+        "已切换权限档位：[{label}] {mode}（Shift+Tab 循环切换）"
+    ));
 }
 
 fn run_local_shell_command(
@@ -2655,7 +2701,7 @@ async fn run_palette_action(
             });
         }
         PaletteAction::InspectContext => cmd_inspect_context(runtime, screen).await,
-        PaletteAction::ListPacks => cmd_list_packs(runtime, screen).await,
+        PaletteAction::ListPlugins => cmd_list_plugins(runtime, screen).await,
         PaletteAction::CopyReply => copy_last_reply(screen, false),
         PaletteAction::CopyCode => copy_last_reply(screen, true),
         PaletteAction::ReloadTimeline => {
@@ -2694,7 +2740,7 @@ fn open_agent_picker(runtime: &Runtime, screen: &mut Screen) {
             id: a.id,
             name: a.name,
             is_hub: a.is_hub,
-            packs: a.capability_packs,
+            plugins: a.plugins,
         })
         .collect::<Vec<_>>();
     let selected = agents
@@ -2771,7 +2817,7 @@ fn open_blueprint_picker(runtime: &Runtime, screen: &mut Screen) {
             id: b.id,
             name: b.name,
             description: b.description,
-            packs: b.capability_packs,
+            plugins: b.plugins,
         })
         .collect::<Vec<_>>();
     screen.blueprint_picker = Some(BlueprintPicker {
@@ -2840,8 +2886,8 @@ async fn spawn_and_switch_blueprint(
             reload_agent_timeline(runtime, screen);
             refresh_telemetry(runtime, screen).await;
             screen.push_system(format!(
-                "◆ 已从蓝图 `{blueprint_id}` 孵化专家智能体 `{} ({})` · 能力包: {:?}",
-                agent.name, agent.id, agent.capability_packs
+                "◆ 已从蓝图 `{blueprint_id}` 孵化专家智能体 `{} ({})` · 插件: {:?}",
+                agent.name, agent.id, agent.plugins
             ));
             screen.show_toast(format!("已孵化并切换至专家 `{}`", agent.id));
         }
@@ -2956,17 +3002,18 @@ async fn build_model_choices(
             default_expanded.insert(group_key.clone());
         }
 
-        let group_meta = if has_current && current_api_id.as_deref() != Some(snap.default_model.as_str()) {
-            format!(
-                "{} 模型 · 当前 {}",
-                models.len(),
-                current_api_id.as_deref().unwrap_or_default()
-            )
-        } else if has_default {
-            format!("{} 模型 · 默认 {}", models.len(), snap.default_model)
-        } else {
-            format!("{} 模型", models.len())
-        };
+        let group_meta =
+            if has_current && current_api_id.as_deref() != Some(snap.default_model.as_str()) {
+                format!(
+                    "{} 模型 · 当前 {}",
+                    models.len(),
+                    current_api_id.as_deref().unwrap_or_default()
+                )
+            } else if has_default {
+                format!("{} 模型 · 默认 {}", models.len(), snap.default_model)
+            } else {
+                format!("{} 模型", models.len())
+            };
         choices.push(ModelChoice {
             value: None,
             label: display,
@@ -3005,7 +3052,13 @@ async fn build_model_choices(
         } else if sub_count > 0 {
             match a.current_model.as_deref() {
                 Some(cur) if !cur.is_empty() => {
-                    format!("{} · {} 模型 · 默认 {}", a.id, sub_count, cur)
+                    let cur_display = a
+                        .models
+                        .iter()
+                        .find(|m| m.id == cur && !m.name.trim().is_empty())
+                        .map(|m| m.name.as_str())
+                        .unwrap_or(cur);
+                    format!("{} · {} 模型 · 默认 {}", a.id, sub_count, cur_display)
                 }
                 _ => format!("{} · {} 模型", a.id, sub_count),
             }
@@ -3101,7 +3154,12 @@ async fn refresh_open_model_picker(llm: &LlmHub, screen: &mut Screen) {
     let old_indices = old.filtered_indices();
     let prev_item = old_indices
         .get(old.selected.min(old_indices.len().saturating_sub(1)))
-        .map(|&idx| (old.choices[idx].value.clone(), old.choices[idx].kind.clone()));
+        .map(|&idx| {
+            (
+                old.choices[idx].value.clone(),
+                old.choices[idx].kind.clone(),
+            )
+        });
     let tab = old.tab;
     let filter = old.filter.clone();
     let current = old.current.clone();
@@ -3677,7 +3735,7 @@ async fn execute_slash_command(
             });
         }
         "/context" => cmd_inspect_context(runtime, screen).await,
-        "/packs" => cmd_list_packs(runtime, screen).await,
+        "/plugins" => cmd_list_plugins(runtime, screen).await,
         "/help" | "/?" => {
             let lines: Vec<String> = modals::SLASH_SPECS
                 .iter()
@@ -3770,7 +3828,8 @@ async fn cmd_commit(
 
     let recent = git::list_recent_commits(&repo_root, 8);
     let style_examples = if recent.is_empty() {
-        "（尚无历史提交，默认使用 Conventional Commits：`feat/fix/refactor/docs/chore: ...`）".to_owned()
+        "（尚无历史提交，默认使用 Conventional Commits：`feat/fix/refactor/docs/chore: ...`）"
+            .to_owned()
     } else {
         recent
             .iter()
@@ -3902,14 +3961,14 @@ async fn cmd_inspect_context(runtime: &Runtime, screen: &mut Screen) {
             b.hot_memory_tokens,
             b.entries_tokens,
             b.pruned_saved_tokens,
-            b.mounted_packs
+            b.mounted_capabilities
         ));
     }
 }
 
-async fn cmd_list_packs(runtime: &Runtime, screen: &mut Screen) {
+async fn cmd_list_plugins(runtime: &Runtime, screen: &mut Screen) {
     refresh_telemetry(runtime, screen).await;
-    let packs = runtime.capabilities().list_packs().unwrap_or_default();
+    let plugins = runtime.capabilities().list_plugins().unwrap_or_default();
     let roots: Vec<String> = runtime
         .capabilities()
         .all_roots()
@@ -3917,27 +3976,34 @@ async fn cmd_list_packs(runtime: &Runtime, screen: &mut Screen) {
         .map(|p| shorten_home(p))
         .collect();
     let mut lines = vec![format!(
-        "能力包目录: {} · 扩展插座: {} ToolProvider / {} RuntimeHook",
+        "插件目录: {} · 扩展插座: {} ToolProvider / {} RuntimeHook",
         roots.join(", "),
         screen.telemetry.tool_providers,
         screen.telemetry.hooks
     )];
-    for p in packs {
+    for p in plugins {
         lines.push(format!(
             "- {} (v{}, {} skills): {}",
             p.id,
-            if p.version.is_empty() { "0.1.0" } else { &p.version },
+            if p.version.is_empty() {
+                "1.0.0"
+            } else {
+                &p.version
+            },
             p.skill_count,
             p.description
         ));
     }
     let blueprints = runtime.capabilities().list_blueprints().unwrap_or_default();
     if !blueprints.is_empty() {
-        lines.push(format!("专家蓝图模板 ({} 个，/spawn 一键孵化):", blueprints.len()));
+        lines.push(format!(
+            "专家蓝图模板 ({} 个，/spawn 一键孵化):",
+            blueprints.len()
+        ));
         for bp in blueprints {
             lines.push(format!(
-                "- {} ({}) packs={:?}: {}",
-                bp.id, bp.name, bp.capability_packs, bp.description
+                "- {} ({}) plugins={:?}: {}",
+                bp.id, bp.name, bp.plugins, bp.description
             ));
         }
     }
@@ -3966,7 +4032,11 @@ async fn cmd_new_session(runtime: &Runtime, screen: &mut Screen, title: Option<&
 
 async fn switch_to_session(runtime: &Runtime, screen: &mut Screen, target_sid: &str) {
     let exists = target_sid == MAIN_SESSION_ID
-        || runtime.sessions().get(&screen.agent_id, target_sid).await.is_ok();
+        || runtime
+            .sessions()
+            .get(&screen.agent_id, target_sid)
+            .await
+            .is_ok();
     if !exists {
         screen.push_error(format!("会话 `{target_sid}` 不存在"));
         return;
@@ -3979,7 +4049,10 @@ async fn switch_to_session(runtime: &Runtime, screen: &mut Screen, target_sid: &
 }
 
 fn open_session_picker(runtime: &Runtime, screen: &mut Screen) {
-    let raw = runtime.sessions().list(&screen.agent_id).unwrap_or_default();
+    let raw = runtime
+        .sessions()
+        .list(&screen.agent_id)
+        .unwrap_or_default();
     let sessions: Vec<SessionChoice> = raw
         .into_iter()
         .map(|s| {
@@ -4049,7 +4122,10 @@ async fn handle_session_picker_key(runtime: &Runtime, screen: &mut Screen, key: 
                     refresh_telemetry(runtime, screen).await;
                 }
                 open_session_picker(runtime, screen);
-                screen.show_toast(format!("已关闭并移除会话 `{}`（历史保留在 SQLite）", choice.id));
+                screen.show_toast(format!(
+                    "已关闭并移除会话 `{}`（历史保留在 SQLite）",
+                    choice.id
+                ));
             }
         }
         return;
@@ -4103,7 +4179,11 @@ fn open_rewind_picker(runtime: &Runtime, screen: &mut Screen) {
         .map(|cp| RewindChoice {
             id: cp.id,
             engine: cp.engine,
-            time_label: cp.created_at.with_timezone(&Local).format("%H:%M").to_string(),
+            time_label: cp
+                .created_at
+                .with_timezone(&Local)
+                .format("%H:%M")
+                .to_string(),
             prompt: cp.user_prompt,
             files: cp.file_paths,
         })
@@ -4160,7 +4240,12 @@ async fn execute_rewind(
     rewind_chat: bool,
 ) {
     match runtime
-        .rewind_to_checkpoint(&screen.agent_id, &screen.session_id, checkpoint_id, rewind_chat)
+        .rewind_to_checkpoint(
+            &screen.agent_id,
+            &screen.session_id,
+            checkpoint_id,
+            rewind_chat,
+        )
         .await
     {
         Ok(report) => {
@@ -4173,7 +4258,10 @@ async fn execute_rewind(
                 report.rolled_back_checkpoints, report.checkpoint_id
             );
             if !report.restored_files.is_empty() {
-                summary.push_str(&format!("\n  恢复文件: {}", report.restored_files.join(", ")));
+                summary.push_str(&format!(
+                    "\n  恢复文件: {}",
+                    report.restored_files.join(", ")
+                ));
             }
             if !report.deleted_files.is_empty() {
                 summary.push_str(&format!(
@@ -4235,7 +4323,10 @@ fn load_local_image_attachment(
 fn attach_clipboard_image(screen: &mut Screen) {
     let candidates: &[(&str, &[&str])] = &[
         ("wl-paste", &["--no-newline", "--type", "image/png"]),
-        ("xclip", &["-selection", "clipboard", "-t", "image/png", "-o"]),
+        (
+            "xclip",
+            &["-selection", "clipboard", "-t", "image/png", "-o"],
+        ),
         ("xsel", &["--clipboard", "--output"]),
     ];
     for (bin, args) in candidates {
@@ -4625,12 +4716,12 @@ fn header_line(screen: &Screen, width: u16, sidebar: bool) -> Line<'static> {
             format!("{sym} 运行中"),
             Style::default().fg(GOLD).add_modifier(Modifier::BOLD),
         ));
-        right.push(Span::styled(format!("{elapsed} "), Style::default().fg(MUTED)));
-    } else {
         right.push(Span::styled(
-            "● 内核就绪 ",
-            Style::default().fg(PROMPT),
+            format!("{elapsed} "),
+            Style::default().fg(MUTED),
         ));
+    } else {
+        right.push(Span::styled("● 内核就绪 ", Style::default().fg(PROMPT)));
     }
 
     let right_w = line_width(&right);
@@ -4651,10 +4742,16 @@ fn header_line(screen: &Screen, width: u16, sidebar: bool) -> Line<'static> {
                 left.push(Span::styled(" [WT]", Style::default().fg(PINK)));
             }
             if gs.ahead > 0 && line_width(&left) + right_w + 5 < width {
-                left.push(Span::styled(format!(" ↑{}", gs.ahead), Style::default().fg(TOOL)));
+                left.push(Span::styled(
+                    format!(" ↑{}", gs.ahead),
+                    Style::default().fg(TOOL),
+                ));
             }
             if gs.behind > 0 && line_width(&left) + right_w + 5 < width {
-                left.push(Span::styled(format!(" ↓{}", gs.behind), Style::default().fg(ROSE)));
+                left.push(Span::styled(
+                    format!(" ↓{}", gs.behind),
+                    Style::default().fg(ROSE),
+                ));
             }
             if dirty && width >= 100 && line_width(&left) + right_w + 12 < width {
                 left.push(Span::styled(
@@ -4700,7 +4797,7 @@ fn draw_transcript(frame: &mut Frame, screen: &mut Screen, area: Rect) {
             session: &screen.session_id,
             model: screen.effective_model(),
             workspace: &screen.workspace_root,
-            packs: &screen.telemetry.packs,
+            plugins: &screen.telemetry.plugins,
             version: &screen.telemetry.version,
         };
         draw_welcome(frame, area, &info);
@@ -4814,7 +4911,10 @@ fn live_working_strip(screen: &Screen, width: u16) -> Line<'static> {
         .unwrap_or_else(|| "0.0s".to_owned());
 
     let mut spans = vec![
-        Span::styled(format!("  {sym} "), Style::default().fg(GOLD).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            format!("  {sym} "),
+            Style::default().fg(GOLD).add_modifier(Modifier::BOLD),
+        ),
         Span::styled(
             truncate_width(&activity, width.saturating_sub(36).max(12)),
             Style::default().fg(FG),
@@ -4875,7 +4975,10 @@ fn draw_editor(frame: &mut Frame, screen: &Screen, area: Rect) {
         )
     } else if screen.draft.text.contains('\n') {
         (
-            format!(" {} 行 · Shift+⏎ 换行 ", screen.draft.text.lines().count().max(1)),
+            format!(
+                " {} 行 · Shift+⏎ 换行 ",
+                screen.draft.text.lines().count().max(1)
+            ),
             SUBTLE,
         )
     } else {
@@ -4913,10 +5016,7 @@ fn draw_editor(frame: &mut Frame, screen: &Screen, area: Rect) {
 
     let inner = block.inner(area);
     let prompt_width = Line::from(prompt).width();
-    let room = inner
-        .width
-        .saturating_sub(prompt_width as u16)
-        .max(1) as usize;
+    let room = inner.width.saturating_sub(prompt_width as u16).max(1) as usize;
     let max_rows = inner.height.max(1) as usize;
     let view = editor::view(&screen.draft.text, screen.draft.cursor, room, max_rows);
 
@@ -4942,9 +5042,15 @@ fn draw_editor(frame: &mut Frame, screen: &Screen, area: Rect) {
                     screen.agent_id
                 )
             } else {
-                format!("对 {} 说点什么…  (/ 命令 · ! Shell · Ctrl+G Diff)", screen.agent_id)
+                format!(
+                    "对 {} 说点什么…  (/ 命令 · ! Shell · Ctrl+G Diff)",
+                    screen.agent_id
+                )
             };
-            Span::styled(truncate_width(&hint, room), Style::default().fg(SUBTLE).bg(SURFACE))
+            Span::styled(
+                truncate_width(&hint, room),
+                Style::default().fg(SUBTLE).bg(SURFACE),
+            )
         } else {
             Span::styled(row.clone(), Style::default().fg(FG).bg(SURFACE))
         };
@@ -5007,12 +5113,26 @@ fn footer_line(screen: &Screen, width: u16) -> Line<'static> {
         Span::styled(format!(" Diff{sep}"), Style::default().fg(SUBTLE)),
         Span::styled("Ctrl+O", Style::default().fg(MUTED)),
         Span::styled(
-            format!("{}{sep}", if screen.expand_steps { " 收起" } else { " 展开" }),
+            format!(
+                "{}{sep}",
+                if screen.expand_steps {
+                    " 收起"
+                } else {
+                    " 展开"
+                }
+            ),
             Style::default().fg(SUBTLE),
         ),
         Span::styled("Ctrl+B", Style::default().fg(MUTED)),
         Span::styled(format!(" 侧栏{sep}"), Style::default().fg(SUBTLE)),
-        Span::styled("Alt+W", Style::default().fg(if screen.has_visible_sub_dock() { ACCENT } else { MUTED })),
+        Span::styled(
+            "Alt+W",
+            Style::default().fg(if screen.has_visible_sub_dock() {
+                ACCENT
+            } else {
+                MUTED
+            }),
+        ),
         Span::styled(
             if screen.sub_windows.is_empty() {
                 format!(" 小窗{sep}")
@@ -5066,7 +5186,7 @@ mod tests {
             "0.1.0".into(),
             InputHistory::empty(),
         );
-        screen.telemetry.packs = vec!["session-compact".into(), "coding".into()];
+        screen.telemetry.plugins = vec!["session-compact".into(), "browser".into()];
         screen.telemetry.budget = Some(ContextBudget {
             context_tokens: 128_000,
             total_tokens: 24_500,
@@ -5135,7 +5255,10 @@ mod tests {
         if let Ok(snap_dir) = std::env::var("ASTMORA_TUI_SNAPSHOT_DIR") {
             let dir = PathBuf::from(snap_dir);
             let _ = std::fs::create_dir_all(&dir);
-            dump_buffer_json(&dir.join("02_conversation.json"), terminal.backend().buffer());
+            dump_buffer_json(
+                &dir.join("02_conversation.json"),
+                terminal.backend().buffer(),
+            );
 
             // 1. Welcome card + live telemetry sidebar
             let mut welcome_screen = Screen::new(
@@ -5146,7 +5269,8 @@ mod tests {
                 "0.1.0".into(),
                 InputHistory::empty(),
             );
-            welcome_screen.telemetry.packs = vec!["session-compact".into(), "coding".into(), "research".into()];
+            welcome_screen.telemetry.plugins =
+                vec!["session-compact".into(), "browser".into(), "web".into()];
             welcome_screen.telemetry.tool_providers = 2;
             welcome_screen.telemetry.hooks = 1;
             welcome_screen.telemetry.budget = Some(ContextBudget {
@@ -5161,7 +5285,10 @@ mod tests {
             // 3. Slash popup overlay on active conversation
             screen.draft.set_text("/");
             terminal.draw(|f| draw(f, &mut screen)).unwrap();
-            dump_buffer_json(&dir.join("03_slash_popup.json"), terminal.backend().buffer());
+            dump_buffer_json(
+                &dir.join("03_slash_popup.json"),
+                terminal.backend().buffer(),
+            );
 
             // 4. Command Palette overlay
             screen.draft.set_text("");
@@ -5230,7 +5357,10 @@ mod tests {
                 expanded_api_groups,
             });
             terminal.draw(|f| draw(f, &mut screen)).unwrap();
-            dump_buffer_json(&dir.join("05_model_picker.json"), terminal.backend().buffer());
+            dump_buffer_json(
+                &dir.join("05_model_picker.json"),
+                terminal.backend().buffer(),
+            );
         }
     }
 
@@ -5296,9 +5426,9 @@ mod tests {
             "0.1.0".into(),
             InputHistory::empty(),
         );
-        screen.telemetry.packs = vec![
-            "coding".into(),
-            "research".into(),
+        screen.telemetry.plugins = vec![
+            "browser".into(),
+            "web".into(),
             "writing".into(),
             "session-compact".into(),
         ];
@@ -5308,7 +5438,9 @@ mod tests {
             parent_session_id: "main".into(),
             engine: "api".into(),
             capability: Some("coding".into()),
-            goal: "在 Rust 仓库 /home/alex/workspace/projects/astmora/astmora-core 里重构侧栏宽度调节".into(),
+            goal:
+                "在 Rust 仓库 /home/alex/workspace/projects/astmora/astmora-core 里重构侧栏宽度调节"
+                    .into(),
             background: false,
             callback: false,
             keep_open: false,
@@ -5353,10 +5485,7 @@ mod tests {
         terminal.draw(|f| draw(f, &mut screen)).unwrap();
 
         let initial_w = screen.sidebar_area.width;
-        assert!(
-            (36..=44).contains(&initial_w),
-            "adaptive width={initial_w}"
-        );
+        assert!((36..=44).contains(&initial_w), "adaptive width={initial_w}");
 
         // Drag the left border 10 columns further left -> sidebar widens by ~10 columns.
         let edge_x = screen.sidebar_area.x;
@@ -5400,11 +5529,26 @@ mod tests {
             .map(|l| l.to_string())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(side_text.contains("astmora-core"), "sidebar lost basename:\n{side_text}");
-        assert!(side_text.contains("session-compact"), "sidebar truncated packs:\n{side_text}");
-        assert!(side_text.contains("[coding]"), "sidebar missing fork badge:\n{side_text}");
-        assert!(side_text.contains("hub_task_list"), "sidebar missing recent tool:\n{side_text}");
-        assert!(!side_text.contains("session_open"), "duplicate session_open still shown:\n{side_text}");
+        assert!(
+            side_text.contains("astmora-core"),
+            "sidebar lost basename:\n{side_text}"
+        );
+        assert!(
+            side_text.contains("session-compact"),
+            "sidebar truncated packs:\n{side_text}"
+        );
+        assert!(
+            side_text.contains("[coding]"),
+            "sidebar missing fork badge:\n{side_text}"
+        );
+        assert!(
+            side_text.contains("hub_task_list"),
+            "sidebar missing recent tool:\n{side_text}"
+        );
+        assert!(
+            !side_text.contains("session_open"),
+            "duplicate session_open still shown:\n{side_text}"
+        );
 
         // Verify keyboard step resize clamps cleanly.
         screen.adjust_sidebar_width(4);
@@ -5414,15 +5558,17 @@ mod tests {
 
         // Verify wide terminal fills full chat pane width past the old 116-col cap (no right dead void).
         screen.sidebar_width = None;
-        screen.notes.push(Note::user(
-            "宽屏填充验证消息".into(),
-            Some("20:26".into()),
-        ));
+        screen
+            .notes
+            .push(Note::user("宽屏填充验证消息".into(), Some("20:26".into())));
         let wide_backend = TestBackend::new(200, 30);
         let mut wide_term = Terminal::new(wide_backend).unwrap();
         wide_term.draw(|f| draw(f, &mut screen)).unwrap();
         let wide_chat_w = screen.chat_area.width as usize;
-        assert!(wide_chat_w > 140, "expected wide chat area, got {wide_chat_w}");
+        assert!(
+            wide_chat_w > 140,
+            "expected wide chat area, got {wide_chat_w}"
+        );
         let buf = wide_term.backend().buffer();
         // Timestamp on the user card is right-aligned to the full chat width (far beyond col 116).
         let user_row = (0..30u16)
@@ -5458,7 +5604,8 @@ mod tests {
                 parent_session_id: "main".into(),
                 session_id: "fork-code-1".into(),
                 engine: "api".into(),
-                goal: "修复 /home/alex/workspace/projects/astmora/astmora-core/src/lib.rs 编译警告".into(),
+                goal: "修复 /home/alex/workspace/projects/astmora/astmora-core/src/lib.rs 编译警告"
+                    .into(),
                 capability: Some("coding".into()),
                 background: true,
             },
@@ -5479,7 +5626,9 @@ mod tests {
                 call_id: "fc-1".into(),
                 name: "bash".into(),
                 ok: true,
-                output: json!({ "ok": true, "exit_code": 0, "stdout": "test result: ok. 79 passed" }).to_string(),
+                output:
+                    json!({ "ok": true, "exit_code": 0, "stdout": "test result: ok. 79 passed" })
+                        .to_string(),
                 tool_path: None,
             },
         );
@@ -5506,11 +5655,26 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|f| draw(f, &mut screen)).unwrap();
         let plain = buffer_plain_text(terminal.backend().buffer());
-        assert!(plain.contains("[coding]"), "missing coding mini-window:\n{plain}");
-        assert!(plain.contains("[research-analyst]"), "missing specialist mini-window:\n{plain}");
-        assert!(plain.contains("cargo test --lib"), "missing tool log:\n{plain}");
-        assert!(plain.contains("exit=0"), "missing tool result summary:\n{plain}");
-        assert!(plain.contains("正在汇总最新调研结论"), "missing streaming content:\n{plain}");
+        assert!(
+            plain.contains("[coding]"),
+            "missing coding mini-window:\n{plain}"
+        );
+        assert!(
+            plain.contains("[research-analyst]"),
+            "missing specialist mini-window:\n{plain}"
+        );
+        assert!(
+            plain.contains("cargo test --lib"),
+            "missing tool log:\n{plain}"
+        );
+        assert!(
+            plain.contains("exit=0"),
+            "missing tool result summary:\n{plain}"
+        );
+        assert!(
+            plain.contains("正在汇总最新调研结论"),
+            "missing streaming content:\n{plain}"
+        );
 
         // Sub-window dock lives on the right pane (stacked under telemetry), keeping chat full-height.
         assert!(
@@ -5607,7 +5771,9 @@ mod tests {
         terminal.draw(|f| draw(f, &mut screen)).unwrap();
 
         // Click `[×]` on the first visible mini-window -> dismisses it.
-        let close_box = screen.sub_windows[0].close_rect.expect("close rect missing");
+        let close_box = screen.sub_windows[0]
+            .close_rect
+            .expect("close rect missing");
         handle_mouse(
             &mut screen,
             MouseEvent {
@@ -5763,13 +5929,28 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|f| draw(f, &mut screen)).unwrap();
         let rendered = buffer_plain_text(terminal.backend().buffer());
-        assert!(rendered.contains("feat/git-native"), "missing branch:\n{rendered}");
+        assert!(
+            rendered.contains("feat/git-native"),
+            "missing branch:\n{rendered}"
+        );
         assert!(rendered.contains("↑2"), "missing ahead:\n{rendered}");
         assert!(rendered.contains("↓1"), "missing behind:\n{rendered}");
-        assert!(rendered.contains("Git 变更"), "missing sidebar Git section:\n{rendered}");
-        assert!(rendered.contains("src/runtime/git.rs"), "missing dirty file:\n{rendered}");
-        assert!(rendered.contains("Worktree"), "missing worktree badge:\n{rendered}");
-        assert!(rendered.contains("Ctrl+G"), "missing Ctrl+G footer hint:\n{rendered}");
+        assert!(
+            rendered.contains("Git 变更"),
+            "missing sidebar Git section:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("src/runtime/git.rs"),
+            "missing dirty file:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Worktree"),
+            "missing worktree badge:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Ctrl+G"),
+            "missing Ctrl+G footer hint:\n{rendered}"
+        );
         assert_eq!(editor_height(&screen, 136), 5);
 
         // Clicking a Git file row in the sidebar returns the exact target file hit!
@@ -5777,7 +5958,8 @@ mod tests {
             .sidebar_git_hits
             .iter()
             .find_map(|(idx, hit)| {
-                (*hit == SidebarGitHit::WorkingTree(Some("src/runtime/git.rs".into()))).then_some(*idx)
+                (*hit == SidebarGitHit::WorkingTree(Some("src/runtime/git.rs".into())))
+                    .then_some(*idx)
             })
             .expect("sidebar git file hit missing");
         let (click_x, click_y) = (
@@ -5795,7 +5977,9 @@ mod tests {
         );
         assert_eq!(
             click_hit,
-            Some(SidebarGitHit::WorkingTree(Some("src/runtime/git.rs".into())))
+            Some(SidebarGitHit::WorkingTree(Some(
+                "src/runtime/git.rs".into()
+            )))
         );
     }
 
@@ -5814,13 +5998,31 @@ mod tests {
         );
         screen.telemetry.permission_mode = PermissionMode::ReadOnly;
         screen.telemetry.last_usage_tokens = Some((12_400, 1_800));
-        screen.notes.push(Note::user("排查抓取桌面句柄失败原因".into(), Some("16:12".into())));
+        screen.notes.push(Note::user(
+            "排查抓取桌面句柄失败原因".into(),
+            Some("16:12".into()),
+        ));
 
         // 1. Three consecutive read-only exploration steps -> should collapse into 1 summary row!
         for (cid, name, args, out) in [
-            ("e1", "grep", json!({"query": "OpenInputDesktop"}), "crates/winmedia/src/capture_wgc.rs:42"),
-            ("e2", "glob", json!({"query": "crates/winmedia/**/*.rs"}), "crates/winmedia/src/capture_wgc.rs"),
-            ("e3", "read", json!({"path": "crates/winmedia/src/capture_wgc.rs"}), "use windows::Win32::System;"),
+            (
+                "e1",
+                "grep",
+                json!({"query": "OpenInputDesktop"}),
+                "crates/winmedia/src/capture_wgc.rs:42",
+            ),
+            (
+                "e2",
+                "glob",
+                json!({"query": "crates/winmedia/**/*.rs"}),
+                "crates/winmedia/src/capture_wgc.rs",
+            ),
+            (
+                "e3",
+                "read",
+                json!({"path": "crates/winmedia/src/capture_wgc.rs"}),
+                "use windows::Win32::System;",
+            ),
         ] {
             screen.apply_runtime_event(RuntimeEvent::ToolStart {
                 session_id: "main".into(),
@@ -5879,21 +6081,48 @@ mod tests {
         terminal.draw(|f| draw(f, &mut screen)).unwrap();
         let rendered = buffer_plain_text(terminal.backend().buffer());
 
-        assert!(rendered.contains("查阅 · 2 搜索, 1 文件"), "missing collapsed exploration:\n{rendered}");
-        assert!(rendered.contains("编辑"), "missing semantic edit label:\n{rendered}");
-        assert!(rendered.contains("capture_wgc.rs"), "missing split basename:\n{rendered}");
-        assert!(rendered.contains("crates/winmedia/src/"), "missing split parent dir:\n{rendered}");
-        assert!(rendered.contains("执行失败"), "missing failed badge:\n{rendered}");
-        assert!(rendered.contains("ERROR"), "missing ERROR callout header:\n{rendered}");
+        assert!(
+            rendered.contains("查阅 · 2 搜索, 1 文件"),
+            "missing collapsed exploration:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("编辑"),
+            "missing semantic edit label:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("capture_wgc.rs"),
+            "missing split basename:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("crates/winmedia/src/"),
+            "missing split parent dir:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("执行失败"),
+            "missing failed badge:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("ERROR"),
+            "missing ERROR callout header:\n{rendered}"
+        );
         assert!(
             rendered.contains("File has been modified since read"),
             "missing crimson error body:\n{rendered}"
         );
-        assert!(rendered.contains("正在执行：终端 cargo test -p winmedia"), "missing live working strip:\n{rendered}");
-        assert!(rendered.contains("[只读]"), "missing ReadOnly mode pill on editor:\n{rendered}");
+        assert!(
+            rendered.contains("正在执行：终端 cargo test -p winmedia"),
+            "missing live working strip:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("[只读]"),
+            "missing ReadOnly mode pill on editor:\n{rendered}"
+        );
 
         if let Ok(dump_path) = std::env::var("ASTMORA_COMPETITOR_SNAP_JSON") {
-            dump_buffer_json(std::path::Path::new(&dump_path), terminal.backend().buffer());
+            dump_buffer_json(
+                std::path::Path::new(&dump_path),
+                terminal.backend().buffer(),
+            );
         }
 
         // Clicking the collapsed exploration row expands all 3 steps inside the group!
@@ -5904,7 +6133,8 @@ mod tests {
             .cloned()
             .expect("collapsed exploration range missing");
         assert_eq!(group_range.len(), 3);
-        let click_row = screen.chat_area.y + (start_line.saturating_sub(screen.scroll as usize)) as u16;
+        let click_row =
+            screen.chat_area.y + (start_line.saturating_sub(screen.scroll as usize)) as u16;
         let click_col = screen.chat_area.x + 6;
         handle_mouse(
             &mut screen,

@@ -176,7 +176,13 @@ pub fn extract_router_origin(base_url: &str) -> Option<String> {
         }
     }
     let port_part = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
-    Some(format!("{}://{}{}{}", parsed.scheme(), host, port_part, path))
+    Some(format!(
+        "{}://{}{}{}",
+        parsed.scheme(),
+        host,
+        port_part,
+        path
+    ))
 }
 
 fn resolve_credentials(db_path: Option<&Path>) -> ResolvedCredentials {
@@ -252,7 +258,8 @@ fn resolve_credentials(db_path: Option<&Path>) -> ResolvedCredentials {
                         if let Some(host) = parsed.host_str() {
                             if !is_direct_vendor_host(host) {
                                 if let Some(origin) = extract_router_origin(&p.base_url) {
-                                    if !creds.router_endpoints.iter().any(|(o, _, _)| o == &origin) {
+                                    if !creds.router_endpoints.iter().any(|(o, _, _)| o == &origin)
+                                    {
                                         creds.router_endpoints.push((
                                             origin,
                                             key.to_owned(),
@@ -362,7 +369,11 @@ pub fn inspect_web_providers(db_path: Option<&Path>) -> Value {
     })
 }
 
-fn build_http_client(timeout_secs: u64, proxy_url: Option<&str>, allow_auto_redirects: bool) -> Result<Client, String> {
+fn build_http_client(
+    timeout_secs: u64,
+    proxy_url: Option<&str>,
+    allow_auto_redirects: bool,
+) -> Result<Client, String> {
     let mut builder = Client::builder()
         .timeout(Duration::from_secs(timeout_secs.clamp(3, MAX_TIMEOUT_SECS)))
         .connect_timeout(Duration::from_secs(10))
@@ -384,7 +395,9 @@ fn build_http_client(timeout_secs: u64, proxy_url: Option<&str>, allow_auto_redi
             builder = builder.proxy(proxy);
         }
     }
-    builder.build().map_err(|e| format!("build http client: {e}"))
+    builder
+        .build()
+        .map_err(|e| format!("build http client: {e}"))
 }
 
 /// Hard SSRF check: only allow public `http(s)://` hosts.
@@ -512,7 +525,12 @@ fn url_origin_key(url: &Url) -> (String, String, u16) {
     (scheme, host, port)
 }
 
-const SENSITIVE_HOP_HEADERS: &[&str] = &["authorization", "cookie", "proxy-authorization", "x-api-key"];
+const SENSITIVE_HOP_HEADERS: &[&str] = &[
+    "authorization",
+    "cookie",
+    "proxy-authorization",
+    "x-api-key",
+];
 
 /// Per-hop header set: credentials only travel to the origin the user actually asked for.
 fn headers_for_hop(initial: &Url, current: &Url, extra: Option<&HeaderMap>) -> Option<HeaderMap> {
@@ -557,7 +575,10 @@ pub fn validate_url_syntax_and_host(raw: &str) -> Result<Url, String> {
     {
         return Err(format!("SSRF guard blocked private/local host `{host}`"));
     }
-    if let Ok(ip) = host.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>() {
+    if let Ok(ip) = host
+        .trim_matches(|c| c == '[' || c == ']')
+        .parse::<IpAddr>()
+    {
         if is_blocked_ip(ip) {
             return Err(format!("SSRF guard blocked non-public IP `{ip}`"));
         }
@@ -569,7 +590,11 @@ async fn validate_public_url_dns(raw: &str) -> Result<Url, String> {
     let url = validate_url_syntax_and_host(raw)?;
     let host = url.host_str().unwrap_or_default();
     let port = url.port_or_known_default().unwrap_or(80);
-    if host.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>().is_ok() {
+    if host
+        .trim_matches(|c| c == '[' || c == ']')
+        .parse::<IpAddr>()
+        .is_ok()
+    {
         return Ok(url);
     }
     let addrs = tokio::net::lookup_host((host, port))
@@ -625,7 +650,11 @@ async fn fetch_public_checked(
             .map_err(|e| format!("HTTP request to `{current}` failed: {e}"))?;
         let status = resp.status();
         if status.is_redirection() {
-            if let Some(loc) = resp.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()) {
+            if let Some(loc) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            {
                 let next = current
                     .join(loc)
                     .map_err(|e| format!("invalid redirect `{loc}`: {e}"))?;
@@ -706,7 +735,11 @@ fn parse_tag_head(raw: &str) -> Option<TagHead<'_>> {
         .find(|c: char| c.is_whitespace() || c == '/')
         .unwrap_or(body.len());
     let name = body[..name_end].to_ascii_lowercase();
-    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == ':') {
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == ':')
+    {
         return None;
     }
     Some(TagHead {
@@ -812,7 +845,9 @@ fn strip_paired_html_elements(html: &str, should_strip: impl Fn(&str, &str) -> b
             continue;
         };
         match parse_tag_head(&html[lt..=gt]) {
-            Some(head) if !head.is_close && !head.self_closing && should_strip(&head.name, head.attrs) => {
+            Some(head)
+                if !head.is_close && !head.self_closing && should_strip(&head.name, head.attrs) =>
+            {
                 out.push_str(&html[i..lt]);
                 out.push('\n');
                 i = find_matching_close(html, gt + 1, &head.name).unwrap_or(html.len());
@@ -888,8 +923,8 @@ fn should_strip_hidden_tag(name: &str, attrs: &str) -> bool {
         )
         .unwrap()
     });
-    let re_aria = RE_ARIA_HIDDEN
-        .get_or_init(|| Regex::new(r#"(?is)aria-hidden\s*=\s*["']?true"#).unwrap());
+    let re_aria =
+        RE_ARIA_HIDDEN.get_or_init(|| Regex::new(r#"(?is)aria-hidden\s*=\s*["']?true"#).unwrap());
     re_style.is_match(&lower)
         || re_aria.is_match(&lower)
         || html_attr_names(attrs).iter().any(|n| n == "hidden")
@@ -909,18 +944,24 @@ pub fn html_to_clean_markdown(html: &str) -> ExtractedPage {
     static RE_MULTI_NL: OnceLock<Regex> = OnceLock::new();
 
     let re_comments = RE_COMMENTS.get_or_init(|| Regex::new(r"(?is)<!--.*?-->").unwrap());
-    let re_title = RE_TITLE.get_or_init(|| Regex::new(r"(?is)<title\b[^>]*>(.*?)</title>").unwrap());
+    let re_title =
+        RE_TITLE.get_or_init(|| Regex::new(r"(?is)<title\b[^>]*>(.*?)</title>").unwrap());
     let re_heading =
         RE_HEADING.get_or_init(|| Regex::new(r"(?is)<h([1-6])\b[^>]*>(.*?)</h[1-6]>").unwrap());
-    let re_pre_code = RE_PRE_CODE
-        .get_or_init(|| Regex::new(r"(?is)<pre\b[^>]*>(?:<code\b[^>]*>)?(.*?)(?:</code>)?</pre>").unwrap());
+    let re_pre_code = RE_PRE_CODE.get_or_init(|| {
+        Regex::new(r"(?is)<pre\b[^>]*>(?:<code\b[^>]*>)?(.*?)(?:</code>)?</pre>").unwrap()
+    });
     let re_code = RE_CODE.get_or_init(|| Regex::new(r"(?is)<code\b[^>]*>(.*?)</code>").unwrap());
     let re_link = RE_LINK.get_or_init(|| {
-        Regex::new(r#"(?is)<a\b[^>]*href\s*=\s*["'](https?://[^"'#\s][^"']*)["'][^>]*>(.*?)</a>"#).unwrap()
+        Regex::new(r#"(?is)<a\b[^>]*href\s*=\s*["'](https?://[^"'#\s][^"']*)["'][^>]*>(.*?)</a>"#)
+            .unwrap()
     });
     let re_li = RE_LI.get_or_init(|| Regex::new(r"(?is)<li\b[^>]*>(.*?)</li>").unwrap());
     let re_block_break = RE_BLOCK_BREAK.get_or_init(|| {
-        Regex::new(r"(?is)</?(p|div|section|article|main|header|blockquote|tr|br|hr|table|ul|ol)\b[^>]*>").unwrap()
+        Regex::new(
+            r"(?is)</?(p|div|section|article|main|header|blockquote|tr|br|hr|table|ul|ol)\b[^>]*>",
+        )
+        .unwrap()
     });
     let re_any_tag = RE_ANY_TAG.get_or_init(|| Regex::new(r"(?is)<[^>]+>").unwrap());
     let re_multi_space = RE_MULTI_SPACE.get_or_init(|| Regex::new(r"[ \t]{2,}").unwrap());
@@ -929,7 +970,11 @@ pub fn html_to_clean_markdown(html: &str) -> ExtractedPage {
     let title = re_title
         .captures(html)
         .and_then(|c| c.get(1))
-        .map(|m| decode_html_entities(&re_any_tag.replace_all(m.as_str(), "")).trim().to_owned())
+        .map(|m| {
+            decode_html_entities(&re_any_tag.replace_all(m.as_str(), ""))
+                .trim()
+                .to_owned()
+        })
         .unwrap_or_default();
 
     let mut work = re_comments.replace_all(html, "").into_owned();
@@ -1077,7 +1122,14 @@ pub fn parse_github_url(raw: &str) -> Option<GitHubUrlTarget> {
         let repo = segs[1].trim_end_matches(".git");
         if matches!(
             owner,
-            "topics" | "trending" | "explore" | "search" | "settings" | "orgs" | "users" | "marketplace"
+            "topics"
+                | "trending"
+                | "explore"
+                | "search"
+                | "settings"
+                | "orgs"
+                | "users"
+                | "marketplace"
         ) {
             return None;
         }
@@ -1123,17 +1175,30 @@ async fn fetch_github_repo_structured(
 ) -> Result<WebFetchOutcome, String> {
     let headers = github_headers(token);
     let repo_api = format!("https://api.github.com/repos/{owner}/{repo}");
-    let (status, _, _, body) = fetch_public_checked(client, &repo_api, Some(headers.clone())).await?;
+    let (status, _, _, body) =
+        fetch_public_checked(client, &repo_api, Some(headers.clone())).await?;
     if status >= 400 {
         return Err(format!("GitHub repo API returned HTTP {status}"));
     }
     let meta: Value = serde_json::from_str(&body).map_err(|e| format!("parse repo JSON: {e}"))?;
 
-    let full_name = meta.get("full_name").and_then(Value::as_str).unwrap_or(repo);
-    let desc = meta.get("description").and_then(Value::as_str).unwrap_or("");
-    let stars = meta.get("stargazers_count").and_then(Value::as_u64).unwrap_or(0);
+    let full_name = meta
+        .get("full_name")
+        .and_then(Value::as_str)
+        .unwrap_or(repo);
+    let desc = meta
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let stars = meta
+        .get("stargazers_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let forks = meta.get("forks_count").and_then(Value::as_u64).unwrap_or(0);
-    let lang = meta.get("language").and_then(Value::as_str).unwrap_or("unknown");
+    let lang = meta
+        .get("language")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
     let license = meta
         .pointer("/license/spdx_id")
         .and_then(Value::as_str)
@@ -1195,7 +1260,10 @@ async fn fetch_github_repo_structured(
         md.push_str(&format!("- **Topics**: {}\n", topics.join(", ")));
     }
     if !tree_lines.is_empty() {
-        md.push_str(&format!("\n## Top-Level Files\n{}\n", tree_lines.join(", ")));
+        md.push_str(&format!(
+            "\n## Top-Level Files\n{}\n",
+            tree_lines.join(", ")
+        ));
     }
     if !readme_md.trim().is_empty() {
         md.push_str("\n## README\n\n");
@@ -1393,7 +1461,8 @@ async fn run_web_fetch_inner(
             // Check if direct fetch failed or hit a tiny JS-only/blocked page -> try optional reader fallback.
             if status >= 400 || (is_html && raw_body.len() < 400) {
                 let api_client = build_http_client(timeout_secs, creds.proxy_url.as_deref(), true)?;
-                if let Some((reader_name, md)) = try_reader_fallback(&api_client, url, creds).await {
+                if let Some((reader_name, md)) = try_reader_fallback(&api_client, url, creds).await
+                {
                     let (content, truncated, total_chars) = truncate_chars(&md, max_chars);
                     return Ok(WebFetchOutcome {
                         ok: true,
@@ -1726,7 +1795,8 @@ async fn run_web_search_inner(
                 }
             }
             "astmora_router" | "router" => {
-                search_via_astmora_router(&client, &creds.router_endpoints, query, limit, None).await
+                search_via_astmora_router(&client, &creds.router_endpoints, query, limit, None)
+                    .await
             }
             "minimax" => {
                 if let Some((ref key, ref host, _)) = creds.minimax_key {
@@ -1930,9 +2000,18 @@ pub fn parse_github_search_json(v: &Value, limit: usize) -> Vec<WebSearchHit> {
         if full_name.is_empty() || url.is_empty() {
             continue;
         }
-        let desc = item.get("description").and_then(Value::as_str).unwrap_or("");
-        let stars = item.get("stargazers_count").and_then(Value::as_u64).unwrap_or(0);
-        let lang = item.get("language").and_then(Value::as_str).unwrap_or("n/a");
+        let desc = item
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let stars = item
+            .get("stargazers_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let lang = item
+            .get("language")
+            .and_then(Value::as_str)
+            .unwrap_or("n/a");
         let license = item
             .pointer("/license/spdx_id")
             .and_then(Value::as_str)
@@ -2192,10 +2271,7 @@ async fn search_glm_coding_plan_mcp(
         .await
         .map_err(|e| format!("glm mcp tools/call failed: {e}"))?;
     if !call_resp.status().is_success() {
-        return Err(format!(
-            "glm mcp call HTTP {}",
-            call_resp.status().as_u16()
-        ));
+        return Err(format!("glm mcp call HTTP {}", call_resp.status().as_u16()));
     }
     let raw = read_bounded_text(call_resp).await?;
     let rpc_json = parse_json_or_sse_data(&raw)
@@ -2203,7 +2279,10 @@ async fn search_glm_coding_plan_mcp(
     if let Some(err) = rpc_json.get("error") {
         return Err(format!("glm mcp error (tool={tool_name}): {err}"));
     }
-    if let Some(arr) = rpc_json.pointer("/result/content").and_then(Value::as_array) {
+    if let Some(arr) = rpc_json
+        .pointer("/result/content")
+        .and_then(Value::as_array)
+    {
         for item in arr {
             if let Some(text) = item.get("text").and_then(Value::as_str) {
                 if let Ok(inner) = serde_json::from_str::<Value>(text) {
@@ -2223,7 +2302,11 @@ async fn search_glm_coding_plan_mcp(
             }
         }
     }
-    Ok(parse_generic_search_hits(&rpc_json, "glm_coding_plan", limit))
+    Ok(parse_generic_search_hits(
+        &rpc_json,
+        "glm_coding_plan",
+        limit,
+    ))
 }
 
 async fn search_glm_paas_web_search(
@@ -2491,7 +2574,9 @@ async fn search_wikipedia(
     query: &str,
     limit: usize,
 ) -> Result<Vec<WebSearchHit>, String> {
-    let has_cjk = query.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+    let has_cjk = query
+        .chars()
+        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
     let host = if has_cjk {
         "zh.wikipedia.org"
     } else {
@@ -2587,14 +2672,12 @@ pub fn parse_generic_search_hits(v: &Value, provider: &str, limit: usize) -> Vec
             .and_then(Value::as_str)
             .map(ToOwned::to_owned)
             .or_else(|| {
-                item.get("highlights")
-                    .and_then(Value::as_array)
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(Value::as_str)
-                            .collect::<Vec<_>>()
-                            .join(" ... ")
-                    })
+                item.get("highlights").and_then(Value::as_array).map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" ... ")
+                })
             })
             .unwrap_or_default();
         out.push(WebSearchHit {
@@ -2606,7 +2689,10 @@ pub fn parse_generic_search_hits(v: &Value, provider: &str, limit: usize) -> Vec
             url: url.to_owned(),
             snippet: snippet.trim().chars().take(600).collect(),
             source: Some(provider.to_owned()),
-            extra: item.get("date").or_else(|| item.get("publish_date")).cloned(),
+            extra: item
+                .get("date")
+                .or_else(|| item.get("publish_date"))
+                .cloned(),
         });
     }
     out
@@ -2677,17 +2763,37 @@ mod tests {
     fn html_cleaner_keeps_body_after_script_with_bare_lt() {
         let html = r#"<script>for (let i = 0; i < n; i++) { foo(); }</script><h1>Visible Title</h1><p>Keep me</p>"#;
         let out = html_to_clean_markdown(html);
-        assert!(out.markdown.contains("Visible Title"), "markdown was: {:?}", out.markdown);
-        assert!(out.markdown.contains("Keep me"), "markdown was: {:?}", out.markdown);
-        assert!(!out.markdown.contains("foo()"), "markdown was: {:?}", out.markdown);
+        assert!(
+            out.markdown.contains("Visible Title"),
+            "markdown was: {:?}",
+            out.markdown
+        );
+        assert!(
+            out.markdown.contains("Keep me"),
+            "markdown was: {:?}",
+            out.markdown
+        );
+        assert!(
+            !out.markdown.contains("foo()"),
+            "markdown was: {:?}",
+            out.markdown
+        );
     }
 
     #[test]
     fn html_cleaner_keeps_body_after_style_and_hidden_with_bare_lt() {
         let html = r#"<style>.a > .b { content: "<"; }</style><div style="display:none">if a < b then INJECT</div><p>Visible After</p>"#;
         let out = html_to_clean_markdown(html);
-        assert!(out.markdown.contains("Visible After"), "markdown was: {:?}", out.markdown);
-        assert!(!out.markdown.contains("INJECT"), "markdown was: {:?}", out.markdown);
+        assert!(
+            out.markdown.contains("Visible After"),
+            "markdown was: {:?}",
+            out.markdown
+        );
+        assert!(
+            !out.markdown.contains("INJECT"),
+            "markdown was: {:?}",
+            out.markdown
+        );
     }
 
     #[test]
@@ -2729,7 +2835,12 @@ mod tests {
             "8.8.8.8:0".parse::<SocketAddr>().unwrap(),
             "1.1.1.1:0".parse::<SocketAddr>().unwrap(),
         ];
-        assert_eq!(filter_public_socket_addrs("ok.test", &all_public).unwrap().len(), 2);
+        assert_eq!(
+            filter_public_socket_addrs("ok.test", &all_public)
+                .unwrap()
+                .len(),
+            2
+        );
         assert!(filter_public_socket_addrs("empty.test", &[]).is_err());
     }
 
@@ -2772,7 +2883,11 @@ mod tests {
             "unexpected error chain: {}",
             err_chain(&err)
         );
-        assert_eq!(hits.load(Ordering::SeqCst), 0, "listener must receive zero connections");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "listener must receive zero connections"
+        );
     }
 
     #[test]
@@ -2786,7 +2901,12 @@ mod tests {
         h.insert(USER_AGENT, HeaderValue::from_static("ua"));
 
         let initial = Url::parse("https://example.com/a").unwrap();
-        let same = headers_for_hop(&initial, &Url::parse("https://example.com/b").unwrap(), Some(&h)).unwrap();
+        let same = headers_for_hop(
+            &initial,
+            &Url::parse("https://example.com/b").unwrap(),
+            Some(&h),
+        )
+        .unwrap();
         assert!(same.contains_key(AUTHORIZATION));
         assert!(same.contains_key(reqwest::header::COOKIE));
         assert!(same.contains_key("proxy-authorization"));
@@ -2799,9 +2919,18 @@ mod tests {
             "http://example.com/a",
         ] {
             let out = headers_for_hop(&initial, &Url::parse(cross).unwrap(), Some(&h)).unwrap();
-            assert!(!out.contains_key(AUTHORIZATION), "{cross} leaked authorization");
-            assert!(!out.contains_key(reqwest::header::COOKIE), "{cross} leaked cookie");
-            assert!(!out.contains_key("proxy-authorization"), "{cross} leaked proxy-authorization");
+            assert!(
+                !out.contains_key(AUTHORIZATION),
+                "{cross} leaked authorization"
+            );
+            assert!(
+                !out.contains_key(reqwest::header::COOKIE),
+                "{cross} leaked cookie"
+            );
+            assert!(
+                !out.contains_key("proxy-authorization"),
+                "{cross} leaked proxy-authorization"
+            );
             assert!(!out.contains_key("x-api-key"), "{cross} leaked x-api-key");
             assert!(out.contains_key(ACCEPT));
             assert!(out.contains_key(USER_AGENT));
@@ -2894,8 +3023,13 @@ mod tests {
 
         let glm_sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"search_result\\\":[{\\\"title\\\":\\\"GLM Docs\\\",\\\"link\\\":\\\"https://open.bigmodel.cn\\\",\\\"content\\\":\\\"BigModel API\\\"}]}\"}]}}\n";
         let rpc = parse_json_or_sse_data(glm_sse).unwrap();
-        let inner_txt = rpc.pointer("/result/content/0/text").unwrap().as_str().unwrap();
-        let g_hits = parse_generic_search_hits(&serde_json::from_str::<Value>(inner_txt).unwrap(), "glm", 5);
+        let inner_txt = rpc
+            .pointer("/result/content/0/text")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        let g_hits =
+            parse_generic_search_hits(&serde_json::from_str::<Value>(inner_txt).unwrap(), "glm", 5);
         assert_eq!(g_hits.len(), 1);
         assert_eq!(g_hits[0].title, "GLM Docs");
 

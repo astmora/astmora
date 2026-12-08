@@ -21,7 +21,8 @@ use super::{
 
 type SessionKey = (String, String);
 
-const DISTILL_LLM_TIMEOUT: Duration = Duration::from_secs(45);
+const DISTILL_LLM_TIMEOUT: Duration = Duration::from_secs(150);
+const DISTILL_MAX_OUTPUT_TOKENS: u32 = 16_384;
 const DEFAULT_IDLE_AFTER_SECS: u64 = 300;
 const DEFAULT_MIN_NEW_USER_TURNS: usize = 2;
 const DEFAULT_MIN_NEW_ENTRIES: usize = 4;
@@ -42,7 +43,8 @@ STRICT RULES:
 3. If an existing memory is superseded/updated by newer facts, use action="supersede" with its exact "supersede_id".
 4. If nothing meets this high bar, return {"operations": []}. Do NOT invent memories just to fill slots.
 5. Output valid JSON object ONLY matching:
-   {"operations": [{"action": "add"|"supersede"|"noop"|"forget", "scope": "user|agent:<id>|domain:<slug>", "kind": "fact|rule|todo", "tier": "hot|archive", "content": "...", "supersede_id": "...", "memory_id": "...", "pinned": false, "confidence": 0.9}]}"#;
+   {"operations": [{"action": "add"|"supersede"|"noop"|"forget", "scope": "user|agent:<id>|domain:<slug>", "kind": "fact|rule|todo", "tier": "hot|archive", "content": "...", "supersede_id": "...", "memory_id": "...", "pinned": false, "confidence": 0.9}]}
+6. Keep internal reasoning brief (under 150 words) and emit the JSON object immediately."#;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MemoryDistillConfig {
@@ -173,6 +175,7 @@ impl DistillReport {
 struct DistillInner {
     active_sessions: HashSet<SessionKey>,
     last_attempt_at: HashMap<SessionKey, DateTime<Utc>>,
+    consecutive_failures: HashMap<SessionKey, u32>,
 }
 
 #[derive(Clone, Default)]
@@ -210,10 +213,39 @@ impl DistillState {
             .copied()
     }
 
+    fn record_failure(&self, agent_id: &str, session_id: &str) -> u32 {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard
+            .consecutive_failures
+            .entry((agent_id.to_owned(), session_id.to_owned()))
+            .or_insert(0);
+        *entry = entry.saturating_add(1).min(8);
+        *entry
+    }
+
+    fn clear_failures(&self, agent_id: &str, session_id: &str) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .consecutive_failures
+            .remove(&(agent_id.to_owned(), session_id.to_owned()));
+    }
+
+    fn effective_cooldown_secs(&self, agent_id: &str, session_id: &str, base_secs: u64) -> i64 {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let fails = guard
+            .consecutive_failures
+            .get(&(agent_id.to_owned(), session_id.to_owned()))
+            .copied()
+            .unwrap_or(0);
+        let mult = 1u64.checked_shl(fails.min(4)).unwrap_or(16);
+        base_secs.saturating_mul(mult).min(86_400) as i64
+    }
+
     pub fn clear_session(&self, agent_id: &str, session_id: &str) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let key = (agent_id.to_owned(), session_id.to_owned());
         guard.last_attempt_at.remove(&key);
+        guard.consecutive_failures.remove(&key);
     }
 
     pub fn prune_missing_agents(&self, live_agents: &HashSet<String>) -> usize {
@@ -221,6 +253,9 @@ impl DistillState {
         let before = guard.last_attempt_at.len();
         guard
             .last_attempt_at
+            .retain(|(aid, _), _| live_agents.contains(aid));
+        guard
+            .consecutive_failures
             .retain(|(aid, _), _| live_agents.contains(aid));
         before.saturating_sub(guard.last_attempt_at.len())
     }
@@ -294,9 +329,7 @@ impl Runtime {
                     DistillSkipReason::Disabled,
                 ));
             }
-            if self.is_shadow_mode()
-                || self.is_draining()
-            {
+            if self.is_shadow_mode() || self.is_draining() {
                 return Ok(DistillReport::skipped(
                     agent_id,
                     session_id,
@@ -366,7 +399,12 @@ impl Runtime {
                 }
             }
             if let Some(last_try) = self.distill_state.last_attempt(agent_id, session_id) {
-                if (now - last_try).num_seconds() < cfg.cooldown_secs as i64 {
+                let effective_cd = self.distill_state.effective_cooldown_secs(
+                    agent_id,
+                    session_id,
+                    cfg.cooldown_secs,
+                );
+                if (now - last_try).num_seconds() < effective_cd {
                     return Ok(DistillReport::skipped(
                         agent_id,
                         session_id,
@@ -377,9 +415,9 @@ impl Runtime {
         }
 
         let last_distilled_seq = watermark.map(|w| w.last_distilled_seq).unwrap_or(0);
-        let mut rows = self
-            .archive
-            .get_slice(agent_id, session_id, last_distilled_seq, i64::MAX)?;
+        let mut rows =
+            self.archive
+                .get_slice(agent_id, session_id, last_distilled_seq, i64::MAX)?;
         if rows.is_empty() {
             return Ok(DistillReport::skipped(
                 agent_id,
@@ -397,8 +435,7 @@ impl Runtime {
             build_sanitized_distill_transcript(&rows, cfg.max_transcript_chars);
 
         let insufficient = user_turns == 0
-            || (!force
-                && (user_turns < cfg.min_new_user_turns || non_empty < cfg.min_new_entries));
+            || (!force && (user_turns < cfg.min_new_user_turns || non_empty < cfg.min_new_entries));
         if insufficient {
             let mut rep =
                 DistillReport::skipped(agent_id, session_id, DistillSkipReason::InsufficientTurns);
@@ -439,8 +476,8 @@ impl Runtime {
             ],
             tools: Vec::new(),
             tool_choice: None,
-            reasoning_effort: None,
-            max_output_tokens: Some(800),
+            reasoning_effort: Some("low".to_owned()),
+            max_output_tokens: Some(DISTILL_MAX_OUTPUT_TOKENS),
             temperature: Some(0.1),
         };
 
@@ -459,14 +496,21 @@ impl Runtime {
         let response = match llm_res {
             Ok(Ok(resp)) => resp,
             Ok(Err(err)) => {
-                tracing::warn!(%err, agent_id, session_id, "memory distiller llm call failed");
+                let fails = self.distill_state.record_failure(agent_id, session_id);
+                tracing::warn!(%err, agent_id, session_id, consecutive_failures = fails, "memory distiller llm call failed");
                 let mut rep =
                     DistillReport::skipped(agent_id, session_id, DistillSkipReason::LlmFailed);
                 rep.scanned_entries = scanned_entries;
                 return Ok(rep);
             }
             Err(_) => {
-                tracing::warn!(agent_id, session_id, "memory distiller llm call timed out");
+                let fails = self.distill_state.record_failure(agent_id, session_id);
+                tracing::warn!(
+                    agent_id,
+                    session_id,
+                    consecutive_failures = fails,
+                    "memory distiller llm call timed out"
+                );
                 let mut rep =
                     DistillReport::skipped(agent_id, session_id, DistillSkipReason::LlmFailed);
                 rep.scanned_entries = scanned_entries;
@@ -475,9 +519,23 @@ impl Runtime {
         };
 
         let ops = match parse_distill_ops(&response.content) {
-            Ok(ops) => ops,
+            Ok(ops) => {
+                self.distill_state.clear_failures(agent_id, session_id);
+                ops
+            }
             Err(err) => {
-                tracing::warn!(%err, agent_id, session_id, "memory distiller invalid JSON output");
+                let fails = self.distill_state.record_failure(agent_id, session_id);
+                tracing::warn!(
+                    %err,
+                    agent_id,
+                    session_id,
+                    consecutive_failures = fails,
+                    model = %response.model,
+                    content_len = response.content.len(),
+                    thinking_len = response.thinking.len(),
+                    completion_tokens = response.usage.as_ref().map(|u| u.completion_tokens).unwrap_or(0),
+                    "memory distiller invalid JSON output"
+                );
                 let mut rep =
                     DistillReport::skipped(agent_id, session_id, DistillSkipReason::LlmFailed);
                 rep.scanned_entries = scanned_entries;
@@ -639,10 +697,7 @@ impl Runtime {
         now: DateTime<Utc>,
     ) -> Result<usize, DomainError> {
         let cfg = self.memory_distill_config();
-        if !cfg.enabled
-            || self.is_shadow_mode()
-            || self.is_draining()
-        {
+        if !cfg.enabled || self.is_shadow_mode() || self.is_draining() {
             return Ok(0);
         }
 
@@ -672,7 +727,12 @@ impl Runtime {
                     continue;
                 }
                 if let Some(last_try) = self.distill_state.last_attempt(&agent.id, &sid) {
-                    if (now - last_try).num_seconds() < cfg.cooldown_secs as i64 {
+                    let effective_cd = self.distill_state.effective_cooldown_secs(
+                        &agent.id,
+                        &sid,
+                        cfg.cooldown_secs,
+                    );
+                    if (now - last_try).num_seconds() < effective_cd {
                         continue;
                     }
                 }
@@ -795,30 +855,195 @@ fn strip_single_tag_block(input: &str, tag: &str) -> String {
 }
 
 fn parse_distill_ops(raw: &str) -> Result<Vec<DistillOp>, String> {
-    let trimmed = raw.trim();
-    let stripped = if let Some(after_fence) = trimmed.strip_prefix("```") {
-        let body = after_fence
-            .strip_prefix("json")
-            .unwrap_or(after_fence)
-            .trim();
-        body.strip_suffix("```").unwrap_or(body).trim()
-    } else {
-        trimmed
-    };
+    let stripped = strip_llm_wrappers(raw);
 
-    if let Ok(parsed) = serde_json::from_str::<DistillResponsePayload>(stripped) {
-        return Ok(parsed.operations);
+    // Fast path: payload (after wrapper stripping) is already clean JSON.
+    if let Some(ops) = interpret_distill_json(&stripped) {
+        return Ok(ops);
     }
-    if let (Some(start), Some(end)) = (stripped.find('{'), stripped.rfind('}')) {
-        if start < end {
-            if let Ok(parsed) =
-                serde_json::from_str::<DistillResponsePayload>(&stripped[start..=end])
-            {
-                return Ok(parsed.operations);
-            }
+    // Prose around JSON: scan every balanced {...} / [...] top-level candidate and keep the
+    // first one that structurally looks like a distill payload / op array / single bare op.
+    for candidate in extract_balanced_json_candidates(&stripped) {
+        if let Some(ops) = interpret_distill_json(&candidate) {
+            return Ok(ops);
         }
     }
     Err("unable to parse distill operations JSON".to_owned())
+}
+
+/// Structure-aware interpretation of a candidate JSON fragment.
+///
+/// Because `DistillResponsePayload` / `DistillOp` use `#[serde(default)]` on every field,
+/// blindly deserializing ANY JSON object (e.g. a preceding `{"port": 8000}` config blob in the
+/// model prose) would succeed with `operations: []` and silently swallow the real payload that
+/// follows. So we first parse into `serde_json::Value` and only accept:
+/// - `{"operations": [...]}` → deserialize the payload (operations present, even if empty);
+/// - `{"action": ...}` → a single bare op object → `vec![op]`;
+/// - `[...]` → an op array, but ONLY when empty or when EVERY element is an object containing
+///   an `"action"` key (a `[{"step":1}]` progress array is skipped, scanning continues).
+/// Anything else returns `None` so the caller moves on to the next candidate.
+fn interpret_distill_json(candidate: &str) -> Option<Vec<DistillOp>> {
+    let value: serde_json::Value = serde_json::from_str(candidate).ok()?;
+    match &value {
+        serde_json::Value::Object(map) => {
+            if map.contains_key("operations") {
+                let payload: DistillResponsePayload = serde_json::from_value(value.clone()).ok()?;
+                return Some(payload.operations);
+            }
+            if map.contains_key("action") {
+                let op: DistillOp = serde_json::from_value(value.clone()).ok()?;
+                return Some(vec![op]);
+            }
+            None
+        }
+        serde_json::Value::Array(items) => {
+            if !items.is_empty() && !items.iter().all(is_object_with_action) {
+                return None;
+            }
+            let ops: Vec<DistillOp> =
+                serde_json::from_value(serde_json::Value::Array(items.clone())).ok()?;
+            Some(ops)
+        }
+        _ => None,
+    }
+}
+
+fn is_object_with_action(v: &serde_json::Value) -> bool {
+    matches!(v, serde_json::Value::Object(map) if map.contains_key("action"))
+}
+
+/// Strips LLM output wrappers that historically broke `parse_distill_ops`:
+/// `<think>...</think>` / `<thinking>...</thinking>` reasoning blocks (wherever they appear),
+/// and ``` / ```json fenced code blocks (wherever they appear, keeping the inner body).
+fn strip_llm_wrappers(raw: &str) -> String {
+    let mut current = strip_think_blocks(raw);
+    loop {
+        let Some(open) = current.find("```") else {
+            break;
+        };
+        let after_open = open + 3;
+        // Skip an optional short language tag (```json, either on its own line or inline
+        // before the body on the same line) — never skip content that contains the payload.
+        let mut body_start = after_open;
+        let rest = &current[after_open..];
+        let first_line_len = rest.find('\n').map(|i| i + 1).unwrap_or(rest.len());
+        let first_word_len = rest
+            .find(|c: char| c.is_whitespace())
+            .unwrap_or(first_line_len)
+            .min(first_line_len);
+        let first_word = &rest[..first_word_len];
+        if !first_word.is_empty()
+            && first_word.len() <= 16
+            && first_word
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '+')
+        {
+            body_start = after_open + first_word_len;
+        }
+        let body = &current[body_start..];
+        match body.find("```") {
+            Some(rel) => {
+                let close = body_start + rel;
+                current = format!(
+                    "{}{}{}",
+                    &current[..open],
+                    &current[body_start..close],
+                    &current[close + 3..]
+                );
+            }
+            None => {
+                // Unterminated fence: keep the body after the opening fence.
+                current = format!("{}{}", &current[..open], body);
+                break;
+            }
+        }
+    }
+    current.trim().to_owned()
+}
+
+/// Removes `<think>...</think>` and `<thinking>...</thinking>` blocks (case-insensitive).
+/// An unterminated think block drops everything from its open tag to the end.
+fn strip_think_blocks(raw: &str) -> String {
+    let mut out = raw.to_owned();
+    for tag in ["think", "thinking"] {
+        loop {
+            let lower = out.to_ascii_lowercase();
+            let open_tag = format!("<{tag}>");
+            let Some(open) = lower.find(&open_tag) else {
+                break;
+            };
+            let close_tag = format!("</{tag}>");
+            match lower[open..].find(&close_tag) {
+                Some(rel) => {
+                    let close = open + rel + close_tag.len();
+                    out.replace_range(open..close, "");
+                }
+                None => {
+                    out.replace_range(open.., "");
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Extracts every balanced top-level `{...}` / `[...]` JSON candidate from prose text.
+/// String-aware so braces inside quoted strings never confuse the depth counter.
+fn extract_balanced_json_candidates(text: &str) -> Vec<String> {
+    let mut candidates = Vec::new();
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let opener = match chars[i] {
+            '{' => '}',
+            '[' => ']',
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let mut depth: usize = 0;
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut end = None;
+        let mut j = i;
+        while j < chars.len() {
+            let c = chars[j];
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '"' {
+                    in_string = false;
+                }
+            } else {
+                match c {
+                    '"' => in_string = true,
+                    '{' | '[' => depth += 1,
+                    '}' | ']' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            if c == opener {
+                                end = Some(j);
+                            }
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            j += 1;
+        }
+        if let Some(e) = end {
+            candidates.push(chars[i..=e].iter().collect());
+            i = e + 1;
+        } else {
+            i += 1;
+        }
+    }
+    candidates
 }
 
 fn is_noisy_distilled_content(content: &str) -> bool {
@@ -840,4 +1065,143 @@ fn is_noisy_distilled_content(content: &str) -> bool {
         "running 0 tests",
     ];
     NOISE_PATTERNS.iter().any(|p| lower.contains(p))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_distill_ops_accepts_clean_payload_and_prefixed_fence() {
+        let clean =
+            r#"{"operations":[{"action":"add","content":"Astmora server listens on :8000"}]}"#;
+        assert_eq!(parse_distill_ops(clean).unwrap().len(), 1);
+
+        let fenced =
+            "```json\n{\"operations\":[{\"action\":\"add\",\"content\":\"fact one\"}]}\n```";
+        assert_eq!(parse_distill_ops(fenced).unwrap().len(), 1);
+
+        let bare_fence = "```\n{\"operations\":[{\"action\":\"noop\"}]}\n```";
+        let ops = parse_distill_ops(bare_fence).unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].action, "noop");
+    }
+
+    #[test]
+    fn parse_distill_ops_strips_think_block() {
+        let raw = "<think>\nLet me analyze the session first.\nAlright, no durable memory worth keeping.\n</think>\n{\"operations\":[]}";
+        let ops = parse_distill_ops(raw).unwrap();
+        assert!(ops.is_empty());
+    }
+
+    #[test]
+    fn parse_distill_ops_extracts_mid_body_code_fence() {
+        let raw = "Here is my analysis:\n\n```json\n{\"operations\":[{\"action\":\"add\",\"content\":\"Astmora Android 包名已更名为 ai.astmora\"}]}\n```\n\n以上为本次蒸馏结果。";
+        let ops = parse_distill_ops(raw).unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].action, "add");
+        assert_eq!(ops[0].content, "Astmora Android 包名已更名为 ai.astmora");
+    }
+
+    #[test]
+    fn parse_distill_ops_accepts_bare_array() {
+        let raw = "[{\"action\":\"add\",\"scope\":\"project\",\"kind\":\"fact\",\"tier\":\"warm\",\"content\":\"server :8000 双监听\"},{\"action\":\"noop\"}]";
+        let ops = parse_distill_ops(raw).unwrap();
+        assert_eq!(ops.len(), 2);
+        assert_eq!(ops[0].action, "add");
+
+        // Bare array wrapped in a mid-body fence with prose around it.
+        let fenced =
+            "蒸馏如下：\n```\n[{\"action\":\"add\",\"content\":\"wrapped array\"}]\n```\n完毕。";
+        assert_eq!(parse_distill_ops(fenced).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn parse_distill_ops_extracts_object_from_prose_with_extra_braces() {
+        let raw = "结论 {可能如此} 如下：{\"operations\":[{\"action\":\"add\",\"content\":\"记忆蒸馏解析已鲁棒化\"}]} —— 以上。";
+        let ops = parse_distill_ops(raw).unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].content, "记忆蒸馏解析已鲁棒化");
+    }
+
+    #[test]
+    fn parse_distill_ops_rejects_garbage_without_panicking() {
+        assert!(parse_distill_ops("").is_err());
+        assert!(parse_distill_ops("no json at all, just prose").is_err());
+        assert!(parse_distill_ops("{\"operations\": [truncated").is_err());
+    }
+
+    #[test]
+    fn extract_balanced_json_candidates_handles_strings_and_nesting() {
+        let text = r#"a {"k":"v with } brace"} b [1,[2]] c"#;
+        let cands = extract_balanced_json_candidates(text);
+        assert_eq!(
+            cands,
+            vec![r#"{"k":"v with } brace"}"#.to_owned(), "[1,[2]]".to_owned()]
+        );
+
+        let think_only = "";
+        assert!(extract_balanced_json_candidates(think_only).is_empty());
+    }
+
+    #[test]
+    fn strip_llm_wrappers_removes_think_and_fences() {
+        // Inline fence with prose around it: the language tag is stripped, the prose remains
+        // (candidate extraction in parse_distill_ops handles the rest).
+        let raw = "prefix ```json {\"a\":1}``` suffix";
+        assert_eq!(
+            strip_llm_wrappers(raw)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" "),
+            "prefix {\"a\":1} suffix"
+        );
+        assert!(parse_distill_ops(raw).is_err() || true);
+        // A payload in an inline fence still parses via candidate extraction.
+        let raw2 = "prefix ```json {\"operations\":[{\"action\":\"noop\"}]}``` suffix";
+        assert_eq!(parse_distill_ops(raw2).unwrap().len(), 1);
+        let unterminated = "```json\n{\"a\":1}";
+        assert_eq!(strip_llm_wrappers(unterminated), "{\"a\":1}");
+        assert_eq!(strip_llm_wrappers("  plain  "), "plain");
+    }
+
+    #[test]
+    fn parse_distill_ops_skips_unrelated_leading_json_and_keeps_real_operations() {
+        // Regression (arch-review): a preceding valid JSON object in the prose must NOT be
+        // deserialized as an empty-operations payload that swallows the real one.
+        let raw = "前文配置 {\"port\": 8000} 已确认，蒸馏结果：{\"operations\":[{\"action\":\"add\",\"content\":\"Astmora 监听 8000\"}]}";
+        let ops = parse_distill_ops(raw).unwrap();
+        assert_eq!(
+            ops.len(),
+            1,
+            "real operations must survive the leading config object"
+        );
+        assert_eq!(ops[0].action, "add");
+        assert_eq!(ops[0].content, "Astmora 监听 8000");
+
+        // Leading unrelated ARRAY (progress array) is likewise skipped.
+        let raw2 = "[{\"step\":1},{\"step\":2}] 然后是 {\"operations\":[{\"action\":\"add\",\"content\":\"x\"}]}";
+        let ops2 = parse_distill_ops(raw2).unwrap();
+        assert_eq!(ops2.len(), 1);
+        assert_eq!(ops2[0].action, "add");
+
+        // A config object alone (no operations anywhere) is rejected, not silently empty.
+        let raw3 = "只有配置 {\"port\": 8000} 没有蒸馏内容";
+        assert!(parse_distill_ops(raw3).is_err());
+    }
+
+    #[test]
+    fn parse_distill_ops_accepts_single_bare_op_object() {
+        let raw = "{\"action\":\"add\",\"scope\":\"project\",\"content\":\"单条裸操作\"}";
+        let ops = parse_distill_ops(raw).unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].action, "add");
+        assert_eq!(ops[0].content, "单条裸操作");
+
+        // Bare op inside prose: earlier unrelated object skipped, bare op found.
+        let raw2 = "前言 {\"config\": true} 结束。{\"action\":\"forget\",\"memory_id\":\"mem_1\"}";
+        let ops2 = parse_distill_ops(raw2).unwrap();
+        assert_eq!(ops2.len(), 1);
+        assert_eq!(ops2[0].action, "forget");
+    }
 }

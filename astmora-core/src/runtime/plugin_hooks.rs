@@ -166,7 +166,12 @@ fn build_declarative_prompt(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
-        .unwrap_or_else(|| format!("插件 `{}` 声明需人工审核此 `{tool_name}` 调用", hook.plugin_id));
+        .unwrap_or_else(|| {
+            format!(
+                "插件 `{}` 声明需人工审核此 `{tool_name}` 调用",
+                hook.plugin_id
+            )
+        });
 
     ToolApprovalPrompt {
         source: format!("plugin:{}", hook.plugin_id),
@@ -650,7 +655,8 @@ impl Runtime {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
-                        output.content = format!("{}\n\n[hook:{}] {}", output.content, hook.plugin_id, msg);
+                        output.content =
+                            format!("{}\n\n[hook:{}] {}", output.content, hook.plugin_id, msg);
                     }
                 }
                 "block" => {
@@ -784,12 +790,7 @@ impl Runtime {
                             );
                             match self
                                 .run_review_flow(
-                                    &ctx.agent,
-                                    &session,
-                                    tool_name,
-                                    prompt,
-                                    events,
-                                    cancel_rx,
+                                    &ctx.agent, &session, tool_name, prompt, events, cancel_rx,
                                 )
                                 .await
                             {

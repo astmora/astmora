@@ -524,11 +524,7 @@ impl ScheduleStore {
     }
 
     /// Cancel an active schedule. If `owner_agent_id` is `Some`, enforces agent ownership.
-    pub fn cancel(
-        &self,
-        id: &str,
-        owner_agent_id: Option<&str>,
-    ) -> Result<Schedule, DomainError> {
+    pub fn cancel(&self, id: &str, owner_agent_id: Option<&str>) -> Result<Schedule, DomainError> {
         let conn = self.conn.lock().expect("schedules sqlite mutex poisoned");
         let mut sched: Schedule = conn
             .query_row(
@@ -707,7 +703,9 @@ impl ScheduleStore {
 /// Format a UTC timestamp in Asia/Shanghai (+08:00) for clear model & user display.
 pub fn format_local_time(dt: DateTime<Utc>) -> String {
     let tz = default_tz();
-    dt.with_timezone(&tz).format("%Y-%m-%d %H:%M:%S +08:00").to_string()
+    dt.with_timezone(&tz)
+        .format("%Y-%m-%d %H:%M:%S +08:00")
+        .to_string()
 }
 
 /// Parse an absolute `run_at` timestamp (RFC3339 or local `YYYY-MM-DD HH:MM[:SS]` in +08:00).
@@ -823,7 +821,10 @@ mod tests {
         assert!(dup.is_err());
 
         // Not due before 10 minutes.
-        assert!(store.claim_due(base + Duration::minutes(9)).unwrap().is_empty());
+        assert!(store
+            .claim_due(base + Duration::minutes(9))
+            .unwrap()
+            .is_empty());
 
         // Due at 10 minutes; claimed once and marked completed so a second claim yields empty.
         let due = store.claim_due(base + Duration::minutes(10)).unwrap();
@@ -881,7 +882,10 @@ mod tests {
     #[test]
     fn parses_local_and_rfc3339_run_at_timestamps() {
         let local = parse_run_at("2026-11-25 18:30").unwrap();
-        assert_eq!(local, Utc.with_ymd_and_hms(2026, 11, 25, 10, 30, 0).unwrap());
+        assert_eq!(
+            local,
+            Utc.with_ymd_and_hms(2026, 11, 25, 10, 30, 0).unwrap()
+        );
 
         let rfc = parse_run_at("2026-11-25T18:30:00+08:00").unwrap();
         assert_eq!(rfc, local);

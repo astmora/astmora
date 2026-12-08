@@ -21,12 +21,57 @@ pub const GUARDIAN_SESSION_ID: &str = "guardian";
 pub const BUILDER_SESSION_ID: &str = "builder";
 /// Legacy alias preserved for backward-compatible session filtering & deserialization.
 pub const COACH_SESSION_ID: &str = "coach";
+pub const EVOLVE_SESSION_PREFIX: &str = "evolve-";
+pub const MIND_TACTICAL_SESSION_ID: &str = "mind-tactical";
+pub const MIND_OPS_SESSION_ID: &str = "mind-ops";
+pub const MIND_STRATEGY_SESSION_ID: &str = "mind-strategy";
+pub const HUB_MIND_SESSION_IDS: [&str; 3] = [
+    MIND_TACTICAL_SESSION_ID,
+    MIND_OPS_SESSION_ID,
+    MIND_STRATEGY_SESSION_ID,
+];
+
+pub fn is_hub_mind_session_id(session_id: &str) -> bool {
+    matches!(
+        session_id.trim(),
+        MIND_TACTICAL_SESSION_ID | MIND_OPS_SESSION_ID | MIND_STRATEGY_SESSION_ID
+    )
+}
+
+pub fn hub_mind_short_label(session_id: &str) -> &'static str {
+    match session_id.trim() {
+        MIND_TACTICAL_SESSION_ID => "统筹调度脑",
+        MIND_OPS_SESSION_ID => "守门自愈脑",
+        MIND_STRATEGY_SESSION_ID => "战略反思脑",
+        _ => "中枢常驻脑",
+    }
+}
+
+pub fn hub_mind_role_goal(session_id: &str) -> &'static str {
+    match session_id.trim() {
+        MIND_TACTICAL_SESSION_ID => "统筹调度脑 · 短期计划与工单派发",
+        MIND_OPS_SESSION_ID => "守门自愈脑 · 审批代决与故障自愈",
+        MIND_STRATEGY_SESSION_ID => "战略反思脑 · 深度复盘与长期探索",
+        _ => "中枢常驻脑 · 固定窗口",
+    }
+}
+
+pub fn evolve_session_id(target_agent_id: &str) -> String {
+    format!("{EVOLVE_SESSION_PREFIX}{}", target_agent_id.trim())
+}
+
+pub fn parse_evolve_target_id(session_id: &str) -> Option<&str> {
+    session_id
+        .strip_prefix(EVOLVE_SESSION_PREFIX)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
 
 pub fn is_triad_session_id(session_id: &str) -> bool {
     matches!(
         session_id,
         REVIEW_SESSION_ID | GUARDIAN_SESSION_ID | BUILDER_SESSION_ID | COACH_SESSION_ID
-    )
+    ) || parse_evolve_target_id(session_id).is_some()
 }
 
 pub fn triad_role_goal(session_id: &str) -> &'static str {
@@ -99,6 +144,10 @@ pub enum SessionStatus {
     #[default]
     Active,
     Closed,
+    /// Terminal for migrated-away conversations: business has moved to a successor session.
+    /// Patrol/auto-compact/issue-dispatch must never schedule work on a retired session
+    /// (unlike `Closed`, it is not warm-reusable and will not be reopened by issue routing).
+    Retired,
 }
 
 /// One message item inside a hot session JSON file (`sessions/<sid>.json`).
@@ -153,6 +202,9 @@ pub struct HotSession {
     pub kind: SessionKind,
     #[serde(default)]
     pub engine: SessionEngine,
+    /// Optional window-scoped API model override (`None` = inherit agent default / triad config).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     /// Optional legacy session-scoped target device ID (`None` = local device).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_device: Option<String>,
@@ -182,7 +234,7 @@ pub struct HotSession {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     /// Single capability mounted for this execution window (1 capability per window),
-    /// e.g. `"coding"`, `"media-production[ffmpeg-assemble]"`, or `"session-compact"`.
+    /// e.g. `"product-experience"`, `"incident-diagnostician"`, or `"session-compact"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capability: Option<String>,
     /// True when this Fork sub-session was spawned in detached non-blocking background mode.
@@ -214,6 +266,8 @@ pub struct SessionSummary {
     pub agent_id: String,
     pub kind: SessionKind,
     pub engine: SessionEngine,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_device: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -249,6 +303,7 @@ impl HotSession {
             agent_id: agent_id.into(),
             kind: SessionKind::Main,
             engine,
+            model: None,
             target_device: None,
             acp_device: None,
             acp_host_device: None,
@@ -274,17 +329,23 @@ impl HotSession {
 
     pub fn new_triad(agent_id: impl Into<String>, session_id: &str) -> Self {
         let now = Utc::now();
-        let canonical_id = match session_id {
-            GUARDIAN_SESSION_ID => GUARDIAN_SESSION_ID,
-            BUILDER_SESSION_ID => BUILDER_SESSION_ID,
-            COACH_SESSION_ID => COACH_SESSION_ID,
-            _ => REVIEW_SESSION_ID,
+        let (canonical_id, goal) = if let Some(target) = parse_evolve_target_id(session_id) {
+            (session_id.to_owned(), format!("进化复核 · {target}"))
+        } else {
+            let cid = match session_id {
+                GUARDIAN_SESSION_ID => GUARDIAN_SESSION_ID,
+                BUILDER_SESSION_ID => BUILDER_SESSION_ID,
+                COACH_SESSION_ID => COACH_SESSION_ID,
+                _ => REVIEW_SESSION_ID,
+            };
+            (cid.to_owned(), triad_role_goal(cid).to_owned())
         };
         Self {
-            id: canonical_id.to_owned(),
+            id: canonical_id,
             agent_id: agent_id.into(),
             kind: SessionKind::Review,
             engine: SessionEngine::Api,
+            model: None,
             target_device: None,
             acp_device: None,
             acp_host_device: None,
@@ -293,9 +354,46 @@ impl HotSession {
             acp_model: None,
             acp_usage: None,
             parent_session_id: Some(MAIN_SESSION_ID.to_owned()),
-            goal: Some(triad_role_goal(canonical_id).to_owned()),
+            goal: Some(goal),
             cwd: None,
             capability: None,
+            background: false,
+            keep_open: true,
+            status: SessionStatus::Active,
+            summary: None,
+            watermark_seq: 0,
+            activated_tool_groups: Vec::new(),
+            entries: Vec::new(),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    pub fn new_hub_mind(agent_id: impl Into<String>, session_id: &str) -> Self {
+        let now = Utc::now();
+        let canonical = match session_id.trim() {
+            MIND_TACTICAL_SESSION_ID => MIND_TACTICAL_SESSION_ID,
+            MIND_OPS_SESSION_ID => MIND_OPS_SESSION_ID,
+            MIND_STRATEGY_SESSION_ID => MIND_STRATEGY_SESSION_ID,
+            other => other,
+        };
+        Self {
+            id: canonical.to_owned(),
+            agent_id: agent_id.into(),
+            kind: SessionKind::Background,
+            engine: SessionEngine::Api,
+            model: None,
+            target_device: None,
+            acp_device: None,
+            acp_host_device: None,
+            acp_session_id: None,
+            acp_mode: None,
+            acp_model: None,
+            acp_usage: None,
+            parent_session_id: Some(MAIN_SESSION_ID.to_owned()),
+            goal: Some(hub_mind_role_goal(canonical).to_owned()),
+            cwd: None,
+            capability: Some("hub_mind".to_owned()),
             background: false,
             keep_open: true,
             status: SessionStatus::Active,
@@ -315,7 +413,9 @@ impl HotSession {
             SessionEngine::Acp { agent_id } => SessionEngine::Acp {
                 agent_id: agent_id.clone(),
             },
-            SessionEngine::Api if self.kind == SessionKind::Main => agent_default_engine.clone(),
+            SessionEngine::Api if self.kind == SessionKind::Main && self.id == MAIN_SESSION_ID => {
+                agent_default_engine.clone()
+            }
             SessionEngine::Api => SessionEngine::Api,
         }
     }
@@ -326,6 +426,7 @@ impl HotSession {
             agent_id: self.agent_id.clone(),
             kind: self.kind,
             engine: self.engine.clone(),
+            model: self.model.clone(),
             target_device: self.target_device.clone(),
             acp_device: self.acp_device.clone(),
             acp_session_id: self.acp_session_id.clone(),
@@ -356,15 +457,17 @@ impl HotSession {
                         .iter()
                         .map(|c| c.name.len() + c.arguments.to_string().len())
                         .sum::<usize>();
-                let raw_output_chars =
-                    if e.content.is_empty() && e.tool_calls.is_empty() && !e.responses_output.is_empty() {
-                        e.responses_output
-                            .iter()
-                            .map(|v| v.to_string().len())
-                            .sum::<usize>()
-                    } else {
-                        0
-                    };
+                let raw_output_chars = if e.content.is_empty()
+                    && e.tool_calls.is_empty()
+                    && !e.responses_output.is_empty()
+                {
+                    e.responses_output
+                        .iter()
+                        .map(|v| v.to_string().len())
+                        .sum::<usize>()
+                } else {
+                    0
+                };
                 let image_chars = e.images.len().saturating_mul(3000);
                 text_chars
                     .saturating_add(raw_output_chars)
@@ -449,7 +552,9 @@ impl HotSession {
 fn is_synthetic_image_entry(entry: &SessionEntry) -> bool {
     entry.role == MessageRole::User
         && (entry.content.starts_with("[Attached image(s) from read:")
-            || entry.content.starts_with("[Attached image(s) from file_read:"))
+            || entry
+                .content
+                .starts_with("[Attached image(s) from file_read:"))
 }
 
 fn is_turn_start_user(entry: &SessionEntry) -> bool {
@@ -514,6 +619,30 @@ impl SessionStore {
             return Ok(serde_json::from_str(&raw)?);
         }
         let session = HotSession::new_triad(agent_id, session_id);
+        atomic_write_json(&path, &session)?;
+        Ok(session)
+    }
+
+    pub async fn load_or_create_hub_mind(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+    ) -> Result<HotSession, DomainError> {
+        validate_id(agent_id)?;
+        validate_id(session_id)?;
+        if !is_hub_mind_session_id(session_id) {
+            return Err(DomainError::InvalidInput(format!(
+                "invalid hub mind session id '{session_id}'"
+            )));
+        }
+        let lock = self.session_lock(agent_id, session_id);
+        let _guard = lock.lock().await;
+        let path = self.paths.session_json_path(agent_id, session_id);
+        if path.exists() {
+            let raw = std::fs::read_to_string(&path)?;
+            return Ok(serde_json::from_str(&raw)?);
+        }
+        let session = HotSession::new_hub_mind(agent_id, session_id);
         atomic_write_json(&path, &session)?;
         Ok(session)
     }
@@ -731,6 +860,89 @@ impl SessionStore {
         session.updated_at = Utc::now();
         atomic_write_json(&path, &session)?;
         Ok(session)
+    }
+
+    /// Bind or clear a window-scoped API model override (`None` = inherit agent default).
+    pub async fn set_model(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+        model: Option<String>,
+    ) -> Result<HotSession, DomainError> {
+        validate_id(agent_id)?;
+        validate_id(session_id)?;
+        let normalized = model
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"));
+        let lock = self.session_lock(agent_id, session_id);
+        let _guard = lock.lock().await;
+        let path = self.paths.session_json_path(agent_id, session_id);
+        if !path.exists() {
+            return Err(DomainError::SessionNotFound {
+                agent_id: agent_id.to_owned(),
+                session_id: session_id.to_owned(),
+            });
+        }
+        let mut session: HotSession = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+        if session.model != normalized {
+            session.model = normalized;
+            session.updated_at = Utc::now();
+            atomic_write_json(&path, &session)?;
+        }
+        Ok(session)
+    }
+
+    /// Trim older entries from a persistent hot window on a clean `MessageRole::User` turn
+    /// boundary, keeping at most `max_entries` entries (or retaining the full final turn if it
+    /// alone exceeds `max_entries`). Leaves SQLite `ArchiveStore` history completely intact.
+    pub async fn trim_entries_on_user_boundary(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+        max_entries: usize,
+    ) -> Result<usize, DomainError> {
+        validate_id(agent_id)?;
+        validate_id(session_id)?;
+        let lock = self.session_lock(agent_id, session_id);
+        let _guard = lock.lock().await;
+        let path = self.paths.session_json_path(agent_id, session_id);
+        if !path.exists() {
+            return Err(DomainError::SessionNotFound {
+                agent_id: agent_id.to_owned(),
+                session_id: session_id.to_owned(),
+            });
+        }
+        let mut session: HotSession = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+        if max_entries == 0 {
+            let removed = session.entries.len();
+            if removed > 0 {
+                session.entries.clear();
+                session.updated_at = Utc::now();
+                atomic_write_json(&path, &session)?;
+            }
+            return Ok(removed);
+        }
+        if session.entries.len() <= max_entries {
+            return Ok(0);
+        }
+        let target_start = session.entries.len().saturating_sub(max_entries);
+        let cut = session.entries[target_start..]
+            .iter()
+            .position(is_turn_start_user)
+            .map(|offset| target_start + offset)
+            .or_else(|| {
+                session.entries[..target_start]
+                    .iter()
+                    .rposition(is_turn_start_user)
+            })
+            .unwrap_or(0);
+        if cut == 0 {
+            return Ok(0);
+        }
+        session.entries.drain(0..cut);
+        session.updated_at = Utc::now();
+        atomic_write_json(&path, &session)?;
+        Ok(cut)
     }
 
     /// Bind or unbind a session's target execution device (`None` = server local).
@@ -959,9 +1171,7 @@ impl SessionStore {
         }
 
         // Preserve at least one real User message when no summary exists.
-        let has_summary_after = new_summary
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
+        let has_summary_after = new_summary.as_deref().is_some_and(|s| !s.trim().is_empty())
             || session
                 .summary
                 .as_deref()
@@ -1014,6 +1224,71 @@ impl SessionStore {
         Ok(session)
     }
 
+    /// Reopen a closed/archived session (or refresh an active one) and optionally update its `goal`
+    /// when reusing a warm window for a related follow-up task.
+    pub async fn reopen_and_update_goal(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+        new_goal: Option<&str>,
+    ) -> Result<HotSession, DomainError> {
+        validate_id(agent_id)?;
+        validate_id(session_id)?;
+        let lock = self.session_lock(agent_id, session_id);
+        let _guard = lock.lock().await;
+        let path = self.paths.session_json_path(agent_id, session_id);
+        if !path.exists() {
+            return Err(DomainError::SessionNotFound {
+                agent_id: agent_id.to_owned(),
+                session_id: session_id.to_owned(),
+            });
+        }
+        let mut session: HotSession = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+        session.status = SessionStatus::Active;
+        if let Some(goal) = new_goal.map(str::trim).filter(|g| !g.is_empty()) {
+            session.goal = Some(goal.to_owned());
+        }
+        session.updated_at = Utc::now();
+        atomic_write_json(&path, &session)?;
+        Ok(session)
+    }
+
+    /// Mark a kept-open non-main hot session as `Retired` (business migrated elsewhere).
+    /// Unlike `Closed`, a retired session is terminal for scheduling: patrol/auto-compact and
+    /// issue-window reuse must skip it. Idempotent for already-retired sessions.
+    pub async fn mark_retired(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+        note: Option<&str>,
+    ) -> Result<HotSession, DomainError> {
+        validate_id(agent_id)?;
+        validate_id(session_id)?;
+        if session_id == MAIN_SESSION_ID || is_hub_mind_session_id(session_id) {
+            return Err(DomainError::ProtectedMainSession);
+        }
+        let lock = self.session_lock(agent_id, session_id);
+        let _guard = lock.lock().await;
+        let path = self.paths.session_json_path(agent_id, session_id);
+        if !path.exists() {
+            return Err(DomainError::SessionNotFound {
+                agent_id: agent_id.to_owned(),
+                session_id: session_id.to_owned(),
+            });
+        }
+        let mut session: HotSession = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+        if session.status == SessionStatus::Retired && note.is_none() {
+            return Ok(session);
+        }
+        session.status = SessionStatus::Retired;
+        if let Some(text) = note.map(str::trim).filter(|t| !t.is_empty()) {
+            session.goal = Some(format!("{}{}", session.goal.as_deref().unwrap_or(""), text));
+        }
+        session.updated_at = Utc::now();
+        atomic_write_json(&path, &session)?;
+        Ok(session)
+    }
+
     /// Close and remove a non-main hot session file (full history remains in SQLite `chat_history`).
     pub async fn close_and_remove(
         &self,
@@ -1022,7 +1297,7 @@ impl SessionStore {
     ) -> Result<(), DomainError> {
         validate_id(agent_id)?;
         validate_id(session_id)?;
-        if session_id == MAIN_SESSION_ID {
+        if session_id == MAIN_SESSION_ID || is_hub_mind_session_id(session_id) {
             return Err(DomainError::ProtectedMainSession);
         }
         let lock = self.session_lock(agent_id, session_id);
@@ -1052,7 +1327,10 @@ impl SessionStore {
 
     /// Clean up orphaned temporary `compact-*.json` (and legacy `surgery-*.json`) hot session files
     /// left behind by a previous crash/restart. Full transcripts remain permanently archived in SQLite `chat_history`.
-    pub async fn cleanup_orphan_compact_sessions(&self, agent_id: &str) -> Result<usize, DomainError> {
+    pub async fn cleanup_orphan_compact_sessions(
+        &self,
+        agent_id: &str,
+    ) -> Result<usize, DomainError> {
         validate_id(agent_id)?;
         let dir = self.paths.agent_sessions_dir(agent_id);
         if !dir.exists() {
@@ -1258,7 +1536,10 @@ mod tests {
             .unwrap();
 
         assert_eq!(patched.watermark_seq, 2);
-        assert_eq!(patched.summary.as_deref(), Some("Condensed summary of seq 2"));
+        assert_eq!(
+            patched.summary.as_deref(),
+            Some("Condensed summary of seq 2")
+        );
         assert_eq!(patched.entries.len(), 1);
         assert_eq!(patched.entries[0].seq, 3);
     }
@@ -1305,20 +1586,23 @@ mod tests {
             name: "read".into(),
             arguments: serde_json::json!({"path": "a.rs"}),
         };
-        let mk_role = |seq: i64, role: MessageRole, content: &str, tcs: Vec<ToolCall>, cid: Option<&str>| SessionEntry {
-            seq,
-            role,
-            content: content.to_owned(),
-            thinking: None,
-            images: Vec::new(),
-            tool_calls: tcs,
-            tool_call_id: cid.map(ToOwned::to_owned),
-            tool_name: cid.map(|_| "read".to_owned()),
-            tool_path: None,
-            tool_paths: Vec::new(),
-            responses_output: Vec::new(),
-            created_at: Utc::now(),
-        };
+        let mk_role =
+            |seq: i64, role: MessageRole, content: &str, tcs: Vec<ToolCall>, cid: Option<&str>| {
+                SessionEntry {
+                    seq,
+                    role,
+                    content: content.to_owned(),
+                    thinking: None,
+                    images: Vec::new(),
+                    tool_calls: tcs,
+                    tool_call_id: cid.map(ToOwned::to_owned),
+                    tool_name: cid.map(|_| "read".to_owned()),
+                    tool_path: None,
+                    tool_paths: Vec::new(),
+                    responses_output: Vec::new(),
+                    created_at: Utc::now(),
+                }
+            };
 
         // Single-turn marathon with pair (2->3), pair (4->5), and dangling trailing call c3 at seq 6.
         let s = store
@@ -1410,9 +1694,185 @@ mod tests {
             tool_name: None,
             tool_path: None,
             tool_paths: Vec::new(),
-            responses_output: vec![serde_json::json!({"type": "reasoning", "text": "r".repeat(270)})],
+            responses_output: vec![
+                serde_json::json!({"type": "reasoning", "text": "r".repeat(270)}),
+            ],
             created_at: Utc::now(),
         });
         assert!(s.estimated_tokens() > 1190);
+    }
+
+    #[test]
+    fn evolve_session_ids_preserve_target_and_pass_triad_check() {
+        let sid = evolve_session_id("intelligence-hub");
+        assert_eq!(sid, "evolve-intelligence-hub");
+        assert!(is_triad_session_id(&sid));
+        assert_eq!(parse_evolve_target_id(&sid), Some("intelligence-hub"));
+        let sess = HotSession::new_triad("audit-officer", &sid);
+        assert_eq!(sess.id, sid);
+        assert_eq!(sess.kind, SessionKind::Review);
+        assert_eq!(sess.goal.as_deref(), Some("进化复核 · intelligence-hub"));
+    }
+
+    #[tokio::test]
+    async fn trim_entries_on_user_boundary_preserves_complete_turns_and_tool_chains() {
+        let dir = tempdir().unwrap();
+        let store = SessionStore::new(DataPaths::from_data_dir(dir.path()));
+        store
+            .load_or_create_hub_mind("intelligence-hub", MIND_TACTICAL_SESSION_ID)
+            .await
+            .unwrap();
+
+        let mk_role_entry = |seq: i64, role: MessageRole, tool_calls: Vec<ToolCall>, call_id: Option<&str>| SessionEntry {
+            seq,
+            role,
+            content: format!("entry-{seq}"),
+            thinking: None,
+            images: Vec::new(),
+            tool_calls,
+            tool_call_id: call_id.map(ToOwned::to_owned),
+            tool_name: None,
+            tool_path: None,
+            tool_paths: Vec::new(),
+            responses_output: Vec::new(),
+            created_at: Utc::now(),
+        };
+        let tc1 = ToolCall {
+            id: "call_1".into(),
+            name: "hub_overview".into(),
+            arguments: Value::Null,
+        };
+        let tc2 = ToolCall {
+            id: "call_2".into(),
+            name: "hub_manage_tasks".into(),
+            arguments: Value::Null,
+        };
+
+        // Turn 1: seq 1(U) 2(A+tc) 3(T) 4(A)
+        // Turn 2: seq 5(U) 6(A+tc) 7(T) 8(A)
+        // Turn 3: seq 9(U) 10(A)
+        store
+            .append_entries(
+                "intelligence-hub",
+                MIND_TACTICAL_SESSION_ID,
+                vec![
+                    mk_role_entry(1, MessageRole::User, vec![], None),
+                    mk_role_entry(2, MessageRole::Assistant, vec![tc1], None),
+                    mk_role_entry(3, MessageRole::Tool, vec![], Some("call_1")),
+                    mk_role_entry(4, MessageRole::Assistant, vec![], None),
+                    mk_role_entry(5, MessageRole::User, vec![], None),
+                    mk_role_entry(6, MessageRole::Assistant, vec![tc2.clone()], None),
+                    mk_role_entry(7, MessageRole::Tool, vec![], Some("call_2")),
+                    mk_role_entry(8, MessageRole::Assistant, vec![], None),
+                    mk_role_entry(9, MessageRole::User, vec![], None),
+                    mk_role_entry(10, MessageRole::Assistant, vec![], None),
+                ],
+            )
+            .await
+            .unwrap();
+
+        // max_entries = 5 => target_start = 5 (Assistant seq=6), aligns forward to seq=9 (User).
+        let removed = store
+            .trim_entries_on_user_boundary("intelligence-hub", MIND_TACTICAL_SESSION_ID, 5)
+            .await
+            .unwrap();
+        assert_eq!(removed, 8);
+        let after = store
+            .get("intelligence-hub", MIND_TACTICAL_SESSION_ID)
+            .await
+            .unwrap();
+        let seqs: Vec<i64> = after.entries.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![9, 10]);
+
+        // If the final turn itself is longer than max_entries, keep that entire turn intact.
+        store
+            .append_entries(
+                "intelligence-hub",
+                MIND_TACTICAL_SESSION_ID,
+                vec![
+                    mk_role_entry(11, MessageRole::User, vec![], None),
+                    mk_role_entry(12, MessageRole::Assistant, vec![tc2], None),
+                    mk_role_entry(13, MessageRole::Tool, vec![], Some("call_2")),
+                    mk_role_entry(14, MessageRole::Tool, vec![], Some("call_2")),
+                    mk_role_entry(15, MessageRole::Assistant, vec![], None),
+                ],
+            )
+            .await
+            .unwrap();
+        let removed2 = store
+            .trim_entries_on_user_boundary("intelligence-hub", MIND_TACTICAL_SESSION_ID, 3)
+            .await
+            .unwrap();
+        assert_eq!(removed2, 2); // drops Turn 3 (seq 9,10), keeps full Turn 4 (seq 11..=15)
+        let after2 = store
+            .get("intelligence-hub", MIND_TACTICAL_SESSION_ID)
+            .await
+            .unwrap();
+        let seqs2: Vec<i64> = after2.entries.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs2, vec![11, 12, 13, 14, 15]);
+    }
+
+    #[tokio::test]
+    async fn hub_mind_sessions_bootstrap_idempotently_and_reject_retire_or_delete() {
+        let dir = tempdir().unwrap();
+        let paths = DataPaths::from_data_dir(dir.path());
+        let store = SessionStore::new(paths.clone());
+
+        for sid in HUB_MIND_SESSION_IDS {
+            let s = store
+                .load_or_create_hub_mind("intelligence-hub", sid)
+                .await
+                .unwrap();
+            assert_eq!(s.id, sid);
+            assert!(s.keep_open);
+            assert!(!s.background);
+            assert_eq!(s.capability.as_deref(), Some("hub_mind"));
+            assert_eq!(s.model, None);
+        }
+
+        store
+            .append_entries(
+                "intelligence-hub",
+                MIND_OPS_SESSION_ID,
+                vec![mk_entry(1, "persistent ops note")],
+            )
+            .await
+            .unwrap();
+        let reloaded = store
+            .load_or_create_hub_mind("intelligence-hub", MIND_OPS_SESSION_ID)
+            .await
+            .unwrap();
+        assert_eq!(reloaded.entries.len(), 1);
+
+        // Create an orphan bg-* file and run cleanup_orphan_background_sessions:
+        let mut bg = HotSession::new_main("intelligence-hub");
+        bg.id = "bg-orphan-1234".into();
+        bg.kind = SessionKind::Background;
+        store.create(&bg).await.unwrap();
+
+        let cleaned = store
+            .cleanup_orphan_background_sessions("intelligence-hub")
+            .await
+            .unwrap();
+        assert_eq!(cleaned, 1);
+        assert!(paths
+            .session_json_path("intelligence-hub", MIND_OPS_SESSION_ID)
+            .exists());
+        assert!(!paths
+            .session_json_path("intelligence-hub", "bg-orphan-1234")
+            .exists());
+
+        for sid in HUB_MIND_SESSION_IDS {
+            let del_err = store
+                .close_and_remove("intelligence-hub", sid)
+                .await
+                .unwrap_err();
+            assert!(matches!(del_err, DomainError::ProtectedMainSession));
+            let ret_err = store
+                .mark_retired("intelligence-hub", sid, Some("nope"))
+                .await
+                .unwrap_err();
+            assert!(matches!(ret_err, DomainError::ProtectedMainSession));
+        }
     }
 }

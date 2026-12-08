@@ -22,11 +22,7 @@ use crate::{
     llm::ImageAttachment,
 };
 
-use super::{
-    engine::Runtime,
-    meta_tools::str_arg,
-    tools::ToolExecutionOutput,
-};
+use super::{engine::Runtime, meta_tools::str_arg, tools::ToolExecutionOutput};
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 const DEFAULT_MCP_TIMEOUT_SECS: u64 = 45;
@@ -264,7 +260,10 @@ impl McpClientManager {
 
         let probe = match spec.transport {
             McpTransport::Stdio => self.stdio_list_tools(spec, &fp, timeout, cancel_rx).await?,
-            McpTransport::Http => self.http_list_tools(spec, &fp, refresh, timeout, cancel_rx).await?,
+            McpTransport::Http => {
+                self.http_list_tools(spec, &fp, refresh, timeout, cancel_rx)
+                    .await?
+            }
         };
 
         self.tools_cache.lock().await.insert(
@@ -328,7 +327,15 @@ impl McpClientManager {
         let (vault_env, _) = self.resolve_vault_env(spec);
         let slot = self.get_stdio_slot(&spec.id).await;
         let mut guard = slot.lock().await;
-        let conn = ensure_stdio_conn(&mut guard, spec, fp, &vault_env, timeout, cancel_rx.as_deref_mut()).await?;
+        let conn = ensure_stdio_conn(
+            &mut guard,
+            spec,
+            fp,
+            &vault_env,
+            timeout,
+            cancel_rx.as_deref_mut(),
+        )
+        .await?;
 
         let mut tools = Vec::new();
         let mut cursor: Option<String> = None;
@@ -384,11 +391,16 @@ impl McpClientManager {
         let (vault_env, _) = self.resolve_vault_env(spec);
         let slot = self.get_stdio_slot(&spec.id).await;
         let mut guard = slot.lock().await;
-        let conn = ensure_stdio_conn(&mut guard, spec, fp, &vault_env, timeout, cancel_rx.as_deref_mut()).await?;
-        match conn
-            .rpc_request(method, params, timeout, cancel_rx)
-            .await
-        {
+        let conn = ensure_stdio_conn(
+            &mut guard,
+            spec,
+            fp,
+            &vault_env,
+            timeout,
+            cancel_rx.as_deref_mut(),
+        )
+        .await?;
+        match conn.rpc_request(method, params, timeout, cancel_rx).await {
             Ok(v) => Ok(v),
             Err(e) => {
                 let transport = e.is_transport();
@@ -425,7 +437,14 @@ impl McpClientManager {
                 None => json!({}),
             };
             let res = self
-                .http_rpc(spec, fp, "tools/list", params, timeout, cancel_rx.as_deref_mut())
+                .http_rpc(
+                    spec,
+                    fp,
+                    "tools/list",
+                    params,
+                    timeout,
+                    cancel_rx.as_deref_mut(),
+                )
                 .await?;
             tools.extend(parse_tool_list_page(&res));
             cursor = res
@@ -497,7 +516,13 @@ impl McpClientManager {
                 cancel_rx.as_deref_mut(),
             )
             .await
-            .map_err(|e| format!("MCP HTTP initialize failed for '{}': {}", spec.id, e.into_msg()))?;
+            .map_err(|e| {
+                format!(
+                    "MCP HTTP initialize failed for '{}': {}",
+                    spec.id,
+                    e.into_msg()
+                )
+            })?;
 
         let init_result = extract_jsonrpc_result(init_val.as_ref(), "initialize")?;
         let protocol_version = init_result
@@ -556,7 +581,9 @@ impl McpClientManager {
                 .await?;
             let req_id = {
                 let mut map = self.http_sessions.lock().await;
-                let entry = map.entry(spec.id.clone()).or_insert_with(|| session.clone());
+                let entry = map
+                    .entry(spec.id.clone())
+                    .or_insert_with(|| session.clone());
                 let id = entry.next_id;
                 entry.next_id += 1;
                 session.session_id = entry.session_id.clone();
@@ -595,11 +622,18 @@ impl McpClientManager {
                     continue;
                 }
                 Err(err) => {
-                    return Err(format!("MCP HTTP {method} failed for '{}': {}", spec.id, err.into_msg()));
+                    return Err(format!(
+                        "MCP HTTP {method} failed for '{}': {}",
+                        spec.id,
+                        err.into_msg()
+                    ));
                 }
             }
         }
-        Err(format!("MCP HTTP {method} failed for '{}': session re-initialization exhausted", spec.id))
+        Err(format!(
+            "MCP HTTP {method} failed for '{}': session re-initialization exhausted",
+            spec.id
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -665,8 +699,9 @@ impl McpClientManager {
                 return Ok((resp_sid, None));
             }
             if content_type.contains("text/event-stream") {
-                let msg = parse_sse_jsonrpc(&text, expected_id)
-                    .ok_or_else(|| HttpRpcErr::Other("no matching JSON-RPC payload in SSE stream".into()))?;
+                let msg = parse_sse_jsonrpc(&text, expected_id).ok_or_else(|| {
+                    HttpRpcErr::Other("no matching JSON-RPC payload in SSE stream".into())
+                })?;
                 return Ok((resp_sid, Some(msg)));
             }
             let parsed: Value = serde_json::from_str(&text)
@@ -750,14 +785,20 @@ async fn spawn_stdio_conn(
     cmd.process_group(0);
     for (k, v) in vault_env {
         // Explicit process env overrides take precedence; otherwise inject from Credential Vault.
-        if std::env::var_os(k).map(|val| val.is_empty()).unwrap_or(true) {
+        if std::env::var_os(k)
+            .map(|val| val.is_empty())
+            .unwrap_or(true)
+        {
             cmd.env(k, v);
         }
     }
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to spawn stdio MCP server '{}' ({command}): {e}", spec.id))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        format!(
+            "failed to spawn stdio MCP server '{}' ({command}): {e}",
+            spec.id
+        )
+    })?;
 
     let stdin = child
         .stdin
@@ -847,20 +888,24 @@ async fn spawn_stdio_conn(
     let remaining = timeout
         .saturating_sub(started.elapsed())
         .max(Duration::from_millis(50));
-    run_with_timeout_and_cancel(conn.write_message(&notif), remaining, cancel_rx.as_deref_mut())
-        .await
-        .map_err(|e| {
-            format!(
-                "MCP stdio notifications/initialized failed for '{}': {e}",
-                spec.id
-            )
-        })?
-        .map_err(|e| {
-            format!(
-                "MCP stdio notifications/initialized failed for '{}': {e}",
-                spec.id
-            )
-        })?;
+    run_with_timeout_and_cancel(
+        conn.write_message(&notif),
+        remaining,
+        cancel_rx.as_deref_mut(),
+    )
+    .await
+    .map_err(|e| {
+        format!(
+            "MCP stdio notifications/initialized failed for '{}': {e}",
+            spec.id
+        )
+    })?
+    .map_err(|e| {
+        format!(
+            "MCP stdio notifications/initialized failed for '{}': {e}",
+            spec.id
+        )
+    })?;
 
     Ok(conn)
 }
@@ -902,7 +947,11 @@ impl StdioMcpConn {
                     .await
                     .map_err(StdioRpcError::Transport)?;
                 if n == 0 {
-                    let err_tail = stderr_tail.lock().expect("stderr tail poisoned").trim().to_owned();
+                    let err_tail = stderr_tail
+                        .lock()
+                        .expect("stderr tail poisoned")
+                        .trim()
+                        .to_owned();
                     return Err(StdioRpcError::Transport(if err_tail.is_empty() {
                         format!("MCP stdio server closed stdout before replying to `{method}`")
                     } else {
@@ -1062,7 +1111,8 @@ fn parse_sse_jsonrpc(body: &str, expected_id: Option<u64>) -> Option<Value> {
             Some(id) if id_matches(val.get("id"), id) => Some(val),
             None => Some(val),
             Some(_) => {
-                if fallback.is_none() && (val.get("result").is_some() || val.get("error").is_some()) {
+                if fallback.is_none() && (val.get("result").is_some() || val.get("error").is_some())
+                {
                     fallback = Some(val);
                 }
                 None
@@ -1159,13 +1209,19 @@ fn parse_mcp_call_result(result: &Value) -> McpCallOutcome {
                             });
                             text_parts.push(format!("[image attachment: {mime}]"));
                         } else {
-                            text_parts.push(format!("[image omitted: {mime}, {} base64 bytes]", clean.len()));
+                            text_parts.push(format!(
+                                "[image omitted: {mime}, {} base64 bytes]",
+                                clean.len()
+                            ));
                         }
                     }
                 }
                 "resource" => {
                     if let Some(res) = item.get("resource") {
-                        let uri = res.get("uri").and_then(Value::as_str).unwrap_or("(resource)");
+                        let uri = res
+                            .get("uri")
+                            .and_then(Value::as_str)
+                            .unwrap_or("(resource)");
                         if let Some(t) = res.get("text").and_then(Value::as_str) {
                             text_parts.push(format!("[resource {uri}]\n{t}"));
                         } else {
@@ -1263,11 +1319,11 @@ fn truncate_utf8(input: &str, max_bytes: usize) -> String {
 }
 
 /// Resolve enabled MCP servers accessible to the given agent & session under single-capability scoping:
-/// - Global servers (`pack_id = None`) are accessible everywhere.
-/// - Pack-bound servers (`pack_id = Some(pid)`) are accessible to:
+/// - Global servers (`plugin_id = None`) are accessible everywhere.
+/// - Plugin-bound servers (`plugin_id = Some(pid)`) are accessible to:
 ///   - `intelligence-hub` (architect / forge privilege),
 ///   - any `Fork` / `Background` window whose mounted `session.capability` matches `pid`,
-///   - any `Main` session (or unscoped window) whose `agent.capability_packs` contains `pid`.
+///   - any `Main` session (or unscoped window) whose `agent.plugins` contains `pid`.
 pub fn resolve_session_mcp_servers(
     paths: &DataPaths,
     agent: &AgentConfig,
@@ -1290,7 +1346,7 @@ pub fn resolve_session_mcp_servers(
             }
             true
         })
-        .filter(|s| match s.pack_id.as_deref() {
+        .filter(|s| match s.plugin_id.as_deref() {
             None => true,
             Some(pid) => {
                 if agent.is_hub {
@@ -1301,10 +1357,7 @@ pub fn resolve_session_mcp_servers(
                         return cap == pid;
                     }
                 }
-                agent
-                    .capability_packs
-                    .iter()
-                    .any(|raw| parse_capability_id(raw) == Some(pid))
+                agent.has_plugin(pid)
             }
         })
         .collect();
@@ -1325,9 +1378,9 @@ pub fn render_mcp_prompt_section(servers: &[McpServerSpec]) -> String {
             McpTransport::Http => "http",
         };
         let scope = s
-            .pack_id
+            .plugin_id
             .as_deref()
-            .map(|p| format!("pack:{p}"))
+            .map(|p| format!("plugin:{p}"))
             .unwrap_or_else(|| "global".to_owned());
         let desc = if s.description.trim().is_empty() {
             "external MCP tool server"
@@ -1358,7 +1411,12 @@ impl Runtime {
             )));
         }
         self.mcp
-            .list_tools(&spec, true, Duration::from_secs(DEFAULT_MCP_TIMEOUT_SECS), None)
+            .list_tools(
+                &spec,
+                true,
+                Duration::from_secs(DEFAULT_MCP_TIMEOUT_SECS),
+                None,
+            )
             .await
             .map_err(DomainError::Storage)
     }
@@ -1371,10 +1429,36 @@ impl Runtime {
         args: &Value,
         cancel_rx: &mut watch::Receiver<bool>,
     ) -> ToolExecutionOutput {
+        self.exec_mcp_call_scoped(agent, session, args, cancel_rx, None)
+            .await
+    }
+
+    /// `plugin_scope` limits plugin-bound servers to one mounted capability.
+    /// Global servers (`plugin_id` empty) stay visible. `None` keeps the agent's normal set.
+    pub(super) async fn exec_mcp_call_scoped(
+        &self,
+        agent: &AgentConfig,
+        session: &HotSession,
+        args: &Value,
+        cancel_rx: &mut watch::Receiver<bool>,
+        plugin_scope: Option<&str>,
+    ) -> ToolExecutionOutput {
         let action = str_arg(args, "action")
             .unwrap_or("list_servers")
             .to_ascii_lowercase();
-        let allowed = resolve_session_mcp_servers(self.agents.paths(), agent, session);
+        let mut allowed = resolve_session_mcp_servers(self.agents.paths(), agent, session);
+        if let Some(scope) = plugin_scope.map(str::trim).filter(|s| !s.is_empty()) {
+            allowed.retain(|server| {
+                match server
+                    .plugin_id
+                    .as_deref()
+                    .or_else(|| server.id.strip_prefix("plugin-"))
+                {
+                    None => true,
+                    Some(pid) => pid == scope,
+                }
+            });
+        }
 
         match action.as_str() {
             "list_servers" => {
@@ -1401,7 +1485,7 @@ impl Runtime {
                             "mcp_id": s.id,
                             "transport": s.transport,
                             "description": s.description,
-                            "pack_id": s.pack_id,
+                            "plugin_id": s.plugin_id,
                             "env_keys_present": env_status,
                         })
                     })
@@ -1620,7 +1704,7 @@ while True:
             args: vec!["-c".to_owned(), script.to_owned()],
             url: None,
             env_keys: Vec::new(),
-            pack_id: None,
+            plugin_id: None,
             enabled: true,
             updated_at: chrono::Utc::now(),
         }
@@ -1679,7 +1763,9 @@ while True:
     async fn read_bounded_line_is_bounded_and_line_aware() {
         let mut reader = BufReader::new(&b"{\"a\":1}\n{\"b\":2}\n"[..]);
         let mut out = Vec::new();
-        let n = read_bounded_line(&mut reader, &mut out, 1024).await.unwrap();
+        let n = read_bounded_line(&mut reader, &mut out, 1024)
+            .await
+            .unwrap();
         assert_eq!(n, 8);
         assert_eq!(out, b"{\"a\":1}\n");
 
@@ -1708,7 +1794,10 @@ while True:
         let pid1 = call_pid(&mgr, &spec, t).await;
         let bad = mgr.call_tool(&spec, "bad", json!({}), t, None).await;
         let err = bad.expect_err("bad param must return an error");
-        assert!(err.contains("-32602"), "expected JSON-RPC -32602, got: {err}");
+        assert!(
+            err.contains("-32602"),
+            "expected JSON-RPC -32602, got: {err}"
+        );
         let pid2 = call_pid(&mgr, &spec, t).await;
         assert_eq!(
             pid1, pid2,
@@ -1717,7 +1806,10 @@ while True:
 
         // Transport break must still reset the connection (new pid).
         let died = mgr.call_tool(&spec, "die", json!({}), t, None).await;
-        assert!(died.is_err(), "closed stdout must surface a transport error");
+        assert!(
+            died.is_err(),
+            "closed stdout must surface a transport error"
+        );
         let pid3 = call_pid(&mgr, &spec, t).await;
         assert_ne!(pid2, pid3, "transport break must restart the stdio conn");
         mgr.shutdown().await;
@@ -1746,7 +1838,10 @@ while True:
             .trim()
             .parse()
             .expect("grandchild pid");
-        assert!(!pid_gone(grandchild), "grandchild should be alive before invalidate");
+        assert!(
+            !pid_gone(grandchild),
+            "grandchild should be alive before invalidate"
+        );
 
         mgr.invalidate("issue11-orphan").await;
 
@@ -1790,7 +1885,10 @@ while True:
             res.is_ok(),
             "call_tool blocked >1.5s: stdin write bypasses timeout/cancel and wedges the slot"
         );
-        assert!(res.unwrap().is_err(), "blocked write must surface a timeout error");
+        assert!(
+            res.unwrap().is_err(),
+            "blocked write must surface a timeout error"
+        );
         assert!(elapsed < Duration::from_millis(1500));
 
         tokio::time::timeout(Duration::from_millis(1500), mgr.invalidate("issue11-write"))

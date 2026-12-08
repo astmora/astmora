@@ -63,10 +63,7 @@ fn protocol_parse_accepts_aliases() {
         Protocol::parse("anthropic_messages"),
         Ok(Protocol::AnthropicMessages)
     );
-    assert_eq!(
-        Protocol::parse("messages"),
-        Ok(Protocol::AnthropicMessages)
-    );
+    assert_eq!(Protocol::parse("messages"), Ok(Protocol::AnthropicMessages));
     // 空串等价于 openai_chat（与 `Protocol` 的 `Default` 一致）。
     assert_eq!(Protocol::parse(""), Ok(Protocol::OpenAiChat));
 }
@@ -139,10 +136,7 @@ fn protocol_default_path_is_stable() {
     assert_eq!(Protocol::AnthropicMessages.default_path(), "/v1/messages");
     assert_eq!(Protocol::OpenAiChat.as_str(), "openai_chat");
     assert_eq!(Protocol::OpenAiResponses.as_str(), "openai_responses");
-    assert_eq!(
-        Protocol::AnthropicMessages.as_str(),
-        "anthropic_messages"
-    );
+    assert_eq!(Protocol::AnthropicMessages.as_str(), "anthropic_messages");
     assert_eq!(Protocol::default(), Protocol::OpenAiChat);
 }
 

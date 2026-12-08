@@ -443,7 +443,13 @@ pub fn inspect_repo_status(cwd: &Path) -> Option<GitRepoStatus> {
     } else {
         vec![
             &["-c", "core.quotepath=false", "diff", "--numstat"],
-            &["-c", "core.quotepath=false", "diff", "--cached", "--numstat"],
+            &[
+                "-c",
+                "core.quotepath=false",
+                "diff",
+                "--cached",
+                "--numstat",
+            ],
         ]
     };
     for batch_args in numstat_batches {
@@ -455,8 +461,14 @@ pub fn inspect_repo_status(cwd: &Path) -> Option<GitRepoStatus> {
             if out.status.success() {
                 for line in String::from_utf8_lossy(&out.stdout).lines() {
                     let mut cols = line.split('\t');
-                    let add = cols.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
-                    let del = cols.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+                    let add = cols
+                        .next()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let del = cols
+                        .next()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(0);
                     let path = cols.next().unwrap_or("").trim();
                     if let Some(entry) = files_map.get_mut(path) {
                         if has_head {
@@ -669,9 +681,7 @@ pub fn capture_shadow_tree(repo_root: &Path, scratch_dir: &Path) -> Result<Strin
     let safe_untracked: Vec<String> = untracked
         .into_iter()
         .filter(|rel| {
-            if rel.starts_with(".data/")
-                || rel == ".data"
-                || rel.starts_with(".astmora/worktrees/")
+            if rel.starts_with(".data/") || rel == ".data" || rel.starts_with(".astmora/worktrees/")
             {
                 return false;
             }
@@ -691,7 +701,9 @@ pub fn capture_shadow_tree(repo_root: &Path, scratch_dir: &Path) -> Result<Strin
             .args(chunk)
             .env("GIT_INDEX_FILE", &idx_path)
             .current_dir(repo_root);
-        let out = cmd.output().map_err(|e| format!("git add untracked: {e}"))?;
+        let out = cmd
+            .output()
+            .map_err(|e| format!("git add untracked: {e}"))?;
         if !out.status.success() {
             return Err(format!(
                 "git add untracked failed: {}",
@@ -797,7 +809,8 @@ pub fn restore_shadow_tree(
         let mut parts = line.splitn(2, '\t');
         let status = parts.next().unwrap_or("").trim();
         let path = parts.next().unwrap_or("").trim();
-        if path.is_empty() || path.starts_with(".data/") || path.starts_with(".astmora/worktrees/") {
+        if path.is_empty() || path.starts_with(".data/") || path.starts_with(".astmora/worktrees/")
+        {
             continue;
         }
         // `target_tree -> current_tree`:
@@ -979,7 +992,14 @@ pub fn load_tree_diff(
     validate_git_rev(tree_after)?;
     run_git_diff(
         repo_root,
-        &["diff", tree_before, tree_after, "--no-color", "--unified=3", "--"],
+        &[
+            "diff",
+            tree_before,
+            tree_after,
+            "--no-color",
+            "--unified=3",
+            "--",
+        ],
         false,
     )
 }
@@ -1434,7 +1454,13 @@ pub fn render_diff_files_excerpt(files: &[DiffFile], max_chars: usize) -> String
 
 pub fn list_untracked_files(repo_root: &Path) -> Vec<String> {
     let Ok(out) = Command::new("git")
-        .args(["-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard"])
+        .args([
+            "-c",
+            "core.quotepath=false",
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+        ])
         .current_dir(repo_root)
         .output()
     else {
@@ -1551,13 +1577,21 @@ mod tests {
         init_repo(&repo);
 
         // User stages a legitimate edit BEFORE the turn; shadow snapshot MUST leave user's index intact.
-        std::fs::write(repo.join("lib.rs"), "line1\nSTAGED_BY_USER\nline3\nline4\nline5\n").unwrap();
+        std::fs::write(
+            repo.join("lib.rs"),
+            "line1\nSTAGED_BY_USER\nline3\nline4\nline5\n",
+        )
+        .unwrap();
         stage_file(&repo, "lib.rs").unwrap();
 
         let before = capture_shadow_tree(&repo, &scratch).unwrap();
 
         // Simulate raw bash/sed edits + newly created untracked file during an agent turn.
-        std::fs::write(repo.join("lib.rs"), "line1\nSTAGED_BY_USER\nAGENT_BASH_EDIT\nline4\nline5\n").unwrap();
+        std::fs::write(
+            repo.join("lib.rs"),
+            "line1\nSTAGED_BY_USER\nAGENT_BASH_EDIT\nline4\nline5\n",
+        )
+        .unwrap();
         std::fs::write(repo.join("new_file.rs"), "pub fn hi() {}\n").unwrap();
 
         let after = capture_shadow_tree(&repo, &scratch).unwrap();
@@ -1607,7 +1641,9 @@ mod tests {
         let diffs = load_working_tree_diff(&repo, true);
         let multi = diffs.iter().find(|f| f.path == "multi.txt").unwrap();
         assert_eq!(multi.hunks.len(), 2);
-        assert!(diffs.iter().any(|f| f.path == "untracked.rs" && f.status == GitFileKind::Untracked));
+        assert!(diffs
+            .iter()
+            .any(|f| f.path == "untracked.rs" && f.status == GitFileKind::Untracked));
 
         // Stage ONLY hunk 0 -> staged diff has row_2_A but NOT row_28_B!
         stage_hunk(&repo, multi, 0).unwrap();
@@ -1654,13 +1690,23 @@ mod tests {
         run_git_ok(&repo, &["config", "user.name", "Test"]).unwrap();
 
         std::fs::write(repo.join("文档/中文说明.md"), "第一行\n第二行\n").unwrap();
-        std::fs::write(repo.join("init_staged.rs"), "fn a() {}\nfn b() {}\nfn c() {}\n").unwrap();
+        std::fs::write(
+            repo.join("init_staged.rs"),
+            "fn a() {}\nfn b() {}\nfn c() {}\n",
+        )
+        .unwrap();
         stage_file(&repo, "init_staged.rs").unwrap();
 
         let status = inspect_repo_status(&repo).expect("status");
         let paths: Vec<&str> = status.files.iter().map(|f| f.path.as_str()).collect();
-        assert!(paths.contains(&"文档/中文说明.md"), "octal-escaped or missing CJK path: {paths:?}");
-        assert!(paths.contains(&"init_staged.rs"), "missing staged file: {paths:?}");
+        assert!(
+            paths.contains(&"文档/中文说明.md"),
+            "octal-escaped or missing CJK path: {paths:?}"
+        );
+        assert!(
+            paths.contains(&"init_staged.rs"),
+            "missing staged file: {paths:?}"
+        );
         // Unborn HEAD sums both untracked (2 lines) + staged (3 lines) = 5 additions!
         assert_eq!(status.total_additions, 5, "files={:?}", status.files);
 
@@ -1698,7 +1744,10 @@ mod tests {
         #[cfg(unix)]
         assert!(discard_file(&repo, "link/victim.txt", true).is_err());
 
-        assert!(outside.join("victim.txt").exists(), "outside file was deleted");
+        assert!(
+            outside.join("victim.txt").exists(),
+            "outside file was deleted"
+        );
         assert_eq!(
             std::fs::read_to_string(outside.join("victim.txt")).unwrap(),
             "VICTIM\n"
@@ -1737,8 +1786,14 @@ mod tests {
 
         let (restored, deleted) = restore_shadow_tree(&repo, &scratch, &before).unwrap();
         assert!(deleted.iter().any(|p| p == "sub"), "deleted={deleted:?}");
-        assert!(deleted.iter().any(|p| p == "dangling"), "deleted={deleted:?}");
-        assert!(restored.iter().any(|p| p == "sub/file.txt"), "restored={restored:?}");
+        assert!(
+            deleted.iter().any(|p| p == "dangling"),
+            "deleted={deleted:?}"
+        );
+        assert!(
+            restored.iter().any(|p| p == "sub/file.txt"),
+            "restored={restored:?}"
+        );
         assert_eq!(
             std::fs::read_to_string(outside.join("file.txt")).unwrap(),
             "OUTSIDE\n",
@@ -1752,7 +1807,10 @@ mod tests {
             std::fs::symlink_metadata(repo.join("dangling")).is_err(),
             "dangling symlink survived restore"
         );
-        assert!(std::fs::symlink_metadata(repo.join("sub")).unwrap().file_type().is_dir());
+        assert!(std::fs::symlink_metadata(repo.join("sub"))
+            .unwrap()
+            .file_type()
+            .is_dir());
 
         // Scenario C: fail-closed guards — a pre-existing symlinked parent is never traversed.
         #[cfg(unix)]
@@ -1774,7 +1832,10 @@ mod tests {
             std::fs::read_to_string(outside.join("victim.rs")).unwrap(),
             "OUTSIDE_VICTIM\n"
         );
-        assert!(std::fs::symlink_metadata(repo.join("lib.rs")).unwrap().file_type().is_file());
+        assert!(std::fs::symlink_metadata(repo.join("lib.rs"))
+            .unwrap()
+            .file_type()
+            .is_file());
     }
 
     #[test]
@@ -1797,7 +1858,10 @@ mod tests {
         assert!(restore_shadow_tree(&repo, &scratch, &evil).is_err());
         assert!(changed_paths_between_trees(&repo, &evil, "HEAD").is_empty());
         assert!(changed_paths_between_trees(&repo, "HEAD", &evil).is_empty());
-        assert!(!marker.exists(), "git option injection created a marker file");
+        assert!(
+            !marker.exists(),
+            "git option injection created a marker file"
+        );
 
         assert!(validate_git_rev("").is_err());
         assert!(validate_git_rev("-x").is_err());
@@ -1862,10 +1926,8 @@ mod tests {
         assert_eq!(plain[0].path, "src/foo.rs");
         assert_eq!(plain[0].old_path, None);
 
-        let renamed = parse_unified_diff(
-            "diff --git a/old.rs b/new.rs\n@@ -1 +1 @@\n-a\n+b\n",
-            false,
-        );
+        let renamed =
+            parse_unified_diff("diff --git a/old.rs b/new.rs\n@@ -1 +1 @@\n-a\n+b\n", false);
         assert_eq!(renamed[0].path, "new.rs");
         assert_eq!(renamed[0].old_path.as_deref(), Some("old.rs"));
 

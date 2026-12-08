@@ -448,7 +448,10 @@ impl DiffViewer {
         if vis.is_empty() {
             return;
         }
-        let pos = vis.iter().position(|&i| i == self.selected_file).unwrap_or(0);
+        let pos = vis
+            .iter()
+            .position(|&i| i == self.selected_file)
+            .unwrap_or(0);
         let next_pos = if forward {
             (pos + 1) % vis.len()
         } else if pos == 0 {
@@ -474,7 +477,9 @@ impl DiffViewer {
 
     pub fn scope_subtitle(&self) -> String {
         match self.scope {
-            DiffScope::WorkingTree => format!("工作区未提交改动 (含未跟踪文件) · ◈ {}", self.branch),
+            DiffScope::WorkingTree => {
+                format!("工作区未提交改动 (含未跟踪文件) · ◈ {}", self.branch)
+            }
             DiffScope::Staged => format!("暂存区 (git diff --cached) · ◈ {}", self.branch),
             DiffScope::Turn => match self.checkpoints.get(self.selected_turn) {
                 Some(cp) => format!(
@@ -560,7 +565,8 @@ impl DiffViewer {
                         let left_kind = left.as_ref().map(|l| l.kind);
                         let (left_emph, right_emph) = match (&left, &right) {
                             (Some(l), Some(r))
-                                if l.kind == DiffLineKind::Delete && r.kind == DiffLineKind::Add =>
+                                if l.kind == DiffLineKind::Delete
+                                    && r.kind == DiffLineKind::Add =>
                             {
                                 match compute_intraline_diff(&l.text, &r.text) {
                                     Some((le, re)) => (Some(le), Some(re)),
@@ -646,7 +652,12 @@ impl DiffViewer {
             } => {
                 let hunk = &file.hunks[*hunk_idx];
                 let snippet = collect_snippet(hunk, *line_idx);
-                (*hunk_idx, line.new_line.or(line.old_line), line.kind, snippet)
+                (
+                    *hunk_idx,
+                    line.new_line.or(line.old_line),
+                    line.kind,
+                    snippet,
+                )
             }
             DisplayRow::SplitLine {
                 hunk_idx,
@@ -824,10 +835,12 @@ impl DiffViewer {
                 }
                 if rect_contains(self.file_list_area, mouse.column, mouse.row) {
                     self.focus = DiffPaneFocus::Files;
-                    let filter_rows = usize::from(self.filtering_files || !self.file_filter.is_empty());
+                    let filter_rows =
+                        usize::from(self.filtering_files || !self.file_filter.is_empty());
                     let inner_y = mouse
                         .row
-                        .saturating_sub(self.file_list_area.y.saturating_add(1)) as usize;
+                        .saturating_sub(self.file_list_area.y.saturating_add(1))
+                        as usize;
                     if inner_y >= filter_rows {
                         let vis = self.visible_file_indices();
                         if let Some(&real_idx) = vis.get(inner_y - filter_rows) {
@@ -839,7 +852,8 @@ impl DiffViewer {
                     }
                 } else if rect_contains(self.code_area, mouse.column, mouse.row) {
                     self.focus = DiffPaneFocus::Code;
-                    let inner_y = mouse.row.saturating_sub(self.code_area.y.saturating_add(1)) as usize;
+                    let inner_y =
+                        mouse.row.saturating_sub(self.code_area.y.saturating_add(1)) as usize;
                     let target = self.scroll + inner_y;
                     let max_row = self.build_display_rows().len().saturating_sub(1);
                     self.cursor_row = target.min(max_row);
@@ -944,7 +958,10 @@ impl DiffViewer {
         // 2. Pending dangerous confirmation (double-press x / D)
         if let Some(pending) = self.pending_confirm.clone() {
             let confirmed = match (&pending, key.code) {
-                (ConfirmOp::DiscardFile { .. } | ConfirmOp::DiscardHunk { .. }, KeyCode::Char('x')) => true,
+                (
+                    ConfirmOp::DiscardFile { .. } | ConfirmOp::DiscardHunk { .. },
+                    KeyCode::Char('x'),
+                ) => true,
                 (ConfirmOp::DiscardWorktree { .. }, KeyCode::Char('D')) => true,
                 _ => false,
             };
@@ -1064,60 +1081,62 @@ impl DiffViewer {
                 let prev = self.scope.prev();
                 self.switch_scope(prev, runtime, agent_id, session_id);
             }
-            KeyCode::Char('1') => self.switch_scope(DiffScope::WorkingTree, runtime, agent_id, session_id),
-            KeyCode::Char('2') => self.switch_scope(DiffScope::Staged, runtime, agent_id, session_id),
+            KeyCode::Char('1') => {
+                self.switch_scope(DiffScope::WorkingTree, runtime, agent_id, session_id)
+            }
+            KeyCode::Char('2') => {
+                self.switch_scope(DiffScope::Staged, runtime, agent_id, session_id)
+            }
             KeyCode::Char('3') => self.switch_scope(DiffScope::Turn, runtime, agent_id, session_id),
-            KeyCode::Char('4') => self.switch_scope(DiffScope::Worktree, runtime, agent_id, session_id),
-            KeyCode::Char(',') | KeyCode::Char('<') => {
-                match self.scope {
-                    DiffScope::Turn if !self.checkpoints.is_empty() => {
-                        self.selected_turn = (self.selected_turn + 1) % self.checkpoints.len();
-                        self.selected_file = 0;
-                        self.cursor_row = 0;
-                        self.scroll = 0;
-                        self.status_msg = None;
-                        self.reload(runtime, agent_id, session_id);
-                    }
-                    DiffScope::Worktree if !self.worktrees.is_empty() => {
-                        self.selected_worktree = if self.selected_worktree == 0 {
-                            self.worktrees.len() - 1
-                        } else {
-                            self.selected_worktree - 1
-                        };
-                        self.selected_file = 0;
-                        self.cursor_row = 0;
-                        self.scroll = 0;
-                        self.status_msg = None;
-                        self.reload(runtime, agent_id, session_id);
-                    }
-                    _ => {}
-                }
+            KeyCode::Char('4') => {
+                self.switch_scope(DiffScope::Worktree, runtime, agent_id, session_id)
             }
-            KeyCode::Char('.') | KeyCode::Char('>') => {
-                match self.scope {
-                    DiffScope::Turn if !self.checkpoints.is_empty() => {
-                        self.selected_turn = if self.selected_turn == 0 {
-                            self.checkpoints.len() - 1
-                        } else {
-                            self.selected_turn - 1
-                        };
-                        self.selected_file = 0;
-                        self.cursor_row = 0;
-                        self.scroll = 0;
-                        self.status_msg = None;
-                        self.reload(runtime, agent_id, session_id);
-                    }
-                    DiffScope::Worktree if !self.worktrees.is_empty() => {
-                        self.selected_worktree = (self.selected_worktree + 1) % self.worktrees.len();
-                        self.selected_file = 0;
-                        self.cursor_row = 0;
-                        self.scroll = 0;
-                        self.status_msg = None;
-                        self.reload(runtime, agent_id, session_id);
-                    }
-                    _ => {}
+            KeyCode::Char(',') | KeyCode::Char('<') => match self.scope {
+                DiffScope::Turn if !self.checkpoints.is_empty() => {
+                    self.selected_turn = (self.selected_turn + 1) % self.checkpoints.len();
+                    self.selected_file = 0;
+                    self.cursor_row = 0;
+                    self.scroll = 0;
+                    self.status_msg = None;
+                    self.reload(runtime, agent_id, session_id);
                 }
-            }
+                DiffScope::Worktree if !self.worktrees.is_empty() => {
+                    self.selected_worktree = if self.selected_worktree == 0 {
+                        self.worktrees.len() - 1
+                    } else {
+                        self.selected_worktree - 1
+                    };
+                    self.selected_file = 0;
+                    self.cursor_row = 0;
+                    self.scroll = 0;
+                    self.status_msg = None;
+                    self.reload(runtime, agent_id, session_id);
+                }
+                _ => {}
+            },
+            KeyCode::Char('.') | KeyCode::Char('>') => match self.scope {
+                DiffScope::Turn if !self.checkpoints.is_empty() => {
+                    self.selected_turn = if self.selected_turn == 0 {
+                        self.checkpoints.len() - 1
+                    } else {
+                        self.selected_turn - 1
+                    };
+                    self.selected_file = 0;
+                    self.cursor_row = 0;
+                    self.scroll = 0;
+                    self.status_msg = None;
+                    self.reload(runtime, agent_id, session_id);
+                }
+                DiffScope::Worktree if !self.worktrees.is_empty() => {
+                    self.selected_worktree = (self.selected_worktree + 1) % self.worktrees.len();
+                    self.selected_file = 0;
+                    self.cursor_row = 0;
+                    self.scroll = 0;
+                    self.status_msg = None;
+                    self.reload(runtime, agent_id, session_id);
+                }
+                _ => {}
+            },
             KeyCode::Char('v') => {
                 self.view_mode = match self.view_mode {
                     DiffViewMode::Unified => DiffViewMode::SideBySide,
@@ -1328,7 +1347,10 @@ impl DiffViewer {
                 DiffViewerAction::MutatedGit { toast: msg }
             }
             _ => {
-                self.status_msg = Some(("批量暂存/撤暂存仅在「1 工作区」或「2 暂存区」可用".to_owned(), true));
+                self.status_msg = Some((
+                    "批量暂存/撤暂存仅在「1 工作区」或「2 暂存区」可用".to_owned(),
+                    true,
+                ));
                 DiffViewerAction::None
             }
         }
@@ -1417,9 +1439,7 @@ impl DiffViewer {
             }
         }
         self.status_msg = Some((
-            format!(
-                "⚠ 再次按 x 确认永久丢弃文件 `{path}` 的全部改动（其他任意键取消）"
-            ),
+            format!("⚠ 再次按 x 确认永久丢弃文件 `{path}` 的全部改动（其他任意键取消）"),
             true,
         ));
         self.pending_confirm = Some(ConfirmOp::DiscardFile { path, is_untracked });
@@ -1502,11 +1522,8 @@ pub fn draw_diff_viewer(frame: &mut Frame, area: Rect, viewer: &mut DiffViewer) 
                 .add_modifier(Modifier::BOLD),
         ))
         .title_top(
-            Line::from(Span::styled(
-                title_right,
-                Style::default().fg(MUTED).bg(BG),
-            ))
-            .right_aligned(),
+            Line::from(Span::styled(title_right, Style::default().fg(MUTED).bg(BG)))
+                .right_aligned(),
         )
         .style(Style::default().bg(BG).fg(FG));
     let inner = outer.inner(modal);
@@ -1587,7 +1604,10 @@ pub fn draw_diff_viewer(frame: &mut Frame, area: Rect, viewer: &mut DiffViewer) 
         Line::from(vec![
             Span::styled(" ◈ ", Style::default().fg(ACCENT)),
             Span::styled(
-                truncate_width(&viewer.scope_subtitle(), rows[1].width.saturating_sub(4) as usize),
+                truncate_width(
+                    &viewer.scope_subtitle(),
+                    rows[1].width.saturating_sub(4) as usize,
+                ),
                 Style::default().fg(MUTED),
             ),
         ])
@@ -1684,7 +1704,10 @@ pub fn draw_diff_viewer(frame: &mut Frame, area: Rect, viewer: &mut DiffViewer) 
         keys.push(Span::styled(" · ", Style::default().fg(SUBTLE)));
     }
     keys.push(Span::styled("Esc", Style::default().fg(MUTED)));
-    keys.push(Span::styled(if compact { " 关" } else { " 关闭" }, Style::default().fg(SUBTLE)));
+    keys.push(Span::styled(
+        if compact { " 关" } else { " 关闭" },
+        Style::default().fg(SUBTLE),
+    ));
 
     frame.render_widget(
         Paragraph::new(Line::from(keys)).style(Style::default().bg(BG)),
@@ -1743,7 +1766,10 @@ fn draw_file_list_pane(frame: &mut Frame, area: Rect, viewer: &DiffViewer) {
             let mut spans = vec![
                 Span::styled("/ ", Style::default().fg(GOLD).add_modifier(Modifier::BOLD)),
                 Span::styled(
-                    truncate_width(&viewer.file_filter, splits[0].width.saturating_sub(3) as usize),
+                    truncate_width(
+                        &viewer.file_filter,
+                        splits[0].width.saturating_sub(3) as usize,
+                    ),
                     Style::default().fg(FG),
                 ),
             ];
@@ -1817,8 +1843,14 @@ fn draw_file_list_pane(frame: &mut Frame, area: Rect, viewer: &DiffViewer) {
             }
             spans.push(Span::styled(shown_path, Style::default().fg(FG)));
             spans.push(Span::raw(" ".repeat(gap)));
-            spans.push(Span::styled(format!(" +{}", f.additions), Style::default().fg(ADD)));
-            spans.push(Span::styled(format!(" -{}", f.deletions), Style::default().fg(DELETE)));
+            spans.push(Span::styled(
+                format!(" +{}", f.additions),
+                Style::default().fg(ADD),
+            ));
+            spans.push(Span::styled(
+                format!(" -{}", f.deletions),
+                Style::default().fg(DELETE),
+            ));
             if !c_tag.is_empty() {
                 spans.push(Span::styled(c_tag, Style::default().fg(GOLD)));
             }
@@ -1919,14 +1951,21 @@ fn draw_code_diff_pane(frame: &mut Frame, area: Rect, viewer: &mut DiffViewer) {
 
     let Some(file) = viewer.current_file() else {
         let hint = match viewer.scope {
-            DiffScope::WorkingTree => "工作区干净，暂无未提交改动（按 2/3/4 可切暂存区/回合快照/Worktree）",
+            DiffScope::WorkingTree => {
+                "工作区干净，暂无未提交改动（按 2/3/4 可切暂存区/回合快照/Worktree）"
+            }
             DiffScope::Staged => "暂存区为空（在「1 工作区」按 s 可按文件或 Hunk 暂存）",
             DiffScope::Turn => "暂无 Shadow Git Tree 回合快照（与 Agent 产生文件改动后自动生成）",
-            DiffScope::Worktree => "暂无活跃或待审的 Worktree（并行 Fork 开启 worktree:true 后显示在此）",
+            DiffScope::Worktree => {
+                "暂无活跃或待审的 Worktree（并行 Fork 开启 worktree:true 后显示在此）"
+            }
         };
         frame.render_widget(
-            Paragraph::new(Span::styled(format!("  {hint}"), Style::default().fg(SUBTLE)))
-                .style(Style::default().bg(CODE_BG)),
+            Paragraph::new(Span::styled(
+                format!("  {hint}"),
+                Style::default().fg(SUBTLE),
+            ))
+            .style(Style::default().bg(CODE_BG)),
             inner,
         );
         return;
@@ -1947,8 +1986,11 @@ fn draw_code_diff_pane(frame: &mut Frame, area: Rect, viewer: &mut DiffViewer) {
     let total = total_rows;
     if total == 0 {
         frame.render_widget(
-            Paragraph::new(Span::styled("  (无文本行变化)", Style::default().fg(SUBTLE)))
-                .style(Style::default().bg(CODE_BG)),
+            Paragraph::new(Span::styled(
+                "  (无文本行变化)",
+                Style::default().fg(SUBTLE),
+            ))
+            .style(Style::default().bg(CODE_BG)),
             inner,
         );
         return;
@@ -1976,7 +2018,12 @@ fn draw_code_diff_pane(frame: &mut Frame, area: Rect, viewer: &mut DiffViewer) {
         })
         .collect();
 
-    let content_rect = Rect::new(inner.x, inner.y, inner.width.saturating_sub(1), inner.height);
+    let content_rect = Rect::new(
+        inner.x,
+        inner.y,
+        inner.width.saturating_sub(1),
+        inner.height,
+    );
     frame.render_widget(
         Paragraph::new(visible_lines).style(Style::default().bg(CODE_BG)),
         content_rect,
@@ -2145,13 +2192,21 @@ fn render_display_row(
             let (bg, emph_bg, fg, sign) = match line.kind {
                 DiffLineKind::Add => (
                     if is_cursor { SELECT_BG } else { DIFF_ADD_BG },
-                    if is_cursor { SELECT_BG } else { DIFF_ADD_EMPH_BG },
+                    if is_cursor {
+                        SELECT_BG
+                    } else {
+                        DIFF_ADD_EMPH_BG
+                    },
                     ADD,
                     "+",
                 ),
                 DiffLineKind::Delete => (
                     if is_cursor { SELECT_BG } else { DIFF_DEL_BG },
-                    if is_cursor { SELECT_BG } else { DIFF_DEL_EMPH_BG },
+                    if is_cursor {
+                        SELECT_BG
+                    } else {
+                        DIFF_DEL_EMPH_BG
+                    },
                     DELETE,
                     "-",
                 ),
@@ -2173,7 +2228,10 @@ fn render_display_row(
             let code_w = width.saturating_sub(13).max(1);
             let mut spans = vec![
                 Span::styled(cursor_mark, Style::default().fg(GOLD).bg(bg)),
-                Span::styled(format!("{old_s} {new_s} "), Style::default().fg(SUBTLE).bg(bg)),
+                Span::styled(
+                    format!("{old_s} {new_s} "),
+                    Style::default().fg(SUBTLE).bg(bg),
+                ),
                 Span::styled(
                     format!("{sign} "),
                     Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD),
@@ -2199,8 +2257,15 @@ fn render_display_row(
             ..
         } => {
             let half = width.saturating_sub(3) / 2;
-            let left_spans =
-                render_half_cell(left.as_ref(), *left_emph, lang, h_scroll, half, is_cursor, true);
+            let left_spans = render_half_cell(
+                left.as_ref(),
+                *left_emph,
+                lang,
+                h_scroll,
+                half,
+                is_cursor,
+                true,
+            );
             let right_spans = render_half_cell(
                 right.as_ref(),
                 *right_emph,
@@ -2227,7 +2292,12 @@ fn render_display_row(
                 .get(*comment_idx)
                 .map(|c| {
                     let ln = c.line_no.map(|n| format!(":{n}")).unwrap_or_default();
-                    format!("◇ 批注 #{} ({}{ln}): {}", comment_idx + 1, c.file_path, c.note)
+                    format!(
+                        "◇ 批注 #{} ({}{ln}): {}",
+                        comment_idx + 1,
+                        c.file_path,
+                        c.note
+                    )
                 })
                 .unwrap_or_else(|| "◇ 批注".to_owned());
             let spans = vec![
@@ -2263,13 +2333,21 @@ fn render_half_cell(
     let (bg, emph_bg, sign_col, sign) = match l.kind {
         DiffLineKind::Delete => (
             if is_cursor { SELECT_BG } else { DIFF_DEL_BG },
-            if is_cursor { SELECT_BG } else { DIFF_DEL_EMPH_BG },
+            if is_cursor {
+                SELECT_BG
+            } else {
+                DIFF_DEL_EMPH_BG
+            },
             DELETE,
             "-",
         ),
         DiffLineKind::Add => (
             if is_cursor { SELECT_BG } else { DIFF_ADD_BG },
-            if is_cursor { SELECT_BG } else { DIFF_ADD_EMPH_BG },
+            if is_cursor {
+                SELECT_BG
+            } else {
+                DIFF_ADD_EMPH_BG
+            },
             ADD,
             "+",
         ),
@@ -2441,19 +2519,24 @@ impl ReviewPicker {
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
                     if !self.recent_commits.is_empty() {
-                        self.selected_commit = (self.selected_commit + 1) % self.recent_commits.len();
+                        self.selected_commit =
+                            (self.selected_commit + 1) % self.recent_commits.len();
                     }
                     ReviewPickerAction::None
                 }
                 KeyCode::Enter => {
-                    let Some(commit) = self.recent_commits.get(self.selected_commit).cloned() else {
+                    let Some(commit) = self.recent_commits.get(self.selected_commit).cloned()
+                    else {
                         return ReviewPickerAction::Error("暂无可选 Commit".into());
                     };
                     match git::load_commit_diff(&self.repo_root, &commit.sha) {
                         Ok(files) if !files.is_empty() => {
                             let scope = format!(
                                 "指定 Commit `{} {}`（作者：{}，{}）",
-                                commit.short_sha, commit.subject, commit.author, commit.relative_time
+                                commit.short_sha,
+                                commit.subject,
+                                commit.author,
+                                commit.relative_time
                             );
                             let prompt = build_independent_review_prompt(&scope, &files, None);
                             ReviewPickerAction::DispatchReview {
@@ -2489,7 +2572,8 @@ impl ReviewPicker {
                         return ReviewPickerAction::None;
                     }
                     let files = git::load_working_tree_diff(&self.repo_root, true);
-                    let scope = format!("当前工作区自定义专项审阅（分支 `{}`）", self.status.branch);
+                    let scope =
+                        format!("当前工作区自定义专项审阅（分支 `{}`）", self.status.branch);
                     let prompt = build_independent_review_prompt(&scope, &files, Some(&focus));
                     ReviewPickerAction::DispatchReview {
                         prompt,
@@ -2506,7 +2590,9 @@ impl ReviewPicker {
             0 => {
                 let files = git::load_working_tree_diff(&self.repo_root, true);
                 if files.is_empty() {
-                    return ReviewPickerAction::Error("当前工作区干净，暂无未提交改动可审阅".into());
+                    return ReviewPickerAction::Error(
+                        "当前工作区干净，暂无未提交改动可审阅".into(),
+                    );
                 }
                 let scope = format!(
                     "当前工作区全部未提交改动（含暂存与未跟踪文件 · 分支 `{}`）",
@@ -2572,7 +2658,15 @@ pub fn build_independent_review_prompt(
     } else {
         files
             .iter()
-            .map(|f| format!("- `{}` [{}] (+{} -{})", f.path, f.status.badge(), f.additions, f.deletions))
+            .map(|f| {
+                format!(
+                    "- `{}` [{}] (+{} -{})",
+                    f.path,
+                    f.status.badge(),
+                    f.additions,
+                    f.deletions
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n")
     };
@@ -2692,7 +2786,10 @@ pub fn draw_review_picker(frame: &mut Frame, area: Rect, picker: &ReviewPicker) 
                 ("2  PR 分支差异", base_label),
                 (
                     "3  指定 Commit",
-                    format!("从最近 {} 次提交中选择某次独立审阅", picker.recent_commits.len()),
+                    format!(
+                        "从最近 {} 次提交中选择某次独立审阅",
+                        picker.recent_commits.len()
+                    ),
                 ),
                 (
                     "4  自定义审阅重点",
@@ -2700,7 +2797,9 @@ pub fn draw_review_picker(frame: &mut Frame, area: Rect, picker: &ReviewPicker) 
                 ),
             ];
             let head_col = 20usize;
-            let desc_room = (rows[2].width as usize).saturating_sub(2 + head_col + 1).max(8);
+            let desc_room = (rows[2].width as usize)
+                .saturating_sub(2 + head_col + 1)
+                .max(8);
             let items: Vec<ListItem> = presets
                 .iter()
                 .map(|(head, desc)| {
@@ -2711,10 +2810,7 @@ pub fn draw_review_picker(frame: &mut Frame, area: Rect, picker: &ReviewPicker) 
                             Style::default().fg(PROMPT).add_modifier(Modifier::BOLD),
                         ),
                         Span::raw(" ".repeat(pad.max(1))),
-                        Span::styled(
-                            truncate_width(desc, desc_room),
-                            Style::default().fg(MUTED),
-                        ),
+                        Span::styled(truncate_width(desc, desc_room), Style::default().fg(MUTED)),
                     ]))
                 })
                 .collect();
@@ -2762,7 +2858,10 @@ pub fn draw_review_picker(frame: &mut Frame, area: Rect, picker: &ReviewPicker) 
                             format!("{} ", c.short_sha),
                             Style::default().fg(GOLD).add_modifier(Modifier::BOLD),
                         ),
-                        Span::styled(truncate_width(&c.subject, subj_room.max(8)), Style::default().fg(FG)),
+                        Span::styled(
+                            truncate_width(&c.subject, subj_room.max(8)),
+                            Style::default().fg(FG),
+                        ),
                         Span::styled(meta_right, Style::default().fg(SUBTLE)),
                     ]))
                 })
@@ -2904,19 +3003,33 @@ index 1111111..2222222 100644
         // Unified render
         let backend = TestBackend::new(110, 28);
         let mut term = Terminal::new(backend).unwrap();
-        term.draw(|f| draw_diff_viewer(f, f.area(), &mut viewer)).unwrap();
+        term.draw(|f| draw_diff_viewer(f, f.area(), &mut viewer))
+            .unwrap();
         let unified_txt = buffer_to_text(term.backend().buffer());
-        assert!(unified_txt.contains("GIT DIFF 审阅工作台"), "rendered:\n{unified_txt}");
-        assert!(unified_txt.contains("src/lib.rs"), "rendered:\n{unified_txt}");
+        assert!(
+            unified_txt.contains("GIT DIFF 审阅工作台"),
+            "rendered:\n{unified_txt}"
+        );
+        assert!(
+            unified_txt.contains("src/lib.rs"),
+            "rendered:\n{unified_txt}"
+        );
         assert!(unified_txt.contains("批注 #1"), "rendered:\n{unified_txt}");
 
         // Side-by-Side render pairs deletion & addition cleanly
         viewer.view_mode = DiffViewMode::SideBySide;
-        term.draw(|f| draw_diff_viewer(f, f.area(), &mut viewer)).unwrap();
+        term.draw(|f| draw_diff_viewer(f, f.area(), &mut viewer))
+            .unwrap();
         let sbs_txt = buffer_to_text(term.backend().buffer());
         assert!(sbs_txt.contains("[Side-by-Side]"), "rendered:\n{sbs_txt}");
-        assert!(sbs_txt.contains("format!(\"hi {name}\")"), "rendered:\n{sbs_txt}");
-        assert!(sbs_txt.contains("let clean = name.trim()"), "rendered:\n{sbs_txt}");
+        assert!(
+            sbs_txt.contains("format!(\"hi {name}\")"),
+            "rendered:\n{sbs_txt}"
+        );
+        assert!(
+            sbs_txt.contains("let clean = name.trim()"),
+            "rendered:\n{sbs_txt}"
+        );
 
         // Verify double-press `x` guard arms pending_confirm without immediate destructive run
         viewer.arm_discard_confirm();
@@ -2954,7 +3067,8 @@ index 1111111..2222222 100644
         };
         let backend = TestBackend::new(96, 26);
         let mut term = Terminal::new(backend).unwrap();
-        term.draw(|f| draw_review_picker(f, f.area(), &picker)).unwrap();
+        term.draw(|f| draw_review_picker(f, f.area(), &picker))
+            .unwrap();
         let txt = buffer_to_text(term.backend().buffer());
         assert!(txt.contains("独立只读代码审阅"), "rendered:\n{txt}");
         assert!(txt.contains("未提交改动"), "rendered:\n{txt}");

@@ -82,7 +82,6 @@ impl Runtime {
             .unwrap_or(ToolSafetyClass::ExclusiveSerial)
     }
 
-
     pub fn list_checkpoints(&self, agent_id: &str, session_id: &str) -> Vec<CheckpointSummary> {
         self.checkpoints.list(agent_id, session_id)
     }
@@ -96,7 +95,9 @@ impl Runtime {
         checkpoint_id: Option<&str>,
         rewind_chat: bool,
     ) -> Result<RewindReport, DomainError> {
-        let mut report = self.checkpoints.rewind(agent_id, session_id, checkpoint_id)?;
+        let mut report = self
+            .checkpoints
+            .rewind(agent_id, session_id, checkpoint_id)?;
         if rewind_chat {
             let _ = self.tasks.cancel_inflight_compact(
                 agent_id,
@@ -105,7 +106,7 @@ impl Runtime {
             );
             self.acp.close_window(agent_id, session_id).await;
             self.store_prefix_anchor(agent_id, session_id, None);
-            self.store_pack_snapshot(agent_id, session_id, None);
+            self.store_capability_snapshot(agent_id, session_id, None);
             self.clear_session_ephemeral_state(agent_id, session_id);
             let _ = self
                 .sessions
@@ -237,10 +238,8 @@ impl Runtime {
             archived_entries.push(entry);
         }
 
-        let mut session = HotSession::new_main_with_engine(
-            &agent.id,
-            source.effective_engine(&agent.engine),
-        );
+        let mut session =
+            HotSession::new_main_with_engine(&agent.id, source.effective_engine(&agent.engine));
         session.id = new_id;
         session.acp_device = source.acp_device.clone();
         session.acp_mode = source.acp_mode.clone();
@@ -305,11 +304,8 @@ impl Runtime {
         acp_model: Option<Option<String>>,
         acp_device: Option<Option<String>>,
     ) -> Result<HotSession, DomainError> {
-        let norm_mode = acp_mode.map(|inner| {
-            inner
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-        });
+        let norm_mode =
+            acp_mode.map(|inner| inner.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()));
         let norm_model = acp_model.map(|inner| {
             inner
                 .map(|s| s.trim().to_owned())
@@ -320,7 +316,9 @@ impl Runtime {
             crate::domain::agent::normalize_device_id(agent.device_id.as_deref()).is_some();
         let norm_device: Option<Option<String>> = acp_device.map(|inner| {
             match crate::domain::agent::normalize_acp_device_field(inner.as_deref()) {
-                None => agent_has_remote.then(|| crate::domain::LOCAL_ACP_DEVICE_SENTINEL.to_owned()),
+                None => {
+                    agent_has_remote.then(|| crate::domain::LOCAL_ACP_DEVICE_SENTINEL.to_owned())
+                }
                 Some(ref s) if s == crate::domain::LOCAL_ACP_DEVICE_SENTINEL => {
                     agent_has_remote.then(|| crate::domain::LOCAL_ACP_DEVICE_SENTINEL.to_owned())
                 }
@@ -330,6 +328,10 @@ impl Runtime {
 
         let current = if session_id == MAIN_SESSION_ID {
             self.sessions.load_or_create_main(agent_id).await?
+        } else if crate::domain::is_hub_mind_session_id(session_id) {
+            self.sessions
+                .load_or_create_hub_mind(agent_id, session_id)
+                .await?
         } else {
             self.sessions.get(agent_id, session_id).await?
         };
@@ -351,12 +353,8 @@ impl Runtime {
         let reset_acp = engine_changed || acp_device_changed;
 
         let mut updated = if reset_acp {
-            self.close_acp_window_on_host(
-                current.acp_host_device.as_deref(),
-                agent_id,
-                session_id,
-            )
-            .await;
+            self.close_acp_window_on_host(current.acp_host_device.as_deref(), agent_id, session_id)
+                .await;
             self.acp.close_window(agent_id, session_id).await;
             self.store_prefix_anchor(agent_id, session_id, None);
             let s = self
@@ -387,11 +385,10 @@ impl Runtime {
 
         let (mode_patch, model_patch) = match &engine {
             crate::domain::SessionEngine::Api => (Some(None), Some(None)),
-            crate::domain::SessionEngine::Acp { .. } if reset_acp => (
-                Some(norm_mode.flatten()),
-                Some(norm_model.flatten()),
-            ),
-            crate::domain::SessionEngine::Acp { .. } => (norm_mode, norm_model),
+            crate::domain::SessionEngine::Acp { .. } if reset_acp => {
+                (Some(norm_mode.flatten()), Some(norm_model.clone().flatten()))
+            }
+            crate::domain::SessionEngine::Acp { .. } => (norm_mode, norm_model.clone()),
         };
 
         if mode_patch.is_some() || model_patch.is_some() {
@@ -399,6 +396,14 @@ impl Runtime {
                 .sessions
                 .set_acp_options(agent_id, session_id, mode_patch, model_patch)
                 .await?;
+        }
+        if matches!(engine, crate::domain::SessionEngine::Api) {
+            if let Some(api_model) = norm_model {
+                updated = self
+                    .sessions
+                    .set_model(agent_id, session_id, api_model)
+                    .await?;
+            }
         }
         Ok(updated)
     }
@@ -418,16 +423,16 @@ impl Runtime {
             .filter(|s| !s.is_empty());
         let current = if session_id == MAIN_SESSION_ID {
             self.sessions.load_or_create_main(agent_id).await?
+        } else if crate::domain::is_hub_mind_session_id(session_id) {
+            self.sessions
+                .load_or_create_hub_mind(agent_id, session_id)
+                .await?
         } else {
             self.sessions.get(agent_id, session_id).await?
         };
         if current.target_device != normalized {
-            self.close_acp_window_on_host(
-                current.acp_host_device.as_deref(),
-                agent_id,
-                session_id,
-            )
-            .await;
+            self.close_acp_window_on_host(current.acp_host_device.as_deref(), agent_id, session_id)
+                .await;
             self.acp.close_window(agent_id, session_id).await;
             self.store_prefix_anchor(agent_id, session_id, None);
         }
@@ -447,7 +452,9 @@ impl Runtime {
         let bp = self
             .capabilities
             .load_blueprint(blueprint_id)?
-            .ok_or_else(|| DomainError::InvalidInput(format!("未找到智能体蓝图 `{blueprint_id}`")))?;
+            .ok_or_else(|| {
+                DomainError::InvalidInput(format!("未找到智能体蓝图 `{blueprint_id}`"))
+            })?;
 
         let target_id = if let Some(explicit) = custom_id.map(str::trim).filter(|s| !s.is_empty()) {
             explicit.to_owned()
@@ -472,6 +479,7 @@ impl Runtime {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&bp.name)
                 .to_owned(),
+            nickname: None,
             description: bp.description.clone(),
             category: bp.effective_category(),
             blueprint_id: Some(bp.id.clone()),
@@ -489,9 +497,8 @@ impl Runtime {
             workspace: None,
             persona: bp.persona.clone(),
             workflow: bp.workflow.clone(),
-            capability_packs: bp.capability_packs.clone(),
             extra_skills: bp.extra_skills.clone(),
-            plugins: Vec::new(),
+            plugins: bp.plugins.clone(),
             trigger: bp.trigger,
             owned_projects: bp.default_owned_projects.clone(),
             collab_peers: Vec::new(),
@@ -532,23 +539,25 @@ impl Runtime {
 
         let old_version = agent.blueprint_version.clone();
         let new_version = bp.effective_version();
-        let mut added_packs = Vec::new();
+        let mut added_plugins = Vec::new();
         let mut added_skills = Vec::new();
         let mut updated_fields = Vec::new();
 
-        // Incrementally mount any capability packs added in the blueprint without removing existing mounts.
-        for bp_pack in &bp.capability_packs {
-            let bp_base = crate::capability::parse_capability_id(bp_pack).unwrap_or(bp_pack.as_str());
-            let already = agent.capability_packs.iter().any(|existing| {
-                crate::capability::parse_capability_id(existing).unwrap_or(existing.as_str()) == bp_base
+        // Incrementally mount any plugins added in the blueprint without removing existing mounts.
+        for bp_plugin in &bp.plugins {
+            let bp_base =
+                crate::capability::parse_capability_id(bp_plugin).unwrap_or(bp_plugin.as_str());
+            let already = agent.plugins.iter().any(|existing| {
+                crate::capability::parse_capability_id(existing).unwrap_or(existing.as_str())
+                    == bp_base
             });
             if !already {
-                agent.capability_packs.push(bp_pack.clone());
-                added_packs.push(bp_pack.clone());
+                agent.plugins.push(bp_plugin.clone());
+                added_plugins.push(bp_plugin.clone());
             }
         }
-        if !added_packs.is_empty() {
-            updated_fields.push("capability_packs");
+        if !added_plugins.is_empty() {
+            updated_fields.push("plugins");
         }
 
         // Incrementally mount any extra skills added in the blueprint without removing custom skills.
@@ -575,7 +584,9 @@ impl Runtime {
             agent.trigger = bp.trigger;
             updated_fields.push("trigger");
         }
-        if bp.default_engine != crate::domain::SessionEngine::Api && agent.engine != bp.default_engine {
+        if bp.default_engine != crate::domain::SessionEngine::Api
+            && agent.engine != bp.default_engine
+        {
             agent.engine = bp.default_engine.clone();
             updated_fields.push("engine");
         }
@@ -586,7 +597,13 @@ impl Runtime {
             agent.description = bp.description.clone();
             updated_fields.push("description");
         }
-        if (sync_prompt || agent.system_prompt.as_deref().unwrap_or("").trim().is_empty())
+        if (sync_prompt
+            || agent
+                .system_prompt
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .is_empty())
             && agent.system_prompt != bp.system_prompt
         {
             agent.system_prompt = bp.system_prompt.clone();
@@ -598,12 +615,12 @@ impl Runtime {
         agent.updated_at = Utc::now();
         self.agents.save(&agent)?;
 
-        let missing_packs: Vec<String> = agent
-            .capability_packs
+        let missing_plugins: Vec<String> = agent
+            .plugins
             .iter()
             .filter(|spec| {
                 crate::capability::parse_capability_id(spec)
-                    .and_then(|id| self.capabilities.load_pack(id).ok().flatten())
+                    .and_then(|id| self.capabilities.load_plugin(id).ok().flatten())
                     .is_none()
             })
             .cloned()
@@ -618,7 +635,7 @@ impl Runtime {
                 "blueprint_id": bp.id,
                 "old_version": old_version,
                 "new_version": new_version,
-                "added_packs": added_packs,
+                "added_plugins": added_plugins,
                 "added_skills": added_skills,
                 "updated_fields": updated_fields,
             }),
@@ -638,11 +655,10 @@ impl Runtime {
             "blueprint_id": bp.id,
             "old_version": old_version,
             "new_version": new_version,
-            "added_packs": added_packs,
+            "added_plugins": added_plugins,
             "added_skills": added_skills,
             "updated_fields": updated_fields,
-            "missing_capability_packs": missing_packs,
+            "missing_plugins": missing_plugins,
         }))
     }
-
 }

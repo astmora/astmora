@@ -103,7 +103,8 @@ impl MemoryEmbedder {
     }
 
     pub fn from_env() -> Self {
-        let endpoint = first_nonempty_env(&["ASTMORA_EMBED_ENDPOINT", "ASTMORA_MEMORY_EMBED_ENDPOINT"]);
+        let endpoint =
+            first_nonempty_env(&["ASTMORA_EMBED_ENDPOINT", "ASTMORA_MEMORY_EMBED_ENDPOINT"]);
         let model = first_nonempty_env(&["ASTMORA_EMBED_MODEL", "ASTMORA_MEMORY_EMBED_MODEL"]);
         let api_key = first_nonempty_env(&[
             "ASTMORA_EMBED_API_KEY",
@@ -150,10 +151,7 @@ impl MemoryEmbedder {
     }
 
     pub fn cache_len(&self) -> usize {
-        self.cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// Embed a search query using any model-appropriate asymmetric instruction prefix
@@ -179,11 +177,7 @@ impl MemoryEmbedder {
         }
     }
 
-    pub async fn embed_text_with_timeout(
-        &self,
-        text: &str,
-        timeout: Duration,
-    ) -> Option<Vec<f32>> {
+    pub async fn embed_text_with_timeout(&self, text: &str, timeout: Duration) -> Option<Vec<f32>> {
         if !self.is_enabled() {
             return None;
         }
@@ -376,15 +370,7 @@ pub fn l2_normalize(vec: &mut [f32]) -> bool {
 }
 
 pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
-    if a.is_empty() || a.len() != b.len() {
-        return 0.0;
-    }
-    let dot: f32 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
-    if dot.is_finite() {
-        dot
-    } else {
-        0.0
-    }
+    super::vec_index::dot_f32_unrolled(a, b)
 }
 
 pub fn encode_vec_f32_le(vec: &[f32]) -> Vec<u8> {
@@ -451,14 +437,14 @@ mod tests {
             hits: Arc<AtomicUsize>,
         }
 
-        async fn handle_embed(
-            State(st): State<MockState>,
-            Json(body): Json<Value>,
-        ) -> Json<Value> {
+        async fn handle_embed(State(st): State<MockState>, Json(body): Json<Value>) -> Json<Value> {
             st.hits.fetch_add(1, Ordering::SeqCst);
             let input = &body["input"];
             if let Some(arr) = input.as_array() {
-                if arr.iter().any(|v| v.as_str() == Some("slow_timeout_trigger")) {
+                if arr
+                    .iter()
+                    .any(|v| v.as_str() == Some("slow_timeout_trigger"))
+                {
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
                 // Intentionally emit out-of-order index values to verify sorting.
@@ -566,11 +552,7 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let embedder = MemoryEmbedder::new(
-            format!("http://{addr}/v1"),
-            "qwen3-embedding-4b",
-            None,
-        );
+        let embedder = MemoryEmbedder::new(format!("http://{addr}/v1"), "qwen3-embedding-4b", None);
         assert!(embedder.query_prefix().is_some());
 
         let _ = embedder

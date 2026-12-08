@@ -298,7 +298,9 @@ impl Runtime {
                     db_path: Some(self.agents.paths().db_path().to_path_buf()),
                 };
                 match crate::runtime::web::execute_web_search(args, &ctx, Some(cancel_rx)).await {
-                    Ok(out) => ToolExecutionOutput::ok_json(serde_json::to_value(out).unwrap_or_else(|_| json!({ "ok": true }))),
+                    Ok(out) => ToolExecutionOutput::ok_json(
+                        serde_json::to_value(out).unwrap_or_else(|_| json!({ "ok": true })),
+                    ),
                     Err(e) => ToolExecutionOutput::err(e),
                 }
             }
@@ -307,7 +309,9 @@ impl Runtime {
                     db_path: Some(self.agents.paths().db_path().to_path_buf()),
                 };
                 match crate::runtime::web::execute_web_fetch(args, &ctx, Some(cancel_rx)).await {
-                    Ok(out) => ToolExecutionOutput::ok_json(serde_json::to_value(out).unwrap_or_else(|_| json!({ "ok": true }))),
+                    Ok(out) => ToolExecutionOutput::ok_json(
+                        serde_json::to_value(out).unwrap_or_else(|_| json!({ "ok": true })),
+                    ),
                     Err(e) => ToolExecutionOutput::err(e),
                 }
             }
@@ -385,6 +389,7 @@ impl Runtime {
             "memory_recall" => self.exec_memory_recall(agent, &session.id, args).await,
             "memory_write" => self.exec_memory_write(agent, &session.id, args).await,
             "memory_deep_recall" => self.exec_memory_deep_recall(agent, &session.id, args).await,
+            "kb_tree" => self.exec_kb_tree(agent, &session.id, args).await,
             "kb_search" => self.exec_kb_search(agent, &session.id, args).await,
             "kb_read_section" => self.exec_kb_read_section(args).await,
             "kb_deep_research" => self.exec_kb_deep_research(agent, &session.id, args).await,
@@ -402,7 +407,9 @@ impl Runtime {
                 let network_disabled = self.security_policy().disable_network;
                 let valid: Vec<String> = requested
                     .into_iter()
-                    .filter(|g| crate::runtime::tool_defs::OPTIONAL_TOOL_GROUPS.contains(&g.as_str()))
+                    .filter(|g| {
+                        crate::runtime::tool_defs::OPTIONAL_TOOL_GROUPS.contains(&g.as_str())
+                    })
                     .filter(|g| !(network_disabled && matches!(g.as_str(), "web" | "browser")))
                     .collect();
                 if valid.is_empty() {
@@ -440,10 +447,14 @@ impl Runtime {
                 match action {
                     "trim" => {
                         let Some(seq_from) = args.get("seq_from").and_then(Value::as_i64) else {
-                            return ToolExecutionOutput::err("context_trim(action='trim') requires integer 'seq_from'");
+                            return ToolExecutionOutput::err(
+                                "context_trim(action='trim') requires integer 'seq_from'",
+                            );
                         };
                         let Some(seq_to) = args.get("seq_to").and_then(Value::as_i64) else {
-                            return ToolExecutionOutput::err("context_trim(action='trim') requires integer 'seq_to'");
+                            return ToolExecutionOutput::err(
+                                "context_trim(action='trim') requires integer 'seq_to'",
+                            );
                         };
                         if seq_to < seq_from {
                             return ToolExecutionOutput::err("seq_to must be >= seq_from");
@@ -559,24 +570,51 @@ impl Runtime {
                 else {
                     return ToolExecutionOutput::err("missing required parameter: session_id");
                 };
-                match self.close_session(&agent.id, target_sid).await {
-                    Ok(cancelled_running) => {
-                        let _ = self.archive.record_event(
-                            &agent.id,
-                            target_sid,
-                            "session_closed",
-                            &json!({
-                                "closed_by": session.id,
-                                "cancelled_running": cancelled_running,
-                            }),
-                        );
-                        ToolExecutionOutput::ok_json(json!({
-                            "ok": true,
-                            "closed_session_id": target_sid,
-                            "cancelled_running": cancelled_running,
-                        }))
+                let archive_only = args
+                    .get("archive")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if archive_only {
+                    match self.archive_session(&agent.id, target_sid).await {
+                        Ok(archived) => {
+                            let _ = self.archive.record_event(
+                                &agent.id,
+                                target_sid,
+                                "session_soft_archived",
+                                &json!({
+                                    "archived_by": session.id,
+                                    "archived": archived,
+                                }),
+                            );
+                            ToolExecutionOutput::ok_json(json!({
+                                "ok": true,
+                                "archived_session_id": target_sid,
+                                "archived": archived,
+                                "warm_reusable": true,
+                            }))
+                        }
+                        Err(err) => ToolExecutionOutput::err(err.to_string()),
                     }
-                    Err(err) => ToolExecutionOutput::err(err.to_string()),
+                } else {
+                    match self.close_session(&agent.id, target_sid).await {
+                        Ok(cancelled_running) => {
+                            let _ = self.archive.record_event(
+                                &agent.id,
+                                target_sid,
+                                "session_closed",
+                                &json!({
+                                    "closed_by": session.id,
+                                    "cancelled_running": cancelled_running,
+                                }),
+                            );
+                            ToolExecutionOutput::ok_json(json!({
+                                "ok": true,
+                                "closed_session_id": target_sid,
+                                "cancelled_running": cancelled_running,
+                            }))
+                        }
+                        Err(err) => ToolExecutionOutput::err(err.to_string()),
+                    }
                 }
             }
             "session_status" => {
@@ -593,15 +631,42 @@ impl Runtime {
                                 "fork": rec,
                             }))
                         }
-                        _ => ToolExecutionOutput::err(format!(
-                            "fork session not found: {target_sid}"
-                        )),
+                        _ => {
+                            let reusable_hint = self
+                                .list_reusable_archived_forks(&agent.id, 30)
+                                .await
+                                .into_iter()
+                                .find(|v| {
+                                    v.get("session_id").and_then(Value::as_str) == Some(target_sid)
+                                });
+                            if let Some(hint) = reusable_hint {
+                                ToolExecutionOutput::ok_json(json!({
+                                    "ok": true,
+                                    "reusable_archived": hint,
+                                }))
+                            } else {
+                                ToolExecutionOutput::err(format!(
+                                    "fork session not found: {target_sid}"
+                                ))
+                            }
+                        }
                     }
                 } else {
                     let forks = self.list_forks(Some(&agent.id));
+                    let include_archived = args
+                        .get("include_archived")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize;
+                    let archived_reusable = if include_archived {
+                        self.list_reusable_archived_forks(&agent.id, limit).await
+                    } else {
+                        Vec::new()
+                    };
                     ToolExecutionOutput::ok_json(json!({
                         "ok": true,
                         "forks": forks,
+                        "archived_reusable": archived_reusable,
                     }))
                 }
             }
@@ -609,7 +674,7 @@ impl Runtime {
                 if fork_depth >= 1 {
                     return ToolExecutionOutput::err("nested session_open is not allowed");
                 }
-                self.exec_session_open(
+                Box::pin(self.exec_session_open(
                     agent,
                     session,
                     args,
@@ -617,59 +682,64 @@ impl Runtime {
                     events,
                     cancel_rx,
                     collab_trace,
-                )
+                ))
                 .await
             }
             // Derived-agent star-topology & direct-link collaboration tool
             "collab_send" if !agent.is_hub => {
-                self.exec_collab_send(
+                Box::pin(self.exec_collab_send(
                     agent,
                     session,
                     args,
                     events.as_ref(),
                     cancel_rx,
                     collab_trace,
-                )
+                ))
                 .await
             }
             // Hub-only meta-capability tools (registry + forge + foundry + orchestrate)
             "capability_registry" if agent.is_hub => {
-                self.exec_capability_registry(agent, args, events.as_ref())
+                Box::pin(self.exec_capability_registry(agent, args, events.as_ref())).await
             }
             "capability_forge" if agent.is_hub => {
-                self.exec_capability_forge(
-                    agent,
-                    args,
-                    base_cwd,
-                    events.as_ref(),
-                    cancel_rx,
-                )
-                .await
-            }
-            "capability_pkg" if agent.is_hub => {
-                self.exec_capability_pkg(agent, args, events.as_ref()).await
+                Box::pin(self.exec_capability_forge(agent, args, events.as_ref())).await
             }
             "agent_foundry" if agent.is_hub => {
-                self.exec_agent_foundry(agent, args, events.as_ref()).await
+                Box::pin(self.exec_agent_foundry(agent, args, events.as_ref())).await
             }
             "hub_orchestrate" if agent.is_hub => {
-                self.exec_hub_orchestrate(
+                Box::pin(self.exec_hub_orchestrate(
                     agent,
+                    session,
                     args,
                     events.as_ref(),
                     cancel_rx,
                     collab_trace,
-                )
+                ))
                 .await
             }
             // Hub-only system management tools (sessions + tasks + patrol)
             "hub_session_list" if agent.is_hub => {
                 let filter = args.get("agent_id").and_then(Value::as_str);
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .map(|n| n.clamp(1, 100) as usize)
+                    .unwrap_or(15);
+                let active_only = args
+                    .get("active_only")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 match self.inspect_sessions(filter).await {
-                    Ok(reports) => ToolExecutionOutput::ok_json(json!({
-                        "ok": true,
-                        "sessions": reports,
-                    })),
+                    Ok(reports) => {
+                        let (page, total_sessions) =
+                            paginate_session_health_reports(reports, active_only, limit);
+                        ToolExecutionOutput::ok_json(json!({
+                            "ok": true,
+                            "sessions": page,
+                            "total_sessions": total_sessions,
+                        }))
+                    }
                     Err(e) => ToolExecutionOutput::err(e.to_string()),
                 }
             }
@@ -770,5 +840,84 @@ impl Runtime {
             }
         }
     }
+}
 
+/// Pagination + attention filtering for `hub_session_list`: sort by `updated_at`
+/// (newest first), optionally keep only sessions that need attention
+/// (`needs_compact` or `usage_ratio >= 0.5`), then cap the page at `limit`
+/// entries. Returns the page plus the pre-filter total so callers still see
+/// the full count.
+pub(super) fn paginate_session_health_reports(
+    mut reports: Vec<crate::runtime::compact::SessionHealthReport>,
+    active_only: bool,
+    limit: usize,
+) -> (Vec<crate::runtime::compact::SessionHealthReport>, usize) {
+    let total_sessions = reports.len();
+    if active_only {
+        reports.retain(|r| r.needs_compact || r.usage_ratio >= 0.5);
+    }
+    reports.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    reports.truncate(limit);
+    (reports, total_sessions)
+}
+
+#[cfg(test)]
+mod hub_session_list_tests {
+    use super::*;
+    use crate::domain::SessionEngine;
+    use crate::runtime::compact::SessionHealthReport;
+    use chrono::{Duration, Utc};
+
+    fn report(agent: &str, session: &str, updated_minutes_ago: i64, usage_ratio: f32) -> SessionHealthReport {
+        SessionHealthReport {
+            agent_id: agent.into(),
+            session_id: session.into(),
+            kind: SessionKind::Main,
+            engine: SessionEngine::Api,
+            compaction_mode: "host_managed".into(),
+            acp_session_id: None,
+            acp_usage: None,
+            entry_count: 5,
+            estimated_tokens: (usage_ratio * 1000.0) as usize,
+            context_tokens: 1000,
+            soft_threshold_tokens: 500,
+            usage_ratio,
+            watermark_seq: 10,
+            candidate_watermark_seq: None,
+            has_inflight_compact: false,
+            needs_compact: false,
+            has_summary: false,
+            budget: None,
+            updated_at: Utc::now() - Duration::minutes(updated_minutes_ago),
+        }
+    }
+
+    #[test]
+    fn session_health_page_is_newest_first_and_capped() {
+        let mut reports = vec![
+            report("a", "old", 120, 0.1),
+            report("a", "newest", 1, 0.2),
+            report("b", "mid", 30, 0.3),
+        ];
+        let (page, total) = paginate_session_health_reports(std::mem::take(&mut reports), false, 2);
+        assert_eq!(total, 3, "total must reflect the unfiltered count");
+        assert_eq!(page.len(), 2, "page must be capped at limit");
+        assert_eq!(page[0].session_id, "newest", "sorted newest first");
+        assert_eq!(page[1].session_id, "mid");
+    }
+
+    #[test]
+    fn session_health_active_only_keeps_attention_sessions() {
+        let mut reports = vec![
+            report("a", "cold", 10, 0.2),
+            report("a", "hot-ratio", 5, 0.8),
+        ];
+        let mut needs = report("b", "needs-compact", 3, 0.1);
+        needs.needs_compact = true;
+        reports.push(needs);
+        let (page, total) = paginate_session_health_reports(std::mem::take(&mut reports), true, 15);
+        assert_eq!(total, 3);
+        let ids: Vec<&str> = page.iter().map(|r| r.session_id.as_str()).collect();
+        assert_eq!(ids, vec!["needs-compact", "hot-ratio"]);
+    }
 }

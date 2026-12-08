@@ -532,6 +532,7 @@ impl BoardStore {
     }
 
     /// Force-clear both `current_focus` and `deferred_stack` (e.g. when a fork window is closed/cancelled).
+    /// Ephemeral background sessions (`bg-*`, `compact-*`) are deleted directly so they do not bloat `list_attentions`.
     pub fn clear_attention(
         &self,
         agent_id: &str,
@@ -546,8 +547,32 @@ impl BoardStore {
             deferred_stack: Vec::new(),
             updated_at: now,
         };
-        save_attention_locked(&conn, &state)?;
+        if is_ephemeral_board_session_id(session_id) {
+            conn.execute(
+                "DELETE FROM window_attention WHERE agent_id = ?1 AND session_id = ?2",
+                params![agent_id, session_id],
+            )
+            .map_err(|e| DomainError::Storage(format!("delete ephemeral attention: {e}")))?;
+        } else {
+            save_attention_locked(&conn, &state)?;
+        }
         Ok(state)
+    }
+
+    /// Delete any leftover `window_attention` rows for ephemeral background or persistent hub-mind
+    /// windows left behind after an abrupt restart or crash (session JSON files are unaffected).
+    pub fn clear_ephemeral_attentions_on_startup(&self) -> Result<usize, DomainError> {
+        let conn = self.conn.lock().expect("board sqlite mutex poisoned");
+        let deleted = conn
+            .execute(
+                "DELETE FROM window_attention
+                 WHERE session_id LIKE 'bg-%'
+                    OR session_id LIKE 'compact-%'
+                    OR session_id IN ('mind-tactical', 'mind-ops', 'mind-strategy')",
+                [],
+            )
+            .map_err(|e| DomainError::Storage(format!("clear ephemeral attentions: {e}")))?;
+        Ok(deleted)
     }
 
     // -------------------------------------------------------------------------
@@ -557,7 +582,9 @@ impl BoardStore {
     pub fn create_dag(&self, req: CreateDagRequest) -> Result<BoardDag, DomainError> {
         let title = req.title.trim();
         if title.is_empty() {
-            return Err(DomainError::InvalidInput("DAG title must not be empty".into()));
+            return Err(DomainError::InvalidInput(
+                "DAG title must not be empty".into(),
+            ));
         }
         if req.nodes.is_empty() {
             return Err(DomainError::InvalidInput(
@@ -747,7 +774,9 @@ impl BoardStore {
         let now_str = now.to_rfc3339();
         let conn = self.conn.lock().expect("board sqlite mutex poisoned");
         let Some(mut dag) = get_dag_locked(&conn, dag_id)? else {
-            return Err(DomainError::InvalidInput(format!("DAG not found: {dag_id}")));
+            return Err(DomainError::InvalidInput(format!(
+                "DAG not found: {dag_id}"
+            )));
         };
         let nid = match spec.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => {
@@ -1110,6 +1139,13 @@ impl BoardStore {
     }
 }
 
+pub fn is_ephemeral_board_session_id(session_id: &str) -> bool {
+    let s = session_id.trim();
+    s.starts_with("bg-")
+        || s.starts_with("compact-")
+        || super::session::is_hub_mind_session_id(s)
+}
+
 fn get_attention_locked(
     conn: &Connection,
     agent_id: &str,
@@ -1137,8 +1173,7 @@ fn get_attention_locked(
     let current_focus = focus_raw
         .as_deref()
         .and_then(|s| serde_json::from_str::<AttentionItem>(s).ok());
-    let deferred_stack =
-        serde_json::from_str::<Vec<AttentionItem>>(&stack_raw).unwrap_or_default();
+    let deferred_stack = serde_json::from_str::<Vec<AttentionItem>>(&stack_raw).unwrap_or_default();
     Ok(WindowAttention {
         agent_id: agent_id.to_owned(),
         session_id: session_id.to_owned(),
@@ -1501,5 +1536,65 @@ mod tests {
         assert_eq!(refreshed.nodes[0].status, DagNodeStatus::Ready);
         assert_eq!(refreshed.nodes[0].window_session_id, "");
         assert_eq!(refreshed.nodes[1].status, DagNodeStatus::Pending);
+    }
+
+    #[test]
+    fn clear_attention_and_startup_cleanup_prune_idle_hub_mind_rows_without_touching_main() {
+        assert!(is_ephemeral_board_session_id("mind-tactical"));
+        assert!(is_ephemeral_board_session_id("mind-ops"));
+        assert!(is_ephemeral_board_session_id("mind-strategy"));
+        assert!(!is_ephemeral_board_session_id("main"));
+
+        let store = BoardStore::open_in_memory().unwrap();
+        store
+            .set_focus("intelligence-hub", "main", "主控对话", None, None, None)
+            .unwrap();
+        store
+            .set_focus(
+                "intelligence-hub",
+                "mind-tactical",
+                "短期计划",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        store
+            .set_focus("intelligence-hub", "mind-ops", "守门自愈", None, None, None)
+            .unwrap();
+        store
+            .set_focus(
+                "intelligence-hub",
+                "mind-strategy",
+                "战略探索",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+
+        store
+            .clear_attention("intelligence-hub", "mind-tactical")
+            .unwrap();
+        assert!(store
+            .get_attention("intelligence-hub", "mind-tactical")
+            .unwrap()
+            .is_idle());
+
+        let pruned = store.clear_ephemeral_attentions_on_startup().unwrap();
+        assert_eq!(pruned, 2); // mind-ops + mind-strategy
+        assert!(store
+            .get_attention("intelligence-hub", "mind-ops")
+            .unwrap()
+            .is_idle());
+        assert!(store
+            .get_attention("intelligence-hub", "mind-strategy")
+            .unwrap()
+            .is_idle());
+        assert!(store
+            .get_attention("intelligence-hub", "main")
+            .unwrap()
+            .current_focus
+            .is_some());
     }
 }

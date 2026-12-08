@@ -23,12 +23,7 @@ pub struct CanonicalModelTarget {
 
 impl CanonicalModelTarget {
     /// Normalize an API model invocation from provider/vendor hints and raw model ID.
-    pub fn from_api(
-        vendor_hint: &str,
-        provider_id: &str,
-        base_url: &str,
-        raw_model: &str,
-    ) -> Self {
+    pub fn from_api(vendor_hint: &str, provider_id: &str, base_url: &str, raw_model: &str) -> Self {
         let trimmed = raw_model.trim();
         let stripped = strip_proxy_prefix(trimmed);
         let lower = stripped.to_ascii_lowercase();
@@ -53,13 +48,32 @@ impl CanonicalModelTarget {
         Self::from_api("", "", "", raw_model)
     }
 
-    /// Normalize an external ACP subprocess engine (e.g. `acp:claude`, `acp:codex`).
+    /// Normalize an external ACP subprocess engine (e.g. `acp:claude`, `acp:codex`, `acp:mcode`).
     pub fn from_acp(agent_id: &str, model_override: Option<&str>) -> Self {
-        let vendor = slugify_segment(agent_id);
-        let exact = model_override
+        let trimmed_agent = agent_id.trim();
+        let (raw_agent, inline_submodel) = match model_override {
+            Some(_) => (trimmed_agent, None),
+            None => match trimmed_agent.split_once('/') {
+                Some((head, tail)) if !tail.trim().is_empty() => (head.trim(), Some(tail.trim())),
+                _ => (trimmed_agent, None),
+            },
+        };
+        let canonical_agent = match raw_agent.to_ascii_lowercase().as_str() {
+            "agy" => "antigravity",
+            "claude-code" | "claude_code" | "claudecode" => "claude",
+            "codex-acp" | "codex_acp" => "codex",
+            "minimax-code" | "minimax_code" | "minimaxcode" => "mcode",
+            _ => raw_agent,
+        };
+        let vendor = slugify_segment(canonical_agent);
+        let effective_override = model_override.or(inline_submodel);
+        let exact = effective_override
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|m| normalize_model_slug(&strip_proxy_prefix(m).to_ascii_lowercase()))
+            .map(|m| {
+                let unwrapped = unwrap_acp_model_id(m);
+                normalize_model_slug(&strip_proxy_prefix(&unwrapped).to_ascii_lowercase())
+            })
             .unwrap_or_else(|| "_default".to_owned());
         Self {
             engine: "acp".to_owned(),
@@ -67,7 +81,7 @@ impl CanonicalModelTarget {
             model_family: "_default".to_owned(),
             exact_model: exact,
             tier: "frontier-thinking".to_owned(),
-            raw_model: format!("acp:{agent_id}"),
+            raw_model: format!("acp:{trimmed_agent}"),
         }
     }
 
@@ -99,6 +113,42 @@ impl CanonicalModelTarget {
     pub fn display_key(&self) -> String {
         format!("{}/{}/{}", self.engine, self.vendor, self.exact_model)
     }
+}
+
+/// Extract the underlying model ID from structured ACP config values such as
+/// MiniMax Code's `m:<providerId>:<modelId>:u` or `m:<providerId>:<modelId>:v:<variant>`.
+fn unwrap_acp_model_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("m:") {
+        let parts: Vec<&str> = rest.split(':').collect();
+        if (parts.len() == 3 && parts[2] == "u") || (parts.len() == 4 && parts[2] == "v") {
+            let decoded = percent_decode_simple(parts[1]);
+            if !decoded.trim().is_empty() {
+                return decoded;
+            }
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn percent_decode_simple(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn strip_proxy_prefix(raw: &str) -> &str {
@@ -324,7 +374,11 @@ fn infer_model_tier(exact: &str) -> String {
     {
         return "small-local".to_owned();
     }
-    if exact.contains("flash") || exact.contains("haiku") || exact.contains("air") || exact.contains("fast") {
+    if exact.contains("flash")
+        || exact.contains("haiku")
+        || exact.contains("air")
+        || exact.contains("fast")
+    {
         return "standard".to_owned();
     }
     "frontier-instruct".to_owned()
@@ -385,5 +439,19 @@ mod tests {
         assert_eq!(acp.engine, "acp");
         assert_eq!(acp.vendor, "claude");
         assert_eq!(acp.exact_file_stem(), "acp--claude--_default");
+
+        let mcode =
+            CanonicalModelTarget::from_acp("minimax-code", Some("m:minimax:MiniMax-M3:v:1m"));
+        assert_eq!(mcode.engine, "acp");
+        assert_eq!(mcode.vendor, "mcode");
+        assert_eq!(mcode.exact_model, "minimax-m3");
+        assert_eq!(mcode.exact_file_stem(), "acp--mcode--minimax-m3");
+
+        let mcode_inline = CanonicalModelTarget::from_acp(
+            "mcode/m:custom_provider%3Awork:MiniMax-M3.1-Flash:u",
+            None,
+        );
+        assert_eq!(mcode_inline.vendor, "mcode");
+        assert_eq!(mcode_inline.exact_model, "minimax-m3.1-flash");
     }
 }

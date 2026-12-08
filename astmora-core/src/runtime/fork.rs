@@ -11,10 +11,10 @@ use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
 use crate::{
-    capability::{list_mcp_servers, parse_capability_id, McpTransport},
     domain::{
-        AgentConfig, DomainError, HotSession, NewHistoryEntry, NewKernelMetric, SessionEngine,
-        SessionEntry, SessionKind, SessionStatus, MAIN_SESSION_ID,
+        is_hub_mind_session_id, is_triad_session_id, validate_id, AgentConfig, DomainError,
+        HistoryRow, HotSession, NewHistoryEntry, NewKernelMetric, SessionEngine, SessionEntry,
+        SessionKind, SessionStatus, HUB_AGENT_ID, MAIN_SESSION_ID, MIND_TACTICAL_SESSION_ID,
     },
     llm::{
         AcpEvent, AcpMcpServer, AcpPromptBlock, AcpTurnRequest, ImageAttachment, MessageRole,
@@ -53,6 +53,91 @@ struct AcpTurnStats {
 const MAX_PERSISTED_ACP_TOOL_OUTPUT_CHARS: usize = 16_000;
 
 const MAX_RETAINED_FINISHED_FORKS: usize = 128;
+const DEFAULT_FORK_REUSE_MAX_ENTRIES: usize = 40;
+const DEFAULT_FORK_REUSE_TTL_HOURS: i64 = 24;
+const COLD_ARCHIVE_HYDRATE_TAIL_ROWS: usize = 8;
+const COLD_ARCHIVE_SUMMARY_MAX_CHARS: usize = 2400;
+
+fn fork_reuse_max_entries() -> usize {
+    std::env::var("ASTMORA_FORK_REUSE_MAX_ENTRIES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(6, 200))
+        .unwrap_or(DEFAULT_FORK_REUSE_MAX_ENTRIES)
+}
+
+fn fork_reuse_ttl_hours() -> i64 {
+    std::env::var("ASTMORA_FORK_REUSE_TTL_HOURS")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .map(|n| n.clamp(1, 168))
+        .unwrap_or(DEFAULT_FORK_REUSE_TTL_HOURS)
+}
+
+fn is_reusable_fork_sid(sid: &str) -> bool {
+    let trimmed = sid.trim();
+    if trimmed.is_empty()
+        || trimmed == MAIN_SESSION_ID
+        || is_triad_session_id(trimmed)
+        || is_hub_mind_session_id(trimmed)
+        || trimmed.starts_with("bg-")
+        || trimmed.starts_with("compact-")
+        || validate_id(trimmed).is_err()
+    {
+        return false;
+    }
+    trimmed.starts_with("fork-") || trimmed.starts_with("chat-")
+}
+
+#[derive(Clone, Debug)]
+enum ReuseResolution {
+    Fresh,
+    #[allow(dead_code)]
+    WarmReopened {
+        from_sid: String,
+        prior_entries: usize,
+    },
+    #[allow(dead_code)]
+    ColdHydrated {
+        from_sid: String,
+        restored_entries: usize,
+    },
+    FreshFallback {
+        from_sid: String,
+        reason: String,
+    },
+}
+
+impl ReuseResolution {
+    fn is_reused(&self) -> bool {
+        matches!(self, Self::WarmReopened { .. } | Self::ColdHydrated { .. })
+    }
+
+    fn mode_str(&self) -> &'static str {
+        match self {
+            Self::Fresh => "fresh",
+            Self::WarmReopened { .. } => "warm_reopened",
+            Self::ColdHydrated { .. } => "cold_hydrated",
+            Self::FreshFallback { .. } => "fresh_fallback",
+        }
+    }
+
+    fn from_sid(&self) -> Option<&str> {
+        match self {
+            Self::Fresh => None,
+            Self::WarmReopened { from_sid, .. }
+            | Self::ColdHydrated { from_sid, .. }
+            | Self::FreshFallback { from_sid, .. } => Some(from_sid.as_str()),
+        }
+    }
+
+    fn rejected_reason(&self) -> Option<&str> {
+        match self {
+            Self::FreshFallback { reason, .. } => Some(reason.as_str()),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -236,12 +321,35 @@ impl ForkRegistry {
     }
 }
 
+/// Resolves the target session for async background delegation / collaboration
+/// callbacks so `intelligence-hub/main` stays dedicated to human dialogue.
+pub(super) fn resolve_async_callback_session(
+    agent_id: &str,
+    caller_session_id: &str,
+    requested: Option<&str>,
+) -> String {
+    if agent_id != HUB_AGENT_ID {
+        return MAIN_SESSION_ID.to_owned();
+    }
+    if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        if req == MAIN_SESSION_ID || is_hub_mind_session_id(req) {
+            return req.to_owned();
+        }
+    }
+    let caller = caller_session_id.trim();
+    if is_hub_mind_session_id(caller) {
+        caller.to_owned()
+    } else {
+        MIND_TACTICAL_SESSION_ID.to_owned()
+    }
+}
+
 pub(super) fn format_fork_callback_message(batch: &[PendingForkCallback]) -> String {
     let all_delegations = !batch.is_empty() && batch.iter().all(|i| i.from_agent_id.is_some());
     let mut sections = Vec::with_capacity(batch.len() + 1);
     if all_delegations {
         sections.push(format!(
-            "[Delegation Completed] 以下 {} 个后台专家委派任务已完成交付，请整合结论（如需继续编排或向用户汇报请直接执行）：",
+            "[Delegation Completed] 以下 {} 个后台专家委派任务已完成交付，请整合结论并推进后续编排；仅在达成重要里程碑或需主人拍板时通过 `hub_publish_user_notice`（L1/L2）简明汇报：",
             batch.len()
         ));
     } else {
@@ -365,10 +473,12 @@ impl Runtime {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
-        let cwd = args
+        let explicit_cwd_arg = args
             .get("cwd")
             .and_then(Value::as_str)
-            .map(|raw| resolve_path(raw, base_cwd))
+            .map(|raw| resolve_path(raw, base_cwd));
+        let base_fork_cwd = explicit_cwd_arg
+            .clone()
             .unwrap_or_else(|| base_cwd.to_path_buf());
         let model_override = args
             .get("model")
@@ -410,12 +520,51 @@ impl Runtime {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
+        let reuse_session_id = args
+            .get("reuse_session_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
 
-        let sid = format!("fork-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let persisted_acp_mode = if read_only && acp_mode.is_none() {
+            Some("read-only".to_owned())
+        } else {
+            acp_mode.clone()
+        };
+        let (mut child, reuse_resolution, effective_goal) = match self
+            .prepare_fork_session(
+                agent,
+                parent,
+                goal,
+                &engine,
+                persisted_acp_mode.as_deref(),
+                model_override.as_deref(),
+                explicit_cwd_arg.as_deref(),
+                &base_fork_cwd,
+                capability.as_deref(),
+                background,
+                keep_open,
+                reuse_session_id,
+            )
+            .await
+        {
+            Ok(prepared) => prepared,
+            Err(err) => return ToolExecutionOutput::err(err),
+        };
+        let sid = child.id.clone();
+
+        let existing_cwd_path = child.cwd.as_deref().map(Path::new).map(Path::to_path_buf);
         let worktree_record = if isolate_worktree {
-            match self.worktrees.create(&cwd, &agent.id, &sid, goal) {
-                Ok(rec) => Some(rec),
-                Err(err) => return ToolExecutionOutput::err(err),
+            if reuse_resolution.is_reused()
+                && existing_cwd_path.as_ref().is_some_and(|p| p.exists())
+            {
+                None
+            } else {
+                let target_cwd = existing_cwd_path.as_deref().unwrap_or(&base_fork_cwd);
+                match self.worktrees.create(target_cwd, &agent.id, &sid, goal) {
+                    Ok(rec) => Some(rec),
+                    Err(err) => return ToolExecutionOutput::err(err),
+                }
             }
         } else {
             None
@@ -423,36 +572,15 @@ impl Runtime {
         let cwd = worktree_record
             .as_ref()
             .map(|w| w.path.clone())
-            .unwrap_or(cwd);
+            .or(existing_cwd_path)
+            .unwrap_or(base_fork_cwd);
         let now = Utc::now();
-        let child = HotSession {
-            id: sid.clone(),
-            agent_id: agent.id.clone(),
-            kind: SessionKind::Fork,
-            engine: engine.clone(),
-            target_device: parent.target_device.clone(),
-            acp_device: parent.acp_device.clone(),
-            acp_host_device: None,
-            acp_session_id: None,
-            acp_mode: acp_mode.clone(),
-            acp_model: model_override.clone(),
-            acp_usage: None,
-            parent_session_id: Some(parent.id.clone()),
-            goal: Some(goal.to_owned()),
-            cwd: Some(cwd.display().to_string()),
-            capability: capability.clone(),
-            background,
-            keep_open,
-            status: SessionStatus::Active,
-            summary: None,
-            watermark_seq: 0,
-            activated_tool_groups: Vec::new(),
-            entries: Vec::new(),
-            created_at: now,
-            updated_at: now,
-        };
-        if let Err(err) = self.sessions.create(&child).await {
-            return ToolExecutionOutput::err(format!("create fork session failed: {err}"));
+        let cwd_str = cwd.display().to_string();
+        if child.cwd.as_deref() != Some(cwd_str.as_str()) {
+            child.cwd = Some(cwd_str);
+            if let Err(err) = self.sessions.create(&child).await {
+                return ToolExecutionOutput::err(format!("update fork cwd failed: {err}"));
+            }
         }
 
         self.forks.register_started(ForkRunRecord {
@@ -518,7 +646,7 @@ impl Runtime {
             let sid_owned = sid.clone();
             let engine_label = engine_raw.to_owned();
             let capability_owned = capability.clone();
-            let goal_owned = goal.to_owned();
+            let goal_owned = effective_goal.clone();
             let dag_id_owned = dag_id.clone();
             let dag_node_id_owned = dag_node_id.clone();
             let (fork_turn_id, fork_cancel_rx) = self.register_cancel(&agent.id, &sid);
@@ -567,6 +695,10 @@ impl Runtime {
                 "background": true,
                 "callback": callback,
                 "kept_open": keep_open,
+                "reused": reuse_resolution.is_reused(),
+                "reuse_mode": reuse_resolution.mode_str(),
+                "reused_from_session_id": reuse_resolution.from_sid(),
+                "reuse_rejected_reason": reuse_resolution.rejected_reason(),
                 "next_step": if callback {
                     "Launch any remaining independent parallel forks in this batch, then end your turn cleanly without polling `session_status` or editing overlapping files. Auto-callback will resume you as soon as each fork finishes."
                 } else {
@@ -587,7 +719,7 @@ impl Runtime {
                 .run_session_loop(
                     agent,
                     child,
-                    goal,
+                    &effective_goal,
                     Vec::new(),
                     model_override.as_deref(),
                     events.clone(),
@@ -605,7 +737,7 @@ impl Runtime {
                     &acp_id,
                     capability.as_deref(),
                     &cwd,
-                    goal,
+                    &effective_goal,
                     model_override.as_deref(),
                     read_only,
                     acp_mode.as_deref(),
@@ -655,8 +787,12 @@ impl Runtime {
                         events.as_ref(),
                     );
                 }
-                self.forks
-                    .mark_finished(&sid, ForkRunStatus::Completed, Some(summary.clone()), None);
+                self.forks.mark_finished(
+                    &sid,
+                    ForkRunStatus::Completed,
+                    Some(summary.clone()),
+                    None,
+                );
                 let _ = self.archive.record_event(
                     &agent.id,
                     &sid,
@@ -687,6 +823,10 @@ impl Runtime {
                     "background": false,
                     "summary": summary,
                     "kept_open": keep_open,
+                    "reused": reuse_resolution.is_reused(),
+                    "reuse_mode": reuse_resolution.mode_str(),
+                    "reused_from_session_id": reuse_resolution.from_sid(),
+                    "reuse_rejected_reason": reuse_resolution.rejected_reason(),
                 }))
             }
             Err(err) => {
@@ -731,6 +871,333 @@ impl Runtime {
                 ToolExecutionOutput::err(format!("fork session {sid} failed: {err}"))
             }
         }
+    }
+
+    pub(super) async fn list_reusable_archived_forks(
+        &self,
+        agent_id: &str,
+        limit: usize,
+    ) -> Vec<Value> {
+        let cap = limit.clamp(1, 30);
+        let max_entries = fork_reuse_max_entries();
+        let ttl_hours = fork_reuse_ttl_hours();
+        let cutoff = Utc::now() - chrono::Duration::hours(ttl_hours);
+
+        let mut seen = HashSet::new();
+        let mut entries: Vec<(DateTime<Utc>, Value)> = Vec::new();
+
+        if let Ok(hot_sessions) = self.sessions.list(agent_id) {
+            for s in hot_sessions {
+                if s.kind != SessionKind::Fork
+                    || s.status != SessionStatus::Closed
+                    || !is_reusable_fork_sid(&s.id)
+                    || self.is_session_running(agent_id, &s.id)
+                    || s.entry_count > max_entries
+                    || s.updated_at < cutoff
+                {
+                    continue;
+                }
+                seen.insert(s.id.clone());
+                let rec = self.get_fork(&s.id);
+                let summary_text = rec
+                    .as_ref()
+                    .and_then(|r| r.summary.as_deref())
+                    .map(|t| super::board_ops::compact_one_line(t, 160));
+                entries.push((
+                    s.updated_at,
+                    json!({
+                        "session_id": s.id,
+                        "goal": s.goal,
+                        "summary": summary_text,
+                        "capability": s.capability,
+                        "reuse_source": "warm_hot",
+                        "entry_count": s.entry_count,
+                        "updated_at": s.updated_at.to_rfc3339(),
+                        "reusable": true,
+                    }),
+                ));
+            }
+        }
+
+        if let Ok(archived) = self.archive.list_archived_sessions(200) {
+            for row in archived {
+                if row.agent_id != agent_id
+                    || row.session_kind != "fork"
+                    || !is_reusable_fork_sid(&row.session_id)
+                    || seen.contains(&row.session_id)
+                    || self.is_session_running(agent_id, &row.session_id)
+                    || row.message_count > max_entries
+                {
+                    continue;
+                }
+                let Ok(last_dt) =
+                    DateTime::parse_from_rfc3339(&row.last_at).map(|dt| dt.with_timezone(&Utc))
+                else {
+                    continue;
+                };
+                if last_dt < cutoff {
+                    continue;
+                }
+                seen.insert(row.session_id.clone());
+                let rec = self.get_fork(&row.session_id);
+                let goal = rec.as_ref().map(|r| r.goal.clone()).or_else(|| {
+                    self.archive
+                        .list_session_history(agent_id, Some(&row.session_id), 20, None)
+                        .ok()
+                        .and_then(|mut rows| {
+                            rows.reverse();
+                            rows.into_iter()
+                                .find(|h| h.role == "user" && !h.content.trim().is_empty())
+                                .map(|h| super::board_ops::compact_one_line(&h.content, 120))
+                        })
+                });
+                let summary_text = rec
+                    .as_ref()
+                    .and_then(|r| r.summary.as_deref())
+                    .map(|t| super::board_ops::compact_one_line(t, 160));
+                entries.push((
+                    last_dt,
+                    json!({
+                        "session_id": row.session_id,
+                        "goal": goal,
+                        "summary": summary_text,
+                        "capability": rec.and_then(|r| r.capability),
+                        "reuse_source": "cold_archive",
+                        "entry_count": row.message_count,
+                        "updated_at": last_dt.to_rfc3339(),
+                        "reusable": true,
+                    }),
+                ));
+            }
+        }
+
+        entries.sort_by(|a, b| b.0.cmp(&a.0));
+        entries.into_iter().take(cap).map(|(_, v)| v).collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_fork_session(
+        &self,
+        agent: &AgentConfig,
+        parent: &HotSession,
+        goal: &str,
+        engine: &SessionEngine,
+        acp_mode: Option<&str>,
+        model_override: Option<&str>,
+        explicit_cwd: Option<&Path>,
+        default_cwd: &Path,
+        capability: Option<&str>,
+        background: bool,
+        keep_open: bool,
+        reuse_session_id: Option<&str>,
+    ) -> Result<(HotSession, ReuseResolution, String), String> {
+        let create_fresh = |resolution: ReuseResolution| async {
+            let sid = format!("fork-{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let now = Utc::now();
+            let child = HotSession {
+                id: sid,
+                agent_id: agent.id.clone(),
+                kind: SessionKind::Fork,
+                engine: engine.clone(),
+                model: None,
+                target_device: parent.target_device.clone(),
+                acp_device: parent.acp_device.clone(),
+                acp_host_device: None,
+                acp_session_id: None,
+                acp_mode: acp_mode.map(ToOwned::to_owned),
+                acp_model: model_override.map(ToOwned::to_owned),
+                acp_usage: None,
+                parent_session_id: Some(parent.id.clone()),
+                goal: Some(goal.to_owned()),
+                cwd: Some(default_cwd.display().to_string()),
+                capability: capability.map(ToOwned::to_owned),
+                background,
+                keep_open,
+                status: SessionStatus::Active,
+                summary: None,
+                watermark_seq: 0,
+                activated_tool_groups: Vec::new(),
+                entries: Vec::new(),
+                created_at: now,
+                updated_at: now,
+            };
+            self.sessions
+                .create(&child)
+                .await
+                .map_err(|err| format!("create fork session failed: {err}"))?;
+            Ok((child, resolution, goal.to_owned()))
+        };
+
+        let Some(reuse_sid) = reuse_session_id.filter(|s| !s.is_empty()) else {
+            return create_fresh(ReuseResolution::Fresh).await;
+        };
+
+        let fallback = |reason: &str| ReuseResolution::FreshFallback {
+            from_sid: reuse_sid.to_owned(),
+            reason: reason.to_owned(),
+        };
+
+        if !is_reusable_fork_sid(reuse_sid) {
+            return create_fresh(fallback(
+                "ineligible session_id (only fork-* / chat-* windows can be reused)",
+            ))
+            .await;
+        }
+        if self.is_session_running(&agent.id, reuse_sid)
+            || self
+                .get_fork(reuse_sid)
+                .is_some_and(|r| r.status == ForkRunStatus::Running)
+        {
+            return create_fresh(fallback("target fork session is currently running")).await;
+        }
+
+        let max_entries = fork_reuse_max_entries();
+        let cutoff = Utc::now() - chrono::Duration::hours(fork_reuse_ttl_hours());
+
+        // Tier 1: Warm hot session file reuse (`SessionStatus::Closed` or idle Fork on disk)
+        if let Ok(existing) = self.sessions.get(&agent.id, reuse_sid).await {
+            if existing.kind != SessionKind::Fork {
+                return create_fresh(fallback("target session is not a Fork sub-session")).await;
+            }
+            if existing.entries.len() > max_entries {
+                return create_fresh(fallback("target warm fork exceeded reuse entry limit")).await;
+            }
+            if existing.updated_at < cutoff {
+                return create_fresh(fallback("target warm fork exceeded reuse TTL")).await;
+            }
+            let engine_compatible = match (&existing.engine, engine) {
+                (SessionEngine::Api, SessionEngine::Api) => true,
+                (
+                    SessionEngine::Acp { agent_id: old_acp },
+                    SessionEngine::Acp { agent_id: new_acp },
+                ) => old_acp == new_acp,
+                _ => false,
+            };
+            if !engine_compatible {
+                return create_fresh(fallback("target warm fork uses a different engine")).await;
+            }
+
+            let prior_entries = existing.entries.len();
+            let mut reopened = self
+                .sessions
+                .reopen_and_update_goal(&agent.id, reuse_sid, Some(goal))
+                .await
+                .map_err(|err| format!("reopen fork session failed: {err}"))?;
+            reopened.background = background;
+            reopened.keep_open = keep_open;
+            if let Some(cap) = capability {
+                reopened.capability = Some(cap.to_owned());
+            }
+            if let Some(cwd_override) = explicit_cwd {
+                reopened.cwd = Some(cwd_override.display().to_string());
+            } else if reopened.cwd.is_none() {
+                reopened.cwd = Some(default_cwd.display().to_string());
+            }
+            if let Some(m) = model_override {
+                reopened.acp_model = Some(m.to_owned());
+            }
+            if let Some(mode) = acp_mode {
+                reopened.acp_mode = Some(mode.to_owned());
+            }
+            self.sessions
+                .create(&reopened)
+                .await
+                .map_err(|err| format!("save reopened fork failed: {err}"))?;
+
+            let prompt = format!("[复用已归档子窗口 `{reuse_sid}` · 延续先前上下文]\n\n{goal}");
+            return Ok((
+                reopened,
+                ReuseResolution::WarmReopened {
+                    from_sid: reuse_sid.to_owned(),
+                    prior_entries,
+                },
+                prompt,
+            ));
+        }
+
+        // Tier 2: Cold archive hydration (one-shot `keep_open=false` fork whose hot JSON was cleaned)
+        if !matches!(engine, SessionEngine::Api) {
+            return create_fresh(fallback(
+                "cold archive hydration supports API engine forks only",
+            ))
+            .await;
+        }
+        let desc_rows = match self.archive.list_session_history(
+            &agent.id,
+            Some(reuse_sid),
+            max_entries + 1,
+            None,
+        ) {
+            Ok(rows) => rows,
+            Err(err) => {
+                return create_fresh(fallback(&format!("archive lookup failed: {err}"))).await
+            }
+        };
+        if desc_rows.is_empty() {
+            return create_fresh(fallback("no archived history found for target fork")).await;
+        }
+        if desc_rows.len() > max_entries {
+            return create_fresh(fallback("cold archived fork exceeded reuse entry limit")).await;
+        }
+        if !desc_rows.iter().all(|r| r.session_kind == "fork") {
+            return create_fresh(fallback("cold archived history is not a Fork session")).await;
+        }
+        let latest_ok = desc_rows[0].created_at >= cutoff;
+        if !latest_ok {
+            return create_fresh(fallback("cold archived fork exceeded reuse TTL")).await;
+        }
+
+        let mut rows = desc_rows;
+        rows.reverse();
+        let (summary_opt, tail_entries) = build_cold_hydrated_context(
+            &rows,
+            self.get_fork(reuse_sid).and_then(|f| f.summary).as_deref(),
+        );
+        let restored_entries = tail_entries.len();
+        let now = Utc::now();
+        let hydrated = HotSession {
+            id: reuse_sid.to_owned(),
+            agent_id: agent.id.clone(),
+            kind: SessionKind::Fork,
+            engine: engine.clone(),
+            model: None,
+            target_device: parent.target_device.clone(),
+            acp_device: parent.acp_device.clone(),
+            acp_host_device: None,
+            acp_session_id: None,
+            acp_mode: acp_mode.map(ToOwned::to_owned),
+            acp_model: model_override.map(ToOwned::to_owned),
+            acp_usage: None,
+            parent_session_id: Some(parent.id.clone()),
+            goal: Some(goal.to_owned()),
+            cwd: Some(default_cwd.display().to_string()),
+            capability: capability
+                .map(ToOwned::to_owned)
+                .or_else(|| self.get_fork(reuse_sid).and_then(|f| f.capability)),
+            background,
+            keep_open,
+            status: SessionStatus::Active,
+            summary: summary_opt,
+            watermark_seq: 0,
+            activated_tool_groups: Vec::new(),
+            entries: tail_entries,
+            created_at: now,
+            updated_at: now,
+        };
+        self.sessions
+            .create(&hydrated)
+            .await
+            .map_err(|err| format!("hydrate cold fork session failed: {err}"))?;
+
+        let prompt = format!("[从冷存归档恢复子窗口 `{reuse_sid}` · 延续先前上下文]\n\n{goal}");
+        Ok((
+            hydrated,
+            ReuseResolution::ColdHydrated {
+                from_sid: reuse_sid.to_owned(),
+                restored_entries,
+            },
+            prompt,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -833,8 +1300,12 @@ impl Runtime {
                         None,
                     );
                 }
-                self.forks
-                    .mark_finished(&sid, ForkRunStatus::Completed, Some(summary.clone()), None);
+                self.forks.mark_finished(
+                    &sid,
+                    ForkRunStatus::Completed,
+                    Some(summary.clone()),
+                    None,
+                );
                 let _ = self.archive.record_event(
                     &agent.id,
                     &sid,
@@ -981,6 +1452,10 @@ impl Runtime {
     ) -> Result<String, DomainError> {
         let session = if parent_session_id == MAIN_SESSION_ID {
             self.sessions.load_or_create_main(agent_id).await?
+        } else if agent_id == HUB_AGENT_ID && is_hub_mind_session_id(parent_session_id) {
+            self.sessions
+                .load_or_create_hub_mind(agent_id, parent_session_id)
+                .await?
         } else {
             self.sessions.get(agent_id, parent_session_id).await?
         };
@@ -1089,6 +1564,10 @@ impl Runtime {
 
             let session = if parent_session_id == MAIN_SESSION_ID {
                 self.sessions.load_or_create_main(&agent.id).await
+            } else if agent.id == HUB_AGENT_ID && is_hub_mind_session_id(&parent_session_id) {
+                self.sessions
+                    .load_or_create_hub_mind(&agent.id, &parent_session_id)
+                    .await
             } else {
                 self.sessions.get(&agent.id, &parent_session_id).await
             };
@@ -1164,6 +1643,12 @@ impl Runtime {
                     if parent_session_id == MAIN_SESSION_ID {
                         let _ = self
                             .maybe_trigger_host_compact(&agent.id, &parent_session_id, None)
+                            .await;
+                    } else if agent.id == HUB_AGENT_ID && is_hub_mind_session_id(&parent_session_id)
+                    {
+                        let _ = self
+                            .sessions
+                            .trim_entries_on_user_boundary(&agent.id, &parent_session_id, 24)
                             .await;
                     }
                 }
@@ -1265,6 +1750,7 @@ impl Runtime {
             capability,
             is_split_hands,
             hands_device.as_deref(),
+            read_only,
         );
         let acp_request = AcpTurnRequest {
             agent_id: agent.id.clone(),
@@ -1594,12 +2080,20 @@ impl Runtime {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
+        let session_read_only = agent
+            .permission_mode
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("read_only"))
+            || effective_mode
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case("read-only"));
         let mcp_servers = self.resolve_acp_mcp_servers_for_turn(
             &agent.id,
             &session.id,
             session.capability.as_deref(),
             is_split_hands,
             hands_device.as_deref(),
+            session_read_only,
         );
 
         let acp_stats = Arc::new(Mutex::new(AcpTurnStats::default()));
@@ -1607,12 +2101,8 @@ impl Runtime {
             .clone()
             .unwrap_or_else(|| acp_agent.to_owned());
         let engine_label = format!("acp:{acp_agent}");
-        let (acp_tx, fwd) = self.spawn_acp_event_bridge(
-            &agent.id,
-            &session.id,
-            events.clone(),
-            acp_stats.clone(),
-        );
+        let (acp_tx, fwd) =
+            self.spawn_acp_event_bridge(&agent.id, &session.id, events.clone(), acp_stats.clone());
         let acp_request = AcpTurnRequest {
             agent_id: agent.id.clone(),
             window_id: session.id.clone(),
@@ -1622,7 +2112,7 @@ impl Runtime {
             bootstrap_prompt: Some(bootstrap_prompt),
             images: acp_images,
             existing_session_id,
-            read_only: false,
+            read_only: session_read_only,
             remote_hands_only: is_split_hands,
             acp_mode: effective_mode,
             acp_model: effective_model,
@@ -1990,7 +2480,8 @@ impl Runtime {
                                     {
                                         existing.name = name.clone();
                                     }
-                                    if existing.detail.trim().is_empty() && !detail.trim().is_empty()
+                                    if existing.detail.trim().is_empty()
+                                        && !detail.trim().is_empty()
                                     {
                                         existing.detail = detail.clone();
                                     }
@@ -2119,7 +2610,7 @@ impl Runtime {
     }
 
     /// Resolve enabled MCP servers (both `HTTP` and `Stdio`) registered via
-    /// `capability_forge(connect_mcp)` that apply either globally (`pack_id = None`) or
+    /// `capability_forge(connect_mcp)` that apply either globally (`plugin_id = None`) or
     /// specifically to the single mounted capability window, plus the built-in `astmora-core`
     /// loopback HTTP MCP bridge when configured.
     fn acp_remote_scratch_dir(&self) -> std::path::PathBuf {
@@ -2134,90 +2625,44 @@ impl Runtime {
         agent_id: &str,
         capability: Option<&str>,
     ) -> Vec<AcpMcpServer> {
-        self.resolve_acp_mcp_servers_for_turn(agent_id, MAIN_SESSION_ID, capability, false, None)
+        self.resolve_acp_mcp_servers_for_turn(
+            agent_id,
+            MAIN_SESSION_ID,
+            capability,
+            false,
+            None,
+            false,
+        )
     }
 
     pub(super) fn resolve_acp_mcp_servers_for_turn(
         &self,
         agent_id: &str,
         session_id: &str,
-        capability: Option<&str>,
+        _capability: Option<&str>,
         is_split_hands: bool,
         hands_device: Option<&str>,
+        read_only: bool,
     ) -> Vec<AcpMcpServer> {
-        let mut servers = Vec::new();
-
-        if let Some((base_url, token)) = self.mcp_bridge_config() {
-            let url = if is_split_hands {
-                let hands_param = hands_device.unwrap_or(crate::domain::LOCAL_ACP_DEVICE_SENTINEL);
-                format!(
-                    "{base_url}/api/mcp/{agent_id}?session={}&hands={}",
-                    pct_encode_query(session_id),
-                    pct_encode_query(hands_param)
-                )
-            } else {
-                format!("{base_url}/api/mcp/{agent_id}")
-            };
-            servers.push(AcpMcpServer::http("astmora-core", url, Some(token)));
-        }
-
-        let cap_pack_id = capability.and_then(parse_capability_id);
-        let specs = match list_mcp_servers(self.agents.paths()) {
-            Ok(v) => v,
-            Err(_) => return servers,
+        // One server: the hands host. Plugin processes start there on the first
+        // `mcp_call` list_tools/call_tool, scoped by the session capability.
+        let Some((base_url, token)) = self.mcp_bridge_config() else {
+            return Vec::new();
         };
-        for s in specs
-            .into_iter()
-            .filter(|s| s.enabled)
-            .filter(|s| match (s.pack_id.as_deref(), cap_pack_id) {
-                (None, _) => true,
-                (Some(pid), Some(cid)) => pid == cid,
-                (Some(_), None) => false,
-            })
-        {
-            match s.transport {
-                McpTransport::Http => {
-                    let Some(url) = s
-                        .url
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|u| !u.is_empty())
-                        .map(ToOwned::to_owned)
-                    else {
-                        continue;
-                    };
-                    let bearer_token = s.env_keys.iter().find_map(|key| {
-                        std::env::var(key)
-                            .ok()
-                            .map(|val| val.trim().to_owned())
-                            .filter(|val| !val.is_empty())
-                    });
-                    servers.push(AcpMcpServer::http(s.id, url, bearer_token));
-                }
-                McpTransport::Stdio => {
-                    let Some(command) = s
-                        .command
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|c| !c.is_empty())
-                        .map(ToOwned::to_owned)
-                    else {
-                        continue;
-                    };
-                    let env: Vec<(String, String)> = s
-                        .env_keys
-                        .iter()
-                        .filter_map(|key| {
-                            std::env::var(key)
-                                .ok()
-                                .map(|val| (key.clone(), val))
-                        })
-                        .collect();
-                    servers.push(AcpMcpServer::stdio(s.id, command, s.args, env));
-                }
-            }
+        let session_q = pct_encode_query(session_id);
+        let mut url = if is_split_hands {
+            let hands_param = hands_device.unwrap_or(crate::domain::LOCAL_ACP_DEVICE_SENTINEL);
+            format!(
+                "{base_url}/api/mcp/{agent_id}?session={session_q}&hands={}",
+                pct_encode_query(&hands_param)
+            )
+        } else {
+            format!("{base_url}/api/mcp/{agent_id}?session={session_q}")
+        };
+        if read_only {
+            url.push_str("&ro=1");
         }
-        servers
+        vec![AcpMcpServer::http("astmora-core", url, Some(token))]
     }
 }
 
@@ -2312,4 +2757,119 @@ fn user_explicitly_requested_acp(
         }
     }
     canonical_id.is_some_and(|cid| contains_ascii_token(&lower, &cid.to_ascii_lowercase()))
+}
+
+fn truncate_cold_summary(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    let count = trimmed.chars().count();
+    if count <= max_chars {
+        return trimmed.to_owned();
+    }
+    let keep = max_chars.saturating_sub(3);
+    let mut out: String = trimmed.chars().take(keep).collect();
+    out.push_str("...");
+    out
+}
+
+fn build_cold_hydrated_context(
+    rows: &[HistoryRow],
+    recorded_summary: Option<&str>,
+) -> (Option<String>, Vec<SessionEntry>) {
+    const SNIPPET_MAX_CHARS: usize = 180;
+
+    let clean: Vec<&HistoryRow> = rows
+        .iter()
+        .filter(|r| {
+            !r.content.trim().is_empty()
+                && (r.role == "user" || (r.role == "assistant" && r.tool_calls.is_empty()))
+        })
+        .collect();
+
+    let tail_start = clean.len().saturating_sub(COLD_ARCHIVE_HYDRATE_TAIL_ROWS);
+    let tail_entries: Vec<SessionEntry> = clean[tail_start..]
+        .iter()
+        .map(|r| SessionEntry {
+            seq: r.seq,
+            role: if r.role == "user" {
+                MessageRole::User
+            } else {
+                MessageRole::Assistant
+            },
+            content: r.content.clone(),
+            thinking: None,
+            images: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+            tool_path: None,
+            tool_paths: Vec::new(),
+            responses_output: Vec::new(),
+            created_at: r.created_at,
+        })
+        .collect();
+
+    let mut summary_parts: Vec<String> = Vec::new();
+    if let Some(rec) = recorded_summary.map(str::trim).filter(|s| !s.is_empty()) {
+        summary_parts.push(rec.to_owned());
+    }
+    if tail_start > 0 {
+        let mut digest_lines = Vec::new();
+        for r in &clean[..tail_start] {
+            let single_line = r.content.split_whitespace().collect::<Vec<_>>().join(" ");
+            let snippet = truncate_cold_summary(&single_line, SNIPPET_MAX_CHARS);
+            digest_lines.push(format!("[{}]: {}", r.role, snippet));
+        }
+        if !digest_lines.is_empty() {
+            summary_parts.push(format!("早期对话摘要:\n{}", digest_lines.join("\n")));
+        }
+    }
+
+    let summary_opt = if summary_parts.is_empty() {
+        None
+    } else {
+        Some(truncate_cold_summary(
+            &summary_parts.join("\n\n"),
+            COLD_ARCHIVE_SUMMARY_MAX_CHARS,
+        ))
+    };
+
+    (summary_opt, tail_entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_async_callback_session;
+    use crate::domain::{HUB_AGENT_ID, MAIN_SESSION_ID, MIND_OPS_SESSION_ID, MIND_STRATEGY_SESSION_ID, MIND_TACTICAL_SESSION_ID};
+
+    #[test]
+    fn resolve_async_callback_session_routes_hub_away_from_main_by_default() {
+        assert_eq!(
+            resolve_async_callback_session(HUB_AGENT_ID, MAIN_SESSION_ID, None),
+            MIND_TACTICAL_SESSION_ID
+        );
+        assert_eq!(
+            resolve_async_callback_session(HUB_AGENT_ID, MIND_OPS_SESSION_ID, None),
+            MIND_OPS_SESSION_ID
+        );
+        assert_eq!(
+            resolve_async_callback_session(HUB_AGENT_ID, "bg-123", None),
+            MIND_TACTICAL_SESSION_ID
+        );
+        assert_eq!(
+            resolve_async_callback_session(HUB_AGENT_ID, MAIN_SESSION_ID, Some("main")),
+            MAIN_SESSION_ID
+        );
+        assert_eq!(
+            resolve_async_callback_session(
+                HUB_AGENT_ID,
+                MAIN_SESSION_ID,
+                Some(MIND_STRATEGY_SESSION_ID),
+            ),
+            MIND_STRATEGY_SESSION_ID
+        );
+        assert_eq!(
+            resolve_async_callback_session("proj-myo", "chat-1", None),
+            MAIN_SESSION_ID
+        );
+    }
 }

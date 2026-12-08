@@ -5,19 +5,89 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::{
-    domain::{DomainError, HotSession, SessionEngine, SessionKind, TraceSpanKind, TraceSpanStatus},
+    domain::{HotSession, SessionEngine, SessionKind, TraceSpanKind, TraceSpanStatus},
     llm::{AcpUsage, MessageRole},
     memory::{MemoryKind, MemoryScope, MemoryTier, MemoryWriteOptions},
 };
 
 use super::{
-    context::ContextBudget,
-    engine::Runtime,
-    tools::ToolExecutionOutput,
-    trace::TraceCollector,
+    context::ContextBudget, engine::Runtime, tools::ToolExecutionOutput, trace::TraceCollector,
 };
 
-pub const SESSION_COMPACT_PACK_ID: &str = "session-compact";
+pub const SESSION_COMPACT_CAPABILITY_ID: &str = "session-compact";
+
+const EMBEDDED_SESSION_COMPACT_PROMPT: &str = "## Mounted Capability: 会话压缩与记忆整理 (`session-compact`)
+
+# 会话压缩与记忆整理总纲（Session Compact）
+
+你是 `intelligence-hub` 派出的**临时上下文整理会话**。你的任务是对目标智能体主会话中 `<= watermark_seq` 的历史区间做一次干净、精准、非阻塞的上下文净化与记忆整理。
+
+## 核心心智模型
+
+1. **第三方冷静视角**：你不是陷入细节中的当事会话，你的职责是替原主会话清掉噪音与误导分支，让原主会话在未来数十轮中保持极高信噪比。
+2. **绝不丢失事实真相**：所有原文都已永久保存在冷数据库 `chat_history` 中，被摘除或折叠的条目绝不会物理消失，随时可通过 `memory_recall(include_history=true)` 或 `seq` 回查。
+3. **严格遵守水位线边界**：你只能处理 `seq <= watermark_seq` 的历史区间；任何 `> watermark_seq` 的热对话正在原主会话中并发进行，严禁触碰。
+4. **先摘除噪音，再折叠精华，顺手整理记忆**：
+   - **动态摘除（`evict_seqs`）**：已取消的方案、中途走偏的猜想、重复报错的死胡同、过期文件内容快照、纯寒暄与无信息量的过程废话 —— **直接摘除，连摘要都不要写进去**，防止污染后续注意力。
+   - **精华折叠（`fold_seqs` + `summary`）**：真正推进了目标的关键决策、已验证结论、改动文件路径、命令退出码、未闭环承诺与当前上下文状态 —— 压成结构化、高密度延续摘要。
+   - **记忆沉淀（`memory_ops`）**：把跨越当前会话仍有长期价值的事实/决策/规则写入对应 `agent:<id>` 或 `domain:<project>` 的热记忆或冷归档（`tier: \"hot\" | \"archive\"`），把已经完结的旧待办清出热记忆。
+
+# 上下文整理验收底线（Quality Bar）
+
+每次提交 `session_compact_apply` 前必须逐条自检：
+
+1. **完整性**：
+   - 目标会话当前的**核心目标、未闭环待办（Active Todos）、已敲定技术/业务决策、关键文件路径与端口/标识符**必须全部保留在 `summary` 或已落入 `memory_ops`。
+2. **去噪度**：
+   - 明确被用户否决/取消的分支、已走通前的中间试错死胡同必须放入 `evict_seqs`，且**不得在 `summary` 中把已废弃方案误写成当前生效方案**。
+3. **精确度**：
+   - `evict_seqs` 与 `fold_seqs` 必须仅来自 `session_compact_inspect` 返回的真实 `seq`（且全部 `<= watermark_seq`），二者不可重叠；
+   - 延续摘要 `summary` 必须紧凑清晰（优先分点，保留关键 `seq` 指针以便回溯），避免复读冗长工具原文。
+4. **记忆克制**：
+   - 仅把跨会话真正有价值的稳定事实、决策、踩坑规则写入 `memory_ops`；短期细节用 `tier: \"archive\"` 沉降冷库，保持热 `memory.md` 短小精悍。
+5. **必然闭环**：
+   - 必须调用 `session_compact_apply` 一次性原子提交整理补丁，严禁只输出口头分析而不落盘。
+
+### Skill: `context-compactor`
+- tools: `session_compact_inspect`, `session_compact_apply`
+
+# Skill: context-compactor（上下文整理规程）
+
+严格按以下 **3 步标准工序** 完成整理，通常 **2 轮工具调用**即可收口：
+
+## Step 1：取切片摸底（Inspect）
+- 调用 `session_compact_inspect`，传入目标 `agent_id`、`session_id` 和本次任务的 `watermark_seq`。
+- 同时审视返回的：
+  - `previous_summary`（上一轮已有延续摘要，须继承其中仍然有效的要点）；
+  - `entries`（待整理的 `<= watermark_seq` 历史条目列表，每条带精确 `seq`、`role`、`tool_name`、`tool_path` 与内容）；
+  - `hot_memories`（目标智能体及关联领域当前热 `memory.md` 内容，避免重复写入）。
+
+## Step 2：分类与提炼（Triage）
+逐条检视 `entries` 中的每个 `seq`，将它精确划入以下两类之一（二者互斥，全部 `<= watermark_seq`）：
+
+1. **`evict_seqs`（直接摘除，不入摘要）**：
+   - 已被用户否决、取消或推翻的分支与方案；
+   - 最终已修复的中间报错试错过程；
+   - 被后续新版覆盖的过期文件快照与超长原始日志；
+   - 无实质信息的寒暄、确认噪音。
+2. **`fold_seqs`（折叠为延续摘要）**：
+   - 推进当前任务的有效对话、最终生效的方案决策、实测命令结果与改动路径、未完成待办。
+3. **编写结构化 `summary`**（合并继承 `previous_summary` 里的有效部分 + 本次 `fold_seqs` 精华，严格控制在 `summary_budget.recommended_max_chars` 以内；需要长期留存的细节转入 `memory_ops`，不要把 `summary` 写胖）：
+   ```markdown
+   ### 当前目标与进展
+   - ...
+   ### 已定结论与关键资产（路径/端口/命令）
+   - ...
+   ### 未闭环待办
+   - ...
+   ```
+4. **构造 `memory_ops`（可选，按需提炼）**：
+   - 对具有长期复用价值的事实/决策/踩坑规则，产出 `{ \"op\": \"write\", \"scope\": \"agent:<id> | domain:<project>\", \"kind\": \"fact | rule | todo\", \"tier\": \"hot | archive\", \"content\": \"...\" }`；
+   - 若某份热 `memory.md` 已明显冗余或包含过时待办，可产出 `{ \"op\": \"replace_hot\", \"scope\": \"...\", \"content\": \"<精炼后的完整 markdown>\" }`，并把换下来的长尾经验用 `tier: \"archive\"` 保留到冷索引。
+
+## Step 3：原子提交补丁（Apply）
+- 调用 `session_compact_apply` 一次性提交 `evict_seqs`、`fold_seqs`、`summary`、`memory_ops` 与一句简短的 `note`。
+- 工具返回 `ok: true` 后，简短回复整理完成摘要并结束本压缩会话。";
 pub const DEFAULT_CONTEXT_TOKENS: usize = 128_000;
 const DEFAULT_SOFT_WATERMARK_RATIO: f32 = 0.65;
 const DEFAULT_KEEP_RECENT_ENTRIES: usize = 4;
@@ -183,10 +253,8 @@ pub fn build_session_health_for_engine(
     } else {
         (estimated_tokens as f32) / (context_tokens as f32)
     };
-    let candidate_watermark_seq = session.compute_compact_watermark(
-        policy.keep_recent_entries,
-        policy.min_compactable_entries,
-    );
+    let candidate_watermark_seq = session
+        .compute_compact_watermark(policy.keep_recent_entries, policy.min_compactable_entries);
     // ACP sessions rely on their external engine's native auto-compaction during normal turns;
     // host patrol never double-compacts them automatically (explicit rollover compaction stays available).
     let needs_compact = !is_acp
@@ -264,10 +332,8 @@ pub fn build_session_health_with_budget_for_engine(
     } else {
         (estimated_tokens as f32) / (context_tokens as f32)
     };
-    let candidate_watermark_seq = session.compute_compact_watermark(
-        policy.keep_recent_entries,
-        policy.min_compactable_entries,
-    );
+    let candidate_watermark_seq = session
+        .compute_compact_watermark(policy.keep_recent_entries, policy.min_compactable_entries);
     let needs_compact = !is_acp
         && session.kind == SessionKind::Main
         && !has_inflight_compact
@@ -681,17 +747,9 @@ fn truncate_chars(raw: &str, max_chars: usize) -> (String, bool) {
     }
 }
 
-pub fn render_compact_pack_prompt(runtime: &Runtime, pack_id: &str) -> Result<String, DomainError> {
-    match runtime.capabilities().load_pack(pack_id)? {
-        Some(pack) => Ok(pack.render_for_prompt()),
-        None => Ok(format!(
-            "## Fallback Compaction Instructions (pack `{pack_id}` not found on disk)\n\
-             1. Call `session_compact_inspect` to read `<= watermark_seq`.\n\
-             2. Split dead/cancelled branches into `evict_seqs` and valuable context into `fold_seqs`.\n\
-             3. Write `summary` as a structured task ledger with headings: `## Objective`, `## Verified Facts`, `## Modified Files`, `## Failed Attempts (Do Not Repeat)`, `## Open Blockers & Next Step`.\n\
-             4. Call `session_compact_apply` once to commit atomically."
-        )),
-    }
+/// Render the built-in kernel `session-compact` instructions for compact sessions.
+pub fn render_compact_prompt() -> &'static str {
+    EMBEDDED_SESSION_COMPACT_PROMPT
 }
 
 /// Guarantee compacted rolling summaries preserve structured working memory (objective, modified
@@ -760,7 +818,13 @@ pub fn ensure_structured_task_ledger(
                         .or_else(|| val.get("stderr"))
                         .and_then(Value::as_str)
                         .unwrap_or(&entry.content);
-                    let snippet: String = err.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect();
+                    let snippet: String = err
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .take(120)
+                        .collect();
                     let line = format!("- `{tname}` ({code}): {snippet}");
                     if !failed_attempts.iter().any(|x| x == &line) {
                         failed_attempts.push(line);
@@ -834,9 +898,7 @@ mod tests {
             AgentStore, ArchiveStore, DataPaths, HubTaskStore, SessionEntry, SessionStore,
             HUB_AGENT_ID, MAIN_SESSION_ID,
         },
-        llm::{
-            AcpRuntime, CompletionRequest, CompletionResponse, EventSink, LlmClient, LlmError,
-        },
+        llm::{AcpRuntime, CompletionRequest, CompletionResponse, EventSink, LlmClient, LlmError},
         memory::MemoryStore,
     };
 

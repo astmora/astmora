@@ -118,7 +118,16 @@ impl TraceCollector {
 
 pub fn summarize_tool_args_json(arguments: &Value) -> Value {
     let mut out = serde_json::Map::new();
-    for key in ["path", "file_path", "command", "action", "pattern", "query", "goal", "url"] {
+    for key in [
+        "path",
+        "file_path",
+        "command",
+        "action",
+        "pattern",
+        "query",
+        "goal",
+        "url",
+    ] {
         if let Some(val) = arguments.get(key) {
             let trimmed = match val {
                 Value::String(s) => Value::String(s.chars().take(180).collect()),
@@ -134,7 +143,12 @@ pub fn summarize_tool_args_json(arguments: &Value) -> Value {
     Value::Object(out)
 }
 
-pub fn summarize_tool_output_json(ok: bool, content: &str, tool_path: Option<&str>, error_code: &str) -> Value {
+pub fn summarize_tool_output_json(
+    ok: bool,
+    content: &str,
+    tool_path: Option<&str>,
+    error_code: &str,
+) -> Value {
     let excerpt: String = content.chars().take(240).collect();
     let mut obj = serde_json::Map::new();
     obj.insert("ok".to_owned(), json!(ok));

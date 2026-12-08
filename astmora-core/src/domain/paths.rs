@@ -68,10 +68,7 @@ pub fn read_vault_path_config(data_dir: &Path) -> VaultPathConfig {
     serde_json::from_str(&raw).unwrap_or_default()
 }
 
-pub fn write_vault_path_config(
-    data_dir: &Path,
-    cfg: &VaultPathConfig,
-) -> Result<(), DomainError> {
+pub fn write_vault_path_config(data_dir: &Path, cfg: &VaultPathConfig) -> Result<(), DomainError> {
     let path = vault_config_path(data_dir);
     atomic_write_json(&path, cfg)
 }
@@ -95,10 +92,7 @@ pub fn default_vault_dir(data_dir: &Path) -> PathBuf {
 /// 2. `<data_dir>/vault-config.json` `vault_dir` (if configured in Settings)
 /// 3. Explicit `workspace_root` (when provided or registered for `data_dir`)
 /// 4. Fallback `default_vault_dir(data_dir)` (keeps isolated unit test tempdirs self-contained).
-pub fn resolve_vault_dir_with_workspace(
-    data_dir: &Path,
-    workspace_root: Option<&Path>,
-) -> PathBuf {
+pub fn resolve_vault_dir_with_workspace(data_dir: &Path, workspace_root: Option<&Path>) -> PathBuf {
     if let Ok(raw) = std::env::var("ASTMORA_VAULT_DIR") {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
@@ -124,7 +118,7 @@ pub fn resolve_vault_dir_with_workspace(
 ///
 /// ```text
 /// <data_dir>/
-/// ├── astmora-next.db              # Cold full history + FTS5 recall + LLM logs
+/// ├── astmora.db                   # Unified SQLite DB (history, issues, projects, traces, triad, LLM logs)
 /// ├── domains/
 /// │   └── <slug>/
 /// │       ├── memory.md            # Domain hot memory
@@ -171,7 +165,7 @@ impl DataPaths {
 
     pub fn from_data_dir(data_dir: impl Into<PathBuf>) -> Self {
         let dir = data_dir.into();
-        let db_path = dir.join("astmora-next.db");
+        let db_path = dir.join("astmora.db");
         Self {
             data_dir: dir,
             db_path,
@@ -262,7 +256,10 @@ impl DataPaths {
 
     pub fn domain_memory_path(&self, domain_key: &str) -> Result<PathBuf, DomainError> {
         let slug = normalize_domain_slug(domain_key)?;
-        Ok(self.memory_dir().join("projects").join(format!("{slug}.md")))
+        Ok(self
+            .memory_dir()
+            .join("projects")
+            .join(format!("{slug}.md")))
     }
 
     pub fn domain_skills_dir(&self, domain_key: &str) -> Result<PathBuf, DomainError> {
@@ -335,10 +332,7 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), DomainError> 
         }
     }
     let existing_perms = std::fs::metadata(path).ok().map(|m| m.permissions());
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}", Uuid::new_v4().simple()));
     std::fs::write(&tmp_path, bytes)?;
     if let Some(perms) = existing_perms {
@@ -392,6 +386,9 @@ mod tests {
 
         let mode = std::fs::metadata(&script).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o755, "atomic_write_bytes must preserve +x mode bits");
-        assert_eq!(std::fs::read_to_string(&script).unwrap(), "#!/bin/sh\necho v2\n");
+        assert_eq!(
+            std::fs::read_to_string(&script).unwrap(),
+            "#!/bin/sh\necho v2\n"
+        );
     }
 }

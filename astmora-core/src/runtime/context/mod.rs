@@ -10,7 +10,9 @@ use std::{
 use serde::Serialize;
 
 use crate::{
-    capability::{parse_capability_id, CanonicalModelTarget, CapabilityRegistry, SkillResolutionTrace},
+    capability::{
+        parse_capability_id, CanonicalModelTarget, CapabilityRegistry, SkillResolutionTrace,
+    },
     domain::{
         AgentConfig, CredentialFilter, CredentialStore, DomainError, HotSession, SessionEngine,
         SessionKind, MAIN_SESSION_ID,
@@ -25,7 +27,8 @@ use crate::runtime::{
     extensions::{ExtensionRegistry, RemoteDeviceContext},
     prompt::{
         compile_system_prompt_with_surface, format_center_host_split_context_lines,
-        format_remote_device_context_lines,
+        format_remote_device_context_lines, render_agent_role_section,
+        ACP_AGENT_ENGINE_ADAPTER_NOTE, ACP_HUB_ENGINE_ADAPTER_NOTE, HUB_MAIN_SESSION_DISCIPLINE,
     },
     prune::{
         estimate_message_image_tokens, estimate_message_text_tokens, estimate_text_tokens,
@@ -35,8 +38,7 @@ use crate::runtime::{
     },
     tool_defs::{
         append_optional_tool_group, pluggable_knowledge_tool_definitions,
-        tool_definitions_for_profile, ToolAssemblyProfile,
-        ToolSurfaceMode,
+        tool_definitions_for_profile, ToolAssemblyProfile, ToolSurfaceMode,
     },
 };
 
@@ -61,11 +63,8 @@ pub(crate) fn is_lean_surface_window(
     surface: ToolSurfaceMode,
 ) -> bool {
     is_lean_task_window(agent, session)
-        || (!agent.is_hub
-            && session.kind == SessionKind::Main
-            && surface == ToolSurfaceMode::Lean)
+        || (!agent.is_hub && session.kind == SessionKind::Main && surface == ToolSurfaceMode::Lean)
 }
-
 
 const DEFAULT_HARD_WATERMARK_RATIO: f32 = 0.90;
 const DEFAULT_FORK_HYSTERESIS_CAP_TOKENS: usize = 56_000;
@@ -88,7 +87,6 @@ pub(super) const ACP_MEMORY_BUDGET_TOKENS: usize = 2400;
 pub(super) const ACP_REHYDRATION_TAIL_ENTRIES: usize = 20;
 pub(super) const ACP_REHYDRATION_TAIL_BUDGET_TOKENS: usize = 6000;
 pub(super) const ACP_REHYDRATION_SINGLE_ENTRY_MAX_TOKENS: usize = 1500;
-
 
 /// Tunable context budget & pruning policy owned by `ContextManager`.
 #[derive(Clone, Copy, Debug)]
@@ -204,21 +202,21 @@ pub struct ContextBudget {
     pub hot_memory_truncated: bool,
     pub emergency_trimmed: bool,
     pub emergency_dropped_messages: usize,
-    pub mounted_packs: Vec<String>,
+    pub mounted_capabilities: Vec<String>,
     /// Per-skill model-aware resolution traces recorded during capability mounting.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resolved_skills: Vec<SkillResolutionTrace>,
 }
 
 /// Session-pinned capability rendering snapshot protecting upstream KV Prefix Cache (98%+ hit rate):
-/// prevents background pack upgrades or newly promoted trained variants from mutating `messages[0]`
+/// prevents background plugin upgrades or newly promoted trained variants from mutating `messages[0]`
 /// mid-conversation; refreshes atomically on new session, Fork window, model change, or compaction.
 #[derive(Clone, Debug, PartialEq)]
-pub struct ResolvedPackSnapshot {
+pub struct ResolvedCapabilitySnapshot {
     pub session_watermark_seq: i64,
     pub model_key: String,
-    pub pack_prompt: String,
-    pub mounted_packs: Vec<String>,
+    pub capability_prompt: String,
+    pub mounted_capabilities: Vec<String>,
     pub resolutions: Vec<SkillResolutionTrace>,
 }
 
@@ -267,7 +265,7 @@ pub struct EmergencyPrefixAnchor {
 pub struct AssembleOptions<'a> {
     pub available_acp_agents: &'a [String],
     pub allow_fork: bool,
-    pub explicit_pack_prompt: Option<&'a str>,
+    pub explicit_capability_prompt: Option<&'a str>,
     /// Optional resolved model context window (tokens) overriding default `CompactPolicy`.
     pub context_tokens_override: Option<usize>,
     /// Optional turn-pinned hot memory markdown so mid-turn `memory_write` calls do not mutate
@@ -282,7 +280,7 @@ pub struct AssembleOptions<'a> {
     /// Normalized target model/engine used for 5-level model-aware skill variant routing.
     pub model_target: Option<&'a CanonicalModelTarget>,
     /// Optional session-pinned capability snapshot protecting KV prefix cache mid-session.
-    pub pinned_pack_snapshot: Option<&'a ResolvedPackSnapshot>,
+    pub pinned_capability_snapshot: Option<&'a ResolvedCapabilitySnapshot>,
     /// Optional output-token budget reserved out of `context_tokens` when computing hard limits.
     pub max_output_tokens_reserve: Option<usize>,
     /// Optional forced emergency trim target ratio (0.25..=0.85) used on context-overflow recovery.
@@ -301,7 +299,7 @@ pub struct AssembledContext {
     /// Active or newly installed hysteresis emergency anchor (to persist across subsequent rounds).
     pub emergency_anchor: Option<EmergencyPrefixAnchor>,
     /// Fresh or reused session-pinned capability snapshot for KV cache stability.
-    pub pack_snapshot: Option<ResolvedPackSnapshot>,
+    pub capability_snapshot: Option<ResolvedCapabilitySnapshot>,
 }
 
 /// Centralized Context Manager unifying layered prompt compilation, dual-speed capability pack
@@ -527,13 +525,18 @@ impl ContextManager {
         } else {
             Vec::new()
         };
-        if let Some(ws) = agent.workspace.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(ws) = agent
+            .workspace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             lines.push(format!("- default_work_dir: `{ws}`"));
         }
         (include_host_paths, lines)
     }
 
-    pub(crate) fn pack_snapshot_model_key(
+    pub(crate) fn capability_snapshot_model_key(
         &self,
         agent: &AgentConfig,
         session: &HotSession,
@@ -573,20 +576,26 @@ impl ContextManager {
                 .map(|v| !v.is_empty())
                 .unwrap_or(false)
         });
-        let mut pack_hints = agent.capability_packs.join(" ").to_ascii_lowercase();
-        if let Some(cap) = session.capability.as_deref() {
-            pack_hints.push(' ');
-            pack_hints.push_str(&cap.to_ascii_lowercase());
+        let mut capability_hints = agent.plugins.join(" ").to_ascii_lowercase();
+        if !agent.extra_skills.is_empty() {
+            capability_hints.push(' ');
+            capability_hints.push_str(&agent.extra_skills.join(" ").to_ascii_lowercase());
         }
-        let is_ops_agent = agent.effective_category().eq_ignore_ascii_case("operations");
-        let pack_wants_cred = is_ops_agent
-            || pack_hints.contains("ssh")
-            || pack_hints.contains("ops")
-            || pack_hints.contains("cred")
-            || pack_hints.contains("deploy")
-            || pack_hints.contains("database");
-        let include_credential_tool =
-            has_saved_creds || pack_wants_cred || has_activated_cred;
+        if let Some(cap) = session.capability.as_deref() {
+            capability_hints.push(' ');
+            capability_hints.push_str(&cap.to_ascii_lowercase());
+        }
+        let is_ops_agent = agent
+            .effective_category()
+            .eq_ignore_ascii_case("operations");
+        let cap_wants_cred = is_ops_agent
+            || capability_hints.contains("moralink")
+            || capability_hints.contains("ssh")
+            || capability_hints.contains("ops")
+            || capability_hints.contains("cred")
+            || capability_hints.contains("deploy")
+            || capability_hints.contains("database");
+        let include_credential_tool = has_saved_creds || cap_wants_cred || has_activated_cred;
 
         let base_model_key = model_target
             .map(CanonicalModelTarget::display_key)
@@ -620,7 +629,6 @@ impl ContextManager {
         }
     }
 
-
     /// Lightweight helper to inspect live context budget for session health & diagnostics.
     /// Automatically dispatches between stateless API assembly and stateful ACP telemetry.
     pub fn inspect_budget(
@@ -642,7 +650,9 @@ impl ContextManager {
         context_tokens_override: Option<usize>,
     ) -> Result<ContextBudget, DomainError> {
         match session.effective_engine(&agent.engine) {
-            SessionEngine::Acp { agent_id: acp_agent } => self
+            SessionEngine::Acp {
+                agent_id: acp_agent,
+            } => self
                 .assemble_acp_inspection(agent, session, &acp_agent)
                 .map(|a| a.budget),
             SessionEngine::Api => {
@@ -673,7 +683,7 @@ impl ContextManager {
         session: &HotSession,
         acp_agent: &str,
     ) -> Result<AssembledContext, DomainError> {
-        let (identity, cap_prompt, mounted_packs, scoped, hot_memory, hot_memory_truncated) =
+        let (identity, cap_prompt, mounted_capabilities, scoped, hot_memory, hot_memory_truncated) =
             self.collect_acp_static_sections(agent, session, acp_agent)?;
 
         let mut system_sections = vec![identity.clone()];
@@ -696,7 +706,9 @@ impl ContextManager {
             .filter(|s| !s.is_empty())
             .unwrap_or("");
         if !summary_text.is_empty() {
-            system_sections.push(format!("## Prior Session Continuation Summary\n{summary_text}"));
+            system_sections.push(format!(
+                "## Prior Session Continuation Summary\n{summary_text}"
+            ));
         }
         let system_prompt = system_sections.join("\n\n");
 
@@ -705,11 +717,8 @@ impl ContextManager {
         let summary_tokens = estimate_text_tokens(summary_text);
         let hot_memory_tokens = estimate_text_tokens(&hot_memory);
 
-        let messages: Vec<LlmMessage> = session
-            .entries
-            .iter()
-            .map(|e| e.to_llm_message())
-            .collect();
+        let messages: Vec<LlmMessage> =
+            session.entries.iter().map(|e| e.to_llm_message()).collect();
         let entries_raw_tokens: usize = messages.iter().map(estimate_message_text_tokens).sum();
         let images_tokens: usize = messages.iter().map(estimate_message_image_tokens).sum();
 
@@ -766,7 +775,7 @@ impl ContextManager {
             hot_memory_truncated,
             emergency_trimmed: false,
             emergency_dropped_messages: 0,
-            mounted_packs,
+            mounted_capabilities,
             resolved_skills: Vec::new(),
         };
 
@@ -776,8 +785,7 @@ impl ContextManager {
             tools: Vec::new(),
             budget,
             emergency_anchor: None,
-            pack_snapshot: None,
+            capability_snapshot: None,
         })
     }
-
 }

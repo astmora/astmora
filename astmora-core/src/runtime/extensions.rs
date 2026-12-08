@@ -110,6 +110,17 @@ pub trait RuntimeHook: Send + Sync {
         None
     }
 
+    /// Session-ID-aware extra system-prompt override (allows group sessions & 1v1 sessions to
+    /// inject tailored group context without bloating unrelated sessions).
+    fn extra_system_prompt_for_session(
+        &self,
+        agent: &AgentConfig,
+        kind: SessionKind,
+        _session_id: &str,
+    ) -> Option<String> {
+        self.extra_system_prompt(agent, kind)
+    }
+
     /// Intercept right before any built-in or external tool runs.
     async fn before_tool_call(
         &self,
@@ -430,12 +441,37 @@ pub struct KnowledgeSearchRequest {
     pub query: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collection_id: Option<String>,
+    /// Optional directory/file path prefix (e.g. `"projects/acme/"` or `"infra/db"`),
+    /// scoping hybrid search to a single subtree (L0/L1/L2 progressive context retrieval).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_prefix: Option<String>,
     #[serde(default = "default_kb_limit")]
     pub limit: usize,
 }
 
 fn default_kb_limit() -> usize {
     6
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct KnowledgeTreeRequest {
+    pub scope: MemoryScopeContext,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_prefix: Option<String>,
+    #[serde(default = "default_kb_tree_depth")]
+    pub depth: usize,
+    #[serde(default = "default_kb_tree_include_docs")]
+    pub include_docs: bool,
+}
+
+fn default_kb_tree_depth() -> usize {
+    2
+}
+
+fn default_kb_tree_include_docs() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -483,13 +519,16 @@ pub trait KnowledgeProvider: Send + Sync {
     ) -> Result<String, String>;
 
     /// Fast (<200ms) high-confidence KB section pointers injected into the current user turn tail.
-    async fn pre_turn_hints(
-        &self,
-        req: &PreTurnRecallRequest,
-    ) -> Result<Vec<KnowledgeHit>, String>;
+    async fn pre_turn_hints(&self, req: &PreTurnRecallRequest)
+        -> Result<Vec<KnowledgeHit>, String>;
 
     /// Hybrid FTS5 + vector + TOC search over Knowledge Base (`kb_search`).
     async fn search(&self, req: &KnowledgeSearchRequest) -> Result<Vec<KnowledgeHit>, String>;
+
+    /// Browse hierarchical KB collections & directory tree with compact L0/L1 abstracts (`kb_tree`).
+    async fn browse_tree(&self, _req: &KnowledgeTreeRequest) -> Result<Value, String> {
+        Err("kb_tree is not supported by the active knowledge provider".to_owned())
+    }
 
     /// Read a specific document section or TOC (`kb_read_section`).
     async fn read_section(
@@ -558,7 +597,10 @@ impl ExtensionRegistry {
         guard.hooks.len() < before
     }
 
-    pub fn set_remote_workspace_executor(&self, executor: Option<Arc<dyn RemoteWorkspaceExecutor>>) {
+    pub fn set_remote_workspace_executor(
+        &self,
+        executor: Option<Arc<dyn RemoteWorkspaceExecutor>>,
+    ) {
         let mut guard = self.inner.write().expect("extension registry poisoned");
         guard.remote_workspace = executor;
     }
@@ -633,7 +675,10 @@ impl ExtensionRegistry {
         let mut defs = Vec::new();
         for provider in providers {
             for def in provider.tools_for_session_with_id(agent, kind, session_id) {
-                if !defs.iter().any(|existing: &ToolDefinition| existing.name == def.name) {
+                if !defs
+                    .iter()
+                    .any(|existing: &ToolDefinition| existing.name == def.name)
+                {
                     defs.push(def);
                 }
             }
@@ -661,13 +706,22 @@ impl ExtensionRegistry {
     }
 
     pub fn extra_system_prompts(&self, agent: &AgentConfig, kind: SessionKind) -> Vec<String> {
+        self.extra_system_prompts_for_session(agent, kind, "")
+    }
+
+    pub fn extra_system_prompts_for_session(
+        &self,
+        agent: &AgentConfig,
+        kind: SessionKind,
+        session_id: &str,
+    ) -> Vec<String> {
         let hooks = self.snapshot_hooks();
         if hooks.is_empty() {
             return Vec::new();
         }
         hooks
             .into_iter()
-            .filter_map(|h| h.extra_system_prompt(agent, kind))
+            .filter_map(|h| h.extra_system_prompt_for_session(agent, kind, session_id))
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .collect()

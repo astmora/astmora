@@ -12,10 +12,7 @@ use crate::domain::{
 };
 
 use super::{
-    engine::Runtime,
-    events::RuntimeEvent,
-    fork::ForkRunStatus,
-    tools::ToolExecutionOutput,
+    engine::Runtime, events::RuntimeEvent, fork::ForkRunStatus, tools::ToolExecutionOutput,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,7 +96,7 @@ impl Runtime {
         }
         let agent_names: HashMap<String, String> = agents_list
             .iter()
-            .map(|a| (a.id.clone(), a.name.clone()))
+            .map(|a| (a.id.clone(), a.display_name().to_owned()))
             .collect();
 
         let stored_attentions = self.board.list_attentions(agent_clean, false)?;
@@ -122,7 +119,7 @@ impl Runtime {
                 key,
                 WindowAttentionView {
                     agent_id: cfg.id.clone(),
-                    agent_name: cfg.name.clone(),
+                    agent_name: cfg.display_name().to_owned(),
                     session_id: MAIN_SESSION_ID.to_owned(),
                     session_kind: "main".to_owned(),
                     running,
@@ -143,7 +140,8 @@ impl Runtime {
             if !is_running && !has_att {
                 continue;
             }
-            let att = att.unwrap_or_else(|| WindowAttention::empty(&fork.agent_id, &fork.session_id));
+            let att =
+                att.unwrap_or_else(|| WindowAttention::empty(&fork.agent_id, &fork.session_id));
             let agent_name = agent_names
                 .get(&fork.agent_id)
                 .cloned()
@@ -165,8 +163,15 @@ impl Runtime {
         }
 
         // 3. Include any other non-idle window with stored attention (e.g. background or custom session).
+        // Prune dead ephemeral background sessions (`bg-*`, `compact-*`) so crashed/restarted
+        // gatekeeper/cron/compact workers do not linger as zombie parallel windows.
         for (key, att) in att_map {
             if att.is_idle() {
+                continue;
+            }
+            let running = self.is_session_active(&att.agent_id, &att.session_id);
+            if !running && crate::domain::is_ephemeral_board_session_id(&att.session_id) {
+                let _ = self.board.clear_attention(&att.agent_id, &att.session_id);
                 continue;
             }
             let agent_name = agent_names
@@ -180,7 +185,6 @@ impl Runtime {
             } else {
                 "background"
             };
-            let running = self.is_session_active(&att.agent_id, &att.session_id);
             windows_map.insert(
                 key,
                 WindowAttentionView {
@@ -300,9 +304,9 @@ impl Runtime {
         dag_node_id: Option<&str>,
         events: Option<&mpsc::UnboundedSender<RuntimeEvent>>,
     ) -> Result<AttentionMutation, DomainError> {
-        let mutation = self
-            .board
-            .set_focus(agent_id, session_id, title, detail, dag_id, dag_node_id)?;
+        let mutation =
+            self.board
+                .set_focus(agent_id, session_id, title, detail, dag_id, dag_node_id)?;
 
         // Auto-bind & start linked DAG node if specified.
         if let (Some(did), Some(nid)) = (
@@ -322,7 +326,11 @@ impl Runtime {
                 } else {
                     "focused".to_owned()
                 },
-                current_focus: mutation.state.current_focus.as_ref().map(|f| f.title.clone()),
+                current_focus: mutation
+                    .state
+                    .current_focus
+                    .as_ref()
+                    .map(|f| f.title.clone()),
                 deferred_count: mutation.state.deferred_stack.len(),
             },
         );
@@ -354,17 +362,12 @@ impl Runtime {
                                 | DagNodeStatus::Failed
                                 | DagNodeStatus::Cancelled
                         ) && (n.window_session_id.is_empty()
-                            || (n.window_agent_id == agent_id
-                                && n.window_session_id == session_id))
+                            || (n.window_agent_id == agent_id && n.window_session_id == session_id))
                     });
                 if owns_active_node {
-                    if let Ok(Some(dm)) = self.finish_dag_node(
-                        did,
-                        nid,
-                        DagNodeStatus::Completed,
-                        summary,
-                        events,
-                    ) {
+                    if let Ok(Some(dm)) =
+                        self.finish_dag_node(did, nid, DagNodeStatus::Completed, summary, events)
+                    {
                         dag_update = Some(dm);
                     }
                 }
@@ -402,7 +405,11 @@ impl Runtime {
                 } else {
                     "cleared".to_owned()
                 },
-                current_focus: mutation.state.current_focus.as_ref().map(|f| f.title.clone()),
+                current_focus: mutation
+                    .state
+                    .current_focus
+                    .as_ref()
+                    .map(|f| f.title.clone()),
                 deferred_count: mutation.state.deferred_stack.len(),
             },
         );
@@ -522,9 +529,9 @@ impl Runtime {
         result_summary: Option<&str>,
         events: Option<&mpsc::UnboundedSender<RuntimeEvent>>,
     ) -> Result<Option<DagNodeMutation>, DomainError> {
-        let Some(mutation) =
-            self.board
-                .finish_dag_node(dag_id, node_id, status, result_summary)?
+        let Some(mutation) = self
+            .board
+            .finish_dag_node(dag_id, node_id, status, result_summary)?
         else {
             return Ok(None);
         };
@@ -725,9 +732,7 @@ impl Runtime {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
 
-        let effective_path = raw_path.or_else(|| {
-            raw_url.and_then(|u| u.strip_prefix("file://"))
-        });
+        let effective_path = raw_path.or_else(|| raw_url.and_then(|u| u.strip_prefix("file://")));
 
         let (preview_url, display_url, fallback_title) = if let Some(p_raw) = effective_path {
             let mut candidate = super::tools::resolve_path(p_raw, base_cwd);
@@ -759,7 +764,11 @@ impl Runtime {
             // Extract `<title>` quickly for HTML files when custom title isn't provided.
             let html_title = if custom_title.is_none()
                 && matches!(
-                    canon.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).as_deref(),
+                    canon
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|s| s.to_ascii_lowercase())
+                        .as_deref(),
                     Some("html" | "htm")
                 ) {
                 std::fs::read_to_string(&canon)
@@ -1098,13 +1107,19 @@ impl Runtime {
                     .filter(|a| !a.is_hub)
                     .take(12)
                     .map(|a| {
-                        let packs = if a.capability_packs.is_empty() {
+                        let plugins = if a.plugins.is_empty() {
                             "-".to_owned()
                         } else {
-                            a.capability_packs.join(",")
+                            a.plugins.join(",")
                         };
                         let live = if self.is_agent_active(&a.id) { "*" } else { "" };
-                        format!("`{}{}` ({}; packs=[{}])", a.id, live, a.name, packs)
+                        format!(
+                            "`{}{}` ({}; plugins=[{}])",
+                            a.id,
+                            live,
+                            a.display_name(),
+                            plugins
+                        )
                     })
                     .collect();
                 let blueprints: Vec<String> = self
@@ -1212,7 +1227,10 @@ impl Runtime {
         if sections.is_empty() {
             None
         } else {
-            Some(format!("<board-state>\n{}\n</board-state>", sections.join("\n\n")))
+            Some(format!(
+                "<board-state>\n{}\n</board-state>",
+                sections.join("\n\n")
+            ))
         }
     }
 }

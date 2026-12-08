@@ -1,15 +1,15 @@
-use super::*;
 use super::rehydrate::{is_real_user_turn_message, is_synthetic_image_attachment_message};
+use super::*;
 
 fn truncate_checkpoint_str(raw: &str, max_chars: usize) -> String {
-    let single_line = raw
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let single_line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if single_line.chars().count() <= max_chars {
         return single_line;
     }
-    let mut out: String = single_line.chars().take(max_chars.saturating_sub(1)).collect();
+    let mut out: String = single_line
+        .chars()
+        .take(max_chars.saturating_sub(1))
+        .collect();
     out.push('…');
     out
 }
@@ -40,24 +40,30 @@ fn format_bash_outcome_line(cmd: Option<&str>, result_content: &str) -> String {
         (Some(false), None) => "fail".to_owned(),
         _ => "ran".to_owned(),
     };
-    let tail_summary = parsed
-        .as_ref()
-        .and_then(|v| {
-            let err = v.get("stderr").and_then(|s| s.as_str()).unwrap_or("").trim();
-            let out = v.get("stdout").and_then(|s| s.as_str()).unwrap_or("").trim();
-            let pick = if !err.is_empty() && ok == Some(false) {
-                err
-            } else if !out.is_empty() {
-                out
-            } else {
-                err
-            };
-            pick.lines()
-                .rev()
-                .map(str::trim)
-                .find(|l| !l.is_empty())
-                .map(|l| truncate_checkpoint_str(l, 90))
-        });
+    let tail_summary = parsed.as_ref().and_then(|v| {
+        let err = v
+            .get("stderr")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .trim();
+        let out = v
+            .get("stdout")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .trim();
+        let pick = if !err.is_empty() && ok == Some(false) {
+            err
+        } else if !out.is_empty() {
+            out
+        } else {
+            err
+        };
+        pick.lines()
+            .rev()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .map(|l| truncate_checkpoint_str(l, 90))
+    });
     let cmd_str = cmd
         .map(|c| truncate_checkpoint_str(c, 90))
         .unwrap_or_else(|| "bash".to_owned());
@@ -145,7 +151,13 @@ pub(super) fn build_marathon_checkpoint_ledger(
         let mod_list: Vec<String> = modified_files
             .iter()
             .take(16)
-            .map(|(p, n)| if *n > 1 { format!("{p} ({n}x)") } else { p.clone() })
+            .map(|(p, n)| {
+                if *n > 1 {
+                    format!("{p} ({n}x)")
+                } else {
+                    p.clone()
+                }
+            })
             .collect();
         let extra = modified_files.len().saturating_sub(16);
         let suffix = if extra > 0 {
@@ -153,7 +165,11 @@ pub(super) fn build_marathon_checkpoint_ledger(
         } else {
             String::new()
         };
-        lines.push(format!("- Modified files: {}{}", mod_list.join(", "), suffix));
+        lines.push(format!(
+            "- Modified files: {}{}",
+            mod_list.join(", "),
+            suffix
+        ));
     }
 
     let inspected_only: Vec<String> = inspected_files
@@ -214,7 +230,9 @@ pub(super) fn apply_emergency_anchor(
     let mut dropped_entries: Vec<&crate::domain::SessionEntry> = Vec::new();
     for e in entries {
         let should_keep = anchor.preserve_first_user_seq == Some(e.seq)
-            || anchor.drop_before_seq.is_none_or(|min_seq| e.seq >= min_seq);
+            || anchor
+                .drop_before_seq
+                .is_none_or(|min_seq| e.seq >= min_seq);
         if should_keep {
             kept.push(e.clone());
         } else {
@@ -365,8 +383,7 @@ pub(super) fn detect_unseen_tail_prune_upto(
     let tail = entries.get(assistant_idx + 1..)?;
     if tail.is_empty()
         || !tail.iter().all(|e| {
-            e.role == MessageRole::Tool
-                || is_synthetic_image_attachment_message(e.role, &e.content)
+            e.role == MessageRole::Tool || is_synthetic_image_attachment_message(e.role, &e.content)
         })
     {
         return None;
@@ -392,7 +409,11 @@ pub(super) fn plan_emergency_anchor_with_fallback(
     prev_drop_before_seq: Option<i64>,
     prev_preserve_first_user_seq: Option<i64>,
     initial_preserve_recent_reads: bool,
-) -> (EmergencyPrefixAnchor, crate::runtime::prune::PruneResult, usize) {
+) -> (
+    EmergencyPrefixAnchor,
+    crate::runtime::prune::PruneResult,
+    usize,
+) {
     let eval_candidate = |upto_seq: i64, preserve_recent_reads: bool| {
         let prune_opts = if preserve_recent_reads {
             PruneOptions::emergency()
@@ -462,4 +483,3 @@ pub(super) fn plan_emergency_anchor_with_fallback(
     }
     (anchor2, res2, drop2)
 }
-

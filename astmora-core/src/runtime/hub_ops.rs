@@ -6,8 +6,8 @@ use uuid::Uuid;
 use crate::{
     domain::{
         AgentConfig, CreateCompactTaskRequest, DomainError, EnqueueTaskOutcome, HotSession,
-        HubTask, NewHistoryEntry, SessionEngine, SessionEntry, SessionKind, SessionStatus,
-        HUB_AGENT_ID, MAIN_SESSION_ID,
+        HubTask, HubTaskKind, HubTaskStatus, NewHistoryEntry, SessionEngine, SessionEntry,
+        SessionKind, SessionStatus, HUB_AGENT_ID, MAIN_SESSION_ID,
     },
     llm::{CompletionRequest, MessageRole},
 };
@@ -15,8 +15,8 @@ use crate::{
 use super::{
     compact::{
         build_session_health_for_engine, build_session_health_with_budget_for_engine,
-        execute_compact_apply, execute_compact_inspect, render_compact_pack_prompt,
-        CompactTaskContext, SessionHealthReport, SESSION_COMPACT_PACK_ID,
+        execute_compact_apply, execute_compact_inspect, render_compact_prompt,
+        CompactTaskContext, SessionHealthReport, SESSION_COMPACT_CAPABILITY_ID,
     },
     context::AssembleOptions,
     engine::Runtime,
@@ -24,7 +24,12 @@ use super::{
     tools::ToolExecutionOutput,
 };
 
-const MAX_COMPACT_ROUNDS: usize = 6;
+const MAX_COMPACT_ROUNDS: usize = 12;
+const COMPACT_CONTINUATION_NUDGE: &str = "[System continuation] Your previous compaction step hit the output limit before completing `session_compact_apply`. Keep internal reasoning under 100 words and immediately emit ONE concise `session_compact_apply` tool call (or inspect call if still needed) now.";
+/// Consecutive compaction failures required to trip the per-target circuit breaker.
+const COMPACT_FAILURE_THRESHOLD: i64 = 2;
+/// Cooldown window while a tripped target is excluded from auto-compaction (host + patrol).
+const COMPACT_COOLDOWN_HOURS: i64 = 24;
 
 impl Runtime {
     /// Inspect active sessions and live token watermarks across all agents (or one specific agent).
@@ -46,6 +51,11 @@ impl Runtime {
             let model_context_tokens = self.resolve_effective_context_tokens(&agent, None).await;
             let summaries = self.sessions.list(&aid)?;
             for summary in summaries {
+                if summary.status == SessionStatus::Retired {
+                    // Retired sessions never re-enter patrol/inspection: their business has
+                    // migrated to a successor session and auto-compaction is terminal.
+                    continue;
+                }
                 if let Ok(hot) = self.sessions.get(&aid, &summary.id).await {
                     let available_acp = self.available_acp_agent_ids_for_session(&agent, &hot);
                     let inflight = self.tasks.has_inflight_compact(&aid, &hot.id)?;
@@ -88,15 +98,25 @@ impl Runtime {
         reason: Option<&str>,
         events: Option<mpsc::UnboundedSender<RuntimeEvent>>,
     ) -> Result<(HubTask, bool), DomainError> {
+        if let Some(reason) = self
+            .compact_circuit_opened_for(target_agent_id, target_session_id)
+            .await
+        {
+            return Err(DomainError::InvalidInput(reason));
+        }
         let agent = self.agents.get(target_agent_id)?;
-        let session = self.sessions.get(target_agent_id, target_session_id).await?;
+        let session = self
+            .sessions
+            .get(target_agent_id, target_session_id)
+            .await?;
         let keep_recent = keep_recent_override.unwrap_or(self.compact_policy.keep_recent_entries);
         let min_entries = if keep_recent_override.is_some() {
             1
         } else {
             self.compact_policy.min_compactable_entries
         };
-        let Some(watermark_seq) = session.compute_compact_watermark(keep_recent, min_entries) else {
+        let Some(watermark_seq) = session.compute_compact_watermark(keep_recent, min_entries)
+        else {
             return Err(DomainError::Storage(format!(
                 "session {target_agent_id}/{target_session_id} has not enough entries beyond recent tail ({}) to compact",
                 keep_recent
@@ -119,7 +139,7 @@ impl Runtime {
             target_agent_id: target_agent_id.to_owned(),
             target_session_id: target_session_id.to_owned(),
             watermark_seq,
-            skill_pack: SESSION_COMPACT_PACK_ID.to_owned(),
+            skill_pack: SESSION_COMPACT_CAPABILITY_ID.to_owned(),
             payload: json!({
                 "reason": reason.unwrap_or("threshold_reached"),
                 "keep_recent_entries": keep_recent,
@@ -199,9 +219,12 @@ impl Runtime {
                 inflight,
                 budget,
             ),
-            Err(_) => {
-                build_session_health_for_engine(&session, &eff_engine, self.compact_policy, inflight)
-            }
+            Err(_) => build_session_health_for_engine(
+                &session,
+                &eff_engine,
+                self.compact_policy,
+                inflight,
+            ),
         };
         if !health.needs_compact {
             return None;
@@ -281,8 +304,93 @@ impl Runtime {
         });
     }
 
+    /// Retire a non-main session: terminal state for scheduling (patrol/auto-compact/issue
+    /// window reuse all skip it). Cancels any in-flight turn, cancels in-flight compaction
+    /// tasks for the target, and records a `session_retired` archive event for auditing.
+    pub async fn retire_session(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+        note: Option<&str>,
+    ) -> Result<HotSession, DomainError> {
+        if session_id == MAIN_SESSION_ID
+            || crate::domain::is_triad_session_id(session_id)
+            || crate::domain::is_hub_mind_session_id(session_id)
+        {
+            return Err(DomainError::ProtectedMainSession);
+        }
+        self.stop(agent_id, session_id);
+        let cancelled = self.tasks.cancel_inflight_compact(
+            agent_id,
+            session_id,
+            "retired: business migrated to successor session",
+        )?;
+        let session = self
+            .sessions
+            .mark_retired(agent_id, session_id, note)
+            .await?;
+        let _ = self.archive.record_event(
+            agent_id,
+            session_id,
+            "session_retired",
+            &json!({
+                "note": note.unwrap_or(""),
+                "cancelled_inflight_compact": cancelled.len(),
+            }),
+        );
+        self.cleanup_closed_session_state(agent_id, session_id);
+        Ok(session)
+    }
+
+    /// Circuit-breaker gate: `Some(reason)` when the target's compaction cooldown is active
+    /// (consecutive failures >= threshold within the cooldown window). Auto-scheduling
+    /// (`host_threshold` / `hub_patrol` / `condition_probe`) must back off; manual calls get
+    /// a structured reason explaining the cooldown. Retired sessions are always blocked.
+    async fn compact_circuit_opened_for(
+        &self,
+        target_agent_id: &str,
+        target_session_id: &str,
+    ) -> Option<String> {
+        if let Ok(hot) = self.sessions.get(target_agent_id, target_session_id).await {
+            if hot.status == SessionStatus::Retired {
+                return Some(format!(
+                    "session {target_agent_id}/{target_session_id} is retired; compaction is disabled (business has migrated elsewhere)"
+                ));
+            }
+        }
+        let streak = self
+            .tasks
+            .compact_failure_streak(target_agent_id, target_session_id)
+            .ok()?;
+        if streak.consecutive_failures < COMPACT_FAILURE_THRESHOLD {
+            return None;
+        }
+        // Cooldown anchored to the newest failed task's finish time (server clock).
+        let last_failed_at = self
+            .tasks
+            .list(Some(HubTaskStatus::Failed), Some(HubTaskKind::SessionCompact), Some(target_agent_id), 5)
+            .ok()
+            .and_then(|ts| {
+                ts.into_iter()
+                    .find(|t| t.target_session_id == target_session_id)
+                    .and_then(|t| t.finished_at)
+            });
+        let Some(anchor) = last_failed_at else {
+            return None;
+        };
+        let cooldown_until = anchor + chrono::Duration::hours(COMPACT_COOLDOWN_HOURS);
+        if Utc::now() >= cooldown_until {
+            return None;
+        }
+        Some(format!(
+            "compact circuit breaker open for {target_agent_id}/{target_session_id}: {consec} consecutive failure(s); cooldown until {until} (switch session or retry after cooldown)",
+            consec = streak.consecutive_failures,
+            until = cooldown_until.to_rfc3339()
+        ))
+    }
+
     /// Execute a `SessionCompact` Hub task end-to-end:
-    /// 1. Open temporary `compact-<short>` session inside `intelligence-hub` mounting `session-compact` pack;
+    /// 1. Open temporary `compact-<short>` session inside `intelligence-hub` mounting `session-compact`;
     /// 2. Mark task `Running` with `worker_session_id`;
     /// 3. Run focused compaction LLM loop (`session_compact_inspect` + `session_compact_apply`);
     /// 4. Mark task `Completed` (or `Failed` on ANY early error so `has_inflight_compact` never wedges);
@@ -293,12 +401,13 @@ impl Runtime {
         events: Option<mpsc::UnboundedSender<RuntimeEvent>>,
     ) -> Result<HubTask, DomainError> {
         let worker_sid = format!("compact-{}", &Uuid::new_v4().simple().to_string()[..8]);
-        let inner_res = self
-            .execute_compact_task_inner(&task, &worker_sid)
-            .await;
+        let inner_res = self.execute_compact_task_inner(&task, &worker_sid).await;
 
         // Always close & remove the temporary compact hot session file (transcript stays in SQLite).
-        let _ = self.sessions.close_and_remove(HUB_AGENT_ID, &worker_sid).await;
+        let _ = self
+            .sessions
+            .close_and_remove(HUB_AGENT_ID, &worker_sid)
+            .await;
         self.cleanup_closed_session_state(HUB_AGENT_ID, &worker_sid);
 
         let updated_task = match inner_res {
@@ -369,6 +478,37 @@ impl Runtime {
                         ok: false,
                     },
                 );
+                // Circuit-breaker bookkeeping: emit a cooldown event when consecutive
+                // failures just tripped the threshold, so the server can surface a
+                // human-actionable "switch session" notice instead of silently retrying.
+                if let Ok(streak) = self
+                    .tasks
+                    .compact_failure_streak(&task.target_agent_id, &task.target_session_id)
+                {
+                    if streak.consecutive_failures >= COMPACT_FAILURE_THRESHOLD {
+                        let cooldown_until = failed
+                            .finished_at
+                            .unwrap_or_else(Utc::now)
+                            + chrono::Duration::hours(COMPACT_COOLDOWN_HOURS);
+                        self.publish_event(
+                            &task.target_agent_id,
+                            &events,
+                            RuntimeEvent::CompactCooldown {
+                                target_agent_id: task.target_agent_id.clone(),
+                                target_session_id: task.target_session_id.clone(),
+                                consecutive_failures: streak.consecutive_failures,
+                                cooldown_until: cooldown_until.to_rfc3339(),
+                                last_error: failed
+                                    .error
+                                    .clone()
+                                    .unwrap_or_default()
+                                    .chars()
+                                    .take(240)
+                                    .collect(),
+                            },
+                        );
+                    }
+                }
                 failed
             }
         };
@@ -388,19 +528,23 @@ impl Runtime {
         let pack_id = task
             .skill_pack
             .clone()
-            .unwrap_or_else(|| SESSION_COMPACT_PACK_ID.to_owned());
+            .unwrap_or_else(|| SESSION_COMPACT_CAPABILITY_ID.to_owned());
 
         let target_session = self
             .sessions
             .get(&task.target_agent_id, &task.target_session_id)
             .await
             .map_err(|e| e.to_string())?;
-        let target_is_acp = self.agents.get(&task.target_agent_id).ok().is_some_and(|a| {
-            matches!(
-                target_session.effective_engine(&a.engine),
-                SessionEngine::Acp { .. }
-            )
-        });
+        let target_is_acp = self
+            .agents
+            .get(&task.target_agent_id)
+            .ok()
+            .is_some_and(|a| {
+                matches!(
+                    target_session.effective_engine(&a.engine),
+                    SessionEngine::Acp { .. }
+                )
+            });
         let compact_ctx = CompactTaskContext {
             task_id: task.id.clone(),
             target_agent_id: task.target_agent_id.clone(),
@@ -416,6 +560,7 @@ impl Runtime {
             agent_id: HUB_AGENT_ID.to_owned(),
             kind: SessionKind::Compact,
             engine: SessionEngine::Api,
+            model: None,
             target_device: None,
             acp_device: None,
             acp_host_device: None,
@@ -461,7 +606,7 @@ impl Runtime {
             }),
         );
 
-        let pack_prompt = render_compact_pack_prompt(self, &pack_id).map_err(|e| e.to_string())?;
+        let capability_prompt = render_compact_prompt();
         let brief = format!(
             "请执行中枢上下文整理任务 `{}`：\n\
              - 目标智能体：`{}`\n\
@@ -481,7 +626,7 @@ impl Runtime {
                 &hub,
                 worker_session,
                 &brief,
-                &pack_prompt,
+                capability_prompt,
                 &compact_ctx,
                 &mut cancel_rx,
             )
@@ -491,24 +636,21 @@ impl Runtime {
         compact_res.map(|res| (res, target_is_acp))
     }
 
-    async fn run_compact_loop(
+    async fn append_compact_user_message(
         &self,
-        hub: &AgentConfig,
-        mut session: HotSession,
-        brief: &str,
-        pack_prompt: &str,
-        ctx: &CompactTaskContext,
-        cancel_rx: &mut watch::Receiver<bool>,
-    ) -> Result<Value, String> {
+        hub_id: &str,
+        session: &mut HotSession,
+        text: &str,
+    ) -> Result<(), String> {
         let now = Utc::now();
-        let brief_seq = self
+        let seq = self
             .archive
             .append(&NewHistoryEntry {
-                agent_id: &hub.id,
+                agent_id: hub_id,
                 session_id: &session.id,
                 session_kind: SessionKind::Compact,
                 role: MessageRole::User,
-                content: brief,
+                content: text,
                 thinking: None,
                 tool_calls: &[],
                 tool_call_id: None,
@@ -517,15 +659,15 @@ impl Runtime {
                 created_at: now,
             })
             .map_err(|e| e.to_string())?;
-        session = self
+        *session = self
             .sessions
             .append_entries(
-                &hub.id,
+                hub_id,
                 &session.id,
                 vec![SessionEntry {
-                    seq: brief_seq,
+                    seq,
                     role: MessageRole::User,
-                    content: brief.to_owned(),
+                    content: text.to_owned(),
                     thinking: None,
                     images: Vec::new(),
                     tool_calls: Vec::new(),
@@ -539,6 +681,20 @@ impl Runtime {
             )
             .await
             .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    async fn run_compact_loop(
+        &self,
+        hub: &AgentConfig,
+        mut session: HotSession,
+        brief: &str,
+        capability_prompt: &str,
+        ctx: &CompactTaskContext,
+        cancel_rx: &mut watch::Receiver<bool>,
+    ) -> Result<Value, String> {
+        self.append_compact_user_message(&hub.id, &mut session, brief)
+            .await?;
 
         let model = hub
             .model
@@ -547,6 +703,12 @@ impl Runtime {
             .filter(|s| !s.is_empty())
             .unwrap_or(&self.default_model)
             .to_owned();
+
+        let mut max_output_tokens = super::engine::resolve_max_output_tokens_for_model(
+            &model,
+            hub.reasoning_effort.as_deref(),
+        );
+        let mut truncation_retries: u8 = 0;
 
         for _round in 0..MAX_COMPACT_ROUNDS {
             if *cancel_rx.borrow() {
@@ -560,7 +722,7 @@ impl Runtime {
                     AssembleOptions {
                         available_acp_agents: &[],
                         allow_fork: false,
-                        explicit_pack_prompt: Some(pack_prompt),
+                        explicit_capability_prompt: Some(capability_prompt),
                         ..Default::default()
                     },
                 )
@@ -574,15 +736,44 @@ impl Runtime {
                 tools: assembled.tools,
                 tool_choice: None,
                 reasoning_effort: hub.reasoning_effort.clone(),
-                max_output_tokens: None,
+                max_output_tokens: Some(max_output_tokens),
                 temperature: None,
             };
 
-            let resp = self
-                .llm_client
-                .complete(req, None, Some(cancel_rx))
-                .await
-                .map_err(|e| e.to_string())?;
+            let resp = match self.llm_client.complete(req, None, Some(cancel_rx)).await {
+                Ok(resp) => resp,
+                Err(err) => {
+                    let err_msg = err.to_string();
+                    if super::engine::is_truncated_tool_call_error(&err_msg)
+                        && truncation_retries < 2
+                    {
+                        truncation_retries += 1;
+                        let prev_max_output = max_output_tokens;
+                        if let Some(next_cap) =
+                            super::engine::escalate_output_ceiling_tokens(max_output_tokens)
+                        {
+                            max_output_tokens = next_cap;
+                        }
+                        tracing::warn!(
+                            agent_id = %hub.id,
+                            session_id = %session.id,
+                            retry = truncation_retries,
+                            prev_max_output,
+                            next_max_output = max_output_tokens,
+                            error = %err_msg,
+                            "compact session truncated tool call JSON; escalating max_output_tokens and nudging continuation"
+                        );
+                        self.append_compact_user_message(
+                            &hub.id,
+                            &mut session,
+                            COMPACT_CONTINUATION_NUDGE,
+                        )
+                        .await?;
+                        continue;
+                    }
+                    return Err(err_msg);
+                }
+            };
 
             let assistant_time = Utc::now();
             let thinking_opt = (!resp.thinking.is_empty()).then_some(resp.thinking.clone());
@@ -627,6 +818,41 @@ impl Runtime {
                 .map_err(|e| e.to_string())?;
 
             if resp.tool_calls.is_empty() {
+                let hit_output_ceiling = resp
+                    .usage
+                    .as_ref()
+                    .is_some_and(|u| u.completion_tokens >= max_output_tokens.saturating_sub(16));
+                let thinking_only_stub =
+                    resp.content.trim().is_empty() && !resp.thinking.trim().is_empty();
+                if (hit_output_ceiling || thinking_only_stub) && truncation_retries < 2 {
+                    truncation_retries += 1;
+                    let prev_max_output = max_output_tokens;
+                    if hit_output_ceiling || resp.thinking.len() >= 8_192 {
+                        if let Some(next_cap) =
+                            super::engine::escalate_output_ceiling_tokens(max_output_tokens)
+                        {
+                            max_output_tokens = next_cap;
+                        }
+                    }
+                    tracing::warn!(
+                        agent_id = %hub.id,
+                        session_id = %session.id,
+                        retry = truncation_retries,
+                        thinking_len = resp.thinking.len(),
+                        content_len = resp.content.len(),
+                        hit_output_ceiling,
+                        prev_max_output,
+                        next_max_output = max_output_tokens,
+                        "compact session hit output ceiling or emitted thinking-only stub without tool_calls; nudging continuation"
+                    );
+                    self.append_compact_user_message(
+                        &hub.id,
+                        &mut session,
+                        COMPACT_CONTINUATION_NUDGE,
+                    )
+                    .await?;
+                    continue;
+                }
                 return Err("compact session ended without calling session_compact_apply".into());
             }
 

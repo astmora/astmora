@@ -217,64 +217,63 @@ impl CollabStore {
         let now_str = now.to_rfc3339();
         let conn = self.conn.lock().expect("collab sqlite mutex poisoned");
 
-        let affected: Vec<DirectLink> = if let Some(lid) =
-            link_id.map(str::trim).filter(|s| !s.is_empty())
-        {
-            let existing: Option<DirectLink> = conn
-                .query_row(
-                    "SELECT id, task_id, agent_a, agent_b, reason, status, created_by,
+        let affected: Vec<DirectLink> =
+            if let Some(lid) = link_id.map(str::trim).filter(|s| !s.is_empty()) {
+                let existing: Option<DirectLink> = conn
+                    .query_row(
+                        "SELECT id, task_id, agent_a, agent_b, reason, status, created_by,
                             created_at, expires_at, closed_at
                      FROM direct_links WHERE id = ?1",
-                    params![lid],
-                    row_to_link,
-                )
-                .optional()
-                .map_err(|e| DomainError::Storage(e.to_string()))?;
-            let Some(mut link) = existing else {
-                return Err(DomainError::InvalidInput(format!(
-                    "direct link not found: {lid}"
-                )));
-            };
-            if link.status != DirectLinkStatus::Closed {
-                conn.execute(
-                    "UPDATE direct_links SET status = 'closed', closed_at = ?2 WHERE id = ?1",
-                    params![lid, now_str],
-                )
-                .map_err(|e| DomainError::Storage(format!("close direct_link: {e}")))?;
-                link.status = DirectLinkStatus::Closed;
-                link.closed_at = Some(now);
-            }
-            vec![link]
-        } else if let Some(tid) = task_id.map(str::trim).filter(|s| !s.is_empty()) {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, task_id, agent_a, agent_b, reason, status, created_by,
+                        params![lid],
+                        row_to_link,
+                    )
+                    .optional()
+                    .map_err(|e| DomainError::Storage(e.to_string()))?;
+                let Some(mut link) = existing else {
+                    return Err(DomainError::InvalidInput(format!(
+                        "direct link not found: {lid}"
+                    )));
+                };
+                if link.status != DirectLinkStatus::Closed {
+                    conn.execute(
+                        "UPDATE direct_links SET status = 'closed', closed_at = ?2 WHERE id = ?1",
+                        params![lid, now_str],
+                    )
+                    .map_err(|e| DomainError::Storage(format!("close direct_link: {e}")))?;
+                    link.status = DirectLinkStatus::Closed;
+                    link.closed_at = Some(now);
+                }
+                vec![link]
+            } else if let Some(tid) = task_id.map(str::trim).filter(|s| !s.is_empty()) {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, task_id, agent_a, agent_b, reason, status, created_by,
                             created_at, expires_at, closed_at
                      FROM direct_links WHERE task_id = ?1 AND status = 'active'",
-                )
-                .map_err(|e| DomainError::Storage(e.to_string()))?;
-            let mut rows = Vec::new();
-            for r in stmt
-                .query_map(params![tid], row_to_link)
-                .map_err(|e| DomainError::Storage(e.to_string()))?
-            {
-                let mut link = r.map_err(|e| DomainError::Storage(e.to_string()))?;
-                link.status = DirectLinkStatus::Closed;
-                link.closed_at = Some(now);
-                rows.push(link);
-            }
-            conn.execute(
-                "UPDATE direct_links SET status = 'closed', closed_at = ?2
+                    )
+                    .map_err(|e| DomainError::Storage(e.to_string()))?;
+                let mut rows = Vec::new();
+                for r in stmt
+                    .query_map(params![tid], row_to_link)
+                    .map_err(|e| DomainError::Storage(e.to_string()))?
+                {
+                    let mut link = r.map_err(|e| DomainError::Storage(e.to_string()))?;
+                    link.status = DirectLinkStatus::Closed;
+                    link.closed_at = Some(now);
+                    rows.push(link);
+                }
+                conn.execute(
+                    "UPDATE direct_links SET status = 'closed', closed_at = ?2
                  WHERE task_id = ?1 AND status = 'active'",
-                params![tid, now_str],
-            )
-            .map_err(|e| DomainError::Storage(format!("close direct_links by task: {e}")))?;
-            rows
-        } else {
-            return Err(DomainError::InvalidInput(
-                "close_direct_link requires `link_id` or `task_id`".into(),
-            ));
-        };
+                    params![tid, now_str],
+                )
+                .map_err(|e| DomainError::Storage(format!("close direct_links by task: {e}")))?;
+                rows
+            } else {
+                return Err(DomainError::InvalidInput(
+                    "close_direct_link requires `link_id` or `task_id`".into(),
+                ));
+            };
 
         Ok(affected)
     }
@@ -321,10 +320,7 @@ impl CollabStore {
             sql.push_str(" AND status = 'active'");
         }
         bound.push(limit.into());
-        sql.push_str(&format!(
-            " ORDER BY created_at DESC LIMIT ?{}",
-            bound.len()
-        ));
+        sql.push_str(&format!(" ORDER BY created_at DESC LIMIT ?{}", bound.len()));
 
         let mut stmt = conn
             .prepare(&sql)
@@ -417,7 +413,14 @@ mod tests {
     fn opens_deduplicates_and_closes_task_direct_links() {
         let store = CollabStore::open_in_memory().unwrap();
         let (link, created) = store
-            .open_link("mijia-lead", "personal-assistant", "task-42", "调灯协同", Some(60), "intelligence-hub")
+            .open_link(
+                "mijia-lead",
+                "personal-assistant",
+                "task-42",
+                "调灯协同",
+                Some(60),
+                "intelligence-hub",
+            )
             .unwrap();
         assert!(created);
         assert_eq!(link.agent_a, "mijia-lead");
@@ -425,7 +428,14 @@ mod tests {
 
         // Reversed pair on same task_id deduplicates cleanly.
         let (dup, created2) = store
-            .open_link("personal-assistant", "mijia-lead", "task-42", "dup", None, "intelligence-hub")
+            .open_link(
+                "personal-assistant",
+                "mijia-lead",
+                "task-42",
+                "dup",
+                None,
+                "intelligence-hub",
+            )
             .unwrap();
         assert!(!created2);
         assert_eq!(dup.id, link.id);

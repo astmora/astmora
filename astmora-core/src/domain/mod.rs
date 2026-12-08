@@ -14,26 +14,30 @@ pub mod task;
 pub mod trace;
 
 pub use agent::{
-    default_review_enabled, infer_agent_category, normalize_acp_device_field, normalize_device_id,
-    normalize_workspace_dir, resolve_acp_host_device, resolve_hands_device, AgentConfig,
-    AgentStore, TriggerMode, HUB_AGENT_ID, LOCAL_ACP_DEVICE_SENTINEL,
+    canonical_governance_agent_id, default_review_enabled, infer_agent_category,
+    is_governance_agent_id, is_protected_system_agent_id, normalize_acp_device_field,
+    normalize_agent_nickname, normalize_device_id, normalize_workspace_dir,
+    resolve_acp_host_device, resolve_hands_device, AgentConfig, AgentStore, TriggerMode,
+    AUDIT_OFFICER_ID, BUILD_OFFICER_ID, GATE_OFFICER_ID, GOVERNANCE_AGENT_IDS, HUB_AGENT_ID,
+    LOCAL_ACP_DEVICE_SENTINEL,
 };
 pub use archive::{
     ArchiveStore, ArchivedSessionSummary, FailedTrajectorySample, FrictionEventRow, HistoryRow,
     KernelHealthDiagnosis, KernelHealthIssue, KernelMetricRow, KernelModelMetricSummary,
-    NewFrictionEvent, NewHistoryEntry, NewKernelMetric, PackAuditLogRow, ReviewTicketRecord,
-    RunEventRow, TelemetryPruneReport, TelemetryRetentionPolicy, TrainingCandidateSummary,
+    NewFrictionEvent, NewHistoryEntry, NewKernelMetric, ReviewTicketRecord, RunEventRow,
+    TelemetryPruneReport, TelemetryRetentionPolicy, TrainingCandidateSummary,
 };
 pub use board::{
-    AttentionItem, AttentionMutation, BoardDag, BoardStore, CreateDagNodeSpec, CreateDagRequest,
-    DagNode, DagNodeMutation, DagNodeStatus, DagStatus, WindowAttention,
+    is_ephemeral_board_session_id, AttentionItem, AttentionMutation, BoardDag, BoardStore,
+    CreateDagNodeSpec, CreateDagRequest, DagNode, DagNodeMutation, DagNodeStatus, DagStatus,
+    WindowAttention,
 };
 pub use collab::{CollabStore, DirectLink, DirectLinkStatus};
 pub use credential::{
     host_matches_allowlist, mask_secret_value, redact_secrets_in_text, CredentialAuditEntry,
-    CredentialAuthPlacement, CredentialAuthSpec, CredentialFilter, CredentialKind,
-    CredentialScope, CredentialStore, CredentialSummary, CredentialView, ResolvedCredential,
-    TempSecretFile, UpsertCredentialRequest,
+    CredentialAuthPlacement, CredentialAuthSpec, CredentialFilter, CredentialKind, CredentialScope,
+    CredentialStore, CredentialSummary, CredentialView, ResolvedCredential, TempSecretFile,
+    UpsertCredentialRequest,
 };
 pub use db::{open_shared_in_memory, open_shared_sqlite, SharedSqlite};
 pub use error::DomainError;
@@ -49,13 +53,15 @@ pub use schedule::{
     ScheduleKind, ScheduleStatus, ScheduleStore, ScheduleTarget,
 };
 pub use session::{
-    is_triad_session_id, triad_role_goal, HotSession, SessionEngine, SessionEntry, SessionKind,
-    SessionStatus, SessionStore, SessionSummary, BUILDER_SESSION_ID, COACH_SESSION_ID,
-    GUARDIAN_SESSION_ID, MAIN_SESSION_ID, REVIEW_SESSION_ID,
+    evolve_session_id, hub_mind_role_goal, hub_mind_short_label, is_hub_mind_session_id,
+    is_triad_session_id, parse_evolve_target_id, triad_role_goal, HotSession, SessionEngine,
+    SessionEntry, SessionKind, SessionStatus, SessionStore, SessionSummary, BUILDER_SESSION_ID,
+    COACH_SESSION_ID, EVOLVE_SESSION_PREFIX, GUARDIAN_SESSION_ID, HUB_MIND_SESSION_IDS,
+    MAIN_SESSION_ID, MIND_OPS_SESSION_ID, MIND_STRATEGY_SESSION_ID, MIND_TACTICAL_SESSION_ID,
+    REVIEW_SESSION_ID,
 };
 pub use task::{
-    CreateCompactTaskRequest, EnqueueTaskOutcome, HubTask, HubTaskKind, HubTaskStatus,
-    HubTaskStore,
+    CreateCompactTaskRequest, EnqueueTaskOutcome, HubTask, HubTaskKind, HubTaskStatus, HubTaskStore,
 };
 pub use trace::{
     build_sanitized_replay_bundle, build_session_trace_summary, scrub_replay_json_value,

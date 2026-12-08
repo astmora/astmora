@@ -68,13 +68,11 @@ fn escape_sbpl_string(raw: &str) -> String {
 /// normal read/execute access across system toolchains while denying all filesystem mutations
 /// outside `config.writable_dirs` (and `/dev/null` / `/dev/zero`, plus PTY slave ttys when `allow_pty_ttys`).
 pub fn build_macos_seatbelt_profile(config: &SandboxConfig, allow_pty_ttys: bool) -> String {
-    let mut lines = vec![
-        "(version 1)".to_owned(),
-        "(allow default)".to_owned(),
-    ];
+    let mut lines = vec!["(version 1)".to_owned(), "(allow default)".to_owned()];
     if config.level != SandboxLevel::None {
         lines.push("(deny file-write*)".to_owned());
-        lines.push("(allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\"))".to_owned());
+        lines
+            .push("(allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\"))".to_owned());
         if allow_pty_ttys {
             lines.push("(allow file-write* (regex #\"^/dev/ttys[0-9]+$\"))".to_owned());
         }
@@ -91,9 +89,7 @@ pub fn build_macos_seatbelt_profile(config: &SandboxConfig, allow_pty_ttys: bool
                 // On macOS `/tmp` and `/var` symlink to `/private/tmp` and `/private/var`; allow the
                 // uncanonicalized path too so callers referencing `/tmp/...` match cleanly.
                 let raw_escaped = escape_sbpl_string(&dir.to_string_lossy());
-                if !raw_escaped.is_empty()
-                    && raw_escaped != escaped
-                    && !seen.contains(&raw_escaped)
+                if !raw_escaped.is_empty() && raw_escaped != escaped && !seen.contains(&raw_escaped)
                 {
                     seen.push(raw_escaped.clone());
                     lines.push(format!("(allow file-write* (subpath \"{raw_escaped}\"))"));
@@ -277,7 +273,11 @@ mod windows_job {
 
 #[cfg(all(
     target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    )
 ))]
 mod linux_landlock {
     use std::{
@@ -369,7 +369,9 @@ mod linux_landlock {
                 backend: "policy-only".to_owned(),
                 abi_version: None,
                 enforced: false,
-                note: Some("Landlock ABI version 0 reported; falling back to policy guardrails".into()),
+                note: Some(
+                    "Landlock ABI version 0 reported; falling back to policy guardrails".into(),
+                ),
             },
             Err(err) => SandboxStatus {
                 backend: "policy-only".to_owned(),
@@ -405,7 +407,10 @@ mod linux_landlock {
     }
 
     unsafe fn write_proc_bytes(path_with_nul: &[u8], data: &[u8]) {
-        let fd = open(path_with_nul.as_ptr() as *const c_char, O_WRONLY | O_CLOEXEC);
+        let fd = open(
+            path_with_nul.as_ptr() as *const c_char,
+            O_WRONLY | O_CLOEXEC,
+        );
         if fd >= 0 {
             let _ = write(fd, data.as_ptr() as *const c_void, data.len());
             let _ = close(fd);
@@ -547,7 +552,10 @@ mod linux_landlock {
             if ruleset_fd < 0 {
                 let err = io::Error::last_os_error();
                 // Graceful degrade if container seccomp blocks Landlock at exec time.
-                if matches!(err.raw_os_error(), Some(38 /* ENOSYS */ | 95 /* EOPNOTSUPP */)) {
+                if matches!(
+                    err.raw_os_error(),
+                    Some(38 /* ENOSYS */ | 95 /* EOPNOTSUPP */)
+                ) {
                     return Ok(());
                 }
                 return Err(err);
@@ -584,8 +592,15 @@ mod linux_landlock {
                 }
             }
 
-            if unsafe { prctl(PR_SET_NO_NEW_PRIVS, 1 as c_long, 0 as c_long, 0 as c_long, 0 as c_long) }
-                < 0
+            if unsafe {
+                prctl(
+                    PR_SET_NO_NEW_PRIVS,
+                    1 as c_long,
+                    0 as c_long,
+                    0 as c_long,
+                    0 as c_long,
+                )
+            } < 0
             {
                 let err = io::Error::last_os_error();
                 unsafe {
@@ -614,7 +629,11 @@ mod linux_landlock {
 
 #[cfg(not(all(
     target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    )
 )))]
 mod fallback_sandbox {
     use std::io;
@@ -638,7 +657,9 @@ mod fallback_sandbox {
                 backend: "policy-only".to_owned(),
                 abi_version: None,
                 enforced: false,
-                note: Some("/usr/bin/sandbox-exec not found; falling back to policy guardrails".into()),
+                note: Some(
+                    "/usr/bin/sandbox-exec not found; falling back to policy guardrails".into(),
+                ),
             };
         }
         #[cfg(target_os = "windows")]
@@ -656,7 +677,10 @@ mod fallback_sandbox {
                 backend: "policy-only".to_owned(),
                 abi_version: None,
                 enforced: false,
-                note: Some("OS filesystem sandbox unavailable on this target; policy guardrails active".into()),
+                note: Some(
+                    "OS filesystem sandbox unavailable on this target; policy guardrails active"
+                        .into(),
+                ),
             }
         }
     }
@@ -677,27 +701,43 @@ mod fallback_sandbox {
 
 #[cfg(all(
     target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    )
 ))]
 pub use linux_landlock::PreparedSandbox;
 
 #[cfg(not(all(
     target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    )
 )))]
 pub use fallback_sandbox::PreparedSandbox;
 
 fn detect_sandbox_status() -> SandboxStatus {
     #[cfg(all(
         target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
     ))]
     {
         linux_landlock::detect_status()
     }
     #[cfg(not(all(
         target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
     )))]
     {
         fallback_sandbox::detect_status()
@@ -707,14 +747,22 @@ fn detect_sandbox_status() -> SandboxStatus {
 pub fn prepare_sandbox(config: &SandboxConfig) -> Option<PreparedSandbox> {
     #[cfg(all(
         target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
     ))]
     {
         linux_landlock::prepare(config)
     }
     #[cfg(not(all(
         target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
     )))]
     {
         fallback_sandbox::prepare(config)
@@ -779,7 +827,9 @@ mod tests {
             true,
         );
         assert!(ws.contains("(allow file-write* (regex #\"^/dev/ttys[0-9]+$\"))"));
-        assert!(ws.contains("(allow file-write* (subpath \"/Users/dev/my \\\"quoted\\\" project\"))"));
+        assert!(
+            ws.contains("(allow file-write* (subpath \"/Users/dev/my \\\"quoted\\\" project\"))")
+        );
         assert!(ws.contains("(allow file-write* (subpath \"/tmp\"))"));
         assert!(ws.contains("(deny network*)"));
     }

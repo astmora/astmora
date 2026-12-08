@@ -415,7 +415,10 @@ impl ResolvedCredential {
                 }
                 let tf = TempSecretFile::create(&self.view.id, content.as_bytes())?;
                 let path_str = tf.path().display().to_string();
-                env.insert(format!("ASTMORA_CRED_{id_upper}_KEY_FILE"), path_str.clone());
+                env.insert(
+                    format!("ASTMORA_CRED_{id_upper}_KEY_FILE"),
+                    path_str.clone(),
+                );
                 if is_single_credential {
                     env.insert("SSH_KEY_FILE".to_owned(), path_str.clone());
                 }
@@ -679,13 +682,17 @@ impl VaultKey {
 
         // Ephemeral random key for in-memory test stores.
         let mut key = Zeroizing::new([0u8; MASTER_KEY_LEN]);
-        SystemRandom::new()
-            .fill(key.as_mut())
-            .map_err(|_| DomainError::Storage("CSPRNG failed generating ephemeral vault key".into()))?;
+        SystemRandom::new().fill(key.as_mut()).map_err(|_| {
+            DomainError::Storage("CSPRNG failed generating ephemeral vault key".into())
+        })?;
         Ok(Self { bytes: key })
     }
 
-    fn encrypt(&self, credential_id: &str, secrets: &BTreeMap<String, String>) -> Result<(Vec<u8>, Vec<u8>), DomainError> {
+    fn encrypt(
+        &self,
+        credential_id: &str,
+        secrets: &BTreeMap<String, String>,
+    ) -> Result<(Vec<u8>, Vec<u8>), DomainError> {
         let plaintext = Zeroizing::new(serde_json::to_vec(secrets)?);
         let mut nonce_bytes = [0u8; NONCE_LEN];
         SystemRandom::new()
@@ -752,10 +759,7 @@ fn plugin_id_of_credential<'a>(id: &'a str, system: &'a str) -> Option<&'a str> 
 }
 
 impl CredentialStore {
-    pub fn from_shared(
-        data_dir: impl AsRef<Path>,
-        db: SharedSqlite,
-    ) -> Result<Self, DomainError> {
+    pub fn from_shared(data_dir: impl AsRef<Path>, db: SharedSqlite) -> Result<Self, DomainError> {
         let key = Arc::new(VaultKey::load_or_create(Some(data_dir.as_ref()))?);
         let store = Self { db, key };
         store.init_schema()?;
@@ -941,10 +945,7 @@ impl CredentialStore {
             })
             .unwrap_or_else(|| "user".to_owned());
 
-        let created_at = existing
-            .as_ref()
-            .map(|e| e.view.created_at)
-            .unwrap_or(now);
+        let created_at = existing.as_ref().map(|e| e.view.created_at).unwrap_or(now);
 
         let field_keys: Vec<String> = merged_secrets.keys().cloned().collect();
         let (ciphertext, nonce) = self.key.encrypt(&id, &merged_secrets)?;
@@ -1052,7 +1053,12 @@ impl CredentialStore {
             if !filter.include_disabled && !v.enabled {
                 continue;
             }
-            if let Some(sys) = filter.system.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(sys) = filter
+                .system
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 if !v.system.eq_ignore_ascii_case(sys) {
                     continue;
                 }
@@ -1062,17 +1068,32 @@ impl CredentialStore {
                     continue;
                 }
             }
-            if let Some(scope) = filter.scope.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(scope) = filter
+                .scope
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 if v.scope.as_key() != scope {
                     continue;
                 }
             }
-            if let Some(tag) = filter.tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(tag) = filter
+                .tag
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 if !v.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
                     continue;
                 }
             }
-            if let Some(q) = filter.query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(q) = filter
+                .query
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 let ql = q.to_ascii_lowercase();
                 let hit = v.id.to_ascii_lowercase().contains(&ql)
                     || v.name.to_ascii_lowercase().contains(&ql)
@@ -1129,9 +1150,7 @@ impl CredentialStore {
                 resolved.view.scope.as_key()
             )));
         }
-        if let Some(plugin_id) =
-            plugin_id_of_credential(&resolved.view.id, &resolved.view.system)
-        {
+        if let Some(plugin_id) = plugin_id_of_credential(&resolved.view.id, &resolved.view.system) {
             if !agent.has_plugin(plugin_id) {
                 return Err(DomainError::InvalidInput(format!(
                     "agent '{}' is not authorized to access plugin credential '{}' (plugin '{}')",
@@ -1185,7 +1204,9 @@ impl CredentialStore {
             for (field, env_name) in &cred.view.env_mapping {
                 if direct_match || wanted.contains(env_name.as_str()) {
                     if let Some(val) = cred.field(field) {
-                        resolved_env.entry(env_name.clone()).or_insert_with(|| val.to_owned());
+                        resolved_env
+                            .entry(env_name.clone())
+                            .or_insert_with(|| val.to_owned());
                         matched_any = true;
                     }
                 }
@@ -1548,11 +1569,25 @@ pub fn mask_secret_value(raw: &str) -> String {
     }
     if chars.len() <= 12 {
         let prefix: String = chars.iter().take(2).collect();
-        let suffix: String = chars.iter().rev().take(2).collect::<Vec<_>>().into_iter().rev().collect();
+        let suffix: String = chars
+            .iter()
+            .rev()
+            .take(2)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
         return format!("{prefix}••••{suffix}");
     }
     let prefix: String = chars.iter().take(4).collect();
-    let suffix: String = chars.iter().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+    let suffix: String = chars
+        .iter()
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
     format!("{prefix}••••{suffix}")
 }
 
@@ -1754,7 +1789,10 @@ mod tests {
                 system: Some("github".into()),
                 base_url: Some("https://api.github.com".into()),
                 tags: Some(vec!["git".into(), "ci".into()]),
-                secrets: Some(BTreeMap::from([("token".into(), "ghp_superSecretToken9988".into())])),
+                secrets: Some(BTreeMap::from([(
+                    "token".into(),
+                    "ghp_superSecretToken9988".into(),
+                )])),
                 env_mapping: Some(BTreeMap::from([("token".into(), "GITHUB_TOKEN".into())])),
                 ..Default::default()
             })
@@ -1832,14 +1870,18 @@ mod tests {
             })
             .unwrap();
 
-        assert!(store.resolve_for_agent("infra-ssh", &specialist, true).is_ok());
+        assert!(store
+            .resolve_for_agent("infra-ssh", &specialist, true)
+            .is_ok());
         assert!(store.resolve_for_agent("infra-ssh", &other, true).is_err());
         assert!(store
             .resolve_for_agent("infra-ssh", &AgentConfig::default_hub(), true)
             .is_ok());
 
         // SSH temp file creation and RAII deletion on drop
-        let resolved = store.resolve_for_agent("infra-ssh", &specialist, true).unwrap();
+        let resolved = store
+            .resolve_for_agent("infra-ssh", &specialist, true)
+            .unwrap();
         let key_path;
         {
             let mut temp_files = Vec::new();
@@ -1852,19 +1894,27 @@ mod tests {
                 Some("10.0.0.5")
             );
         }
-        assert!(!key_path.exists(), "temp SSH key file must be wiped on drop");
+        assert!(
+            !key_path.exists(),
+            "temp SSH key file must be wiped on drop"
+        );
 
         // Expired credential rejected when enforce_active=true
         store
             .upsert(UpsertCredentialRequest {
                 id: "expired-tok".into(),
                 kind: Some(CredentialKind::BearerToken),
-                secrets: Some(BTreeMap::from([("token".into(), "tok_expired_1234".into())])),
+                secrets: Some(BTreeMap::from([(
+                    "token".into(),
+                    "tok_expired_1234".into(),
+                )])),
                 expires_at: Some(Some(Utc::now() - Duration::hours(1))),
                 ..Default::default()
             })
             .unwrap();
-        assert!(store.resolve_for_agent("expired-tok", &specialist, true).is_err());
+        assert!(store
+            .resolve_for_agent("expired-tok", &specialist, true)
+            .is_err());
 
         // Redaction catches raw, base64, and URL-encoded secrets
         let secret = "sk-live/abc+12345";

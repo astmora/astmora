@@ -202,7 +202,6 @@ impl Drop for BackgroundJobGuard {
     }
 }
 
-
 pub(super) struct SpeculativeHandle {
     pub(super) call: ToolCall,
     pub(super) handle: tokio::task::JoinHandle<ToolExecutionOutput>,
@@ -298,7 +297,7 @@ pub(super) fn resolve_max_output_tokens_for_model_from(
     }
 }
 
-pub(super) fn resolve_max_output_tokens_for_model(
+pub(in crate::runtime) fn resolve_max_output_tokens_for_model(
     model: &str,
     reasoning_effort: Option<&str>,
 ) -> u32 {
@@ -319,14 +318,16 @@ pub(super) fn resolve_max_tool_rounds(kind: SessionKind, is_hub: bool) -> usize 
             .or_else(|_| std::env::var("ASTMORA_COACH_MAX_TOOL_ROUNDS"))
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .map(|n| n.clamp(6, 24))
-            .unwrap_or(14),
-        SessionKind::Fork | SessionKind::Background => std::env::var("ASTMORA_FORK_MAX_TOOL_ROUNDS")
-            .or_else(|_| std::env::var("ASTMORA_MAX_TOOL_ROUNDS"))
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .map(|n| n.clamp(16, 256))
-            .unwrap_or(FORK_MAX_TOOL_ROUNDS),
+            .map(|n| n.clamp(6, 36))
+            .unwrap_or(24),
+        SessionKind::Fork | SessionKind::Background => {
+            std::env::var("ASTMORA_FORK_MAX_TOOL_ROUNDS")
+                .or_else(|_| std::env::var("ASTMORA_MAX_TOOL_ROUNDS"))
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .map(|n| n.clamp(16, 256))
+                .unwrap_or(FORK_MAX_TOOL_ROUNDS)
+        }
         SessionKind::Main if !is_hub => std::env::var("ASTMORA_FORK_MAX_TOOL_ROUNDS")
             .or_else(|_| std::env::var("ASTMORA_MAX_TOOL_ROUNDS"))
             .ok()
@@ -373,11 +374,7 @@ pub(in crate::runtime) fn resolve_turn_engine<'a>(
     session: &HotSession,
     model_override: Option<&'a str>,
 ) -> (crate::domain::SessionEngine, Option<&'a str>) {
-    let default_engine = if session.kind == SessionKind::Main {
-        agent.engine.clone()
-    } else {
-        session.engine.clone()
-    };
+    let default_engine = session.effective_engine(&agent.engine);
 
     match model_override.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) if raw.len() > 4 && raw[..4].eq_ignore_ascii_case("acp:") => {
@@ -404,9 +401,7 @@ pub(in crate::runtime) fn resolve_turn_engine<'a>(
                 (!m.is_empty()).then_some(m),
             )
         }
-        Some(raw)
-            if raw.eq_ignore_ascii_case("auto") || raw.eq_ignore_ascii_case("default") =>
-        {
+        Some(raw) if raw.eq_ignore_ascii_case("auto") || raw.eq_ignore_ascii_case("default") => {
             (default_engine, None)
         }
         Some(raw) => (default_engine, Some(raw)),
@@ -447,7 +442,7 @@ pub(super) fn is_context_overflow_error(msg: &str) -> bool {
 
 /// Adaptive escalation ladder for reasoning models that exhaust `max_output_tokens`
 /// before emitting a tool call or answer (6,144 → 16,384 → 32,768 → None).
-pub(super) fn escalate_output_ceiling_tokens(current: u32) -> Option<u32> {
+pub(in crate::runtime) fn escalate_output_ceiling_tokens(current: u32) -> Option<u32> {
     const MIN_ESCALATED_OUTPUT_TOKENS: u32 = 16_384;
     const MAX_ESCALATED_OUTPUT_TOKENS: u32 = 32_768;
     if current >= MAX_ESCALATED_OUTPUT_TOKENS {
@@ -490,7 +485,7 @@ pub(super) fn compute_llm_prefix_hashes(
 
 /// Detect a stream that was cut off while the model was emitting tool-call arguments JSON
 /// (typically because reasoning consumed the whole `max_output_tokens` budget first).
-pub(super) fn is_truncated_tool_call_error(msg: &str) -> bool {
+pub(in crate::runtime) fn is_truncated_tool_call_error(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     lower.contains("truncated tool call arguments json")
         || (lower.contains("truncated") && lower.contains("tool call"))
@@ -556,16 +551,26 @@ mod tests {
             description: "d".into(),
             parameters: serde_json::json!({"type":"object"}),
         };
-        let is_12_lower_hex = |s: &str| s.len() == 12 && s.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase());
+        let is_12_lower_hex = |s: &str| {
+            s.len() == 12
+                && s.chars()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        };
         let (s1, t1) = compute_llm_prefix_hashes(&[sys.clone(), user.clone()], &[tool.clone()]);
         let (s2, t2) = compute_llm_prefix_hashes(&[sys.clone(), user.clone()], &[tool.clone()]);
         assert_eq!((s1.clone(), t1.clone()), (s2, t2), "must be deterministic");
-        assert!(is_12_lower_hex(&s1) && is_12_lower_hex(&t1), "s={s1} t={t1}");
+        assert!(
+            is_12_lower_hex(&s1) && is_12_lower_hex(&t1),
+            "s={s1} t={t1}"
+        );
         // Non-system first message -> empty system fingerprint input, still 12 hex.
         let (s_none, _) = compute_llm_prefix_hashes(&[user.clone()], &[tool.clone()]);
         assert!(is_12_lower_hex(&s_none) && s_none != s1);
         // System change -> only system hash changes; tools change -> only tools hash changes.
-        let (s3, t3) = compute_llm_prefix_hashes(&[LlmMessage::system("other"), user.clone()], &[tool.clone()]);
+        let (s3, t3) = compute_llm_prefix_hashes(
+            &[LlmMessage::system("other"), user.clone()],
+            &[tool.clone()],
+        );
         assert_ne!(s3, s1);
         assert_eq!(t3, t1);
         let mut tool2 = tool.clone();
@@ -594,4 +599,3 @@ mod tests {
         assert!(!is_truncated_tool_call_error(""));
     }
 }
-

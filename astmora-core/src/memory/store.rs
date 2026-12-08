@@ -17,12 +17,13 @@ use crate::domain::{
     tokenize_for_fts, validate_id, AgentConfig, DataPaths, DomainError,
 };
 
-use super::embed::{cosine_similarity, decode_vec_f32_le, encode_vec_f32_le};
+use super::embed::encode_vec_f32_le;
 use super::vault::{
     extract_hot_markdown, infer_scope_from_rel_path, list_existing_vault_files,
     materialize_memory_vault, memory_vault_dir, normalize_memory_tags, parse_scope_markdown,
     render_scope_markdown, resolve_vault_markdown_path, MemoryVaultFile, MemoryVaultSyncReport,
 };
+use super::vec_index::{cosine_similarity_f32_le_bytes, sqlite_data_version, VectorSlab};
 
 const MEMORY_SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS memory_records (
@@ -124,7 +125,9 @@ fn ensure_memory_columns(conn: &Connection) -> Result<(), DomainError> {
             "ALTER TABLE memory_records ADD COLUMN last_accessed_at TEXT",
             [],
         )
-        .map_err(|e| DomainError::Storage(format!("migrate memory_records.last_accessed_at: {e}")))?;
+        .map_err(|e| {
+            DomainError::Storage(format!("migrate memory_records.last_accessed_at: {e}"))
+        })?;
     }
     if !cols.contains("origin") {
         conn.execute(
@@ -387,10 +390,27 @@ pub struct MemoryStats {
     pub hot_items_by_scope: BTreeMap<String, usize>,
 }
 
+#[derive(Clone, Debug)]
+struct CoreVecMeta {
+    scope: String,
+    tier: String,
+}
+
+struct CachedCoreSlab {
+    data_version: i64,
+    slab: VectorSlab<CoreVecMeta>,
+}
+
+#[derive(Default)]
+struct CoreVecCache {
+    slabs: HashMap<(String, usize), CachedCoreSlab>,
+}
+
 /// Hybrid memory layer:
 /// - Hot runtime memories live in human-readable Markdown files (`domains/<slug>/memory.md`,
 ///   `agents/<id>/memory.md`) written atomically.
 /// - Cold archive & full recall index live in SQLite (`memory_records` + CJK FTS5).
+/// - In-memory contiguous SQ8/F32 vector slab cache eliminates recency truncation & SQLite BLOB scans.
 #[derive(Clone)]
 pub struct MemoryStore {
     paths: DataPaths,
@@ -398,6 +418,7 @@ pub struct MemoryStore {
     hot_file_lock: Arc<Mutex<()>>,
     vault_dirty: Arc<AtomicBool>,
     last_vault_sync_ms: Arc<AtomicU64>,
+    vec_cache: Arc<Mutex<CoreVecCache>>,
 }
 
 impl MemoryStore {
@@ -423,7 +444,10 @@ impl MemoryStore {
         &self.paths
     }
 
-    pub fn from_shared(paths: DataPaths, conn: Arc<Mutex<Connection>>) -> Result<Self, DomainError> {
+    pub fn from_shared(
+        paths: DataPaths,
+        conn: Arc<Mutex<Connection>>,
+    ) -> Result<Self, DomainError> {
         {
             let guard = conn.lock().expect("memory sqlite mutex poisoned");
             guard
@@ -437,6 +461,7 @@ impl MemoryStore {
             hot_file_lock: Arc::new(Mutex::new(())),
             vault_dirty: Arc::new(AtomicBool::new(true)),
             last_vault_sync_ms: Arc::new(AtomicU64::new(0)),
+            vec_cache: Arc::new(Mutex::new(CoreVecCache::default())),
         })
     }
 
@@ -456,7 +481,200 @@ impl MemoryStore {
             hot_file_lock: Arc::new(Mutex::new(())),
             vault_dirty: Arc::new(AtomicBool::new(true)),
             last_vault_sync_ms: Arc::new(AtomicU64::new(0)),
+            vec_cache: Arc::new(Mutex::new(CoreVecCache::default())),
         })
+    }
+
+    fn vec_cache_remove(&self, record_id: &str) {
+        if let Ok(mut cache) = self.vec_cache.lock() {
+            for entry in cache.slabs.values_mut() {
+                entry.slab.remove(record_id);
+            }
+        }
+    }
+
+    fn vec_cache_update_tier(&self, record_id: &str, new_tier: &str) {
+        if let Ok(mut cache) = self.vec_cache.lock() {
+            for entry in cache.slabs.values_mut() {
+                entry.slab.update_meta(record_id, |m| {
+                    m.tier = new_tier.to_owned();
+                });
+            }
+        }
+    }
+
+    fn vec_cache_invalidate_all(&self) {
+        if let Ok(mut cache) = self.vec_cache.lock() {
+            cache.slabs.clear();
+        }
+    }
+
+    fn search_vec_slab_locked(
+        &self,
+        conn: &Connection,
+        model_key: &str,
+        qvec: &[f32],
+        allowed_scopes: Option<&[String]>,
+        tier_filter: Option<&str>,
+        vec_threshold: f32,
+        limit: usize,
+    ) -> Result<Vec<(f32, MemoryRecord)>, DomainError> {
+        if model_key.trim().is_empty() || qvec.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let dim = qvec.len();
+        let data_ver = sqlite_data_version(conn);
+        let cache_key = (model_key.to_owned(), dim);
+
+        let needs_load = {
+            let cache = self.vec_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache
+                .slabs
+                .get(&cache_key)
+                .is_none_or(|c| c.data_version != data_ver)
+        };
+
+        if needs_load {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT r.id, r.scope, r.tier, v.vec_blob
+                     FROM memory_records r
+                     JOIN memory_vectors v ON v.record_id = r.id
+                     WHERE r.status = 'active'
+                       AND v.model_key = ?1
+                       AND v.dim = ?2",
+                )
+                .map_err(|e| DomainError::Storage(format!("prepare vec slab load: {e}")))?;
+            let rows = stmt
+                .query_map(params![model_key, dim as i64], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Vec<u8>>(3)?,
+                    ))
+                })
+                .map_err(|e| DomainError::Storage(format!("exec vec slab load: {e}")))?;
+            let mut slab = VectorSlab::new(dim);
+            for item in rows {
+                let (id, scope, tier, blob) = item.map_err(|e| DomainError::Storage(e.to_string()))?;
+                slab.upsert_le_bytes(id, CoreVecMeta { scope, tier }, &blob);
+            }
+            let mut cache = self.vec_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.slabs.insert(
+                cache_key.clone(),
+                CachedCoreSlab {
+                    data_version: data_ver,
+                    slab,
+                },
+            );
+        }
+
+        // Run zero-truncation metadata-filtered vector search in contiguous RAM.
+        let (coarse_hits, is_sq8) = {
+            let cache = self.vec_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = cache.slabs.get(&cache_key) else {
+                return Ok(Vec::new());
+            };
+            let is_sq8 = entry.slab.is_sq8();
+            let oversample = if is_sq8 {
+                (limit * 6).clamp(32, 96)
+            } else {
+                limit
+            };
+            let coarse_min = if is_sq8 {
+                (vec_threshold - 0.04).max(0.0)
+            } else {
+                vec_threshold
+            };
+            let hits = entry.slab.search_filtered(qvec, oversample, coarse_min, |meta| {
+                if let Some(t) = tier_filter {
+                    if meta.tier != t {
+                        return false;
+                    }
+                }
+                if let Some(scopes) = allowed_scopes {
+                    if !scopes.iter().any(|s| s == &meta.scope) {
+                        return false;
+                    }
+                }
+                true
+            });
+            (hits, is_sq8)
+        };
+
+        if coarse_hits.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Hydrate ONLY the top coarse candidate records (<= 96 rows) in a single batched SQLite query,
+        // and compute exact f32 cosine via zero-alloc LE byte scan when SQ8 coarse mode was used.
+        let mut bound: Vec<rusqlite::types::Value> = Vec::with_capacity(coarse_hits.len() + 1);
+        let mut placeholders = Vec::with_capacity(coarse_hits.len());
+        let mut approx_by_id: HashMap<String, f32> = HashMap::with_capacity(coarse_hits.len());
+        for (id, sim) in coarse_hits {
+            bound.push(id.clone().into());
+            placeholders.push(format!("?{}", bound.len()));
+            approx_by_id.insert(id, sim);
+        }
+
+        let sql = if is_sq8 {
+            format!(
+                "SELECT {MEMORY_SELECT_COLS_R}, v.vec_blob
+                 FROM memory_records r
+                 JOIN memory_vectors v ON v.record_id = r.id
+                 WHERE r.status = 'active' AND r.id IN ({})",
+                placeholders.join(", ")
+            )
+        } else {
+            format!(
+                "SELECT {MEMORY_SELECT_COLS_R}
+                 FROM memory_records r
+                 WHERE r.status = 'active' AND r.id IN ({})",
+                placeholders.join(", ")
+            )
+        };
+
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| DomainError::Storage(format!("prepare vec hydrate: {e}")))?;
+        let mut scored: Vec<(f32, MemoryRecord)> = Vec::with_capacity(approx_by_id.len());
+        if is_sq8 {
+            let iter = stmt
+                .query_map(rusqlite::params_from_iter(bound), |row| {
+                    let rec = row_to_memory(row)?;
+                    let blob: Vec<u8> = row.get(15)?;
+                    Ok((rec, blob))
+                })
+                .map_err(|e| DomainError::Storage(format!("exec vec hydrate sq8: {e}")))?;
+            for item in iter {
+                let (rec, blob) = item.map_err(|e| DomainError::Storage(e.to_string()))?;
+                let cos = cosine_similarity_f32_le_bytes(qvec, &blob);
+                if cos >= vec_threshold {
+                    scored.push((cos, rec));
+                }
+            }
+        } else {
+            let iter = stmt
+                .query_map(rusqlite::params_from_iter(bound), row_to_memory)
+                .map_err(|e| DomainError::Storage(format!("exec vec hydrate f32: {e}")))?;
+            for item in iter {
+                let rec = item.map_err(|e| DomainError::Storage(e.to_string()))?;
+                if let Some(&cos) = approx_by_id.get(&rec.id) {
+                    if cos >= vec_threshold {
+                        scored.push((cos, rec));
+                    }
+                }
+            }
+        }
+
+        scored.sort_by(|(ca, ra), (cb, rb)| {
+            cb.total_cmp(ca)
+                .then_with(|| rb.pinned.cmp(&ra.pinned))
+                .then_with(|| rb.updated_at.cmp(&ra.updated_at))
+        });
+        scored.truncate(limit);
+        Ok(scored)
     }
 
     pub fn read_hot(&self, scope: &MemoryScope) -> Result<String, DomainError> {
@@ -507,7 +725,12 @@ impl MemoryStore {
             }
         }
 
-        if let Some(ws) = agent.workspace.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(ws) = agent
+            .workspace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let norm = ws.replace('\\', "/");
             if let Some(slug) = norm.rsplit('/').find(|seg| !seg.is_empty()) {
                 if let Ok(ws_scope) = MemoryScope::parse(&format!("domain:{slug}")) {
@@ -534,9 +757,7 @@ impl MemoryStore {
             return Ok(None);
         }
         let conn = self.conn.lock().expect("memory sqlite mutex poisoned");
-        let sql = format!(
-            "SELECT {MEMORY_SELECT_COLS} FROM memory_records WHERE id = ?1 LIMIT 1"
-        );
+        let sql = format!("SELECT {MEMORY_SELECT_COLS} FROM memory_records WHERE id = ?1 LIMIT 1");
         conn.query_row(&sql, params![clean_id], row_to_memory)
             .optional()
             .map_err(|e| DomainError::Storage(format!("lookup memory record '{clean_id}': {e}")))
@@ -552,8 +773,13 @@ impl MemoryStore {
         content: &str,
         tier: MemoryTier,
     ) -> Result<MemoryRecord, DomainError> {
-        let (rec, _, _) =
-            self.write_memory_with_options(scope, kind, content, tier, MemoryWriteOptions::default())?;
+        let (rec, _, _) = self.write_memory_with_options(
+            scope,
+            kind,
+            content,
+            tier,
+            MemoryWriteOptions::default(),
+        )?;
         Ok(rec)
     }
 
@@ -569,7 +795,9 @@ impl MemoryStore {
     ) -> Result<(MemoryRecord, String, Option<String>), DomainError> {
         let clean = content.trim();
         if clean.is_empty() {
-            return Err(DomainError::InvalidId("memory content cannot be empty".into()));
+            return Err(DomainError::InvalidId(
+                "memory content cannot be empty".into(),
+            ));
         }
 
         let scope_key = scope.as_key();
@@ -636,13 +864,20 @@ impl MemoryStore {
                 params![old.id, record.id, now_iso],
             )
             .map_err(|e| DomainError::Storage(format!("mark superseded memory obsolete: {e}")))?;
-            tx.execute("DELETE FROM memory_records_fts WHERE id = ?1", params![old.id])
-                .map_err(|e| DomainError::Storage(format!("delete superseded fts: {e}")))?;
-            tx.execute("DELETE FROM memory_vectors WHERE record_id = ?1", params![old.id])
-                .map_err(|e| DomainError::Storage(format!("delete superseded vector: {e}")))?;
+            tx.execute(
+                "DELETE FROM memory_records_fts WHERE id = ?1",
+                params![old.id],
+            )
+            .map_err(|e| DomainError::Storage(format!("delete superseded fts: {e}")))?;
+            tx.execute(
+                "DELETE FROM memory_vectors WHERE record_id = ?1",
+                params![old.id],
+            )
+            .map_err(|e| DomainError::Storage(format!("delete superseded vector: {e}")))?;
             Self::insert_record_on_conn(&tx, &record)?;
             tx.commit()
                 .map_err(|e| DomainError::Storage(format!("commit supersede tx: {e}")))?;
+            self.vec_cache_remove(&old.id);
             (record, "SUPERSEDE".to_owned(), Some(old.id))
         } else {
             if let Some((existing_rec, mutated_visible)) =
@@ -732,12 +967,19 @@ impl MemoryStore {
                 params![rec.id, now_iso],
             )
             .map_err(|e| DomainError::Storage(format!("forget memory record: {e}")))?;
-            tx.execute("DELETE FROM memory_records_fts WHERE id = ?1", params![rec.id])
-                .map_err(|e| DomainError::Storage(format!("delete forgotten memory fts: {e}")))?;
-            tx.execute("DELETE FROM memory_vectors WHERE record_id = ?1", params![rec.id])
-                .map_err(|e| DomainError::Storage(format!("delete forgotten memory vector: {e}")))?;
+            tx.execute(
+                "DELETE FROM memory_records_fts WHERE id = ?1",
+                params![rec.id],
+            )
+            .map_err(|e| DomainError::Storage(format!("delete forgotten memory fts: {e}")))?;
+            tx.execute(
+                "DELETE FROM memory_vectors WHERE record_id = ?1",
+                params![rec.id],
+            )
+            .map_err(|e| DomainError::Storage(format!("delete forgotten memory vector: {e}")))?;
             tx.commit()
                 .map_err(|e| DomainError::Storage(format!("commit forget tx: {e}")))?;
+            self.vec_cache_remove(&rec.id);
         }
         if let Ok(parsed_scope) = MemoryScope::parse(&rec.scope) {
             self.sync_hot_file_from_db(&parsed_scope)?;
@@ -773,10 +1015,14 @@ impl MemoryStore {
             )
             .map_err(|e| DomainError::Storage(format!("purge scope fts: {e}")))?;
             let affected = tx
-                .execute("DELETE FROM memory_records WHERE scope = ?1", params![clean])
+                .execute(
+                    "DELETE FROM memory_records WHERE scope = ?1",
+                    params![clean],
+                )
                 .map_err(|e| DomainError::Storage(format!("purge scope records: {e}")))?;
             tx.commit()
                 .map_err(|e| DomainError::Storage(format!("commit purge scope tx: {e}")))?;
+            self.vec_cache_invalidate_all();
             affected
         };
         if deleted > 0 {
@@ -820,7 +1066,11 @@ impl MemoryStore {
         };
         let pin_upgraded = next_pinned && !rec.pinned;
         let promote_to_hot = tier == "hot" && rec.tier != "hot";
-        let next_tier = if promote_to_hot { "hot" } else { rec.tier.as_str() };
+        let next_tier = if promote_to_hot {
+            "hot"
+        } else {
+            rec.tier.as_str()
+        };
         conn.execute(
             "UPDATE memory_records SET tier = ?2, updated_at = ?3, pinned = ?4 WHERE id = ?1",
             params![rec.id, next_tier, now.to_rfc3339(), i64::from(next_pinned)],
@@ -863,6 +1113,7 @@ impl MemoryStore {
             self.reindex_hot_markdown(scope, markdown)?;
         }
         self.sync_hot_file_from_db(scope)?;
+        self.vec_cache_invalidate_all();
         self.mark_vault_dirty();
         scope.hot_file_path(&self.paths)
     }
@@ -994,17 +1245,17 @@ impl MemoryStore {
             return Ok(());
         }
         let conn = self.conn.lock().expect("memory sqlite mutex poisoned");
-        let is_active: Option<i64> = conn
+        let meta_row: Option<(String, String)> = conn
             .query_row(
-                "SELECT 1 FROM memory_records WHERE id = ?1 AND status = 'active' LIMIT 1",
+                "SELECT scope, tier FROM memory_records WHERE id = ?1 AND status = 'active' LIMIT 1",
                 params![record_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(|e| DomainError::Storage(format!("check vector target status: {e}")))?;
-        if is_active.is_none() {
+        let Some((rec_scope, rec_tier)) = meta_row else {
             return Ok(());
-        }
+        };
         let blob = encode_vec_f32_le(vec);
         let now_iso = Utc::now().to_rfc3339();
         conn.execute(
@@ -1018,6 +1269,23 @@ impl MemoryStore {
             params![record_id, model_key, vec.len() as i64, blob, now_iso],
         )
         .map_err(|e| DomainError::Storage(format!("upsert memory vector: {e}")))?;
+        // Incrementally keep any loaded slab for this (model_key, dim) in sync in O(1).
+        if let Ok(mut cache) = self.vec_cache.lock() {
+            for ((mk, d), entry) in cache.slabs.iter_mut() {
+                if mk == model_key && *d == vec.len() {
+                    entry.slab.upsert_f32(
+                        record_id.to_owned(),
+                        CoreVecMeta {
+                            scope: rec_scope.clone(),
+                            tier: rec_tier.clone(),
+                        },
+                        vec,
+                    );
+                } else {
+                    entry.slab.remove(record_id);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1174,44 +1442,25 @@ impl MemoryStore {
 
         if let Some((model_key, qvec)) = query_vec {
             if !model_key.trim().is_empty() && !qvec.is_empty() {
-                let sql = format!(
-                    "SELECT {MEMORY_SELECT_COLS_R}, v.vec_blob
-                     FROM memory_records r
-                     JOIN memory_vectors v ON v.record_id = r.id
-                     WHERE r.status = 'active'
-                       AND r.scope = ?1
-                       AND v.model_key = ?2
-                       AND v.dim = ?3
-                     ORDER BY r.pinned DESC, COALESCE(r.last_accessed_at, r.updated_at) DESC
-                     LIMIT 500"
-                );
-                let mut stmt = conn
-                    .prepare(&sql)
-                    .map_err(|e| DomainError::Storage(format!("prepare similar vec lookup: {e}")))?;
-                let iter = stmt
-                    .query_map(
-                        params![scope_key, model_key, qvec.len() as i64],
-                        |row| {
-                            let rec = row_to_memory(row)?;
-                            let blob: Vec<u8> = row.get(15)?;
-                            Ok((rec, blob))
-                        },
-                    )
-                    .map_err(|e| DomainError::Storage(format!("exec similar vec lookup: {e}")))?;
-                for item in iter {
-                    let (rec, blob) = item.map_err(|e| DomainError::Storage(e.to_string()))?;
-                    let vec = decode_vec_f32_le(&blob);
-                    let cos = cosine_similarity(qvec, &vec);
-                    if cos >= 0.78 {
-                        candidates
-                            .entry(rec.id.clone())
-                            .and_modify(|(_, prev_cos)| {
-                                if cos > *prev_cos {
-                                    *prev_cos = cos;
-                                }
-                            })
-                            .or_insert((rec, cos));
-                    }
+                let single_scope = [scope_key.clone()];
+                let vec_hits = self.search_vec_slab_locked(
+                    &conn,
+                    model_key,
+                    qvec,
+                    Some(&single_scope),
+                    None,
+                    0.78,
+                    12,
+                )?;
+                for (cos, rec) in vec_hits {
+                    candidates
+                        .entry(rec.id.clone())
+                        .and_modify(|(_, prev_cos)| {
+                            if cos > *prev_cos {
+                                *prev_cos = cos;
+                            }
+                        })
+                        .or_insert((rec, cos));
                 }
             }
         }
@@ -1277,10 +1526,7 @@ impl MemoryStore {
         Self::touch_recall_hits_on_conn(&mut conn, ids)
     }
 
-    fn touch_recall_hits_on_conn(
-        conn: &mut Connection,
-        ids: &[String],
-    ) -> Result<(), DomainError> {
+    fn touch_recall_hits_on_conn(conn: &mut Connection, ids: &[String]) -> Result<(), DomainError> {
         if ids.is_empty() {
             return Ok(());
         }
@@ -1495,7 +1741,13 @@ impl MemoryStore {
 
         let or_hits = if let Some(q_or) = or_fts {
             if strict_hits.len() < limit || strict_fts != Some(q_or) {
-                Self::fetch_fts_candidates(&conn, q_or, allowed_scopes, tier_filter, candidate_limit)?
+                Self::fetch_fts_candidates(
+                    &conn,
+                    q_or,
+                    allowed_scopes,
+                    tier_filter,
+                    candidate_limit,
+                )?
             } else {
                 Vec::new()
             }
@@ -1504,7 +1756,7 @@ impl MemoryStore {
         };
 
         let vec_hits = if let Some((model_key, qvec)) = query_vec {
-            Self::fetch_vec_candidates(
+            self.search_vec_slab_locked(
                 &conn,
                 model_key,
                 qvec,
@@ -1666,74 +1918,6 @@ impl MemoryStore {
         Ok(rows)
     }
 
-    fn fetch_vec_candidates(
-        conn: &Connection,
-        model_key: &str,
-        qvec: &[f32],
-        allowed_scopes: Option<&[String]>,
-        tier_filter: Option<&str>,
-        vec_threshold: f32,
-        limit: usize,
-    ) -> Result<Vec<(f32, MemoryRecord)>, DomainError> {
-        if model_key.trim().is_empty() || qvec.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut sql = format!(
-            "SELECT {MEMORY_SELECT_COLS_R}, v.vec_blob
-             FROM memory_records r
-             JOIN memory_vectors v ON v.record_id = r.id
-             WHERE r.status = 'active'
-               AND v.model_key = ?1
-               AND v.dim = ?2"
-        );
-        let mut bound: Vec<rusqlite::types::Value> =
-            vec![model_key.to_owned().into(), (qvec.len() as i64).into()];
-        if let Some(tier) = tier_filter {
-            bound.push(tier.to_owned().into());
-            sql.push_str(&format!(" AND r.tier = ?{}", bound.len()));
-        }
-        if let Some(scopes) = allowed_scopes {
-            let placeholders: Vec<String> = scopes
-                .iter()
-                .map(|s| {
-                    bound.push(s.clone().into());
-                    format!("?{}", bound.len())
-                })
-                .collect();
-            sql.push_str(&format!(" AND r.scope IN ({})", placeholders.join(", ")));
-        }
-        sql.push_str(
-            " ORDER BY r.pinned DESC, COALESCE(r.last_accessed_at, r.updated_at) DESC LIMIT 2000",
-        );
-
-        let mut stmt = conn
-            .prepare(&sql)
-            .map_err(|e| DomainError::Storage(format!("prepare vec candidates: {e}")))?;
-        let iter = stmt
-            .query_map(rusqlite::params_from_iter(bound), |row| {
-                let rec = row_to_memory(row)?;
-                let blob: Vec<u8> = row.get(15)?;
-                Ok((rec, blob))
-            })
-            .map_err(|e| DomainError::Storage(format!("exec vec candidates: {e}")))?;
-        let mut scored = Vec::new();
-        for item in iter {
-            let (rec, blob) = item.map_err(|e| DomainError::Storage(e.to_string()))?;
-            let vec = decode_vec_f32_le(&blob);
-            let cos = cosine_similarity(qvec, &vec);
-            if cos >= vec_threshold {
-                scored.push((cos, rec));
-            }
-        }
-        scored.sort_by(|(ca, ra), (cb, rb)| {
-            cb.total_cmp(ca)
-                .then_with(|| rb.pinned.cmp(&ra.pinned))
-                .then_with(|| rb.updated_at.cmp(&ra.updated_at))
-        });
-        scored.truncate(limit);
-        Ok(scored)
-    }
-
     pub fn list_recent(
         &self,
         allowed_scopes: Option<&[String]>,
@@ -1820,17 +2004,26 @@ impl MemoryStore {
                          VALUES (?1, ?2, ?3, ?4, ?5)",
                         params![rec.id, rec.scope, rec.kind, rec.tier, tokens],
                     )
-                    .map_err(|e| DomainError::Storage(format!("re-index memory_records_fts: {e}")))?;
+                    .map_err(|e| {
+                        DomainError::Storage(format!("re-index memory_records_fts: {e}"))
+                    })?;
                 }
             } else {
                 tx.execute(
                     "DELETE FROM memory_vectors WHERE record_id = ?1",
                     params![rec.id],
                 )
-                .map_err(|e| DomainError::Storage(format!("delete inactive memory_vectors: {e}")))?;
+                .map_err(|e| {
+                    DomainError::Storage(format!("delete inactive memory_vectors: {e}"))
+                })?;
             }
             tx.commit()
                 .map_err(|e| DomainError::Storage(format!("commit set_record_status tx: {e}")))?;
+            if normalized != "active" {
+                self.vec_cache_remove(&rec.id);
+            } else {
+                self.vec_cache_invalidate_all();
+            }
         }
         if let Ok(parsed_scope) = MemoryScope::parse(&rec.scope) {
             self.sync_hot_file_from_db(&parsed_scope)?;
@@ -1882,7 +2075,8 @@ impl MemoryStore {
         }
 
         let mut remaining_items = candidates.len();
-        let mut remaining_chars: usize = 80 + candidates.iter().map(hot_line_char_len).sum::<usize>();
+        let mut remaining_chars: usize =
+            80 + candidates.iter().map(hot_line_char_len).sum::<usize>();
         let now = Utc::now();
         let stale_cutoff = now - ChronoDuration::days(budget.stale_demote_days.max(1));
 
@@ -1936,6 +2130,9 @@ impl MemoryStore {
         }
         tx.commit()
             .map_err(|e| DomainError::Storage(format!("commit hot demote tx: {e}")))?;
+        for rec in &to_demote {
+            self.vec_cache_update_tier(&rec.id, "archive");
+        }
         drop(conn);
         drop(_file_guard);
 
@@ -1999,6 +2196,9 @@ impl MemoryStore {
                 [],
             )
             .map_err(|e| DomainError::Storage(format!("prune orphan memory vectors: {e}")))?;
+        if orphan_vectors_removed > 0 {
+            self.vec_cache_invalidate_all();
+        }
         let wal_checkpointed = conn
             .execute_batch("PRAGMA wal_checkpoint(PASSIVE); PRAGMA optimize;")
             .is_ok();
@@ -2112,7 +2312,10 @@ impl MemoryStore {
                 .map_err(|e| DomainError::Storage(format!("query hot scope stats: {e}")))?;
             let iter = stmt
                 .query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?.max(0) as usize))
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?.max(0) as usize,
+                    ))
                 })
                 .map_err(|e| DomainError::Storage(format!("read hot scope stats: {e}")))?;
             let mut out = Vec::new();
@@ -2124,7 +2327,9 @@ impl MemoryStore {
         drop(conn);
 
         for (scope_raw, item_count) in hot_scopes {
-            stats.hot_items_by_scope.insert(scope_raw.clone(), item_count);
+            stats
+                .hot_items_by_scope
+                .insert(scope_raw.clone(), item_count);
             let bytes = MemoryScope::parse(&scope_raw)
                 .ok()
                 .and_then(|s| s.hot_file_path(&self.paths).ok())
@@ -2242,8 +2447,11 @@ impl MemoryStore {
             )
             .map_err(|e| DomainError::Storage(format!("update_record_tags: {e}")))?;
             if rec.status == "active" {
-                tx.execute("DELETE FROM memory_records_fts WHERE id = ?1", params![rec.id])
-                    .map_err(|e| DomainError::Storage(e.to_string()))?;
+                tx.execute(
+                    "DELETE FROM memory_records_fts WHERE id = ?1",
+                    params![rec.id],
+                )
+                .map_err(|e| DomainError::Storage(e.to_string()))?;
                 if !tokens.is_empty() {
                     tx.execute(
                         "INSERT INTO memory_records_fts (id, scope, kind, tier, content_tokens)
@@ -2329,10 +2537,8 @@ impl MemoryStore {
         let scope_key = scope.as_key();
 
         let existing = self.list_records(Some(scope_key.as_str()), false, 2000)?;
-        let mut existing_by_id: HashMap<String, MemoryRecord> = existing
-            .into_iter()
-            .map(|r| (r.id.clone(), r))
-            .collect();
+        let mut existing_by_id: HashMap<String, MemoryRecord> =
+            existing.into_iter().map(|r| (r.id.clone(), r)).collect();
 
         let now = Utc::now();
         let now_iso = now.to_rfc3339();
@@ -2355,10 +2561,8 @@ impl MemoryStore {
                 let tags_json = serde_json::to_string(&tags).unwrap_or_else(|_| "[]".to_owned());
                 let tokens = fts_tokens_for_record(&item.content, &tags);
 
-                if let Some(existing_rec) = item
-                    .id
-                    .as_deref()
-                    .and_then(|id| existing_by_id.remove(id))
+                if let Some(existing_rec) =
+                    item.id.as_deref().and_then(|id| existing_by_id.remove(id))
                 {
                     seen_ids.insert(existing_rec.id.clone());
                     let content_or_tags_changed =
@@ -2433,10 +2637,16 @@ impl MemoryStore {
                     // Use INSERT OR REPLACE in case an archived/historical ID is restored by user.
                     tx.execute("DELETE FROM memory_records WHERE id = ?1", params![rec.id])
                         .map_err(|e| DomainError::Storage(e.to_string()))?;
-                    tx.execute("DELETE FROM memory_records_fts WHERE id = ?1", params![rec.id])
-                        .map_err(|e| DomainError::Storage(e.to_string()))?;
-                    tx.execute("DELETE FROM memory_vectors WHERE record_id = ?1", params![rec.id])
-                        .map_err(|e| DomainError::Storage(e.to_string()))?;
+                    tx.execute(
+                        "DELETE FROM memory_records_fts WHERE id = ?1",
+                        params![rec.id],
+                    )
+                    .map_err(|e| DomainError::Storage(e.to_string()))?;
+                    tx.execute(
+                        "DELETE FROM memory_vectors WHERE record_id = ?1",
+                        params![rec.id],
+                    )
+                    .map_err(|e| DomainError::Storage(e.to_string()))?;
                     Self::insert_record_on_conn(&tx, &rec)?;
                     report.changed_ids.push(new_id);
                     report.added += 1;
@@ -2466,6 +2676,9 @@ impl MemoryStore {
 
             tx.commit()
                 .map_err(|e| DomainError::Storage(format!("commit sync_scope_markdown tx: {e}")))?;
+            if report.added > 0 || report.updated > 0 || report.removed > 0 {
+                self.vec_cache_invalidate_all();
+            }
         }
 
         // Sync hot-memory legacy snapshot & canonicalize vault Markdown only when SQLite actually changed.
@@ -2544,7 +2757,11 @@ fn fts_tokens_for_record(content: &str, tags: &[String]) -> String {
 }
 
 fn hot_line_char_len(rec: &MemoryRecord) -> usize {
-    let tags_chars: usize = rec.tags.iter().map(|t| t.chars().count().saturating_add(2)).sum();
+    let tags_chars: usize = rec
+        .tags
+        .iter()
+        .map(|t| t.chars().count().saturating_add(2))
+        .sum();
     9 + rec.kind.chars().count() + rec.content.chars().count() + tags_chars + 1
 }
 
@@ -2705,18 +2922,38 @@ mod tests {
 
         // 2. Duplicate Hot & Archive writes return existing record without SQLite row duplication.
         let r1 = store
-            .write_memory(&scope, MemoryKind::Fact, "unique hot rule alpha", MemoryTier::Hot)
+            .write_memory(
+                &scope,
+                MemoryKind::Fact,
+                "unique hot rule alpha",
+                MemoryTier::Hot,
+            )
             .unwrap();
         let r2 = store
-            .write_memory(&scope, MemoryKind::Fact, "unique hot rule alpha", MemoryTier::Hot)
+            .write_memory(
+                &scope,
+                MemoryKind::Fact,
+                "unique hot rule alpha",
+                MemoryTier::Hot,
+            )
             .unwrap();
         assert_eq!(r1.id, r2.id);
 
         let a1 = store
-            .write_memory(&scope, MemoryKind::Rule, "unique archive rule beta", MemoryTier::Archive)
+            .write_memory(
+                &scope,
+                MemoryKind::Rule,
+                "unique archive rule beta",
+                MemoryTier::Archive,
+            )
             .unwrap();
         let a2 = store
-            .write_memory(&scope, MemoryKind::Rule, "UNIQUE ARCHIVE RULE BETA", MemoryTier::Archive)
+            .write_memory(
+                &scope,
+                MemoryKind::Rule,
+                "UNIQUE ARCHIVE RULE BETA",
+                MemoryTier::Archive,
+            )
             .unwrap();
         assert_eq!(a1.id, a2.id);
 
@@ -2733,7 +2970,10 @@ mod tests {
         store.replace_hot_markdown(&scope, custom_md).unwrap();
         assert!(!store.recall("gamma", None, 10).unwrap().is_empty());
         assert!(!store.recall("delta", None, 10).unwrap().is_empty());
-        assert!(store.recall("ignore_code_omega", None, 10).unwrap().is_empty());
+        assert!(store
+            .recall("ignore_code_omega", None, 10)
+            .unwrap()
+            .is_empty());
 
         // 4. Lifecycle status transitions sync BOTH hot markdown & FTS5 visibility.
         let hot_rule = store
@@ -2805,7 +3045,10 @@ mod tests {
         assert!(v2.pinned);
 
         let md_after_sup = store.read_hot(&scope).unwrap();
-        assert!(!md_after_sup.contains("3000"), "old fact leaked in hot md: {md_after_sup}");
+        assert!(
+            !md_after_sup.contains("3000"),
+            "old fact leaked in hot md: {md_after_sup}"
+        );
         assert!(md_after_sup.contains("8443"));
 
         // Default recall returns only active v2; `include_historical` exposes superseded v1 too!
@@ -2872,7 +3115,11 @@ mod tests {
             .unwrap();
 
         let arch_hints = store
-            .recall_archived_hints("archive_rank_token", Some(&["domain:payments".to_owned()]), 5)
+            .recall_archived_hints(
+                "archive_rank_token",
+                Some(&["domain:payments".to_owned()]),
+                5,
+            )
             .unwrap();
         assert_eq!(arch_hints.len(), 2);
         assert_eq!(arch_hints[0].id, pinned_arch.id);
@@ -2905,10 +3152,17 @@ mod tests {
             .unwrap();
 
         let hot_liked = store
-            .write_memory(&scope, MemoryKind::Fact, "demote_test_marker 高频热点配置端口 9001", MemoryTier::Hot)
+            .write_memory(
+                &scope,
+                MemoryKind::Fact,
+                "demote_test_marker 高频热点配置端口 9001",
+                MemoryTier::Hot,
+            )
             .unwrap();
         // Bump hit_count for `hot_liked` so older zero-hit items get evicted first.
-        store.touch_recall_hits(&[hot_liked.id.clone(), hot_liked.id.clone()]).unwrap();
+        store
+            .touch_recall_hits(&[hot_liked.id.clone(), hot_liked.id.clone()])
+            .unwrap();
 
         let mut cold_candidates = Vec::new();
         for i in 0..4 {
@@ -2934,8 +3188,14 @@ mod tests {
         assert_eq!(demoted, 3, "6 active hot -> 3 after budget=3");
 
         let md = store.read_hot(&scope).unwrap();
-        assert!(md.contains(&pinned_item.content), "pinned record must never leave hot md");
-        assert!(md.contains(&hot_liked.content), "high-hit record should remain hot");
+        assert!(
+            md.contains(&pinned_item.content),
+            "pinned record must never leave hot md"
+        );
+        assert!(
+            md.contains(&hot_liked.content),
+            "high-hit record should remain hot"
+        );
         assert!(
             !md.contains("candidate_0"),
             "lowest-hit oldest unpinned candidate should move out of hot md: {md}"
@@ -2979,7 +3239,10 @@ mod tests {
                 3,
             )
             .unwrap();
-        assert!(!hints.is_empty(), "expected similarity hint on overlapping port fact");
+        assert!(
+            !hints.is_empty(),
+            "expected similarity hint on overlapping port fact"
+        );
         assert_eq!(hints[0].id, old_port.id);
         assert!(hints[0].similarity >= 0.35);
 
@@ -3075,7 +3338,10 @@ mod tests {
         assert!(store.forget_memory(&sem_target.id, None).unwrap().is_some());
         let maint = store.run_maintenance(&MemoryHotBudget::default()).unwrap();
         assert!(maint.wal_checkpointed);
-        assert_eq!(maint.orphan_vectors_removed, 0, "forget_memory already purged vector row");
+        assert_eq!(
+            maint.orphan_vectors_removed, 0,
+            "forget_memory already purged vector row"
+        );
     }
 
     #[test]
@@ -3085,7 +3351,12 @@ mod tests {
         let scope = MemoryScope::Domain("astmora".into());
 
         let old = store
-            .write_memory(&scope, MemoryKind::Fact, "gateway listens on 8080", MemoryTier::Hot)
+            .write_memory(
+                &scope,
+                MemoryKind::Fact,
+                "gateway listens on 8080",
+                MemoryTier::Hot,
+            )
             .unwrap();
         let (new_rec, action, sup) = store
             .write_memory_with_options(
@@ -3105,13 +3376,24 @@ mod tests {
         assert_eq!(action, "SUPERSEDE");
         assert_eq!(sup.as_deref(), Some(old.id.as_str()));
         assert_eq!(new_rec.tags, vec!["发布", "网络"]);
-        assert!(!dir.path().join("memory-journal.jsonl").exists(), "jsonl must not be created");
+        assert!(
+            !dir.path().join("memory-journal.jsonl").exists(),
+            "jsonl must not be created"
+        );
 
         let files = store.list_vault_files().unwrap();
         assert!(files.iter().any(|f| f.path == "_ai/memory/INDEX.md"));
-        assert!(files.iter().any(|f| f.path == "_ai/memory/projects/astmora.md"));
-        assert!(store.read_vault_markdown("_ai/memory/INDEX.md").unwrap().contains("Memory Vault"));
-        assert!(store.read_vault_markdown("memory/INDEX.md").is_err(), "legacy non-_ai path must be rejected");
+        assert!(files
+            .iter()
+            .any(|f| f.path == "_ai/memory/projects/astmora.md"));
+        assert!(store
+            .read_vault_markdown("_ai/memory/INDEX.md")
+            .unwrap()
+            .contains("Memory Vault"));
+        assert!(
+            store.read_vault_markdown("memory/INDEX.md").is_err(),
+            "legacy non-_ai path must be rejected"
+        );
 
         let scope_md = store
             .read_vault_markdown("_ai/memory/projects/astmora.md")
@@ -3132,10 +3414,16 @@ mod tests {
         assert_eq!(sync_rep.changed_ids.len(), 2);
 
         let scope_key = scope.as_key();
-        let active = store.list_records(Some(scope_key.as_str()), false, 20).unwrap();
+        let active = store
+            .list_records(Some(scope_key.as_str()), false, 20)
+            .unwrap();
         assert_eq!(active.len(), 2);
-        assert!(active.iter().any(|r| r.content == "gateway runs on 8000 with TLS" && r.pinned));
-        assert!(active.iter().any(|r| r.content == "发布前必须做健康检查" && r.kind == "rule" && r.tags.contains(&"ops".to_owned())));
+        assert!(active
+            .iter()
+            .any(|r| r.content == "gateway runs on 8000 with TLS" && r.pinned));
+        assert!(active.iter().any(|r| r.content == "发布前必须做健康检查"
+            && r.kind == "rule"
+            && r.tags.contains(&"ops".to_owned())));
 
         let tag_counts = store.list_tag_counts().unwrap();
         assert!(tag_counts.iter().any(|(t, c)| t == "发布" && *c == 2));
@@ -3149,11 +3437,18 @@ mod tests {
         let scope = MemoryScope::Domain("watcher-noop".into());
 
         store
-            .write_memory(&scope, MemoryKind::Fact, "stable watcher entry alpha", MemoryTier::Hot)
+            .write_memory(
+                &scope,
+                MemoryKind::Fact,
+                "stable watcher entry alpha",
+                MemoryTier::Hot,
+            )
             .unwrap();
         store.materialize_vault().unwrap();
 
-        let abs_path = paths.vault_dir().join("_ai/memory/projects/watcher-noop.md");
+        let abs_path = paths
+            .vault_dir()
+            .join("_ai/memory/projects/watcher-noop.md");
         let raw = std::fs::read_to_string(&abs_path).unwrap();
         let mut sentinel = String::new();
         for line in raw.lines() {
@@ -3243,16 +3538,27 @@ mod tests {
             max_hot_chars_per_scope: 10_000,
             stale_demote_days: 30,
         };
-        store.demote_scope_hot_overflow(&scope, &budget, None).unwrap();
+        store
+            .demote_scope_hot_overflow(&scope, &budget, None)
+            .unwrap();
 
         let stats = store.stats().unwrap();
-        assert_eq!(stats.active_hot, 40, "hot items must remain filled to 40 despite archive bloat");
+        assert_eq!(
+            stats.active_hot, 40,
+            "hot items must remain filled to 40 despite archive bloat"
+        );
         let md = store.read_hot(&scope).unwrap();
         for i in 0..10 {
-            assert!(md.contains(&format!("pinned_rule_{i}:")), "missing pinned_{i}");
+            assert!(
+                md.contains(&format!("pinned_rule_{i}:")),
+                "missing pinned_{i}"
+            );
         }
         for i in 0..25 {
-            assert!(md.contains(&format!("frequent_hot_{i}:")), "missing frequent_{i}");
+            assert!(
+                md.contains(&format!("frequent_hot_{i}:")),
+                "missing frequent_{i}"
+            );
         }
     }
 
@@ -3278,7 +3584,12 @@ mod tests {
         assert_eq!(store.recall("sockettagalpha", None, 5).unwrap().len(), 1);
 
         let newer = store
-            .write_memory(&scope, MemoryKind::Rule, "keep newest hot item", MemoryTier::Hot)
+            .write_memory(
+                &scope,
+                MemoryKind::Rule,
+                "keep newest hot item",
+                MemoryTier::Hot,
+            )
             .unwrap();
         let small_budget = MemoryHotBudget {
             max_hot_items_per_scope: 1,
@@ -3293,7 +3604,11 @@ mod tests {
         let arch_hits = store
             .recall_archived_hints("sockettagalpha", Some(&[scope.as_key()]), 5)
             .unwrap();
-        assert_eq!(arch_hits.len(), 1, "demoted archive record must retain tag tokens in FTS");
+        assert_eq!(
+            arch_hits.len(),
+            1,
+            "demoted archive record must retain tag tokens in FTS"
+        );
 
         assert!(store.set_record_status(&tagged.id, "obsolete").unwrap());
         assert!(store.recall("sockettagalpha", None, 5).unwrap().is_empty());
@@ -3313,9 +3628,16 @@ mod tests {
         let scope = MemoryScope::Domain("pin-promote".into());
 
         store
-            .write_memory(&scope, MemoryKind::Fact, "pin upgrade candidate", MemoryTier::Hot)
+            .write_memory(
+                &scope,
+                MemoryKind::Fact,
+                "pin upgrade candidate",
+                MemoryTier::Hot,
+            )
             .unwrap();
-        let before_md = store.read_vault_markdown("_ai/memory/projects/pin-promote.md").unwrap();
+        let before_md = store
+            .read_vault_markdown("_ai/memory/projects/pin-promote.md")
+            .unwrap();
         assert!(!before_md.contains("核心置顶"));
 
         let (rec, action, _) = store
@@ -3332,11 +3654,21 @@ mod tests {
             .unwrap();
         assert_eq!(action, "NOOP");
         assert!(rec.pinned);
-        let after_md = store.read_vault_markdown("_ai/memory/projects/pin-promote.md").unwrap();
-        assert!(after_md.contains("核心置顶"), "NOOP pin upgrade must sync vault markdown");
+        let after_md = store
+            .read_vault_markdown("_ai/memory/projects/pin-promote.md")
+            .unwrap();
+        assert!(
+            after_md.contains("核心置顶"),
+            "NOOP pin upgrade must sync vault markdown"
+        );
 
         let arch = store
-            .write_memory(&scope, MemoryKind::Fact, "archive promote candidate", MemoryTier::Archive)
+            .write_memory(
+                &scope,
+                MemoryKind::Fact,
+                "archive promote candidate",
+                MemoryTier::Archive,
+            )
             .unwrap();
         assert_eq!(arch.tier, "archive");
         let (promoted, action2, _) = store
@@ -3351,8 +3683,13 @@ mod tests {
         assert_eq!(action2, "NOOP");
         assert_eq!(promoted.id, arch.id);
         assert_eq!(promoted.tier, "hot");
-        assert!(store.read_hot(&scope).unwrap().contains("archive promote candidate"));
-        let all = store.list_records(Some("domain:pin-promote"), false, 20).unwrap();
+        assert!(store
+            .read_hot(&scope)
+            .unwrap()
+            .contains("archive promote candidate"));
+        let all = store
+            .list_records(Some("domain:pin-promote"), false, 20)
+            .unwrap();
         assert_eq!(
             all.iter()
                 .filter(|r| r.content == "archive promote candidate")
@@ -3368,10 +3705,20 @@ mod tests {
         let scope = MemoryScope::Domain("stats-forgotten".into());
 
         store
-            .write_memory(&scope, MemoryKind::Fact, "keep this record", MemoryTier::Hot)
+            .write_memory(
+                &scope,
+                MemoryKind::Fact,
+                "keep this record",
+                MemoryTier::Hot,
+            )
             .unwrap();
         store
-            .write_memory(&scope, MemoryKind::Fact, "delete this record", MemoryTier::Hot)
+            .write_memory(
+                &scope,
+                MemoryKind::Fact,
+                "delete this record",
+                MemoryTier::Hot,
+            )
             .unwrap();
         let md = store
             .read_vault_markdown("_ai/memory/projects/stats-forgotten.md")

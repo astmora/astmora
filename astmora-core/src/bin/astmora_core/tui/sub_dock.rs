@@ -143,7 +143,9 @@ pub(super) fn toggle_sub_window_dock(screen: &mut Screen) {
     if screen.sub_windows.is_empty() {
         screen.show_sub_dock = true;
         screen.sub_dock_dismissed = false;
-        screen.show_toast("当前无其他窗口执行记录（开启 Fork / 后台委派 / 异步整理时将自动弹出小窗）");
+        screen.show_toast(
+            "当前无其他窗口执行记录（开启 Fork / 后台委派 / 异步整理时将自动弹出小窗）",
+        );
         return;
     }
     screen.show_sub_dock = !screen.show_sub_dock;
@@ -152,13 +154,20 @@ pub(super) fn toggle_sub_window_dock(screen: &mut Screen) {
         screen.resizing_sub_dock = false;
     }
     screen.show_toast(if screen.show_sub_dock {
-        format!("已展开 {} 个实时子窗口小窗（Alt+W 收起）", screen.sub_windows.len())
+        format!(
+            "已展开 {} 个实时子窗口小窗（Alt+W 收起）",
+            screen.sub_windows.len()
+        )
     } else {
         "已收起子窗口小窗（Alt+W 重新打开）".to_owned()
     });
 }
 
-pub(super) fn default_sub_badge(event_agent: &str, current_agent: &str, session_id: &str) -> String {
+pub(super) fn default_sub_badge(
+    event_agent: &str,
+    current_agent: &str,
+    session_id: &str,
+) -> String {
     if !event_agent.is_empty() && event_agent != current_agent {
         return event_agent.to_owned();
     }
@@ -212,7 +221,11 @@ pub(super) fn summarize_sub_tool_output(
         }
     }
     if !ok {
-        let first = raw.lines().find(|l| !l.trim().is_empty()).unwrap_or(raw).trim();
+        let first = raw
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or(raw)
+            .trim();
         if !first.is_empty() {
             return Some(truncate_width(first, 60));
         }
@@ -307,7 +320,10 @@ pub(super) fn draw_sub_window_dock(
         };
 
         let left_title = Line::from(vec![
-            Span::styled(format!(" {sym} "), Style::default().fg(status_col).bg(CODE_BG)),
+            Span::styled(
+                format!(" {sym} "),
+                Style::default().fg(status_col).bg(CODE_BG),
+            ),
             Span::styled(
                 format!("[{}]", win.badge),
                 Style::default()
@@ -319,8 +335,8 @@ pub(super) fn draw_sub_window_dock(
         ]);
 
         let close_label = " × ";
-        let show_resize_badge = slot_idx == 0
-            && (resizing_height || (resizing_width && !can_drag_top));
+        let show_resize_badge =
+            slot_idx == 0 && (resizing_height || (resizing_width && !can_drag_top));
         let right_title = if resizing_height && slot_idx == 0 {
             Line::from(Span::styled(
                 format!(" ▲ {} 行 ▼ ", area.height),
@@ -360,9 +376,7 @@ pub(super) fn draw_sub_window_dock(
         let visible_h = card_area.height.saturating_sub(2).max(1) as usize;
         let rendered_lines = render_sub_window_lines(win, inner_w, tick);
         let total_lines = rendered_lines.len();
-        let max_scroll = total_lines
-            .saturating_sub(visible_h)
-            .min(u16::MAX as usize) as u16;
+        let max_scroll = total_lines.saturating_sub(visible_h).min(u16::MAX as usize) as u16;
         win.max_scroll = max_scroll;
         if win.follow || win.scroll >= max_scroll {
             win.follow = true;
@@ -423,7 +437,9 @@ pub(super) fn draw_sub_window_dock(
                 .viewport_content_length(visible_h)
                 .position(win.scroll as usize);
             let sb_area = Rect::new(
-                card_area.x.saturating_add(card_area.width.saturating_sub(1)),
+                card_area
+                    .x
+                    .saturating_add(card_area.width.saturating_sub(1)),
                 card_area.y.saturating_add(1),
                 1,
                 card_area.height.saturating_sub(2),
@@ -443,7 +459,11 @@ pub(super) fn draw_sub_window_dock(
     }
 }
 
-pub(super) fn render_sub_window_lines(win: &SubWindow, width: usize, tick: u64) -> Vec<Line<'static>> {
+pub(super) fn render_sub_window_lines(
+    win: &SubWindow,
+    width: usize,
+    tick: u64,
+) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let bg = Style::default().bg(CODE_BG);
 
@@ -473,7 +493,8 @@ pub(super) fn render_sub_window_lines(win: &SubWindow, width: usize, tick: u64) 
             SubLogKind::Info => ("• ", LAVENDER, MUTED),
         };
 
-        let show_time = width >= 44 && !matches!(entry.kind, SubLogKind::Thinking | SubLogKind::Content);
+        let show_time =
+            width >= 44 && !matches!(entry.kind, SubLogKind::Thinking | SubLogKind::Content);
         let time_prefix = if show_time {
             format!("{} ", entry.at)
         } else {

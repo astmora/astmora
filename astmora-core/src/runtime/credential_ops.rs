@@ -522,16 +522,26 @@ pub fn default_fields_for_kind(
     (fields, env_mapping)
 }
 
-fn infer_missing_credential_kind_and_system(cred_id: &str, context_hint: &str) -> (CredentialKind, String) {
+fn infer_missing_credential_kind_and_system(
+    cred_id: &str,
+    context_hint: &str,
+) -> (CredentialKind, String) {
     let combined = format!(
         "{} {}",
         cred_id.to_ascii_lowercase(),
         context_hint.to_ascii_lowercase()
     );
-    if combined.contains("moralink") || combined.contains("astmora-ctl") || combined.contains("link2") {
+    if combined.contains("moralink")
+        || combined.contains("astmora-ctl")
+        || combined.contains("link2")
+    {
         return (CredentialKind::Custom, "moralink".to_owned());
     }
-    if combined.contains("ssh") || combined.contains("scp") || combined.contains("rsync") || combined.contains("bastion") {
+    if combined.contains("ssh")
+        || combined.contains("scp")
+        || combined.contains("rsync")
+        || combined.contains("bastion")
+    {
         return (CredentialKind::SshKey, "linux-ssh".to_owned());
     }
     if combined.contains("postgres") || combined.contains("psql") {
@@ -543,7 +553,11 @@ fn infer_missing_credential_kind_and_system(cred_id: &str, context_hint: &str) -
     if combined.contains("redis") {
         return (CredentialKind::Database, "redis".to_owned());
     }
-    if combined.contains("mongo") || combined.contains("database") || combined.contains("-db") || combined.contains("_db") {
+    if combined.contains("mongo")
+        || combined.contains("database")
+        || combined.contains("-db")
+        || combined.contains("_db")
+    {
         return (CredentialKind::Database, "database".to_owned());
     }
     if combined.contains("github") || combined.contains("gh ") {
@@ -558,7 +572,11 @@ fn infer_missing_credential_kind_and_system(cred_id: &str, context_hint: &str) -
     if combined.contains("cookie") || combined.contains("session") {
         return (CredentialKind::Cookie, "web-session".to_owned());
     }
-    if combined.contains("login") || combined.contains("portal") || combined.contains("basic") || combined.contains("admin") {
+    if combined.contains("login")
+        || combined.contains("portal")
+        || combined.contains("basic")
+        || combined.contains("admin")
+    {
         return (CredentialKind::BasicAuth, "web-portal".to_owned());
     }
     if combined.contains("api_key") || combined.contains("apikey") {
@@ -649,10 +667,9 @@ pub fn render_credentials_prompt_section(store: &CredentialStore, agent: &AgentC
         .into_iter()
         .filter(|c| !c.is_expired)
         .filter(|c| {
-            if let Some(plugin_id) = c
-                .id
-                .strip_prefix("plugin-")
-                .or_else(|| c.system.strip_prefix("plugin:"))
+            if let Some(plugin_id) =
+                c.id.strip_prefix("plugin-")
+                    .or_else(|| c.system.strip_prefix("plugin:"))
             {
                 return agent.has_plugin(plugin_id);
             }
@@ -719,7 +736,10 @@ impl Runtime {
         self.credential_prompts.list_pending()
     }
 
-    pub fn get_pending_credential_request(&self, request_id: &str) -> Option<CredentialPromptRequest> {
+    pub fn get_pending_credential_request(
+        &self,
+        request_id: &str,
+    ) -> Option<CredentialPromptRequest> {
         self.credential_prompts.get_pending(request_id)
     }
 
@@ -737,9 +757,8 @@ impl Runtime {
             )));
         };
 
-        let (view, created) = if let Some(existing_id) = use_existing_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        let (view, created) = if let Some(existing_id) =
+            use_existing_id.map(str::trim).filter(|s| !s.is_empty())
         {
             let v = self
                 .credentials
@@ -769,7 +788,12 @@ impl Runtime {
             if req.kind.is_none() {
                 req.kind = Some(pending.kind);
             }
-            if req.system.as_deref().map(str::trim).unwrap_or("").is_empty()
+            if req
+                .system
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
                 && !pending.system.is_empty()
             {
                 req.system = Some(pending.system.clone());
@@ -777,7 +801,13 @@ impl Runtime {
             if req.scope.is_none() {
                 req.scope = Some(pending.scope.clone());
             }
-            if req.created_by.as_deref().map(str::trim).unwrap_or("").is_empty() {
+            if req
+                .created_by
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            {
                 req.created_by = Some("user".to_owned());
             }
             let v = self.credentials.upsert(req)?;
@@ -823,9 +853,7 @@ impl Runtime {
             .filter(|s| !s.is_empty());
         let Some(resolved_req) = self.credential_prompts.resolve(
             request_id,
-            CredentialPromptResolution::Cancelled {
-                reason: cleaned,
-            },
+            CredentialPromptResolution::Cancelled { reason: cleaned },
         ) else {
             return Err(DomainError::InvalidInput(format!(
                 "pending credential request '{request_id}' not found or already resolved"
@@ -998,7 +1026,7 @@ impl Runtime {
                     let prompt_req = CredentialPromptRequest {
                         id: String::new(),
                         agent_id: agent.id.clone(),
-                        agent_name: agent.name.clone(),
+                        agent_name: agent.display_name().to_owned(),
                         session_id: session.id.clone(),
                         credential_id: id.clone(),
                         name: format!("配置凭证：{id}"),
@@ -1017,7 +1045,9 @@ impl Runtime {
                         created_at: Utc::now(),
                     };
                     let chosen_id = self
-                        .request_credential_interactively(agent, session, prompt_req, events, cancel_rx)
+                        .request_credential_interactively(
+                            agent, session, prompt_req, events, cancel_rx,
+                        )
                         .await?;
                     self.credentials
                         .resolve_for_agent(&chosen_id, agent, true)
@@ -1039,7 +1069,12 @@ impl Runtime {
             };
             let built = resolved
                 .build_process_env(is_single, &mut temp_files)
-                .map_err(|e| format!("failed preparing credential '{}' env: {e}", resolved.view.id))?;
+                .map_err(|e| {
+                    format!(
+                        "failed preparing credential '{}' env: {e}",
+                        resolved.view.id
+                    )
+                })?;
             env.extend(built);
             redactions.extend(resolved.redaction_pairs());
             effective_ids.push(resolved.view.id.clone());
@@ -1407,24 +1442,26 @@ impl Runtime {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
-                        let secret = item
-                            .get("secret")
-                            .and_then(Value::as_bool)
-                            .unwrap_or_else(|| {
-                                let kl = key.to_ascii_lowercase();
-                                kl.contains("secret")
-                                    || kl.contains("token")
-                                    || kl.contains("pass")
-                                    || kl.contains("key")
-                                    || kl.contains("cookie")
-                                    || kl.contains("dsn")
-                            });
+                        let secret =
+                            item.get("secret")
+                                .and_then(Value::as_bool)
+                                .unwrap_or_else(|| {
+                                    let kl = key.to_ascii_lowercase();
+                                    kl.contains("secret")
+                                        || kl.contains("token")
+                                        || kl.contains("pass")
+                                        || kl.contains("key")
+                                        || kl.contains("cookie")
+                                        || kl.contains("dsn")
+                                });
                         let multiline = item
                             .get("multiline")
                             .and_then(Value::as_bool)
                             .unwrap_or_else(|| {
                                 let kl = key.to_ascii_lowercase();
-                                kl.contains("private_key") || kl.contains("pem") || kl.contains("cookie")
+                                kl.contains("private_key")
+                                    || kl.contains("pem")
+                                    || kl.contains("cookie")
                             });
                         let env_var = item
                             .get("env_var")
@@ -1433,7 +1470,9 @@ impl Runtime {
                             .filter(|s| !s.is_empty())
                             .map(ToOwned::to_owned);
                         if let Some(ref ev) = env_var {
-                            env_mapping.entry(key.to_owned()).or_insert_with(|| ev.clone());
+                            env_mapping
+                                .entry(key.to_owned())
+                                .or_insert_with(|| ev.clone());
                         }
                         parsed.push(CredentialFieldSpec {
                             key: key.to_owned(),
@@ -1475,7 +1514,7 @@ impl Runtime {
         let prompt_req = CredentialPromptRequest {
             id: String::new(),
             agent_id: agent.id.clone(),
-            agent_name: agent.name.clone(),
+            agent_name: agent.display_name().to_owned(),
             session_id: session.id.clone(),
             credential_id: suggested_id,
             name,
@@ -1588,35 +1627,37 @@ impl Runtime {
                 let (kind, system) = infer_missing_credential_kind_and_system(id, target_url);
                 let empty_pub = BTreeMap::new();
                 let (fields, env_mapping) = default_fields_for_kind(kind, &empty_pub);
-                let base_url = if target_url.starts_with("http://") || target_url.starts_with("https://") {
-                    reqwest::Url::parse(target_url)
-                        .ok()
-                        .map(|u| format!("{}://{}", u.scheme(), u.host_str().unwrap_or("")))
-                        .unwrap_or_default()
-                } else {
-                    String::new()
-                };
-                let prompt_req = CredentialPromptRequest {
-                    id: String::new(),
-                    agent_id: agent.id.clone(),
-                    agent_name: agent.name.clone(),
-                    session_id: session.id.clone(),
-                    credential_id: id.to_owned(),
-                    name: format!("配置凭证：{id}"),
-                    kind,
-                    system,
-                    base_url,
-                    allowed_hosts: Vec::new(),
-                    scope: CredentialScope::Global,
-                    reason: format!(
+                let base_url =
+                    if target_url.starts_with("http://") || target_url.starts_with("https://") {
+                        reqwest::Url::parse(target_url)
+                            .ok()
+                            .map(|u| format!("{}://{}", u.scheme(), u.host_str().unwrap_or("")))
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                let prompt_req =
+                    CredentialPromptRequest {
+                        id: String::new(),
+                        agent_id: agent.id.clone(),
+                        agent_name: agent.display_name().to_owned(),
+                        session_id: session.id.clone(),
+                        credential_id: id.to_owned(),
+                        name: format!("配置凭证：{id}"),
+                        kind,
+                        system,
+                        base_url,
+                        allowed_hosts: Vec::new(),
+                        scope: CredentialScope::Global,
+                        reason: format!(
                         "智能体需要调用外部接口 `{}`，但凭证 `{id}` 尚未配置，请填写后自动继续。",
                         if target_url.is_empty() { id } else { target_url }
                     ),
-                    fields,
-                    env_mapping,
-                    allow_choose_existing: true,
-                    created_at: Utc::now(),
-                };
+                        fields,
+                        env_mapping,
+                        allow_choose_existing: true,
+                        created_at: Utc::now(),
+                    };
                 let chosen_id = match self
                     .request_credential_interactively(agent, session, prompt_req, events, cancel_rx)
                     .await
@@ -1843,7 +1884,10 @@ async fn execute_authenticated_http(
     let audit_target = format!("{method_str} {}{}", target_host, parsed_url.path());
 
     let fut = async move {
-        let resp = req.send().await.map_err(|e| format!("HTTP request failed: {e}"))?;
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("HTTP request failed: {e}"))?;
         let status = resp.status();
         let resp_headers: BTreeMap<String, String> = resp
             .headers()
@@ -1907,7 +1951,11 @@ async fn execute_authenticated_http(
             if let Ok(parsed_json) = serde_json::from_str::<Value>(&raw_body) {
                 let mut secret_updates = BTreeMap::new();
                 for (field_name, pointer_val) in extract_map {
-                    let Some(pointer) = pointer_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    let Some(pointer) = pointer_val
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
                         continue;
                     };
                     let normalized_ptr = if pointer.starts_with('/') {
@@ -1931,7 +1979,9 @@ async fn execute_authenticated_http(
                 if !secret_updates.is_empty() {
                     store
                         .patch_secret_fields(&resolved.view.id, secret_updates)
-                        .map_err(|e| format!("failed persisting extracted response secrets: {e}"))?;
+                        .map_err(|e| {
+                            format!("failed persisting extracted response secrets: {e}")
+                        })?;
                 }
             }
         }
@@ -2008,7 +2058,11 @@ fn apply_default_auth(
         CredentialAuthPlacement::Auto => match resolved.view.kind {
             CredentialKind::BearerToken | CredentialKind::Oauth2 => CredentialAuthPlacement::Header,
             CredentialKind::ApiKey => {
-                if spec.query_param.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                if spec
+                    .query_param
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
                     CredentialAuthPlacement::Query
                 } else {
                     CredentialAuthPlacement::Header
@@ -2017,9 +2071,17 @@ fn apply_default_auth(
             CredentialKind::BasicAuth => CredentialAuthPlacement::Basic,
             CredentialKind::Cookie => CredentialAuthPlacement::Cookie,
             CredentialKind::Custom | CredentialKind::Database | CredentialKind::SshKey => {
-                if spec.header_name.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                if spec
+                    .header_name
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
                     CredentialAuthPlacement::Header
-                } else if spec.query_param.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                } else if spec
+                    .query_param
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
                     CredentialAuthPlacement::Query
                 } else {
                     CredentialAuthPlacement::None
@@ -2090,8 +2152,8 @@ fn apply_default_auth(
             if user.is_empty() && pass.is_empty() {
                 return;
             }
-            let encoded =
-                base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}").as_bytes());
+            let encoded = base64::engine::general_purpose::STANDARD
+                .encode(format!("{user}:{pass}").as_bytes());
             headers.push(("Authorization".to_owned(), format!("Basic {encoded}")));
         }
         CredentialAuthPlacement::Cookie => {
@@ -2164,9 +2226,11 @@ fn interpolate_cred_templates(input: &str, resolved: &ResolvedCredential) -> Str
 fn interpolate_json_value(val: &Value, resolved: &ResolvedCredential) -> Value {
     match val {
         Value::String(s) => Value::String(interpolate_cred_templates(s, resolved)),
-        Value::Array(arr) => {
-            Value::Array(arr.iter().map(|v| interpolate_json_value(v, resolved)).collect())
-        }
+        Value::Array(arr) => Value::Array(
+            arr.iter()
+                .map(|v| interpolate_json_value(v, resolved))
+                .collect(),
+        ),
         Value::Object(map) => Value::Object(
             map.iter()
                 .map(|(k, v)| (k.clone(), interpolate_json_value(v, resolved)))

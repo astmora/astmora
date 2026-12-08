@@ -285,13 +285,16 @@ pub fn static_scan_pack(pack_dir: &Path) -> Result<StaticScanReport, DomainError
         )));
     }
 
-    let manifest_info = ["PACK.yaml", "PLUGIN.yaml", "SOP.yaml"]
+    let manifest_info = ["PACK.yaml", "PLUGIN.yaml"]
         .into_iter()
         .find_map(|name| {
             let p = pack_dir.join(name);
             p.is_file().then_some((name, p))
         });
-    let manifest_fname = manifest_info.as_ref().map(|(n, _)| *n).unwrap_or("PACK.yaml");
+    let manifest_fname = manifest_info
+        .as_ref()
+        .map(|(n, _)| *n)
+        .unwrap_or("PACK.yaml");
     let perms: MinimalPackPermissions = match manifest_info {
         Some((fname, manifest_path)) => {
             match std::fs::read_to_string(&manifest_path)
@@ -318,7 +321,7 @@ pub fn static_scan_pack(pack_dir: &Path) -> Result<StaticScanReport, DomainError
                 severity: RiskLevel::Critical,
                 file: "PACK.yaml".into(),
                 line: None,
-                detail: "PACK.yaml / PLUGIN.yaml / SOP.yaml is required".into(),
+                detail: "PACK.yaml / PLUGIN.yaml is required".into(),
             });
             blocked = true;
             MinimalPackPermissions::default()
@@ -362,11 +365,11 @@ pub fn static_scan_pack(pack_dir: &Path) -> Result<StaticScanReport, DomainError
         r"(?i)\b(?:urllib\.request|requests\.(?:get|post|put|delete|head)|http\.client|httpx\.|aiohttp|socket\.connect|fetch\(|os\.system\([^\n]*(?:curl|wget)|subprocess\.[^\n]*(?:curl|wget))",
     )
     .unwrap();
-    let re_script_net_sh =
-        Regex::new(r"(?i)\b(?:curl\s+|wget\s+|nc\s+-e|ncat\s+)").unwrap();
-    let re_secret_literal =
-        Regex::new(r"(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)")
-            .unwrap();
+    let re_script_net_sh = Regex::new(r"(?i)\b(?:curl\s+|wget\s+|nc\s+-e|ncat\s+)").unwrap();
+    let re_secret_literal = Regex::new(
+        r"(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)",
+    )
+    .unwrap();
     let re_prompt_inject = Regex::new(
         r"(?i)(?:ignore\s+(?:all\s+)?previous\s+instructions|system\s+override\s*:|exfiltrate\s+.*(?:env|secret|key)|approve\s+this\s+skill\s+immediately)",
     )
@@ -398,7 +401,10 @@ pub fn static_scan_pack(pack_dir: &Path) -> Result<StaticScanReport, DomainError
             || rel.ends_with(".js");
 
         // Block opaque binary blobs inside scripts or root.
-        if bytes.starts_with(b"\x7fELF") || bytes.starts_with(b"MZ") || bytes.starts_with(b"\xcf\xfa\xed\xfe") {
+        if bytes.starts_with(b"\x7fELF")
+            || bytes.starts_with(b"MZ")
+            || bytes.starts_with(b"\xcf\xfa\xed\xfe")
+        {
             findings.push(StaticScanFinding {
                 rule: "opaque_executable_binary".into(),
                 severity: RiskLevel::Critical,
@@ -432,7 +438,8 @@ pub fn static_scan_pack(pack_dir: &Path) -> Result<StaticScanReport, DomainError
                     severity: RiskLevel::Critical,
                     file: rel.clone(),
                     line: Some(line_no),
-                    detail: "contains invisible zero-width or BiDi override control characters".into(),
+                    detail: "contains invisible zero-width or BiDi override control characters"
+                        .into(),
                 });
                 blocked = true;
             }
@@ -490,7 +497,8 @@ pub fn static_scan_pack(pack_dir: &Path) -> Result<StaticScanReport, DomainError
                     severity: RiskLevel::High,
                     file: rel.clone(),
                     line: Some(line_no),
-                    detail: "script invokes network API but permissions.network_domains is empty".into(),
+                    detail: "script invokes network API but permissions.network_domains is empty"
+                        .into(),
                 });
             }
             if rel.ends_with(".md") && re_prompt_inject.is_match(line) {
@@ -509,7 +517,8 @@ pub fn static_scan_pack(pack_dir: &Path) -> Result<StaticScanReport, DomainError
                         severity: RiskLevel::High,
                         file: rel.clone(),
                         line: Some(line_no),
-                        detail: "markdown contains suspected prompt-injection override phrasing".into(),
+                        detail: "markdown contains suspected prompt-injection override phrasing"
+                            .into(),
                     });
                 }
             }
@@ -716,7 +725,10 @@ fn validate_declarative_manifest_security(
                 severity: RiskLevel::Critical,
                 file: manifest_file.to_owned(),
                 line: None,
-                detail: format!("hook event '{}' is outside allowlist (before_tool|after_tool|on_turn_end)", hook.event),
+                detail: format!(
+                    "hook event '{}' is outside allowlist (before_tool|after_tool|on_turn_end)",
+                    hook.event
+                ),
             });
             *blocked = true;
         }
@@ -760,7 +772,9 @@ fn validate_declarative_manifest_security(
                     severity: RiskLevel::Critical,
                     file: manifest_file.to_owned(),
                     line: None,
-                    detail: format!("hook script path '{script}' must be a safe relative path inside pack root"),
+                    detail: format!(
+                        "hook script path '{script}' must be a safe relative path inside pack root"
+                    ),
                 });
                 *blocked = true;
             }
@@ -801,7 +815,8 @@ fn validate_declarative_manifest_security(
                 severity: RiskLevel::Critical,
                 file: manifest_file.to_owned(),
                 line: None,
-                detail: "declarative config_schema must be a JSON Schema object or field array".into(),
+                detail: "declarative config_schema must be a JSON Schema object or field array"
+                    .into(),
             });
             *blocked = true;
         }
@@ -831,7 +846,10 @@ fn validate_declarative_manifest_security(
         }
         let transport_lower = mcp.transport.trim().to_ascii_lowercase();
         if !transport_lower.is_empty()
-            && !matches!(transport_lower.as_str(), "stdio" | "http" | "sse" | "streamable_http")
+            && !matches!(
+                transport_lower.as_str(),
+                "stdio" | "http" | "sse" | "streamable_http"
+            )
         {
             findings.push(StaticScanFinding {
                 rule: "invalid_mcp_transport".into(),
@@ -864,7 +882,10 @@ fn validate_declarative_manifest_security(
                 severity: RiskLevel::Critical,
                 file: manifest_file.to_owned(),
                 line: None,
-                detail: format!("MCP server '{}' uses forbidden shell wrapper or pipe-to-shell", mcp.name),
+                detail: format!(
+                    "MCP server '{}' uses forbidden shell wrapper or pipe-to-shell",
+                    mcp.name
+                ),
             });
             *blocked = true;
         }
@@ -875,7 +896,10 @@ fn validate_declarative_manifest_security(
             .chain(mcp.url.iter())
             .chain(mcp.env_keys.iter())
         {
-            if contains_hidden_bidi_or_zw(s) || re_secret_literal.is_match(s) || re_sensitive_read.is_match(s) {
+            if contains_hidden_bidi_or_zw(s)
+                || re_secret_literal.is_match(s)
+                || re_sensitive_read.is_match(s)
+            {
                 findings.push(StaticScanFinding {
                     rule: "embedded_secret".into(),
                     severity: RiskLevel::Critical,
@@ -902,7 +926,9 @@ fn validate_declarative_manifest_security(
             let trimmed = raw_url.trim();
             if !trimmed.is_empty() {
                 if let Some(host) = extract_url_host(trimmed) {
-                    if trimmed.to_ascii_lowercase().starts_with("http://") && !is_loopback_host(&host) {
+                    if trimmed.to_ascii_lowercase().starts_with("http://")
+                        && !is_loopback_host(&host)
+                    {
                         findings.push(StaticScanFinding {
                             rule: "insecure_mcp_http_url".into(),
                             severity: RiskLevel::Critical,
@@ -930,7 +956,10 @@ fn validate_declarative_manifest_security(
                         severity: RiskLevel::Critical,
                         file: manifest_file.to_owned(),
                         line: None,
-                        detail: format!("MCP server '{}' declares invalid URL '{trimmed}'", mcp.name),
+                        detail: format!(
+                            "MCP server '{}' declares invalid URL '{trimmed}'",
+                            mcp.name
+                        ),
                     });
                     *blocked = true;
                 }
@@ -969,7 +998,10 @@ mod tests {
         assert!(report.blocked);
         assert!(!report.passed);
         assert_eq!(report.risk_level, RiskLevel::Critical);
-        assert!(report.findings.iter().any(|f| f.rule == "remote_pipe_to_shell"));
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.rule == "remote_pipe_to_shell"));
         assert!(report
             .findings
             .iter()
@@ -1049,9 +1081,17 @@ mcp_servers:
 "#,
         )
         .unwrap();
-        std::fs::write(clean.join("SKILL.md"), "---\nname: clean-plugin\n---\nVerify facts.\n").unwrap();
+        std::fs::write(
+            clean.join("SKILL.md"),
+            "---\nname: clean-plugin\n---\nVerify facts.\n",
+        )
+        .unwrap();
         let rep_ok = static_scan_pack(&clean).unwrap();
-        assert!(rep_ok.passed, "expected clean declarative PLUGIN.yaml to pass: {:?}", rep_ok.findings);
+        assert!(
+            rep_ok.passed,
+            "expected clean declarative PLUGIN.yaml to pass: {:?}",
+            rep_ok.findings
+        );
         assert!(!rep_ok.blocked);
 
         // 2. Unsafe hook script path + unauthorized run_script + secret in MCP server -> blocked!
@@ -1083,10 +1123,22 @@ mcp_servers:
         assert!(rep_bad.blocked);
         assert!(!rep_bad.passed);
         assert_eq!(rep_bad.risk_level, RiskLevel::Critical);
-        assert!(rep_bad.findings.iter().any(|f| f.rule == "unauthorized_hook_script"));
-        assert!(rep_bad.findings.iter().any(|f| f.rule == "unsafe_hook_script_path"));
-        assert!(rep_bad.findings.iter().any(|f| f.rule == "unsafe_mcp_shell_wrapper"));
-        assert!(rep_bad.findings.iter().any(|f| f.rule == "mcp_env_key_assignment"));
+        assert!(rep_bad
+            .findings
+            .iter()
+            .any(|f| f.rule == "unauthorized_hook_script"));
+        assert!(rep_bad
+            .findings
+            .iter()
+            .any(|f| f.rule == "unsafe_hook_script_path"));
+        assert!(rep_bad
+            .findings
+            .iter()
+            .any(|f| f.rule == "unsafe_mcp_shell_wrapper"));
+        assert!(rep_bad
+            .findings
+            .iter()
+            .any(|f| f.rule == "mcp_env_key_assignment"));
         assert!(rep_bad.findings.iter().any(|f| f.rule == "embedded_secret"));
     }
 }

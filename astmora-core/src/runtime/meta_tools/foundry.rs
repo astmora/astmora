@@ -4,8 +4,8 @@ use tokio::sync::mpsc;
 
 use crate::{
     domain::{
-        infer_agent_category, AgentConfig, DomainError, SessionEngine, HUB_AGENT_ID,
-        MAIN_SESSION_ID,
+        infer_agent_category, is_protected_system_agent_id, AgentConfig, DomainError,
+        SessionEngine, HUB_AGENT_ID, MAIN_SESSION_ID,
     },
     memory::{MemoryKind, MemoryScope, MemoryTier},
 };
@@ -47,9 +47,15 @@ impl Runtime {
                                 .list(Some(&a.id), false, 50)
                                 .map(|s| s.len())
                                 .unwrap_or(0);
+                            let status = if self.is_agent_active(&a.id) {
+                                "running"
+                            } else {
+                                "idle"
+                            };
                             json!({
                                 "agent": a,
                                 "category": a.effective_category(),
+                                "status": status,
                                 "session_count": session_count,
                                 "active_schedule_count": active_schedules,
                             })
@@ -112,10 +118,10 @@ impl Runtime {
                     },
                     None => SessionEngine::Api,
                 };
-                let packs = opt_string_vec(args, "capability_packs").unwrap_or_default();
+                let plugins = opt_string_vec(args, "plugins").unwrap_or_default();
                 let category = str_arg(args, "category")
                     .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| infer_agent_category(false, agent_id, &packs));
+                    .unwrap_or_else(|| infer_agent_category(false, agent_id, &plugins));
                 let permission_mode = match crate::capability::normalize_blueprint_permission_mode(
                     str_arg(args, "permission_mode"),
                 ) {
@@ -126,6 +132,7 @@ impl Runtime {
                 let cfg = AgentConfig {
                     id: agent_id.to_owned(),
                     name: str_arg(args, "name").unwrap_or(agent_id).to_owned(),
+                    nickname: crate::domain::agent::normalize_agent_nickname(str_arg(args, "nickname")),
                     description: str_arg(args, "description").unwrap_or("").to_owned(),
                     category,
                     blueprint_id: None,
@@ -147,9 +154,8 @@ impl Runtime {
                     ),
                     persona: str_arg(args, "persona").unwrap_or("").to_owned(),
                     workflow: str_arg(args, "workflow").unwrap_or("").to_owned(),
-                    capability_packs: packs,
                     extra_skills: opt_string_vec(args, "extra_skills").unwrap_or_default(),
-                    plugins: opt_string_vec(args, "plugins").unwrap_or_default(),
+                    plugins,
                     trigger,
                     owned_projects: opt_string_vec(args, "owned_projects").unwrap_or_default(),
                     collab_peers: opt_string_vec(args, "collab_peers").unwrap_or_default(),
@@ -182,21 +188,21 @@ impl Runtime {
                     Ok(None) => bp.trigger,
                     Err(e) => return ToolExecutionOutput::err(e),
                 };
-                let mut packs = opt_string_vec(args, "capability_packs")
-                    .unwrap_or_else(|| bp.capability_packs.clone());
-                if let Some(extra) = opt_string_vec(args, "add_packs") {
-                    for p in extra {
-                        if !packs.iter().any(|x| x == &p) {
-                            packs.push(p);
-                        }
-                    }
-                }
                 let mut extra_skills = opt_string_vec(args, "extra_skills")
                     .unwrap_or_else(|| bp.extra_skills.clone());
                 if let Some(add) = opt_string_vec(args, "add_skills") {
                     for s in add {
                         if !extra_skills.iter().any(|x| x == &s) {
                             extra_skills.push(s);
+                        }
+                    }
+                }
+                let mut plugins =
+                    opt_string_vec(args, "plugins").unwrap_or_else(|| bp.plugins.clone());
+                if let Some(add) = opt_string_vec(args, "add_plugins") {
+                    for p in add {
+                        if !plugins.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
+                            plugins.push(p);
                         }
                     }
                 }
@@ -223,6 +229,7 @@ impl Runtime {
                     name: str_arg(args, "name")
                         .map(ToOwned::to_owned)
                         .unwrap_or_else(|| bp.name.clone()),
+                    nickname: crate::domain::agent::normalize_agent_nickname(str_arg(args, "nickname")),
                     description: str_arg(args, "description")
                         .map(ToOwned::to_owned)
                         .unwrap_or_else(|| bp.description.clone()),
@@ -254,9 +261,8 @@ impl Runtime {
                     workflow: str_arg(args, "workflow")
                         .map(ToOwned::to_owned)
                         .unwrap_or_else(|| bp.workflow.clone()),
-                    capability_packs: packs,
                     extra_skills,
-                    plugins: opt_string_vec(args, "plugins").unwrap_or_default(),
+                    plugins,
                     trigger,
                     owned_projects: opt_string_vec(args, "owned_projects")
                         .unwrap_or_else(|| bp.default_owned_projects.clone()),
@@ -305,24 +311,6 @@ impl Runtime {
                     Err(e) => return ToolExecutionOutput::err(e.to_string()),
                 };
 
-                if let Some(set_packs) = opt_string_vec(args, "set_packs")
-                    .or_else(|| opt_string_vec(args, "capability_packs"))
-                {
-                    target.capability_packs = set_packs;
-                }
-                if let Some(add_packs) = opt_string_vec(args, "add_packs") {
-                    for p in add_packs {
-                        if !target.capability_packs.iter().any(|x| x == &p) {
-                            target.capability_packs.push(p);
-                        }
-                    }
-                }
-                if let Some(remove_packs) = opt_string_vec(args, "remove_packs") {
-                    target
-                        .capability_packs
-                        .retain(|p| !remove_packs.iter().any(|r| r == p));
-                }
-
                 if let Some(set_skills) = opt_string_vec(args, "set_skills")
                     .or_else(|| opt_string_vec(args, "extra_skills"))
                 {
@@ -341,6 +329,24 @@ impl Runtime {
                         .retain(|s| !remove_skills.iter().any(|r| r == s));
                 }
 
+                if let Some(set_plugins) = opt_string_vec(args, "set_plugins")
+                    .or_else(|| opt_string_vec(args, "plugins"))
+                {
+                    target.plugins = set_plugins;
+                }
+                if let Some(add_plugins) = opt_string_vec(args, "add_plugins") {
+                    for p in add_plugins {
+                        if !target.plugins.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
+                            target.plugins.push(p);
+                        }
+                    }
+                }
+                if let Some(remove_plugins) = opt_string_vec(args, "remove_plugins") {
+                    target
+                        .plugins
+                        .retain(|p| !remove_plugins.iter().any(|r| r.eq_ignore_ascii_case(p)));
+                }
+
                 target.updated_at = Utc::now();
                 if let Err(e) = self.agents.save(&target) {
                     return ToolExecutionOutput::err(e.to_string());
@@ -351,8 +357,8 @@ impl Runtime {
                     "agent_capabilities_patched",
                     &json!({
                         "target_agent_id": target.id,
-                        "capability_packs": target.capability_packs,
                         "extra_skills": target.extra_skills,
+                        "plugins": target.plugins,
                     }),
                 );
                 self.publish_event(
@@ -403,8 +409,35 @@ impl Runtime {
                 if let Some(peers) = opt_string_vec(args, "collab_peers") {
                     target.collab_peers = peers;
                 }
+                if let Some(plugins) = opt_string_vec(args, "plugins") {
+                    target.plugins = plugins;
+                }
                 if let Some(val) = args.get("model") {
                     target.model = val
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                }
+                if let Some(enabled) = args.get("review_enabled").and_then(Value::as_bool) {
+                    target.review_enabled = enabled;
+                }
+                if let Some(val) = args.get("reviewer_model") {
+                    target.reviewer_model = val
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                }
+                if let Some(val) = args.get("guardian_model") {
+                    target.guardian_model = val
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                }
+                if let Some(val) = args.get("builder_model") {
+                    target.builder_model = val
                         .as_str()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
@@ -488,7 +521,7 @@ impl Runtime {
         events: Option<&mpsc::UnboundedSender<RuntimeEvent>>,
     ) -> Result<Value, DomainError> {
         let target = self.agents.get(target_id)?;
-        if target.is_hub || target.id == HUB_AGENT_ID {
+        if target.is_hub || is_protected_system_agent_id(&target.id) {
             return Err(DomainError::ProtectedHub(target.id));
         }
 
@@ -568,12 +601,12 @@ impl Runtime {
                 .memory
                 .write_memory(&scope, MemoryKind::Fact, seed, MemoryTier::Hot);
         }
-        let missing_packs: Vec<String> = created
-            .capability_packs
+        let missing_plugins: Vec<String> = created
+            .plugins
             .iter()
             .filter(|spec| {
                 crate::capability::parse_capability_id(spec)
-                    .and_then(|id| self.capabilities.load_pack(id).ok().flatten())
+                    .and_then(|id| self.capabilities.load_plugin(id).ok().flatten())
                     .is_none()
             })
             .cloned()
@@ -586,7 +619,8 @@ impl Runtime {
             &json!({
                 "agent_id": created.id,
                 "blueprint_id": blueprint_id,
-                "capability_packs": created.capability_packs,
+                "plugins": created.plugins,
+                "extra_skills": created.extra_skills,
                 "trigger": created.trigger,
                 "owned_projects": created.owned_projects,
             }),
@@ -603,7 +637,7 @@ impl Runtime {
             "ok": true,
             "agent": created,
             "blueprint_id": blueprint_id,
-            "missing_capability_packs": missing_packs,
+            "missing_plugins": missing_plugins,
         }))
     }
 }

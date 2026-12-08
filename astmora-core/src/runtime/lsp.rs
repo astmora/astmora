@@ -83,9 +83,7 @@ impl LspLanguage {
     fn server_candidates(self) -> &'static [(&'static str, &'static [&'static str])] {
         match self {
             Self::Rust => &[("rust-analyzer", &[])],
-            Self::TypeScript | Self::JavaScript => {
-                &[("typescript-language-server", &["--stdio"])]
-            }
+            Self::TypeScript | Self::JavaScript => &[("typescript-language-server", &["--stdio"])],
             Self::Python => &[
                 ("basedpyright-langserver", &["--stdio"]),
                 ("pyright-langserver", &["--stdio"]),
@@ -139,10 +137,18 @@ impl LspManager {
         program: impl Into<PathBuf>,
         args: Vec<String>,
     ) -> Self {
-        let mut overrides = self.inner.overrides.lock().expect("lsp override mutex poisoned");
+        let mut overrides = self
+            .inner
+            .overrides
+            .lock()
+            .expect("lsp override mutex poisoned");
         overrides.insert(lang, (program.into(), args));
         drop(overrides);
-        let mut cache = self.inner.resolved_bins.lock().expect("lsp bin mutex poisoned");
+        let mut cache = self
+            .inner
+            .resolved_bins
+            .lock()
+            .expect("lsp bin mutex poisoned");
         cache.remove(&lang);
         drop(cache);
         self
@@ -151,7 +157,12 @@ impl LspManager {
     pub fn is_enabled() -> bool {
         std::env::var("ASTMORA_LSP")
             .ok()
-            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+            .map(|v| {
+                !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "off" | "no"
+                )
+            })
             .unwrap_or(true)
     }
 
@@ -161,7 +172,11 @@ impl LspManager {
         lang: LspLanguage,
     ) -> Option<(PathBuf, Vec<String>)> {
         {
-            let overrides = self.inner.overrides.lock().expect("lsp override mutex poisoned");
+            let overrides = self
+                .inner
+                .overrides
+                .lock()
+                .expect("lsp override mutex poisoned");
             if let Some(cmd) = overrides.get(&lang) {
                 return Some(cmd.clone());
             }
@@ -181,7 +196,9 @@ impl LspManager {
                 find_workspace_local_bin(workspace_root, workspace_root, bin).map(|path| {
                     (
                         path,
-                        args.iter().map(|s| (*s).to_owned()).collect::<Vec<String>>(),
+                        args.iter()
+                            .map(|s| (*s).to_owned())
+                            .collect::<Vec<String>>(),
                     )
                 })
             }) {
@@ -189,7 +206,11 @@ impl LspManager {
             }
         }
         {
-            let cache = self.inner.resolved_bins.lock().expect("lsp bin mutex poisoned");
+            let cache = self
+                .inner
+                .resolved_bins
+                .lock()
+                .expect("lsp bin mutex poisoned");
             if let Some(hit) = cache.get(&lang) {
                 return hit.clone();
             }
@@ -198,11 +219,17 @@ impl LspManager {
             find_binary_in_path(bin).map(|path| {
                 (
                     path,
-                    args.iter().map(|s| (*s).to_owned()).collect::<Vec<String>>(),
+                    args.iter()
+                        .map(|s| (*s).to_owned())
+                        .collect::<Vec<String>>(),
                 )
             })
         });
-        let mut cache = self.inner.resolved_bins.lock().expect("lsp bin mutex poisoned");
+        let mut cache = self
+            .inner
+            .resolved_bins
+            .lock()
+            .expect("lsp bin mutex poisoned");
         cache.insert(lang, found.clone());
         found
     }
@@ -225,9 +252,7 @@ impl LspManager {
         if !Self::is_enabled() || !workspace_root.is_dir() {
             return;
         }
-        let canon_ws = workspace_root
-            .canonicalize()
-            .unwrap_or(workspace_root);
+        let canon_ws = workspace_root.canonicalize().unwrap_or(workspace_root);
         let lang = if has_manifest_in_tree(&canon_ws, "Cargo.toml") {
             Some(LspLanguage::Rust)
         } else if has_manifest_in_tree(&canon_ws, "tsconfig.json")
@@ -513,7 +538,8 @@ fn attach_diagnostics_to_output_inner(
             d.path, d.line, d.col, d.severity, d.message, d.source
         ));
         if d.line >= 1 {
-            if let Some(lines) = load_diagnostic_file_lines(&mut line_cache, workspace_root, &d.path)
+            if let Some(lines) =
+                load_diagnostic_file_lines(&mut line_cache, workspace_root, &d.path)
             {
                 if let Some(raw_line) = lines.get(d.line - 1) {
                     let (snippet, was_trunc) = truncate_utf8_max_bytes(raw_line, 200);
@@ -643,8 +669,7 @@ impl LspClient {
             Arc::new(Mutex::new(HashMap::new()));
         let diagnostics: Arc<Mutex<HashMap<String, PublishedDiagnostics>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let doc_versions: Arc<Mutex<HashMap<String, i64>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let doc_versions: Arc<Mutex<HashMap<String, i64>>> = Arc::new(Mutex::new(HashMap::new()));
         let (diag_tx, _diag_rx) = watch::channel(0u64);
         let next_rev = Arc::new(AtomicU64::new(1));
 
@@ -698,7 +723,8 @@ impl LspClient {
 
                 if has_id && method.is_none() {
                     if let Some(id) = msg.get("id").and_then(Value::as_i64) {
-                        if let Some(tx) = r_pending.lock().expect("lsp pending poisoned").remove(&id)
+                        if let Some(tx) =
+                            r_pending.lock().expect("lsp pending poisoned").remove(&id)
                         {
                             let _ = tx.send(msg);
                         }
@@ -756,7 +782,12 @@ impl LspClient {
         Ok(client)
     }
 
-    async fn send_request(&self, method: &str, params: Value, budget: Duration) -> Result<Value, String> {
+    async fn send_request(
+        &self,
+        method: &str,
+        params: Value,
+        budget: Duration,
+    ) -> Result<Value, String> {
         let req_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         {
@@ -855,7 +886,11 @@ impl LspClient {
         Ok(())
     }
 
-    async fn request_pull_diagnostics(&self, uri: &str, budget: Duration) -> Option<Vec<RawLspDiagnostic>> {
+    async fn request_pull_diagnostics(
+        &self,
+        uri: &str,
+        budget: Duration,
+    ) -> Option<Vec<RawLspDiagnostic>> {
         let resp = self
             .send_request(
                 "textDocument/diagnostic",
@@ -870,7 +905,8 @@ impl LspClient {
             let code = err.get("code").and_then(Value::as_i64).unwrap_or_default();
             // -32601 MethodNotFound -> server does not actually support pull diagnostics
             if code == -32601 {
-                self.supports_pull_diagnostics.store(false, Ordering::Relaxed);
+                self.supports_pull_diagnostics
+                    .store(false, Ordering::Relaxed);
             }
             return None;
         }
@@ -878,7 +914,9 @@ impl LspClient {
         if result.get("kind").and_then(Value::as_str) == Some("unchanged") {
             return None;
         }
-        result.get("items").map(|_| parse_diagnostic_array(result, "items"))
+        result
+            .get("items")
+            .map(|_| parse_diagnostic_array(result, "items"))
     }
 
     async fn sync_file_and_collect(
@@ -1107,7 +1145,10 @@ impl LspClient {
             if rem.is_zero() {
                 break;
             }
-            if !matches!(tokio::time::timeout(rem, diag_rx.changed()).await, Ok(Ok(()))) {
+            if !matches!(
+                tokio::time::timeout(rem, diag_rx.changed()).await,
+                Ok(Ok(()))
+            ) {
                 break;
             }
         }
@@ -1204,7 +1245,10 @@ fn parse_go_diagnostic_line(
     if trimmed.is_empty() || trimmed.starts_with('#') {
         return None;
     }
-    let trimmed = trimmed.strip_prefix("vet: ").unwrap_or(trimmed).trim_start();
+    let trimmed = trimmed
+        .strip_prefix("vet: ")
+        .unwrap_or(trimmed)
+        .trim_start();
     let go_marker = trimmed.find(".go:")?;
     let raw_file_part = &trimmed[..go_marker + 3];
     let file_part = raw_file_part
@@ -1286,7 +1330,9 @@ async fn check_go_fallback_diagnostics(
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        if let Ok(Ok(out)) = tokio::time::timeout(budget.min(Duration::from_millis(400)), cmd.output()).await {
+        if let Ok(Ok(out)) =
+            tokio::time::timeout(budget.min(Duration::from_millis(400)), cmd.output()).await
+        {
             if !out.status.success() {
                 let stderr = String::from_utf8_lossy(&out.stderr);
                 let mut diags = Vec::new();
@@ -1605,7 +1651,12 @@ fn diagnostic_entry_to_edit_diag(
 fn is_ts_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "ts" | "tsx" | "mts" | "cts"))
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "ts" | "tsx" | "mts" | "cts"
+            )
+        })
 }
 
 fn strip_jsonc_comments_and_trailing_commas(raw: &str) -> String {
@@ -1703,7 +1754,10 @@ fn strip_jsonc_comments_and_trailing_commas(raw: &str) -> String {
 }
 
 fn is_ts_test_path(path: &Path) -> bool {
-    let norm = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    let norm = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
     norm.contains(".test.")
         || norm.contains(".spec.")
         || norm.contains("/tests/")
@@ -1735,7 +1789,12 @@ pub(crate) fn resolve_effective_tsconfig(tsconfig_dir: &Path, edited_paths: &[Pa
 
     let mut candidates: Vec<PathBuf> = Vec::new();
     for item in refs {
-        let Some(ref_path) = item.get("path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+        let Some(ref_path) = item
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
             continue;
         };
         let joined = tsconfig_dir.join(ref_path);
@@ -1848,12 +1907,12 @@ async fn check_ts_js_fallback_diagnostics(
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        let has_tsconfig = find_nearest_manifest_dir(workspace_root, workspace_root, "tsconfig.json")
-            .is_some()
-            || paths.iter().any(|p| {
-                let start_dir = p.parent().unwrap_or(workspace_root);
-                find_nearest_manifest_dir(start_dir, workspace_root, "tsconfig.json").is_some()
-            });
+        let has_tsconfig =
+            find_nearest_manifest_dir(workspace_root, workspace_root, "tsconfig.json").is_some()
+                || paths.iter().any(|p| {
+                    let start_dir = p.parent().unwrap_or(workspace_root);
+                    find_nearest_manifest_dir(start_dir, workspace_root, "tsconfig.json").is_some()
+                });
         let tier1_budget = if has_tsconfig {
             budget.min(Duration::from_millis(1200))
         } else {
@@ -1866,12 +1925,10 @@ async fn check_ts_js_fallback_diagnostics(
                         .into_iter()
                         .filter_map(|item| {
                             let raw_path = item.get("path")?.as_str()?;
-                            let line =
-                                item.get("line").and_then(Value::as_u64).unwrap_or(1).max(1)
-                                    as usize;
-                            let col =
-                                item.get("col").and_then(Value::as_u64).unwrap_or(1).max(1)
-                                    as usize;
+                            let line = item.get("line").and_then(Value::as_u64).unwrap_or(1).max(1)
+                                as usize;
+                            let col = item.get("col").and_then(Value::as_u64).unwrap_or(1).max(1)
+                                as usize;
                             let message = item
                                 .get("msg")
                                 .and_then(Value::as_str)
@@ -1923,13 +1980,20 @@ async fn check_ts_js_fallback_diagnostics(
     };
 
     let mut cmd = Command::new(&tsc_bin);
-    cmd.args(["--noEmit", "--pretty", "false", "--incremental", "false", "-p"])
-        .arg(&effective_tsconfig)
-        .current_dir(tsc_cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+    cmd.args([
+        "--noEmit",
+        "--pretty",
+        "false",
+        "--incremental",
+        "false",
+        "-p",
+    ])
+    .arg(&effective_tsconfig)
+    .current_dir(tsc_cwd)
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
     let Ok(Ok(out)) = tokio::time::timeout(remaining, cmd.output()).await else {
         return Vec::new();
     };
@@ -1961,10 +2025,11 @@ async fn check_rust_fallback_diagnostics(
     if paths.is_empty() || budget.is_zero() {
         return Vec::new();
     }
-    let Some(rs_path) = paths
-        .iter()
-        .find(|p| p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("rs")))
-    else {
+    let Some(rs_path) = paths.iter().find(|p| {
+        p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("rs"))
+    }) else {
         return Vec::new();
     };
     let start_dir = rs_path.parent().unwrap_or(workspace_root);
@@ -1990,8 +2055,7 @@ async fn check_rust_fallback_diagnostics(
     }
 
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let parsed =
-        super::symbols::parse_cargo_json_diagnostics(&stdout, &cargo_dir, workspace_root);
+    let parsed = super::symbols::parse_cargo_json_diagnostics(&stdout, &cargo_dir, workspace_root);
     let edited_display_paths: HashSet<String> = paths
         .iter()
         .map(|p| format_display_path(workspace_root, p))
@@ -2005,7 +2069,10 @@ async fn check_rust_fallback_diagnostics(
     diags
 }
 
-fn check_builtin_syntax_diagnostics(path: &Path, display_path: &str) -> Option<Vec<EditDiagnostic>> {
+fn check_builtin_syntax_diagnostics(
+    path: &Path,
+    display_path: &str,
+) -> Option<Vec<EditDiagnostic>> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     match ext.as_str() {
         "json" => {
@@ -2050,7 +2117,10 @@ fn check_builtin_syntax_diagnostics(path: &Path, display_path: &str) -> Option<V
     }
 }
 
-async fn write_lsp_frame<W: AsyncWriteExt + Unpin>(writer: &mut W, msg: &Value) -> std::io::Result<()> {
+async fn write_lsp_frame<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    msg: &Value,
+) -> std::io::Result<()> {
     let body = serde_json::to_vec(msg).map_err(std::io::Error::other)?;
     let header = format!("Content-Length: {}\r\n\r\n", body.len());
     writer.write_all(header.as_bytes()).await?;
@@ -2310,7 +2380,11 @@ fn find_seed_source_file(workspace_root: &Path, lang: LspLanguage) -> Option<Pat
         }
     }
     let src_dir = workspace_root.join("src");
-    let scan_root = if src_dir.is_dir() { src_dir } else { workspace_root.to_path_buf() };
+    let scan_root = if src_dir.is_dir() {
+        src_dir
+    } else {
+        workspace_root.to_path_buf()
+    };
     let Ok(entries) = std::fs::read_dir(scan_root) else {
         return None;
     };
@@ -2349,8 +2423,12 @@ mod tests {
             .await;
 
         assert_eq!(diags.len(), 2, "expected 2 builtin errors, got {diags:?}");
-        assert!(diags.iter().any(|d| d.path == "broken.json" && d.source == "json" && d.line >= 2));
-        assert!(diags.iter().any(|d| d.path == "broken.yaml" && d.source == "yaml"));
+        assert!(diags
+            .iter()
+            .any(|d| d.path == "broken.json" && d.source == "json" && d.line >= 2));
+        assert!(diags
+            .iter()
+            .any(|d| d.path == "broken.yaml" && d.source == "yaml"));
 
         let mut out = ToolExecutionOutput::ok_json(json!({ "ok": true, "path": "broken.json" }));
         attach_diagnostics_to_output(&mut out, &diags);
@@ -2455,7 +2533,10 @@ process.stdin.on('end', () => process.exit(0));
                 Duration::from_secs(3),
             )
             .await;
-        assert!(diags2.is_empty(), "expected cleared diagnostics after fix: {diags2:?}");
+        assert!(
+            diags2.is_empty(),
+            "expected cleared diagnostics after fix: {diags2:?}"
+        );
     }
 
     #[tokio::test]
@@ -2539,7 +2620,11 @@ process.stdin.on('end', () => process.exit(0));
         );
         std::fs::write(&target_ts, "const PULL_ERR = 1;\n").unwrap();
         let diags = mgr
-            .collect_edit_diagnostics(dir.path(), std::slice::from_ref(&target_ts), Duration::from_secs(3))
+            .collect_edit_diagnostics(
+                dir.path(),
+                std::slice::from_ref(&target_ts),
+                Duration::from_secs(3),
+            )
             .await;
         assert_eq!(diags.len(), 1, "expected 1 pull diagnostic: {diags:?}");
         assert_eq!(diags[0].source, "mock-pull");
@@ -2593,7 +2678,11 @@ process.stdin.on('end', () => process.exit(0));
             "expected real rust-analyzer diagnostics to clear after fix, got {diags_warm:?}"
         );
 
-        std::fs::write(&lib_rs, "pub fn add(a: i32) -> i32 {\n    let x: i32 = true;\n    a + x\n}\n").unwrap();
+        std::fs::write(
+            &lib_rs,
+            "pub fn add(a: i32) -> i32 {\n    let x: i32 = true;\n    a + x\n}\n",
+        )
+        .unwrap();
         let t2 = Instant::now();
         let diags_rebreak = mgr
             .collect_edit_diagnostics(
@@ -2728,7 +2817,9 @@ process.stdin.on('end', () => process.exit(0));
         let parsed: Value = serde_json::from_str(&out.content).unwrap();
         let summary = parsed["diagnostics_summary"].as_str().unwrap();
         assert!(
-            summary.contains("- src/eval.rs:3:9 [error] type `usize` cannot be dereferenced (rust-analyzer)"),
+            summary.contains(
+                "- src/eval.rs:3:9 [error] type `usize` cannot be dereferenced (rust-analyzer)"
+            ),
             "missing header:\n{summary}"
         );
         assert!(
@@ -2764,7 +2855,11 @@ process.stdin.on('end', () => process.exit(0));
         let dir = tempdir().unwrap();
         let pkg_dir = dir.path().join("pkg");
         std::fs::create_dir_all(&pkg_dir).unwrap();
-        std::fs::write(dir.path().join("go.mod"), "module example.com/demo\n\ngo 1.21\n").unwrap();
+        std::fs::write(
+            dir.path().join("go.mod"),
+            "module example.com/demo\n\ngo 1.21\n",
+        )
+        .unwrap();
         let go_file = pkg_dir.join("main.go");
 
         // 1. Syntax error caught quickly via `gofmt -e`
@@ -2803,14 +2898,21 @@ process.stdin.on('end', () => process.exit(0));
         assert_eq!(vet_diags[0].source, "go-vet");
 
         // 3. Valid Go code returns empty diagnostics
-        std::fs::write(&go_file, "package pkg\nfunc Demo() int {\n    return 42\n}\n").unwrap();
+        std::fs::write(
+            &go_file,
+            "package pkg\nfunc Demo() int {\n    return 42\n}\n",
+        )
+        .unwrap();
         let clean_diags = check_go_fallback_diagnostics(
             dir.path(),
             std::slice::from_ref(&go_file),
             Duration::from_millis(5000),
         )
         .await;
-        assert!(clean_diags.is_empty(), "expected clean diagnostics: {clean_diags:?}");
+        assert!(
+            clean_diags.is_empty(),
+            "expected clean diagnostics: {clean_diags:?}"
+        );
     }
 
     #[tokio::test]
@@ -2843,15 +2945,21 @@ process.stdin.on('end', () => process.exit(0));
         .await;
 
         assert!(
-            diags.iter().any(|d| d.path == "src/broken.js" && d.source == "node-check" && d.line == 2),
+            diags
+                .iter()
+                .any(|d| d.path == "src/broken.js" && d.source == "node-check" && d.line == 2),
             "expected node-check diagnostic on src/broken.js line 2: {diags:?}"
         );
         assert!(
-            diags.iter().any(|d| d.path == "src/broken.ts" && d.source == "node-ts" && d.line == 2),
+            diags
+                .iter()
+                .any(|d| d.path == "src/broken.ts" && d.source == "node-ts" && d.line == 2),
             "expected node-ts diagnostic on src/broken.ts line 2: {diags:?}"
         );
         assert!(
-            !diags.iter().any(|d| d.path == "src/valid.js" || d.path == "src/enum_ok.ts"),
+            !diags
+                .iter()
+                .any(|d| d.path == "src/valid.js" || d.path == "src/enum_ok.ts"),
             "valid JS and TS enum/interface must produce zero false positives: {diags:?}"
         );
     }
@@ -2866,12 +2974,27 @@ process.stdin.on('end', () => process.exit(0));
             ("b_bad.js", "export function f(a, b) {\n  return a + ;\n}\n"),
             ("c_ok.mjs", "export const a = 1;\n"),
             ("d_bad.mjs", "export const a = ;\n"),
-            ("e_ok.cjs", "const a = 1;\nif (!a) {\n  return;\n}\nmodule.exports = a;\n"),
-            ("f_bad.cjs", "const a = 1;\nmodule.exports = a;\nexport default a;\n"),
-            ("g_shebang.js", "#!/usr/bin/env node\nconst a = 1;\nmodule.exports = a;\n"),
+            (
+                "e_ok.cjs",
+                "const a = 1;\nif (!a) {\n  return;\n}\nmodule.exports = a;\n",
+            ),
+            (
+                "f_bad.cjs",
+                "const a = 1;\nmodule.exports = a;\nexport default a;\n",
+            ),
+            (
+                "g_shebang.js",
+                "#!/usr/bin/env node\nconst a = 1;\nmodule.exports = a;\n",
+            ),
             ("h_shebang_bad.js", "#!/usr/bin/env node\nconst a = ;\n"),
-            ("i_ts_ok.ts", "export enum Color { Red = 1 }\nexport interface U { id: string }\n"),
-            ("j_ts_bad.ts", "export function f(a: number): number {\n  return a + ;\n}\n"),
+            (
+                "i_ts_ok.ts",
+                "export enum Color { Red = 1 }\nexport interface U { id: string }\n",
+            ),
+            (
+                "j_ts_bad.ts",
+                "export function f(a: number): number {\n  return a + ;\n}\n",
+            ),
             ("k_ts_in_js.js", "function f(a: number) { return a; }\n"),
             ("l_ts_plain.ts", "export const n: number = 1;\n"),
         ];
@@ -2885,12 +3008,8 @@ process.stdin.on('end', () => process.exit(0));
             .collect();
 
         let started = Instant::now();
-        let diags = check_ts_js_fallback_diagnostics(
-            dir.path(),
-            &paths,
-            Duration::from_millis(3000),
-        )
-        .await;
+        let diags =
+            check_ts_js_fallback_diagnostics(dir.path(), &paths, Duration::from_millis(3000)).await;
         let elapsed = started.elapsed();
 
         for (name, line) in [
@@ -2932,14 +3051,29 @@ process.stdin.on('end', () => process.exit(0));
         let src = dir.path().join("src");
 
         let cjs_export = src.join("esm_in_cjs.cjs");
-        std::fs::write(&cjs_export, "const a = 1;\nmodule.exports = a;\nexport default a;\n").unwrap();
+        std::fs::write(
+            &cjs_export,
+            "const a = 1;\nmodule.exports = a;\nexport default a;\n",
+        )
+        .unwrap();
         let shebang_ok = src.join("shebang_ok.js");
-        std::fs::write(&shebang_ok, "#!/usr/bin/env node\nconst a = 1;\nmodule.exports = a;\n")
-            .unwrap();
+        std::fs::write(
+            &shebang_ok,
+            "#!/usr/bin/env node\nconst a = 1;\nmodule.exports = a;\n",
+        )
+        .unwrap();
         let shebang_bad = src.join("shebang_bad.js");
-        std::fs::write(&shebang_bad, "#!/usr/bin/env node\nconst a = 1;\nconst b = ;\n").unwrap();
+        std::fs::write(
+            &shebang_bad,
+            "#!/usr/bin/env node\nconst a = 1;\nconst b = ;\n",
+        )
+        .unwrap();
         let ts_in_js = src.join("ts_in_js.js");
-        std::fs::write(&ts_in_js, "const a = 1;\nfunction f(x: number) { return x; }\n").unwrap();
+        std::fs::write(
+            &ts_in_js,
+            "const a = 1;\nfunction f(x: number) { return x; }\n",
+        )
+        .unwrap();
 
         let diags = check_ts_js_fallback_diagnostics(
             dir.path(),
@@ -2965,14 +3099,20 @@ process.stdin.on('end', () => process.exit(0));
             .find(|d| d.path == "src/shebang_bad.js")
             .unwrap_or_else(|| panic!("expected shebang syntax error: {diags:?}"));
         assert_eq!(shebang.source, "node-check");
-        assert_eq!(shebang.line, 3, "shebang must not shift line numbers: {diags:?}");
+        assert_eq!(
+            shebang.line, 3,
+            "shebang must not shift line numbers: {diags:?}"
+        );
 
         let ts_in_js_diag = diags
             .iter()
             .find(|d| d.path == "src/ts_in_js.js")
             .unwrap_or_else(|| panic!("expected TS-syntax-in-JS diagnostic: {diags:?}"));
         assert_eq!(ts_in_js_diag.source, "node-check");
-        assert_eq!(ts_in_js_diag.line, 2, "TS-in-JS must report node-check line: {diags:?}");
+        assert_eq!(
+            ts_in_js_diag.line, 2,
+            "TS-in-JS must report node-check line: {diags:?}"
+        );
     }
 
     #[tokio::test]
@@ -2982,7 +3122,11 @@ process.stdin.on('end', () => process.exit(0));
         std::fs::create_dir_all(dir.path().join("src")).unwrap();
         std::fs::write(dir.path().join("tsconfig.json"), "{}\n").unwrap();
         let app_ts = dir.path().join("src/app.ts");
-        std::fs::write(&app_ts, "export function demo(x: number): number {\n  return x;\n}\n").unwrap();
+        std::fs::write(
+            &app_ts,
+            "export function demo(x: number): number {\n  return x;\n}\n",
+        )
+        .unwrap();
 
         let mock_tsc = dir.path().join("node_modules/.bin/tsc");
         std::fs::write(
@@ -3043,14 +3187,21 @@ process.stdin.on('end', () => process.exit(0));
             "expected cargo-check diagnostic on src/lib.rs line 2: {err_diags:?}"
         );
 
-        std::fs::write(&lib_rs, "pub fn ok() -> i32 {\n    let x: i32 = 42;\n    x\n}\n").unwrap();
+        std::fs::write(
+            &lib_rs,
+            "pub fn ok() -> i32 {\n    let x: i32 = 42;\n    x\n}\n",
+        )
+        .unwrap();
         let clean_diags = check_rust_fallback_diagnostics(
             dir.path(),
             std::slice::from_ref(&lib_rs),
             Duration::from_millis(10_000),
         )
         .await;
-        assert!(clean_diags.is_empty(), "expected clean cargo-check after fix: {clean_diags:?}");
+        assert!(
+            clean_diags.is_empty(),
+            "expected clean cargo-check after fix: {clean_diags:?}"
+        );
     }
 
     #[test]
@@ -3102,7 +3253,11 @@ process.stdin.on('end', () => process.exit(0));
             return;
         };
         let dir = tempdir().unwrap();
-        std::fs::write(dir.path().join("package.json"), r#"{"name":"pull-cap-test"}"#).unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"pull-cap-test"}"#,
+        )
+        .unwrap();
         let src = dir.path().join("app.ts");
         std::fs::write(&src, "export const x = 1;\n").unwrap();
         let server_js = dir.path().join("mock_lsp.js");

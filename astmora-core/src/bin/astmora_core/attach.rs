@@ -174,14 +174,11 @@ async fn print_session_resume(
         .json()
         .await
         .map_err(|e| format!("parse session JSON: {e}"))?;
-    let entries = val
-        .get("entries")
-        .and_then(Value::as_array)
-        .or_else(|| {
-            val.get("session")
-                .and_then(|s| s.get("entries"))
-                .and_then(Value::as_array)
-        });
+    let entries = val.get("entries").and_then(Value::as_array).or_else(|| {
+        val.get("session")
+            .and_then(|s| s.get("entries"))
+            .and_then(Value::as_array)
+    });
     if let Some(items) = entries {
         let start = items.len().saturating_sub(12);
         println!(
@@ -190,7 +187,10 @@ async fn print_session_resume(
             items.len() - start
         );
         for item in &items[start..] {
-            let role = item.get("role").and_then(Value::as_str).unwrap_or("unknown");
+            let role = item
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
             let content = item
                 .get("content")
                 .and_then(Value::as_str)
@@ -282,7 +282,10 @@ async fn stream_chat_turn(
                         println!();
                     }
                     "error" => {
-                        let msg = ev.get("message").and_then(Value::as_str).unwrap_or("unknown");
+                        let msg = ev
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown");
                         eprintln!("\n[error] {msg}");
                     }
                     _ => {}
@@ -497,8 +500,8 @@ mod tests {
         )
         .unwrap();
 
-        let explicit = resolve_daemon_origin(Some("http://127.0.0.1:9999/"), Some(tmp.path()))
-            .unwrap();
+        let explicit =
+            resolve_daemon_origin(Some("http://127.0.0.1:9999/"), Some(tmp.path())).unwrap();
         assert_eq!(explicit, "http://127.0.0.1:9999");
 
         if std::env::var_os("ASTMORA_DAEMON_URL").is_none() {

@@ -55,10 +55,14 @@ impl ToolErrorCode {
 /// to the canonical tool name registered in the active schema.
 fn suggest_canonical_tool(tool_name: &str) -> Option<&'static str> {
     match tool_name {
-        "run_command" | "bash_command" | "shell" | "execute_command" | "exec" | "terminal" => Some("bash"),
+        "run_command" | "bash_command" | "shell" | "execute_command" | "exec" | "terminal" => {
+            Some("bash")
+        }
         "read_file" | "view_file" | "open_file" | "cat" => Some("read"),
         "write_file" | "create_file" | "save_file" => Some("write"),
-        "edit_file" | "replace_in_file" | "str_replace" | "patch_file" | "apply_patch" => Some("edit"),
+        "edit_file" | "replace_in_file" | "str_replace" | "patch_file" | "apply_patch" => {
+            Some("edit")
+        }
         "search_files" | "grep_search" | "search_code" | "ripgrep" => Some("grep"),
         "find_files" | "list_files" | "glob_files" => Some("glob"),
         _ => None,
@@ -117,7 +121,10 @@ pub(crate) fn split_trailing_hint_blocks(content: &str) -> (&str, &str) {
 /// Remove every injected hint block (closed or truncated) anywhere in `content`.
 /// Returns the borrowed slice when nothing is stripped.
 pub(crate) fn strip_injected_hint_blocks(content: &str) -> std::borrow::Cow<'_, str> {
-    if !INJECTED_HINT_TAGS.iter().any(|t| content.contains(&format!("<{t}"))) {
+    if !INJECTED_HINT_TAGS
+        .iter()
+        .any(|t| content.contains(&format!("<{t}")))
+    {
         return std::borrow::Cow::Borrowed(content);
     }
     let mut out = String::with_capacity(content.len());
@@ -178,7 +185,9 @@ pub fn classify_tool_error_code(tool_name: &str, ok: bool, content: &str) -> Opt
     {
         return Some(ToolErrorCode::PathOutsideWorkspace);
     }
-    if lower.contains("sandbox") || lower.contains("protected") || lower.contains("permission denied")
+    if lower.contains("sandbox")
+        || lower.contains("protected")
+        || lower.contains("permission denied")
     {
         return Some(ToolErrorCode::SandboxDenied);
     }
@@ -479,7 +488,12 @@ mod tests {
                 "file_not_found",
                 "glob",
             ),
-            ("bash", "{\"ok\":false,\"exit_code\":101}", "exec_nonzero", "stderr"),
+            (
+                "bash",
+                "{\"ok\":false,\"exit_code\":101}",
+                "exec_nonzero",
+                "stderr",
+            ),
         ];
 
         let ws = Path::new("/tmp/ws");
@@ -530,7 +544,12 @@ mod tests {
             r#"MoraLink 节点 `ast_01a2` shell 失败: 节点执行超时"#,
         );
         assert_eq!(code, Some(ToolErrorCode::CmdTimeout));
-        let hint = recovery_hint_for_error(code.unwrap(), "bash", &json!({}), Some(Path::new("/tmp/ws")));
+        let hint = recovery_hint_for_error(
+            code.unwrap(),
+            "bash",
+            &json!({}),
+            Some(Path::new("/tmp/ws")),
+        );
         assert!(hint.contains("timed out"), "hint={hint:?}");
         assert!(hint.contains("nohup"), "hint={hint:?}");
         assert!(hint.len() <= 240);
@@ -552,9 +571,16 @@ mod tests {
                 r#"{"ok":false,"error_code":"tool_error","error":"unknown or unauthorized tool"}"#,
             );
             assert_eq!(code, Some(ToolErrorCode::UnknownTool), "alias={alias}");
-            let hint =
-                recovery_hint_for_error(code.unwrap(), alias, &json!({}), Some(Path::new("/tmp/ws")));
-            assert!(hint.contains(&format!("`{canonical}`")), "alias={alias} hint={hint:?}");
+            let hint = recovery_hint_for_error(
+                code.unwrap(),
+                alias,
+                &json!({}),
+                Some(Path::new("/tmp/ws")),
+            );
+            assert!(
+                hint.contains(&format!("`{canonical}`")),
+                "alias={alias} hint={hint:?}"
+            );
             assert!(hint.len() <= 240);
         }
     }
@@ -580,7 +606,11 @@ mod tests {
             r#"{"ok":false,"error":"MoraLink 节点 shell 失败: HTTP request error: connection refused"}"#,
         ] {
             let code = classify_tool_error_code("bash", false, content);
-            assert_eq!(code, Some(ToolErrorCode::RemoteTransportError), "content={content}");
+            assert_eq!(
+                code,
+                Some(ToolErrorCode::RemoteTransportError),
+                "content={content}"
+            );
         }
         let hint = recovery_hint_for_error(
             ToolErrorCode::RemoteTransportError,
@@ -594,25 +624,50 @@ mod tests {
 
     #[test]
     fn chinese_approval_timeout_maps_to_approval_timeout() {
-        let code = classify_tool_error_code("bash", false, r#"{"ok":false,"error":"approval 审批超时"}"#);
+        let code =
+            classify_tool_error_code("bash", false, r#"{"ok":false,"error":"approval 审批超时"}"#);
         assert_eq!(code, Some(ToolErrorCode::ApprovalTimeout));
     }
 
     #[test]
     fn new_error_codes_serialize_as_snake_case_strings() {
         assert_eq!(ToolErrorCode::UnknownTool.as_str(), "unknown_tool");
-        assert_eq!(ToolErrorCode::RemoteTransportError.as_str(), "remote_transport_error");
-        for tool in ["bash", "read", "edit", "write", "grep", "glob", "apply_patch", "run_command", "mystery_tool"] {
-            for code in [ToolErrorCode::UnknownTool, ToolErrorCode::RemoteTransportError, ToolErrorCode::CmdTimeout] {
-                let hint = recovery_hint_for_error(code, tool, &json!({}), Some(Path::new("/tmp/ws")));
-                assert!(hint.len() <= 240, "tool={tool} code={:?} len={} hint={hint:?}", code, hint.len());
+        assert_eq!(
+            ToolErrorCode::RemoteTransportError.as_str(),
+            "remote_transport_error"
+        );
+        for tool in [
+            "bash",
+            "read",
+            "edit",
+            "write",
+            "grep",
+            "glob",
+            "apply_patch",
+            "run_command",
+            "mystery_tool",
+        ] {
+            for code in [
+                ToolErrorCode::UnknownTool,
+                ToolErrorCode::RemoteTransportError,
+                ToolErrorCode::CmdTimeout,
+            ] {
+                let hint =
+                    recovery_hint_for_error(code, tool, &json!({}), Some(Path::new("/tmp/ws")));
+                assert!(
+                    hint.len() <= 240,
+                    "tool={tool} code={:?} len={} hint={hint:?}",
+                    code,
+                    hint.len()
+                );
             }
         }
     }
 
     // ---- 工单 #7: runtime-injected `<experience-hints>` tail blocks must not pollute classification ----
 
-    const HINT_TAIL_TIMEOUT: &str = "\n\n<experience-hints trigger=\"tool-error\">\n- 60s 超时 规范\n</experience-hints>";
+    const HINT_TAIL_TIMEOUT: &str =
+        "\n\n<experience-hints trigger=\"tool-error\">\n- 60s 超时 规范\n</experience-hints>";
 
     #[test]
     fn experience_hint_tail_with_timeout_text_does_not_turn_edit_ambiguous_into_cmd_timeout() {
@@ -636,13 +691,24 @@ mod tests {
         enrich_tool_error_output("edit", &json!({}), Some(Path::new("/tmp/ws")), &mut out);
         assert_eq!(out.error_code.as_deref(), Some("edit_ambiguous"));
         // Prefix must still be a single valid JSON object (no double-encoded string wrapping).
-        let json_end = out.content.find("</experience-hints>").expect("tail preserved") + "</experience-hints>".len();
+        let json_end = out
+            .content
+            .find("</experience-hints>")
+            .expect("tail preserved")
+            + "</experience-hints>".len();
         let tail = &out.content[out.content.len() - HINT_TAIL_TIMEOUT.len()..];
-        assert_eq!(tail, HINT_TAIL_TIMEOUT, "trailing hints must be appended verbatim");
+        assert_eq!(
+            tail, HINT_TAIL_TIMEOUT,
+            "trailing hints must be appended verbatim"
+        );
         let head = out.content[..out.content.len() - HINT_TAIL_TIMEOUT.len()].trim_end();
-        let parsed: Value = serde_json::from_str(head).expect("head must parse as JSON (no double escaping)");
+        let parsed: Value =
+            serde_json::from_str(head).expect("head must parse as JSON (no double escaping)");
         assert_eq!(parsed["error_code"], "edit_ambiguous");
-        assert!(parsed["error"].is_string(), "original error must stay a plain string");
+        assert!(
+            parsed["error"].is_string(),
+            "original error must stay a plain string"
+        );
         assert!(json_end > 0);
     }
 
@@ -651,7 +717,11 @@ mod tests {
         let content = r#"{"error":"MoraLink 节点 shell 失败: HTTP request error: error sending request for url (http://x/y)","ok":false}"#.to_owned()
             + "\n\n<experience-hints trigger=\"tool-error\">\n- 60s 超时\n</experience-hints>";
         let code = classify_tool_error_code("bash", false, &content);
-        assert_eq!(code, Some(ToolErrorCode::RemoteTransportError), "got {code:?}");
+        assert_eq!(
+            code,
+            Some(ToolErrorCode::RemoteTransportError),
+            "got {code:?}"
+        );
     }
 
     #[test]
@@ -663,15 +733,24 @@ mod tests {
         let code = classify_tool_error_code("bash", false, &content);
         assert_eq!(code, Some(ToolErrorCode::ExecNonzero), "got {code:?}");
 
-        let mut out = ToolExecutionOutput { ok: false, content, images: Vec::new(), tool_path: None, tool_paths: Vec::new(), fork_done_summary: None, compact_applied: None, error_code: None, spilled_path: None };
+        let mut out = ToolExecutionOutput {
+            ok: false,
+            content,
+            images: Vec::new(),
+            tool_path: None,
+            tool_paths: Vec::new(),
+            fork_done_summary: None,
+            compact_applied: None,
+            error_code: None,
+            spilled_path: None,
+        };
         enrich_tool_error_output("bash", &json!({}), Some(Path::new("/tmp/ws")), &mut out);
         assert_eq!(out.error_code.as_deref(), Some("exec_nonzero"));
         let (head, tail) = split_trailing_hint_blocks(&out.content);
         let parsed: Value = serde_json::from_str(head).expect("head must be one JSON object");
         assert_eq!(parsed["error_code"], "exec_nonzero");
         assert_eq!(
-            parsed["error"],
-            "/workspace/.astmora-dev/last_promote.log\n\n[exit_code=1]",
+            parsed["error"], "/workspace/.astmora-dev/last_promote.log\n\n[exit_code=1]",
             "error must hold only the raw body without hint text"
         );
         assert!(tail.starts_with("\n\n<experience-hints"), "tail={tail:?}");
@@ -703,13 +782,17 @@ mod tests {
         let (plain, none) = split_trailing_hint_blocks("plain text without hints");
         assert_eq!((plain, none), ("plain text without hints", ""));
         let stripped = strip_injected_hint_blocks("a\n\n<kb-hints>\nx\n</kb-hints>\nb");
-        assert!(!stripped.contains("kb-hints") && stripped.starts_with("a") && stripped.ends_with("b"), "{stripped:?}");
+        assert!(
+            !stripped.contains("kb-hints") && stripped.starts_with("a") && stripped.ends_with("b"),
+            "{stripped:?}"
+        );
     }
 
     #[test]
     fn hint_block_quoted_mid_body_is_not_mistaken_for_a_trailing_suffix() {
         // An error that merely *mentions* a hint block, with real text after it, must be left intact.
-        let c = "old_text not found after <experience-hints>demo</experience-hints> in experiences.rs";
+        let c =
+            "old_text not found after <experience-hints>demo</experience-hints> in experiences.rs";
         assert_eq!(split_trailing_hint_blocks(c), (c, ""));
         assert_eq!(
             classify_tool_error_code("edit", false, c),
@@ -718,7 +801,10 @@ mod tests {
         // Mid-body block + a genuine trailing block: only the trailing one is split off.
         let mixed = "old_text not found after <kb-hints>demo</kb-hints> in docs.md\n\n<experience-hints trigger=\"tool-error\">\n- x\n</experience-hints>";
         let (body, tail) = split_trailing_hint_blocks(mixed);
-        assert_eq!(body, "old_text not found after <kb-hints>demo</kb-hints> in docs.md");
+        assert_eq!(
+            body,
+            "old_text not found after <kb-hints>demo</kb-hints> in docs.md"
+        );
         assert!(tail.starts_with("\n\n<experience-hints") && tail.ends_with("</experience-hints>"));
     }
 }

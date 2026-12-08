@@ -91,7 +91,10 @@ pub(super) fn push_section_header(
     }
     let mut spans = vec![
         Span::styled("─ ", sbg.fg(BORDER)),
-        Span::styled(title.to_owned(), sbg.fg(SUBTLE).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            title.to_owned(),
+            sbg.fg(SUBTLE).add_modifier(Modifier::BOLD),
+        ),
     ];
     let title_w = 2 + UnicodeWidthStr::width(title);
     let badge_w = badge
@@ -247,7 +250,10 @@ pub(super) fn sidebar_lines_with_hits(
         ("API ", TOOL, model)
     };
     lines.push(Line::from(vec![
-        Span::styled(engine_tag, sbg.fg(engine_color).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            engine_tag,
+            sbg.fg(engine_color).add_modifier(Modifier::BOLD),
+        ),
         Span::styled(
             truncate_width(
                 if shown_model.is_empty() {
@@ -277,11 +283,17 @@ pub(super) fn sidebar_lines_with_hits(
                 Span::styled(usage, sbg.fg(SUBTLE)),
             ]));
         } else {
-            lines.push(Line::styled(truncate_width(&turn_text, width), sbg.fg(MUTED)));
+            lines.push(Line::styled(
+                truncate_width(&turn_text, width),
+                sbg.fg(MUTED),
+            ));
             lines.push(Line::styled(truncate_width(&usage, width), sbg.fg(SUBTLE)));
         }
     } else {
-        lines.push(Line::styled(truncate_width(&turn_text, width), sbg.fg(MUTED)));
+        lines.push(Line::styled(
+            truncate_width(&turn_text, width),
+            sbg.fg(MUTED),
+        ));
     }
 
     // 2. Context Watermark Gauge
@@ -301,7 +313,9 @@ pub(super) fn sidebar_lines_with_hits(
         let ratio = b.usage_ratio.clamp(0.0, 1.0);
         let pct = (ratio * 100.0).round() as u32;
         let pct_label = format!(" {pct:>3}%");
-        let bar_w = width.saturating_sub(UnicodeWidthStr::width(pct_label.as_str())).max(6);
+        let bar_w = width
+            .saturating_sub(UnicodeWidthStr::width(pct_label.as_str()))
+            .max(6);
         let filled = ((ratio * bar_w as f32).round() as usize).min(bar_w);
         let bar_color = if b.hard_exceeded {
             ROSE
@@ -332,14 +346,20 @@ pub(super) fn sidebar_lines_with_hits(
                     Span::styled(pruned, sbg.fg(ADD)),
                 ]));
             } else {
-                lines.push(Line::styled(truncate_width(&tok_summary, width), sbg.fg(MUTED)));
+                lines.push(Line::styled(
+                    truncate_width(&tok_summary, width),
+                    sbg.fg(MUTED),
+                ));
                 lines.push(Line::styled(
                     truncate_width(&format!("0-Token {pruned}"), width),
                     sbg.fg(ADD),
                 ));
             }
         } else {
-            lines.push(Line::styled(truncate_width(&tok_summary, width), sbg.fg(MUTED)));
+            lines.push(Line::styled(
+                truncate_width(&tok_summary, width),
+                sbg.fg(MUTED),
+            ));
         }
     } else {
         lines.push(Line::styled("等待首轮采样…", sbg.fg(SUBTLE)));
@@ -388,10 +408,16 @@ pub(super) fn sidebar_lines_with_hits(
             HubTaskKind::SessionCompact => "异步整理",
             HubTaskKind::General => "中枢任务",
         };
-        let detail = format!("{kind_label} {}/{}", task.target_agent_id, task.target_session_id);
+        let detail = format!(
+            "{kind_label} {}/{}",
+            task.target_agent_id, task.target_session_id
+        );
         lines.push(Line::from(vec![
             Span::styled(format!("{spin} "), sbg.fg(LAVENDER)),
-            Span::styled(truncate_width(&detail, width.saturating_sub(2)), sbg.fg(LAVENDER)),
+            Span::styled(
+                truncate_width(&detail, width.saturating_sub(2)),
+                sbg.fg(LAVENDER),
+            ),
         ]));
     }
 
@@ -459,10 +485,8 @@ pub(super) fn sidebar_lines_with_hits(
                     });
                 let prefix = format!("◎ {when} ");
                 let pref_w = UnicodeWidthStr::width(prefix.as_str());
-                let body = truncate_width(
-                    sched.content.trim(),
-                    width.saturating_sub(pref_w).max(4),
-                );
+                let body =
+                    truncate_width(sched.content.trim(), width.saturating_sub(pref_w).max(4));
                 lines.push(Line::from(vec![
                     Span::styled("◎ ", sbg.fg(GOLD)),
                     Span::styled(format!("{when} "), sbg.fg(SUBTLE)),
@@ -516,7 +540,13 @@ pub(super) fn sidebar_lines_with_hits(
         } else {
             SUBTLE
         };
-        push_section_header(&mut lines, "主会话 DAG", Some((badge, badge_col)), width, sbg);
+        push_section_header(
+            &mut lines,
+            "主会话 DAG",
+            Some((badge, badge_col)),
+            width,
+            sbg,
+        );
         for dag in screen.telemetry.active_dags.iter().take(2) {
             let done = dag
                 .nodes
@@ -558,12 +588,12 @@ pub(super) fn sidebar_lines_with_hits(
     }
 
     // 4. Workspace & Capabilities
-    let pack_badge = if screen.telemetry.packs.is_empty() {
+    let plugin_badge = if screen.telemetry.plugins.is_empty() {
         None
     } else {
-        Some((format!("{} packs", screen.telemetry.packs.len()), LAVENDER))
+        Some((format!("{} plugins", screen.telemetry.plugins.len()), LAVENDER))
     };
-    push_section_header(&mut lines, "工作区与能力", pack_badge, width, sbg);
+    push_section_header(&mut lines, "工作区与能力", plugin_badge, width, sbg);
     let ws_short = shorten_home(&screen.workspace_root);
     lines.push(Line::from(vec![
         Span::styled("▸ ", sbg.fg(PROMPT)),
@@ -572,14 +602,14 @@ pub(super) fn sidebar_lines_with_hits(
             sbg.fg(FG),
         ),
     ]));
-    if screen.telemetry.packs.is_empty() {
-        lines.push(Line::styled("  未挂载能力包", sbg.fg(SUBTLE)));
+    if screen.telemetry.plugins.is_empty() {
+        lines.push(Line::styled("  未挂载插件", sbg.fg(SUBTLE)));
     } else {
-        // Flow-wrap capability pack pills cleanly across lines so none are truncated off.
+        // Flow-wrap plugin pills cleanly across lines so none are truncated off.
         let mut row_spans: Vec<Span<'static>> = vec![Span::styled("◈ ", sbg.fg(LAVENDER))];
         let mut row_w = 2usize;
-        for (idx, pack) in screen.telemetry.packs.iter().enumerate() {
-            let pill = format!(" {pack} ");
+        for (idx, plugin) in screen.telemetry.plugins.iter().enumerate() {
+            let pill = format!(" {plugin} ");
             let pill_w = UnicodeWidthStr::width(pill.as_str());
             let sep_w = if row_w > 2 { 1 } else { 0 };
             if row_w > 2 && row_w + sep_w + pill_w > width {
@@ -592,13 +622,16 @@ pub(super) fn sidebar_lines_with_hits(
                 row_w += 1;
             }
             let shown_pill = if pill_w > width.saturating_sub(2) {
-                format!(" {} ", truncate_width(pack, width.saturating_sub(4).max(1)))
+                format!(" {} ", truncate_width(plugin, width.saturating_sub(4).max(1)))
             } else {
                 pill
             };
             let shown_w = UnicodeWidthStr::width(shown_pill.as_str());
             let fg_col = if idx == 0 { LAVENDER } else { FG };
-            row_spans.push(Span::styled(shown_pill, Style::default().fg(fg_col).bg(CODE_BG)));
+            row_spans.push(Span::styled(
+                shown_pill,
+                Style::default().fg(fg_col).bg(CODE_BG),
+            ));
             row_w += shown_w;
         }
         if row_spans.len() > 1 {
@@ -659,7 +692,10 @@ pub(super) fn sidebar_lines_with_hits(
             Some(("干净".to_owned(), PROMPT))
         };
         push_section_header(&mut lines, "Git 变更", git_badge, width, sbg);
-        git_hits.push((lines.len().saturating_sub(1), SidebarGitHit::WorkingTree(None)));
+        git_hits.push((
+            lines.len().saturating_sub(1),
+            SidebarGitHit::WorkingTree(None),
+        ));
 
         // Branch + ahead/behind + worktree count line
         let mut branch_spans = vec![
@@ -687,8 +723,14 @@ pub(super) fn sidebar_lines_with_hits(
             let stats_w = UnicodeWidthStr::width(stats.as_str());
             if left_w + stats_w + 1 <= width {
                 branch_spans.push(Span::styled(" ".repeat(width - left_w - stats_w), sbg));
-                branch_spans.push(Span::styled(format!(" +{}", gs.total_additions), sbg.fg(ADD)));
-                branch_spans.push(Span::styled(format!(" -{}", gs.total_deletions), sbg.fg(DELETE)));
+                branch_spans.push(Span::styled(
+                    format!(" +{}", gs.total_additions),
+                    sbg.fg(ADD),
+                ));
+                branch_spans.push(Span::styled(
+                    format!(" -{}", gs.total_deletions),
+                    sbg.fg(DELETE),
+                ));
             }
         }
         git_hits.push((lines.len(), SidebarGitHit::WorkingTree(None)));
@@ -729,7 +771,8 @@ pub(super) fn sidebar_lines_with_hits(
                 };
                 let stats_w = UnicodeWidthStr::width(stats.as_str());
                 let shown = truncate_middle_path(&f.path, width.saturating_sub(2 + stats_w).max(1));
-                let gap = width.saturating_sub(2 + UnicodeWidthStr::width(shown.as_str()) + stats_w);
+                let gap =
+                    width.saturating_sub(2 + UnicodeWidthStr::width(shown.as_str()) + stats_w);
                 let mut row = vec![
                     Span::styled(
                         format!("{} ", kind.badge()),
@@ -742,7 +785,10 @@ pub(super) fn sidebar_lines_with_hits(
                     row.push(Span::styled(format!(" +{}", f.additions), sbg.fg(ADD)));
                     row.push(Span::styled(format!(" -{}", f.deletions), sbg.fg(DELETE)));
                 }
-                git_hits.push((lines.len(), SidebarGitHit::WorkingTree(Some(f.path.clone()))));
+                git_hits.push((
+                    lines.len(),
+                    SidebarGitHit::WorkingTree(Some(f.path.clone())),
+                ));
                 lines.push(Line::from(row));
             }
             if gs.files.len() > 6 {
@@ -787,8 +833,7 @@ pub(super) fn sidebar_lines_with_hits(
         .rev()
         .filter(|n| {
             n.trace.as_ref().is_some_and(|t| {
-                !t.key.starts_with("thinking-")
-                    && !(has_forks && n.text == "session_open")
+                !t.key.starts_with("thinking-") && !(has_forks && n.text == "session_open")
             })
         })
         .take(6)

@@ -121,8 +121,8 @@ pub const SLASH_SPECS: &[SlashSpec] = &[
         key: "",
     },
     SlashSpec {
-        cmd: "/packs",
-        desc: "查看已加载能力包与扩展插座",
+        cmd: "/plugins",
+        desc: "查看已加载插件与扩展插座",
         key: "",
     },
     SlashSpec {
@@ -292,7 +292,7 @@ pub enum PaletteAction {
     ToggleSubWindows,
     ClearFinishedSubWindows,
     InspectContext,
-    ListPacks,
+    ListPlugins,
     CopyReply,
     CopyCode,
     ReloadTimeline,
@@ -445,11 +445,11 @@ pub const PALETTE_ITEMS: &[PaletteItem] = &[
         action: PaletteAction::InspectContext,
     },
     PaletteItem {
-        title: "查看能力包与扩展插座",
-        cmd: "/packs",
-        alias: "packs capabilities skills plugins hooks",
+        title: "查看插件与扩展插座",
+        cmd: "/plugins",
+        alias: "capabilities skills plugins hooks",
         shortcut: "",
-        action: PaletteAction::ListPacks,
+        action: PaletteAction::ListPlugins,
     },
     PaletteItem {
         title: "复制最后一条回复",
@@ -672,7 +672,7 @@ pub struct AgentChoice {
     pub id: String,
     pub name: String,
     pub is_hub: bool,
-    pub packs: Vec<String>,
+    pub plugins: Vec<String>,
 }
 
 pub struct AgentPicker {
@@ -692,9 +692,7 @@ impl AgentPicker {
                 q.is_empty()
                     || a.id.to_ascii_lowercase().contains(&q)
                     || a.name.to_ascii_lowercase().contains(&q)
-                    || a.packs
-                        .iter()
-                        .any(|p| p.to_ascii_lowercase().contains(&q))
+                    || a.plugins.iter().any(|p| p.to_ascii_lowercase().contains(&q))
             })
             .map(|(idx, _)| idx)
             .collect()
@@ -737,7 +735,7 @@ pub fn draw_agent_picker(frame: &mut Frame, area: Rect, picker: &AgentPicker) {
     let search = if picker.filter.is_empty() {
         Line::from(vec![
             Span::styled("❯ ", Style::default().fg(ACCENT)),
-            Span::styled("筛选智能体或能力包…", Style::default().fg(SUBTLE)),
+            Span::styled("筛选智能体或插件…", Style::default().fg(SUBTLE)),
             Span::styled("▍", Style::default().fg(ACCENT)),
         ])
     } else {
@@ -794,9 +792,9 @@ pub fn draw_agent_picker(frame: &mut Frame, area: Rect, picker: &AgentPicker) {
                         Style::default().fg(PINK).add_modifier(Modifier::BOLD),
                     ));
                 }
-                if !a.packs.is_empty() {
+                if !a.plugins.is_empty() {
                     spans.push(Span::styled(
-                        format!("  {}", a.packs.join(", ")),
+                        format!("  {}", a.plugins.join(", ")),
                         Style::default().fg(MUTED),
                     ));
                 }
@@ -842,7 +840,7 @@ pub struct BlueprintChoice {
     pub id: String,
     pub name: String,
     pub description: String,
-    pub packs: Vec<String>,
+    pub plugins: Vec<String>,
 }
 
 pub struct BlueprintPicker {
@@ -862,9 +860,7 @@ impl BlueprintPicker {
                     || b.id.to_ascii_lowercase().contains(&q)
                     || b.name.to_ascii_lowercase().contains(&q)
                     || b.description.to_ascii_lowercase().contains(&q)
-                    || b.packs
-                        .iter()
-                        .any(|p| p.to_ascii_lowercase().contains(&q))
+                    || b.plugins.iter().any(|p| p.to_ascii_lowercase().contains(&q))
             })
             .map(|(i, _)| i)
             .collect()
@@ -907,7 +903,7 @@ pub fn draw_blueprint_picker(frame: &mut Frame, area: Rect, picker: &BlueprintPi
     let search = if picker.filter.is_empty() {
         Line::from(vec![
             Span::styled("❯ ", Style::default().fg(PROMPT)),
-            Span::styled("筛选专家蓝图或能力包…", Style::default().fg(SUBTLE)),
+            Span::styled("筛选专家蓝图或插件…", Style::default().fg(SUBTLE)),
             Span::styled("▍", Style::default().fg(PROMPT)),
         ])
     } else {
@@ -952,9 +948,9 @@ pub fn draw_blueprint_picker(frame: &mut Frame, area: Rect, picker: &BlueprintPi
                     ),
                     Span::styled(format!("({})", b.id), Style::default().fg(MUTED)),
                 ];
-                if !b.packs.is_empty() {
+                if !b.plugins.is_empty() {
                     spans.push(Span::styled(
-                        format!("  [{}]", truncate_width(&b.packs.join(", "), 28)),
+                        format!("  [{}]", truncate_width(&b.plugins.join(", "), 28)),
                         Style::default().fg(TOOL),
                     ));
                 }
@@ -1017,9 +1013,13 @@ impl ModelTab {
 pub enum ModelChoiceKind {
     Auto,
     /// Non-selectable collapsible header for a prefix group of API models.
-    ApiGroup { group_key: String },
+    ApiGroup {
+        group_key: String,
+    },
     /// Concrete API model belonging to `group_key`.
-    ApiModel { group_key: String },
+    ApiModel {
+        group_key: String,
+    },
     /// Top-level ACP engine (selecting runs that engine with its default model).
     AcpEngine,
     /// Concrete sub-model nested under an ACP engine (`acp:<id>/<model>`).
@@ -1094,9 +1094,7 @@ pub fn api_model_prefix_group(model_id: &str) -> (String, String) {
     let lower = raw_token.to_ascii_lowercase();
     // Handle OpenAI o-series (`o1`, `o3`, `o4`, ...)
     if matches!(lower.as_str(), "o1" | "o3" | "o4")
-        || (lower.starts_with('o')
-            && lower.len() == 2
-            && lower.as_bytes()[1].is_ascii_digit())
+        || (lower.starts_with('o') && lower.len() == 2 && lower.as_bytes()[1].is_ascii_digit())
     {
         return ("openai-o".to_owned(), "OpenAI-o".to_owned());
     }
@@ -1581,7 +1579,11 @@ pub fn draw_at_popup(
     let title = if query.is_empty() {
         " @ 引用工作区文件 (Tab/⏎ 补全) ".to_owned()
     } else {
-        format!(" @ 匹配 `{}` ({}) ", truncate_width(query, 24), matches.len())
+        format!(
+            " @ 匹配 `{}` ({}) ",
+            truncate_width(query, 24),
+            matches.len()
+        )
     };
     let mut state = ListState::default();
     state.select(Some(selected.min(matches.len().saturating_sub(1))));
@@ -1866,7 +1868,10 @@ pub fn draw_rewind_picker(frame: &mut Frame, area: Rect, picker: &RewindPicker) 
                     .add_modifier(Modifier::BOLD),
             )
         } else {
-            Span::styled(" 代码 + 对话一起回滚 ", Style::default().fg(MUTED).bg(SURFACE))
+            Span::styled(
+                " 代码 + 对话一起回滚 ",
+                Style::default().fg(MUTED).bg(SURFACE),
+            )
         },
     ]);
     frame.render_widget(
@@ -1924,7 +1929,9 @@ pub fn draw_rewind_picker(frame: &mut Frame, area: Rect, picker: &RewindPicker) 
             .collect();
         let mut state = ListState::default();
         state.select(Some(
-            picker.selected.min(picker.checkpoints.len().saturating_sub(1)),
+            picker
+                .selected
+                .min(picker.checkpoints.len().saturating_sub(1)),
         ));
         frame.render_stateful_widget(
             List::new(items)
@@ -1985,7 +1992,7 @@ pub struct WelcomeInfo<'a> {
     pub session: &'a str,
     pub model: &'a str,
     pub workspace: &'a Path,
-    pub packs: &'a [String],
+    pub plugins: &'a [String],
     pub version: &'a str,
 }
 
@@ -2070,18 +2077,19 @@ pub fn draw_welcome(frame: &mut Frame, area: Rect, info: &WelcomeInfo<'_>) {
         PROMPT,
         inner_w,
     ));
-    let packs_label = if info.packs.is_empty() {
+    let plugins_label = if info.plugins.is_empty() {
         "无".to_owned()
     } else {
-        info.packs.join(" · ")
+        info.plugins.join(" · ")
     };
-    lines.push(welcome_row("能力包", &packs_label, LAVENDER, inner_w));
+    lines.push(welcome_row("插件", &plugins_label, LAVENDER, inner_w));
 
     if !compact && inner.height >= 10 {
         lines.push(Line::raw(""));
     }
     if inner.height >= 8 {
-        let hint = "/ 斜杠命令 · Ctrl+K 面板 · Ctrl+O 展开步骤 · Ctrl+B 遥测侧栏 · Shift+Enter 换行";
+        let hint =
+            "/ 斜杠命令 · Ctrl+K 面板 · Ctrl+O 展开步骤 · Ctrl+B 遥测侧栏 · Shift+Enter 换行";
         for row in wrap_text(hint, inner_w.max(1)) {
             lines.push(Line::styled(row, Style::default().fg(SUBTLE).bg(SURFACE)));
         }
@@ -2143,7 +2151,10 @@ pub fn draw_approval_modal(
     } else {
         String::new()
     };
-    let title = format!(" ⚠ 安全操作审批 · {} [{risk_label}]{queue_suffix} ", modal.tool_name);
+    let title = format!(
+        " ⚠ 安全操作审批 · {} [{risk_label}]{queue_suffix} ",
+        modal.tool_name
+    );
     let block = Block::default()
         .title(Span::styled(
             title,
@@ -2185,7 +2196,10 @@ pub fn draw_approval_modal(
         ),
     ]));
     lines.push(Line::raw(""));
-    for wrapped in wrap_text(&modal.reason, inner_w.max(20)).into_iter().take(3) {
+    for wrapped in wrap_text(&modal.reason, inner_w.max(20))
+        .into_iter()
+        .take(3)
+    {
         lines.push(Line::from(Span::styled(
             wrapped,
             Style::default().fg(GOLD).bg(SURFACE),
@@ -2286,13 +2300,13 @@ mod tests {
                     id: "intelligence-hub".into(),
                     name: "智能中枢".into(),
                     is_hub: true,
-                    packs: vec!["coding".into()],
+                    plugins: vec!["browser".into()],
                 },
                 AgentChoice {
                     id: "writer".into(),
                     name: "Chief Writer".into(),
                     is_hub: false,
-                    packs: vec!["writing".into()],
+                    plugins: vec!["writing".into()],
                 },
             ],
             filter: "writ".into(),
@@ -2301,12 +2315,30 @@ mod tests {
         };
         assert_eq!(ap.filtered_indices(), vec![1]);
 
-        assert_eq!(api_model_prefix_group("MiniMax-M2.5"), ("minimax".into(), "MiniMax".into()));
-        assert_eq!(api_model_prefix_group("claude-haiku-4-5-20251001"), ("claude".into(), "Claude".into()));
-        assert_eq!(api_model_prefix_group("glm-5.3"), ("glm".into(), "GLM".into()));
-        assert_eq!(api_model_prefix_group("qwen3-coder"), ("qwen".into(), "Qwen".into()));
-        assert_eq!(api_model_prefix_group("o3-mini"), ("openai-o".into(), "OpenAI-o".into()));
-        assert_eq!(api_model_prefix_group("anthropic/claude-opus-4"), ("anthropic".into(), "Anthropic".into()));
+        assert_eq!(
+            api_model_prefix_group("MiniMax-M2.5"),
+            ("minimax".into(), "MiniMax".into())
+        );
+        assert_eq!(
+            api_model_prefix_group("claude-haiku-4-5-20251001"),
+            ("claude".into(), "Claude".into())
+        );
+        assert_eq!(
+            api_model_prefix_group("glm-5.3"),
+            ("glm".into(), "GLM".into())
+        );
+        assert_eq!(
+            api_model_prefix_group("qwen3-coder"),
+            ("qwen".into(), "Qwen".into())
+        );
+        assert_eq!(
+            api_model_prefix_group("o3-mini"),
+            ("openai-o".into(), "OpenAI-o".into())
+        );
+        assert_eq!(
+            api_model_prefix_group("anthropic/claude-opus-4"),
+            ("anthropic".into(), "Anthropic".into())
+        );
 
         let mut expanded = HashSet::new();
         expanded.insert("glm".to_owned());

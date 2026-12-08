@@ -74,7 +74,8 @@ impl Runtime {
             .unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = guard.get_mut(&key) {
             if entry.watermark_seq == watermark_seq && entry.kb_provider_id == kb_provider_id {
-                let delta = compute_hot_memory_delta(&entry.last_seen_live_markdown, &live_markdown);
+                let delta =
+                    compute_hot_memory_delta(&entry.last_seen_live_markdown, &live_markdown);
                 entry.last_seen_live_markdown = live_markdown;
                 return (entry.markdown.clone(), delta);
             }
@@ -125,7 +126,6 @@ impl Runtime {
         }
         state.notes.clone()
     }
-
 
     pub fn embed_memory_record_async(&self, record_id: String, content: String) {
         self.spawn_embed_memory_record(record_id, content);
@@ -207,7 +207,8 @@ impl Runtime {
         };
 
         let prefix_anchors_removed = prune_session_map(&self.prefix_anchors, &is_live);
-        let pack_snapshots_removed = prune_session_map(&self.session_pack_snapshots, &is_live);
+        let capability_snapshots_removed =
+            prune_session_map(&self.session_capability_snapshots, &is_live);
         let board_digests_removed = prune_session_map(&self.session_board_digests, &is_live);
         let hot_memory_snapshots_removed =
             prune_session_map(&self.session_hot_memory_snapshots, &is_live);
@@ -229,7 +230,7 @@ impl Runtime {
 
         EnduranceSweepReport {
             prefix_anchors_removed,
-            pack_snapshots_removed,
+            capability_snapshots_removed,
             board_digests_removed,
             hot_memory_snapshots_removed,
             steering_queues_removed,
@@ -240,7 +241,9 @@ impl Runtime {
         }
     }
 
-    pub async fn run_endurance_maintenance(&self) -> Result<EnduranceMaintenanceReport, DomainError> {
+    pub async fn run_endurance_maintenance(
+        &self,
+    ) -> Result<EnduranceMaintenanceReport, DomainError> {
         let sweep = self.sweep_stale_in_memory_state();
         let memory = self.memory.run_maintenance(&MemoryHotBudget::from_env())?;
         let backfilled_embeddings = self.backfill_memory_embeddings(16).await;
@@ -260,10 +263,16 @@ impl Runtime {
         Ok(report)
     }
 
-
     /// Recover stale `pending`/`running` compact tasks and orphaned `compact-*.json` /
     /// active `fork-*.json` hot files left behind after an abrupt restart.
     pub async fn recover_on_startup(&self) -> Result<(usize, usize), DomainError> {
+        let cleaned_ephemeral_attentions = self.board.clear_ephemeral_attentions_on_startup()?;
+        if cleaned_ephemeral_attentions > 0 {
+            tracing::warn!(
+                cleaned_ephemeral_attentions,
+                "cleared orphaned ephemeral window_attention records on startup"
+            );
+        }
         let recovered_dag_nodes = self
             .board
             .recover_running_nodes_on_startup("interrupted by server restart")?;
@@ -281,6 +290,7 @@ impl Runtime {
 
         for task in &recovered_tasks {
             if let Some(worker_sid) = task.worker_session_id.as_deref() {
+                let _ = self.board.clear_attention(HUB_AGENT_ID, worker_sid);
                 if self
                     .sessions
                     .close_and_remove(HUB_AGENT_ID, worker_sid)
@@ -302,9 +312,13 @@ impl Runtime {
         }
 
         for agent in self.agents.list()? {
-            let stale_forks = self.sessions.cleanup_orphan_fork_sessions(&agent.id).await?;
+            let stale_forks = self
+                .sessions
+                .cleanup_orphan_fork_sessions(&agent.id)
+                .await?;
             for sid in stale_forks {
                 cleaned_sessions += 1;
+                let _ = self.board.clear_attention(&agent.id, &sid);
                 let _ = self.archive.record_event(
                     &agent.id,
                     &sid,
@@ -400,17 +414,19 @@ impl Runtime {
             self.sessions.get(&agent.id, session_id).await?
         };
         match session.effective_engine(&agent.engine) {
-            crate::domain::SessionEngine::Acp { agent_id: acp_id } => {
-                self.context
-                    .assemble_acp_inspection(&agent, &session, &acp_id)
-            }
+            crate::domain::SessionEngine::Acp { agent_id: acp_id } => self
+                .context
+                .assemble_acp_inspection(&agent, &session, &acp_id),
             crate::domain::SessionEngine::Api => {
                 let available_acp = self.available_acp_agent_ids_for_session(&agent, &session);
                 let model_context_tokens =
                     self.resolve_effective_context_tokens(&agent, None).await;
                 let anchor = self.load_prefix_anchor(&agent.id, &session.id, session.watermark_seq);
-                let board_notes =
-                    self.snapshot_session_board_notes(&agent.id, &session.id, session.watermark_seq);
+                let board_notes = self.snapshot_session_board_notes(
+                    &agent.id,
+                    &session.id,
+                    session.watermark_seq,
+                );
                 let eff_model = agent
                     .model
                     .as_deref()
@@ -418,8 +434,9 @@ impl Runtime {
                     .filter(|s| !s.is_empty())
                     .unwrap_or(&self.default_model);
                 let canonical_model = CanonicalModelTarget::from_api_model_id(eff_model);
-                let snap_key = self.pack_snapshot_model_key(&agent, &session, &canonical_model);
-                let pinned_pack = self.load_pack_snapshot(
+                let snap_key =
+                    self.capability_snapshot_model_key(&agent, &session, &canonical_model);
+                let pinned_capability = self.load_capability_snapshot(
                     &agent.id,
                     &session.id,
                     session.watermark_seq,
@@ -435,7 +452,7 @@ impl Runtime {
                         emergency_anchor: anchor,
                         user_turn_notes: (!board_notes.is_empty()).then_some(&board_notes),
                         model_target: Some(&canonical_model),
-                        pinned_pack_snapshot: pinned_pack.as_ref(),
+                        pinned_capability_snapshot: pinned_capability.as_ref(),
                         ..Default::default()
                     },
                 )
@@ -487,17 +504,17 @@ impl Runtime {
         None
     }
 
-    pub(super) fn load_pack_snapshot(
+    pub(super) fn load_capability_snapshot(
         &self,
         agent_id: &str,
         session_id: &str,
         watermark_seq: i64,
         model_key: &str,
-    ) -> Option<ResolvedPackSnapshot> {
+    ) -> Option<ResolvedCapabilitySnapshot> {
         let mut guard = self
-            .session_pack_snapshots
+            .session_capability_snapshots
             .lock()
-            .expect("session_pack_snapshots mutex poisoned");
+            .expect("session_capability_snapshots mutex poisoned");
         let key = (agent_id.to_owned(), session_id.to_owned());
         if let Some(snap) = guard.get(&key) {
             if snap.session_watermark_seq == watermark_seq && snap.model_key == model_key {
@@ -508,16 +525,16 @@ impl Runtime {
         None
     }
 
-    pub(super) fn store_pack_snapshot(
+    pub(super) fn store_capability_snapshot(
         &self,
         agent_id: &str,
         session_id: &str,
-        snap: Option<ResolvedPackSnapshot>,
+        snap: Option<ResolvedCapabilitySnapshot>,
     ) {
         let mut guard = self
-            .session_pack_snapshots
+            .session_capability_snapshots
             .lock()
-            .expect("session_pack_snapshots mutex poisoned");
+            .expect("session_capability_snapshots mutex poisoned");
         let key = (agent_id.to_owned(), session_id.to_owned());
         match snap {
             Some(s) => {
@@ -527,6 +544,14 @@ impl Runtime {
                 guard.remove(&key);
             }
         }
+    }
+
+    pub fn invalidate_capability_snapshots_for_agent(&self, agent_id: &str) {
+        let mut guard = self
+            .session_capability_snapshots
+            .lock()
+            .expect("session_capability_snapshots mutex poisoned");
+        guard.retain(|(aid, _), _| aid != agent_id);
     }
 
     pub(in crate::runtime) fn store_prefix_anchor(
@@ -588,14 +613,13 @@ impl Runtime {
         }
     }
 
-    pub(super) fn pack_snapshot_model_key(
+    pub(super) fn capability_snapshot_model_key(
         &self,
         agent: &AgentConfig,
         session: &HotSession,
         canonical_model: &CanonicalModelTarget,
     ) -> String {
         self.context
-            .pack_snapshot_model_key(agent, session, Some(canonical_model))
+            .capability_snapshot_model_key(agent, session, Some(canonical_model))
     }
-
 }

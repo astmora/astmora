@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::domain::{atomic_write_json, DomainError, HUB_AGENT_ID, MAIN_SESSION_ID};
+use crate::domain::{atomic_write_json, DomainError, HUB_AGENT_ID, MIND_OPS_SESSION_ID};
 
 use super::{engine::Runtime, events::RuntimeEvent};
 
@@ -71,7 +71,10 @@ pub fn soul_snapshot_path(data_dir: &Path) -> PathBuf {
     data_dir.join("hub").join("soul_snapshot.json")
 }
 
-pub fn write_soul_snapshot(data_dir: &Path, snapshot: &SoulSnapshot) -> Result<PathBuf, DomainError> {
+pub fn write_soul_snapshot(
+    data_dir: &Path,
+    snapshot: &SoulSnapshot,
+) -> Result<PathBuf, DomainError> {
     let path = soul_snapshot_path(data_dir);
     atomic_write_json(&path, snapshot)?;
     Ok(path)
@@ -278,7 +281,7 @@ impl Runtime {
         let is_rollback = snap.status == "rolled_back" || snap.rollback_reason.is_some();
         let message = format_takeover_handoff_message(&snap, &self.lifecycle.slot, is_rollback);
 
-        self.inject_system_wake_entry(HUB_AGENT_ID, MAIN_SESSION_ID, &message)
+        self.inject_system_wake_entry(HUB_AGENT_ID, MIND_OPS_SESSION_ID, &message)
             .await?;
 
         let event_type = if is_rollback {
@@ -288,7 +291,7 @@ impl Runtime {
         };
         let _ = self.archive.record_event(
             HUB_AGENT_ID,
-            MAIN_SESSION_ID,
+            MIND_OPS_SESSION_ID,
             event_type,
             &json!({
                 "snapshot_id": snap.id,
@@ -343,11 +346,8 @@ impl Runtime {
         tokio::spawn(async move {
             let req = super::engine::TurnRequest {
                 agent_id: HUB_AGENT_ID.to_owned(),
-                session_id: MAIN_SESSION_ID.to_owned(),
-                message: format!(
-                    "[Soul Takeover Resume · {}]\n{}",
-                    snap.id, resume_prompt
-                ),
+                session_id: MIND_OPS_SESSION_ID.to_owned(),
+                message: format!("[Soul Takeover Resume · {}]\n{}", snap.id, resume_prompt),
                 images: Vec::new(),
                 model_override: None,
             };
@@ -358,11 +358,7 @@ impl Runtime {
     }
 }
 
-fn format_takeover_handoff_message(
-    snap: &SoulSnapshot,
-    slot: &str,
-    is_rollback: bool,
-) -> String {
+fn format_takeover_handoff_message(snap: &SoulSnapshot, slot: &str, is_rollback: bool) -> String {
     let mut lines = Vec::new();
     if is_rollback {
         lines.push(format!(
@@ -385,7 +381,10 @@ fn format_takeover_handoff_message(
         ));
     }
     lines.push(format!("- intent: {}", snap.intent));
-    if let (Some(from), Some(to)) = (snap.from_release_id.as_deref(), snap.to_release_id.as_deref()) {
+    if let (Some(from), Some(to)) = (
+        snap.from_release_id.as_deref(),
+        snap.to_release_id.as_deref(),
+    ) {
         lines.push(format!("- release: `{from}` -> `{to}`"));
     }
     if !snap.verification_summary.trim().is_empty() {
@@ -409,7 +408,12 @@ fn format_takeover_handoff_message(
             ));
         }
     }
-    if let Some(resume) = snap.resume_prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(resume) = snap
+        .resume_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         lines.push(format!("- next_action: {resume}"));
     }
     lines.join("\n")

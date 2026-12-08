@@ -290,7 +290,8 @@ fn apply_env_policy_overrides(policy: &mut SecurityPolicy) {
     }
     if let Ok(raw_dirs) = std::env::var("ASTMORA_EXTRA_WRITABLE_DIRS") {
         for part in std::env::split_paths(&raw_dirs) {
-            if !part.as_os_str().is_empty() && !policy.extra_writable_roots.iter().any(|p| p == &part)
+            if !part.as_os_str().is_empty()
+                && !policy.extra_writable_roots.iter().any(|p| p == &part)
             {
                 policy.extra_writable_roots.push(part);
             }
@@ -377,19 +378,17 @@ fn write_policy_file_atomic(path: &Path, cfg: &PolicyFileConfig) -> Result<(), S
         )
     };
 
-    let tmp_name = format!(
-        ".policy-{}.tmp",
-        &Uuid::new_v4().simple().to_string()[..8]
-    );
+    let tmp_name = format!(".policy-{}.tmp", &Uuid::new_v4().simple().to_string()[..8]);
     let tmp_path = parent.join(tmp_name);
-    std::fs::write(&tmp_path, body)
-        .map_err(|e| format!("failed to write temp policy file `{}`: {e}", tmp_path.display()))?;
+    std::fs::write(&tmp_path, body).map_err(|e| {
+        format!(
+            "failed to write temp policy file `{}`: {e}",
+            tmp_path.display()
+        )
+    })?;
     std::fs::rename(&tmp_path, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp_path);
-        format!(
-            "failed to replace policy file `{}`: {e}",
-            path.display()
-        )
+        format!("failed to replace policy file `{}`: {e}", path.display())
     })?;
     Ok(())
 }
@@ -549,7 +548,10 @@ mod tests {
         assert!(!glob_match("src/**/*.rs", "tests/lib.rs"));
         assert!(glob_match(".env*", ".env.local"));
         assert!(glob_match(".env*", "config/.env.production"));
-        assert!(wildcard_match("npm publish*", "npm publish --access public"));
+        assert!(wildcard_match(
+            "npm publish*",
+            "npm publish --access public"
+        ));
         assert!(!wildcard_match("npm publish*", "npm test"));
     }
 
@@ -610,7 +612,10 @@ hooks:
         let loaded = load_layered_project_policy(ws, false, false);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         assert_eq!(loaded.policy.deny_rules.len(), 2);
-        assert_eq!(loaded.policy.extra_writable_roots, vec![ws.join("../shared-cache")]);
+        assert_eq!(
+            loaded.policy.extra_writable_roots,
+            vec![ws.join("../shared-cache")]
+        );
         assert_eq!(loaded.hooks.len(), 1);
         assert_eq!(loaded.hooks[0].id, "check-rs");
         assert_eq!(loaded.hooks[0].event, HookEvent::PostToolUse);

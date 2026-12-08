@@ -165,10 +165,7 @@ fn parse_read_line_range(content: &str) -> Option<(usize, usize, bool)> {
     Some((start, end, truncated))
 }
 
-fn touch_supersedes_read(
-    touch: &PathTouch,
-    earlier_range: Option<(usize, usize, bool)>,
-) -> bool {
+fn touch_supersedes_read(touch: &PathTouch, earlier_range: Option<(usize, usize, bool)>) -> bool {
     if !touch.is_read {
         return true;
     }
@@ -239,43 +236,42 @@ pub fn prune_entries_with_stats(entries: &[SessionEntry], opts: PruneOptions) ->
         HashSet::new()
     };
 
-    let protected_read_indices: HashSet<usize> =
-        if opts.fold_large_tool_outputs && opts.keep_recent_reads > 0 {
-            let mut protected = HashSet::new();
-            let mut seen_paths: HashSet<String> = HashSet::new();
-            for (idx, entry) in entries.iter().enumerate().rev() {
-                if protected.len() >= opts.keep_recent_reads {
-                    break;
-                }
-                if entry.role != MessageRole::Tool
-                    || !is_read_tool_name(entry.tool_name.as_deref())
-                {
-                    continue;
-                }
-                let is_stale = entry.tool_path.as_deref().is_some_and(|path| {
-                    touches_by_path.get(path).is_some_and(|touches| {
-                        let earlier_range = parse_read_line_range(&entry.content);
-                        touches
-                            .iter()
-                            .any(|t| t.seq > entry.seq && touch_supersedes_read(t, earlier_range))
-                    })
-                });
-                if is_stale {
-                    continue;
-                }
-                let dedup_key = entry
-                    .tool_path
-                    .as_deref()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("__anon_read_idx_{idx}"));
-                if seen_paths.insert(dedup_key) {
-                    protected.insert(idx);
-                }
+    let protected_read_indices: HashSet<usize> = if opts.fold_large_tool_outputs
+        && opts.keep_recent_reads > 0
+    {
+        let mut protected = HashSet::new();
+        let mut seen_paths: HashSet<String> = HashSet::new();
+        for (idx, entry) in entries.iter().enumerate().rev() {
+            if protected.len() >= opts.keep_recent_reads {
+                break;
             }
-            protected
-        } else {
-            HashSet::new()
-        };
+            if entry.role != MessageRole::Tool || !is_read_tool_name(entry.tool_name.as_deref()) {
+                continue;
+            }
+            let is_stale = entry.tool_path.as_deref().is_some_and(|path| {
+                touches_by_path.get(path).is_some_and(|touches| {
+                    let earlier_range = parse_read_line_range(&entry.content);
+                    touches
+                        .iter()
+                        .any(|t| t.seq > entry.seq && touch_supersedes_read(t, earlier_range))
+                })
+            });
+            if is_stale {
+                continue;
+            }
+            let dedup_key = entry
+                .tool_path
+                .as_deref()
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("__anon_read_idx_{idx}"));
+            if seen_paths.insert(dedup_key) {
+                protected.insert(idx);
+            }
+        }
+        protected
+    } else {
+        HashSet::new()
+    };
 
     let cutoff_idx = if opts.fold_large_tool_outputs {
         entries.len().saturating_sub(opts.keep_recent_entries)
@@ -327,8 +323,11 @@ pub fn prune_entries_with_stats(entries: &[SessionEntry], opts: PruneOptions) ->
                 && !protected_read_indices.contains(&idx)
                 && entry.content.len() > opts.fold_threshold_bytes
             {
-                let preview =
-                    format_folded_tool_preview(entry.tool_name.as_deref(), &entry.content, opts.preview_chars);
+                let preview = format_folded_tool_preview(
+                    entry.tool_name.as_deref(),
+                    &entry.content,
+                    opts.preview_chars,
+                );
                 msg.content = json!({
                     "folded": true,
                     "reason": "l1_micro_compact",
@@ -408,8 +407,16 @@ fn format_folded_tool_preview(
                         .and_then(|v| v.as_i64())
                         .map(|c| c.to_string())
                         .unwrap_or_else(|| "?".to_owned());
-                    let err = obj.get("stderr").and_then(|v| v.as_str()).unwrap_or("").trim();
-                    let out = obj.get("stdout").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let err = obj
+                        .get("stderr")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let out = obj
+                        .get("stdout")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
                     let spill = obj
                         .get("full_output_path")
                         .and_then(|v| v.as_str())
@@ -445,7 +452,10 @@ fn format_folded_tool_preview(
                 "read" | "file_read" => {
                     let path = obj.get("path").and_then(|v| v.as_str()).unwrap_or("?");
                     let start = obj.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1);
-                    let end = obj.get("end_line").and_then(|v| v.as_u64()).unwrap_or(start);
+                    let end = obj
+                        .get("end_line")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(start);
                     let total = obj
                         .get("total_lines")
                         .and_then(|v| v.as_u64())
@@ -500,15 +510,13 @@ fn format_folded_tool_preview(
                         .and_then(|v| v.as_str())
                         .map(ToOwned::to_owned)
                         .or_else(|| {
-                            obj.get("updated")
-                                .and_then(|v| v.as_array())
-                                .map(|a| {
-                                    a.iter()
-                                        .filter_map(|x| x.as_str())
-                                        .take(4)
-                                        .collect::<Vec<_>>()
-                                        .join(", ")
-                                })
+                            obj.get("updated").and_then(|v| v.as_array()).map(|a| {
+                                a.iter()
+                                    .filter_map(|x| x.as_str())
+                                    .take(4)
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            })
                         })
                         .unwrap_or_default();
                     let diags = obj
@@ -570,7 +578,9 @@ pub fn prune_entries_with_frozen_prefix(
 fn is_synthetic_image_llm_msg(msg: &LlmMessage) -> bool {
     msg.role == MessageRole::User
         && (msg.content.starts_with("[Attached image(s) from read:")
-            || msg.content.starts_with("[Attached image(s) from file_read:"))
+            || msg
+                .content
+                .starts_with("[Attached image(s) from file_read:"))
 }
 
 /// Ensure every `Assistant` message carrying `tool_calls` is paired with matching `Tool` result
@@ -741,7 +751,12 @@ mod tests {
 
         // Touching the same file again later MUST NOT mutate the already-evicted msg[0]!
         entries.push(tool_entry(7, "edit", Some("/repo/app.js"), "ok v3".into()));
-        entries.push(tool_entry(11, "read", Some("/repo/app.js"), "v3 body".into()));
+        entries.push(tool_entry(
+            11,
+            "read",
+            Some("/repo/app.js"),
+            "v3 body".into(),
+        ));
         let res2 = prune_entries_with_stats(&entries, PruneOptions::default());
         assert_eq!(res2.messages[0].content, first_pruned);
     }
@@ -760,7 +775,12 @@ mod tests {
 
         // Append more edits to the same file, huge bash logs, and new images past anchor seq=5.
         entries.push(tool_entry(6, "read", Some("/repo/a.js"), "v2 body".into()));
-        entries.push(tool_entry(7, "edit", Some("/repo/a.js"), "edited again".into()));
+        entries.push(tool_entry(
+            7,
+            "edit",
+            Some("/repo/a.js"),
+            "edited again".into(),
+        ));
         entries.push(tool_entry(8, "bash", None, "z".repeat(6000)));
         entries.push(user_image_entry(9, "img 3"));
         entries.push(user_image_entry(10, "img 4"));
@@ -817,18 +837,38 @@ mod tests {
             })
             .to_string()
         };
-        let r1 = tool_entry(1, "read", Some("/repo/big.rs"), mk_slice(1, 50, true, "fn a() {}"));
-        let r2 = tool_entry(2, "read", Some("/repo/big.rs"), mk_slice(100, 150, true, "fn b() {}"));
-        let r3_overlap = tool_entry(3, "read", Some("/repo/big.rs"), mk_slice(1, 160, true, "fn mid() {}"));
+        let r1 = tool_entry(
+            1,
+            "read",
+            Some("/repo/big.rs"),
+            mk_slice(1, 50, true, "fn a() {}"),
+        );
+        let r2 = tool_entry(
+            2,
+            "read",
+            Some("/repo/big.rs"),
+            mk_slice(100, 150, true, "fn b() {}"),
+        );
+        let r3_overlap = tool_entry(
+            3,
+            "read",
+            Some("/repo/big.rs"),
+            mk_slice(1, 160, true, "fn mid() {}"),
+        );
 
         // Only r1 and r2 should survive disjointly until r3_overlap strictly covers [1..=160]!
-        let disjoint_only = prune_entries_with_stats(&[r1.clone(), r2.clone()], PruneOptions::default());
+        let disjoint_only =
+            prune_entries_with_stats(&[r1.clone(), r2.clone()], PruneOptions::default());
         assert_eq!(disjoint_only.stale_file_snapshots, 0);
 
         let overlapped = prune_entries_with_stats(&[r1, r2, r3_overlap], PruneOptions::default());
         assert_eq!(overlapped.stale_file_snapshots, 2);
-        assert!(overlapped.messages[0].content.contains("stale_file_snapshot"));
-        assert!(overlapped.messages[1].content.contains("stale_file_snapshot"));
+        assert!(overlapped.messages[0]
+            .content
+            .contains("stale_file_snapshot"));
+        assert!(overlapped.messages[1]
+            .content
+            .contains("stale_file_snapshot"));
         assert!(overlapped.messages[2].content.contains("fn mid"));
     }
 
@@ -864,14 +904,16 @@ mod tests {
 
         let res = prune_entries_with_stats(&entries, PruneOptions::default());
         assert_eq!(res.folded_tool_outputs, 2);
-        let bash_folded: serde_json::Value = serde_json::from_str(&res.messages[0].content).unwrap();
+        let bash_folded: serde_json::Value =
+            serde_json::from_str(&res.messages[0].content).unwrap();
         let bash_preview = bash_folded["preview"].as_str().unwrap();
         assert!(
             bash_preview.contains("exit=1") && bash_preview.contains("1 failed, 150 passed"),
             "expected exit code and pytest tail summary in preview:\n{bash_preview}"
         );
 
-        let read_folded: serde_json::Value = serde_json::from_str(&res.messages[1].content).unwrap();
+        let read_folded: serde_json::Value =
+            serde_json::from_str(&res.messages[1].content).unwrap();
         let read_preview = read_folded["preview"].as_str().unwrap();
         assert!(
             read_preview.contains("/repo/src/_pytest/nodes.py L100..L220/700"),

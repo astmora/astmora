@@ -8,7 +8,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use astmora_core::runtime::{McpBridgeResponse, Runtime};
+use astmora_core::runtime::{McpBridgeContext, McpBridgeResponse, Runtime};
 
 const MAX_BRIDGE_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 
@@ -21,11 +21,7 @@ const MAX_BRIDGE_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) async fn start_loopback_mcp_bridge(runtime: Runtime) -> Option<JoinHandle<()>> {
     let listener = TcpListener::bind("127.0.0.1:0").await.ok()?;
     let port = listener.local_addr().ok()?.port();
-    let token = format!(
-        "{}{}",
-        Uuid::new_v4().simple(),
-        Uuid::new_v4().simple()
-    );
+    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let base_url = format!("http://127.0.0.1:{port}");
     runtime.configure_mcp_bridge(&base_url, &token);
 
@@ -70,7 +66,10 @@ async fn handle_connection(mut stream: TcpStream, runtime: Arc<Runtime>) -> std:
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_owned();
     let raw_target = parts.next().unwrap_or("");
-    let path = raw_target.split('?').next().unwrap_or(raw_target).to_owned();
+    let (path, query_opt) = match raw_target.split_once('?') {
+        Some((p, q)) => (p.to_owned(), (!q.is_empty()).then(|| q.to_owned())),
+        None => (raw_target.to_owned(), None),
+    };
 
     let mut content_length: usize = 0;
     let mut bearer_token: Option<String> = None;
@@ -125,14 +124,16 @@ async fn handle_connection(mut stream: TcpStream, runtime: Arc<Runtime>) -> std:
     let payload: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(_) => {
-            let err = br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"invalid JSON"}}"#;
+            let err =
+                br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"invalid JSON"}}"#;
             write_http(&mut stream, 400, "Bad Request", err).await?;
             return Ok(());
         }
     };
 
+    let ctx = McpBridgeContext::from_query_str(query_opt.as_deref());
     match runtime
-        .handle_mcp_bridge_request(agent_id, bearer_token.as_deref(), &payload)
+        .handle_mcp_bridge_request_with_context(agent_id, bearer_token.as_deref(), &payload, &ctx)
         .await
     {
         McpBridgeResponse::Unauthorized(v) => {
@@ -178,7 +179,6 @@ async fn write_http(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
     use astmora_core::{
         capability::CapabilityRegistry,
         domain::{AgentStore, ArchiveStore, DataPaths, HubTaskStore, SessionStore, HUB_AGENT_ID},
@@ -188,6 +188,7 @@ mod tests {
     };
     use async_trait::async_trait;
     use serde_json::json;
+    use std::sync::Arc;
     use tempfile::tempdir;
     use tokio::sync::watch;
 
@@ -270,9 +271,7 @@ mod tests {
                 "memory_recall",
                 "memory_write",
                 "schedule",
-                "kb_search",
-                "kb_read_section",
-                "collab_send",
+                "mcp_call",
             ]
         );
 
@@ -310,8 +309,34 @@ mod tests {
             .await
             .unwrap();
         let recall_json: Value = recall_resp.json().await.unwrap();
-        let text = recall_json["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains("LOOPBACK_BRIDGE_FACT_888"), "recall text: {text}");
+        let text = recall_json["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(
+            text.contains("LOOPBACK_BRIDGE_FACT_888"),
+            "recall text: {text}"
+        );
+
+        // 4. Query parameters (`?session=...&hands=local&ro=1`) are preserved over loopback HTTP.
+        let ro_url = format!("{url}?session=main&hands=local&ro=1");
+        let ro_write = http
+            .post(&ro_url)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "write",
+                    "arguments": { "path": "nope.txt", "content": "blocked" }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ro_write.status(), 200);
+        let ro_write_json: Value = ro_write.json().await.unwrap();
+        assert_eq!(ro_write_json["result"]["isError"], true, "{ro_write_json}");
 
         handle.abort();
     }

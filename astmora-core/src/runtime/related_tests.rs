@@ -59,7 +59,9 @@ pub fn find_related_tests_hint(file_path: &Path, cwd: &Path) -> Option<String> {
         return None;
     }
 
-    let mut out = String::from("\n\n<related-tests>\nExisting contract tests (verify intent before changing behavior):\n");
+    let mut out = String::from(
+        "\n\n<related-tests>\nExisting contract tests (verify intent before changing behavior):\n",
+    );
     for (test_path, methods) in found {
         let display_path = test_path
             .strip_prefix(cwd)
@@ -277,7 +279,10 @@ fn extract_test_methods(source: &str, ext: &str, limit: usize) -> Vec<(usize, St
 fn extract_java_or_kt_method_name(line: &str) -> Option<String> {
     let paren = line.find('(')?;
     let before = line[..paren].trim();
-    if let Some(rest) = before.strip_prefix("fun ").or_else(|| before.split(" fun ").nth(1)) {
+    if let Some(rest) = before
+        .strip_prefix("fun ")
+        .or_else(|| before.split(" fun ").nth(1))
+    {
         let name = rest.trim().trim_matches('`');
         if !name.is_empty() {
             return Some(name.to_owned());

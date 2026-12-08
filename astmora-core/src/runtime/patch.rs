@@ -136,7 +136,8 @@ pub fn commit_apply_patch(plan: PatchPlan) -> ToolExecutionOutput {
         .map(|(from, to)| json!({ "from": from, "to": to }))
         .collect();
 
-    let files_changed = plan.added.len() + plan.updated.len() + plan.deleted.len() + plan.moved.len();
+    let files_changed =
+        plan.added.len() + plan.updated.len() + plan.deleted.len() + plan.moved.len();
 
     // Populate `tool_path` when a single live file was added or updated so stale-read pruning
     // matches `write`/`edit` behavior seamlessly, and always populate `tool_paths` with every
@@ -210,7 +211,9 @@ pub fn parse_patch(raw: &str) -> Result<Vec<PatchOp>, String> {
             .rposition(|l| l.trim() == END_PATCH_MARKER)
             .ok_or_else(|| "invalid patch: missing `*** End Patch` footer".to_owned())?;
         if end_idx <= begin_idx {
-            return Err("invalid patch: `*** End Patch` appears before `*** Begin Patch`".to_owned());
+            return Err(
+                "invalid patch: `*** End Patch` appears before `*** Begin Patch`".to_owned(),
+            );
         }
         (begin_idx + 1, end_idx)
     } else if let Some(first_op_idx) = lines.iter().position(|l| is_file_header(l)) {
@@ -429,7 +432,10 @@ pub fn parse_patch(raw: &str) -> Result<Vec<PatchOp>, String> {
     }
 
     if ops.is_empty() {
-        return Err("invalid patch: no file operations found between `*** Begin Patch` and `*** End Patch`".to_owned());
+        return Err(
+            "invalid patch: no file operations found between `*** Begin Patch` and `*** End Patch`"
+                .to_owned(),
+        );
     }
 
     Ok(ops)
@@ -545,9 +551,9 @@ fn plan_patch(ops: &[PatchOp], base_cwd: &Path) -> Result<PatchPlan, String> {
                 }
 
                 let existing_content = if let Some(vf) = overlay.get(&src) {
-                    vf.content
-                        .clone()
-                        .ok_or_else(|| format!("cannot update `{path}`: file was deleted earlier in this patch"))?
+                    vf.content.clone().ok_or_else(|| {
+                        format!("cannot update `{path}`: file was deleted earlier in this patch")
+                    })?
                 } else {
                     std::fs::read_to_string(&src)
                         .map_err(|e| format!("cannot read `{path}` for update: {e}"))?
@@ -634,7 +640,11 @@ fn plan_patch(ops: &[PatchOp], base_cwd: &Path) -> Result<PatchPlan, String> {
 }
 
 fn split_file_lines(content: &str) -> (Vec<String>, &'static str, bool) {
-    let eol = if content.contains("\r\n") { "\r\n" } else { "\n" };
+    let eol = if content.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
     if content.is_empty() {
         return (Vec::new(), eol, false);
     }
@@ -1325,7 +1335,11 @@ mod tests {
 *** End Patch"#;
 
         let out = execute_apply_patch(&json!({ "patch": patch }), root);
-        assert!(out.ok, "out-of-order unique hunks should recover: {}", out.content);
+        assert!(
+            out.ok,
+            "out-of-order unique hunks should recover: {}",
+            out.content
+        );
         assert_eq!(
             std::fs::read_to_string(root.join("order.rs")).unwrap(),
             "fn alpha() {\n    let a = 10;\n}\n\nfn beta() {\n    let b = 20;\n}\n"
@@ -1382,7 +1396,9 @@ mod tests {
 
         let no_headers = execute_apply_patch(&json!({ "patch": "plain random text" }), root);
         assert!(!no_headers.ok);
-        assert!(no_headers.content.contains("missing `*** Begin Patch` header"));
+        assert!(no_headers
+            .content
+            .contains("missing `*** Begin Patch` header"));
 
         let reversed = execute_apply_patch(
             &json!({ "patch": "*** End Patch\n*** Update File: demo.rs\n@@\n-2\n+3\n" }),

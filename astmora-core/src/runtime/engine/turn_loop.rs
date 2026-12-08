@@ -121,9 +121,11 @@ impl Runtime {
 
             // Lean task windows (`chat-*` / worktree) behave like `Fork` sub-windows with
             // silent kernel-managed focus so coding turns avoid manual `window_attention` ceremony.
-            let is_lean_task =
-                crate::runtime::context::is_lean_surface_window(agent, &session, self.tool_surface())
-                    && session.kind == SessionKind::Main;
+            let is_lean_task = crate::runtime::context::is_lean_surface_window(
+                agent,
+                &session,
+                self.tool_surface(),
+            ) && session.kind == SessionKind::Main;
             let mut auto_focus_id: Option<String> = None;
             if is_lean_task {
                 let needs_focus = self
@@ -168,6 +170,13 @@ impl Runtime {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .or_else(|| {
+                    session
+                        .model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .or_else(|| {
                     (session.kind == SessionKind::Review)
                         .then(|| agent.model_for_triad_session(&session.id))
                         .flatten()
@@ -176,11 +185,12 @@ impl Runtime {
                 })
                 .or_else(|| {
                     (agent.engine == crate::domain::SessionEngine::Api
-                        || session.kind == SessionKind::Review)
-                        .then_some(agent.model.as_deref())
-                        .flatten()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
+                        || session.kind == SessionKind::Review
+                        || crate::domain::is_hub_mind_session_id(&session.id))
+                    .then_some(agent.model.as_deref())
+                    .flatten()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                 })
                 .unwrap_or(&self.default_model)
                 .to_owned();
@@ -277,6 +287,7 @@ impl Runtime {
             let mut final_content = String::new();
             let mut last_assistant_seq = None;
             let mut empty_thinking_retries: u8 = 0;
+            let mut premature_stop_nudges: u8 = 0;
             let mut attention_nudges: u8 = 0;
             let mut overflow_retries: u8 = 0;
             let mut force_trim_ratio: Option<f32> = None;
@@ -300,7 +311,10 @@ impl Runtime {
             let mut prev_prefix_hashes: Option<(String, String)> = None;
             let mut turn_prefix_breaks: usize = 0;
             let mut turn_cached_reported_rounds: usize = 0;
-            let mut max_output_tokens = resolve_max_output_tokens_for_model(&effective_model, agent.reasoning_effort.as_deref());
+            let mut max_output_tokens = resolve_max_output_tokens_for_model(
+                &effective_model,
+                agent.reasoning_effort.as_deref(),
+            );
             let max_tool_rounds = resolve_max_tool_rounds(session.kind, agent.is_hub);
             let override_turn_tokens = self.max_turn_tokens_override.load(Ordering::Relaxed);
             let max_turn_tokens = if override_turn_tokens > 0 {
@@ -432,8 +446,9 @@ impl Runtime {
                 }
                 let current_anchor =
                     self.load_prefix_anchor(&agent.id, &session.id, session.watermark_seq);
-                let snap_key = self.pack_snapshot_model_key(agent, &session, &canonical_model);
-                let pinned_pack = self.load_pack_snapshot(
+                let snap_key =
+                    self.capability_snapshot_model_key(agent, &session, &canonical_model);
+                let pinned_capability = self.load_capability_snapshot(
                     &agent.id,
                     &session.id,
                     session.watermark_seq,
@@ -447,14 +462,14 @@ impl Runtime {
                     AssembleOptions {
                         available_acp_agents: &available_acp,
                         allow_fork: fork_depth == 0,
-                        explicit_pack_prompt: None,
+                        explicit_capability_prompt: None,
                         context_tokens_override: model_context_tokens,
                         pinned_hot_memory: Some(turn_hot_memory.as_str()),
                         emergency_anchor: current_anchor,
                         user_turn_notes: (!turn_board_notes.is_empty())
                             .then_some(&turn_board_notes),
                         model_target: Some(&canonical_model),
-                        pinned_pack_snapshot: pinned_pack.as_ref(),
+                        pinned_capability_snapshot: pinned_capability.as_ref(),
                         max_output_tokens_reserve: Some(max_output_tokens as usize),
                         force_emergency_trim_ratio: force_trim_ratio,
                         tool_surface_override: None,
@@ -471,8 +486,8 @@ impl Runtime {
                     ctx_started_ms,
                     TraceCollector::elapsed_ms(ctx_started),
                     "",
-                    json!({ "round": round, "pinned_pack": pinned_pack.is_some() }),
-                    json!({ "mounted_packs": assembled.budget.mounted_packs }),
+                    json!({ "round": round, "pinned_capability": pinned_capability.is_some() }),
+                    json!({ "mounted_capabilities": assembled.budget.mounted_capabilities }),
                     json!({
                         "system_tokens": assembled.budget.system_static_tokens,
                         "capability_tokens": assembled.budget.capability_tokens,
@@ -482,8 +497,12 @@ impl Runtime {
                         "total_tokens": assembled.budget.total_tokens,
                     }),
                 );
-                if assembled.pack_snapshot.as_ref() != pinned_pack.as_ref() {
-                    self.store_pack_snapshot(&agent.id, &session.id, assembled.pack_snapshot.clone());
+                if assembled.capability_snapshot.as_ref() != pinned_capability.as_ref() {
+                    self.store_capability_snapshot(
+                        &agent.id,
+                        &session.id,
+                        assembled.capability_snapshot.clone(),
+                    );
                 }
                 if last_resolved_skills.is_empty() && !assembled.budget.resolved_skills.is_empty() {
                     last_resolved_skills = assembled.budget.resolved_skills.clone();
@@ -629,12 +648,10 @@ impl Runtime {
                                 .max(u.prompt_tokens.saturating_add(u.completion_tokens))
                                 as u64;
                             turn_total_tokens = turn_total_tokens.saturating_add(round_tokens);
-                            turn_prompt_tokens =
-                                turn_prompt_tokens.saturating_add(round_prompt);
+                            turn_prompt_tokens = turn_prompt_tokens.saturating_add(round_prompt);
                             turn_completion_tokens =
                                 turn_completion_tokens.saturating_add(round_comp);
-                            turn_cached_tokens = turn_cached_tokens
-                                .saturating_add(round_cached);
+                            turn_cached_tokens = turn_cached_tokens.saturating_add(round_cached);
                         }
                         let round_cache_ratio = if round_prompt > 0 {
                             ((round_cached as f64) / (round_prompt as f64)).clamp(0.0, 1.0)
@@ -649,9 +666,8 @@ impl Runtime {
                         if cached_tokens_reported {
                             turn_cached_reported_rounds += 1;
                         }
-                        let prefix_stable_vs_prev = prev_prefix_hashes
-                            .as_ref()
-                            .map(|(prev_sys, prev_tools)| {
+                        let prefix_stable_vs_prev =
+                            prev_prefix_hashes.as_ref().map(|(prev_sys, prev_tools)| {
                                 let stable = prev_sys == &system_prefix_sha
                                     && prev_tools == &tools_prefix_sha;
                                 if !stable {
@@ -722,11 +738,15 @@ impl Runtime {
                             );
                             continue;
                         }
-                        if is_truncated_tool_call_error(&err.to_string()) && output_ceiling_retries < 2 {
+                        if is_truncated_tool_call_error(&err.to_string())
+                            && output_ceiling_retries < 2
+                        {
                             output_ceiling_retries += 1;
                             turn_retries += 1;
                             let prev_max_output_tokens = max_output_tokens;
-                            if let Some(next_cap) = escalate_output_ceiling_tokens(max_output_tokens) {
+                            if let Some(next_cap) =
+                                escalate_output_ceiling_tokens(max_output_tokens)
+                            {
                                 max_output_tokens = next_cap;
                             }
                             trace_collector.record_span(
@@ -786,7 +806,8 @@ impl Runtime {
                         );
                         let turn_elapsed_ms = turn_started_at.elapsed().as_millis() as u64;
                         let turn_cache_ratio = if turn_prompt_tokens > 0 {
-                            ((turn_cached_tokens as f64) / (turn_prompt_tokens as f64)).clamp(0.0, 1.0)
+                            ((turn_cached_tokens as f64) / (turn_prompt_tokens as f64))
+                                .clamp(0.0, 1.0)
                         } else {
                             0.0
                         };
@@ -892,6 +913,7 @@ impl Runtime {
                         round,
                         max_tool_rounds,
                         empty_thinking_retries: &mut empty_thinking_retries,
+                        premature_stop_nudges: &mut premature_stop_nudges,
                         attention_nudges: &mut attention_nudges,
                         turn_retries: &mut turn_retries,
                         turn_tool_calls: &mut turn_tool_calls,
@@ -906,7 +928,10 @@ impl Runtime {
                         trace_collector: &trace_collector,
                         turn_span_id: &turn_span_id,
                     };
-                    match self.handle_empty_tool_calls_round(&mut state, &resp, &speculative_map).await? {
+                    match self
+                        .handle_empty_tool_calls_round(&mut state, &resp, &speculative_map)
+                        .await?
+                    {
                         super::round_batch::RoundBatchAction::Continue => continue,
                         super::round_batch::RoundBatchAction::BreakFinished => break,
                         super::round_batch::RoundBatchAction::Proceed => {}
@@ -928,6 +953,7 @@ impl Runtime {
                         round,
                         max_tool_rounds,
                         empty_thinking_retries: &mut empty_thinking_retries,
+                        premature_stop_nudges: &mut premature_stop_nudges,
                         attention_nudges: &mut attention_nudges,
                         turn_retries: &mut turn_retries,
                         turn_tool_calls: &mut turn_tool_calls,
@@ -994,7 +1020,11 @@ impl Runtime {
                 },
                 turn_started_ms,
                 turn_latency_ms,
-                if outcome_label == "ok" { "" } else { outcome_label },
+                if outcome_label == "ok" {
+                    ""
+                } else {
+                    outcome_label
+                },
                 json!({ "model": effective_model }),
                 json!({ "outcome": outcome_label, "assistant_seq": last_assistant_seq }),
                 json!({
@@ -1039,8 +1069,8 @@ impl Runtime {
                 let _ = self.archive.record_skill_telemetry(
                     &agent.id,
                     &session.id,
-                    &trace.pack_id,
-                    &trace.pack_version,
+                    &trace.plugin_id,
+                    &trace.plugin_version,
                     &trace.skill_id,
                     &trace.variant_kind,
                     &trace.variant_key,

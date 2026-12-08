@@ -1,10 +1,8 @@
 use serde_json::{json, Value};
 
-use crate::domain::MAIN_SESSION_ID;
-
 use super::{
     engine::Runtime,
-    tool_defs::{bridge_hands_tool_definitions, bridge_tool_definitions},
+    tool_defs::bridge_advertised_tool_definitions_for_context,
 };
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -25,17 +23,24 @@ pub enum McpHandsMode {
 pub struct McpBridgeContext {
     pub session_id: Option<String>,
     pub hands_mode: McpHandsMode,
+    pub read_only: bool,
 }
 
 impl McpBridgeContext {
     pub fn from_query(session: Option<&str>, hands: Option<&str>) -> Self {
+        Self::from_query_full(session, hands, false)
+    }
+
+    pub fn from_query_full(session: Option<&str>, hands: Option<&str>, read_only: bool) -> Self {
         let session_id = session
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
         let hands_mode = match hands.map(str::trim).filter(|s| !s.is_empty()) {
             None => McpHandsMode::None,
-            Some(raw) if raw.eq_ignore_ascii_case("local") || raw.eq_ignore_ascii_case("server") => {
+            Some(raw)
+                if raw.eq_ignore_ascii_case("local") || raw.eq_ignore_ascii_case("server") =>
+            {
                 McpHandsMode::LocalHost
             }
             Some(raw) => McpHandsMode::RemoteDevice(raw.to_owned()),
@@ -43,7 +48,63 @@ impl McpBridgeContext {
         Self {
             session_id,
             hands_mode,
+            read_only,
         }
+    }
+
+    pub fn from_query_str(raw: Option<&str>) -> Self {
+        let Some(q) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Self::default();
+        };
+        let mut session = None;
+        let mut hands = None;
+        let mut read_only = false;
+        for pair in q.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                let decoded = pct_decode_query(v);
+                match k.trim() {
+                    "session" => session = Some(decoded),
+                    "hands" => hands = Some(decoded),
+                    "ro" | "read_only" => {
+                        let flag = decoded.trim().to_ascii_lowercase();
+                        read_only = matches!(flag.as_str(), "1" | "true" | "yes");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Self::from_query_full(session.as_deref(), hands.as_deref(), read_only)
+    }
+}
+
+fn pct_decode_query(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        if bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -62,8 +123,9 @@ pub enum McpBridgeResponse {
 }
 
 impl Runtime {
-    /// Transport-agnostic Streamable MCP JSON-RPC 2.0 handler exposing core Astmora tools
-    /// (`memory_recall`, `memory_write`, `schedule`) to external ACP subprocesses.
+    /// Transport-agnostic Streamable MCP JSON-RPC 2.0 handler.
+    /// `tools/list` advertises `memory_recall`, `memory_write`, `schedule`, and `mcp_call`.
+    /// Other host tools stay callable by name; the catalog discloses them on demand.
     /// Zero dependency on Axum or any HTTP server framework.
     pub async fn handle_mcp_bridge_request(
         &self,
@@ -111,16 +173,13 @@ impl Runtime {
         }
         let req_id = id.unwrap_or(Value::Null);
 
-        let agent = match self.agents().get(agent_id) {
-            Ok(agent) => agent,
-            Err(err) => {
-                return McpBridgeResponse::NotFound(json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": { "code": -32004, "message": err.to_string() }
-                }));
-            }
-        };
+        if let Err(err) = self.agents().get(agent_id) {
+            return McpBridgeResponse::NotFound(json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": { "code": -32004, "message": err.to_string() }
+            }));
+        }
 
         let response = match method {
             "initialize" => json!({
@@ -143,48 +202,12 @@ impl Runtime {
                 "result": {}
             }),
             "tools/list" => {
-                let mut defs = bridge_tool_definitions();
-                match &ctx.hands_mode {
-                    McpHandsMode::None => {}
-                    McpHandsMode::RemoteDevice(device_id) => {
-                        let dev_ctx = self
-                            .extensions()
-                            .remote_workspace_executor()
-                            .and_then(|exec| exec.device_context(device_id));
-                        let (label, os, default_cwd) = match dev_ctx {
-                            Some(dc) => {
-                                let label = if dc.name.trim().is_empty() {
-                                    dc.device_id
-                                } else {
-                                    dc.name
-                                };
-                                (label, dc.os, dc.default_cwd)
-                            }
-                            None => (device_id.clone(), None, None),
-                        };
-                        defs.extend(bridge_hands_tool_definitions(
-                            &label,
-                            os.as_deref(),
-                            default_cwd.as_deref(),
-                        ));
-                    }
-                    McpHandsMode::LocalHost => {
-                        let session_id = ctx.session_id.as_deref().unwrap_or(MAIN_SESSION_ID);
-                        let session = self
-                            .sessions()
-                            .get(&agent.id, session_id)
-                            .await
-                            .ok()
-                            .unwrap_or_else(|| crate::domain::HotSession::new_main(&agent.id));
-                        let cwd = self.resolve_session_cwd(&agent, &session);
-                        let cwd_str = cwd.to_string_lossy().into_owned();
-                        defs.extend(bridge_hands_tool_definitions(
-                            "center-host",
-                            Some(std::env::consts::OS),
-                            Some(&cwd_str),
-                        ));
-                    }
-                }
+                // Plugins and the rest of the host tool surface stay behind `mcp_call`.
+                // File and terminal calls from an ACP client hit `read` / `bash` directly and
+                // are not advertised as separate tools here.
+                let is_split = ctx.hands_mode != McpHandsMode::None;
+                let defs =
+                    bridge_advertised_tool_definitions_for_context(is_split, ctx.read_only);
                 let tools: Vec<Value> = defs
                     .into_iter()
                     .map(|def| {

@@ -141,6 +141,17 @@ pub enum EnqueueTaskOutcome {
     AlreadyInflight(HubTask),
 }
 
+/// Consecutive-failure circuit breaker state for one compaction target
+/// `(target_agent_id, target_session_id)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompactFailureStreak {
+    /// Consecutive `failed` `session_compact` tasks counting backwards from the most recent
+    /// finished one for this target.
+    pub consecutive_failures: i64,
+    /// Total number of `failed` tasks ever recorded for this target.
+    pub total_failures: i64,
+}
+
 #[derive(Clone)]
 pub struct HubTaskStore {
     paths: DataPaths,
@@ -166,7 +177,10 @@ impl HubTaskStore {
         Self::init(paths, conn)
     }
 
-    pub fn from_shared(paths: DataPaths, conn: Arc<Mutex<Connection>>) -> Result<Self, DomainError> {
+    pub fn from_shared(
+        paths: DataPaths,
+        conn: Arc<Mutex<Connection>>,
+    ) -> Result<Self, DomainError> {
         {
             let guard = conn.lock().expect("hub_tasks sqlite mutex poisoned");
             guard
@@ -269,6 +283,51 @@ impl HubTaskStore {
         Ok(found.is_some())
     }
 
+    /// Count the consecutive-failure streak for a compaction target: walk finished
+    /// `session_compact` tasks newest-first and keep counting while they are `failed`.
+    /// Any older `completed` task breaks the streak (`clear_streak_on_success`).
+    /// Still in-flight (`pending`/`running`) tasks are ignored — they are not outcomes yet.
+    pub fn compact_failure_streak(
+        &self,
+        target_agent_id: &str,
+        target_session_id: &str,
+    ) -> Result<CompactFailureStreak, DomainError> {
+        let conn = self.conn.lock().expect("hub_tasks sqlite mutex poisoned");
+        let mut consecutive = 0i64;
+        let mut total_failures = 0i64;
+        let mut streak_broken = false;
+        let mut stmt = conn
+            .prepare(
+                "SELECT status FROM hub_tasks
+                 WHERE target_agent_id = ?1
+                   AND target_session_id = ?2
+                   AND kind = 'session_compact'
+                   AND status IN ('completed', 'failed')
+                 ORDER BY updated_at DESC, id DESC",
+            )
+            .map_err(|e| DomainError::Storage(e.to_string()))?;
+        let iter = stmt
+            .query_map(params![target_agent_id, target_session_id], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(|e| DomainError::Storage(e.to_string()))?;
+        for row in iter {
+            let status = row.map_err(|e| DomainError::Storage(e.to_string()))?;
+            if status == "failed" {
+                total_failures += 1;
+                if !streak_broken {
+                    consecutive += 1;
+                }
+            } else {
+                streak_broken = true;
+            }
+        }
+        Ok(CompactFailureStreak {
+            consecutive_failures: consecutive,
+            total_failures,
+        })
+    }
+
     pub fn mark_running(
         &self,
         task_id: &str,
@@ -294,7 +353,11 @@ impl HubTaskStore {
         })
     }
 
-    pub fn mark_failed(&self, task_id: &str, error: impl Into<String>) -> Result<HubTask, DomainError> {
+    pub fn mark_failed(
+        &self,
+        task_id: &str,
+        error: impl Into<String>,
+    ) -> Result<HubTask, DomainError> {
         let err_msg = error.into();
         self.update_task(task_id, |task| {
             let now = Utc::now();
@@ -352,6 +415,12 @@ impl HubTaskStore {
         )
         .unwrap_or(0)
         .max(0) as usize
+    }
+
+    /// Test-only handle to the SQLite connection (backdating timestamps etc. in tests).
+    #[cfg(test)]
+    pub fn conn_for_tests(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().expect("hub_tasks sqlite mutex poisoned")
     }
 
     pub fn list(

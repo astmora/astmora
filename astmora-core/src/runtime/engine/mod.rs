@@ -35,7 +35,7 @@ use crate::runtime::{
     compact::CompactPolicy,
     context::{
         AssembleOptions, AssembledContext, ContextManager, EmergencyPrefixAnchor,
-        ResolvedPackSnapshot,
+        ResolvedCapabilitySnapshot,
     },
     distill::{DistillState, MemoryDistillConfig},
     events::{BroadcastEvent, RuntimeEvent},
@@ -66,10 +66,10 @@ use crate::runtime::{
     },
     symbols::execute_symbols,
     tools::{
-        allowed_memory_scopes, classify_tool_safety, execute_bash_streaming,
-        execute_edit, execute_glob, execute_grep, execute_read, execute_write,
-        parse_write_memory_args, resolve_path, tool_requires_window_focus, ToolExecutionOutput,
-        ToolSafetyClass,
+        allowed_memory_scopes, attach_path_ambiguity_warning_public, classify_tool_safety,
+        execute_bash_streaming, execute_edit, execute_glob, execute_grep, execute_read,
+        execute_write, parse_write_memory_args, resolve_path, tool_requires_window_focus,
+        ToolExecutionOutput, ToolSafetyClass,
     },
     trace::TraceCollector,
 };
@@ -79,21 +79,22 @@ mod helpers;
 mod maintenance;
 mod round_batch;
 mod session_ops;
+#[cfg(test)]
+mod tests;
 mod tool_dispatch;
 mod tool_exec_builtin;
 mod tool_security;
 mod turn_control;
 mod turn_loop;
-#[cfg(test)]
-mod tests;
 
-pub(in crate::runtime) use helpers::{
-    classify_turn_error_outcome, emit_with_bus, resolve_turn_engine, BackgroundJobGuard,
-    CollabTrace, MAX_COLLAB_HOPS,
-};
 #[cfg(test)]
 pub(in crate::runtime) use helpers::resolve_max_turn_tokens_from;
 use helpers::*;
+pub(in crate::runtime) use helpers::{
+    classify_turn_error_outcome, emit_with_bus, escalate_output_ceiling_tokens,
+    is_truncated_tool_call_error, resolve_max_output_tokens_for_model, resolve_turn_engine,
+    BackgroundJobGuard, CollabTrace, MAX_COLLAB_HOPS,
+};
 
 /// Deployment role of a `Runtime` instance separating production consumer apps from the
 /// standalone training & expert-incubation platform while keeping `Standalone` default-compatible.
@@ -111,7 +112,7 @@ pub enum RuntimeMode {
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct EnduranceSweepReport {
     pub prefix_anchors_removed: usize,
-    pub pack_snapshots_removed: usize,
+    pub capability_snapshots_removed: usize,
     pub board_digests_removed: usize,
     pub hot_memory_snapshots_removed: usize,
     pub steering_queues_removed: usize,
@@ -124,7 +125,7 @@ pub struct EnduranceSweepReport {
 impl EnduranceSweepReport {
     pub fn total_removed(&self) -> usize {
         self.prefix_anchors_removed
-            + self.pack_snapshots_removed
+            + self.capability_snapshots_removed
             + self.board_digests_removed
             + self.hot_memory_snapshots_removed
             + self.steering_queues_removed
@@ -159,6 +160,7 @@ pub struct Runtime {
     pub(in crate::runtime) collab: CollabStore,
     pub(in crate::runtime) credentials: CredentialStore,
     pub(in crate::runtime) capabilities: CapabilityRegistry,
+    pub(in crate::runtime) capability_search: crate::capability::CapabilitySearchIndex,
     pub(in crate::runtime) context: ContextManager,
     pub(in crate::runtime) compact_policy: CompactPolicy,
     pub(in crate::runtime) workspace_root: PathBuf,
@@ -173,7 +175,8 @@ pub struct Runtime {
     project_hooks: Arc<RwLock<Vec<HookRule>>>,
     policy_loaded_files: Arc<RwLock<Vec<PathBuf>>>,
     approvals: ApprovalBroker,
-    pub(in crate::runtime) credential_prompts: crate::runtime::credential_ops::CredentialPromptBroker,
+    pub(in crate::runtime) credential_prompts:
+        crate::runtime::credential_ops::CredentialPromptBroker,
     ptys: PtyManager,
     mcp_bridge: Arc<Mutex<Option<(String, String)>>>,
     events_tx: broadcast::Sender<BroadcastEvent>,
@@ -183,7 +186,7 @@ pub struct Runtime {
     idle_notify: Arc<Notify>,
     session_turn_locks: SessionTurnLockMap,
     prefix_anchors: Arc<Mutex<HashMap<SessionKey, EmergencyPrefixAnchor>>>,
-    session_pack_snapshots: Arc<Mutex<HashMap<SessionKey, ResolvedPackSnapshot>>>,
+    session_capability_snapshots: Arc<Mutex<HashMap<SessionKey, ResolvedCapabilitySnapshot>>>,
     session_board_digests: Arc<Mutex<HashMap<SessionKey, SessionBoardDigestState>>>,
     session_hot_memory_snapshots: Arc<Mutex<HashMap<SessionKey, SessionHotMemorySnapshot>>>,
     steering_queues: Arc<Mutex<HashMap<SessionKey, VecDeque<SteeringMessage>>>>,
@@ -217,7 +220,6 @@ pub struct TurnOutcome {
     pub content: String,
 }
 
-
 impl Runtime {
     #[allow(clippy::too_many_arguments)]
     pub fn from_llm_hub(
@@ -235,8 +237,11 @@ impl Runtime {
     ) -> Self {
         let workspace_root = workspace_root.into();
         let extensions = ExtensionRegistry::new();
-        let credentials = CredentialStore::open(agents.paths().data_dir(), agents.paths().db_path())
-            .unwrap_or_else(|_| CredentialStore::open_in_memory().expect("in-memory credentials"));
+        let credentials =
+            CredentialStore::open(agents.paths().data_dir(), agents.paths().db_path())
+                .unwrap_or_else(|_| {
+                    CredentialStore::open_in_memory().expect("in-memory credentials")
+                });
         let runtime_mode = Arc::new(RwLock::new(RuntimeMode::Standalone));
         let capability_plugin_enabled = Arc::new(AtomicBool::new(true));
         let disabled_plugins = Arc::new(RwLock::new(HashSet::new()));
@@ -258,7 +263,12 @@ impl Runtime {
             .unwrap_or_else(|_| BoardStore::open_in_memory().expect("in-memory board"));
         let strict_attention_default = std::env::var("ASTMORA_STRICT_ATTENTION")
             .ok()
-            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+            .map(|v| {
+                !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "off" | "no"
+                )
+            })
             .unwrap_or(true);
         let loaded_policy = load_layered_project_policy(&workspace_root, true, true);
         for warn in &loaded_policy.warnings {
@@ -309,7 +319,7 @@ impl Runtime {
             idle_notify: Arc::new(Notify::new()),
             session_turn_locks: Arc::new(Mutex::new(HashMap::new())),
             prefix_anchors: Arc::new(Mutex::new(HashMap::new())),
-            session_pack_snapshots: Arc::new(Mutex::new(HashMap::new())),
+            session_capability_snapshots: Arc::new(Mutex::new(HashMap::new())),
             session_board_digests: Arc::new(Mutex::new(HashMap::new())),
             session_hot_memory_snapshots: Arc::new(Mutex::new(HashMap::new())),
             steering_queues: Arc::new(Mutex::new(HashMap::new())),
@@ -320,6 +330,7 @@ impl Runtime {
             strict_attention_gate: Arc::new(AtomicBool::new(strict_attention_default)),
             max_turn_tokens_override: Arc::new(AtomicU64::new(0)),
             memory_embedder: Arc::new(RwLock::new(MemoryEmbedder::from_env())),
+            capability_search: crate::capability::CapabilitySearchIndex::new(),
             memory_distill_config: Arc::new(RwLock::new(MemoryDistillConfig::from_env())),
             distill_state: DistillState::default(),
             last_maintenance_report: Arc::new(Mutex::new(None)),
@@ -347,8 +358,11 @@ impl Runtime {
             .unwrap_or_else(|_| ScheduleStore::open_in_memory().expect("in-memory schedules"));
         let collab = CollabStore::open(agents.paths().db_path())
             .unwrap_or_else(|_| CollabStore::open_in_memory().expect("in-memory collab"));
-        let credentials = CredentialStore::open(agents.paths().data_dir(), agents.paths().db_path())
-            .unwrap_or_else(|_| CredentialStore::open_in_memory().expect("in-memory credentials"));
+        let credentials =
+            CredentialStore::open(agents.paths().data_dir(), agents.paths().db_path())
+                .unwrap_or_else(|_| {
+                    CredentialStore::open_in_memory().expect("in-memory credentials")
+                });
         let runtime_mode = Arc::new(RwLock::new(RuntimeMode::Standalone));
         let capability_plugin_enabled = Arc::new(AtomicBool::new(true));
         let disabled_plugins = Arc::new(RwLock::new(HashSet::new()));
@@ -406,7 +420,7 @@ impl Runtime {
             idle_notify: Arc::new(Notify::new()),
             session_turn_locks: Arc::new(Mutex::new(HashMap::new())),
             prefix_anchors: Arc::new(Mutex::new(HashMap::new())),
-            session_pack_snapshots: Arc::new(Mutex::new(HashMap::new())),
+            session_capability_snapshots: Arc::new(Mutex::new(HashMap::new())),
             session_board_digests: Arc::new(Mutex::new(HashMap::new())),
             session_hot_memory_snapshots: Arc::new(Mutex::new(HashMap::new())),
             steering_queues: Arc::new(Mutex::new(HashMap::new())),
@@ -417,6 +431,7 @@ impl Runtime {
             strict_attention_gate: Arc::new(AtomicBool::new(false)),
             max_turn_tokens_override: Arc::new(AtomicU64::new(0)),
             memory_embedder: Arc::new(RwLock::new(MemoryEmbedder::disabled())),
+            capability_search: crate::capability::CapabilitySearchIndex::new(),
             memory_distill_config: Arc::new(RwLock::new(MemoryDistillConfig::disabled())),
             distill_state: DistillState::default(),
             last_maintenance_report: Arc::new(Mutex::new(None)),
@@ -488,7 +503,10 @@ impl Runtime {
         crate::runtime::board_ops::BoardContextMode::from_env()
     }
 
-    pub fn set_board_context_mode(&self, mode: Option<crate::runtime::board_ops::BoardContextMode>) {
+    pub fn set_board_context_mode(
+        &self,
+        mode: Option<crate::runtime::board_ops::BoardContextMode>,
+    ) {
         if let Ok(mut guard) = self.board_context_mode_override.write() {
             *guard = mode;
         }
@@ -536,9 +554,13 @@ impl Runtime {
             .diff_checkpoint(agent_id, session_id, checkpoint_id)
     }
 
-
     pub fn agents(&self) -> &AgentStore {
         &self.agents
+    }
+
+    /// LLM client used by this runtime (for health sensors / routing introspection).
+    pub fn llm_client(&self) -> &Arc<dyn LlmClient> {
+        &self.llm_client
     }
 
     pub fn sessions(&self) -> &SessionStore {
@@ -572,7 +594,6 @@ impl Runtime {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
-
 
     pub fn tasks(&self) -> &HubTaskStore {
         &self.tasks
@@ -663,11 +684,8 @@ impl Runtime {
         apply_env_overrides: bool,
     ) -> LoadedProjectPolicy {
         let prev_interactive = self.security_policy().allow_interactive_approvals;
-        let mut loaded = load_layered_project_policy(
-            &self.workspace_root,
-            include_global,
-            apply_env_overrides,
-        );
+        let mut loaded =
+            load_layered_project_policy(&self.workspace_root, include_global, apply_env_overrides);
         if prev_interactive && !loaded.policy.allow_interactive_approvals {
             loaded.policy.allow_interactive_approvals = true;
         }
@@ -683,10 +701,11 @@ impl Runtime {
         if loaded.hooks.is_empty() {
             self.extensions.unregister_hook(PROJECT_HOOKS_EXTENSION_ID);
         } else {
-            self.extensions.register_hook(Arc::new(ProjectHookRunner::new(
-                &self.workspace_root,
-                loaded.hooks.clone(),
-            )));
+            self.extensions
+                .register_hook(Arc::new(ProjectHookRunner::new(
+                    &self.workspace_root,
+                    loaded.hooks.clone(),
+                )));
         }
         loaded
     }
@@ -832,7 +851,6 @@ impl Runtime {
         emit_with_bus(&self.events_tx, agent_id, tx, ev);
     }
 
-
     /// Signal immediate cancellation for an in-flight session turn or background fork.
     pub fn stop(&self, agent_id: &str, session_id: &str) -> bool {
         let state = self.cancel_state.lock().expect("cancel state poisoned");
@@ -926,5 +944,4 @@ impl Runtime {
     pub(in crate::runtime) fn notify_idle_change(&self) {
         self.idle_notify.notify_waiters();
     }
-
 }

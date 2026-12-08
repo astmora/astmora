@@ -330,7 +330,11 @@ fn format_dep_list(deps: &[String]) -> String {
     } else if deps.len() <= 12 {
         format!("deps=[{}]", deps.join(", "))
     } else {
-        format!("deps=[{}, +{} more]", deps[..12].join(", "), deps.len() - 12)
+        format!(
+            "deps=[{}, +{} more]",
+            deps[..12].join(", "),
+            deps.len() - 12
+        )
     }
 }
 
@@ -464,7 +468,10 @@ fn summarize_go_mod(path: &Path) -> Option<String> {
     let mut in_require_block = false;
 
     for raw_line in text.lines() {
-        let no_comment = raw_line.split_once("//").map(|(a, _)| a).unwrap_or(raw_line);
+        let no_comment = raw_line
+            .split_once("//")
+            .map(|(a, _)| a)
+            .unwrap_or(raw_line);
         let trimmed = no_comment.trim();
         if trimmed.is_empty() {
             continue;
@@ -582,7 +589,14 @@ fn summarize_pyproject_toml(path: &Path) -> Option<String> {
         parts.push(format!("requires-python=\"{py}\""));
     }
     if let Some(present) = has_deps {
-        parts.push(if present { "deps=declared" } else { "deps=none" }.to_owned());
+        parts.push(
+            if present {
+                "deps=declared"
+            } else {
+                "deps=none"
+            }
+            .to_owned(),
+        );
     }
     if parts.is_empty() {
         return None;
@@ -625,7 +639,10 @@ fn detect_python_local_packages(files: &[String]) -> Vec<String> {
             if !pkg.starts_with('.') && !pkg.contains('.') {
                 push_unique_str(&mut pkgs, pkg.to_owned());
             }
-        } else if segs.len() >= 2 && clean.ends_with("/__init__.py") && repo_path_priority_tier(&clean) <= 2 {
+        } else if segs.len() >= 2
+            && clean.ends_with("/__init__.py")
+            && repo_path_priority_tier(&clean) <= 2
+        {
             let pkg = segs[0];
             if !pkg.starts_with('.') && !pkg.contains('.') {
                 push_unique_str(&mut pkgs, pkg.to_owned());
@@ -671,7 +688,8 @@ fn extract_local_imports(
                     }
                 }
             }
-            crate::runtime::symbols::SourceLang::TypeScript | crate::runtime::symbols::SourceLang::JavaScript => {
+            crate::runtime::symbols::SourceLang::TypeScript
+            | crate::runtime::symbols::SourceLang::JavaScript => {
                 for marker in ["from './", "from \"./", "from '../", "from \"../"] {
                     if let Some(idx) = trimmed.find(marker) {
                         let quote_start = idx + "from ".len();
@@ -695,8 +713,7 @@ fn extract_local_imports(
                                 push_unique_str(&mut imports, clean.to_owned());
                             }
                         } else if py_local_pkgs.iter().any(|pkg| {
-                            clean == pkg.as_str()
-                                || clean.starts_with(&format!("{pkg}."))
+                            clean == pkg.as_str() || clean.starts_with(&format!("{pkg}."))
                         }) {
                             push_unique_str(&mut imports, clean.to_owned());
                         }
@@ -710,9 +727,10 @@ fn extract_local_imports(
                         .next()
                         .unwrap_or("")
                         .trim();
-                    if py_local_pkgs.iter().any(|pkg| {
-                        mod_name.starts_with(&format!("{pkg}."))
-                    }) {
+                    if py_local_pkgs
+                        .iter()
+                        .any(|pkg| mod_name.starts_with(&format!("{pkg}.")))
+                    {
                         push_unique_str(&mut imports, mod_name.to_owned());
                     }
                 }
@@ -762,7 +780,8 @@ fn extract_repo_symbol_map(root: &Path, files: &[String]) -> Vec<String> {
         };
         if matches!(
             lang,
-            crate::runtime::symbols::SourceLang::Markdown | crate::runtime::symbols::SourceLang::Shell
+            crate::runtime::symbols::SourceLang::Markdown
+                | crate::runtime::symbols::SourceLang::Shell
         ) {
             continue;
         }
@@ -858,4 +877,3 @@ fn collect_workspace_files_bounded(
         }
     }
 }
-

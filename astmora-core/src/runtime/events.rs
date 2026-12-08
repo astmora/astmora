@@ -105,6 +105,15 @@ pub enum RuntimeEvent {
         worker_session_id: String,
         ok: bool,
     },
+    /// Consecutive compaction failures tripped the circuit breaker for a target session:
+    /// automatic re-scheduling is now in cooldown; human attention (switch session) is needed.
+    CompactCooldown {
+        target_agent_id: String,
+        target_session_id: String,
+        consecutive_failures: i64,
+        cooldown_until: String,
+        last_error: String,
+    },
     ScheduleCreated {
         schedule_id: String,
         target: String,
@@ -324,6 +333,9 @@ impl RuntimeEvent {
                 target_session_id, ..
             }
             | Self::CompactCompleted {
+                target_session_id, ..
+            }
+            | Self::CompactCooldown {
                 target_session_id, ..
             } => Some(target_session_id.as_str()),
             Self::ScheduleFired { session_id, .. } | Self::TriggerFired { session_id, .. } => {

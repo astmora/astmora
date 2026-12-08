@@ -1,4 +1,3 @@
-use super::*;
 use super::emergency::{
     apply_emergency_anchor, detect_unseen_tail_prune_upto, plan_emergency_anchor_with_fallback,
 };
@@ -7,16 +6,100 @@ use super::rehydrate::{
     compute_emergency_recovery_budget,
 };
 use super::repo_map::render_compact_repo_map;
+use super::*;
+
+fn is_group_tool_name(name: &str) -> bool {
+    matches!(
+        name,
+        "group_list"
+            | "group_members"
+            | "group_read_events"
+            | "group_search_messages"
+            | "group_sync"
+            | "group_post_event"
+            | "group_upload_file"
+            | "group_skip_reply"
+            | "group_task_create"
+            | "group_task_claim"
+            | "group_task_submit"
+            | "group_task_review"
+    )
+}
+
+fn is_group_window_resident_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "group_members"
+            | "group_read_events"
+            | "group_search_messages"
+            | "group_upload_file"
+            | "group_skip_reply"
+    )
+}
+
+/// Tool surface plus the derived per-session flags that `assemble()` reuses downstream.
+struct SessionToolPlan {
+    tools: Vec<ToolDefinition>,
+    remote_device: Option<RemoteDeviceContext>,
+    include_host_paths: bool,
+    session_mcp_servers: Vec<crate::capability::McpServerSpec>,
+    effective_prompt_workspace: PathBuf,
+    is_lean_task: bool,
+    disabled_plugins: HashSet<String>,
+    allow_direct_exec: bool,
+    effective_surface: ToolSurfaceMode,
+    mode: RuntimeMode,
+    capability_plugin_enabled: bool,
+    include_credential_tool: bool,
+}
 
 impl ContextManager {
-    /// Assemble the complete LLM context (`messages`, `tools`, and itemized `ContextBudget`)
-    /// for a session turn without mutating disk or SQLite history.
-    pub fn assemble(
+    /// Compute the exact API-engine tool surface for `(agent, session)` without compiling prompts,
+    /// loading memory, or pruning history.
+    pub fn session_tool_definitions(
         &self,
         agent: &AgentConfig,
         session: &HotSession,
-        opts: AssembleOptions<'_>,
-    ) -> Result<AssembledContext, DomainError> {
+        allow_fork: bool,
+    ) -> Vec<ToolDefinition> {
+        self.plan_session_tools(agent, session, allow_fork, None)
+            .tools
+    }
+
+    /// Compute the full API-authorized tool universe for an ACP session's progressive MCP catalog
+    /// (`list_host` / `describe_host` / `call_host`). Unlike the API turn loop, ACP does not expose
+    /// `activate_tools`; host tools stay hidden behind `mcp_call` at zero Turn-0 schema cost, so
+    /// every optional group the agent could legally activate in API mode must be discoverable here
+    /// while still respecting `network_disabled`, `agent.is_hub`, and `SessionKind`.
+    pub fn acp_bridge_tool_definitions(
+        &self,
+        agent: &AgentConfig,
+        session: &HotSession,
+        allow_fork: bool,
+    ) -> Vec<ToolDefinition> {
+        let mut expanded = session.clone();
+        if !matches!(session.kind, SessionKind::Compact | SessionKind::Review) {
+            for &group in crate::runtime::tool_defs::OPTIONAL_TOOL_GROUPS {
+                if !expanded
+                    .activated_tool_groups
+                    .iter()
+                    .any(|g| g.eq_ignore_ascii_case(group))
+                {
+                    expanded.activated_tool_groups.push(group.to_owned());
+                }
+            }
+        }
+        self.plan_session_tools(agent, &expanded, allow_fork, Some(ToolSurfaceMode::Full))
+            .tools
+    }
+
+    fn plan_session_tools(
+        &self,
+        agent: &AgentConfig,
+        session: &HotSession,
+        allow_fork: bool,
+        tool_surface_override: Option<ToolSurfaceMode>,
+    ) -> SessionToolPlan {
         let remote_device = self.resolve_remote_device_context(agent, session, false);
         let include_host_paths = remote_device.is_none();
         let session_mcp_servers =
@@ -47,31 +130,41 @@ impl ContextManager {
                 .map(|v| !v.is_empty())
                 .unwrap_or(false)
         });
-        let mut pack_hints = agent.capability_packs.join(" ").to_ascii_lowercase();
-        if let Some(cap) = session.capability.as_deref() {
-            pack_hints.push(' ');
-            pack_hints.push_str(&cap.to_ascii_lowercase());
+        let mut capability_hints = agent.plugins.join(" ").to_ascii_lowercase();
+        if !agent.extra_skills.is_empty() {
+            capability_hints.push(' ');
+            capability_hints.push_str(&agent.extra_skills.join(" ").to_ascii_lowercase());
         }
-        let is_ops_agent = agent.effective_category().eq_ignore_ascii_case("operations");
-        let pack_wants_browser = pack_hints.contains("browser")
-            || pack_hints.contains("webapp")
-            || pack_hints.contains("ui-craft")
-            || pack_hints.contains("frontend");
-        let pack_wants_web = pack_hints.contains("web")
-            || pack_hints.contains("search")
-            || pack_hints.contains("research");
-        let pack_wants_cred = is_ops_agent
-            || pack_hints.contains("ssh")
-            || pack_hints.contains("ops")
-            || pack_hints.contains("cred")
-            || pack_hints.contains("deploy")
-            || pack_hints.contains("database");
-        let pack_wants_pty = is_ops_agent
-            || pack_hints.contains("pty")
-            || pack_hints.contains("ssh")
-            || pack_hints.contains("ops")
-            || pack_hints.contains("repl")
-            || pack_hints.contains("terminal");
+        if let Some(cap) = session.capability.as_deref() {
+            capability_hints.push(' ');
+            capability_hints.push_str(&cap.to_ascii_lowercase());
+        }
+        let is_ops_agent = agent
+            .effective_category()
+            .eq_ignore_ascii_case("operations");
+        let cap_wants_browser = capability_hints.contains("product-experience")
+            || capability_hints.contains("browser")
+            || capability_hints.contains("webapp")
+            || capability_hints.contains("ui-craft")
+            || capability_hints.contains("frontend");
+        let cap_wants_web = capability_hints.contains("product-experience")
+            || capability_hints.contains("web")
+            || capability_hints.contains("search")
+            || capability_hints.contains("research");
+        let cap_wants_cred = is_ops_agent
+            || capability_hints.contains("moralink")
+            || capability_hints.contains("ssh")
+            || capability_hints.contains("ops")
+            || capability_hints.contains("cred")
+            || capability_hints.contains("deploy")
+            || capability_hints.contains("database");
+        let cap_wants_pty = is_ops_agent
+            || capability_hints.contains("moralink")
+            || capability_hints.contains("pty")
+            || capability_hints.contains("ssh")
+            || capability_hints.contains("ops")
+            || capability_hints.contains("repl")
+            || capability_hints.contains("terminal");
 
         let disabled_plugins = self.current_disabled_plugins();
         let allow_direct_exec = !agent.is_hub
@@ -81,9 +174,7 @@ impl ContextManager {
                 || agent.category.eq_ignore_ascii_case("engineering")
                 || is_lean_task
                 || in_worktree_session);
-        let effective_surface = opts
-            .tool_surface_override
-            .unwrap_or_else(|| self.tool_surface());
+        let effective_surface = tool_surface_override.unwrap_or_else(|| self.tool_surface());
         let is_full_surface = effective_surface == ToolSurfaceMode::Full;
         let mode = self.current_runtime_mode();
         let capability_plugin_enabled = self.current_capability_plugin_enabled();
@@ -95,11 +186,11 @@ impl ContextManager {
         let is_project_owner = agent.persona.eq_ignore_ascii_case("project_owner");
         let base_orchestration = agent.is_hub || (is_full_surface && !is_lean_task);
         let base_memory = agent.is_hub || (is_full_surface && !is_lean_task);
-        let base_web =
-            !network_disabled && (agent.is_hub || (is_full_surface && !is_lean_task) || pack_wants_web);
-        let base_browser = !network_disabled && pack_wants_browser;
-        let base_credential = has_saved_creds || pack_wants_cred;
-        let base_pty = (is_full_surface && !is_lean_task && allow_direct_exec) || pack_wants_pty;
+        let base_web = !network_disabled
+            && (agent.is_hub || (is_full_surface && !is_lean_task) || cap_wants_web);
+        let base_browser = !network_disabled && cap_wants_browser;
+        let base_credential = has_saved_creds || cap_wants_cred;
+        let base_pty = (is_full_surface && !is_lean_task && allow_direct_exec) || cap_wants_pty;
 
         let include_orchestration_tools = base_orchestration || has_activated("orchestration");
         let include_memory_tools = base_memory || has_activated("memory");
@@ -108,25 +199,43 @@ impl ContextManager {
         let include_credential_tool = base_credential || has_activated("credential");
         let include_pty_tool = base_pty || has_activated("pty");
 
-        let include_activate_tools = !matches!(session.kind, SessionKind::Compact | SessionKind::Review)
-            && (is_project_owner
-                || (!network_disabled && (!include_web_tools || !include_browser_tools))
-                || !include_credential_tool
-                || !include_pty_tool
-                || !include_memory_tools
-                || !include_orchestration_tools
-                || !session.activated_tool_groups.is_empty());
+        let extra_tools = if session.kind != SessionKind::Compact {
+            self.extensions
+                .extra_tool_definitions_for_session(agent, session.kind, &session.id)
+        } else {
+            Vec::new()
+        };
+        let in_group_session = session.id.starts_with("group-")
+            || session
+                .parent_session_id
+                .as_deref()
+                .is_some_and(|p| p.starts_with("group-"));
+        let has_deferred_group_tools = session.kind != SessionKind::Review
+            && extra_tools.iter().any(|t| {
+                is_group_tool_name(&t.name)
+                    && (!in_group_session || !is_group_window_resident_tool(&t.name))
+            });
+
+        let include_activate_tools =
+            !matches!(session.kind, SessionKind::Compact | SessionKind::Review)
+                && (is_project_owner
+                    || has_deferred_group_tools
+                    || (!network_disabled && (!include_web_tools || !include_browser_tools))
+                    || !include_credential_tool
+                    || !include_pty_tool
+                    || !include_memory_tools
+                    || !include_orchestration_tools
+                    || !session.activated_tool_groups.is_empty());
 
         // Round-0 baseline profile: every flag is a static fixture, so the resulting prefix is
         // byte-identical regardless of how many groups get activated later in the session.
         let baseline_profile = ToolAssemblyProfile {
             kind: session.kind,
             is_hub: agent.is_hub,
-            allow_fork: opts.allow_fork,
+            allow_fork,
             has_mcp_servers: !session_mcp_servers.is_empty(),
             allow_direct_exec,
             mode,
-            capability_plugin_enabled,
             include_web_tools: base_web,
             include_browser_tools: base_browser,
             include_credential_tool: base_credential,
@@ -148,12 +257,8 @@ impl ContextManager {
             tools.retain(|t| t.name != "symbols" && t.name != "pty");
         }
         if session.kind != SessionKind::Compact {
-            let extra_tools = self.extensions.extra_tool_definitions_for_session(
-                agent,
-                session.kind,
-                &session.id,
-            );
-            let push_ext = |tools: &mut Vec<crate::llm::ToolDefinition>, def: crate::llm::ToolDefinition| {
+            let push_ext = |tools: &mut Vec<crate::llm::ToolDefinition>,
+                            def: crate::llm::ToolDefinition| {
                 if !tools.iter().any(|t| t.name == def.name) {
                     tools.push(def);
                 }
@@ -169,18 +274,30 @@ impl ContextManager {
             }
             let defer_project_extras = is_project_owner;
             for ext_tool in &extra_tools {
+                if is_group_tool_name(&ext_tool.name)
+                    && (!in_group_session || !is_group_window_resident_tool(&ext_tool.name))
+                {
+                    continue;
+                }
                 if ext_tool.name == "browser_control" && !base_browser {
                     continue;
                 }
                 if !base_memory
-                    && matches!(ext_tool.name.as_str(), "experience_write" | "experience_recall")
+                    && matches!(
+                        ext_tool.name.as_str(),
+                        "experience_write" | "experience_recall"
+                    )
                 {
                     continue;
                 }
                 if defer_project_extras
                     && matches!(
                         ext_tool.name.as_str(),
-                        "project_overview" | "project_board" | "project_workspace" | "project_equip"
+                        "project_overview"
+                            | "project_board"
+                            | "project_workspace"
+                            | "project_equip"
+                            | "project_testcase"
                     )
                 {
                     continue;
@@ -210,11 +327,10 @@ impl ContextManager {
                     let active_profile = ToolAssemblyProfile {
                         kind: session.kind,
                         is_hub: agent.is_hub,
-                        allow_fork: opts.allow_fork,
+                        allow_fork,
                         has_mcp_servers: false,
                         allow_direct_exec,
                         mode,
-                        capability_plugin_enabled,
                         include_web_tools,
                         include_browser_tools,
                         include_credential_tool,
@@ -230,12 +346,17 @@ impl ContextManager {
                         "memory" => {
                             if let Some(kb_provider) = self.extensions.knowledge_provider() {
                                 let caps = kb_provider.capabilities();
-                                for def in pluggable_knowledge_tool_definitions(caps.supports_deep_research) {
+                                for def in pluggable_knowledge_tool_definitions(
+                                    caps.supports_deep_research,
+                                ) {
                                     push_ext(&mut tools, def);
                                 }
                             }
                             for ext_tool in &extra_tools {
-                                if matches!(ext_tool.name.as_str(), "experience_write" | "experience_recall") {
+                                if matches!(
+                                    ext_tool.name.as_str(),
+                                    "experience_write" | "experience_recall"
+                                ) {
                                     push_ext(&mut tools, ext_tool.clone());
                                 }
                             }
@@ -262,8 +383,16 @@ impl ContextManager {
                                         | "project_board"
                                         | "project_workspace"
                                         | "project_equip"
+                                        | "project_testcase"
                                         | "project_task"
                                 ) {
+                                    push_ext(&mut tools, ext_tool.clone());
+                                }
+                            }
+                        }
+                        "group" => {
+                            for ext_tool in &extra_tools {
+                                if is_group_tool_name(&ext_tool.name) {
                                     push_ext(&mut tools, ext_tool.clone());
                                 }
                             }
@@ -273,6 +402,44 @@ impl ContextManager {
                 }
             }
         }
+        SessionToolPlan {
+            tools,
+            remote_device,
+            include_host_paths,
+            session_mcp_servers,
+            effective_prompt_workspace,
+            is_lean_task,
+            disabled_plugins,
+            allow_direct_exec,
+            effective_surface,
+            mode,
+            capability_plugin_enabled,
+            include_credential_tool,
+        }
+    }
+
+    /// Assemble the complete LLM context (`messages`, `tools`, and itemized `ContextBudget`)
+    /// for a session turn without mutating disk or SQLite history.
+    pub fn assemble(
+        &self,
+        agent: &AgentConfig,
+        session: &HotSession,
+        opts: AssembleOptions<'_>,
+    ) -> Result<AssembledContext, DomainError> {
+        let SessionToolPlan {
+            tools,
+            remote_device,
+            include_host_paths,
+            session_mcp_servers,
+            effective_prompt_workspace,
+            is_lean_task,
+            disabled_plugins,
+            allow_direct_exec,
+            effective_surface,
+            mode,
+            capability_plugin_enabled,
+            include_credential_tool,
+        } = self.plan_session_tools(agent, session, opts.allow_fork, opts.tool_surface_override);
         let tools_tokens = estimate_tool_defs_tokens(&tools);
 
         // 1. Resolve mounted capabilities (1 capability per Fork/Compact window; light directory on Main)
@@ -282,9 +449,9 @@ impl ContextManager {
         } else {
             String::new()
         };
-        let model_key = self.pack_snapshot_model_key(agent, session, opts.model_target);
-        let (pack_prompt, mounted_packs, resolved_skills, fresh_pack_snapshot) =
-            if let Some(explicit) = opts.explicit_pack_prompt {
+        let model_key = self.capability_snapshot_model_key(agent, session, opts.model_target);
+        let (capability_prompt, mounted_capabilities, resolved_skills, fresh_capability_snapshot) =
+            if let Some(explicit) = opts.explicit_capability_prompt {
                 let trimmed = explicit.trim().to_owned();
                 let ids = session
                     .capability
@@ -293,57 +460,44 @@ impl ContextManager {
                     .map(|id| vec![id.to_owned()])
                     .unwrap_or_default();
                 (trimmed, ids, Vec::new(), None)
-            } else if let Some(pinned) = opts.pinned_pack_snapshot.filter(|snap| {
+            } else if let Some(pinned) = opts.pinned_capability_snapshot.filter(|snap| {
                 snap.session_watermark_seq == session.watermark_seq && snap.model_key == model_key
             }) {
                 (
-                    pinned.pack_prompt.clone(),
-                    pinned.mounted_packs.clone(),
+                    pinned.capability_prompt.clone(),
+                    pinned.mounted_capabilities.clone(),
                     pinned.resolutions.clone(),
                     Some(pinned.clone()),
                 )
             } else {
-                let (mut rendered, ids, traces) = if session.kind == SessionKind::Main {
-                    self.capabilities.render_main_capabilities_for_model_with_paths(
-                        &agent.capability_packs,
-                        opts.model_target,
-                        include_host_paths,
-                    )?
-                } else if let Some(cap_spec) = session.capability.as_deref() {
-                    self.capabilities
-                        .render_window_capability_for_model_with_paths(
-                            cap_spec,
-                            session.kind,
-                            opts.model_target,
-                            include_host_paths,
-                        )?
-                } else if agent.capability_packs.len() == 1 {
-                    self.capabilities
-                        .render_window_capability_for_model_with_paths(
-                            &agent.capability_packs[0],
-                            session.kind,
-                            opts.model_target,
-                            include_host_paths,
-                        )?
-                } else if !agent.capability_packs.is_empty() {
-                    self.capabilities.render_main_capabilities_for_model_with_paths(
-                        &agent.capability_packs,
-                        opts.model_target,
-                        include_host_paths,
-                    )?
+                let (mut rendered, ids, traces) = if session.kind != SessionKind::Main {
+                    if let Some(cap_spec) = session.capability.as_deref() {
+                        self.capabilities
+                            .render_window_plugin_for_model_with_paths(
+                                cap_spec,
+                                session.kind,
+                                opts.model_target,
+                                include_host_paths,
+                            )?
+                    } else {
+                        (String::new(), Vec::new(), Vec::new())
+                    }
                 } else {
                     (String::new(), Vec::new(), Vec::new())
                 };
                 // 1b. Include 3-tier scoped skills, MCP directory, credentials section, and
-                //     extension prompts inside `ResolvedPackSnapshot` so mid-session rounds stay
+                //     extension prompts inside `ResolvedCapabilitySnapshot` so mid-session rounds stay
                 //     100% KV-cache invariant without re-reading disk on every tool iteration.
                 if session.kind != SessionKind::Compact {
-                    let scoped = self.capabilities.render_scoped_skills_with_options(
+                    let include_agent_plugins =
+                        session.kind == SessionKind::Main || session.capability.is_none();
+                    let scoped = self.capabilities.render_scoped_skills_for_window(
                         self.memory.paths(),
                         agent,
                         session.kind,
                         &disabled_plugins,
                         include_host_paths,
+                        include_agent_plugins,
                     )?;
                     if !scoped.trim().is_empty() {
                         if !rendered.is_empty() {
@@ -360,7 +514,9 @@ impl ContextManager {
                     if include_credential_tool {
                         if let Some(ref creds) = self.credentials {
                             let cred_section =
-                                crate::runtime::credential_ops::render_credentials_prompt_section(creds, agent);
+                                crate::runtime::credential_ops::render_credentials_prompt_section(
+                                    creds, agent,
+                                );
                             if !cred_section.is_empty() {
                                 if !rendered.is_empty() {
                                     rendered.push_str("\n\n");
@@ -369,7 +525,8 @@ impl ContextManager {
                             }
                         }
                     }
-                    if (is_lean_task || (effective_surface == ToolSurfaceMode::Lean && allow_direct_exec))
+                    if (is_lean_task
+                        || (effective_surface == ToolSurfaceMode::Lean && allow_direct_exec))
                         && include_host_paths
                     {
                         let map_ws = if effective_prompt_workspace.is_dir() {
@@ -385,23 +542,27 @@ impl ContextManager {
                             rendered.push_str(&repo_map);
                         }
                     }
-                    for hook_prompt in self.extensions.extra_system_prompts(agent, session.kind) {
+                    for hook_prompt in self.extensions.extra_system_prompts_for_session(
+                        agent,
+                        session.kind,
+                        &session.id,
+                    ) {
                         if !rendered.is_empty() {
                             rendered.push_str("\n\n");
                         }
                         rendered.push_str(&hook_prompt);
                     }
                 }
-                let snap = ResolvedPackSnapshot {
+                let snap = ResolvedCapabilitySnapshot {
                     session_watermark_seq: session.watermark_seq,
                     model_key,
-                    pack_prompt: rendered.clone(),
-                    mounted_packs: ids.clone(),
+                    capability_prompt: rendered.clone(),
+                    mounted_capabilities: ids.clone(),
                     resolutions: traces.clone(),
                 };
                 (rendered, ids, traces, Some(snap))
             };
-        let capability_tokens = estimate_text_tokens(&pack_prompt);
+        let capability_tokens = estimate_text_tokens(&capability_prompt);
 
         let context_tokens = opts
             .context_tokens_override
@@ -438,7 +599,7 @@ impl ContextManager {
             &hot_memory,
             &effective_prompt_workspace,
             effective_acp_agents,
-            (!pack_prompt.is_empty()).then_some(pack_prompt.as_str()),
+            (!capability_prompt.is_empty()).then_some(capability_prompt.as_str()),
             mode,
             capability_plugin_enabled,
             remote_device.as_ref(),
@@ -459,6 +620,7 @@ impl ContextManager {
             e.role == MessageRole::User
                 && (e.content.starts_with("[System continuation]")
                     || e.content.starts_with("[System focus]")
+                    || e.content.starts_with("[System wrap-up]")
                     || e.content.starts_with("[Attention Gate]"))
         };
         let has_superseded_ephemeral = session.kind != SessionKind::Compact
@@ -530,7 +692,8 @@ impl ContextManager {
             prune_entries_with_stats(entries_slice, self.policy.normal_prune_options())
         };
 
-        let fixed_and_dynamic = system_static_tokens + tools_tokens + summary_tokens + hot_memory_tokens;
+        let fixed_and_dynamic =
+            system_static_tokens + tools_tokens + summary_tokens + hot_memory_tokens;
 
         // 5. Hard-watermark hysteresis emergency safety valve: prevent 400 context_length_exceeded
         //    even if a single marathon turn surges past 90%, while trimming to ~68% recovery budget
@@ -629,8 +792,7 @@ impl ContextManager {
             }
         }
 
-        let total_tokens =
-            fixed_and_dynamic + prune_res.pruned_tokens + prune_res.images_tokens;
+        let total_tokens = fixed_and_dynamic + prune_res.pruned_tokens + prune_res.images_tokens;
         let pruned_saved_tokens = prune_res
             .raw_tokens
             .saturating_sub(prune_res.pruned_tokens + prune_res.images_tokens);
@@ -663,7 +825,7 @@ impl ContextManager {
             hot_memory_truncated,
             emergency_trimmed,
             emergency_dropped_messages,
-            mounted_packs,
+            mounted_capabilities,
             resolved_skills,
         };
 
@@ -682,7 +844,7 @@ impl ContextManager {
             tools,
             budget,
             emergency_anchor: active_anchor,
-            pack_snapshot: fresh_pack_snapshot,
+            capability_snapshot: fresh_capability_snapshot,
         })
     }
 }

@@ -6,7 +6,11 @@ impl Runtime {
         session_id: &str,
     ) -> MemoryScopeContext {
         let mut skills = Vec::new();
-        for s in agent.capability_packs.iter().chain(agent.extra_skills.iter()) {
+        for s in agent
+            .plugins
+            .iter()
+            .chain(agent.extra_skills.iter())
+        {
             let trimmed = s.trim();
             if !trimmed.is_empty() && !skills.iter().any(|existing| existing == trimmed) {
                 skills.push(trimmed.to_owned());
@@ -135,10 +139,18 @@ impl Runtime {
                 };
                 let mut line = format!(
                     "- [{} | doc:{} | {} L{}-{}] {}",
-                    hit.authority, hit.doc_id, hit.heading_path, hit.line_start, hit.line_end, summary
+                    hit.authority,
+                    hit.doc_id,
+                    hit.heading_path,
+                    hit.line_start,
+                    hit.line_end,
+                    summary
                 );
                 if !hit.memory_caveats.is_empty() {
-                    line.push_str(&format!(" (⚠ memory caveat: {})", hit.memory_caveats.join("; ")));
+                    line.push_str(&format!(
+                        " (⚠ memory caveat: {})",
+                        hit.memory_caveats.join("; ")
+                    ));
                 }
                 lines.push(line);
             }
@@ -358,6 +370,49 @@ impl Runtime {
         )
     }
 
+    pub(super) async fn exec_kb_tree(
+        &self,
+        agent: &AgentConfig,
+        session_id: &str,
+        args: &Value,
+    ) -> ToolExecutionOutput {
+        let Some(kb) = self.extensions.knowledge_provider() else {
+            return ToolExecutionOutput::err("no knowledge base provider is enabled");
+        };
+        let req = crate::runtime::KnowledgeTreeRequest {
+            scope: Self::build_memory_scope_context(agent, session_id),
+            collection_id: args
+                .get("collection_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            path_prefix: args
+                .get("path_prefix")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            depth: args
+                .get("depth")
+                .and_then(Value::as_u64)
+                .unwrap_or(2)
+                .clamp(1, 6) as usize,
+            include_docs: args
+                .get("include_docs")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+        };
+        match kb.browse_tree(&req).await {
+            Ok(tree) => ToolExecutionOutput::ok_json(json!({
+                "ok": true,
+                "provider": kb.id(),
+                "tree": tree,
+            })),
+            Err(err) => ToolExecutionOutput::err(err),
+        }
+    }
+
     pub(super) async fn exec_kb_search(
         &self,
         agent: &AgentConfig,
@@ -381,6 +436,12 @@ impl Runtime {
             query: query.clone(),
             collection_id: args
                 .get("collection_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            path_prefix: args
+                .get("path_prefix")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -467,6 +528,12 @@ impl Runtime {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned),
+            path_prefix: args
+                .get("path_prefix")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
             limit: args
                 .get("limit")
                 .and_then(Value::as_u64)
@@ -483,7 +550,10 @@ impl Runtime {
         }
     }
 
-    pub(super) fn resolve_lsp_workspace_and_env(&self, session_id: &str) -> (PathBuf, Vec<(String, String)>) {
+    pub(super) fn resolve_lsp_workspace_and_env(
+        &self,
+        session_id: &str,
+    ) -> (PathBuf, Vec<(String, String)>) {
         let effective_ws = self
             .worktrees
             .worktree_root_for_session(session_id)
@@ -550,10 +620,26 @@ impl Runtime {
             "read" => {
                 let args = args.clone();
                 let cwd = base_cwd.to_path_buf();
-                let attach_tests = session.kind != SessionKind::Compact
+                let ws_root = self.workspace_root.clone();
+                let home_dir = std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("/"));
+                let raw_mode = args.get("raw").and_then(Value::as_bool).unwrap_or(false);
+                let attach_tests = !raw_mode
+                    && session.kind != SessionKind::Compact
                     && args.get("offset").and_then(Value::as_u64).unwrap_or(0) <= 1;
                 run_blocking_tool(move || {
                     let mut res = execute_read(&args, &cwd);
+                    if !raw_mode && res.ok {
+                        if let Some(p) = res.tool_path.clone() {
+                            res = attach_path_ambiguity_warning_public(
+                                res,
+                                std::path::Path::new(&p),
+                                &ws_root,
+                                &home_dir,
+                            );
+                        }
+                    }
                     if attach_tests && res.ok {
                         if let Some(ref p) = res.tool_path {
                             if let Some(hint) =
@@ -573,12 +659,50 @@ impl Runtime {
             "glob" => {
                 let args = args.clone();
                 let cwd = base_cwd.to_path_buf();
-                run_blocking_tool(move || execute_glob(&args, &cwd)).await
+                let ws_root = self.workspace_root.clone();
+                let home_dir = std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("/"));
+                run_blocking_tool(move || {
+                    let raw_target = args
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|p| resolve_path(p, &cwd))
+                        .unwrap_or_else(|| cwd.clone());
+                    attach_path_ambiguity_warning_public(
+                        execute_glob(&args, &cwd),
+                        &raw_target,
+                        &ws_root,
+                        &home_dir,
+                    )
+                })
+                .await
             }
             "grep" => {
                 let args = args.clone();
                 let cwd = base_cwd.to_path_buf();
-                run_blocking_tool(move || execute_grep(&args, &cwd)).await
+                let ws_root = self.workspace_root.clone();
+                let home_dir = std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("/"));
+                run_blocking_tool(move || {
+                    let raw_target = args
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|p| resolve_path(p, &cwd))
+                        .unwrap_or_else(|| cwd.clone());
+                    attach_path_ambiguity_warning_public(
+                        execute_grep(&args, &cwd),
+                        &raw_target,
+                        &ws_root,
+                        &home_dir,
+                    )
+                })
+                .await
             }
             "write" => {
                 if let Some(raw_path) = args
@@ -621,10 +745,9 @@ impl Runtime {
             "apply_patch" => {
                 let prep_args = args.clone();
                 let prep_cwd = base_cwd.to_path_buf();
-                let prepared = tokio::task::spawn_blocking(move || {
-                    prepare_apply_patch(&prep_args, &prep_cwd)
-                })
-                .await;
+                let prepared =
+                    tokio::task::spawn_blocking(move || prepare_apply_patch(&prep_args, &prep_cwd))
+                        .await;
                 match prepared {
                     Ok(Ok(plan)) => {
                         for path in plan.touched_paths() {
@@ -638,9 +761,9 @@ impl Runtime {
                         run_blocking_tool(move || commit_apply_patch(plan)).await
                     }
                     Ok(Err(err)) => ToolExecutionOutput::err(err),
-                    Err(err) => ToolExecutionOutput::err(format!(
-                        "apply_patch prepare task failed: {err}"
-                    )),
+                    Err(err) => {
+                        ToolExecutionOutput::err(format!("apply_patch prepare task failed: {err}"))
+                    }
                 }
             }
             "bash" => {
@@ -719,7 +842,11 @@ impl Runtime {
                         &lsp_env,
                     )
                     .await;
-                crate::runtime::lsp::attach_diagnostics_to_output_with_root(&mut out, &effective_ws, &diags);
+                crate::runtime::lsp::attach_diagnostics_to_output_with_root(
+                    &mut out,
+                    &effective_ws,
+                    &diags,
+                );
             }
         }
         Some(out)
@@ -810,7 +937,11 @@ impl Runtime {
         self.workspace_root.clone()
     }
 
-    pub(in crate::runtime) fn resolve_session_cwd(&self, agent: &AgentConfig, session: &HotSession) -> PathBuf {
+    pub(in crate::runtime) fn resolve_session_cwd(
+        &self,
+        agent: &AgentConfig,
+        session: &HotSession,
+    ) -> PathBuf {
         if let Some(cwd) = session.cwd.as_deref() {
             let p = PathBuf::from(cwd);
             if p.is_dir() {

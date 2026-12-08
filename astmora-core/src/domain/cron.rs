@@ -125,9 +125,9 @@ fn parse_cron_field(raw: &str, min: u32, max: u32, is_dow: bool) -> Result<u64, 
 }
 
 fn parse_cron_num(raw: &str, min: u32, max: u32) -> Result<u32, DomainError> {
-    let n: u32 = raw.parse().map_err(|_| {
-        DomainError::InvalidInput(format!("invalid cron number '{raw}'"))
-    })?;
+    let n: u32 = raw
+        .parse()
+        .map_err(|_| DomainError::InvalidInput(format!("invalid cron number '{raw}'")))?;
     if n < min || n > max {
         return Err(DomainError::InvalidInput(format!(
             "cron value {n} out of range {min}..={max}"

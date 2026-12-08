@@ -65,10 +65,9 @@ impl HookExecResult {
         match (stderr.is_empty(), stdout.is_empty()) {
             (false, true) => truncate_chars(stderr, MAX_HOOK_FEEDBACK_CHARS),
             (true, false) => truncate_chars(stdout, MAX_HOOK_FEEDBACK_CHARS),
-            (false, false) => truncate_chars(
-                &format!("{stderr}\n{stdout}"),
-                MAX_HOOK_FEEDBACK_CHARS,
-            ),
+            (false, false) => {
+                truncate_chars(&format!("{stderr}\n{stdout}"), MAX_HOOK_FEEDBACK_CHARS)
+            }
             (true, true) => match self.exit_code {
                 Some(code) => format!("exited with status {code}"),
                 None => "terminated by signal".to_owned(),
@@ -248,7 +247,8 @@ impl RuntimeHook for ProjectHookRunner {
             .await;
 
             let failed_hard = res.exit_code == Some(2)
-                || (rule.blocking && (res.timed_out || res.spawn_error.is_some() || res.exit_code != Some(0)));
+                || (rule.blocking
+                    && (res.timed_out || res.spawn_error.is_some() || res.exit_code != Some(0)));
             let msg = if res.exit_code == Some(0) && !res.timed_out && res.spawn_error.is_none() {
                 let combined = match (res.stdout.trim().is_empty(), res.stderr.trim().is_empty()) {
                     (false, true) => res.stdout.trim().to_owned(),
@@ -423,7 +423,10 @@ async fn run_hook_command(
         .kill_on_drop(true)
         .env("ASTMORA_HOOK_EVENT", rule.event.to_string())
         .env("ASTMORA_HOOK_ID", &rule.id)
-        .env("ASTMORA_WORKSPACE_ROOT", workspace_root.display().to_string())
+        .env(
+            "ASTMORA_WORKSPACE_ROOT",
+            workspace_root.display().to_string(),
+        )
         .env("ASTMORA_AGENT_ID", agent_id)
         .env("ASTMORA_SESSION_ID", session_id);
 
@@ -599,7 +602,10 @@ mod tests {
                 initial,
             )
             .await;
-        assert!(!out.ok, "exit code 2 post-hook should mark tool result failed");
+        assert!(
+            !out.ok,
+            "exit code 2 post-hook should mark tool result failed"
+        );
         let parsed: Value = serde_json::from_str(&out.content).unwrap();
         let fb = parsed["hook_feedback"].as_array().unwrap();
         assert_eq!(fb.len(), 1);

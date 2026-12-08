@@ -206,8 +206,7 @@ fn hash_value(val: &Value, hasher: &mut DefaultHasher) {
         }
         Value::Object(map) => {
             5u8.hash(hasher);
-            let sorted: BTreeMap<&str, &Value> =
-                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            let sorted: BTreeMap<&str, &Value> = map.iter().map(|(k, v)| (k.as_str(), v)).collect();
             sorted.len().hash(hasher);
             for (k, v) in sorted {
                 k.hash(hasher);
@@ -229,16 +228,28 @@ mod tests {
         let a1 = json!({ "path": "src/lib.rs", "start_line": 1 });
         let a2 = json!({ "start_line": 1, "path": "src/lib.rs" });
 
-        assert_eq!(guard.observe_round([("read", &a1, true)]), LoopGuardAction::Continue);
-        assert_eq!(guard.observe_round([("read", &a2, true)]), LoopGuardAction::Continue);
+        assert_eq!(
+            guard.observe_round([("read", &a1, true)]),
+            LoopGuardAction::Continue
+        );
+        assert_eq!(
+            guard.observe_round([("read", &a2, true)]),
+            LoopGuardAction::Continue
+        );
         match guard.observe_round([("read", &a1, true)]) {
             LoopGuardAction::WarnAndNudge { repeat_count, .. } => assert_eq!(repeat_count, 3),
             other => panic!("expected WarnAndNudge, got {other:?}"),
         }
 
         // Second streak breaks the circuit.
-        assert_eq!(guard.observe_round([("read", &a1, true)]), LoopGuardAction::Continue);
-        assert_eq!(guard.observe_round([("read", &a1, true)]), LoopGuardAction::Continue);
+        assert_eq!(
+            guard.observe_round([("read", &a1, true)]),
+            LoopGuardAction::Continue
+        );
+        assert_eq!(
+            guard.observe_round([("read", &a1, true)]),
+            LoopGuardAction::Continue
+        );
         match guard.observe_round([("read", &a1, true)]) {
             LoopGuardAction::BreakCircuit { repeat_count, .. } => assert_eq!(repeat_count, 3),
             other => panic!("expected BreakCircuit, got {other:?}"),
@@ -250,12 +261,18 @@ mod tests {
         let mut guard = DoomLoopDetector::new(5, 3);
         for i in 0..2 {
             let args = json!({ "command": format!("test-{i}") });
-            assert_eq!(guard.observe_round([("bash", &args, false)]), LoopGuardAction::Continue);
+            assert_eq!(
+                guard.observe_round([("bash", &args, false)]),
+                LoopGuardAction::Continue
+            );
         }
         let args = json!({ "command": "test-2" });
         assert!(matches!(
             guard.observe_round([("bash", &args, false)]),
-            LoopGuardAction::WarnAndNudge { repeat_count: 3, .. }
+            LoopGuardAction::WarnAndNudge {
+                repeat_count: 3,
+                ..
+            }
         ));
     }
 
@@ -290,7 +307,10 @@ mod tests {
         );
         assert!(matches!(
             guard.observe_round_with_outputs([("read", &read_args, true, same_hash)]),
-            LoopGuardAction::WarnAndNudge { repeat_count: 3, .. }
+            LoopGuardAction::WarnAndNudge {
+                repeat_count: 3,
+                ..
+            }
         ));
     }
 }

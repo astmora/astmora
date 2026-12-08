@@ -356,7 +356,14 @@ impl ArchiveStore {
             let role = entry.role.as_str();
             let created_at = entry.created_at.to_rfc3339();
             let tokens = tokenize_for_fts(entry.content);
-            prepared.push((entry, tool_calls_json, session_kind, role, created_at, tokens));
+            prepared.push((
+                entry,
+                tool_calls_json,
+                session_kind,
+                role,
+                created_at,
+                tokens,
+            ));
         }
 
         let mut conn = self.conn.lock().expect("archive sqlite mutex poisoned");
@@ -378,7 +385,9 @@ impl ArchiveStore {
                     "INSERT INTO chat_history_fts (seq, agent_id, session_id, role, content_tokens)
                      VALUES (?1, ?2, ?3, ?4, ?5)",
                 )
-                .map_err(|e| DomainError::Storage(format!("prepare chat_history_fts insert: {e}")))?;
+                .map_err(|e| {
+                    DomainError::Storage(format!("prepare chat_history_fts insert: {e}"))
+                })?;
 
             for (entry, tool_calls_json, session_kind, role, created_at, tokens) in &prepared {
                 insert_history
@@ -529,7 +538,10 @@ impl ArchiveStore {
             )
             .map_err(|e| DomainError::Storage(e.to_string()))?;
         let iter = stmt
-            .query_map(params![agent_id, session_id, after_seq, upto_seq], row_to_history)
+            .query_map(
+                params![agent_id, session_id, after_seq, upto_seq],
+                row_to_history,
+            )
             .map_err(|e| DomainError::Storage(e.to_string()))?;
         let mut out = Vec::new();
         for r in iter {
@@ -710,7 +722,9 @@ impl ArchiveStore {
                  HAVING COUNT(*) >= ?1
                  ORDER BY (CAST(ok_runs AS REAL) / COUNT(*)) ASC, COUNT(*) DESC",
             )
-            .map_err(|e| DomainError::Storage(format!("prepare detect_training_candidates: {e}")))?;
+            .map_err(|e| {
+                DomainError::Storage(format!("prepare detect_training_candidates: {e}"))
+            })?;
         let iter = stmt
             .query_map(params![min_runs as i64], |row| {
                 let total_runs: i64 = row.get(3)?;
@@ -747,78 +761,6 @@ impl ArchiveStore {
             let row = item.map_err(|e| DomainError::Storage(e.to_string()))?;
             if row.reason != "healthy" {
                 out.push(row);
-            }
-        }
-        Ok(out)
-    }
-
-    /// Record an immutable pack security audit / approval / rejection entry.
-    #[allow(clippy::too_many_arguments)]
-    pub fn record_pack_audit(
-        &self,
-        pack_id: &str,
-        version: &str,
-        staging_id: &str,
-        decision: &str,
-        auditor: &str,
-        risk_level: &str,
-        tree_sha256: &str,
-        report: &Value,
-    ) -> Result<i64, DomainError> {
-        let conn = self.conn.lock().expect("archive sqlite mutex poisoned");
-        conn.execute(
-            "INSERT INTO pack_audit_log (
-                pack_id, version, staging_id, decision, auditor, risk_level, tree_sha256, report_json, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                pack_id,
-                version,
-                staging_id,
-                decision,
-                auditor,
-                risk_level,
-                tree_sha256,
-                report.to_string(),
-                Utc::now().to_rfc3339(),
-            ],
-        )
-        .map_err(|e| DomainError::Storage(format!("insert pack_audit_log: {e}")))?;
-        Ok(conn.last_insert_rowid())
-    }
-
-    pub fn list_pack_audits(
-        &self,
-        pack_filter: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<PackAuditLogRow>, DomainError> {
-        let conn = self.conn.lock().expect("archive sqlite mutex poisoned");
-        let lim = limit.clamp(1, 200) as i64;
-        let mut out = Vec::new();
-        if let Some(pid) = pack_filter.map(str::trim).filter(|s| !s.is_empty()) {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, pack_id, version, staging_id, decision, auditor, risk_level, tree_sha256, report_json, created_at
-                     FROM pack_audit_log WHERE pack_id = ?1 ORDER BY id DESC LIMIT ?2",
-                )
-                .map_err(|e| DomainError::Storage(e.to_string()))?;
-            let iter = stmt
-                .query_map(params![pid, lim], row_to_pack_audit)
-                .map_err(|e| DomainError::Storage(e.to_string()))?;
-            for r in iter {
-                out.push(r.map_err(|e| DomainError::Storage(e.to_string()))?);
-            }
-        } else {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, pack_id, version, staging_id, decision, auditor, risk_level, tree_sha256, report_json, created_at
-                     FROM pack_audit_log ORDER BY id DESC LIMIT ?1",
-                )
-                .map_err(|e| DomainError::Storage(e.to_string()))?;
-            let iter = stmt
-                .query_map(params![lim], row_to_pack_audit)
-                .map_err(|e| DomainError::Storage(e.to_string()))?;
-            for r in iter {
-                out.push(r.map_err(|e| DomainError::Storage(e.to_string()))?);
             }
         }
         Ok(out)
@@ -1010,44 +952,60 @@ impl ArchiveStore {
             .prepare(sql)
             .map_err(|e| DomainError::Storage(format!("prepare failed trajectories: {e}")))?;
 
-        let raw_rows: Vec<(String, String, String, String, String, String, String, String)> =
-            if let Some(pid) = pack_filter.map(str::trim).filter(|s| !s.is_empty()) {
-                stmt.query_map(params![pid, lim], |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                        r.get(7)?,
-                    ))
-                })
-                .map_err(|e| DomainError::Storage(e.to_string()))?
-                .filter_map(Result::ok)
-                .collect()
-            } else {
-                stmt.query_map(params![lim], |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                        r.get(7)?,
-                    ))
-                })
-                .map_err(|e| DomainError::Storage(e.to_string()))?
-                .filter_map(Result::ok)
-                .collect()
-            };
+        let raw_rows: Vec<(
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+        )> = if let Some(pid) = pack_filter.map(str::trim).filter(|s| !s.is_empty()) {
+            stmt.query_map(params![pid, lim], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            })
+            .map_err(|e| DomainError::Storage(e.to_string()))?
+            .filter_map(Result::ok)
+            .collect()
+        } else {
+            stmt.query_map(params![lim], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            })
+            .map_err(|e| DomainError::Storage(e.to_string()))?
+            .filter_map(Result::ok)
+            .collect()
+        };
 
         let mut samples = Vec::with_capacity(raw_rows.len());
-        for (agent_id, session_id, pack_id, skill_id, canonical_model, variant_kind, outcome, created_at) in
-            raw_rows
+        for (
+            agent_id,
+            session_id,
+            pack_id,
+            skill_id,
+            canonical_model,
+            variant_kind,
+            outcome,
+            created_at,
+        ) in raw_rows
         {
             let user_prompt: String = conn
                 .query_row(
@@ -1172,13 +1130,10 @@ impl ArchiveStore {
         db_path: &Path,
         window_size: usize,
     ) -> Result<KernelHealthDiagnosis, DomainError> {
-        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(db_path, flags).map_err(|e| {
-            DomainError::Storage(format!(
-                "open readonly sqlite {}: {e}",
-                db_path.display()
-            ))
+            DomainError::Storage(format!("open readonly sqlite {}: {e}", db_path.display()))
         })?;
         let _ = conn.busy_timeout(std::time::Duration::from_millis(3000));
         diagnose_kernel_from_conn(&conn, window_size, true)
@@ -1193,8 +1148,9 @@ impl ArchiveStore {
         let now = Utc::now();
         let telemetry_cutoff =
             (now - chrono::Duration::days(policy.retention_days.max(1))).to_rfc3339();
-        let metrics_cutoff =
-            (now - chrono::Duration::days(policy.kernel_metrics_retention_days.max(1))).to_rfc3339();
+        let metrics_cutoff = (now
+            - chrono::Duration::days(policy.kernel_metrics_retention_days.max(1)))
+        .to_rfc3339();
 
         let conn = self.conn.lock().expect("archive sqlite mutex poisoned");
         let run_events_deleted = prune_table_by_retention(
@@ -1227,7 +1183,8 @@ impl ArchiveStore {
             + kernel_metrics_deleted
             + trace_spans_deleted;
         let wal_checkpointed = if total_deleted > 0 {
-            conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);").is_ok()
+            conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
+                .is_ok()
         } else {
             false
         };
@@ -1244,7 +1201,8 @@ impl ArchiveStore {
     /// Record one structured runtime trace span (turn / context / llm_call / tool_exec / etc.).
     pub fn record_trace_span(&self, s: &NewTraceSpan<'_>) -> Result<i64, DomainError> {
         let conn = self.conn.lock().expect("archive sqlite mutex poisoned");
-        let input_json = serde_json::to_string(&s.input_summary).unwrap_or_else(|_| "{}".to_owned());
+        let input_json =
+            serde_json::to_string(&s.input_summary).unwrap_or_else(|_| "{}".to_owned());
         let output_json =
             serde_json::to_string(&s.output_summary).unwrap_or_else(|_| "{}".to_owned());
         let metrics_json = serde_json::to_string(&s.metrics).unwrap_or_else(|_| "{}".to_owned());
@@ -1329,7 +1287,10 @@ impl ArchiveStore {
         Ok(out)
     }
 
-    pub fn list_trace_spans_by_trace(&self, trace_id: &str) -> Result<Vec<TraceSpanRow>, DomainError> {
+    pub fn list_trace_spans_by_trace(
+        &self,
+        trace_id: &str,
+    ) -> Result<Vec<TraceSpanRow>, DomainError> {
         let conn = self.conn.lock().expect("archive sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
@@ -1460,7 +1421,9 @@ impl ArchiveStore {
                  WHERE started_at_ms >= ?1
                  ORDER BY id DESC",
             )
-            .map_err(|e| DomainError::Storage(format!("prepare diagnose_trace_pain_points: {e}")))?;
+            .map_err(|e| {
+                DomainError::Storage(format!("prepare diagnose_trace_pain_points: {e}"))
+            })?;
 
         let mut total_spans = 0usize;
         let mut total_turns = 0usize;
@@ -1516,10 +1479,15 @@ impl ArchiveStore {
                     }
                 }
                 "llm_call" => {
-                    let metrics: Value =
-                        serde_json::from_str(&metrics_json).unwrap_or(Value::Null);
-                    let pt = metrics.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
-                    let ct = metrics.get("cached_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    let metrics: Value = serde_json::from_str(&metrics_json).unwrap_or(Value::Null);
+                    let pt = metrics
+                        .get("prompt_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let ct = metrics
+                        .get("cached_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
                     total_prompt_tokens = total_prompt_tokens.saturating_add(pt);
                     total_cached_tokens = total_cached_tokens.saturating_add(ct);
                     acc.prompt_tokens = acc.prompt_tokens.saturating_add(pt);
@@ -2285,7 +2253,9 @@ fn diagnose_kernel_from_conn(
                 "Tool error rate is {:.1}% ({sum_tool_errors}/{sum_tool_calls})",
                 tool_error_rate * 100.0
             ),
-            detail: "Investigate tool schema validation, file path normalization, or sandbox errors".to_owned(),
+            detail:
+                "Investigate tool schema validation, file path normalization, or sandbox errors"
+                    .to_owned(),
             metric_value: tool_error_rate,
             threshold: 0.25,
         });
@@ -2445,7 +2415,8 @@ fn row_to_review_ticket(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReviewTicke
     let history_raw: String = row.get(17)?;
     let details: Value = serde_json::from_str(&details_raw).unwrap_or(Value::Null);
     let allowed_decisions: Vec<String> = serde_json::from_str(&allowed_raw).unwrap_or_default();
-    let stages_history: Value = serde_json::from_str(&history_raw).unwrap_or_else(|_| Value::Array(Vec::new()));
+    let stages_history: Value =
+        serde_json::from_str(&history_raw).unwrap_or_else(|_| Value::Array(Vec::new()));
     Ok(ReviewTicketRecord {
         id: row.get(0)?,
         agent_id: row.get(1)?,
@@ -2474,40 +2445,10 @@ fn row_to_review_ticket(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReviewTicke
     })
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PackAuditLogRow {
-    pub id: i64,
-    pub pack_id: String,
-    pub version: String,
-    pub staging_id: String,
-    pub decision: String,
-    pub auditor: String,
-    pub risk_level: String,
-    pub tree_sha256: String,
-    pub report: Value,
-    pub created_at: String,
-}
-
-fn row_to_pack_audit(row: &rusqlite::Row<'_>) -> rusqlite::Result<PackAuditLogRow> {
-    let raw_json: String = row.get(8)?;
-    let report: Value = serde_json::from_str(&raw_json).unwrap_or(Value::Null);
-    Ok(PackAuditLogRow {
-        id: row.get(0)?,
-        pack_id: row.get(1)?,
-        version: row.get(2)?,
-        staging_id: row.get(3)?,
-        decision: row.get(4)?,
-        auditor: row.get(5)?,
-        risk_level: row.get(6)?,
-        tree_sha256: row.get(7)?,
-        report,
-        created_at: row.get(9)?,
-    })
-}
-
 fn row_to_friction_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<FrictionEventRow> {
     let detail_raw: String = row.get(7)?;
-    let detail = serde_json::from_str::<Value>(&detail_raw).unwrap_or_else(|_| Value::Object(Default::default()));
+    let detail = serde_json::from_str::<Value>(&detail_raw)
+        .unwrap_or_else(|_| Value::Object(Default::default()));
     Ok(FrictionEventRow {
         id: row.get(0)?,
         agent_id: row.get(1)?,
@@ -2663,7 +2604,10 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].seq, seqs[2]);
         assert_eq!(
-            store.get_slice("software-lead", "main", 0, seqs[2]).unwrap().len(),
+            store
+                .get_slice("software-lead", "main", 0, seqs[2])
+                .unwrap()
+                .len(),
             3
         );
         assert!(store.append_batch(&[]).unwrap().is_empty());
@@ -2925,7 +2869,10 @@ mod tests {
             })
             .unwrap();
         assert_eq!(prune.trace_spans_deleted, 2);
-        assert_eq!(store.list_trace_spans("coder", "main", 20).unwrap().len(), 2);
+        assert_eq!(
+            store.list_trace_spans("coder", "main", 20).unwrap().len(),
+            2
+        );
     }
 
     #[test]
@@ -3111,7 +3058,8 @@ mod tests {
         t1_updated.stage_label = "安全终审".into();
         t1_updated.status = "approved".into();
         t1_updated.final_decision = Some("allow_once".into());
-        t1_updated.stages_history = serde_json::json!([{"stage_index": 1, "decision": "allow_once"}]);
+        t1_updated.stages_history =
+            serde_json::json!([{"stage_index": 1, "decision": "allow_once"}]);
         t1_updated.updated_at = "2026-12-05T10:01:00Z".into();
         t1_updated.resolved_at = Some("2026-12-05T10:01:00Z".into());
         store.upsert_review_ticket(&t1_updated).unwrap();

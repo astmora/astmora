@@ -135,8 +135,12 @@ impl WorktreeManager {
         session_id: &str,
         goal: &str,
     ) -> Result<WorktreeRecord, String> {
-        let repo_root = detect_repo_root(cwd)
-            .ok_or_else(|| format!("目录 `{}` 不在 Git 仓库内，无法创建 worktree", cwd.display()))?;
+        let repo_root = detect_repo_root(cwd).ok_or_else(|| {
+            format!(
+                "目录 `{}` 不在 Git 仓库内，无法创建 worktree",
+                cwd.display()
+            )
+        })?;
         if !is_safe_git_root(&repo_root) {
             return Err("拒绝在根目录或主目录创建 worktree".into());
         }
@@ -221,7 +225,10 @@ impl WorktreeManager {
             .into_iter()
             .find(|r| {
                 r.session_id == session_id
-                    && matches!(r.status, WorktreeStatus::Active | WorktreeStatus::ReadyForReview)
+                    && matches!(
+                        r.status,
+                        WorktreeStatus::Active | WorktreeStatus::ReadyForReview
+                    )
                     && r.path.is_dir()
             })
             .map(|r| r.repo_root)
@@ -300,7 +307,10 @@ impl WorktreeManager {
     }
 
     /// Load the full diff of a worktree relative to its `base_commit` (commits + uncommitted + untracked).
-    pub fn diff_worktree(&self, id_or_session: &str) -> Result<(WorktreeRecord, Vec<DiffFile>), String> {
+    pub fn diff_worktree(
+        &self,
+        id_or_session: &str,
+    ) -> Result<(WorktreeRecord, Vec<DiffFile>), String> {
         let rec = self
             .get(id_or_session)
             .ok_or_else(|| format!("未找到 worktree `{id_or_session}`"))?;
@@ -389,7 +399,13 @@ impl WorktreeManager {
         let merge_args: Vec<&str> = if squash {
             vec!["merge", "--squash", &rec.branch]
         } else {
-            vec!["merge", "--no-ff", &rec.branch, "-m", "merge astmora worktree"]
+            vec![
+                "merge",
+                "--no-ff",
+                &rec.branch,
+                "-m",
+                "merge astmora worktree",
+            ]
         };
         let merge_out = Command::new("git")
             .args(&merge_args)
@@ -423,7 +439,11 @@ impl WorktreeManager {
             return Err(format!(
                 "合并 `{}` 出现冲突，已自动中止：{}",
                 rec.branch,
-                if !err_txt.is_empty() { err_txt } else { out_txt }
+                if !err_txt.is_empty() {
+                    err_txt
+                } else {
+                    out_txt
+                }
             ));
         }
 
@@ -527,7 +547,14 @@ impl WorktreeManager {
 
 fn diff_worktree_vs_base(rec: &WorktreeRecord) -> Result<Vec<DiffFile>, String> {
     let out = Command::new("git")
-        .args(["-c", "core.quotepath=false", "diff", &rec.base_commit, "--no-color", "--unified=3"])
+        .args([
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            &rec.base_commit,
+            "--no-color",
+            "--unified=3",
+        ])
         .current_dir(&rec.path)
         .output()
         .map_err(|e| format!("worktree git diff: {e}"))?;
@@ -790,7 +817,9 @@ mod tests {
         let mgr = WorktreeManager::new(&data);
 
         // 1. Clean fork auto-cleans on finalize!
-        let wt_clean = mgr.create(&repo, "hub", "fork-clean", "read only probe").unwrap();
+        let wt_clean = mgr
+            .create(&repo, "hub", "fork-clean", "read only probe")
+            .unwrap();
         assert!(wt_clean.path.is_dir());
         assert_eq!(
             fs::read_to_string(wt_clean.path.join(".env")).unwrap(),
@@ -807,7 +836,9 @@ mod tests {
         assert!(!wt_clean.path.exists());
 
         // 2. Dirty fork is preserved, rejects non-forced discard, saves recovery patch on force discard!
-        let wt_dirty = mgr.create(&repo, "hub", "fork-dirty", "experiment").unwrap();
+        let wt_dirty = mgr
+            .create(&repo, "hub", "fork-dirty", "experiment")
+            .unwrap();
         fs::write(wt_dirty.path.join("exp.rs"), "pub fn exp() {}\n").unwrap();
         match mgr.finalize_after_fork("fork-dirty").unwrap() {
             WorktreeFinalizeOutcome::PreservedForReview(rec) => {
@@ -819,13 +850,21 @@ mod tests {
         assert!(mgr.discard("fork-dirty", false).is_err());
         let removed = mgr.discard("fork-dirty", true).unwrap();
         assert!(removed.had_dirty_changes);
-        let patch_path = removed.snapshot_patch.expect("recovery patch must be written");
+        let patch_path = removed
+            .snapshot_patch
+            .expect("recovery patch must be written");
         assert!(fs::read_to_string(patch_path).unwrap().contains("exp.rs"));
         assert!(!wt_dirty.path.exists());
 
         // 3. Squash merge brings isolated worktree edits cleanly back into main repo!
-        let wt_merge = mgr.create(&repo, "hub", "fork-feat", "add greeting").unwrap();
-        fs::write(wt_merge.path.join("greet.rs"), "pub fn hi() -> &'static str { \"hi\" }\n").unwrap();
+        let wt_merge = mgr
+            .create(&repo, "hub", "fork-feat", "add greeting")
+            .unwrap();
+        fs::write(
+            wt_merge.path.join("greet.rs"),
+            "pub fn hi() -> &'static str { \"hi\" }\n",
+        )
+        .unwrap();
         let merged = mgr.merge_into_main("fork-feat", true).unwrap();
         assert!(merged.changed_files.contains(&"greet.rs".to_owned()));
         assert!(repo.join("greet.rs").is_file());

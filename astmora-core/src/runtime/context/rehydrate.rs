@@ -24,12 +24,23 @@ impl ContextManager {
         let (include_host_paths, env_lines) = self.resolve_acp_env_lines(agent, session);
         let mut sections = Vec::new();
         if !env_lines.is_empty() {
-            sections.push(format!("## Target Execution Context\n{}", env_lines.join("\n")));
+            sections.push(format!(
+                "## Target Execution Context\n{}",
+                env_lines.join("\n")
+            ));
         }
+        sections.push(
+            if agent.is_hub {
+                ACP_HUB_ENGINE_ADAPTER_NOTE
+            } else {
+                ACP_AGENT_ENGINE_ADAPTER_NOTE
+            }
+            .to_owned(),
+        );
         if let Some(cap_spec) = capability {
             let (cap_prompt, _, _) = self
                 .capabilities
-                .render_window_capability_for_model_with_paths(
+                .render_window_plugin_for_model_with_paths(
                     cap_spec,
                     SessionKind::Fork,
                     None,
@@ -40,15 +51,36 @@ impl ContextManager {
             }
         }
         let disabled = self.current_disabled_plugins();
-        let scoped = self.capabilities.render_scoped_skills_with_options(
+        let scoped = self.capabilities.render_scoped_skills_for_window(
             self.memory.paths(),
             agent,
             SessionKind::Fork,
             &disabled,
             include_host_paths,
+            capability.is_none(),
         )?;
         if !scoped.trim().is_empty() {
             sections.push(scoped);
+        }
+        let mcp_servers = self.resolve_scoped_acp_mcp_servers(agent, session, capability);
+        let mcp_section = super::super::mcp::render_mcp_prompt_section(&mcp_servers);
+        if !mcp_section.is_empty() {
+            sections.push(mcp_section);
+        }
+        if let Some(ref creds) = self.credentials {
+            let cred_section =
+                crate::runtime::credential_ops::render_credentials_prompt_section(creds, agent);
+            if !cred_section.is_empty() {
+                sections.push(cred_section);
+            }
+        }
+        for hook_prompt in
+            self.extensions
+                .extra_system_prompts_for_session(agent, SessionKind::Fork, &session.id)
+        {
+            if !hook_prompt.trim().is_empty() {
+                sections.push(hook_prompt);
+            }
         }
         let raw_mem = self.memory.render_agent_hot_context(agent)?;
         let (capped_mem, _) = cap_markdown_to_budget(&raw_mem, ACP_MEMORY_BUDGET_TOKENS);
@@ -100,6 +132,30 @@ impl ContextManager {
         if !scoped.trim().is_empty() {
             sections.push(scoped);
         }
+        let mcp_servers =
+            self.resolve_scoped_acp_mcp_servers(agent, session, session.capability.as_deref());
+        let mcp_section = super::super::mcp::render_mcp_prompt_section(&mcp_servers);
+        if !mcp_section.is_empty() {
+            sections.push(mcp_section);
+        }
+        if session.kind != SessionKind::Compact {
+            if let Some(ref creds) = self.credentials {
+                let cred_section =
+                    crate::runtime::credential_ops::render_credentials_prompt_section(creds, agent);
+                if !cred_section.is_empty() {
+                    sections.push(cred_section);
+                }
+            }
+            for hook_prompt in self.extensions.extra_system_prompts_for_session(
+                agent,
+                session.kind,
+                &session.id,
+            ) {
+                if !hook_prompt.trim().is_empty() {
+                    sections.push(hook_prompt);
+                }
+            }
+        }
         if !hot_memory.trim().is_empty() {
             sections.push(format!(
                 "## Relevant Workspace & Agent Memory\n{}",
@@ -112,16 +168,12 @@ impl ContextManager {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            sections.push(format!(
-                "## Prior Session Continuation Summary\n{summary}"
-            ));
+            sections.push(format!("## Prior Session Continuation Summary\n{summary}"));
         }
 
         let tail = render_acp_rehydration_tail(&session.entries, exclude_last_seq);
         if !tail.is_empty() {
-            sections.push(format!(
-                "## Recent Conversation History (Resumed)\n{tail}"
-            ));
+            sections.push(format!("## Recent Conversation History (Resumed)\n{tail}"));
         }
 
         sections.push(format!("## User Message\n{}", current_user_message.trim()));
@@ -136,13 +188,50 @@ impl ContextManager {
         acp_agent: &str,
     ) -> Result<(String, String, Vec<String>, String, String, bool), DomainError> {
         let (include_host_paths, env_lines) = self.resolve_acp_env_lines(agent, session);
-        let mut identity = format!(
-            "## Agent Context\n- agent_id: {}\n- name: {}\n- engine: acp:{}",
-            agent.id, agent.name, acp_agent
-        );
-        if !agent.description.trim().is_empty() {
-            identity.push_str(&format!("\n- role: {}", agent.description.trim()));
-        }
+        // Hub parity: reuse the exact API-engine role manual (single source in `prompt.rs`) and keep
+        // only `agent_id` / `engine` as the ACP identity header. Other agents keep the compact header.
+        let mut identity = if agent.is_hub {
+            let role = render_agent_role_section(
+                agent,
+                session,
+                self.current_runtime_mode(),
+                self.current_capability_plugin_enabled(),
+            );
+            format!(
+                "{role}\n\n## Agent Context\n- agent_id: {}\n- engine: acp:{}",
+                agent.id, acp_agent
+            )
+        } else {
+            let mut header = format!(
+                "## Agent Context\n- agent_id: {}\n- name: {}\n- engine: acp:{}",
+                agent.id, agent.name, acp_agent
+            );
+            if !agent.description.trim().is_empty() {
+                header.push_str(&format!("\n- role: {}", agent.description.trim()));
+            }
+            if !agent.persona.trim().is_empty() && agent.persona.trim() != "pragmatic_owner" {
+                header.push_str(&format!("\n- persona: {}", agent.persona.trim()));
+            }
+            if !agent.workflow.trim().is_empty() && agent.workflow.trim() != "default" {
+                header.push_str(&format!("\n- workflow: {}", agent.workflow.trim()));
+            }
+            if !agent.plugins.is_empty() {
+                header.push_str(&format!("\n- plugins: {}", agent.plugins.join(", ")));
+            }
+            if !agent.owned_projects.is_empty() {
+                header.push_str(&format!(
+                    "\n- owned_projects: {}",
+                    agent.owned_projects.join(", ")
+                ));
+            }
+            if !agent.collab_peers.is_empty() {
+                header.push_str(&format!(
+                    "\n- collab_peers: {}",
+                    agent.collab_peers.join(", ")
+                ));
+            }
+            header
+        };
         for line in env_lines {
             identity.push('\n');
             identity.push_str(&line);
@@ -155,41 +244,41 @@ impl ContextManager {
         {
             identity.push_str(&format!("\n\n{custom}"));
         }
+        if agent.is_hub {
+            if session.kind == SessionKind::Main {
+                identity.push_str("\n\n");
+                identity.push_str(HUB_MAIN_SESSION_DISCIPLINE);
+            }
+            identity.push_str("\n\n");
+            identity.push_str(ACP_HUB_ENGINE_ADAPTER_NOTE);
+        } else {
+            identity.push_str("\n\n");
+            identity.push_str(ACP_AGENT_ENGINE_ADAPTER_NOTE);
+        }
 
         let acp_target = CanonicalModelTarget::from_acp(acp_agent, None);
-        let (cap_prompt, mounted_packs, _) = if let Some(cap_spec) = session.capability.as_deref() {
+        let (cap_prompt, mounted_capabilities, _) = if let Some(cap_spec) = session.capability.as_deref() {
             self.capabilities
-                .render_window_capability_for_model_with_paths(
+                .render_window_plugin_for_model_with_paths(
                     cap_spec,
                     session.kind,
                     Some(&acp_target),
                     include_host_paths,
                 )?
-        } else if agent.capability_packs.len() == 1 {
-            self.capabilities
-                .render_window_capability_for_model_with_paths(
-                    &agent.capability_packs[0],
-                    session.kind,
-                    Some(&acp_target),
-                    include_host_paths,
-                )?
-        } else if !agent.capability_packs.is_empty() {
-            self.capabilities.render_main_capabilities_for_model_with_paths(
-                &agent.capability_packs,
-                Some(&acp_target),
-                include_host_paths,
-            )?
         } else {
             (String::new(), Vec::new(), Vec::new())
         };
 
         let disabled = self.current_disabled_plugins();
-        let scoped = self.capabilities.render_scoped_skills_with_options(
+        let include_agent_plugins =
+            session.kind == SessionKind::Main || session.capability.is_none();
+        let scoped = self.capabilities.render_scoped_skills_for_window(
             self.memory.paths(),
             agent,
             session.kind,
             &disabled,
             include_host_paths,
+            include_agent_plugins,
         )?;
         let raw_mem = self.memory.render_agent_hot_context(agent)?;
         let (hot_memory, hot_memory_truncated) =
@@ -198,11 +287,34 @@ impl ContextManager {
         Ok((
             identity,
             cap_prompt,
-            mounted_packs,
+            mounted_capabilities,
             scoped,
             hot_memory,
             hot_memory_truncated,
         ))
+    }
+
+    fn resolve_scoped_acp_mcp_servers(
+        &self,
+        agent: &AgentConfig,
+        session: &HotSession,
+        capability: Option<&str>,
+    ) -> Vec<crate::capability::McpServerSpec> {
+        let mut servers =
+            super::super::mcp::resolve_session_mcp_servers(self.memory.paths(), agent, session);
+        if let Some(scope) = capability.and_then(crate::capability::parse_capability_id) {
+            servers.retain(|server| {
+                match server
+                    .plugin_id
+                    .as_deref()
+                    .or_else(|| server.id.strip_prefix("plugin-"))
+                {
+                    None => true,
+                    Some(pid) => pid == scope,
+                }
+            });
+        }
+        servers
     }
 }
 
@@ -278,13 +390,11 @@ fn format_rehydration_entry(entry: &crate::domain::SessionEntry) -> String {
                 (true, true) => String::new(),
                 (true, false) => format!("[Assistant tools]: {tool_summary}"),
                 (false, true) => {
-                    let body =
-                        cap_single_entry_text(text, ACP_REHYDRATION_SINGLE_ENTRY_MAX_TOKENS);
+                    let body = cap_single_entry_text(text, ACP_REHYDRATION_SINGLE_ENTRY_MAX_TOKENS);
                     format!("[Assistant]: {body}")
                 }
                 (false, false) => {
-                    let body =
-                        cap_single_entry_text(text, ACP_REHYDRATION_SINGLE_ENTRY_MAX_TOKENS);
+                    let body = cap_single_entry_text(text, ACP_REHYDRATION_SINGLE_ENTRY_MAX_TOKENS);
                     format!("[Assistant]: {body}\n[Tools used: {tool_summary}]")
                 }
             }
@@ -409,7 +519,5 @@ pub(super) fn is_synthetic_image_attachment_message(role: MessageRole, content: 
 }
 
 pub(super) fn is_real_user_turn_message(msg: &LlmMessage) -> bool {
-    msg.role == MessageRole::User
-        && !is_synthetic_image_attachment_message(msg.role, &msg.content)
+    msg.role == MessageRole::User && !is_synthetic_image_attachment_message(msg.role, &msg.content)
 }
-

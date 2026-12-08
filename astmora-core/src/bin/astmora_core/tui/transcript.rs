@@ -112,7 +112,10 @@ fn push_exploration_group(lines: &mut Vec<Line<'static>>, group: &[Note], width:
         Span::styled("○ ", Style::default().fg(MUTED)),
         Span::styled("查阅", Style::default().fg(MUTED)),
         Span::styled(
-            format!(" · {}", truncate_width(&detail, width.saturating_sub(20).max(8))),
+            format!(
+                " · {}",
+                truncate_width(&detail, width.saturating_sub(20).max(8))
+            ),
             Style::default().fg(SUBTLE),
         ),
         Span::styled("  [展开]", Style::default().fg(SUBTLE)),
@@ -282,7 +285,10 @@ fn push_step(
         let has_text = !note.text.trim().is_empty();
         if state != StepState::Running && has_text {
             let n = note.text.lines().count().max(1);
-            head.push(Span::styled(format!(" · {n} 行"), Style::default().fg(SUBTLE)));
+            head.push(Span::styled(
+                format!(" · {n} 行"),
+                Style::default().fg(SUBTLE),
+            ));
             head.push(Span::styled(
                 if expanded { "  [收起]" } else { "  [展开]" },
                 Style::default().fg(SUBTLE),
@@ -374,9 +380,8 @@ fn push_step(
             head.push(Span::styled(del_s, Style::default().fg(DELETE)));
         }
     } else if let Some(sum) = &note.summary {
-        let tail_w = UnicodeWidthStr::width(fail_tag)
-            + UnicodeWidthStr::width(dur_tag.as_str())
-            + 10;
+        let tail_w =
+            UnicodeWidthStr::width(fail_tag) + UnicodeWidthStr::width(dur_tag.as_str()) + 10;
         let room = width.saturating_sub(used + tail_w).max(8);
         if is_file_op && !sum.contains(' ') {
             push_split_path_spans(&mut head, sum, room);
@@ -681,7 +686,10 @@ fn push_compaction(lines: &mut Vec<Line<'static>>, note: &Note, width: usize) {
     lines.push(Line::from(vec![
         Span::raw("  "),
         Span::styled("─".repeat(side), Style::default().fg(BORDER)),
-        Span::styled(label, Style::default().fg(LAVENDER).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            label,
+            Style::default().fg(LAVENDER).add_modifier(Modifier::BOLD),
+        ),
         Span::styled("─".repeat(side), Style::default().fg(BORDER)),
     ]));
     for row in wrap_text(&note.text, width.saturating_sub(4).max(1)) {
@@ -875,7 +883,10 @@ pub(super) fn compact_tool_args(args: &Value) -> Option<String> {
     }
     if let Some(cap) = args.get("capability").and_then(Value::as_str) {
         if let Some(goal) = args.get("goal").and_then(Value::as_str) {
-            return Some(format!("{cap}: {}", goal.chars().take(54).collect::<String>()));
+            return Some(format!(
+                "{cap}: {}",
+                goal.chars().take(54).collect::<String>()
+            ));
         }
         return Some(cap.to_owned());
     }
