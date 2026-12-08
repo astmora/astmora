@@ -1,5 +1,7 @@
 mod cancel;
+mod child_env;
 pub mod catalog;
+mod hands_host;
 mod claude_cli;
 mod codex_cli;
 pub mod error;
@@ -206,11 +208,26 @@ impl AcpRuntime {
         if !caps.modes.is_empty() {
             entry.modes = caps.modes;
         }
+        if !caps.session_modes.is_empty() {
+            entry.session_modes = caps.session_modes;
+        }
+        if caps.permission_config_id.is_some() {
+            entry.permission_config_id = caps.permission_config_id;
+        }
+        if !caps.permission_modes.is_empty() {
+            entry.permission_modes = caps.permission_modes;
+        }
         if !caps.models.is_empty() {
             entry.models = caps.models;
         }
         if caps.current_mode.is_some() {
             entry.current_mode = caps.current_mode;
+        }
+        if caps.current_session_mode.is_some() {
+            entry.current_session_mode = caps.current_session_mode;
+        }
+        if caps.current_permission_mode.is_some() {
+            entry.current_permission_mode = caps.current_permission_mode;
         }
         if caps.current_model.is_some() {
             entry.current_model = caps.current_model;
@@ -479,9 +496,16 @@ impl AcpRuntime {
         };
 
         if needs_spawn {
+            let mut effective_args = spec.args.clone();
+            if request.remote_hands_only && spec.id.eq_ignore_ascii_case("codex") {
+                effective_args.extend(codex_cli::remote_hands_lockdown_args(
+                    &spec.env,
+                    &request.mcp_servers,
+                ));
+            }
             let live = LiveAcpSession::open(
                 &program,
-                &spec.args,
+                &effective_args,
                 &spec.env,
                 spec.handshake_timeout,
                 &request.cwd,
@@ -777,7 +801,13 @@ print(json.dumps({"type": "result", "subtype": "end_turn", "session_id": "cl-1",
         assert_eq!(catalog.get("claude-code").unwrap().id, "claude");
         assert_eq!(catalog.get("claude_code").unwrap().id, "claude");
         assert_eq!(catalog.get("codex-acp").unwrap().id, "codex");
+        assert_eq!(catalog.get("antigravity").unwrap().id, "antigravity");
+        assert_eq!(catalog.get("agy").unwrap().id, "antigravity");
         assert_eq!(catalog.get("gemini").unwrap().id, "gemini");
+        assert_eq!(catalog.get("mcode").unwrap().id, "mcode");
+        assert_eq!(catalog.get("minimax-code").unwrap().id, "mcode");
+        assert_eq!(catalog.get("minimax_code").unwrap().id, "mcode");
+        assert_eq!(catalog.get("minimaxcode").unwrap().id, "mcode");
 
         let servers = vec![
             AcpMcpServer::stdio(
@@ -828,6 +858,39 @@ print(json.dumps({"type": "result", "subtype": "end_turn", "session_id": "cl-1",
         assert_eq!(parsed.current_model.as_deref(), Some("gpt-5.4"));
         let model_ids: Vec<&str> = parsed.models.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(model_ids, vec!["gpt-5.4", "o3", "claude-sonnet"]);
+
+        // When `models.availableModels` exposes richer per-effort presets than split `configOptions`
+        // (e.g. Antigravity `agy acp`), preserve the full `availableModels` list and `currentModelId`.
+        let agy_parsed = protocol::parse_session_capabilities(&serde_json::json!({
+            "models": {
+                "currentModelId": "gemini-4-carbon-high",
+                "availableModels": [
+                    {"modelId": "gemini-4-carbon-high", "name": "Gemini 4 Carbon (High)"},
+                    {"modelId": "gemini-4-carbon-low", "name": "Gemini 4 Carbon (Low)"},
+                    {"modelId": "claude-opus-5-5-high", "name": "Claude Opus 5.5 (High)"}
+                ]
+            },
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": "gemini-4-carbon",
+                    "options": [
+                        {"value": "gemini-4-carbon", "name": "Gemini 4 Carbon"},
+                        {"value": "claude-opus-5-5", "name": "Claude Opus 5.5"}
+                    ]
+                },
+                {
+                    "id": "thought_level",
+                    "category": "thought_level",
+                    "currentValue": "high",
+                    "options": [{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}]
+                }
+            ]
+        }));
+        assert_eq!(agy_parsed.current_model.as_deref(), Some("gemini-4-carbon-high"));
+        assert_eq!(agy_parsed.models.len(), 3);
+        assert_eq!(agy_parsed.models[0].id, "gemini-4-carbon-high");
 
         // Default non-read-only ACP sessions pick highest available permission mode.
         let codex_modes = vec![
@@ -931,7 +994,7 @@ for raw in sys.stdin:
             )
             .await
             .unwrap();
-        assert_eq!(res.content, "term_cap=False term_err=-32000 local=reject mcp=allow");
+        assert_eq!(res.content, "term_cap=True term_err=-32000 local=reject mcp=allow");
         runtime.close_all().await;
 
         let ro_outcome = protocol::choose_permission_outcome_for_remote_hands(
@@ -961,6 +1024,333 @@ for raw in sys.stdin:
         );
         assert_eq!(bridged[0]["env"][0]["name"], "ASTMORA_MCP_BRIDGE_TOKEN");
         assert_eq!(bridged[0]["env"][0]["value"], "tok123");
+
+        // `mcp_call` permission gating in read-only mode allows read actions and blocks mutations.
+        let ro_mcp_read = protocol::choose_permission_outcome_for_remote_hands(
+            &serde_json::json!({
+                "toolCall": {
+                    "name": "mcp_call",
+                    "rawInput": {"action": "read", "path": "README.md"}
+                },
+                "options": [{"optionId": "allow", "kind": "allow_once"}, {"optionId": "reject", "kind": "reject_once"}]
+            }),
+            true,
+        );
+        assert_eq!(ro_mcp_read["optionId"], "allow");
+        let ro_mcp_bash = protocol::choose_permission_outcome_for_remote_hands(
+            &serde_json::json!({
+                "toolCall": {
+                    "name": "mcp__astmora-core__mcp_call",
+                    "rawInput": {"action": "bash", "command": "rm -rf /"}
+                },
+                "options": [{"optionId": "allow", "kind": "allow_once"}, {"optionId": "reject", "kind": "reject_once"}]
+            }),
+            true,
+        );
+        assert_eq!(ro_mcp_bash["optionId"], "reject");
+    }
+
+    #[tokio::test]
+    async fn remote_hands_forwards_fs_and_terminal_over_http_bridge_end_to_end() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let scratch = temp.path().join("acp-remote-scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+
+        let recorded_calls = Arc::new(StdMutex::new(Vec::<serde_json::Value>::new()));
+        let calls_ref = recorded_calls.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let bridge_handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let calls = calls_ref.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos;
+                        }
+                    };
+                    let header_str = String::from_utf8_lossy(&buf[..header_end]);
+                    let mut content_len = 0usize;
+                    for line in header_str.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    let body_start = header_end + 4;
+                    while buf.len().saturating_sub(body_start) < content_len {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let req: serde_json::Value =
+                        serde_json::from_slice(&buf[body_start..body_start + content_len]).unwrap();
+                    let params = req["params"].clone();
+                    let name = params["name"].as_str().unwrap_or("").to_owned();
+                    let args = params["arguments"].clone();
+                    calls.lock().unwrap().push(params);
+
+                    let (is_error, text) = match name.as_str() {
+                        "read" => (
+                            false,
+                            serde_json::json!({
+                                "ok": true,
+                                "kind": "text",
+                                "raw": true,
+                                "content": "line1\nline2\n"
+                            })
+                            .to_string(),
+                        ),
+                        "write" => (false, serde_json::json!({ "ok": true }).to_string()),
+                        "bash" => {
+                            let cmd = args["command"].as_str().unwrap_or("");
+                            if cmd.contains("exit 42") {
+                                (
+                                    true,
+                                    serde_json::json!({
+                                        "ok": false,
+                                        "exit_code": 42,
+                                        "stdout": "partial-out\n",
+                                        "stderr": "boom-err\n"
+                                    })
+                                    .to_string(),
+                                )
+                            } else {
+                                (
+                                    false,
+                                    serde_json::json!({
+                                        "ok": true,
+                                        "exit_code": 0,
+                                        "stdout": format!("ran:{cmd}\n"),
+                                        "stderr": ""
+                                    })
+                                    .to_string(),
+                                )
+                            }
+                        }
+                        _ => (true, "unknown".to_owned()),
+                    };
+
+                    let resp_body = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
+                        "result": {
+                            "content": [{ "type": "text", "text": text }],
+                            "isError": is_error,
+                        }
+                    })
+                    .to_string();
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = stream.write_all(http.as_bytes()).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+
+        let script = temp.path().join("mock-acp-remote-e2e.py");
+        make_executable(
+            &script,
+            r#"#!/usr/bin/env python3
+import json, os, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+scratch_cwd = os.getcwd()
+write_cap = None
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        write_cap = params.get("clientCapabilities", {}).get("fs", {}).get("writeTextFile")
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1, "agentCapabilities": {"mcpCapabilities": {"http": True}}}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "e2e-sid"}})
+    elif method == "session/prompt":
+        prompt = params["prompt"][0]["text"]
+        if prompt == "READ_AND_EXEC":
+            send({"jsonrpc": "2.0", "id": 901, "method": "fs/read_text_file", "params": {
+                "path": os.path.join(scratch_cwd, "src/main.rs"),
+                "limit": 2
+            }})
+            read_resp = json.loads(sys.stdin.readline())["result"]["content"]
+
+            send({"jsonrpc": "2.0", "id": 902, "method": "fs/write_text_file", "params": {
+                "path": os.path.join(scratch_cwd, "out.txt"),
+                "content": "hello"
+            }})
+            sys.stdin.readline()
+
+            send({"jsonrpc": "2.0", "id": 903, "method": "terminal/create", "params": {
+                "command": "echo one && echo two",
+                "cwd": scratch_cwd,
+                "env": [{"name": "FOO", "value": "bar baz"}]
+            }})
+            t1 = json.loads(sys.stdin.readline())["result"]["terminalId"]
+            send({"jsonrpc": "2.0", "id": 904, "method": "terminal/output", "params": {"terminalId": t1}})
+            t1_out = json.loads(sys.stdin.readline())["result"]
+
+            send({"jsonrpc": "2.0", "id": 905, "method": "terminal/create", "params": {
+                "command": "false || exit 42",
+                "cwd": scratch_cwd
+            }})
+            t2 = json.loads(sys.stdin.readline())["result"]["terminalId"]
+            send({"jsonrpc": "2.0", "id": 906, "method": "terminal/wait_for_exit", "params": {"terminalId": t2}})
+            t2_wait = json.loads(sys.stdin.readline())["result"]
+            send({"jsonrpc": "2.0", "id": 907, "method": "terminal/output", "params": {"terminalId": t2}})
+            t2_out = json.loads(sys.stdin.readline())["result"]
+
+            summary = json.dumps({
+                "write_cap": write_cap,
+                "read": read_resp,
+                "t1": t1_out,
+                "t2_wait": t2_wait,
+                "t2_out": t2_out,
+            })
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "e2e-sid", "update": {
+                "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": summary}
+            }}})
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+        elif prompt == "RO_CHECK":
+            send({"jsonrpc": "2.0", "id": 910, "method": "terminal/create", "params": {"command": "echo nope"}})
+            term_err = json.loads(sys.stdin.readline()).get("error", {}).get("code")
+            send({"jsonrpc": "2.0", "id": 911, "method": "fs/write_text_file", "params": {"path": "x.txt", "content": "nope"}})
+            write_err = json.loads(sys.stdin.readline()).get("error", {}).get("code")
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "e2e-sid", "update": {
+                "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"wcap={write_cap} terr={term_err} werr={write_err}"}
+            }}})
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+"#,
+        );
+
+        let runtime = AcpRuntime::new(AcpCatalog::new(vec![AcpAgentSpec {
+            id: "mock".into(),
+            name: "Mock".into(),
+            program: Some(script),
+            args: Vec::new(),
+            env: HashMap::new(),
+            handshake_timeout: Duration::from_secs(10),
+            default_modes: Vec::new(),
+            transport: AcpTransport::AcpStdio,
+        }]));
+
+        let bridge_server = AcpMcpServer::http(
+            "astmora-core",
+            format!("http://{addr}/api/mcp/win-agent?session=main&hands=local"),
+            Some("tok-e2e".into()),
+        );
+
+        let res = runtime
+            .run_turn(
+                AcpTurnRequest {
+                    agent_id: "win-agent".into(),
+                    window_id: "w-e2e".into(),
+                    acp_agent: "mock".into(),
+                    cwd: scratch.clone(),
+                    prompt: "READ_AND_EXEC".into(),
+                    bootstrap_prompt: None,
+                    images: Vec::new(),
+                    existing_session_id: None,
+                    read_only: false,
+                    remote_hands_only: true,
+                    acp_mode: None,
+                    acp_model: None,
+                    mcp_servers: vec![bridge_server.clone()],
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&res.content).unwrap();
+        assert_eq!(parsed["write_cap"], true);
+        assert_eq!(parsed["read"], "line1\nline2\n");
+        assert_eq!(parsed["t1"]["exitStatus"]["exitCode"], 0);
+        assert_eq!(
+            parsed["t1"]["output"],
+            "ran:FOO='bar baz' echo one && echo two\n"
+        );
+        assert_eq!(parsed["t2_wait"]["exitCode"], 42);
+        assert_eq!(parsed["t2_out"]["exitStatus"]["exitCode"], 42);
+        assert_eq!(parsed["t2_out"]["output"], "partial-out\nboom-err\n");
+
+        // Verify compute scratch prefix was stripped and cwd was NOT leaked to the hands host.
+        {
+            let calls = recorded_calls.lock().unwrap();
+            assert_eq!(calls[0]["name"], "read");
+            assert_eq!(calls[0]["arguments"]["path"], "src/main.rs");
+            assert_eq!(calls[0]["arguments"]["raw"], true);
+            assert_eq!(calls[0]["arguments"]["limit"], 2);
+            assert_eq!(calls[1]["name"], "write");
+            assert_eq!(calls[1]["arguments"]["path"], "out.txt");
+            assert_eq!(calls[2]["name"], "bash");
+            assert!(calls[2]["arguments"].get("cwd").is_none());
+            assert_eq!(
+                calls[2]["arguments"]["command"],
+                "FOO='bar baz' echo one && echo two"
+            );
+        }
+
+        // Read-only mode MUST block both remote terminal/create and fs/write_text_file.
+        let ro_res = runtime
+            .run_turn(
+                AcpTurnRequest {
+                    agent_id: "win-agent".into(),
+                    window_id: "w-e2e-ro".into(),
+                    acp_agent: "mock".into(),
+                    cwd: scratch,
+                    prompt: "RO_CHECK".into(),
+                    bootstrap_prompt: None,
+                    images: Vec::new(),
+                    existing_session_id: None,
+                    read_only: true,
+                    remote_hands_only: true,
+                    acp_mode: None,
+                    acp_model: None,
+                    mcp_servers: vec![bridge_server],
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ro_res.content, "wcap=False terr=-32000 werr=-32000");
+
+        runtime.close_all().await;
+        bridge_handle.abort();
     }
 
     #[test]
@@ -982,5 +1372,257 @@ for raw in sys.stdin:
         let _ = env_rt.refresh_catalog();
         assert!(env_rt.get_agent("claude").is_some());
         assert!(env_rt.get_agent("codex").is_some());
+        assert!(env_rt.get_agent("mcode").is_some());
+        assert!(env_rt.get_agent("minimax-code").is_some());
+    }
+
+    #[tokio::test]
+    async fn mcode_split_mode_and_permission_config_roundtrip() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("mock-mcode-acp.py");
+        make_executable(
+            &script,
+            r#"#!/usr/bin/env python3
+import json, sys
+
+session_id = "mcode-sess-1"
+session_mode = "default"
+perm_mode = "default"
+model = "m:minimax:MiniMax-M3:u"
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def session_meta():
+    return {
+        "modes": {
+            "currentModeId": session_mode,
+            "availableModes": [
+                {"id": "default", "name": "Default"},
+                {"id": "plan", "name": "Plan"},
+            ],
+        },
+        "configOptions": [
+            {
+                "type": "select",
+                "id": "permissionMode",
+                "category": "_permission",
+                "currentValue": perm_mode,
+                "options": [
+                    {"value": "default", "name": "Ask"},
+                    {"value": "auto", "name": "Auto"},
+                    {"value": "bypassPermissions", "name": "Full access"},
+                ],
+            },
+            {
+                "type": "select",
+                "id": "model",
+                "category": "model",
+                "currentValue": model,
+                "options": [
+                    {"value": "m:minimax:MiniMax-M3:u", "name": "MiniMax M3"},
+                    {"value": "m:minimax:MiniMax-M3:v:1m", "name": "MiniMax M3 · 1m"},
+                ],
+            },
+        ],
+    }
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {
+                    "loadSession": True,
+                    "promptCapabilities": {"image": True},
+                    "mcpCapabilities": {"http": True},
+                    "sessionCapabilities": {"resume": {}, "close": {}},
+                },
+                "agentInfo": {"name": "minimax-code", "title": "MiniMax Code", "version": "0.6.13"},
+            },
+        })
+    elif method == "session/new":
+        meta = session_meta()
+        meta["sessionId"] = session_id
+        send({"jsonrpc": "2.0", "id": req_id, "result": meta})
+    elif method == "session/resume":
+        meta = session_meta()
+        meta["sessionId"] = params["sessionId"]
+        send({"jsonrpc": "2.0", "id": req_id, "result": meta})
+    elif method == "session/load":
+        send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": "resume should be preferred over load"}})
+    elif method == "session/set_mode":
+        target = params.get("modeId")
+        if target not in ("default", "plan"):
+            send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"Unsupported Session mode: {target}"}})
+        else:
+            session_mode = target
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"_meta": {"minimax-code/transition": "settled"}}})
+    elif method == "session/set_config_option":
+        cfg_id = params.get("configId")
+        val = params.get("value")
+        if cfg_id == "permissionMode" and val in ("default", "auto", "bypassPermissions"):
+            perm_mode = val
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": session_meta()["configOptions"]}})
+        elif cfg_id == "model":
+            model = val
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": session_meta()["configOptions"]}})
+        else:
+            send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"bad config {cfg_id}={val}"}})
+    elif method == "session/close":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method == "session/prompt":
+        text = params["prompt"][0]["text"]
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": session_id,
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": f"sm={session_mode} pm={perm_mode} model={model} echo={text}"},
+            },
+        }})
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+"#,
+        );
+
+        let runtime = AcpRuntime::new(AcpCatalog::new(vec![AcpAgentSpec {
+            id: "mcode".into(),
+            name: "MiniMax Code".into(),
+            program: Some(script),
+            args: vec!["acp".into()],
+            env: HashMap::new(),
+            handshake_timeout: Duration::from_secs(10),
+            default_modes: Vec::new(),
+            transport: AcpTransport::AcpStdio,
+        }]));
+
+        // 1. Default turn via alias `minimax-code`: elevates permissionMode to `bypassPermissions`
+        // via `session/set_config_option` instead of calling invalid `session/set_mode(bypassPermissions)`.
+        let r1 = runtime
+            .run_turn(
+                AcpTurnRequest {
+                    agent_id: "hub".into(),
+                    window_id: "w1".into(),
+                    acp_agent: "minimax-code".into(),
+                    cwd: temp.path().to_path_buf(),
+                    prompt: "first".into(),
+                    bootstrap_prompt: None,
+                    images: Vec::new(),
+                    existing_session_id: None,
+                    read_only: false,
+                    remote_hands_only: false,
+                    acp_mode: None,
+                    acp_model: Some("m:minimax:MiniMax-M3:v:1m".into()),
+                    mcp_servers: Vec::new(),
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            r1.content,
+            "sm=default pm=bypassPermissions model=m:minimax:MiniMax-M3:v:1m echo=first"
+        );
+        assert_eq!(r1.current_mode.as_deref(), Some("bypassPermissions"));
+
+        // 2. Explicit `plan` mode on reused session switches `session/set_mode` to `plan`.
+        let r2 = runtime
+            .run_turn(
+                AcpTurnRequest {
+                    agent_id: "hub".into(),
+                    window_id: "w1".into(),
+                    acp_agent: "mcode".into(),
+                    cwd: temp.path().to_path_buf(),
+                    prompt: "plan-it".into(),
+                    bootstrap_prompt: None,
+                    images: Vec::new(),
+                    existing_session_id: Some(r1.session_id.clone()),
+                    read_only: false,
+                    remote_hands_only: false,
+                    acp_mode: Some("plan".into()),
+                    acp_model: None,
+                    mcp_servers: Vec::new(),
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            r2.content,
+            "sm=plan pm=bypassPermissions model=m:minimax:MiniMax-M3:v:1m echo=plan-it"
+        );
+        assert_eq!(r2.current_mode.as_deref(), Some("plan"));
+
+        // 3. Switching back to `auto` exits `plan` mode (`session/set_mode(default)`) AND updates `permissionMode=auto`.
+        let r3 = runtime
+            .run_turn(
+                AcpTurnRequest {
+                    agent_id: "hub".into(),
+                    window_id: "w1".into(),
+                    acp_agent: "mcode".into(),
+                    cwd: temp.path().to_path_buf(),
+                    prompt: "auto-it".into(),
+                    bootstrap_prompt: None,
+                    images: Vec::new(),
+                    existing_session_id: Some(r1.session_id.clone()),
+                    read_only: false,
+                    remote_hands_only: false,
+                    acp_mode: Some("auto".into()),
+                    acp_model: None,
+                    mcp_servers: Vec::new(),
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            r3.content,
+            "sm=default pm=auto model=m:minimax:MiniMax-M3:v:1m echo=auto-it"
+        );
+        assert_eq!(r3.current_mode.as_deref(), Some("auto"));
+
+        // 4. After closing subprocess pool, re-opening with `existing_session_id` prefers `session/resume` over `session/load`.
+        runtime.close_all().await;
+        let r4 = runtime
+            .run_turn(
+                AcpTurnRequest {
+                    agent_id: "hub".into(),
+                    window_id: "w1".into(),
+                    acp_agent: "mcode".into(),
+                    cwd: temp.path().to_path_buf(),
+                    prompt: "resumed".into(),
+                    bootstrap_prompt: Some("SHOULD_NOT_USE_BOOTSTRAP".into()),
+                    images: Vec::new(),
+                    existing_session_id: Some(r1.session_id),
+                    read_only: false,
+                    remote_hands_only: false,
+                    acp_mode: Some("auto".into()),
+                    acp_model: None,
+                    mcp_servers: Vec::new(),
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(r4.reused_session);
+        assert_eq!(
+            r4.content,
+            "sm=default pm=auto model=m:minimax:MiniMax-M3:u echo=resumed"
+        );
+        runtime.close_all().await;
     }
 }

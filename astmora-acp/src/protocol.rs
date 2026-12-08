@@ -194,6 +194,7 @@ pub(crate) fn choose_permission_outcome_for_remote_hands(params: &Value, read_on
     }
 
     let is_astmora_mcp = haystack.contains("hands_")
+        || haystack.contains("mcp_call")
         || haystack.contains("memory_recall")
         || haystack.contains("memory_write")
         || haystack.contains("schedule")
@@ -205,10 +206,36 @@ pub(crate) fn choose_permission_outcome_for_remote_hands(params: &Value, read_on
     }
 
     if read_only {
+        if haystack.contains("mcp_call") {
+            let raw_action = tool_call
+                .pointer("/rawInput/action")
+                .or_else(|| tool_call.pointer("/arguments/action"))
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase());
+            let readonly_action = matches!(
+                raw_action.as_deref(),
+                Some(
+                    "list_servers"
+                        | "list_tools"
+                        | "list_host"
+                        | "describe_host"
+                        | "read"
+                        | "glob"
+                        | "grep"
+                )
+            );
+            if !readonly_action {
+                return choose_permission_outcome(options, true);
+            }
+        }
         let is_mutating = haystack.contains("hands_write")
             || haystack.contains("hands_edit")
             || haystack.contains("hands_apply_patch")
             || haystack.contains("hands_bash")
+            || haystack.contains("__write")
+            || haystack.contains("__edit")
+            || haystack.contains("__apply_patch")
+            || haystack.contains("__bash")
             || haystack.contains("memory_write")
             || haystack.contains("schedule");
         if is_mutating {
@@ -227,6 +254,7 @@ pub(crate) fn parse_session_capabilities(value: &Value) -> CachedAgentCapabiliti
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     {
+        caps.current_session_mode = Some(current.to_owned());
         caps.current_mode = Some(current.to_owned());
     }
     if let Some(modes) = value
@@ -246,20 +274,21 @@ pub(crate) fn parse_session_capabilities(value: &Value) -> CachedAgentCapabiliti
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(id);
-            caps.modes.push(AcpOptionItem {
+            let opt_item = AcpOptionItem {
                 id: id.to_owned(),
                 name: name.to_owned(),
-            });
+            };
+            caps.session_modes.push(opt_item.clone());
+            caps.modes.push(opt_item);
         }
     }
 
-    if let Some(current) = value
+    let available_current_model = value
         .pointer("/models/currentModelId")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-    {
-        caps.current_model = Some(current.to_owned());
-    }
+        .map(str::to_owned);
+    caps.current_model = available_current_model.clone();
 
     if let Some(options) = value.get("configOptions").and_then(Value::as_array) {
         for opt in options {
@@ -287,35 +316,63 @@ pub(crate) fn parse_session_capabilities(value: &Value) -> CachedAgentCapabiliti
                 if let Some(choices) = opt.get("options").and_then(Value::as_array) {
                     push_config_options(&mut caps.modes, choices);
                 }
+            } else if opt_id == "permissionMode" || category == "_permission" {
+                if !opt_id.is_empty() {
+                    caps.permission_config_id = Some(opt_id.to_owned());
+                }
+                if let Some(curr) = opt
+                    .get("currentValue")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    caps.current_permission_mode = Some(curr.to_owned());
+                }
+                if let Some(choices) = opt.get("options").and_then(Value::as_array) {
+                    push_config_options(&mut caps.permission_modes, choices);
+                    push_config_options(&mut caps.modes, choices);
+                }
             }
         }
     }
 
-    if caps.models.is_empty() {
-        if let Some(models) = value
-            .pointer("/models/availableModels")
-            .and_then(Value::as_array)
-        {
-            for item in models {
-                let Some(id) = item
-                    .get("modelId")
-                    .or_else(|| item.get("id"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                else {
-                    continue;
-                };
-                let name = item
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(id);
-                if !caps.models.iter().any(|m| m.id == id) {
-                    caps.models.push(AcpOptionItem {
-                        id: id.to_owned(),
-                        name: name.to_owned(),
-                    });
-                }
+    if caps.current_session_mode.as_deref() == Some("plan") {
+        caps.current_mode = Some("plan".to_owned());
+    } else if let Some(perm) = caps.current_permission_mode.as_ref() {
+        if perm != "default" || caps.current_session_mode.is_none() {
+            caps.current_mode = Some(perm.clone());
+        }
+    }
+
+    if let Some(models) = value
+        .pointer("/models/availableModels")
+        .and_then(Value::as_array)
+    {
+        let mut available_models = Vec::new();
+        for item in models {
+            let Some(id) = item
+                .get("modelId")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(id);
+            if !available_models.iter().any(|m: &AcpOptionItem| m.id == id) {
+                available_models.push(AcpOptionItem {
+                    id: id.to_owned(),
+                    name: name.to_owned(),
+                });
+            }
+        }
+        if caps.models.is_empty() || available_models.len() > caps.models.len() {
+            caps.models = available_models;
+            if let Some(curr) = available_current_model {
+                caps.current_model = Some(curr);
             }
         }
     }

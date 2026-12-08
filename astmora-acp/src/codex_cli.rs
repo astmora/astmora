@@ -1,5 +1,6 @@
 use std::{
-    path::Path,
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex as StdMutex},
 };
@@ -13,6 +14,40 @@ use tokio::{
 use crate::{cancel::wait_cancel, error::AcpError, spawn_command};
 
 const DEFAULT_ACP_IDLE_TIMEOUT_SECS: u64 = 180;
+
+/// Built-in Codex features that expose compute-host shell, REPL, file, browser, GUI, plugin,
+/// app, hook, goal, or multi-agent execution and must be forced off during Brain/Hands split
+/// (`remote_hands_only`) so the compute host cannot leak local tools or host state.
+const REMOTE_HANDS_DISABLED_CODEX_FEATURES: &[&str] = &[
+    "shell_tool",
+    "shell_snapshot",
+    "unified_exec",
+    "unified_exec_tty",
+    "code_mode",
+    "code_mode_host",
+    "code_mode_only",
+    "js_repl",
+    "js_repl_tools_only",
+    "view_image",
+    "computer_use",
+    "browser_use",
+    "browser_use_external",
+    "browser_use_full_cdp_access",
+    "in_app_local_automation",
+    "in_app_browser",
+    "multi_agent",
+    "multi_agent_v2",
+    "apps",
+    "plugins",
+    "remote_plugin",
+    "goals",
+    "hooks",
+    "memories",
+    "skill_search",
+    "skill_mcp_dependency_install",
+    "sleep_tool",
+    "image_generation",
+];
 
 fn acp_idle_timeout() -> std::time::Duration {
     let raw = std::env::var("ASTMORA_ACP_IDLE_TIMEOUT_SECS")
@@ -41,6 +76,7 @@ pub(crate) async fn run_codex_exec_json_turn(
     mut cancel: Option<&mut watch::Receiver<bool>>,
 ) -> Result<AcpTurnOutcome, AcpError> {
     let mut cmd = spawn_command(program);
+    crate::child_env::sanitize_child_env(&mut cmd);
     cmd.arg("exec");
 
     let reused_session = request
@@ -92,7 +128,7 @@ pub(crate) async fn run_codex_exec_json_turn(
     }
 
     if request.remote_hands_only {
-        cmd.arg("--disable").arg("shell_tool");
+        cmd.args(remote_hands_lockdown_args(&spec.env, &request.mcp_servers));
     }
 
     for (idx, server) in request.mcp_servers.iter().enumerate() {
@@ -140,6 +176,8 @@ pub(crate) async fn run_codex_exec_json_turn(
                 }
             }
         }
+        cmd.arg("-c")
+            .arg(format!("mcp_servers.{key}.enabled=true"));
         cmd.arg("-c").arg(format!(
             "mcp_servers.{key}.default_tools_approval_mode=\"approve\""
         ));
@@ -147,7 +185,7 @@ pub(crate) async fn run_codex_exec_json_turn(
             .arg(format!("mcp_servers.{key}.tool_timeout_sec=330"));
         if request.read_only && server.name == "astmora-core" {
             cmd.arg("-c").arg(format!(
-                "mcp_servers.{key}.disabled_tools=[\"hands_write\",\"hands_edit\",\"hands_apply_patch\",\"hands_bash\",\"memory_write\",\"schedule\"]"
+                "mcp_servers.{key}.disabled_tools=[\"hands_write\",\"hands_edit\",\"hands_apply_patch\",\"hands_bash\",\"write\",\"edit\",\"apply_patch\",\"bash\",\"memory_write\",\"schedule\"]"
             ));
         }
     }
@@ -240,6 +278,7 @@ pub(crate) async fn run_codex_exec_json_turn(
     let mut thinking = String::new();
     let mut usage: Option<AcpUsage> = None;
     let mut turn_error: Option<String> = None;
+    let mut turn_completed = false;
     let startup_timeout = spec.handshake_timeout;
     let idle_timeout = acp_idle_timeout();
     let mut saw_any_event = false;
@@ -324,6 +363,11 @@ pub(crate) async fn run_codex_exec_json_turn(
                 }
             }
             "turn.completed" => {
+                // Codex emits `"type":"error"` progress lines (e.g. `Reconnecting... 3/5 (502)`)
+                // during automatic upstream retries; a subsequent `turn.completed` proves the turn
+                // recovered and must clear any earlier transient error.
+                turn_completed = true;
+                turn_error = None;
                 if let Some(u) = value.get("usage") {
                     let input = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
                     let output = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
@@ -342,11 +386,14 @@ pub(crate) async fn run_codex_exec_json_turn(
                     .and_then(|e| e.get("message"))
                     .and_then(Value::as_str)
                     .unwrap_or("codex turn failed");
+                turn_completed = false;
                 turn_error = Some(msg.to_owned());
             }
             "error" => {
-                if let Some(msg) = value.get("message").and_then(Value::as_str) {
-                    turn_error = Some(msg.to_owned());
+                if !turn_completed {
+                    if let Some(msg) = value.get("message").and_then(Value::as_str) {
+                        turn_error = Some(msg.to_owned());
+                    }
                 }
             }
             _ => {}
@@ -579,11 +626,338 @@ pub(crate) fn discover_codex_cli_capabilities() -> CachedAgentCapabilities {
     discover_codex_cli_capabilities_from(codex_home.as_deref())
 }
 
-fn resolve_codex_home() -> Option<std::path::PathBuf> {
+fn resolve_codex_home() -> Option<PathBuf> {
     if let Some(raw) = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
-        return Some(std::path::PathBuf::from(raw));
+        return Some(PathBuf::from(raw));
     }
     super::catalog::home_dir().map(|h| h.join(".codex"))
+}
+
+fn resolve_codex_home_with_env(spec_env: &HashMap<String, String>) -> Option<PathBuf> {
+    if let Some(raw) = spec_env
+        .get("CODEX_HOME")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        return Some(PathBuf::from(raw));
+    }
+    resolve_codex_home()
+}
+
+pub(crate) fn remote_hands_lockdown_args(
+    spec_env: &HashMap<String, String>,
+    injected_servers: &[AcpMcpServer],
+) -> Vec<String> {
+    let codex_home = resolve_codex_home_with_env(spec_env);
+    remote_hands_lockdown_args_from(codex_home.as_deref(), injected_servers)
+}
+
+pub(crate) fn remote_hands_lockdown_args_from(
+    codex_home: Option<&Path>,
+    injected_servers: &[AcpMcpServer],
+) -> Vec<String> {
+    let mut args = Vec::with_capacity(REMOTE_HANDS_DISABLED_CODEX_FEATURES.len() * 2 + 16);
+    for feat in REMOTE_HANDS_DISABLED_CODEX_FEATURES {
+        args.push("-c".to_owned());
+        args.push(format!("features.{feat}=false"));
+    }
+
+    let injected_keys: HashSet<String> = injected_servers
+        .iter()
+        .flat_map(|s| {
+            let raw = s.name.trim().to_owned();
+            let clean = sanitize_toml_key(&s.name);
+            [raw, clean]
+        })
+        .filter(|k| !k.is_empty())
+        .collect();
+
+    if let Some(dir) = codex_home {
+        let mut seen_paths: HashSet<Vec<String>> = HashSet::new();
+        for filename in ["config.toml", "managed_config.toml"] {
+            let Ok(raw) = std::fs::read_to_string(dir.join(filename)) else {
+                continue;
+            };
+            for path in parse_codex_mcp_server_paths(&raw) {
+                if path.len() == 2
+                    && path[0] == "mcp_servers"
+                    && (injected_keys.contains(&path[1])
+                        || injected_keys.contains(&sanitize_toml_key(&path[1])))
+                {
+                    continue;
+                }
+                if seen_paths.insert(path.clone()) {
+                    let dotted = path
+                        .iter()
+                        .map(|seg| format_codex_toml_key(seg))
+                        .collect::<Vec<_>>()
+                        .join(".");
+                    args.push("-c".to_owned());
+                    args.push(format!("{dotted}.enabled=false"));
+                }
+            }
+        }
+    }
+
+    args
+}
+
+fn format_codex_toml_key(key: &str) -> String {
+    if !key.is_empty()
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        key.to_owned()
+    } else {
+        serde_json::to_string(key).unwrap_or_else(|_| format!("\"{}\"", key.replace('"', "\\\"")))
+    }
+}
+
+/// Extract exact TOML dotted paths of configured MCP server tables in Codex `config.toml`,
+/// such as `["mcp_servers", "cua_repl"]` or `["profiles", "work", "mcp_servers", "foo"]`.
+/// Preserving the exact path avoids inventing phantom top-level `mcp_servers.<name>` tables
+/// (which Codex rejects as `invalid transport`).
+fn parse_codex_mcp_server_paths(toml_text: &str) -> Vec<Vec<String>> {
+    let mut out: Vec<Vec<String>> = Vec::new();
+    let mut seen: HashSet<Vec<String>> = HashSet::new();
+    let mut active_mcp_prefix: Option<Vec<String>> = None;
+    let mut in_multiline: Option<&'static str> = None;
+
+    let mut record = |path: Vec<String>| {
+        if seen.insert(path.clone()) {
+            out.push(path);
+        }
+    };
+
+    for raw_line in toml_text.lines() {
+        if let Some(delim) = in_multiline {
+            if let Some(end_idx) = raw_line.find(delim) {
+                let rest = &raw_line[end_idx + delim.len()..];
+                in_multiline = detect_unclosed_multiline(rest);
+            }
+            continue;
+        }
+
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+
+        if trimmed.starts_with('[') {
+            active_mcp_prefix = None;
+            if trimmed.starts_with("[[") {
+                continue;
+            }
+            if let Some(header) = extract_toml_table_header(trimmed) {
+                let segs = split_toml_dotted_path(header);
+                match segs.as_slice() {
+                    [a] if a == "mcp_servers" => {
+                        active_mcp_prefix = Some(vec!["mcp_servers".to_owned()]);
+                    }
+                    [a, name, ..] if a == "mcp_servers" && !name.is_empty() => {
+                        record(vec!["mcp_servers".to_owned(), name.clone()]);
+                    }
+                    [p, prof, a] if p == "profiles" && !prof.is_empty() && a == "mcp_servers" => {
+                        active_mcp_prefix =
+                            Some(vec!["profiles".to_owned(), prof.clone(), "mcp_servers".to_owned()]);
+                    }
+                    [p, prof, a, name, ..]
+                        if p == "profiles"
+                            && !prof.is_empty()
+                            && a == "mcp_servers"
+                            && !name.is_empty() =>
+                    {
+                        record(vec![
+                            "profiles".to_owned(),
+                            prof.clone(),
+                            "mcp_servers".to_owned(),
+                            name.clone(),
+                        ]);
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+
+        if let Some((lhs, rhs)) = split_toml_assignment(trimmed) {
+            let segs = split_toml_dotted_path(lhs);
+            if let Some(prefix) = active_mcp_prefix.as_ref() {
+                if let Some(name) = segs.first().filter(|s| !s.is_empty()) {
+                    let mut full = prefix.clone();
+                    full.push(name.clone());
+                    record(full);
+                }
+            } else {
+                match segs.as_slice() {
+                    [a, name, ..] if a == "mcp_servers" && !name.is_empty() => {
+                        record(vec!["mcp_servers".to_owned(), name.clone()]);
+                    }
+                    [p, prof, a, name, ..]
+                        if p == "profiles"
+                            && !prof.is_empty()
+                            && a == "mcp_servers"
+                            && !name.is_empty() =>
+                    {
+                        record(vec![
+                            "profiles".to_owned(),
+                            prof.clone(),
+                            "mcp_servers".to_owned(),
+                            name.clone(),
+                        ]);
+                    }
+                    _ => {}
+                }
+            }
+            in_multiline = detect_unclosed_multiline(rhs);
+        }
+    }
+
+    out
+}
+
+fn extract_toml_table_header(trimmed: &str) -> Option<&str> {
+    let rest = trimmed.strip_prefix('[')?;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escape = false;
+    for (idx, ch) in rest.char_indices() {
+        if in_double {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                ']' => return Some(rest[..idx].trim()),
+                '#' => return None,
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn split_toml_assignment(line: &str) -> Option<(&str, &str)> {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escape = false;
+    for (idx, ch) in line.char_indices() {
+        if in_double {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '#' => return None,
+                '=' => return Some((line[..idx].trim(), line[idx + 1..].trim())),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn split_toml_dotted_path(raw: &str) -> Vec<String> {
+    let mut segs = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'#' {
+            break;
+        }
+        if bytes[i] == b'"' {
+            i += 1;
+            let mut buf = String::new();
+            let mut escape = false;
+            while i < bytes.len() {
+                let ch = raw[i..].chars().next().unwrap();
+                i += ch.len_utf8();
+                if escape {
+                    buf.push(ch);
+                    escape = false;
+                } else if ch == '\\' {
+                    escape = true;
+                } else if ch == '"' {
+                    break;
+                } else {
+                    buf.push(ch);
+                }
+            }
+            segs.push(buf);
+        } else if bytes[i] == b'\'' {
+            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'\'' {
+                i += 1;
+            }
+            segs.push(raw[start..i].to_owned());
+            if i < bytes.len() && bytes[i] == b'\'' {
+                i += 1;
+            }
+        } else {
+            let start = i;
+            while i < bytes.len()
+                && bytes[i] != b'.'
+                && !bytes[i].is_ascii_whitespace()
+                && bytes[i] != b'#'
+            {
+                i += 1;
+            }
+            let seg = raw[start..i].trim();
+            if !seg.is_empty() {
+                segs.push(seg.to_owned());
+            }
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'.' {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    segs
+}
+
+fn detect_unclosed_multiline(rhs: &str) -> Option<&'static str> {
+    for delim in ["\"\"\"", "'''"] {
+        let mut count = 0usize;
+        let mut rest = rhs;
+        while let Some(pos) = rest.find(delim) {
+            count += 1;
+            rest = &rest[pos + delim.len()..];
+        }
+        if count % 2 == 1 {
+            return Some(delim);
+        }
+    }
+    None
 }
 
 pub(crate) fn discover_codex_cli_capabilities_from(
@@ -667,6 +1041,7 @@ pub(crate) fn discover_codex_cli_capabilities_from(
         models,
         current_mode: Some("auto".into()),
         current_model,
+        ..CachedAgentCapabilities::default()
     }
 }
 
@@ -876,5 +1251,268 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
         let msg = err.to_string();
         assert!(msg.contains("timed out"), "unexpected error: {msg}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_exec_ignores_transient_reconnect_error_when_turn_completes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("mock-codex-reconnect.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+cat >/dev/null
+printf '%s\n' '{"type":"thread.started","thread_id":"thr-rec-1"}'
+printf '%s\n' '{"type":"turn.started"}'
+printf '%s\n' '{"type":"error","message":"Reconnecting... 1/5 (unexpected status 502 Bad Gateway)"}'
+printf '%s\n' '{"type":"error","message":"Reconnecting... 2/5 (unexpected status 502 Bad Gateway)"}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"RECOVERED_OK"}}'
+printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":5}}'
+"#,
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let spec = AcpAgentSpec {
+            id: "codex".into(),
+            name: "Codex".into(),
+            program: Some(script.clone()),
+            args: vec![],
+            env: std::collections::HashMap::new(),
+            handshake_timeout: std::time::Duration::from_secs(5),
+            default_modes: vec![],
+            transport: crate::types::AcpTransport::CodexExecJson,
+        };
+        let req = AcpTurnRequest {
+            agent_id: "coder".into(),
+            window_id: "main".into(),
+            acp_agent: "codex".into(),
+            cwd: dir.path().to_path_buf(),
+            prompt: "hello".into(),
+            bootstrap_prompt: None,
+            images: vec![],
+            existing_session_id: None,
+            read_only: false,
+            remote_hands_only: false,
+            acp_mode: None,
+            acp_model: Some("glm-5.3".into()),
+            mcp_servers: vec![],
+        };
+
+        let out = run_codex_exec_json_turn(&script, &spec, &req, None, None)
+            .await
+            .expect("transient reconnect errors before turn.completed must not fail turn");
+        assert_eq!(out.session_id, "thr-rec-1");
+        assert_eq!(out.content, "RECOVERED_OK");
+        assert_eq!(out.usage.and_then(|u| u.used_tokens), Some(105));
+    }
+
+    #[test]
+    fn parse_codex_mcp_server_paths_handles_tables_quoted_inline_profiles_and_multiline() {
+        let toml = r#"
+model = "gpt-5.4"
+notes = """
+[mcp_servers.fake_in_multiline]
+command = "nope"
+"""
+mcp_servers.top_dotted.command = "node"
+
+[mcp_servers.cua_repl]
+command = "ChatGPT"
+
+[mcp_servers.zai-mcp-server]
+command = "npx"
+
+[mcp_servers.zai-mcp-server.env]
+FOO = "bar"
+
+[mcp_servers."my.dotted"] # trailing comment
+url = "http://127.0.0.1:9000"
+
+[mcp_servers.'lit.server']
+url = "http://127.0.0.1:9001"
+
+[mcp_servers]
+inline_srv = { command = "echo" }
+
+[profiles.work.mcp_servers.prof_repl]
+command = "node"
+
+[projects."/tmp/foo"]
+trust_level = "trusted"
+"#;
+
+        let paths = parse_codex_mcp_server_paths(toml);
+        assert_eq!(
+            paths,
+            vec![
+                vec!["mcp_servers".to_owned(), "top_dotted".to_owned()],
+                vec!["mcp_servers".to_owned(), "cua_repl".to_owned()],
+                vec!["mcp_servers".to_owned(), "zai-mcp-server".to_owned()],
+                vec!["mcp_servers".to_owned(), "my.dotted".to_owned()],
+                vec!["mcp_servers".to_owned(), "lit.server".to_owned()],
+                vec!["mcp_servers".to_owned(), "inline_srv".to_owned()],
+                vec![
+                    "profiles".to_owned(),
+                    "work".to_owned(),
+                    "mcp_servers".to_owned(),
+                    "prof_repl".to_owned()
+                ],
+            ]
+        );
+    }
+
+    #[test]
+    fn remote_hands_lockdown_args_disables_local_features_and_host_mcps_but_keeps_injected() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            r#"
+[mcp_servers.cua_repl]
+command = "ChatGPT"
+
+[mcp_servers.zai-mcp-server]
+command = "npx"
+
+[mcp_servers."my.dotted"]
+url = "http://127.0.0.1:9999"
+
+[mcp_servers.astmora_core]
+url = "http://127.0.0.1:8000/api/mcp"
+
+[profiles.work.mcp_servers.work_repl]
+command = "node"
+"#,
+        )
+        .unwrap();
+
+        let injected = vec![AcpMcpServer::http(
+            "astmora-core",
+            "http://127.0.0.1:4321/api/mcp",
+            Some("tok".into()),
+        )];
+        let args = remote_hands_lockdown_args_from(Some(dir.path()), &injected);
+        assert!(args.iter().any(|a| a == "features.shell_tool=false"));
+        assert!(args.iter().any(|a| a == "features.code_mode_host=false"));
+        assert!(args.iter().any(|a| a == "features.js_repl=false"));
+        assert!(args.iter().any(|a| a == "features.unified_exec=false"));
+        assert!(args.iter().any(|a| a == "features.plugins=false"));
+        assert!(args.iter().any(|a| a == "mcp_servers.cua_repl.enabled=false"));
+        assert!(args
+            .iter()
+            .any(|a| a == "mcp_servers.zai-mcp-server.enabled=false"));
+        assert!(args
+            .iter()
+            .any(|a| a == r#"mcp_servers."my.dotted".enabled=false"#));
+        assert!(args
+            .iter()
+            .any(|a| a == "profiles.work.mcp_servers.work_repl.enabled=false"));
+        assert!(
+            !args.iter().any(|a| a.contains("astmora_core")),
+            "injected astmora_core must not be disabled: {args:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_exec_remote_hands_only_passes_lockdown_args_on_fresh_and_resume() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let codex_home = dir.path().join("codex-home");
+        std::fs::create_dir_all(&codex_home).unwrap();
+        std::fs::write(
+            codex_home.join("config.toml"),
+            "[mcp_servers.cua_repl]\ncommand = \"ChatGPT\"\n[mcp_servers.lanhu]\nurl = \"https://example.invalid\"\n",
+        )
+        .unwrap();
+
+        let argv_log = dir.path().join("argv.txt");
+        let script = dir.path().join("mock-codex-argv.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\ncat >/dev/null\nprintf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"thr-lock-1\"}}'\nprintf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"OK\"}}}}'\nprintf '%s\\n' '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":10,\"output_tokens\":2}}}}'\n",
+                argv_log.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let mut env = HashMap::new();
+        env.insert(
+            "CODEX_HOME".to_owned(),
+            codex_home.to_string_lossy().into_owned(),
+        );
+        let spec = AcpAgentSpec {
+            id: "codex".into(),
+            name: "Codex".into(),
+            program: Some(script.clone()),
+            args: vec![],
+            env,
+            handshake_timeout: std::time::Duration::from_secs(5),
+            default_modes: vec![],
+            transport: crate::types::AcpTransport::CodexExecJson,
+        };
+        let mcp = vec![AcpMcpServer::http(
+            "astmora-core",
+            "http://127.0.0.1:4321/api/mcp",
+            Some("tok".into()),
+        )];
+
+        // Fresh remote_hands_only turn
+        let req_fresh = AcpTurnRequest {
+            agent_id: "coder".into(),
+            window_id: "main".into(),
+            acp_agent: "codex".into(),
+            cwd: dir.path().to_path_buf(),
+            prompt: "hello".into(),
+            bootstrap_prompt: None,
+            images: vec![],
+            existing_session_id: None,
+            read_only: false,
+            remote_hands_only: true,
+            acp_mode: None,
+            acp_model: None,
+            mcp_servers: mcp.clone(),
+        };
+        run_codex_exec_json_turn(&script, &spec, &req_fresh, None, None)
+            .await
+            .unwrap();
+        let fresh_argv = std::fs::read_to_string(&argv_log).unwrap();
+        assert!(fresh_argv.contains("features.shell_tool=false"));
+        assert!(fresh_argv.contains("features.code_mode_host=false"));
+        assert!(fresh_argv.contains("mcp_servers.cua_repl.enabled=false"));
+        assert!(fresh_argv.contains("mcp_servers.lanhu.enabled=false"));
+        assert!(fresh_argv.contains("mcp_servers.astmora_core.enabled=true"));
+
+        // Resume remote_hands_only turn
+        let mut req_resume = req_fresh.clone();
+        req_resume.existing_session_id = Some("thr-lock-1".into());
+        run_codex_exec_json_turn(&script, &spec, &req_resume, None, None)
+            .await
+            .unwrap();
+        let resume_argv = std::fs::read_to_string(&argv_log).unwrap();
+        assert!(resume_argv.lines().any(|l| l == "resume"));
+        assert!(resume_argv.contains("sandbox_mode=\"read-only\""));
+        assert!(resume_argv.contains("features.shell_tool=false"));
+        assert!(resume_argv.contains("mcp_servers.cua_repl.enabled=false"));
+        assert!(resume_argv.contains("mcp_servers.astmora_core.enabled=true"));
+
+        // Local (non-remote_hands_only) turn must NOT strip host MCPs or shell
+        let mut req_local = req_fresh;
+        req_local.remote_hands_only = false;
+        run_codex_exec_json_turn(&script, &spec, &req_local, None, None)
+            .await
+            .unwrap();
+        let local_argv = std::fs::read_to_string(&argv_log).unwrap();
+        assert!(!local_argv.contains("features.shell_tool=false"));
+        assert!(!local_argv.contains("mcp_servers.cua_repl.enabled=false"));
     }
 }

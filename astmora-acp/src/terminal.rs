@@ -55,6 +55,7 @@ impl HostedTerminal {
         output_limit: usize,
     ) -> Result<Self, String> {
         let mut cmd = build_terminal_command(command, args);
+        crate::child_env::sanitize_child_env(&mut cmd);
         cmd.current_dir(cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

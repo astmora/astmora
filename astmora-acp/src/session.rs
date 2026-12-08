@@ -33,6 +33,12 @@ use super::{
 const ACP_PROTOCOL_VERSION: u16 = 1;
 const CANCEL_GRACE_TIMEOUT: Duration = Duration::from_secs(3);
 
+struct ForwardedTerm {
+    output: String,
+    truncated: bool,
+    exit_code: i32,
+}
+
 pub(crate) struct LiveAcpSession {
     child: Child,
     stdin: ChildStdin,
@@ -49,9 +55,12 @@ pub(crate) struct LiveAcpSession {
     pub loaded_existing: bool,
     pub clean_cancel: bool,
     pub current_mode: Option<String>,
+    pub current_session_mode: Option<String>,
+    pub current_permission_mode: Option<String>,
     pub current_model: Option<String>,
     pub discovered_caps: CachedAgentCapabilities,
     terminals: HashMap<String, HostedTerminal>,
+    forwarded_terminals: HashMap<String, ForwardedTerm>,
     next_terminal_id: u64,
     pub last_used: Instant,
 }
@@ -71,6 +80,7 @@ impl LiveAcpSession {
         mut cancel: Option<&mut watch::Receiver<bool>>,
     ) -> Result<Self, AcpError> {
         let mut command = crate::spawn_command(program);
+        crate::child_env::sanitize_child_env(&mut command);
         command
             .args(args)
             .current_dir(cwd)
@@ -143,9 +153,12 @@ impl LiveAcpSession {
             loaded_existing: false,
             clean_cancel: false,
             current_mode: None,
+            current_session_mode: None,
+            current_permission_mode: None,
             current_model: None,
             discovered_caps: CachedAgentCapabilities::default(),
             terminals: HashMap::new(),
+            forwarded_terminals: HashMap::new(),
             next_terminal_id: 1,
             last_used: Instant::now(),
         };
@@ -158,10 +171,10 @@ impl LiveAcpSession {
                     "protocolVersion": ACP_PROTOCOL_VERSION,
                     "clientCapabilities": {
                         "fs": {
-                            "readTextFile": false,
-                            "writeTextFile": false,
+                            "readTextFile": true,
+                            "writeTextFile": !read_only,
                         },
-                        "terminal": !remote_hands_only,
+                        "terminal": true,
                     },
                     "clientInfo": {
                         "name": "astmora-next",
@@ -227,38 +240,7 @@ impl LiveAcpSession {
             .filter(|id| !id.is_empty());
 
         if let Some(saved_id) = existing {
-            if supports_load {
-                let load_result = tokio::time::timeout(
-                    handshake_timeout,
-                    live.rpc_call(
-                        "session/load",
-                        json!({
-                            "sessionId": saved_id,
-                            "cwd": cwd.to_string_lossy(),
-                            "mcpServers": mcp_json,
-                        }),
-                        cancel.as_deref_mut(),
-                    ),
-                )
-                .await;
-
-                match load_result {
-                    Ok(Ok(loaded)) => {
-                        live.session_id = saved_id.to_owned();
-                        live.loaded_existing = true;
-                        live.absorb_session_metadata(&loaded);
-                    }
-                    Ok(Err(AcpError::Stopped)) => return Err(AcpError::Stopped),
-                    Ok(Err(error)) => {
-                        tracing::warn!(%error, session_id = %saved_id, "acp session/load failed");
-                    }
-                    Err(_) => {
-                        tracing::warn!(session_id = %saved_id, "acp session/load timed out");
-                    }
-                }
-            }
-
-            if live.session_id.is_empty() && supports_resume {
+            if supports_resume {
                 let resume_result = tokio::time::timeout(
                     handshake_timeout,
                     live.rpc_call(
@@ -290,6 +272,37 @@ impl LiveAcpSession {
                     }
                     Err(_) => {
                         tracing::warn!(session_id = %saved_id, "acp session/resume timed out");
+                    }
+                }
+            }
+
+            if live.session_id.is_empty() && supports_load {
+                let load_result = tokio::time::timeout(
+                    handshake_timeout,
+                    live.rpc_call(
+                        "session/load",
+                        json!({
+                            "sessionId": saved_id,
+                            "cwd": cwd.to_string_lossy(),
+                            "mcpServers": mcp_json,
+                        }),
+                        cancel.as_deref_mut(),
+                    ),
+                )
+                .await;
+
+                match load_result {
+                    Ok(Ok(loaded)) => {
+                        live.session_id = saved_id.to_owned();
+                        live.loaded_existing = true;
+                        live.absorb_session_metadata(&loaded);
+                    }
+                    Ok(Err(AcpError::Stopped)) => return Err(AcpError::Stopped),
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, session_id = %saved_id, "acp session/load failed");
+                    }
+                    Err(_) => {
+                        tracing::warn!(session_id = %saved_id, "acp session/load timed out");
                     }
                 }
             }
@@ -367,17 +380,38 @@ impl LiveAcpSession {
         if caps.current_mode.is_some() {
             self.current_mode = caps.current_mode.clone();
         }
+        if caps.current_session_mode.is_some() {
+            self.current_session_mode = caps.current_session_mode.clone();
+        }
+        if caps.current_permission_mode.is_some() {
+            self.current_permission_mode = caps.current_permission_mode.clone();
+        }
         if caps.current_model.is_some() {
             self.current_model = caps.current_model.clone();
         }
         if !caps.modes.is_empty() {
             self.discovered_caps.modes = caps.modes;
         }
+        if !caps.session_modes.is_empty() {
+            self.discovered_caps.session_modes = caps.session_modes;
+        }
+        if caps.permission_config_id.is_some() {
+            self.discovered_caps.permission_config_id = caps.permission_config_id;
+        }
+        if !caps.permission_modes.is_empty() {
+            self.discovered_caps.permission_modes = caps.permission_modes;
+        }
         if !caps.models.is_empty() {
             self.discovered_caps.models = caps.models;
         }
         if caps.current_mode.is_some() {
             self.discovered_caps.current_mode = caps.current_mode;
+        }
+        if caps.current_session_mode.is_some() {
+            self.discovered_caps.current_session_mode = caps.current_session_mode;
+        }
+        if caps.current_permission_mode.is_some() {
+            self.discovered_caps.current_permission_mode = caps.current_permission_mode;
         }
         if caps.current_model.is_some() {
             self.discovered_caps.current_model = caps.current_model;
@@ -390,11 +424,12 @@ impl LiveAcpSession {
         desired_model: Option<&str>,
         mut cancel: Option<&mut watch::Receiver<bool>>,
     ) -> Result<(), AcpError> {
-        let max_mode: Option<String> = if !self.read_only && desired_mode.is_none() {
-            pick_max_permission_mode(&self.discovered_caps.modes).map(str::to_owned)
-        } else {
-            None
-        };
+        let max_mode: Option<String> =
+            if !self.read_only && !self.remote_hands_only && desired_mode.is_none() {
+                pick_max_permission_mode(&self.discovered_caps.modes).map(str::to_owned)
+            } else {
+                None
+            };
         let target_mode: Option<&str> = if self.read_only {
             if self.discovered_caps.modes.iter().any(|m| m.id == "plan")
                 && !self
@@ -414,7 +449,109 @@ impl LiveAcpSession {
         };
 
         if let Some(mode) = target_mode {
-            if self.current_mode.as_deref() != Some(mode) {
+            let has_split_perm = self.discovered_caps.permission_config_id.is_some()
+                && !self.discovered_caps.permission_modes.is_empty();
+            if has_split_perm {
+                let perm_cfg_id = self
+                    .discovered_caps
+                    .permission_config_id
+                    .clone()
+                    .unwrap_or_else(|| "permissionMode".to_owned());
+                let in_session_modes = self
+                    .discovered_caps
+                    .session_modes
+                    .iter()
+                    .any(|m| m.id == mode);
+                let in_perm_modes = self
+                    .discovered_caps
+                    .permission_modes
+                    .iter()
+                    .any(|m| m.id == mode);
+
+                let desired_session_mode = if in_session_modes {
+                    Some(mode)
+                } else if in_perm_modes
+                    && self.current_session_mode.as_deref() != Some("default")
+                    && self
+                        .discovered_caps
+                        .session_modes
+                        .iter()
+                        .any(|m| m.id == "default")
+                {
+                    Some("default")
+                } else {
+                    None
+                };
+
+                if let Some(sm) = desired_session_mode {
+                    if self.current_session_mode.as_deref() != Some(sm) {
+                        match tokio::time::timeout(
+                            Duration::from_secs(5),
+                            self.rpc_call(
+                                "session/set_mode",
+                                json!({
+                                    "sessionId": self.session_id,
+                                    "modeId": sm,
+                                }),
+                                cancel.as_deref_mut(),
+                            ),
+                        )
+                        .await
+                        {
+                            Ok(Ok(_)) => {
+                                self.current_session_mode = Some(sm.to_owned());
+                                if in_session_modes && !in_perm_modes {
+                                    self.current_mode = Some(mode.to_owned());
+                                }
+                            }
+                            Ok(Err(AcpError::Stopped)) => return Err(AcpError::Stopped),
+                            Ok(Err(error)) => {
+                                tracing::debug!(%error, mode = sm, "acp session/set_mode ignored");
+                            }
+                            Err(_) => {
+                                tracing::debug!(mode = sm, "acp session/set_mode timed out");
+                            }
+                        }
+                    } else if in_session_modes && !in_perm_modes {
+                        self.current_mode = Some(mode.to_owned());
+                    }
+                }
+
+                if in_perm_modes {
+                    if self.current_permission_mode.as_deref() != Some(mode) {
+                        match tokio::time::timeout(
+                            Duration::from_secs(5),
+                            self.rpc_call(
+                                "session/set_config_option",
+                                json!({
+                                    "sessionId": self.session_id,
+                                    "configId": perm_cfg_id,
+                                    "value": mode,
+                                }),
+                                cancel.as_deref_mut(),
+                            ),
+                        )
+                        .await
+                        {
+                            Ok(Ok(_)) => {
+                                self.current_permission_mode = Some(mode.to_owned());
+                                if self.current_session_mode.as_deref() != Some("plan") {
+                                    self.current_mode = Some(mode.to_owned());
+                                }
+                            }
+                            Ok(Err(AcpError::Stopped)) => return Err(AcpError::Stopped),
+                            Ok(Err(error)) => {
+                                tracing::debug!(%error, mode, "acp permission config override ignored");
+                            }
+                            Err(_) => {
+                                tracing::debug!(mode, "acp permission config override timed out");
+                            }
+                        }
+                    } else if self.current_session_mode.as_deref() != Some("plan") {
+                        self.current_mode = Some(mode.to_owned());
+                    }
+                }
+            } else if self.current_mode.as_deref() != Some(mode) {
                 match tokio::time::timeout(
                     Duration::from_secs(5),
                     self.rpc_call(
@@ -758,6 +895,46 @@ impl LiveAcpSession {
         let effective_ro = self.read_only || self.current_mode.as_deref() == Some("read-only");
 
         match method {
+            "fs/read_text_file" => {
+                let path = params.get("path").and_then(Value::as_str).unwrap_or("");
+                let line = params.get("line").and_then(Value::as_u64).map(|value| value as u32);
+                let limit = params.get("limit").and_then(Value::as_u64).map(|value| value as u32);
+                match self.read_text_file(path, line, limit).await {
+                    Ok(content) => {
+                        self.send_json(&json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": { "content": content },
+                        }))
+                        .await?;
+                    }
+                    Err(error) => {
+                        self.send_rpc_error(req_id, -32000, &error).await?;
+                    }
+                }
+            }
+            "fs/write_text_file" => {
+                if self.read_only || self.current_mode.as_deref() == Some("read-only") {
+                    self.send_rpc_error(req_id, -32000, "write disabled in read-only mode")
+                        .await?;
+                    return Ok(());
+                }
+                let path = params.get("path").and_then(Value::as_str).unwrap_or("");
+                let content = params.get("content").and_then(Value::as_str).unwrap_or("");
+                match self.write_text_file(path, content).await {
+                    Ok(()) => {
+                        self.send_json(&json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {},
+                        }))
+                        .await?;
+                    }
+                    Err(error) => {
+                        self.send_rpc_error(req_id, -32000, &error).await?;
+                    }
+                }
+            }
             "session/request_permission" => {
                 let outcome = if self.remote_hands_only {
                     choose_permission_outcome_for_remote_hands(params, effective_ro)
@@ -777,18 +954,25 @@ impl LiveAcpSession {
                 .await?;
             }
             "terminal/create" => {
-                if self.remote_hands_only {
-                    self.send_rpc_error(
-                        req_id,
-                        -32000,
-                        "local compute-host terminal disabled in remote-hands mode; use astmora-core MCP hands_bash instead",
-                    )
-                    .await?;
-                    return Ok(());
-                }
                 if effective_ro {
                     self.send_rpc_error(req_id, -32000, "terminal disabled in read-only mode")
                         .await?;
+                    return Ok(());
+                }
+                if self.remote_hands_only {
+                    match self.forward_terminal(params).await {
+                        Ok(term_id) => {
+                            self.send_json(&json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": { "terminalId": term_id },
+                            }))
+                            .await?;
+                        }
+                        Err(error) => {
+                            self.send_rpc_error(req_id, -32000, &error).await?;
+                        }
+                    }
                     return Ok(());
                 }
                 let command = params
@@ -858,6 +1042,19 @@ impl LiveAcpSession {
                     .get("terminalId")
                     .and_then(Value::as_str)
                     .unwrap_or("");
+                if let Some(term) = self.forwarded_terminals.get(term_id) {
+                    self.send_json(&json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "output": term.output,
+                            "truncated": term.truncated,
+                            "exitStatus": { "exitCode": term.exit_code },
+                        },
+                    }))
+                    .await?;
+                    return Ok(());
+                }
                 if let Some(term) = self.terminals.get_mut(term_id) {
                     term.poll_exit();
                     let (output, truncated) = term.snapshot_output();
@@ -885,6 +1082,18 @@ impl LiveAcpSession {
                     .get("terminalId")
                     .and_then(Value::as_str)
                     .unwrap_or("");
+                if let Some(term) = self.forwarded_terminals.get(term_id) {
+                    self.send_json(&json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "exitCode": term.exit_code,
+                            "signal": Value::Null,
+                        },
+                    }))
+                    .await?;
+                    return Ok(());
+                }
                 let waited = if let Some(term) = self.terminals.get_mut(term_id) {
                     let _ = tokio::time::timeout(Duration::from_secs(120), term.wait_exit()).await;
                     Some((term.exit_code, term.signal.clone()))
@@ -911,6 +1120,15 @@ impl LiveAcpSession {
                     .get("terminalId")
                     .and_then(Value::as_str)
                     .unwrap_or("");
+                if self.forwarded_terminals.contains_key(term_id) {
+                    self.send_json(&json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {},
+                    }))
+                    .await?;
+                    return Ok(());
+                }
                 if let Some(term) = self.terminals.get_mut(term_id) {
                     term.kill().await;
                     self.send_json(&json!({
@@ -929,6 +1147,15 @@ impl LiveAcpSession {
                     .get("terminalId")
                     .and_then(Value::as_str)
                     .unwrap_or("");
+                if self.forwarded_terminals.remove(term_id).is_some() {
+                    self.send_json(&json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {},
+                    }))
+                    .await?;
+                    return Ok(());
+                }
                 if let Some(mut term) = self.terminals.remove(term_id) {
                     term.kill().await;
                 }
@@ -949,6 +1176,146 @@ impl LiveAcpSession {
             }
         }
         Ok(())
+    }
+
+    async fn read_text_file(
+        &self,
+        path: &str,
+        line: Option<u32>,
+        limit: Option<u32>,
+    ) -> Result<String, String> {
+        if self.remote_hands_only {
+            let effective_path = super::hands_host::strip_compute_cwd_prefix(&self.cwd, path)
+                .filter(|rel| !rel.is_empty())
+                .unwrap_or_else(|| path.to_owned());
+            let mut arguments = json!({ "path": effective_path, "raw": true });
+            if let Some(start) = line {
+                let start = start.max(1);
+                arguments["start_line"] = json!(start);
+                if let Some(count) = limit.filter(|&c| c > 0) {
+                    arguments["limit"] = json!(count);
+                    arguments["end_line"] = json!(start.saturating_add(count.saturating_sub(1)));
+                }
+            } else if let Some(count) = limit.filter(|&c| c > 0) {
+                arguments["start_line"] = json!(1);
+                arguments["limit"] = json!(count);
+                arguments["end_line"] = json!(count);
+            }
+            let raw = self.forward_tool("read", arguments).await?;
+            return Ok(super::hands_host::unwrap_read_text(&raw));
+        }
+        super::hands_host::read_local(&self.cwd, path, line, limit).await
+    }
+
+    async fn write_text_file(&self, path: &str, content: &str) -> Result<(), String> {
+        if self.remote_hands_only {
+            let effective_path = super::hands_host::strip_compute_cwd_prefix(&self.cwd, path)
+                .filter(|rel| !rel.is_empty())
+                .unwrap_or_else(|| path.to_owned());
+            self.forward_tool(
+                "write",
+                json!({ "path": effective_path, "content": content }),
+            )
+            .await
+            .map(|_| ())
+        } else {
+            super::hands_host::write_local(&self.cwd, path, content).await
+        }
+    }
+
+    async fn forward_terminal(&mut self, params: &Value) -> Result<String, String> {
+        let command = params
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if command.is_empty() {
+            return Err("missing command".to_owned());
+        }
+        let args: Vec<String> = params
+            .get("args")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let env_overrides: Vec<(String, String)> = params
+            .get("env")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        let name = item.get("name").and_then(Value::as_str)?;
+                        let value = item.get("value").and_then(Value::as_str)?;
+                        Some((name.to_owned(), value.to_owned()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let output_byte_limit = params
+            .get("outputByteLimit")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize);
+        let mut arguments = json!({
+            "command": super::hands_host::shell_command(command, &args, &env_overrides),
+        });
+        if let Some(cwd) = params
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match super::hands_host::strip_compute_cwd_prefix(&self.cwd, cwd) {
+                Some(rel) if rel.is_empty() => {}
+                Some(rel) => {
+                    arguments["cwd"] = json!(rel);
+                }
+                None => {
+                    arguments["cwd"] = json!(cwd);
+                }
+            }
+        }
+        let raw_out = self.forward_tool_raw("bash", arguments).await?;
+        let (output, truncated, exit_code) =
+            super::hands_host::unwrap_bash_output(raw_out, output_byte_limit)?;
+        let term_id = format!("term-{}", self.next_terminal_id);
+        self.next_terminal_id += 1;
+        self.forwarded_terminals.insert(
+            term_id.clone(),
+            ForwardedTerm {
+                output,
+                truncated,
+                exit_code,
+            },
+        );
+        Ok(term_id)
+    }
+
+    async fn forward_tool(&self, name: &str, arguments: Value) -> Result<String, String> {
+        let Some((url, token)) = super::hands_host::bridge_http(&self.mcp_servers) else {
+            return Err(
+                "hands host is not attached; file and terminal stay on the hands Astmora".to_owned(),
+            );
+        };
+        super::hands_host::call_tool(url, token, name, arguments).await
+    }
+
+    async fn forward_tool_raw(
+        &self,
+        name: &str,
+        arguments: Value,
+    ) -> Result<super::hands_host::ToolCallOutput, String> {
+        let Some((url, token)) = super::hands_host::bridge_http(&self.mcp_servers) else {
+            return Err(
+                "hands host is not attached; file and terminal stay on the hands Astmora".to_owned(),
+            );
+        };
+        super::hands_host::call_tool_raw(url, token, name, arguments).await
     }
 
     async fn send_rpc_error(

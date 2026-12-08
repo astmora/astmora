@@ -43,8 +43,13 @@ pub struct AcpAgentInfo {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CachedAgentCapabilities {
     pub modes: Vec<AcpOptionItem>,
+    pub session_modes: Vec<AcpOptionItem>,
+    pub permission_config_id: Option<String>,
+    pub permission_modes: Vec<AcpOptionItem>,
     pub models: Vec<AcpOptionItem>,
     pub current_mode: Option<String>,
+    pub current_session_mode: Option<String>,
+    pub current_permission_mode: Option<String>,
     pub current_model: Option<String>,
 }
 
@@ -185,9 +190,9 @@ pub struct AcpTurnRequest {
     pub existing_session_id: Option<String>,
     #[serde(default)]
     pub read_only: bool,
-    /// True when the ACP compute host differs from the target Hands device ("脑手分离"):
-    /// disable/deny compute-host local file & terminal tools so ACP operates exclusively
-    /// on the target Hands environment via the `astmora-core` MCP bridge (`hands_*`).
+    /// True when the ACP compute host differs from the target Hands device ("脑手分离").
+    /// Built-in file and terminal tools on the compute host stay off. The ACP client
+    /// executes `fs/*` and `terminal/*` on the hands host.
     #[serde(default)]
     pub remote_hands_only: bool,
     #[serde(default)]

@@ -34,6 +34,7 @@ pub(crate) async fn run_claude_stream_json_turn(
     mut cancel: Option<&mut watch::Receiver<bool>>,
 ) -> Result<AcpTurnOutcome, AcpError> {
     let mut cmd = crate::spawn_command(program);
+    crate::child_env::sanitize_child_env(&mut cmd);
     cmd.arg("--print")
         .arg("--verbose")
         .arg("--output-format")
@@ -100,8 +101,12 @@ pub(crate) async fn run_claude_stream_json_turn(
 
     if request.remote_hands_only {
         // Brain/Hands split: disable all built-in local tools (`Bash`, `Read`, `Edit`, etc.)
-        // on the compute host and restrict MCP servers strictly to what Astmora injects.
-        cmd.arg("--tools").arg("").arg("--strict-mcp-config");
+        // and compute-host hooks, restricting MCP servers strictly to what Astmora injects.
+        cmd.arg("--tools")
+            .arg("")
+            .arg("--strict-mcp-config")
+            .arg("--settings")
+            .arg(r#"{"disableAllHooks":true}"#);
     }
 
     if !request.mcp_servers.is_empty() {
@@ -140,6 +145,8 @@ pub(crate) async fn run_claude_stream_json_turn(
         }
         let mcp_json = json!({ "mcpServers": servers_map }).to_string();
         cmd.arg("--mcp-config").arg(mcp_json);
+    } else if request.remote_hands_only {
+        cmd.arg("--mcp-config").arg(r#"{"mcpServers":{}}"#);
     }
 
     let mut child = cmd.spawn().map_err(|error| {
@@ -492,4 +499,74 @@ pub(crate) fn discover_claude_cli_capabilities() -> CachedAgentCapabilities {
         }
     }
     caps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_remote_hands_only_with_no_mcp_passes_empty_strict_mcp_config() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let argv_log = dir.path().join("argv.txt");
+        let script = dir.path().join("mock-claude.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\ncat >/dev/null\nprintf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"s-1\",\"result\":\"OK\"}}'\n",
+                argv_log.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let spec = AcpAgentSpec {
+            id: "claude".into(),
+            name: "Claude".into(),
+            program: Some(script.clone()),
+            args: vec![],
+            env: HashMap::new(),
+            handshake_timeout: std::time::Duration::from_secs(5),
+            default_modes: vec![],
+            transport: crate::types::AcpTransport::ClaudeStreamJson,
+        };
+        let req = AcpTurnRequest {
+            agent_id: "coder".into(),
+            window_id: "main".into(),
+            acp_agent: "claude".into(),
+            cwd: dir.path().to_path_buf(),
+            prompt: "hi".into(),
+            bootstrap_prompt: None,
+            images: vec![],
+            existing_session_id: None,
+            read_only: false,
+            remote_hands_only: true,
+            acp_mode: None,
+            acp_model: None,
+            mcp_servers: vec![],
+        };
+
+        let out = run_claude_stream_json_turn(&script, &spec, &req, None, None)
+            .await
+            .unwrap();
+        assert_eq!(out.content, "OK");
+        let lines: Vec<String> = std::fs::read_to_string(&argv_log)
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert!(lines.windows(2).any(|w| w[0] == "--tools" && w[1].is_empty()));
+        assert!(lines.iter().any(|l| l == "--strict-mcp-config"));
+        assert!(lines
+            .windows(2)
+            .any(|w| w[0] == "--settings" && w[1] == r#"{"disableAllHooks":true}"#));
+        assert!(lines
+            .windows(2)
+            .any(|w| w[0] == "--mcp-config" && w[1] == r#"{"mcpServers":{}}"#));
+    }
 }

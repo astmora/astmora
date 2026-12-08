@@ -70,6 +70,18 @@ impl AcpCatalog {
             opt("acceptEdits", "自动接受编辑"),
             opt("bypassPermissions", "完全访问"),
         ];
+        let antigravity_modes = vec![
+            opt("plan", "规划模式(只读)"),
+            opt("default", "默认"),
+            opt("accept-edits", "自动接受编辑"),
+            opt("auto", "自动执行"),
+        ];
+        let mcode_modes = vec![
+            opt("plan", "规划(只读)"),
+            opt("default", "默认"),
+            opt("auto", "自动执行"),
+            opt("bypassPermissions", "完全访问"),
+        ];
 
         let (claude_program, claude_transport) = match resolve_env_or_path(
             "ASTMORA_ACP_CLAUDE_BIN",
@@ -113,6 +125,16 @@ impl AcpCatalog {
                 transport: claude_transport,
             },
             AcpAgentSpec {
+                id: "antigravity".into(),
+                name: "Antigravity".into(),
+                program: resolve_env_or_path("ASTMORA_ACP_ANTIGRAVITY_BIN", &["agy"]),
+                args: with_prefix(&["acp"], env_args("ASTMORA_ACP_ANTIGRAVITY_ARGS")),
+                env: HashMap::new(),
+                handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+                default_modes: antigravity_modes,
+                transport: AcpTransport::AcpStdio,
+            },
+            AcpAgentSpec {
                 id: "gemini".into(),
                 name: "Gemini".into(),
                 program: resolve_env_or_path("ASTMORA_ACP_GEMINI_BIN", &["gemini"]),
@@ -120,6 +142,16 @@ impl AcpCatalog {
                 env: HashMap::new(),
                 handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
                 default_modes: Vec::new(),
+                transport: AcpTransport::AcpStdio,
+            },
+            AcpAgentSpec {
+                id: "mcode".into(),
+                name: "MiniMax Code".into(),
+                program: resolve_env_or_path("ASTMORA_ACP_MCODE_BIN", &["mcode"]),
+                args: with_prefix(&["acp"], env_args("ASTMORA_ACP_MCODE_ARGS")),
+                env: HashMap::new(),
+                handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+                default_modes: mcode_modes,
                 transport: AcpTransport::AcpStdio,
             },
         ];
@@ -150,8 +182,10 @@ impl AcpCatalog {
     pub fn get(&self, id: &str) -> Option<&AcpAgentSpec> {
         let lowered = id.trim().to_ascii_lowercase();
         let needle = match lowered.as_str() {
+            "agy" => "antigravity",
             "claude-code" | "claude_code" | "claudecode" => "claude",
             "codex-acp" | "codex_acp" => "codex",
+            "minimax-code" | "minimax_code" | "minimaxcode" => "mcode",
             other => other,
         };
         self.specs
@@ -372,6 +406,7 @@ fn candidate_search_dirs() -> Vec<PathBuf> {
         if let Some(local_app) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
             dirs.push(PathBuf::from(&local_app).join("pnpm"));
             dirs.push(PathBuf::from(&local_app).join("Microsoft").join("WinGet").join("Links"));
+            dirs.push(PathBuf::from(&local_app).join("Programs").join("Antigravity").join("bin"));
         }
         dirs.push(PathBuf::from(r"C:\Program Files\nodejs"));
     }
@@ -593,5 +628,18 @@ mod tests {
         let (prog, args) = unwrap_windows_npm_cmd_shim(&codex_cmd, codex_shim).unwrap();
         assert_eq!(prog, local_node);
         assert_eq!(args, vec![codex_js.to_string_lossy().into_owned()]);
+
+        let mcode_js = npm_dir
+            .join("node_modules")
+            .join("@minimax-ai")
+            .join("code")
+            .join("cli.js");
+        std::fs::create_dir_all(mcode_js.parent().unwrap()).unwrap();
+        std::fs::write(&mcode_js, b"#!/usr/bin/env node\n").unwrap();
+        let mcode_cmd = npm_dir.join("mcode.cmd");
+        let mcode_shim = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\"%dp0%\\node.exe\"  \"%dp0%\\node_modules\\@minimax-ai\\code\\cli.js\" %*\r\n";
+        let (prog, args) = unwrap_windows_npm_cmd_shim(&mcode_cmd, mcode_shim).unwrap();
+        assert_eq!(prog, local_node);
+        assert_eq!(args, vec![mcode_js.to_string_lossy().into_owned()]);
     }
 }
