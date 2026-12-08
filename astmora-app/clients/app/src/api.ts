@@ -58,12 +58,14 @@ export type AgentWindow = {
   id: string
   title: string
   closedAt: string
+  updatedAt?: string
   status: string
   workClient?: string
   acpDevice?: string
   acpAgent?: string
   acpMode?: string
   acpModel?: string
+  model?: string
   windowType?: string
   taskRef?: { ownerAgentId: string; taskId: string }
   goal: WindowGoal | null
@@ -172,7 +174,6 @@ export type EmpowermentSpec = {
   preset: string
   persona: string
   workflow: string
-  skillPacks: string[]
   trigger: string
   tags: string[]
 }
@@ -189,7 +190,7 @@ export type EmpowermentPresetOption = {
   summary: string
   persona: string
   workflow: string
-  skill_packs: string[]
+  plugins: string[]
   trigger: string
   default_tags: string[]
 }
@@ -199,7 +200,6 @@ export type EmpowermentCatalog = {
   axes: {
     persona: EmpowermentAxisOption[]
     workflow: EmpowermentAxisOption[]
-    skill_packs: EmpowermentAxisOption[]
     trigger: EmpowermentAxisOption[]
   }
 }
@@ -207,6 +207,7 @@ export type EmpowermentCatalog = {
 export type Agent = {
   id: string
   name: string
+  nickname: string
   status: string
   workspace: string
   category: string
@@ -409,11 +410,13 @@ function asWindow(value: unknown): AgentWindow | null {
     id,
     title: typeof row.title === 'string' ? row.title : '',
     closedAt: typeof row.closed_at === 'string' ? row.closed_at : '',
+    updatedAt: typeof row.updated_at === 'string' ? row.updated_at : '',
     status: typeof row.status === 'string' ? row.status : '',
     workClient: typeof row.work_client === 'string' ? row.work_client : '',
     acpAgent: typeof row.acp_agent === 'string' ? row.acp_agent : '',
     acpMode: typeof row.acp_mode === 'string' ? row.acp_mode : '',
     acpModel: typeof row.acp_model === 'string' ? row.acp_model : '',
+    model: typeof row.model === 'string' ? row.model : '',
     windowType: typeof row.work_stage === 'string' ? row.work_stage : undefined,
     taskRef: row.task_ref && typeof row.task_ref === 'object'
       ? { ownerAgentId: String((row.task_ref as Record<string, unknown>).owner_agent_id ?? ''), taskId: String((row.task_ref as Record<string, unknown>).task_id ?? '') }
@@ -434,6 +437,12 @@ function normalizeSessionForNext(agentId: string, session?: string): string {
   return trimmed
 }
 
+const HUB_MIND_DEFAULT_TITLES: Record<string, string> = {
+  'mind-tactical': '统筹调度脑 · 短期计划与工单派发',
+  'mind-ops': '守门自愈脑 · 审批代决与故障自愈',
+  'mind-strategy': '战略反思脑 · 深度复盘与长期探索',
+}
+
 function asSessionWindow(value: unknown): AgentWindow | null {
   if (!value || typeof value !== 'object') return null
   const row = value as Row
@@ -446,16 +455,23 @@ function asSessionWindow(value: unknown): AgentWindow | null {
   const acpAgent =
     engine && engine.type === 'acp' && typeof engine.agent_id === 'string' ? engine.agent_id : ''
   const goalText = typeof row.goal === 'string' ? row.goal.trim() : ''
+  const mindDefaultTitle = HUB_MIND_DEFAULT_TITLES[id] ?? ''
   const title =
     id === 'main'
       ? '主会话'
-      : goalText || (typeof row.capability === 'string' && row.capability ? `[${row.capability}] ${id}` : id)
-  const windowType =
-    kind === 'fork' ? '子窗' : kind === 'background' ? '后台' : undefined
+      : goalText || mindDefaultTitle || (typeof row.capability === 'string' && row.capability ? `[${row.capability}] ${id}` : id)
+  const windowType = mindDefaultTitle
+    ? '常驻脑'
+    : kind === 'fork'
+      ? '子窗'
+      : kind === 'background'
+        ? '后台'
+        : undefined
   return {
     id,
     title,
     closedAt: status === 'closed' ? (typeof row.updated_at === 'string' ? row.updated_at : 'closed') : '',
+    updatedAt: typeof row.updated_at === 'string' ? row.updated_at : '',
     status,
     workClient: typeof row.target_device === 'string' ? row.target_device : '',
     acpDevice:
@@ -467,6 +483,7 @@ function asSessionWindow(value: unknown): AgentWindow | null {
     acpAgent,
     acpMode: typeof row.acp_mode === 'string' ? row.acp_mode : '',
     acpModel: typeof row.acp_model === 'string' ? row.acp_model : '',
+    model: typeof row.model === 'string' ? row.model : '',
     windowType,
     goal: goalText ? { text: goalText, status: status === 'closed' ? 'done' : 'active', expected: '' } : null,
     tasks: [],
@@ -526,28 +543,21 @@ function asAgent(value: unknown): Agent | null {
     ? row.owned_projects.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
     : []
   const rawEmp = row.empowerment && typeof row.empowerment === 'object' ? (row.empowerment as Row) : null
-  const capPacks = Array.isArray(row.capability_packs)
-    ? row.capability_packs.filter((item): item is string => typeof item === 'string')
-    : []
   const empowerment: EmpowermentSpec | null = rawEmp
     ? {
         preset: typeof rawEmp.preset === 'string' ? rawEmp.preset : '',
         persona: typeof rawEmp.persona === 'string' ? rawEmp.persona : '',
         workflow: typeof rawEmp.workflow === 'string' ? rawEmp.workflow : '',
-        skillPacks: Array.isArray(rawEmp.skill_packs)
-          ? rawEmp.skill_packs.filter((item): item is string => typeof item === 'string')
-          : capPacks,
         trigger: typeof rawEmp.trigger === 'string' ? rawEmp.trigger : '',
         tags: Array.isArray(rawEmp.tags)
           ? rawEmp.tags.filter((item): item is string => typeof item === 'string')
           : [],
       }
-    : typeof row.persona === 'string' || typeof row.workflow === 'string' || capPacks.length > 0 || typeof row.trigger === 'string'
+    : typeof row.persona === 'string' || typeof row.workflow === 'string' || typeof row.trigger === 'string'
       ? {
           preset: '',
           persona: typeof row.persona === 'string' ? row.persona : '',
           workflow: typeof row.workflow === 'string' ? row.workflow : '',
-          skillPacks: capPacks,
           trigger: typeof row.trigger === 'string' ? row.trigger : 'event_only',
           tags: Array.isArray(row.extra_skills)
             ? row.extra_skills.filter((item): item is string => typeof item === 'string')
@@ -557,6 +567,7 @@ function asAgent(value: unknown): Agent | null {
   return {
     id,
     name: typeof row.name === 'string' ? row.name : '',
+    nickname: typeof row.nickname === 'string' ? row.nickname.trim() : '',
     status: typeof row.status === 'string' ? row.status : 'idle',
     workspace: typeof row.workspace === 'string' ? row.workspace : '',
     category: typeof row.category === 'string' ? row.category : row.is_hub === true ? 'hub' : 'specialist',
@@ -606,14 +617,9 @@ export async function listActiveProjects(): Promise<ActiveProjectOption[]> {
 }
 
 export async function loadEmpowermentCatalog(): Promise<EmpowermentCatalog> {
-  const [bpRes, packsRes] = await Promise.all([
-    fetch(apiUrl('/api/capabilities/blueprints'), { headers: jsonHeaders }),
-    fetch(apiUrl('/api/capabilities/packs'), { headers: jsonHeaders }),
-  ])
+  const bpRes = await fetch(apiUrl('/api/capabilities/blueprints'), { headers: jsonHeaders })
   const bpBody = bpRes.ok ? ((await bpRes.json()) as Row) : {}
-  const packsBody = packsRes.ok ? ((await packsRes.json()) as Row) : {}
   const rawBlueprints = Array.isArray(bpBody.blueprints) ? bpBody.blueprints : []
-  const rawPacks = Array.isArray(packsBody.packs) ? packsBody.packs : []
 
   const presets: EmpowermentPresetOption[] = rawBlueprints
     .filter((item): item is Row => Boolean(item && typeof item === 'object'))
@@ -623,18 +629,9 @@ export async function loadEmpowermentCatalog(): Promise<EmpowermentCatalog> {
       summary: typeof item.description === 'string' ? item.description : '',
       persona: typeof item.persona === 'string' ? item.persona : 'pragmatic_owner',
       workflow: typeof item.workflow === 'string' ? item.workflow : 'default',
-      skill_packs: asStringList(item.capability_packs),
+      plugins: asStringList(item.plugins),
       trigger: typeof item.trigger === 'string' ? item.trigger : 'event_only',
       default_tags: asStringList(item.extra_skills),
-    }))
-    .filter((item) => Boolean(item.id))
-
-  const skillPacks: EmpowermentAxisOption[] = rawPacks
-    .filter((item): item is Row => Boolean(item && typeof item === 'object'))
-    .map((item) => ({
-      id: typeof item.id === 'string' ? item.id : '',
-      label: typeof item.name === 'string' && item.name ? item.name : String(item.id ?? ''),
-      summary: typeof item.description === 'string' ? item.description : '',
     }))
     .filter((item) => Boolean(item.id))
 
@@ -653,7 +650,6 @@ export async function loadEmpowermentCatalog(): Promise<EmpowermentCatalog> {
         { id: 'outline_draft_audit', label: '提纲-成稿-复核', summary: '结构化写作与事实一致性审校' },
         { id: 'probe_verify_report', label: '探针-校验-汇报', summary: '先跑确定性脚本再输出精炼状态' },
       ],
-      skill_packs: skillPacks,
       trigger: [
         { id: 'event_only', label: '事件触发 (EventOnly)', summary: '仅在对话、协作或定时闹钟触发时唤醒' },
         { id: 'condition_probe', label: '条件探针 (ConditionProbe)', summary: '0-Token 巡检达标阈值后才唤醒' },
@@ -664,11 +660,11 @@ export async function loadEmpowermentCatalog(): Promise<EmpowermentCatalog> {
 }
 
 export type EmpowerPayload = {
+  nickname?: string
   preset?: string
   category?: string
   persona?: string
   workflow?: string
-  skill_packs?: string[]
   trigger?: string
   tags?: string[]
   plugins?: string[]
@@ -681,6 +677,7 @@ export type EmpowerPayload = {
 export async function createEmpoweredAgent(payload: {
   id: string
   name: string
+  nickname?: string
   description: string
   category?: string
   device_id?: string
@@ -697,6 +694,7 @@ export async function createEmpoweredAgent(payload: {
     body: JSON.stringify({
       id: payload.id,
       name: payload.name,
+      ...(payload.nickname !== undefined ? { nickname: payload.nickname } : {}),
       description: payload.description,
       category: payload.category ?? payload.empowerment.category,
       device_id: payload.device_id ?? payload.empowerment.device_id,
@@ -707,7 +705,6 @@ export async function createEmpoweredAgent(payload: {
       owned_projects: payload.owned_projects ?? [],
       persona: payload.empowerment.persona,
       workflow: payload.empowerment.workflow,
-      capability_packs: payload.empowerment.skill_packs ?? [],
       extra_skills: payload.empowerment.tags ?? [],
       plugins: payload.empowerment.plugins ?? [],
       trigger: payload.empowerment.trigger,
@@ -743,7 +740,9 @@ export async function listAgents(): Promise<Agent[]> {
       ? ((body as Row).agents as unknown[])
       : null
   if (!rawList) throw new Error('名单没有读到')
-  return rawList.map(asAgent).filter((item): item is Agent => item !== null)
+  return rawList
+    .map(asAgent)
+    .filter((item): item is Agent => item !== null && !isGovernanceAgentId(item.id))
 }
 
 /** Roster projection from `GET /api/agent/{id}`, including windows and session rows. */
@@ -1129,6 +1128,313 @@ export async function listAcpAgents(probe?: string): Promise<AcpAgentOption[]> {
   return (await loadModelCatalog(probe && probe !== 'api' ? { probe } : undefined)).acpAgents
 }
 
+export type ComputeSharePeer = {
+  nodeId: string
+  name: string
+  os: string
+  online: boolean
+  computeOnly: boolean
+  grantId: string
+  providers: Array<{
+    id: string
+    vendor: string
+    protocol: string
+    modelCount: number
+  }>
+  acpAgents: Array<{ id: string; name: string; available: boolean }>
+}
+
+export type ComputeShareBoundPeer = {
+  nodeId: string
+  name: string
+  online: boolean
+  boundAt: string
+}
+
+export type ComputeShareRecord = {
+  id: string
+  name: string
+  enabled: boolean
+  providerIds: string[]
+  acpIds: string[]
+  key: string
+  keyCode: string
+  keyExpiresAt: string
+  keyExpired: boolean
+  boundPeers: ComputeShareBoundPeer[]
+  createdAt: string
+  updatedAt: string
+}
+
+export type ComputeShareState = {
+  records: ComputeShareRecord[]
+  providerIds: string[]
+  acpIds: string[]
+  updatedAt: string
+  providers: Array<{
+    id: string
+    vendor: string
+    baseUrl: string
+    hasApiKey: boolean
+    enabled: boolean
+    modelCount: number
+    protocol: string
+  }>
+  acpAgents: Array<{ id: string; name: string; available: boolean }>
+  peers: ComputeSharePeer[]
+}
+
+export type ComputeShareKey = {
+  code: string
+  pairUri: string
+  expiresAt: string
+  scopes: string[]
+}
+
+function parseComputeShareRecord(item: unknown): ComputeShareRecord | null {
+  if (!item || typeof item !== 'object') return null
+  const row = item as Row
+  const id = typeof row.id === 'string' ? row.id : ''
+  if (!id) return null
+  const rawBound = Array.isArray(row.bound_peers) ? row.bound_peers : []
+  return {
+    id,
+    name: typeof row.name === 'string' && row.name ? row.name : id,
+    enabled: row.enabled !== false,
+    providerIds: stringList(row.provider_ids),
+    acpIds: stringList(row.acp_ids),
+    key: typeof row.key === 'string' ? row.key : '',
+    keyCode: typeof row.key_code === 'string' ? row.key_code : '',
+    keyExpiresAt: typeof row.key_expires_at === 'string' ? row.key_expires_at : '',
+    keyExpired: row.key_expired === true,
+    boundPeers: rawBound.flatMap((bp) => {
+      if (!bp || typeof bp !== 'object') return []
+      const bpr = bp as Row
+      const nodeId = typeof bpr.node_id === 'string' ? bpr.node_id : ''
+      if (!nodeId) return []
+      return [
+        {
+          nodeId,
+          name: typeof bpr.name === 'string' && bpr.name ? bpr.name : nodeId.slice(0, 10),
+          online: bpr.online === true,
+          boundAt: typeof bpr.bound_at === 'string' ? bpr.bound_at : '',
+        },
+      ]
+    }),
+    createdAt: typeof row.created_at === 'string' ? row.created_at : '',
+    updatedAt: typeof row.updated_at === 'string' ? row.updated_at : '',
+  }
+}
+
+export async function getComputeShare(options?: { refresh?: boolean }): Promise<ComputeShareState> {
+  const path = options?.refresh ? '/api/compute-share?refresh=1' : '/api/compute-share'
+  const response = await fetch(apiUrl(path), {
+    headers: jsonHeaders,
+    cache: 'no-store',
+  })
+  if (!response.ok) throw new Error(await readError(response, '算力分享没有读到'))
+  const body = (await response.json()) as Row
+  const rawRecords = Array.isArray(body.records) ? body.records : []
+  const providers = Array.isArray(body.providers) ? body.providers : []
+  const acpAgents = Array.isArray(body.acp_agents) ? body.acp_agents : []
+  const peers = Array.isArray(body.peers) ? body.peers : []
+  return {
+    records: rawRecords
+      .map(parseComputeShareRecord)
+      .filter((r): r is ComputeShareRecord => r !== null),
+    providerIds: stringList(body.provider_ids),
+    acpIds: stringList(body.acp_ids),
+    updatedAt: typeof body.updated_at === 'string' ? body.updated_at : '',
+    providers: providers.flatMap((item) => {
+      if (!item || typeof item !== 'object') return []
+      const row = item as Row
+      const id = typeof row.id === 'string' ? row.id : ''
+      if (!id) return []
+      return [
+        {
+          id,
+          vendor: typeof row.vendor === 'string' ? row.vendor : '',
+          baseUrl: typeof row.base_url === 'string' ? row.base_url : '',
+          hasApiKey: row.has_api_key === true,
+          enabled: row.enabled !== false,
+          modelCount: typeof row.model_count === 'number' ? row.model_count : 0,
+          protocol: typeof row.protocol === 'string' ? row.protocol : '',
+        },
+      ]
+    }),
+    acpAgents: acpAgents.flatMap((item) => {
+      if (!item || typeof item !== 'object') return []
+      const row = item as Row
+      const id = typeof row.id === 'string' ? row.id : ''
+      if (!id) return []
+      return [
+        {
+          id,
+          name: typeof row.name === 'string' && row.name ? row.name : id,
+          available: row.available === true,
+        },
+      ]
+    }),
+    peers: peers.flatMap((item) => {
+      if (!item || typeof item !== 'object') return []
+      const row = item as Row
+      const nodeId = typeof row.node_id === 'string' ? row.node_id : ''
+      if (!nodeId) return []
+      const peerProviders = Array.isArray(row.providers) ? row.providers : []
+      const peerAcps = Array.isArray(row.acp_agents) ? row.acp_agents : []
+      return [
+        {
+          nodeId,
+          name: typeof row.name === 'string' && row.name ? row.name : '共享设备',
+          os: typeof row.os === 'string' ? row.os : '',
+          online: row.online === true,
+          computeOnly: row.compute_only === true,
+          grantId: typeof row.grant_id === 'string' ? row.grant_id : '',
+          providers: peerProviders.flatMap((p) => {
+            if (!p || typeof p !== 'object') return []
+            const pr = p as Row
+            const pid = typeof pr.id === 'string' ? pr.id : ''
+            if (!pid) return []
+            return [
+              {
+                id: pid,
+                vendor: typeof pr.vendor === 'string' ? pr.vendor : '',
+                protocol: typeof pr.protocol === 'string' ? pr.protocol : '',
+                modelCount: typeof pr.model_count === 'number' ? pr.model_count : 0,
+              },
+            ]
+          }),
+          acpAgents: peerAcps.flatMap((a) => {
+            if (!a || typeof a !== 'object') return []
+            const ar = a as Row
+            const aid = typeof ar.id === 'string' ? ar.id : ''
+            if (!aid) return []
+            return [
+              {
+                id: aid,
+                name: typeof ar.name === 'string' && ar.name ? ar.name : aid,
+                available: ar.available === true,
+              },
+            ]
+          }),
+        },
+      ]
+    }),
+  }
+}
+
+export async function saveComputeShare(providerIds: string[], acpIds: string[]): Promise<void> {
+  const response = await fetch(apiUrl('/api/compute-share'), {
+    method: 'PUT',
+    headers: { ...jsonHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify({ provider_ids: providerIds, acp_ids: acpIds }),
+  })
+  if (!response.ok) throw new Error(await readError(response, '保存算力分享失败'))
+}
+
+export async function createComputeShareKey(
+  providerIds: string[],
+  acpIds: string[],
+): Promise<ComputeShareKey> {
+  const response = await fetch(apiUrl('/api/compute-share/key'), {
+    method: 'POST',
+    headers: { ...jsonHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify({ provider_ids: providerIds, acp_ids: acpIds }),
+  })
+  if (!response.ok) throw new Error(await readError(response, '生成算力分享密钥失败'))
+  const body = (await response.json()) as Row
+  return {
+    code: typeof body.code === 'string' ? body.code : '',
+    pairUri: typeof body.pair_uri === 'string' ? body.pair_uri : '',
+    expiresAt: typeof body.expires_at === 'string' ? body.expires_at : '',
+    scopes: stringList(body.scopes),
+  }
+}
+
+export async function createComputeShareRecord(input: {
+  name?: string
+  providerIds: string[]
+  acpIds: string[]
+  enabled?: boolean
+}): Promise<ComputeShareRecord> {
+  const response = await fetch(apiUrl('/api/compute-share/records'), {
+    method: 'POST',
+    headers: { ...jsonHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      name: input.name?.trim() || undefined,
+      provider_ids: input.providerIds,
+      acp_ids: input.acpIds,
+      enabled: input.enabled ?? true,
+    }),
+  })
+  if (!response.ok) throw new Error(await readError(response, '新增算力分享失败'))
+  const body = (await response.json()) as Row
+  const parsed = parseComputeShareRecord(body.record)
+  if (!parsed) throw new Error('新增算力分享返回数据无效')
+  return parsed
+}
+
+export async function updateComputeShareRecord(
+  id: string,
+  patch: {
+    name?: string
+    enabled?: boolean
+    providerIds?: string[]
+    acpIds?: string[]
+  },
+): Promise<ComputeShareRecord> {
+  const response = await fetch(apiUrl(`/api/compute-share/records/${encodeURIComponent(id)}`), {
+    method: 'PATCH',
+    headers: { ...jsonHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      ...(patch.name !== undefined ? { name: patch.name } : {}),
+      ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+      ...(patch.providerIds !== undefined ? { provider_ids: patch.providerIds } : {}),
+      ...(patch.acpIds !== undefined ? { acp_ids: patch.acpIds } : {}),
+    }),
+  })
+  if (!response.ok) throw new Error(await readError(response, '更新算力分享失败'))
+  const body = (await response.json()) as Row
+  const parsed = parseComputeShareRecord(body.record)
+  if (!parsed) throw new Error('更新算力分享返回数据无效')
+  return parsed
+}
+
+export async function rotateComputeShareRecordKey(id: string): Promise<ComputeShareRecord> {
+  const response = await fetch(
+    apiUrl(`/api/compute-share/records/${encodeURIComponent(id)}/rotate-key`),
+    {
+      method: 'POST',
+      headers: jsonHeaders,
+    },
+  )
+  if (!response.ok) throw new Error(await readError(response, '刷新分享密钥失败'))
+  const body = (await response.json()) as Row
+  const parsed = parseComputeShareRecord(body.record)
+  if (!parsed) throw new Error('刷新分享密钥返回数据无效')
+  return parsed
+}
+
+export async function deleteComputeShareRecord(id: string): Promise<void> {
+  const response = await fetch(apiUrl(`/api/compute-share/records/${encodeURIComponent(id)}`), {
+    method: 'DELETE',
+    headers: jsonHeaders,
+  })
+  if (!response.ok) throw new Error(await readError(response, '删除算力分享失败'))
+}
+
+export async function revokeComputeShare(): Promise<void> {
+  const response = await fetch(apiUrl('/api/compute-share'), {
+    method: 'DELETE',
+    headers: jsonHeaders,
+  })
+  if (!response.ok) throw new Error(await readError(response, '关闭算力分享失败'))
+}
+
+function stringList(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string' && item.length > 0) : []
+}
+
 export async function listLlmProviders(): Promise<LlmProviderView[]> {
   const response = await fetch(apiUrl('/api/llm/providers'), {
     headers: jsonHeaders,
@@ -1308,6 +1614,82 @@ export async function deleteLlmModel(id: string): Promise<void> {
   })
   if (!response.ok && response.status !== 404) {
     throw new Error(await readError(response, '删除模型路由失败'))
+  }
+}
+
+export type LlmModelGroup = {
+  id: string
+  name: string
+  description: string
+  members: string[]
+  capability_tags: string[]
+  fallback_policy: 'same_group_only' | 'allow_cross_group' | 'fallback_group'
+  fallback_group: string
+  enabled: boolean
+}
+
+export type LlmModelGroupInput = {
+  id: string
+  name: string
+  description: string
+  members: string[]
+  capability_tags: string[]
+  fallback_policy: LlmModelGroup['fallback_policy']
+  fallback_group: string
+  enabled: boolean
+}
+
+export async function listLlmModelGroups(): Promise<LlmModelGroup[]> {
+  const response = await fetch(apiUrl('/api/llm/model-groups'), {
+    headers: jsonHeaders,
+    cache: 'no-store',
+  })
+  if (!response.ok) throw new Error(await readError(response, '能力分组没有读到'))
+  const body = (await response.json()) as Row
+  const raw = Array.isArray(body.groups) ? body.groups : []
+  return raw.flatMap((item) => {
+    if (!item || typeof item !== 'object') return []
+    const row = item as Row
+    const id = typeof row.id === 'string' ? row.id : ''
+    if (!id) return []
+    const policyRaw = typeof row.fallback_policy === 'string' ? row.fallback_policy : ''
+    const policy: LlmModelGroup['fallback_policy'] =
+      policyRaw === 'allow_cross_group' || policyRaw === 'fallback_group' ? policyRaw : 'same_group_only'
+    return [
+      {
+        id,
+        name: typeof row.name === 'string' ? row.name : id,
+        description: typeof row.description === 'string' ? row.description : '',
+        members: Array.isArray(row.members)
+          ? row.members.filter((m): m is string => typeof m === 'string')
+          : [],
+        capability_tags: Array.isArray(row.capability_tags)
+          ? row.capability_tags.filter((t): t is string => typeof t === 'string')
+          : [],
+        fallback_policy: policy,
+        fallback_group: typeof row.fallback_group === 'string' ? row.fallback_group : '',
+        enabled: row.enabled !== false,
+      },
+    ]
+  })
+}
+
+export async function upsertLlmModelGroup(input: LlmModelGroupInput): Promise<void> {
+  const response = await fetch(apiUrl('/api/llm/model-groups'), {
+    method: 'POST',
+    headers: { ...jsonHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify(input),
+  })
+  if (!response.ok) throw new Error(await readError(response, '保存能力分组失败'))
+}
+
+export async function deleteLlmModelGroup(id: string): Promise<void> {
+  const response = await fetch(apiUrl(`/api/llm/model-groups/${encodeURIComponent(id)}`), {
+    method: 'DELETE',
+    headers: jsonHeaders,
+  })
+  if (!response.ok && response.status !== 404) {
+    throw new Error(await readError(response, '删除能力分组失败'))
   }
 }
 
@@ -1769,6 +2151,31 @@ export type ChoiceOption = {
   recommended?: boolean
 }
 
+export const GOVERNANCE_AGENT_IDS = ['audit-officer', 'gate-officer', 'build-officer'] as const
+
+const LEGACY_GOVERNANCE_ALIASES: Record<string, (typeof GOVERNANCE_AGENT_IDS)[number]> = {
+  'audit-officer': 'audit-officer',
+  'triad:reviewer': 'audit-officer',
+  'triad-reviewer': 'audit-officer',
+  'gate-officer': 'gate-officer',
+  'triad:guardian': 'gate-officer',
+  'triad-guardian': 'gate-officer',
+  'build-officer': 'build-officer',
+  'triad:builder': 'build-officer',
+  'triad-builder': 'build-officer',
+}
+
+export function canonicalGovernanceAgentId(id?: string | null): string | null {
+  if (!id) return null
+  return LEGACY_GOVERNANCE_ALIASES[id.trim().toLowerCase()] ?? null
+}
+
+export function isGovernanceAgentId(id?: string | null): boolean {
+  return canonicalGovernanceAgentId(id) !== null
+}
+
+export type GatekeeperState = 'direct_to_user' | 'hub_reviewing' | 'hub_resolved' | 'escalated_to_user'
+
 export type ChoiceCard = {
   id: string
   agent_id: string
@@ -1781,6 +2188,10 @@ export type ChoiceCard = {
   allow_custom: boolean
   delivery: 'auto' | 'chat' | 'overlay'
   status: 'pending' | 'answered' | 'cancelled'
+  gatekeeper_state?: GatekeeperState
+  hub_summary?: string | null
+  hub_recommendation?: string | null
+  resolved_by?: string | null
   selected_ids?: string[]
   selected_labels?: string[]
   custom_text?: string
@@ -1894,6 +2305,180 @@ export type SecurityApprovalRequest = {
   details?: Record<string, unknown> | null
   allowed_decisions?: SecurityApprovalDecision[]
   downgrade_label?: string
+  gatekeeper_state?: GatekeeperState
+  hub_summary?: string | null
+  hub_recommendation?: string | null
+  resolved_by?: string | null
+}
+
+export type HubGatekeeperPolicy = {
+  enabled: boolean
+  intercept_choices: boolean
+  choice_timeout_secs: number
+  intercept_approvals: boolean
+  max_auto_approve_risk: 'low' | 'medium' | 'high'
+  intercept_incidents: boolean
+  notify_on_auto_decision: boolean
+  approval_timeout_secs?: number
+  incident_timeout_secs?: number
+}
+
+export type HubGatekeeperResponse = {
+  policy: HubGatekeeperPolicy
+  pending_choices_count: number
+  pending_approvals_count: number
+  recent_auto_count: number
+}
+
+export type HubDecisionRecord = {
+  id: string
+  kind: 'choice' | 'approval' | 'incident' | 'evolution' | string
+  target_id: string
+  source_agent_id: string
+  summary: string
+  status: 'auto_resolved' | 'escalated' | 'timed_out' | string
+  decision_json: Record<string, unknown> | unknown
+  rationale: string
+  user_overridable: boolean
+  created_at: string
+  resolved_at?: string | null
+}
+
+export async function getHubGatekeeper(): Promise<HubGatekeeperResponse> {
+  const response = await fetch(apiUrl('/api/hub/gatekeeper'), { headers: jsonHeaders, cache: 'no-store' })
+  if (!response.ok) throw new Error(await readError(response, '读取中枢守护策略失败'))
+  return (await response.json()) as HubGatekeeperResponse
+}
+
+export async function updateHubGatekeeper(
+  patch: Partial<HubGatekeeperPolicy>,
+): Promise<{ policy: HubGatekeeperPolicy }> {
+  const response = await fetch(apiUrl('/api/hub/gatekeeper'), {
+    method: 'PUT',
+    headers: { ...jsonHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify(patch),
+  })
+  if (!response.ok) throw new Error(await readError(response, '保存中枢守护策略失败'))
+  return (await response.json()) as { policy: HubGatekeeperPolicy }
+}
+
+export async function listHubDecisions(params?: {
+  limit?: number
+  kind?: string
+}): Promise<{ items: HubDecisionRecord[]; total: number }> {
+  const qs = new URLSearchParams()
+  if (typeof params?.limit === 'number') qs.set('limit', String(params.limit))
+  if (params?.kind) qs.set('kind', params.kind)
+  const suffix = qs.toString() ? `?${qs.toString()}` : ''
+  const response = await fetch(apiUrl(`/api/hub/decisions${suffix}`), {
+    headers: jsonHeaders,
+    cache: 'no-store',
+  })
+  if (!response.ok) return { items: [], total: 0 }
+  return (await response.json()) as { items: HubDecisionRecord[]; total: number }
+}
+
+export type HubAutonomyPolicy = {
+  enabled: boolean
+  sensor_interval_secs: number
+  self_heal_cooldown_secs: number
+  tactical_interval_secs: number
+  reflect_interval_secs: number
+  explore_interval_secs: number
+  cycle_timeout_secs: number
+  max_daily_cycles: number
+  max_dirty_files_before_freeze?: number
+  allow_web_exploration: boolean
+  allow_self_evolution: boolean
+  allow_auto_circuit_reset: boolean
+  notify_digest: boolean
+}
+
+export type HubAutonomyStatusResponse = {
+  policy: HubAutonomyPolicy
+  state: {
+    budget_day: string
+    cycles_today: number
+    consecutive_error_cycles?: number
+    backoff_until?: string | null
+    last_self_heal_at?: string | null
+    last_tactical_at?: string | null
+    last_reflect_at?: string | null
+    last_explore_at?: string | null
+    last_cycle_mode?: string | null
+    last_cycle_status?: string | null
+    last_cycle_summary?: string | null
+    last_cycle_at?: string | null
+  }
+  active_run: {
+    mode: string
+    session_id: string
+    trigger_reason: string
+    started_at: string
+  } | null
+  sensor: {
+    llm_all_degraded: boolean
+    llm_healthy_models: string[]
+    open_triad_circuits: Array<{
+      agent_id: string
+      agent_name: string
+      reason: string
+      consecutive_failures: number
+    }>
+    active_pipeline_count: number
+    queued_issues_count: number
+    backlog_tasks_count: number
+    recent_incident_timeouts: number
+    recent_friction_count: number
+    health_alerts: string[]
+    dirty_repo_debts?: Array<{ repo: string; dirty_files: number }>
+    open_urgent_bugs_count?: number
+    feature_freeze_active?: boolean
+    feature_freeze_reasons?: string[]
+    actionable_self_heal_alerts?: string[]
+  }
+  mind_files: Array<{
+    name: string
+    size_bytes: number
+    updated_at: string
+    canonical: boolean
+  }>
+}
+
+export async function getHubAutonomy(): Promise<HubAutonomyStatusResponse> {
+  const response = await fetch(apiUrl('/api/hub/autonomy'), {
+    headers: jsonHeaders,
+    cache: 'no-store',
+  })
+  if (!response.ok) throw new Error(await readError(response, '读取中枢自主大脑状态失败'))
+  return (await response.json()) as HubAutonomyStatusResponse
+}
+
+export async function updateHubAutonomy(
+  patch: Partial<HubAutonomyPolicy>,
+): Promise<{ policy: HubAutonomyPolicy }> {
+  const response = await fetch(apiUrl('/api/hub/autonomy'), {
+    method: 'PUT',
+    headers: { ...jsonHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify(patch),
+  })
+  if (!response.ok) throw new Error(await readError(response, '保存中枢自主大脑策略失败'))
+  return (await response.json()) as { policy: HubAutonomyPolicy }
+}
+
+export async function pulseHubAutonomy(body?: {
+  mode?: 'self_heal' | 'tactical_plan' | 'self_reflect' | 'strategic_explore'
+  force?: boolean
+  wait?: boolean
+  reason?: string
+}): Promise<Record<string, unknown>> {
+  const response = await fetch(apiUrl('/api/hub/autonomy/pulse'), {
+    method: 'POST',
+    headers: { ...jsonHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify(body ?? {}),
+  })
+  if (!response.ok) throw new Error(await readError(response, '触发中枢自主脉冲失败'))
+  return (await response.json()) as Record<string, unknown>
 }
 
 export type ReviewTicket = {
@@ -2204,9 +2789,11 @@ export type GroupSignalEvent = {
   event: string
   groupId: string
   seq?: number
+  nodeId?: string
   agentId?: string
   agentName?: string
   typing?: boolean
+  expiresAt?: string
   error?: string
   groupName?: string
   senderName?: string
@@ -2214,6 +2801,11 @@ export type GroupSignalEvent = {
   mentionedMe?: boolean
   muted?: boolean
   selfSent?: boolean
+  searchCount?: number
+  toolCount?: number
+  activeTool?: string
+  toolPreview?: string
+  startedAt?: string
   routing?: DecisionRouting
 }
 
@@ -2279,6 +2871,8 @@ type WatchOptions = {
   onBrowserOpen?: (ev: BrowserOpenEvent) => void
   /** Fired when a host-level E2EE group chat event (message/read/join_request/updated) arrives. */
   onGroup?: (ev: GroupSignalEvent) => void
+  /** Fired when Intelligence Hub gatekeeper policy or decision state updates. */
+  onHubGatekeeper?: () => void
 }
 
 function isResyncMessage(row: Record<string, unknown>): boolean {
@@ -2374,6 +2968,7 @@ export function watchEvents(
       let credentialRequestChanged = false
       let decisionPush: DecisionPushDetail | null = null
       let boardChanged = false
+      let hubGatekeeperChanged = false
       let browserOpen: BrowserOpenEvent | null = null
       let groupSignal: GroupSignalEvent | null = null
       try {
@@ -2469,14 +3064,18 @@ export function watchEvents(
             }
           } else if (row.type === 'board') {
             boardChanged = true
+          } else if (row.type === 'hub_gatekeeper') {
+            hubGatekeeperChanged = true
           } else if (row.type === 'group') {
             groupSignal = {
               event: typeof row.event === 'string' ? row.event : 'updated',
               groupId: typeof row.group_id === 'string' ? row.group_id : '',
               seq: typeof row.seq === 'number' ? row.seq : undefined,
+              nodeId: typeof row.node_id === 'string' ? row.node_id : undefined,
               agentId: typeof row.agent_id === 'string' ? row.agent_id : undefined,
               agentName: typeof row.agent_name === 'string' ? row.agent_name : undefined,
               typing: typeof row.typing === 'boolean' ? row.typing : undefined,
+              expiresAt: typeof row.expires_at === 'string' ? row.expires_at : undefined,
               error: typeof row.error === 'string' ? row.error : undefined,
               groupName: typeof row.group_name === 'string' ? row.group_name : undefined,
               senderName: typeof row.sender_name === 'string' ? row.sender_name : undefined,
@@ -2484,6 +3083,11 @@ export function watchEvents(
               mentionedMe: typeof row.mentioned_me === 'boolean' ? row.mentioned_me : undefined,
               muted: typeof row.muted === 'boolean' ? row.muted : undefined,
               selfSent: typeof row.self_sent === 'boolean' ? row.self_sent : undefined,
+              searchCount: typeof row.search_count === 'number' ? row.search_count : undefined,
+              toolCount: typeof row.tool_count === 'number' ? row.tool_count : undefined,
+              activeTool: typeof row.active_tool === 'string' ? row.active_tool : undefined,
+              toolPreview: typeof row.tool_preview === 'string' ? row.tool_preview : undefined,
+              startedAt: typeof row.started_at === 'string' ? row.started_at : undefined,
               routing: parseDecisionRouting(row.routing),
             }
           } else if (row.type === 'browser' && typeof row.url === 'string' && row.url.trim()) {
@@ -2521,6 +3125,13 @@ export function watchEvents(
       }
       if (boardChanged) {
         options.onBoard?.()
+        return
+      }
+      if (hubGatekeeperChanged) {
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('astmora:hub-gatekeeper'))
+        }
+        options.onHubGatekeeper?.()
         return
       }
       if (approvalChanged) {
@@ -2607,6 +3218,8 @@ export function watchEvents(
 
 export type WorkIssue = {
   id: number
+  taskId?: string
+  projectId?: string
   kind: string
   status: string
   title: string
@@ -2619,11 +3232,13 @@ export type WorkIssue = {
   duplicateOf: number | null
   blockedBy: number | null
   createdAt: string
+  updatedAt: string
 }
 
 export type WorkIssueEvent = {
   id: number
   issueId: number
+  taskId?: string
   actor: string
   verb: string
   fromStatus: string
@@ -2640,15 +3255,29 @@ function asId(value: unknown): number | null {
 function asWorkIssue(value: unknown): WorkIssue | null {
   if (!value || typeof value !== 'object') return null
   const row = value as Row
-  const id = asId(row.id)
+  const id = asId(row.seq) ?? asId(row.id)
+  const taskId = typeof row.id === 'string' && row.id ? row.id : undefined
   if (!id) return null
+  const project =
+    (typeof row.project_slug === 'string' && row.project_slug) ||
+    (typeof row.project_name === 'string' && row.project_name) ||
+    (typeof row.project === 'string' ? row.project : '')
   return {
     id,
+    taskId,
+    projectId: typeof row.project_id === 'string' && row.project_id ? row.project_id : undefined,
     kind: typeof row.kind === 'string' ? row.kind : '',
-    status: typeof row.status === 'string' ? row.status : '',
+    status:
+      (typeof row.workflow_status === 'string' && row.workflow_status) ||
+      (typeof row.status === 'string' ? row.status : ''),
     title: typeof row.title === 'string' ? row.title : '',
-    detail: typeof row.detail === 'string' ? row.detail : '',
-    project: typeof row.project === 'string' ? row.project : '',
+    detail:
+      typeof row.description === 'string'
+        ? row.description
+        : typeof row.detail === 'string'
+          ? row.detail
+          : '',
+    project,
     source: typeof row.source === 'string' ? row.source : '',
     windowId: typeof row.window_id === 'string' ? row.window_id : '',
     handler: typeof row.handler === 'string' ? row.handler : '',
@@ -2656,6 +3285,12 @@ function asWorkIssue(value: unknown): WorkIssue | null {
     duplicateOf: asId(row.duplicate_of),
     blockedBy: asId(row.blocked_by),
     createdAt: typeof row.created_at === 'string' ? row.created_at : '',
+    updatedAt:
+      typeof row.updated_at === 'string' && row.updated_at
+        ? row.updated_at
+        : typeof row.created_at === 'string'
+          ? row.created_at
+          : '',
   }
 }
 
@@ -2663,17 +3298,18 @@ function asWorkIssueEvent(value: unknown): WorkIssueEvent | null {
   if (!value || typeof value !== 'object') return null
   const row = value as Row
   const id = asId(row.id)
-  const issueId = asId(row.issue_id)
+  const issueId = asId(row.task_seq) ?? asId(row.issue_id)
   if (!id || !issueId) return null
   return {
     id,
     issueId,
+    taskId: typeof row.task_id === 'string' && row.task_id ? row.task_id : undefined,
     actor: typeof row.actor === 'string' ? row.actor : '',
     verb: typeof row.verb === 'string' ? row.verb : '',
     fromStatus: typeof row.from_status === 'string' ? row.from_status : '',
     toStatus: typeof row.to_status === 'string' ? row.to_status : '',
     note: typeof row.note === 'string' ? row.note : '',
-    relatedId: asId(row.related_id),
+    relatedId: asId(row.related_seq) ?? asId(row.related_id),
     createdAt: typeof row.created_at === 'string' ? row.created_at : '',
   }
 }
@@ -2682,9 +3318,9 @@ async function readIssueError(response: Response, fallback: string) {
   const text = (await response.text()).trim()
   if (!text) return fallback
   try {
-    const body = JSON.parse(text) as { error?: unknown }
-    if (body.error === 'work_issues_unavailable') return '问题库没有数据库连接，这一页暂时列不出来。'
+    const body = JSON.parse(text) as { error?: unknown; message?: unknown }
     if (typeof body.error === 'string' && body.error.trim()) return body.error
+    if (typeof body.message === 'string' && body.message.trim()) return body.message
   } catch {
     return text
   }
@@ -2694,18 +3330,20 @@ async function readIssueError(response: Response, fallback: string) {
 export async function listWorkIssues(query: {
   status?: string
   kind?: string
+  project?: string
   limit?: number
 } = {}): Promise<WorkIssue[]> {
   const params = new URLSearchParams()
   if (query.kind) params.set('kind', query.kind)
   if (query.status) params.set('status', query.status)
-  params.set('limit', String(query.limit ?? 100))
-  const response = await fetch(apiUrl(`/api/work-issues?${params}`), { headers: jsonHeaders })
+  if (query.project) params.set('project', query.project)
+  params.set('limit', String(query.limit ?? 200))
+  const response = await fetch(apiUrl(`/api/projects/tasks?${params}`), { headers: jsonHeaders })
   if (response.status === 404) return []
-  if (!response.ok) throw new Error(await readIssueError(response, '问题和优化没有读到'))
+  if (!response.ok) throw new Error(await readIssueError(response, '问题和任务没有读到'))
   const body: unknown = await response.json()
   if (!body || typeof body !== 'object') return []
-  const items = (body as Row).items
+  const items = (body as Row).tasks ?? (body as Row).items
   if (!Array.isArray(items)) return []
   return items.map(asWorkIssue).filter((item): item is WorkIssue => item !== null)
 }
@@ -2715,25 +3353,37 @@ export async function fileWorkIssue(input: {
   title: string
   detail: string
   project: string
+  windowId?: string
 }): Promise<WorkIssue> {
-  const response = await fetch(apiUrl('/api/work-issues'), {
+  const payload = {
+    kind: input.kind,
+    title: input.title,
+    description: input.detail,
+    project: input.project,
+    ...(input.windowId ? { window_id: input.windowId } : {}),
+  }
+  const response = await fetch(apiUrl('/api/projects/tasks'), {
     method: 'POST',
     headers: { ...jsonHeaders, 'content-type': 'application/json' },
-    body: JSON.stringify(input),
+    body: JSON.stringify(payload),
   })
   if (!response.ok) throw new Error(await readIssueError(response, '没有记下'))
-  const item = asWorkIssue(await response.json())
+  const body: unknown = await response.json()
+  const rawTask = body && typeof body === 'object' && 'task' in body ? (body as Row).task : body
+  const item = asWorkIssue(rawTask)
   if (!item) throw new Error('没有记下')
   return item
 }
 
-export async function readWorkIssue(id: number): Promise<{ item: WorkIssue; events: WorkIssueEvent[] }> {
-  const response = await fetch(apiUrl(`/api/work-issues/${id}`), { headers: jsonHeaders })
+export async function readWorkIssue(id: number | string): Promise<{ item: WorkIssue; events: WorkIssueEvent[] }> {
+  const response = await fetch(apiUrl(`/api/projects/tasks/${encodeURIComponent(String(id))}`), {
+    headers: jsonHeaders,
+  })
   if (!response.ok) throw new Error(await readIssueError(response, '这条没有读到'))
   const body: unknown = await response.json()
   if (!body || typeof body !== 'object') throw new Error('这条没有读到')
   const row = body as Row
-  const item = asWorkIssue(row.item)
+  const item = asWorkIssue(row.task ?? row.item)
   if (!item) throw new Error('这条没有读到')
   const events = Array.isArray(row.events)
     ? row.events.map(asWorkIssueEvent).filter((event): event is WorkIssueEvent => event !== null)
@@ -2741,75 +3391,412 @@ export async function readWorkIssue(id: number): Promise<{ item: WorkIssue; even
   return { item, events }
 }
 
+export type WorkIssueAction = 'duplicate' | 'block' | 'unblock' | 'close' | 'reopen' | 'comment'
+
 export async function relateWorkIssue(
-  id: number,
-  action: 'duplicate' | 'block' | 'unblock',
+  id: number | string,
+  action: WorkIssueAction,
   relatedId?: number,
+  note?: string,
 ): Promise<WorkIssue> {
-  const response = await fetch(apiUrl(`/api/work-issues/${id}`), {
-    method: 'POST',
-    headers: { ...jsonHeaders, 'content-type': 'application/json' },
-    body: JSON.stringify({ action, related_id: relatedId ?? null }),
-  })
+  const response = await fetch(
+    apiUrl(`/api/projects/tasks/${encodeURIComponent(String(id))}/relate`),
+    {
+      method: 'POST',
+      headers: { ...jsonHeaders, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        action,
+        related_seq: relatedId ?? null,
+        note: note && note.trim() ? note.trim() : null,
+      }),
+    },
+  )
   if (!response.ok) throw new Error(await readIssueError(response, '关系没有记下'))
-  const item = asWorkIssue(await response.json())
+  const body: unknown = await response.json()
+  const rawTask = body && typeof body === 'object' && 'task' in body ? (body as Row).task : body
+  const item = asWorkIssue(rawTask)
   if (!item) throw new Error('关系没有记下')
   return item
 }
 
 export async function reviseWorkIssue(
-  id: number,
-  input: { title: string; detail: string; kind: string; project: string; handler: string },
+  id: number | string,
+  input: {
+    title: string
+    detail: string
+    kind: string
+    project: string
+    handler: string
+    status?: string
+    note?: string
+    actor?: string
+  },
 ): Promise<WorkIssue> {
-  const response = await fetch(apiUrl(`/api/work-issues/${id}`), {
-    method: 'PATCH',
+  const payload = {
+    title: input.title,
+    description: input.detail,
+    kind: input.kind,
+    handler: input.handler,
+    ...(input.status ? { workflow_status: input.status } : {}),
+    ...(input.note !== undefined ? { note: input.note } : {}),
+    ...(input.actor ? { actor: input.actor } : {}),
+  }
+  const response = await fetch(apiUrl(`/api/projects/tasks/${encodeURIComponent(String(id))}`), {
+    method: 'PUT',
     headers: { ...jsonHeaders, 'content-type': 'application/json' },
-    body: JSON.stringify(input),
+    body: JSON.stringify(payload),
   })
   if (!response.ok) throw new Error(await readIssueError(response, '没有保存'))
-  const item = asWorkIssue(await response.json())
+  const body: unknown = await response.json()
+  const rawTask = body && typeof body === 'object' && 'task' in body ? (body as Row).task : body
+  const item = asWorkIssue(rawTask)
   if (!item) throw new Error('没有保存')
   return item
 }
 
-export type CapabilityPackSummary = {
-  id: string
-  name: string
+export type RuntimeStatusSnapshot = {
+  draining: boolean
+  active_turns: number
+  active_forks: number
+  active_background_jobs: number
+  inflight_compacts: number
+  idle_for_upgrade: boolean
+  panic_count: number
+  pid: number
   version: string
-  category: string
-  tags: string[]
-  description: string
-  mainSkills: string[]
-  forkSkills: string[]
-  skillCount: number
-  reserved: boolean
+  git_sha: string
+  started_at: string
+  slot?: string
+  shadow_mode?: boolean
 }
 
-export type CapabilityPackSkill = {
-  id: string
-  name: string
-  description: string
-  body: string
-  tools: string[]
+export type AutonomyLaneIssue = {
+  id: number
+  status: string
+  lane: string
+  handler: string
+  handler_category?: string
+  active_session: boolean
+  session_id?: string | null
+  last_error?: string | null
+  consecutive_failures?: number
+  title: string
 }
 
-export type CapabilityPackDetail = {
+export type AutonomySnapshot = {
+  max_parallel_engineering: number
+  max_parallel_product: number
+  target_pipeline_depth: number
+  plan_deduction_cooldown_secs: number
+  watchdog_interval_secs?: number
+  draining: boolean
+  active_lanes: AutonomyLaneIssue[]
+  queued_issues: AutonomyLaneIssue[]
+  active_pipeline_count: number
+  needs_plan_deduction: boolean
+}
+
+export type IssueRuntimeSummary = {
+  lane: string
+  project_slug?: string | null
+  handler_category: string
+  agent_name: string
+  model: string
+  active: boolean
+  session_id: string | null
+  session_agent_id: string | null
+  last_activity_at: string
+  last_tool: string | null
+  last_tool_status: string | null
+  event_count: number
+  reject_count: number
+  consecutive_failures: number
+  last_error: string | null
+}
+
+export type RuntimeProjectSummary = {
+  slug: string
+  project_id: string | null
+  name: string
+  workspace_dir: string
+  owner_agent_id: string | null
+  reviewer_agent_id: string | null
+  starred: boolean
+  open_issue_count: number
+  backlog_issue_count: number
+  done_issue_count: number
+  total_issue_count: number
+  active_issue_count: number
+  active_live_run_count: number
+  active_run_count: number
+  open_task_count: number
+  total_task_count: number
+}
+
+export type RuntimeLiveRun = {
+  id: string
+  kind: 'session' | 'plan' | 'group' | 'triad' | string
+  project_slug: string
+  project_name: string
+  agent_id: string
+  agent_name: string
+  agent_category: string
+  model: string
+  session_id: string | null
+  title: string
+  goal?: string | null
+  last_tool: string | null
+  last_tool_status: string | null
+  last_trace_at: string | null
+  updated_at: string
+  triad_phase?: string | null
+}
+
+export type RuntimeAgentOverview = {
   id: string
   name: string
-  version: string
+  nickname?: string | null
   category: string
-  tags: string[]
-  description: string
-  rootDir: string
-  source: 'core' | 'app'
-  mainSkills: string[]
-  forkSkills: string[]
-  requiredTools: string[]
-  scripts: string[]
-  promptMd: string
-  qualityBarMd: string
-  skills: CapabilityPackSkill[]
-  reserved: boolean
+  model: string
+  owned_projects?: string[]
+  running: boolean
+  active_sessions: {
+    id: string
+    goal?: string | null
+    updated_at: string
+    last_tool?: string | null
+    last_tool_status?: string | null
+    last_trace_at?: string | null
+  }[]
+  triad_active: boolean
+  triad_phase?: string | null
+  triad_role?: string | null
+}
+
+export type RuntimeModelHealth = {
+  model_id: string
+  total_1h: number
+  ok_1h: number
+  error_1h: number
+  total_24h: number
+  ok_24h: number
+  error_24h: number
+  avg_latency_ms_1h: number | null
+  degraded: boolean
+  last_error: string | null
+  last_error_at: string | null
+  last_ok_at: string | null
+}
+
+export type RuntimeTriadRunItem = {
+  id: string
+  agent_id: string
+  source_session_id: string
+  phase: string
+  status: string
+  proposal_kind: string
+  proposal_title: string
+  outcome_reason: string
+  promoted_target_kind: string | null
+  promoted_target_id: string | null
+  created_at: string
+  updated_at: string
+}
+
+export type RuntimeActivityFeedItem = {
+  id: string
+  kind: 'issue_event' | 'triad_run' | string
+  issue_id?: number
+  project_slug?: string | null
+  actor: string
+  verb: string
+  from_status?: string
+  to_status?: string
+  title?: string
+  note?: string
+  proposal_kind?: string
+  related_id?: number | null
+  ts: string
+  tone: 'ok' | 'warn' | 'info' | string
+}
+
+export type RuntimeOverview = {
+  ok: boolean
+  generated_at: string
+  default_model: string
+  runtime: RuntimeStatusSnapshot
+  autonomy: AutonomySnapshot
+  projects?: RuntimeProjectSummary[]
+  live_runs?: RuntimeLiveRun[]
+  agents: RuntimeAgentOverview[]
+  issue_runtime: Record<string, IssueRuntimeSummary>
+  llm_health: {
+    models: RuntimeModelHealth[]
+  }
+  triad: {
+    last_24h: {
+      promoted: number
+      dropped: number
+      noop: number
+      running: number
+      aborted: number
+    }
+    recent_runs: RuntimeTriadRunItem[]
+  }
+  background: {
+    compacts: {
+      total_24h: number
+      failed_24h: number
+      recent: {
+        id: string
+        status: string
+        agent_id: string
+        session_id: string
+        error: string | null
+        created_at: string
+        updated_at: string
+      }[]
+    }
+    schedules: {
+      id: string
+      agent_id: string
+      kind: string
+      status: string
+      cron: string | null
+      next_fire_at: string | null
+      last_fired_at: string | null
+      fire_count: number
+      last_error: string | null
+      content: string
+    }[]
+    notices: {
+      unread_count: number
+      items: {
+        id: string
+        level: string
+        category: string
+        title: string
+        detail: string
+        agent_id?: string
+        agent_name?: string
+        session_id?: string
+        count?: number
+        updated_at: string
+      }[]
+    }
+    browser_profiles?: {
+      profiles?: {
+        agent_id: string
+        chrome_running?: boolean
+        cdp_connected?: boolean
+        tab_count?: number
+        in_memory?: boolean
+      }[]
+    }
+  }
+  activity_feed: RuntimeActivityFeedItem[]
+}
+
+export type IssueRuntimeDetail = {
+  ok: boolean
+  issue_id: number
+  lane: string
+  handler_category: string
+  reject_count: number
+  sessions: {
+    agent_id: string
+    agent_name: string
+    category: string
+    model: string
+    session_id: string
+    goal: string | null
+    active: boolean
+    updated_at: string
+  }[]
+  traces: {
+    span_id: string
+    agent_id: string
+    session_id: string
+    round: number
+    kind: string
+    name: string
+    status: string
+    duration_ms: number | null
+    error_code: string | null
+    created_at: string
+  }[]
+}
+
+export async function fetchRuntimeOverview(): Promise<RuntimeOverview | null> {
+  const response = await fetch(apiUrl('/api/runtime/overview'), { headers: jsonHeaders })
+  if (response.status === 404) return null
+  if (!response.ok) throw new Error(await readIssueError(response, '运行态势没有读到'))
+  return (await response.json()) as RuntimeOverview
+}
+
+export type SessionTracesDetail = {
+  ok: boolean
+  agent_id: string
+  agent_name: string
+  model: string
+  session_id: string
+  goal: string | null
+  active: boolean
+  traces: IssueRuntimeDetail['traces']
+}
+
+export async function fetchIssueRuntime(id: number | string): Promise<IssueRuntimeDetail | null> {
+  const response = await fetch(apiUrl(`/api/runtime/tasks/${encodeURIComponent(String(id))}`), {
+    headers: jsonHeaders,
+  })
+  if (response.status === 404) return null
+  if (!response.ok) throw new Error(await readIssueError(response, '执行轨迹没有读到'))
+  return (await response.json()) as IssueRuntimeDetail
+}
+
+export async function fetchSessionTraces(
+  agentId: string,
+  sessionId: string,
+  limit = 40,
+): Promise<SessionTracesDetail | null> {
+  const params = new URLSearchParams({
+    agent_id: agentId,
+    session_id: sessionId,
+    limit: String(limit),
+  })
+  const response = await fetch(apiUrl(`/api/runtime/session-traces?${params.toString()}`), {
+    headers: jsonHeaders,
+  })
+  if (response.status === 404) return null
+  if (!response.ok) throw new Error(await readIssueError(response, '会话轨迹没有读到'))
+  return (await response.json()) as SessionTracesDetail
+}
+
+export async function pulseAutonomy(forcePlan = false): Promise<{
+  ok: boolean
+  outcome?: {
+    dispatched_issue_ids: number[]
+    resumed_issue_ids: number[]
+    plan_deduction_triggered: string[]
+  }
+}> {
+  const response = await fetch(apiUrl('/api/runtime/autonomy/pulse'), {
+    method: 'POST',
+    headers: { ...jsonHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify({ force_plan: forcePlan }),
+  })
+  if (!response.ok) throw new Error(await readIssueError(response, '调度唤醒失败'))
+  return await response.json()
+}
+
+export async function setRuntimeDrain(draining: boolean): Promise<{ ok: boolean; status?: RuntimeStatusSnapshot }> {
+  const response = await fetch(apiUrl('/api/runtime/drain'), {
+    method: 'POST',
+    headers: { ...jsonHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify({ draining }),
+  })
+  if (!response.ok) throw new Error(await readIssueError(response, '切换排空状态失败'))
+  return await response.json()
 }
 
 export type CapabilityBlueprint = {
@@ -2820,7 +3807,7 @@ export type CapabilityBlueprint = {
   persona: string
   workflow: string
   trigger: string
-  capabilityPacks: string[]
+  plugins: string[]
 }
 
 export type McpServerSummary = {
@@ -2833,60 +3820,30 @@ export type McpServerSummary = {
   capabilities: string[]
 }
 
-export type AgentSkills = {
+export type AgentCapabilitySummary = {
   id: string
   name: string
+  nickname?: string
   category: string
-  grantedSkills: string[]
-  mainSkills: string[]
+  plugins: string[]
 }
 
 export type CapabilityCatalog = {
-  packs: CapabilityPackSummary[]
   blueprints: CapabilityBlueprint[]
   mcpServers: McpServerSummary[]
-  agents: AgentSkills[]
+  agents: AgentCapabilitySummary[]
 }
-
-const RESERVED_PACK_IDS = new Set(['session-compact'])
 
 function asStringList(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : []
 }
 
 export async function listCapabilityCatalog(): Promise<CapabilityCatalog> {
-  const [packsRes, blueprintsRes, mcpRes, agentsList] = await Promise.all([
-    fetch(apiUrl('/api/capabilities/packs'), { headers: jsonHeaders, cache: 'no-store' }),
+  const [blueprintsRes, mcpRes, agentsList] = await Promise.all([
     fetch(apiUrl('/api/capabilities/blueprints'), { headers: jsonHeaders, cache: 'no-store' }),
     fetch(apiUrl('/api/capabilities/mcp'), { headers: jsonHeaders, cache: 'no-store' }),
     listAgents(),
   ])
-  if (!packsRes.ok) throw new Error(await readIssueError(packsRes, '能力包列表没有读到'))
-  const packsBody = (await packsRes.json()) as Row
-  const rawPacks = Array.isArray(packsBody.packs) ? (packsBody.packs as Row[]) : []
-  const packs: CapabilityPackSummary[] = rawPacks
-    .map((p) => {
-      const id = typeof p.id === 'string' ? p.id : ''
-      const mainSkills = asStringList(p.main_skills)
-      const forkSkills = asStringList(p.fork_skills)
-      const skillCount =
-        typeof p.skill_count === 'number' && Number.isFinite(p.skill_count)
-          ? p.skill_count
-          : mainSkills.length + forkSkills.length
-      return {
-        id,
-        name: typeof p.name === 'string' && p.name.trim() ? p.name.trim() : id,
-        version: typeof p.version === 'string' && p.version.trim() ? p.version.trim() : '0.1.0',
-        category: typeof p.category === 'string' && p.category.trim() ? p.category.trim() : RESERVED_PACK_IDS.has(id) ? 'meta' : 'engineering',
-        tags: asStringList(p.tags),
-        description: typeof p.description === 'string' ? p.description : '',
-        mainSkills,
-        forkSkills,
-        skillCount,
-        reserved: RESERVED_PACK_IDS.has(id),
-      }
-    })
-    .filter((item) => Boolean(item.id))
 
   const bpBody = blueprintsRes.ok ? ((await blueprintsRes.json()) as Row) : {}
   const rawBlueprints = Array.isArray(bpBody.blueprints) ? (bpBody.blueprints as Row[]) : []
@@ -2901,7 +3858,7 @@ export async function listCapabilityCatalog(): Promise<CapabilityCatalog> {
         persona: typeof bp.persona === 'string' ? bp.persona : '',
         workflow: typeof bp.workflow === 'string' ? bp.workflow : '',
         trigger: typeof bp.trigger === 'string' ? bp.trigger : 'event_only',
-        capabilityPacks: asStringList(bp.capability_packs),
+        plugins: asStringList(bp.plugins),
       }
     })
     .filter((item) => Boolean(item.id))
@@ -2925,66 +3882,15 @@ export async function listCapabilityCatalog(): Promise<CapabilityCatalog> {
     })
     .filter((item) => Boolean(item.id))
 
-  const agents: AgentSkills[] = agentsList.map((a) => ({
+  const agents: AgentCapabilitySummary[] = agentsList.map((a) => ({
     id: a.id,
     name: a.name || a.id,
+    nickname: a.nickname || '',
     category: a.category,
-    grantedSkills: a.empowerment?.skillPacks ?? [],
-    mainSkills: [],
+    plugins: a.plugins ?? [],
   }))
 
-  return { packs, blueprints, mcpServers, agents }
-}
-
-export async function readCapabilityPack(id: string): Promise<CapabilityPackDetail> {
-  const response = await fetch(apiUrl(`/api/capabilities/packs/${encodeURIComponent(id)}`), {
-    headers: jsonHeaders,
-    cache: 'no-store',
-  })
-  if (!response.ok) throw new Error(await readIssueError(response, '这份能力包没有读到'))
-  const body = (await response.json()) as Row
-  const pack = (body.pack ?? body) as Row
-  const manifest = (pack.manifest ?? {}) as Row
-  const rootDir = typeof pack.root_dir === 'string' ? pack.root_dir : ''
-  const source: 'core' | 'app' = rootDir.includes('/astmora-core/') ? 'core' : 'app'
-  const rawSkills = Array.isArray(pack.skills) ? (pack.skills as Row[]) : []
-  const skills: CapabilityPackSkill[] = rawSkills
-    .map((s) => {
-      const sid = typeof s.id === 'string' ? s.id : ''
-      return {
-        id: sid,
-        name: typeof s.name === 'string' && s.name.trim() ? s.name.trim() : sid,
-        description: typeof s.description === 'string' ? s.description : '',
-        body: typeof s.body === 'string' ? s.body : '',
-        tools: asStringList(s.tools),
-      }
-    })
-    .filter((item) => Boolean(item.id))
-
-  const packId = typeof manifest.id === 'string' && manifest.id ? manifest.id : id
-  return {
-    id: packId,
-    name: typeof manifest.name === 'string' && manifest.name.trim() ? manifest.name.trim() : packId,
-    version: typeof manifest.version === 'string' && manifest.version ? manifest.version : '0.1.0',
-    category:
-      typeof manifest.category === 'string' && manifest.category.trim()
-        ? manifest.category.trim()
-        : RESERVED_PACK_IDS.has(packId)
-          ? 'meta'
-          : 'engineering',
-    tags: asStringList(manifest.tags),
-    description: typeof manifest.description === 'string' ? manifest.description : '',
-    rootDir,
-    source,
-    mainSkills: asStringList(manifest.main_skills),
-    forkSkills: asStringList(manifest.fork_skills),
-    requiredTools: asStringList(manifest.required_tools),
-    scripts: asStringList(pack.scripts),
-    promptMd: typeof pack.prompt_md === 'string' ? pack.prompt_md : '',
-    qualityBarMd: typeof pack.quality_bar_md === 'string' ? pack.quality_bar_md : '',
-    skills,
-    reserved: RESERVED_PACK_IDS.has(packId),
-  }
+  return { blueprints, mcpServers, agents }
 }
 
 export async function probeMcpServer(id: string): Promise<{ ok: boolean; toolsCount: number; error: string }> {
@@ -3006,11 +3912,6 @@ export async function probeMcpServer(id: string): Promise<{ ok: boolean; toolsCo
     toolsCount: tools,
     error: typeof body.error === 'string' ? body.error : '',
   }
-}
-
-export async function grantSkills(agent: string, skills: string[]): Promise<string[]> {
-  const updated = await saveAgentEmpowerment(agent, { skill_packs: skills })
-  return updated.empowerment?.skillPacks ?? skills
 }
 
 export const SERVICE_NOTICES_ID = '__service_notices__'
@@ -4166,6 +5067,7 @@ export function parseGroupChatId(agentParam: string): string {
   return agentParam.slice(GROUP_CHAT_PREFIX.length).trim()
 }
 
+export type GroupKind = 'mesh_e2ee' | 'local_chat' | 'state_machine'
 export type GroupVisibility = 'invite_only' | 'public'
 export type GroupMemberRole = 'owner' | 'admin' | 'member'
 export type JoinRequestStatus = 'pending' | 'approved' | 'rejected'
@@ -4177,6 +5079,9 @@ export type GroupView = {
   visibility: GroupVisibility
   require_approval: boolean
   is_default?: boolean
+  group_kind?: GroupKind
+  state_machine_kind?: string | null
+  target_agent_id?: string | null
   owner_node_id: string
   owner_account_id: string
   latest_seq: number
@@ -4184,6 +5089,15 @@ export type GroupView = {
   created_at: string
   updated_at: string
   member_count: number
+}
+
+export function effectiveGroupKind(group?: Pick<GroupView, 'group_kind' | 'id'> | null): GroupKind {
+  if (group?.group_kind === 'local_chat' || group?.group_kind === 'state_machine' || group?.group_kind === 'mesh_e2ee') {
+    return group.group_kind
+  }
+  if (group?.id?.startsWith('smgrp_')) return 'state_machine'
+  if (group?.id?.startsWith('lgrp_')) return 'local_chat'
+  return 'mesh_e2ee'
 }
 
 export function computeGroupUnreadSummary(data?: GroupListMeta): {
@@ -4273,11 +5187,80 @@ export type GroupAgentView = {
   node_id: string
   agent_id: string
   agent_name: string
+  nickname?: string | null
   role: string
   device_name: string
   online: boolean
   added_by_node_id: string
   created_at: string
+}
+
+export type GroupAgentTriggerMode = 'mention_only' | 'subscribed' | 'all' | 'muted'
+
+export type GroupSubscriptionRule =
+  | { kind: 'member'; node_id: string; label?: string }
+  | { kind: 'agent'; node_id: string; agent_id: string; label?: string }
+  | { kind: 'any_human' }
+  | { kind: 'any_agent' }
+  | { kind: 'keyword'; pattern: string }
+  | { kind: 'has_attachment' }
+
+export type GroupAgentSettings = {
+  group_id: string
+  agent_id: string
+  trigger_mode: GroupAgentTriggerMode
+  reply_on_reply_to_me: boolean
+  allow_silent_skip: boolean
+  subscriptions: GroupSubscriptionRule[]
+  cooldown_secs: number
+  daily_wake_limit: number
+  wakes_today: number
+  wakes_date: string
+  max_chain_depth: number
+  updated_at: string
+}
+
+export type GroupAgentCursor = {
+  group_id: string
+  agent_id: string
+  delivered_seq: number
+  last_replied_seq: number
+  seen_file_ids: string[]
+  last_triggered_at: string
+}
+
+export type GroupAgentSettingsWithCursor = {
+  settings: GroupAgentSettings
+  cursor: GroupAgentCursor
+}
+
+export type GroupSearchContextLine = {
+  seq: number
+  sender: string
+  sender_type: string
+  body: string
+  created_at: string
+}
+
+export type GroupSearchHit = {
+  group_id: string
+  group_name: string
+  seq: number
+  sender: string
+  sender_type: string
+  agent_id?: string | null
+  body: string
+  created_at: string
+  file_ids: string[]
+  reply_to_seq?: number | null
+  context_before: GroupSearchContextLine[]
+  context_after: GroupSearchContextLine[]
+}
+
+export type GroupSearchResponse = {
+  total_hits: number
+  searched_groups: { group_id: string; group_name: string }[]
+  hits: GroupSearchHit[]
 }
 
 export type GroupJoinRequestView = {
@@ -4323,12 +5306,18 @@ export type GroupFailedTurn = {
 
 export type GroupPendingTurn = {
   group_id: string
+  node_id?: string | null
   agent_id: string
   agent_name: string
   trigger_seq: number
   attempts: number
   created_at: string
   last_error?: string | null
+  search_count?: number
+  tool_count?: number
+  active_tool?: string | null
+  tool_preview?: string | null
+  started_at?: string | null
 }
 
 export type GroupBackgroundTask = {
@@ -4412,6 +5401,10 @@ export async function createGroup(input: {
   description?: string
   visibility?: GroupVisibility
   requireApproval?: boolean
+  groupKind?: GroupKind
+  stateMachineKind?: string
+  targetAgentId?: string
+  initialAgentIds?: string[]
 }): Promise<GroupView> {
   const response = await fetch(apiUrl('/api/groups'), {
     method: 'POST',
@@ -4421,6 +5414,12 @@ export async function createGroup(input: {
       description: (input.description ?? '').trim(),
       visibility: input.visibility ?? 'invite_only',
       require_approval: input.requireApproval ?? true,
+      ...(input.groupKind ? { group_kind: input.groupKind } : {}),
+      ...(input.stateMachineKind ? { state_machine_kind: input.stateMachineKind } : {}),
+      ...(input.targetAgentId ? { target_agent_id: input.targetAgentId } : {}),
+      ...(input.initialAgentIds && input.initialAgentIds.length > 0
+        ? { initial_agent_ids: input.initialAgentIds }
+        : {}),
     }),
   })
   if (!response.ok) throw new Error(await readError(response, '创建群聊失败'))
@@ -4431,11 +5430,15 @@ export async function getGroupEvents(
   groupId: string,
   afterSeq = 0,
   limit = 200,
+  beforeSeq?: number,
 ): Promise<GroupEventsPage> {
   const params = new URLSearchParams({
     after_seq: String(Math.max(0, afterSeq)),
     limit: String(limit),
   })
+  if (typeof beforeSeq === 'number' && beforeSeq > 0) {
+    params.set('before_seq', String(beforeSeq))
+  }
   const response = await fetch(
     apiUrl(`/api/groups/${encodeURIComponent(groupId)}/events?${params.toString()}`),
     { headers: jsonHeaders, cache: 'no-store' },
@@ -4675,7 +5678,7 @@ export async function listGroupAgents(groupId: string): Promise<GroupAgentView[]
 
 export async function addGroupAgent(
   groupId: string,
-  input: { agentId: string; agentName?: string; role?: string },
+  input: { agentId: string; agentName?: string; nickname?: string; role?: string },
 ): Promise<GroupAgentView> {
   const response = await fetch(apiUrl(`/api/groups/${encodeURIComponent(groupId)}/agents`), {
     method: 'POST',
@@ -4683,11 +5686,112 @@ export async function addGroupAgent(
     body: JSON.stringify({
       agent_id: input.agentId,
       ...(input.agentName ? { agent_name: input.agentName } : {}),
+      ...(input.nickname ? { nickname: input.nickname } : {}),
       ...(input.role ? { role: input.role } : {}),
     }),
   })
   if (!response.ok) throw new Error(await readError(response, '添加群智能体失败'))
   return (await response.json()) as GroupAgentView
+}
+
+export async function updateGroupAgent(
+  groupId: string,
+  nodeId: string,
+  agentId: string,
+  input: { nickname?: string; role?: string; agentName?: string },
+): Promise<GroupAgentView> {
+  const response = await fetch(
+    apiUrl(
+      `/api/groups/${encodeURIComponent(groupId)}/agents/${encodeURIComponent(nodeId)}/${encodeURIComponent(agentId)}`,
+    ),
+    {
+      method: 'PATCH',
+      headers: { ...jsonHeaders, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        ...(input.nickname !== undefined ? { nickname: input.nickname } : {}),
+        ...(input.role !== undefined ? { role: input.role } : {}),
+        ...(input.agentName !== undefined ? { agent_name: input.agentName } : {}),
+      }),
+    },
+  )
+  if (!response.ok) throw new Error(await readError(response, '更新群智能体资料失败'))
+  return (await response.json()) as GroupAgentView
+}
+
+export async function listGroupAgentSettings(
+  groupId: string,
+): Promise<GroupAgentSettingsWithCursor[]> {
+  const response = await fetch(
+    apiUrl(`/api/groups/${encodeURIComponent(groupId)}/agent-settings`),
+    { headers: jsonHeaders, cache: 'no-store' },
+  )
+  if (response.status === 404 || response.status === 502) return []
+  if (!response.ok) throw new Error(await readError(response, '读取群智能体触发配置失败'))
+  const body = (await response.json()) as { items?: GroupAgentSettingsWithCursor[] }
+  return Array.isArray(body.items) ? body.items : []
+}
+
+export async function getGroupAgentSettings(
+  groupId: string,
+  agentId: string,
+): Promise<GroupAgentSettingsWithCursor> {
+  const response = await fetch(
+    apiUrl(
+      `/api/groups/${encodeURIComponent(groupId)}/agents/${encodeURIComponent(agentId)}/settings`,
+    ),
+    { headers: jsonHeaders, cache: 'no-store' },
+  )
+  if (!response.ok) throw new Error(await readError(response, '读取智能体订阅配置失败'))
+  return (await response.json()) as GroupAgentSettingsWithCursor
+}
+
+export async function putGroupAgentSettings(
+  groupId: string,
+  agentId: string,
+  settings: GroupAgentSettings,
+): Promise<GroupAgentSettingsWithCursor> {
+  const response = await fetch(
+    apiUrl(
+      `/api/groups/${encodeURIComponent(groupId)}/agents/${encodeURIComponent(agentId)}/settings`,
+    ),
+    {
+      method: 'PUT',
+      headers: { ...jsonHeaders, 'content-type': 'application/json' },
+      body: JSON.stringify(settings),
+    },
+  )
+  if (!response.ok) throw new Error(await readError(response, '保存智能体订阅配置失败'))
+  return (await response.json()) as GroupAgentSettingsWithCursor
+}
+
+export async function searchGroupMessages(
+  groupId: string,
+  input: {
+    q?: string
+    senders?: string[]
+    senderType?: 'agent' | 'human' | 'all'
+    since?: string
+    until?: string
+    hasFiles?: boolean
+    contextLines?: number
+    limit?: number
+  },
+): Promise<GroupSearchResponse> {
+  const params = new URLSearchParams()
+  if (input.q?.trim()) params.set('q', input.q.trim())
+  if (input.senders && input.senders.length > 0) params.set('senders', input.senders.join(','))
+  if (input.senderType) params.set('sender_type', input.senderType)
+  if (input.since?.trim()) params.set('since', input.since.trim())
+  if (input.until?.trim()) params.set('until', input.until.trim())
+  if (input.hasFiles !== undefined) params.set('has_files', String(input.hasFiles))
+  if (input.contextLines !== undefined) params.set('context_lines', String(input.contextLines))
+  if (input.limit !== undefined) params.set('limit', String(input.limit))
+  const response = await fetch(
+    apiUrl(`/api/groups/${encodeURIComponent(groupId)}/search?${params.toString()}`),
+    { headers: jsonHeaders, cache: 'no-store' },
+  )
+  if (!response.ok) throw new Error(await readError(response, '搜索群聊天记录失败'))
+  return (await response.json()) as GroupSearchResponse
 }
 
 export async function removeGroupAgent(

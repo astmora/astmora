@@ -1,9 +1,11 @@
 import { useQuery } from '@tanstack/react-query'
-import { Link, useNavigate, useSearch } from '@tanstack/react-router'
+import { Link, useNavigate } from '@tanstack/react-router'
+import { useTabRouteSearch } from '@/lib/tab-route-context'
 import {
   ChevronRight,
   Cpu,
   KeyRound,
+  MessagesSquare,
   Monitor,
   MonitorSmartphone,
   Puzzle,
@@ -13,10 +15,14 @@ import {
   Sun,
 } from 'lucide-react'
 
+import { ChannelsManager } from '@/components/channels-manager'
 import { ClientManager } from '@/components/client-manager'
+import { ComputeShareCard } from '@/components/compute-share-card'
 import { ConfigCenter } from '@/components/config-center'
 import { DeviceHostsHub } from '@/components/device-hosts-hub'
+import { DeviceManager } from '@/components/device-manager'
 import { LlmProviderManager } from '@/components/llm-provider-manager'
+import { ModelGroupsCard } from '@/components/model-groups-card'
 import { PhoneBar } from '@/components/phone-bar'
 import { fetchPlugins } from '@/components/plugins/api'
 import { SecurityPolicyManager } from '@/components/security-policy-manager'
@@ -27,9 +33,14 @@ import { WebAccessCard } from '@/components/web-access-card'
 import { AppUpdateCard } from '@/components/update-manager'
 import { WebDavCard } from '@/components/files/WebDavCard'
 import { VaultStorageCard } from '@/components/library/VaultStorageCard'
+import {
+  DEFAULT_SETTINGS_TAB,
+  SETTINGS_TAB_LABELS,
+  type SettingsTab,
+} from '@/lib/settings-tabs'
 import { WORKBENCH_THEMES, useTheme } from '@/theme'
 
-export type SettingsTab = 'host' | 'models' | 'security' | 'general' | 'advanced'
+export type { SettingsTab }
 
 const SETTINGS_TABS: Array<{
   id: SettingsTab
@@ -38,53 +49,69 @@ const SETTINGS_TABS: Array<{
   icon: typeof Server
 }> = [
   {
+    id: 'devices',
+    label: SETTINGS_TAB_LABELS.devices,
+    desc: '多设备添加与切换接入、算力分享、在线终端与工作客户端',
+    icon: MonitorSmartphone,
+  },
+  {
     id: 'host',
-    label: '设备与连接',
-    desc: '多设备添加与切换接入、本机二维码与 Web 访问',
+    label: SETTINGS_TAB_LABELS.host,
+    desc: '本机 Web 远程访问、WebDAV 磁盘挂载与工作区存储',
     icon: Server,
   },
   {
+    id: 'channels',
+    label: SETTINGS_TAB_LABELS.channels,
+    desc: '个人微信、企业微信、飞书、Telegram 与自定义 Webhook 接入',
+    icon: MessagesSquare,
+  },
+  {
     id: 'models',
-    label: '模型与引擎',
+    label: SETTINGS_TAB_LABELS.models,
     desc: 'LLM API 渠道、模型路由与本地 ACP 引擎',
     icon: Cpu,
   },
   {
     id: 'security',
-    label: '安全与凭证',
+    label: SETTINGS_TAB_LABELS.security,
     desc: '权限沙箱、审批规则与外部系统凭证 Vault',
     icon: Shield,
   },
   {
     id: 'general',
-    label: '外观与扩展',
-    desc: '主题配色、软件更新、托盘常驻与插件能力',
+    label: SETTINGS_TAB_LABELS.general,
+    desc: '主题配色、软件更新与插件能力',
     icon: Sun,
   },
   {
     id: 'advanced',
-    label: '高级配置',
+    label: SETTINGS_TAB_LABELS.advanced,
     desc: '服务端环境变量、代理与 .env 导入导出',
     icon: SlidersHorizontal,
   },
 ]
 
 const PRIMARY_THEMES = WORKBENCH_THEMES.filter((item) => item.group === 'primary')
+const LIGHT_VARIANTS = [
+  { id: 'light' as const, label: '纯净白', swatch: '#FFFFFF' },
+  ...WORKBENCH_THEMES.filter((item) => item.group === 'variant' && item.tone === 'light'),
+]
 const DARK_VARIANTS = [
   { id: 'dark' as const, label: '青松', swatch: '#2D8B62' },
-  ...WORKBENCH_THEMES.filter((item) => item.group === 'variant'),
+  ...WORKBENCH_THEMES.filter((item) => item.group === 'variant' && item.tone !== 'light'),
 ]
 
 const ACTIVE_NAV_CLASS =
-  'bg-background text-foreground font-medium shadow-[0_1px_2px_rgba(0,0,0,0.05)] ring-1 ring-border/80 dark:bg-muted dark:ring-border'
+  'bg-[var(--list-selected)] text-foreground font-medium shadow-[0_1px_2px_rgba(0,0,0,0.04)] ring-1 ring-[var(--list-selected-border)]'
 const INACTIVE_NAV_CLASS =
-  'text-muted-foreground hover:bg-background/60 hover:text-foreground dark:hover:bg-muted/50'
+  'text-muted-foreground hover:bg-background/70 hover:text-foreground dark:hover:bg-muted/50'
 
 export function Settings() {
-  const { tab: searchTab } = useSearch({ from: '/settings' })
+  const { tab: searchTab } = useTabRouteSearch('/settings')
   const navigate = useNavigate()
   const { open: sidebarOpen } = useSidebar()
-  const activeTab: SettingsTab = searchTab ?? 'host'
+  const activeTab: SettingsTab = searchTab ?? DEFAULT_SETTINGS_TAB
 
   const pluginsQuery = useQuery({
     queryKey: ['plugins'],
@@ -103,7 +130,11 @@ export function Settings() {
   }
 
   const currentMeta = SETTINGS_TABS.find((item) => item.id === activeTab) ?? SETTINGS_TABS[0]
-  const wideLayout = activeTab === 'models' || activeTab === 'advanced'
+  const wideLayout =
+    activeTab === 'devices' ||
+    activeTab === 'models' ||
+    activeTab === 'advanced' ||
+    activeTab === 'channels'
 
   return (
     <main className="flex h-full min-h-0 flex-col overflow-hidden bg-background">
@@ -202,16 +233,6 @@ export function Settings() {
               </span>
               <ChevronRight size={12} className="shrink-0 opacity-60" />
             </Link>
-            <Link
-              to="/devices"
-              className="flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground"
-            >
-              <span className="inline-flex min-w-0 items-center gap-2">
-                <MonitorSmartphone size={13} strokeWidth={1.6} className="shrink-0" />
-                <span className="truncate">设备管理</span>
-              </span>
-              <ChevronRight size={12} className="shrink-0 opacity-60" />
-            </Link>
           </div>
         </aside>
 
@@ -225,16 +246,41 @@ export function Settings() {
 
           <div className="min-h-0 flex-1 overflow-y-auto px-4 py-5 pb-[calc(env(safe-area-inset-bottom)+5rem)] md:px-6 md:py-6 md:pb-[max(1.5rem,env(safe-area-inset-bottom))]">
             <div className={`w-full space-y-6 ${wideLayout ? 'max-w-5xl' : 'max-w-4xl'}`}>
-              {activeTab === 'host' && (
+              {activeTab === 'devices' && (
                 <div className="space-y-6">
                   <DeviceHostsHub />
+                  <ComputeShareCard />
+                  <Separator />
+                  <section className="space-y-2.5" aria-label="在线终端与手脚客户端">
+                    <div className="flex flex-col gap-0.5">
+                      <h2 className="text-sm font-medium text-foreground">当前主机在线终端</h2>
+                      <p className="text-xs text-muted-foreground">
+                        已连接到当前接入主机的网页、电脑工作端和手机端。
+                      </p>
+                    </div>
+                    <DeviceManager />
+                  </section>
+                  <Separator />
+                  <ClientManager />
+                </div>
+              )}
+
+              {activeTab === 'host' && (
+                <div className="space-y-6">
                   <WebAccessCard />
                   <WebDavCard />
                   <VaultStorageCard />
                 </div>
               )}
 
-              {activeTab === 'models' && <LlmProviderManager />}
+              {activeTab === 'channels' && <ChannelsManager />}
+
+              {activeTab === 'models' && (
+                <div className="space-y-6">
+                  <LlmProviderManager />
+                  <ModelGroupsCard />
+                </div>
+              )}
 
               {activeTab === 'security' && (
                 <div className="space-y-6">
@@ -259,15 +305,15 @@ export function Settings() {
                   <AppearanceSection />
                   <AppUpdateCard />
                   <SettingsGroup
-                    title="扩展与设备入口"
-                    description="管理插件技能包、市场以及远程工作设备。"
-                    label="扩展与设备"
+                    title="插件与扩展"
+                    description="管理插件、官方市场与角色模板。"
+                    label="插件与扩展"
                   >
                     <SettingsListRow
                       to="/plugins"
                       icon={<Puzzle size={16} strokeWidth={1.6} />}
                       title="插件与能力"
-                      description="统一管理 Skill 插件、SOP 技能包、官方插件市场与外部服务。"
+                      description="统一管理 Skill 插件、角色模板、官方插件市场与外部服务。"
                       badge={
                         pluginSummary ? (
                           <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] tabular-nums text-muted-foreground">
@@ -276,14 +322,7 @@ export function Settings() {
                         ) : null
                       }
                     />
-                    <SettingsListRow
-                      to="/devices"
-                      icon={<MonitorSmartphone size={16} strokeWidth={1.6} />}
-                      title="设备管理"
-                      description="查看当前接入的全盘工作节点、手机桌面与 ACP 状态。"
-                    />
                   </SettingsGroup>
-                  <ClientManager />
                 </div>
               )}
 
@@ -302,25 +341,27 @@ function AppearanceSection() {
   return (
     <SettingsGroup
       title="外观"
-      description="界面亮暗模式与深色配色方案。"
+      description="界面亮暗模式与柔和浅色、深色配色方案。"
       label="外观"
     >
       <SettingsRow
         title="主题模式"
         description="切换浅色、深色或跟随系统。"
         control={
-          <div className="inline-grid grid-cols-3 gap-1 rounded-lg bg-muted p-1">
+          <div className="inline-grid grid-cols-3 gap-1 rounded-xl bg-muted/80 p-1">
             {PRIMARY_THEMES.map((item) => {
-              const selected = theme === item.id
+              const selected =
+                theme === item.id ||
+                (item.id === 'light' && theme === 'ivory')
               return (
                 <button
                   key={item.id}
                   type="button"
                   aria-pressed={selected}
                   onClick={() => setTheme(item.id)}
-                  className={`inline-flex h-7 items-center justify-center gap-1.5 rounded-md px-2.5 text-xs transition-colors ${
+                  className={`inline-flex h-7 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs transition-all ${
                     selected
-                      ? 'bg-background font-medium text-foreground shadow-2xs dark:bg-surface-3/70'
+                      ? 'bg-background font-medium text-foreground shadow-2xs ring-1 ring-border/60 dark:bg-surface-3/70 dark:ring-border'
                       : 'font-normal text-muted-foreground hover:text-foreground'
                   }`}
                 >
@@ -342,6 +383,36 @@ function AppearanceSection() {
         }
       />
       <SettingsRow
+        title="浅色主题变体"
+        description="默认纯净白，或切换更柔和护眼的暖纸 (Ivory) 配色。"
+        control={
+          <div className="flex flex-wrap gap-1.5 sm:justify-end">
+            {LIGHT_VARIANTS.map((item) => {
+              const selected = theme === item.id
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  aria-pressed={selected}
+                  onClick={() => setTheme(item.id)}
+                  className={`inline-flex h-7 items-center gap-1.5 rounded-lg border px-2.5 text-xs transition-all ${
+                    selected
+                      ? 'border-[var(--list-selected-border)] bg-[var(--list-selected)] font-medium text-foreground shadow-2xs'
+                      : 'border-border bg-background font-normal text-muted-foreground hover:border-border-accent hover:text-foreground'
+                  }`}
+                >
+                  <span
+                    className="size-2.5 shrink-0 rounded-full border border-border-accent"
+                    style={{ backgroundColor: item.swatch }}
+                  />
+                  <span>{item.label}</span>
+                </button>
+              )
+            })}
+          </div>
+        }
+      />
+      <SettingsRow
         title="深色主题变体"
         description="默认青松深色，或切换冷灰、午夜、暖陶、雾蓝与纯黑。"
         control={
@@ -354,9 +425,9 @@ function AppearanceSection() {
                   type="button"
                   aria-pressed={selected}
                   onClick={() => setTheme(item.id)}
-                  className={`inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-xs transition-colors ${
+                  className={`inline-flex h-7 items-center gap-1.5 rounded-lg border px-2.5 text-xs transition-all ${
                     selected
-                      ? 'border-foreground bg-muted font-medium text-foreground'
+                      ? 'border-[var(--list-selected-border)] bg-[var(--list-selected)] font-medium text-foreground shadow-2xs'
                       : 'border-border bg-background font-normal text-muted-foreground hover:border-border-accent hover:text-foreground'
                   }`}
                 >
