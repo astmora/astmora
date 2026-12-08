@@ -2096,8 +2096,8 @@ export function GlobalObservabilityView({
                 : '同步自主调度策略'
             }
             percent={quotaPct}
-            colorFrom="#22d3ee"
-            colorTo="#818cf8"
+            colorFrom="var(--brand)"
+            colorTo="var(--status-running)"
           />
           <NeonRingGauge
             id="model"
@@ -2105,8 +2105,8 @@ export function GlobalObservabilityView({
             valueText={`${modelSuccessPct}%`}
             sub={`近 1h 请求 ${okCalls1h}/${totalCalls1h} · ${modelDegraded ? '存在异常降级' : '全路健康'}`}
             percent={modelSuccessPct}
-            colorFrom={modelDegraded ? '#fb7185' : '#2dd4bf'}
-            colorTo={modelDegraded ? '#fbbf24' : '#38bdf8'}
+            colorFrom={modelDegraded ? 'var(--destructive)' : 'var(--status-online)'}
+            colorTo={modelDegraded ? 'var(--status-warning)' : 'var(--status-running)'}
           />
           <NeonRingGauge
             id="debt"
@@ -2118,8 +2118,8 @@ export function GlobalObservabilityView({
                 : '工作区处于健康阈值内'
             }
             percent={dirtyPct}
-            colorFrom={freezeActive ? '#fbbf24' : '#2dd4bf'}
-            colorTo={freezeActive ? '#fb7185' : '#22d3ee'}
+            colorFrom={freezeActive ? 'var(--status-warning)' : 'var(--status-online)'}
+            colorTo={freezeActive ? 'var(--destructive)' : 'var(--brand)'}
           />
         </div>
 
@@ -2327,7 +2327,7 @@ export function GlobalObservabilityView({
                     </div>
                     <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-muted">
                       <div
-                        className="h-full rounded-full bg-gradient-to-r from-brand via-status-running to-violet-500 transition-all"
+                        className="h-full rounded-full bg-gradient-to-r from-brand to-status-running transition-all"
                         style={{ width: `${pct}%` }}
                       />
                     </div>
