@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     net::IpAddr,
     path::{Path as FsPath, PathBuf},
 };
@@ -17,8 +18,8 @@ use tokio::sync::watch;
 
 use crate::{
     llm::{
-        AcpTurnRequest, CompletionRequest, LlmClient, LlmMessage, ModelConfig, Protocol,
-        ProviderConfig,
+        AcpTurnRequest, CompletionRequest, LlmClient, LlmMessage, ModelConfig, ModelGroupConfig,
+        Protocol, ProviderConfig,
     },
     mesh::{parse_mesh_node_id, MeshManager},
     moralink::{parse_moralink_asset_id, MoraLinkBridge, MORALINK_CLI_MISSING_MSG},
@@ -103,7 +104,9 @@ fn validate_provider_base_url(raw: &str) -> Result<String, ApiError> {
         return Err(bad_request("provider 'base_url' must not contain a query"));
     }
     if url.fragment().is_some() {
-        return Err(bad_request("provider 'base_url' must not contain a fragment"));
+        return Err(bad_request(
+            "provider 'base_url' must not contain a fragment",
+        ));
     }
     let host = url
         .host_str()
@@ -191,9 +194,7 @@ fn validate_extra_headers(val: &mut Value) -> Result<(), ApiError> {
     }
     for (name, value) in map.iter() {
         if name.is_empty() || name.len() > MAX_HEADER_NAME_LEN {
-            return Err(bad_request(
-                "'extra_headers' names must be 1..=128 bytes",
-            ));
+            return Err(bad_request("'extra_headers' names must be 1..=128 bytes"));
         }
         if HeaderName::from_bytes(name.as_bytes()).is_err() {
             return Err(bad_request(format!(
@@ -388,9 +389,7 @@ impl From<ProviderConfig> for PublicProviderView {
         let mut extra_headers = p.extra_headers;
         if let Some(map) = extra_headers.as_object_mut() {
             for (name, value) in map.iter_mut() {
-                if is_sensitive_header_name(name)
-                    && value.as_str().is_some_and(|s| !s.is_empty())
-                {
+                if is_sensitive_header_name(name) && value.as_str().is_some_and(|s| !s.is_empty()) {
                     *value = json!(REDACTED_HEADER_VALUE);
                 }
             }
@@ -472,7 +471,9 @@ pub async fn upsert_provider(
         }
     }
     store.upsert_provider(&provider)?;
-    Ok(Json(json!({ "provider": PublicProviderView::from(provider) })))
+    Ok(Json(
+        json!({ "provider": PublicProviderView::from(provider) }),
+    ))
 }
 
 pub async fn delete_provider(
@@ -525,7 +526,9 @@ pub async fn probe_provider(
             .api()
             .cache_provider_discovered_models(&provider, &report.model_ids);
     }
-    Ok(Json(serde_json::to_value(report).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(report).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 pub async fn test_provider(
@@ -555,7 +558,9 @@ pub async fn test_provider(
             .api()
             .cache_provider_discovered_models(&provider, &report.discovered_models);
     }
-    Ok(Json(serde_json::to_value(report).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(report).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 pub async fn list_models(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
@@ -600,6 +605,204 @@ pub async fn delete_model(
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
             format!("model '{id}' not found"),
+        ));
+    }
+    Ok(Json(json!({ "deleted": id })))
+}
+
+// ---------------------------------------------------------------------------
+// Task #81: model capability groups — CRUD with member/acyclicity validation
+// ---------------------------------------------------------------------------
+
+const MAX_GROUP_MEMBERS: usize = 24;
+const MAX_GROUP_TAGS: usize = 8;
+const ALLOWED_CAPABILITY_TAGS: [&str; 4] = ["vision", "tools", "no_tools", "text_only"];
+const ALLOWED_FALLBACK_POLICIES: [&str; 3] =
+    ["same_group_only", "allow_cross_group", "fallback_group"];
+
+/// Validate a group upsert body against the persisted model catalog and the
+/// other groups: member IDs must resolve (DB model or env-default/discovered
+/// route), `fallback_group` must point at another enabled group, and the
+/// resulting fallback graph must stay acyclic.
+async fn validate_model_group(
+    store: &crate::llm::LlmStore,
+    client: &crate::llm::ApiLlmClient,
+    group: &ModelGroupConfig,
+    editing_id: &str,
+) -> Result<(), ApiError> {
+    // Known model universe: DB-configured models + env-default/discovered IDs.
+    let known: HashSet<String> = store
+        .list_models()?
+        .into_iter()
+        .map(|m| m.id)
+        .chain(client.catalog_models(false).await.into_iter().map(|m| m.id))
+        .collect();
+    for member in &group.members {
+        if !known.contains(member) {
+            return Err(bad_request(format!(
+                "group member '{member}' 不存在：请先在模型路由中添加该模型（或确认已扫描/配置）"
+            )));
+        }
+    }
+    for tag in &group.capability_tags {
+        if !ALLOWED_CAPABILITY_TAGS.contains(&tag.to_ascii_lowercase().as_str()) {
+            return Err(bad_request(format!(
+                "capability tag '{tag}' 不合法，允许值：vision / tools / no_tools / text_only"
+            )));
+        }
+    }
+    let policy = group.fallback_policy.as_str();
+    if !ALLOWED_FALLBACK_POLICIES.contains(&policy) {
+        return Err(bad_request(format!(
+            "fallback_policy '{policy}' 不合法，允许值：same_group_only / allow_cross_group / fallback_group"
+        )));
+    }
+    if group.fallback_policy == crate::llm::FallbackPolicy::FallbackGroup {
+        let target = group.fallback_group.trim();
+        if target.is_empty() {
+            return Err(bad_request(
+                "fallback_group 不能为空：显式 fallback_group 策略必须指定兜底分组",
+            ));
+        }
+        if target == group.id {
+            return Err(bad_request("fallback_group 不能指向分组自身"));
+        }
+        let others: Vec<ModelGroupConfig> = store
+            .list_model_groups()?
+            .into_iter()
+            .filter(|g| g.id != editing_id)
+            .collect();
+        if !others.iter().any(|g| g.id == target) {
+            return Err(bad_request(format!(
+                "fallback_group '{target}' 不存在：请先创建该分组"
+            )));
+        }
+        // Acyclicity: walk the fallback_group chain from this group.
+        let mut seen: HashSet<String> = HashSet::new();
+        seen.insert(group.id.clone());
+        let mut cursor = target.to_owned();
+        let all = {
+            let mut v = others.clone();
+            v.push(group.clone());
+            v
+        };
+        loop {
+            if !seen.insert(cursor.clone()) {
+                return Err(bad_request(
+                    "fallback_group 配置成环：分组兜底链不能回到已访问的分组",
+                ));
+            }
+            let Some(next) = all
+                .iter()
+                .find(|g| g.id == cursor && g.fallback_policy == crate::llm::FallbackPolicy::FallbackGroup)
+            else {
+                break;
+            };
+            let next_target = next.fallback_group.trim().to_owned();
+            if next_target.is_empty() {
+                break;
+            }
+            cursor = next_target;
+        }
+    }
+    Ok(())
+}
+
+pub async fn list_model_groups(
+    State(state): State<AppState>,
+) -> Result<Json<Value>, ApiError> {
+    let Some(store) = state.llm.api().store() else {
+        return Ok(Json(json!({ "groups": [] })));
+    };
+    let groups = store.list_model_groups()?;
+    Ok(Json(json!({ "groups": groups })))
+}
+
+pub async fn upsert_model_group(
+    State(state): State<AppState>,
+    Json(mut group): Json<ModelGroupConfig>,
+) -> Result<Json<Value>, ApiError> {
+    group.id = validate_entity_id(&group.id, "group id", 128)?;
+    group.name = group.name.trim().to_owned();
+    group.description = group.description.trim().to_owned();
+    group.members = group
+        .members
+        .iter()
+        .map(|m| m.trim().to_owned())
+        .filter(|m| !m.is_empty())
+        .collect();
+    // Deduplicate while preserving priority order.
+    let mut dedup: Vec<String> = Vec::with_capacity(group.members.len());
+    for m in group.members {
+        if !dedup.contains(&m) {
+            dedup.push(m);
+        }
+    }
+    group.members = dedup;
+    group.capability_tags = group
+        .capability_tags
+        .iter()
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    group.fallback_group = group.fallback_group.trim().to_owned();
+    if group.members.len() > MAX_GROUP_MEMBERS {
+        return Err(bad_request(format!(
+            "分组成员数不能超过 {MAX_GROUP_MEMBERS}"
+        )));
+    }
+    if group.members.is_empty() {
+        return Err(bad_request("分组至少需要 1 个成员模型"));
+    }
+    if group.capability_tags.len() > MAX_GROUP_TAGS {
+        return Err(bad_request(format!(
+            "capability tag 数量不能超过 {MAX_GROUP_TAGS}"
+        )));
+    }
+    let store = state.llm.api().store().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "LLM persistent store is not configured",
+        )
+    })?;
+    validate_model_group(store, state.llm.api(), &group, &group.id).await?;
+    store.upsert_model_group(&group)?;
+    Ok(Json(json!({ "group": group })))
+}
+
+pub async fn delete_model_group(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let store = state.llm.api().store().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "LLM persistent store is not configured",
+        )
+    })?;
+    // Refuse deleting a group still referenced as another group's fallback.
+    let referenced: Vec<String> = store
+        .list_model_groups()?
+        .into_iter()
+        .filter(|g| {
+            g.fallback_policy == crate::llm::FallbackPolicy::FallbackGroup
+                && g.fallback_group.trim() == id.trim()
+                && g.id != id.trim()
+        })
+        .map(|g| g.id)
+        .collect();
+    if !referenced.is_empty() {
+        return Err(bad_request(format!(
+            "分组 '{id}' 仍被 {} 引用为兜底分组，请先修改引用它的分组（{}）",
+            referenced.len(),
+            referenced.join(", ")
+        )));
+    }
+    let deleted = store.delete_model_group(&id)?;
+    if !deleted {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("group '{id}' not found"),
         ));
     }
     Ok(Json(json!({ "deleted": id })))
@@ -672,7 +875,9 @@ pub async fn probe_acp_agent(
         .probe_acp_agent_for_device(device_id, &id)
         .await
     {
-        Some(info) => Ok(Json(serde_json::to_value(info).unwrap_or_else(|_| json!({})))),
+        Some(info) => Ok(Json(
+            serde_json::to_value(info).unwrap_or_else(|_| json!({})),
+        )),
         None => Err(ApiError::new(
             StatusCode::NOT_FOUND,
             format!("acp agent '{id}' not found"),
@@ -756,7 +961,12 @@ pub async fn complete(
         }
     }
     let mut messages = Vec::new();
-    if let Some(sys) = body.system.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(sys) = body
+        .system
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         messages.push(LlmMessage::system(sys));
     }
     messages.push(LlmMessage::user(body.prompt));
@@ -774,7 +984,11 @@ pub async fn complete(
     };
 
     let (_cancel_tx, mut cancel_rx) = watch::channel(false);
-    let resp = state.llm.api().complete(req, None, Some(&mut cancel_rx)).await?;
+    let resp = state
+        .llm
+        .api()
+        .complete(req, None, Some(&mut cancel_rx))
+        .await?;
     Ok(Json(json!({
         "id": resp.id,
         "model": resp.model,
@@ -819,12 +1033,7 @@ pub async fn acp_turn(
             "'prompt' cannot exceed {MAX_COMPLETE_PROMPT_BYTES} bytes"
         )));
     }
-    let cwd = match body
-        .cwd
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    let cwd = match body.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => {
             if raw.chars().any(|c| c.is_control()) {
                 return Err(bad_request(
@@ -897,12 +1106,12 @@ mod tests {
         config::ConfigStore,
         devices::DeviceHub,
         domain::{AgentStore, ArchiveStore, DataPaths, HubTaskStore, SessionStore},
-        issues::WorkIssueStore,
         llm::{
             AcpRuntime, ApiLlmClient, CompletionRequest, CompletionResponse, EventSink, LlmClient,
             LlmError, LlmHub, LlmStore,
         },
         memory::MemoryStore,
+        projects::ProjectStore,
         runtime::{CompactPolicy, Runtime},
     };
 
@@ -949,9 +1158,8 @@ mod tests {
         let archive = ArchiveStore::open(paths.db_path()).unwrap();
         let memory = MemoryStore::open(paths.clone()).unwrap();
         let tasks = HubTaskStore::open(paths.clone()).unwrap();
-        let caps = CapabilityRegistry::discover(
-            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."),
-        );
+        let caps =
+            CapabilityRegistry::discover(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
         let llm = LlmHub::new(
             Arc::new(ApiLlmClient::new(Some(LlmStore::open_in_memory().unwrap()), "mock").unwrap()),
             AcpRuntime::default(),
@@ -975,12 +1183,15 @@ mod tests {
             workspace_root: dir.path().to_path_buf(),
             bus: AttentionBus::in_memory().unwrap(),
             devices: DeviceHub::in_memory().unwrap(),
-            issues: WorkIssueStore::in_memory().unwrap(),
+            projects: ProjectStore::in_memory().unwrap(),
             config: ConfigStore::in_memory().unwrap(),
         }
     }
 
-    async fn spawn_mock_upstream(hits: Arc<AtomicUsize>, auths: Arc<Mutex<Vec<String>>>) -> SocketAddr {
+    async fn spawn_mock_upstream(
+        hits: Arc<AtomicUsize>,
+        auths: Arc<Mutex<Vec<String>>>,
+    ) -> SocketAddr {
         let models_hits = hits.clone();
         let models_auths = auths.clone();
         let chat_hits = hits.clone();
@@ -1195,7 +1406,10 @@ mod tests {
             .unwrap();
         assert_eq!(saved.base_url, "https://api.openai.com/v1");
         assert_eq!(saved.api_key, "sk-secret");
-        assert_eq!(saved.extra_headers["Authorization"], json!("Bearer sk-secret"));
+        assert_eq!(
+            saved.extra_headers["Authorization"],
+            json!("Bearer sk-secret")
+        );
     }
 
     #[tokio::test]
@@ -1239,7 +1453,10 @@ mod tests {
             .find(|p| p.id == "same")
             .unwrap();
         assert_eq!(saved.api_key, "sk-keep");
-        assert_eq!(saved.extra_headers["Authorization"], json!("Bearer sk-keep"));
+        assert_eq!(
+            saved.extra_headers["Authorization"],
+            json!("Bearer sk-keep")
+        );
         assert_eq!(saved.extra_headers["X-Title"], json!("astmora-2"));
     }
 
@@ -1353,14 +1570,15 @@ mod tests {
         let dir = tempdir().unwrap();
         let state = test_state(&dir);
 
-        let body = |prompt: String, temperature: Option<f32>, max_tokens: Option<u32>| CompleteBody {
-            model: "mock".to_owned(),
-            system: None,
-            prompt,
-            max_tokens,
-            temperature,
-            reasoning_effort: None,
-        };
+        let body =
+            |prompt: String, temperature: Option<f32>, max_tokens: Option<u32>| CompleteBody {
+                model: "mock".to_owned(),
+                system: None,
+                prompt,
+                max_tokens,
+                temperature,
+                reasoning_effort: None,
+            };
 
         for bad in [f32::NAN, -0.1, 2.1] {
             let err = complete(
@@ -1447,7 +1665,12 @@ mod tests {
             .api()
             .store()
             .unwrap()
-            .upsert_provider(&provider("p1", "http://127.0.0.1:11434/v1", "sk-1", json!({})))
+            .upsert_provider(&provider(
+                "p1",
+                "http://127.0.0.1:11434/v1",
+                "sk-1",
+                json!({}),
+            ))
             .unwrap();
 
         let model = |id: &str, provider_id: &str| ModelConfig {
