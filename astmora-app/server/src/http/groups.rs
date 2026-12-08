@@ -1,8 +1,9 @@
 use std::path::PathBuf;
 
 use astmora_mesh::proto::{
-    CreateGroupRequest, CreateGroupTaskRequest, PostGroupEventRequest, PostGroupSummaryRequest,
-    ReviewGroupTaskRequest, ReviewJoinRequestBody, UpdateGroupMemberBody, UpdateGroupRequest,
+    CreateGroupRequest, CreateGroupTaskRequest, GroupKind, GroupVisibility, PostGroupEventRequest,
+    PostGroupSummaryRequest, ReviewGroupTaskRequest, ReviewJoinRequestBody, UpdateGroupMemberBody,
+    UpdateGroupRequest,
 };
 use axum::{
     extract::{Extension, Path, Query, Request},
@@ -10,16 +11,59 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::{
     files_ext::archive::{list_archive_entries, preview_office_file},
+    group_logic::{parse_relative_or_rfc3339, SearchGroupQuery},
+    group_store::GroupAgentSettings,
     groups::{GroupManager, LocalGroupPolicy},
+    local_groups::is_local_group_id,
     mesh::MeshPeerContext,
 };
 
 use super::ApiError;
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateGroupBody {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub group_kind: GroupKind,
+    #[serde(default)]
+    pub state_machine_kind: Option<String>,
+    #[serde(default)]
+    pub target_agent_id: Option<String>,
+    #[serde(default)]
+    pub initial_agent_ids: Vec<String>,
+    #[serde(default)]
+    pub visibility: GroupVisibility,
+    #[serde(default = "default_true")]
+    pub require_approval: bool,
+}
+
+fn map_local_group_error(err: String) -> ApiError {
+    if err.contains("未找到本地群聊") || err.contains("404:") {
+        ApiError::new(StatusCode::NOT_FOUND, err)
+    } else {
+        ApiError::new(StatusCode::BAD_REQUEST, err)
+    }
+}
+
+fn map_group_op_error(group_id: &str, err: String) -> ApiError {
+    if is_local_group_id(group_id) {
+        map_local_group_error(err)
+    } else {
+        ApiError::new(StatusCode::BAD_GATEWAY, err)
+    }
+}
 
 #[derive(Debug, Default, Deserialize)]
 pub struct ListGroupsQuery {
@@ -61,6 +105,8 @@ pub struct ListEventsQuery {
     #[serde(default)]
     pub after_seq: Option<i64>,
     #[serde(default)]
+    pub before_seq: Option<i64>,
+    #[serde(default)]
     pub limit: Option<u32>,
 }
 
@@ -87,7 +133,45 @@ pub struct AddGroupAgentBody {
     #[serde(default)]
     pub agent_name: Option<String>,
     #[serde(default)]
+    pub nickname: Option<String>,
+    #[serde(default)]
     pub role: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct UpdateGroupAgentBody {
+    #[serde(default)]
+    pub nickname: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub agent_name: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct SearchGroupMessagesQuery {
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default)]
+    pub senders: Option<String>,
+    #[serde(default)]
+    pub sender_type: Option<String>,
+    #[serde(default)]
+    pub since: Option<String>,
+    #[serde(default)]
+    pub until: Option<String>,
+    #[serde(default)]
+    pub since_seq: Option<i64>,
+    #[serde(default)]
+    pub until_seq: Option<i64>,
+    #[serde(default)]
+    pub has_files: Option<bool>,
+    #[serde(default)]
+    pub context_lines: Option<usize>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -204,13 +288,14 @@ pub async fn list_events(
 ) -> Result<Json<Value>, ApiError> {
     require_group_client(&req)?;
     let page = groups
-        .list_events_readonly(
+        .list_events_page_readonly(
             &id,
             query.after_seq.unwrap_or(0),
+            query.before_seq,
             query.limit.unwrap_or(200),
         )
         .await
-        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e))?;
+        .map_err(|e| map_group_op_error(&id, e))?;
     Ok(Json(
         serde_json::to_value(page).unwrap_or_else(|_| json!({})),
     ))
@@ -223,7 +308,9 @@ pub async fn mark_read(
 ) -> Result<Json<Value>, ApiError> {
     let body: MarkReadBody = read_local_json(req).await?;
     let read_seq = groups.mark_read(&id, body.seq);
-    Ok(Json(json!({ "ok": true, "group_id": id, "read_seq": read_seq })))
+    Ok(Json(
+        json!({ "ok": true, "group_id": id, "read_seq": read_seq }),
+    ))
 }
 
 pub async fn get_invite(
@@ -291,13 +378,151 @@ pub async fn add_agent(
             &id,
             &body.agent_id,
             body.agent_name.as_deref(),
+            body.nickname.as_deref(),
             body.role.as_deref(),
         )
         .await
-        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e))?;
+        .map_err(|e| map_group_op_error(&id, e))?;
     Ok(Json(
         serde_json::to_value(added).unwrap_or_else(|_| json!({})),
     ))
+}
+
+pub async fn update_agent(
+    Extension(groups): Extension<GroupManager>,
+    Path((id, node_id, agent_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    let body: UpdateGroupAgentBody = read_local_json(req).await?;
+    let updated = groups
+        .update_agent(
+            &id,
+            &node_id,
+            &agent_id,
+            body.nickname.as_deref(),
+            body.role.as_deref(),
+            body.agent_name.as_deref(),
+        )
+        .await
+        .map_err(|e| map_group_op_error(&id, e))?;
+    Ok(Json(
+        serde_json::to_value(updated).unwrap_or_else(|_| json!({})),
+    ))
+}
+
+pub async fn list_group_agent_settings(
+    Extension(groups): Extension<GroupManager>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    require_group_client(&req)?;
+    let items = groups
+        .list_group_agent_settings_with_cursors(&id)
+        .await
+        .map_err(|e| map_group_op_error(&id, e))?;
+    Ok(Json(json!({ "items": items })))
+}
+
+pub async fn get_agent_settings(
+    Extension(groups): Extension<GroupManager>,
+    Path((id, agent_id)): Path<(String, String)>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    require_group_client(&req)?;
+    let item = groups
+        .get_agent_settings_with_cursor(&id, &agent_id)
+        .await
+        .map_err(|e| map_group_op_error(&id, e))?;
+    Ok(Json(
+        serde_json::to_value(item).unwrap_or_else(|_| json!({})),
+    ))
+}
+
+pub async fn put_agent_settings(
+    Extension(groups): Extension<GroupManager>,
+    Path((id, agent_id)): Path<(String, String)>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    let body: GroupAgentSettings = read_local_json(req).await?;
+    let saved = groups
+        .put_agent_settings(&id, &agent_id, body)
+        .await
+        .map_err(|e| map_group_op_error(&id, e))?;
+    Ok(Json(
+        serde_json::to_value(saved).unwrap_or_else(|_| json!({})),
+    ))
+}
+
+pub async fn search_messages(
+    Extension(groups): Extension<GroupManager>,
+    Path(id): Path<String>,
+    Query(query): Query<SearchGroupMessagesQuery>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    require_group_client(&req)?;
+    let now = Utc::now();
+    let since = match query
+        .since
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(
+            parse_relative_or_rfc3339(raw, now)
+                .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?,
+        ),
+        None => None,
+    };
+    let until = match query
+        .until
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(
+            parse_relative_or_rfc3339(raw, now)
+                .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?,
+        ),
+        None => None,
+    };
+    let senders: Vec<String> = query
+        .senders
+        .as_deref()
+        .map(|s| {
+            s.split([',', '，'])
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let query_terms: Vec<String> = query
+        .q
+        .as_deref()
+        .map(|q| q.split_whitespace().map(str::to_owned).collect())
+        .unwrap_or_default();
+    let agent_id = query.agent_id.as_deref().unwrap_or("");
+    let res = groups
+        .search_messages(
+            Some(&id),
+            agent_id,
+            SearchGroupQuery {
+                senders,
+                query_terms,
+                sender_type: query.sender_type,
+                since,
+                until,
+                since_seq: query.since_seq,
+                until_seq: query.until_seq,
+                has_files: query.has_files,
+                mentioned_me: None,
+                context_lines: query.context_lines.unwrap_or(1).min(3),
+                limit: query.limit.unwrap_or(20).clamp(1, 50),
+            },
+        )
+        .await
+        .map_err(|e| map_group_op_error(&id, e))?;
+    Ok(Json(res))
 }
 
 pub async fn remove_agent(
@@ -309,8 +534,10 @@ pub async fn remove_agent(
     groups
         .remove_agent(&id, &node_id, &agent_id)
         .await
-        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e))?;
-    Ok(Json(json!({ "ok": true, "node_id": node_id, "agent_id": agent_id })))
+        .map_err(|e| map_group_op_error(&id, e))?;
+    Ok(Json(
+        json!({ "ok": true, "node_id": node_id, "agent_id": agent_id }),
+    ))
 }
 
 pub async fn stop_agent(
@@ -330,12 +557,41 @@ pub async fn create_group(
     Extension(groups): Extension<GroupManager>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    let body: CreateGroupRequest = read_local_json(req).await?;
-    let grp = groups
-        .create_group(&body)
-        .await
-        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e))?;
-    Ok(Json(serde_json::to_value(grp).unwrap_or_else(|_| json!({}))))
+    let body: CreateGroupBody = read_local_json(req).await?;
+    let grp = match body.group_kind {
+        GroupKind::StateMachine => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "自进化已改为每个智能体内置状态机，不再支持创建状态机协作群",
+            ));
+        }
+        GroupKind::LocalChat => groups
+            .create_local_group(
+                &body.name,
+                &body.description,
+                body.group_kind,
+                None,
+                None,
+                &body.initial_agent_ids,
+            )
+            .await
+            .map_err(map_local_group_error)?,
+        GroupKind::MeshE2ee => {
+            let remote_req = CreateGroupRequest {
+                name: body.name,
+                description: body.description,
+                visibility: body.visibility,
+                require_approval: body.require_approval,
+            };
+            groups
+                .create_group(&remote_req)
+                .await
+                .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e))?
+        }
+    };
+    Ok(Json(
+        serde_json::to_value(grp).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 pub async fn get_group(
@@ -347,8 +603,10 @@ pub async fn get_group(
     let grp = groups
         .get_group(&id)
         .await
-        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e))?;
-    Ok(Json(serde_json::to_value(grp).unwrap_or_else(|_| json!({}))))
+        .map_err(|e| map_group_op_error(&id, e))?;
+    Ok(Json(
+        serde_json::to_value(grp).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 pub async fn list_members(
@@ -457,7 +715,7 @@ pub async fn post_event(
     let ev = groups
         .post_event(&id, &body)
         .await
-        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e))?;
+        .map_err(|e| map_group_op_error(&id, e))?;
     Ok(Json(serde_json::to_value(ev).unwrap_or_else(|_| json!({}))))
 }
 
@@ -627,7 +885,7 @@ pub async fn update_group(
     let updated = groups
         .update_group(&id, &body)
         .await
-        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e))?;
+        .map_err(|e| map_group_op_error(&id, e))?;
     Ok(Json(
         serde_json::to_value(updated).unwrap_or_else(|_| json!({})),
     ))
@@ -642,7 +900,7 @@ pub async fn delete_group(
     groups
         .delete_group(&id)
         .await
-        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e))?;
+        .map_err(|e| map_group_op_error(&id, e))?;
     Ok(Json(json!({ "ok": true, "deleted": id })))
 }
 
@@ -655,7 +913,7 @@ pub async fn leave_group(
     groups
         .leave_group(&id)
         .await
-        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e))?;
+        .map_err(|e| map_group_op_error(&id, e))?;
     Ok(Json(json!({ "ok": true, "left": id })))
 }
 
@@ -668,7 +926,7 @@ pub async fn get_settings(
     let overview = groups
         .get_group_settings(&id)
         .await
-        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e))?;
+        .map_err(|e| map_group_op_error(&id, e))?;
     Ok(Json(
         serde_json::to_value(overview).unwrap_or_else(|_| json!({})),
     ))
@@ -720,7 +978,12 @@ pub async fn upload_file(
         .filter(|s| !s.is_empty());
     let bytes = axum::body::to_bytes(req.into_body(), MAX_GROUP_FILE_UPLOAD_BYTES)
         .await
-        .map_err(|e| ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, format!("文件体积超限或读取失败：{e}")))?;
+        .map_err(|e| {
+            ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("文件体积超限或读取失败：{e}"),
+            )
+        })?;
     let name = if query.name.trim().is_empty() {
         "file.bin".to_owned()
     } else {
@@ -813,23 +1076,24 @@ pub async fn delete_file(
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
     require_group_client(&req)?;
-    groups
-        .delete_group_file(&id, &file_id)
-        .await
-        .map_err(|e| {
-            let status = if e.contains("403") {
-                StatusCode::FORBIDDEN
-            } else if e.contains("404") {
-                StatusCode::NOT_FOUND
-            } else {
-                StatusCode::BAD_GATEWAY
-            };
-            ApiError::new(status, e)
-        })?;
+    groups.delete_group_file(&id, &file_id).await.map_err(|e| {
+        let status = if e.contains("403") {
+            StatusCode::FORBIDDEN
+        } else if e.contains("404") {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::BAD_GATEWAY
+        };
+        ApiError::new(status, e)
+    })?;
     Ok(Json(json!({ "ok": true, "file_id": file_id })))
 }
 
-fn parse_delimited_table(text: &str, delim: char, max_rows: usize) -> (Vec<Vec<String>>, usize, bool) {
+fn parse_delimited_table(
+    text: &str,
+    delim: char,
+    max_rows: usize,
+) -> (Vec<Vec<String>>, usize, bool) {
     let clean = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut total_rows = 0usize;
@@ -889,8 +1153,13 @@ fn parse_delimited_table(text: &str, delim: char, max_rows: usize) -> (Vec<Vec<S
     (rows, total_rows, truncated)
 }
 
-fn convert_legacy_office_to_ooxml(src: &std::path::Path, target_ext: &str) -> Result<PathBuf, String> {
-    let parent = src.parent().ok_or_else(|| "invalid cache path".to_owned())?;
+fn convert_legacy_office_to_ooxml(
+    src: &std::path::Path,
+    target_ext: &str,
+) -> Result<PathBuf, String> {
+    let parent = src
+        .parent()
+        .ok_or_else(|| "invalid cache path".to_owned())?;
     let stem = src
         .file_stem()
         .and_then(|s| s.to_str())
@@ -965,7 +1234,10 @@ pub async fn get_file_preview(
 
         if meta.is_image
             || mime_lower.starts_with("image/")
-            || matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" | "ico")
+            || matches!(
+                ext,
+                "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" | "ico"
+            )
         {
             return json!({
                 "kind": "image",
@@ -1115,7 +1387,12 @@ pub async fn get_file_preview(
         })
     })
     .await
-    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("preview task failed: {e}")))?;
+    .map_err(|e| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("preview task failed: {e}"),
+        )
+    })?;
 
     Ok(Json(preview))
 }
