@@ -171,7 +171,7 @@ export function NeuralTopologyView({
   const flowStats = useMemo(() => {
     const rtMap = overview?.issue_runtime ?? {}
     let todo = 0
-    let inProgress = overview?.live_runs.length ?? 0
+    let inProgress = overview?.live_runs?.length ?? 0
     let inReview = 0
     let done = 0
     const activeItems: WorkIssue[] = []
@@ -196,7 +196,7 @@ export function NeuralTopologyView({
       done,
       spotlight: activeItems.slice(0, 3),
     }
-  }, [issues, overview?.issue_runtime, overview?.live_runs.length])
+  }, [issues, overview?.issue_runtime, overview?.live_runs?.length])
 
   const modelStats = useMemo(() => {
     const models = overview?.llm_health.models ?? []
@@ -390,7 +390,7 @@ export function NeuralTopologyView({
                   </h2>
                 </div>
                 <span className="font-mono text-[10.5px] tabular-nums text-status-online">
-                  {overview?.projects.length ?? 0} 个工作区
+                  {overview?.projects?.length ?? 0} 个工作区
                 </span>
               </div>
 
