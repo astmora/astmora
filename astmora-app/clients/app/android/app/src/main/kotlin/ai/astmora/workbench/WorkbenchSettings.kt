@@ -82,6 +82,7 @@ private enum class UpdateState { Idle, Checking, Current, Available, Downloading
 internal enum class SettingsSubPage {
     Home,
     Server,
+    Channels,
     ConfigCenter,
     Plugins,
     Appearance,
@@ -172,6 +173,15 @@ internal fun SettingsScreen(
                                 )
                                 CopilotDivider(colors)
                                 SettingsNavRow(
+                                    icon = R.drawable.ic_lucide_message_square,
+                                    title = "消息通道",
+                                    subtitle = "个人微信扫码、企业微信、飞书、Telegram 与 Webhook",
+                                    badge = "多通道",
+                                    active = false,
+                                    onClick = { openSubPage(SettingsSubPage.Channels) },
+                                )
+                                CopilotDivider(colors)
+                                SettingsNavRow(
                                     icon = R.drawable.ic_lucide_settings,
                                     title = "系统配置中心",
                                     subtitle = "API 渠道、启动环境变量与运行安全策略",
@@ -257,6 +267,17 @@ internal fun SettingsScreen(
                 MeshSettingsCard(
                     context = context,
                     onEndpointsChanged = onServerConfigChanged,
+                )
+            }
+
+            SettingsSubPage.Channels -> SettingsSubScreen(
+                title = "消息通道",
+                subtitle = "个人微信、企业微信、飞书、Telegram 与自定义 Webhook",
+                onBack = { openSubPage(SettingsSubPage.Home) },
+            ) {
+                ChannelsManagerPanel(
+                    context = context,
+                    serverConfigRevision = serverConfigRevision,
                 )
             }
 
@@ -961,6 +982,55 @@ private fun LocalRootServerCard(
     }
 }
 
+internal suspend fun redeemHostPairingInput(
+    context: Context,
+    rawInput: String,
+    target: DiscoveredHost? = null,
+): Result<Pair<String, List<ServerEndpoint>>> {
+    val clean = rawInput.trim()
+    if (clean.isEmpty()) {
+        return Result.failure(IllegalArgumentException("请输入或扫描配对二维码"))
+    }
+    val parsedPair = parseAstmoraPairingUri(clean)
+    if (parsedPair != null) {
+        return WorkbenchApi.exchangePairingUri(context, clean).map { updated ->
+            parsedPair.name to updated
+        }
+    }
+    if (isAstmoraMeshPairUri(clean)) {
+        val meshName = extractMeshPairParam(clean, "name")
+        val meshNodeId = extractMeshPairParam(clean, "node")
+        val localBase = LocalMeshClient.resolveLocalBaseUrl()
+        return LocalMeshClient.redeemPairInvite(localBase, clean).map { redeemedMsg ->
+            if (meshNodeId.isNotBlank()) {
+                LocalMeshClient.openTunnel(localBase, meshNodeId).onSuccess { tunnel ->
+                    ServerEndpointStore.upsertMeshTunnelEndpoint(
+                        context = context,
+                        nodeId = tunnel.nodeId,
+                        nodeName = meshName.ifBlank { tunnel.nodeId.take(12) },
+                        localUrl = tunnel.localUrl,
+                        activate = true,
+                    )
+                }
+            }
+            val label = meshName.ifBlank { redeemedMsg }
+            label to ServerEndpointStore.endpoints(context)
+        }
+    }
+    if (target != null && target.baseUrl.isNotBlank() && clean.none { it.isWhitespace() }) {
+        return WorkbenchApi.exchangePairingCodeAt(
+            context = context,
+            baseUrl = target.baseUrl,
+            code = clean,
+            fallbackDaemonId = target.daemonId,
+            fallbackName = target.name,
+        ).map { updated ->
+            target.name to updated
+        }
+    }
+    return Result.failure(IllegalArgumentException("未识别为有效的 astmora://pair?... 或 astmora://mesh-pair?... 链接"))
+}
+
 @Composable
 internal fun PairUriImportDialog(
     context: Context,
@@ -989,6 +1059,44 @@ internal fun PairUriImportDialog(
         }
     }
 
+    fun submitPairing(rawInput: String) {
+        if (pairing) return
+        pairing = true
+        errorMessage = ""
+        scope.launch {
+            redeemHostPairingInput(context = context, rawInput = rawInput, target = target).fold(
+                onSuccess = { (_, updated) ->
+                    pairing = false
+                    onPaired(updated)
+                },
+                onFailure = { err ->
+                    pairing = false
+                    errorMessage = err.message ?: "配对失败"
+                },
+            )
+        }
+    }
+
+    fun handleQrScanned(scanned: String) {
+        val clean = scanned.trim()
+        uriDraft = clean
+        errorMessage = ""
+        val validScan = parseAstmoraPairingUri(clean) != null ||
+            isAstmoraMeshPairUri(clean) ||
+            (target != null && target.baseUrl.isNotBlank() && clean.isNotEmpty() && clean.none { it.isWhitespace() })
+        if (validScan) {
+            submitPairing(clean)
+        } else {
+            errorMessage = "未识别为有效的 astmora://pair?... 或 astmora://mesh-pair?... 链接"
+        }
+    }
+
+    val launchCameraScan = rememberQrScanner(
+        prompt = "扫描电脑端 Astmora 配对二维码",
+        onScanned = ::handleQrScanned,
+    )
+    val launchAlbumScan = rememberAlbumQrPicker(onScanned = ::handleQrScanned)
+
     Dialog(
         onDismissRequest = { if (!pairing) onDismiss() },
         properties = DialogProperties(usePlatformDefaultWidth = false),
@@ -1007,20 +1115,59 @@ internal fun PairUriImportDialog(
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
-                    text = if (target != null) "配对主机：${target.name}" else "通过配对码添加主机",
+                    text = if (target != null) "配对主机：${target.name}" else "添加或配对主机",
                     color = colors.foreground,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Medium,
                 )
                 Text(
                     text = if (target != null) {
-                        "该主机开启了远端访问鉴权。请在主机上执行 `astmora pair` 或在电脑端「设备配对」中获取配对码，输入后即可切换。"
+                        "该主机开启了远端访问鉴权。可扫描电脑端「设备配对」二维码，或输入配对码直接完成配对。"
                     } else {
-                        "支持粘贴电脑端 astmora://pair?... 或 astmora://mesh-pair?... 链接，自动添加主机或接入跨网 Mesh 隧道。"
+                        "支持相机扫码、相册识别或粘贴电脑端 astmora://pair?... / astmora://mesh-pair?... 链接，自动配对并切换主机。"
                     },
                     color = colors.mutedForeground,
                     fontSize = 12.sp,
                 )
+            }
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(colors.foreground)
+                        .clickable(enabled = !pairing) { launchCameraScan() }
+                        .padding(vertical = 9.dp),
+                ) {
+                    Text(
+                        text = "相机扫码",
+                        color = colors.background,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(colors.muted)
+                        .border(1.dp, colors.border, RoundedCornerShape(9.dp))
+                        .clickable(enabled = !pairing) { launchAlbumScan() }
+                        .padding(vertical = 9.dp),
+                ) {
+                    Text(
+                        text = "相册识别",
+                        color = colors.foreground,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1175,65 +1322,7 @@ internal fun PairUriImportDialog(
                         .widthIn(min = 84.dp)
                         .clip(RoundedCornerShape(6.dp))
                         .background(if (canConfirm) colors.brand else colors.muted)
-                        .clickable(enabled = canConfirm) {
-                            pairing = true
-                            errorMessage = ""
-                            scope.launch {
-                                if (bareCode.isNotEmpty() && target != null && parsedPreview == null) {
-                                    WorkbenchApi.exchangePairingCodeAt(
-                                        context = context,
-                                        baseUrl = target.baseUrl,
-                                        code = bareCode,
-                                        fallbackDaemonId = target.daemonId,
-                                        fallbackName = target.name,
-                                    ).fold(
-                                        onSuccess = { updated ->
-                                            pairing = false
-                                            onPaired(updated)
-                                        },
-                                        onFailure = { err ->
-                                            pairing = false
-                                            errorMessage = err.message ?: "配对失败"
-                                        },
-                                    )
-                                } else if (isMeshUri) {
-                                    val localBase = LocalMeshClient.resolveLocalBaseUrl()
-                                    LocalMeshClient.redeemPairInvite(localBase, uriDraft).fold(
-                                        onSuccess = {
-                                            if (meshPeerNodeId.isNotBlank()) {
-                                                LocalMeshClient.openTunnel(localBase, meshPeerNodeId)
-                                                    .onSuccess { tunnel ->
-                                                        ServerEndpointStore.upsertMeshTunnelEndpoint(
-                                                            context = context,
-                                                            nodeId = tunnel.nodeId,
-                                                            nodeName = meshPeerName.ifBlank { tunnel.nodeId.take(12) },
-                                                            localUrl = tunnel.localUrl,
-                                                            activate = true,
-                                                        )
-                                                    }
-                                            }
-                                            pairing = false
-                                            onPaired(ServerEndpointStore.endpoints(context))
-                                        },
-                                        onFailure = { err ->
-                                            pairing = false
-                                            errorMessage = err.message ?: "Mesh 配对失败"
-                                        },
-                                    )
-                                } else {
-                                    WorkbenchApi.exchangePairingUri(context, uriDraft).fold(
-                                        onSuccess = { updated ->
-                                            pairing = false
-                                            onPaired(updated)
-                                        },
-                                        onFailure = { err ->
-                                            pairing = false
-                                            errorMessage = err.message ?: "配对失败"
-                                        },
-                                    )
-                                }
-                            }
-                        }
+                        .clickable(enabled = canConfirm) { submitPairing(uriDraft) }
                         .padding(horizontal = 12.dp),
                 ) {
                     Text(

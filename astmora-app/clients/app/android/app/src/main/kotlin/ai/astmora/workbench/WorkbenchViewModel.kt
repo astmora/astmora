@@ -3,6 +3,7 @@ package ai.astmora.workbench
 import android.content.Context
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
+import android.os.SystemClock
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -20,13 +21,38 @@ internal data class WorkbenchUiState(
     val selectedAgentId: String = "",
     val selectedSessionId: String = "",
     val chatOpen: Boolean = false,
+    val returnSection: WorkbenchSection? = null,
     val serverConfigRevision: Int = 0,
     val previews: Map<String, RosterPreview> = emptyMap(),
 )
 
+/** 命令面板浮层（服务通知/全局看板）请求：待 [WorkbenchRoot] 消费，Back 回 [from] 核心页。 */
+@Immutable
+internal data class WorkbenchOverlayRequest(
+    val kind: OverlayKind,
+    val from: WorkbenchSection,
+) {
+    enum class OverlayKind { Notices, GlobalBoard }
+}
+
 internal class WorkbenchViewModel : ViewModel() {
     private val _uiState = MutableStateFlow(initialUiState())
     val uiState: StateFlow<WorkbenchUiState> = _uiState.asStateFlow()
+
+    /** 页签点击去抖（工单 #28）：距上次已生效点击不足 150ms 的新点击直接忽略。 */
+    private var lastTabClickAt: Long = 0L
+
+    private fun WorkbenchUiState.toNav() = WorkbenchNavState(section, chatOpen, returnSection)
+
+    private fun WorkbenchUiState.withNav(nav: WorkbenchNavState) = copy(
+        section = nav.section,
+        chatOpen = nav.chatOpen,
+        returnSection = nav.returnSection,
+    )
+
+    /** 挂起的浮层打开请求（服务通知/全局看板，带来源核心页）。 */
+    private val _overlayRequest = MutableStateFlow<WorkbenchOverlayRequest?>(null)
+    val overlayRequest: StateFlow<WorkbenchOverlayRequest?> = _overlayRequest.asStateFlow()
 
     private fun initialUiState(): WorkbenchUiState {
         val cachedAgents = WorkbenchCacheDb.readAgents()
@@ -69,25 +95,46 @@ internal class WorkbenchViewModel : ViewModel() {
 
     fun openAgent(id: String, session: String = "") {
         _uiState.update { state ->
-            state.copy(
-                selectedAgentId = id,
-                selectedSessionId = session,
-                chatOpen = id.isNotBlank(),
-                section = WorkbenchSection.Messages,
-            )
+            state.withNav(reduceNav(state.toNav(), WorkbenchNavAction.OpenAgent(id))).let {
+                it.copy(selectedAgentId = id, selectedSessionId = session)
+            }
         }
     }
 
     fun closeChat() {
-        _uiState.update { it.copy(chatOpen = false) }
+        _uiState.update { state ->
+            state.withNav(reduceNav(state.toNav(), WorkbenchNavAction.CloseChat))
+        }
     }
 
+    /** 页签切换：确定性落点 + 去抖（150ms 窗口内只生效第一次）。 */
     fun selectSection(next: WorkbenchSection) {
+        if (!shouldAcceptTabClick(SystemClock.elapsedRealtime() - lastTabClickAt)) return
+        lastTabClickAt = SystemClock.elapsedRealtime()
         _uiState.update { state ->
-            state.copy(
-                section = next,
-                chatOpen = if (next == WorkbenchSection.Messages) false else state.chatOpen,
-            )
+            state.withNav(reduceNav(state.toNav(), WorkbenchNavAction.SelectSection(next)))
+        }
+    }
+
+    /** 命令面板打开浮层：强制回消息宿主页并记录来源，供 Back 分层回退。 */
+    fun openOverlay(kind: WorkbenchOverlayRequest.OverlayKind) {
+        if (!shouldAcceptTabClick(SystemClock.elapsedRealtime() - lastTabClickAt)) return
+        lastTabClickAt = SystemClock.elapsedRealtime()
+        val source = _uiState.value.section
+        _uiState.update { state ->
+            state.withNav(reduceNav(state.toNav(), WorkbenchNavAction.OpenOverlayFrom(source)))
+        }
+        _overlayRequest.value = WorkbenchOverlayRequest(kind, source)
+    }
+
+    fun consumeOverlayRequest() {
+        _overlayRequest.value = null
+    }
+
+    /** 浮层 Back：回到来源核心页（无来源则留在消息根）。 */
+    fun returnToOverlaySource() {
+        _uiState.update { state ->
+            state.withNav(reduceNav(state.toNav(), WorkbenchNavAction.ReturnToSource))
         }
     }
 

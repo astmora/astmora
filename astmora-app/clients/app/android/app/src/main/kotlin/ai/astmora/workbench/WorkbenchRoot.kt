@@ -128,6 +128,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.graphicsLayer
@@ -136,11 +137,16 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -212,23 +218,7 @@ private data class PendingAttachment(
     val bytes: ByteArray,
 )
 
-private val facePalette = listOf(
-    Color(0xFF7A6AA8),
-    Color(0xFF3D7EA6),
-    Color(0xFF388068),
-    Color(0xFFA4673A),
-    Color(0xFFB05C80),
-    Color(0xFF6A70B8),
-    Color(0xFF368080),
-    Color(0xFFB06260),
-    Color(0xFF8F7838),
-    Color(0xFF5179B0),
-)
-
-internal fun faceColor(seed: String): Color {
-    val hash = seed.fold(0L) { value, char -> (value * 31L + char.code) and 0xFFFFFFFFL }
-    return facePalette[(hash % facePalette.size).toInt()]
-}
+internal fun faceColor(seed: String): Color = resolveAvatarColor(seed)
 
 internal data class PendingComposerPrefill(
     val agentId: String,
@@ -264,8 +254,9 @@ fun WorkbenchRoot(
     var unreadNoticeCount by remember { mutableIntStateOf(0) }
     var unreadGroupCount by remember { mutableIntStateOf(0) }
     var openCapabilityCenterOnContacts by remember { mutableStateOf(false) }
-    var openNoticesRequested by remember { mutableStateOf(false) }
-    var openGlobalBoardRequested by remember { mutableStateOf(false) }
+    // 工单 #28：浮层打开请求与「来源核心页」统一由 ViewModel 持有（openOverlay），
+    // Back 分层回退使用 returnToOverlaySource()，不再固定掉回消息根。
+    val overlayRequest by viewModel.overlayRequest.collectAsStateWithLifecycle()
     var globalApprovals by remember { mutableStateOf<List<SecurityApprovalItem>>(emptyList()) }
     var globalChoices by remember { mutableStateOf<List<ChoiceCardItem>>(emptyList()) }
     var minimizedDecisionKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
@@ -549,10 +540,10 @@ fun WorkbenchRoot(
                             reconnecting = bridgeOfflineNotice,
                             serverConfigRevision = uiState.serverConfigRevision,
                             previews = uiState.previews,
-                            openNoticesRequest = openNoticesRequested,
-                            onClearOpenNoticesRequest = { openNoticesRequested = false },
-                            openGlobalBoardRequest = openGlobalBoardRequested,
-                            onClearOpenGlobalBoardRequest = { openGlobalBoardRequested = false },
+                            openNoticesRequest = overlayRequest?.kind == WorkbenchOverlayRequest.OverlayKind.Notices,
+                            onClearOpenNoticesRequest = { viewModel.consumeOverlayRequest() },
+                            openGlobalBoardRequest = overlayRequest?.kind == WorkbenchOverlayRequest.OverlayKind.GlobalBoard,
+                            onClearOpenGlobalBoardRequest = { viewModel.consumeOverlayRequest() },
                             onUnreadNoticeCount = { unreadNoticeCount = it },
                             onUnreadGroupCount = { unreadGroupCount = it },
                             onOpenCommandPalette = { commandPaletteOpen = true },
@@ -560,6 +551,8 @@ fun WorkbenchRoot(
                             onRefresh = viewModel::reloadAgents,
                             onOpenAgent = ::openAgent,
                             groupRefreshTrigger = groupRefreshTrigger,
+                            overlayReturnTarget = uiState.returnSection,
+                            onOverlayReturnToSource = { viewModel.returnToOverlaySource() },
                             onOpenGroup = { grp ->
                                 haptics.tick()
                                 focusManager.clearFocus()
@@ -809,13 +802,11 @@ fun WorkbenchRoot(
                 when (dest) {
                     PaletteDestination.Notices -> {
                         viewModel.closeChat()
-                        viewModel.selectSection(WorkbenchSection.Messages)
-                        openNoticesRequested = true
+                        viewModel.openOverlay(WorkbenchOverlayRequest.OverlayKind.Notices)
                     }
                     PaletteDestination.GlobalBoard -> {
                         viewModel.closeChat()
-                        viewModel.selectSection(WorkbenchSection.Messages)
-                        openGlobalBoardRequested = true
+                        viewModel.openOverlay(WorkbenchOverlayRequest.OverlayKind.GlobalBoard)
                     }
                     PaletteDestination.Plugins -> {
                         viewModel.closeChat()
@@ -930,6 +921,9 @@ private fun GlobalDecisionDialog(
     }
     val sessionLabel = when {
         entry.sessionId.isBlank() || entry.sessionId == "main" || entry.sessionId == "user:${entry.agentId}" -> "主会话"
+        entry.sessionId == "mind-tactical" -> "统筹调度脑"
+        entry.sessionId == "mind-ops" -> "守门自愈脑"
+        entry.sessionId == "mind-strategy" -> "战略反思脑"
         entry.sessionId.startsWith("fork:") -> "分支 · ${entry.sessionId.removePrefix("fork:").take(8)}"
         else -> entry.sessionId
     }
@@ -1101,6 +1095,8 @@ private fun MessagesScreen(
     groupRefreshTrigger: Int = 0,
     onOpenGroup: (GroupItemData) -> Unit = {},
     onServerConfigChanged: () -> Unit = {},
+    overlayReturnTarget: WorkbenchSection? = null,
+    onOverlayReturnToSource: () -> Unit = {},
 ) {
     val colors = LocalWorkbenchColors.current
     val context = LocalContext.current
@@ -1137,19 +1133,14 @@ private fun MessagesScreen(
         }
         transcriptHits = localCombined.values.take(12)
         // Also merge server-side FTS5 full history search results so older/uncached chats are searchable.
-        WorkbenchApi.searchServerHistory(needle, limit = 12).onSuccess { remoteHits ->
+        WorkbenchApi.searchServerHistory(needle, limit = 30).onSuccess { remoteHits ->
             if (remoteHits.isEmpty()) return@onSuccess
             val merged = LinkedHashMap(localCombined)
             remoteHits.forEach { row ->
-                val k = "${row.agentId}\u0000${row.sessionId}"
+                val hit = toTranscriptSearchHit(row, needle) ?: return@forEach
+                val k = "${hit.agentId}\u0000${hit.sessionId}"
                 if (!merged.containsKey(k)) {
-                    val snippet = row.content.replace(Regex("\\s+"), " ").trim().take(120)
-                    merged[k] = TranscriptSearchHit(
-                        agentId = row.agentId,
-                        sessionId = row.sessionId,
-                        snippet = snippet,
-                        at = row.createdAt,
-                    )
+                    merged[k] = hit
                 }
             }
             transcriptHits = merged.values.take(16)
@@ -1160,6 +1151,16 @@ private fun MessagesScreen(
     var noticesLoading by remember { mutableStateOf(false) }
     var noticesOpen by remember { mutableStateOf(false) }
     var globalBoardOpen by remember { mutableStateOf(false) }
+
+    // 工单 #28 / M1-E1：浮层（服务通知 / 全局看板）分层 Back。
+    // 以非消息核心页为来源打开的浮层，Back 回「来源核心页」而非固定掉回消息根；
+    // 在消息页原地打开（来源 == Messages）时保持旧行为（浮层自身 onBack 关闭即落回消息根）。
+    BackHandler(enabled = overlayReturnTarget != null && (noticesOpen || globalBoardOpen)) {
+        haptics.tick()
+        noticesOpen = false
+        globalBoardOpen = false
+        onOverlayReturnToSource()
+    }
     var groupsMeta by remember { mutableStateOf(GroupListMetaData()) }
     var createGroupOpen by remember { mutableStateOf(false) }
     var joinGroupOpen by remember { mutableStateOf(false) }
@@ -1185,10 +1186,32 @@ private fun MessagesScreen(
     }
 
     val quickScanGroupQr = rememberQrScanner(
-        prompt = "扫描电脑或好友的 Astmora 群聊邀请二维码",
+        prompt = "扫描 Astmora 主机配对或群聊二维码",
         onScanned = { scanned ->
+            val clean = scanned.trim()
             scope.launch {
-                GroupChatApi.joinByInvite(scanned, "").fold(
+                if (parseAstmoraPairingUri(clean) != null || isAstmoraMeshPairUri(clean)) {
+                    redeemHostPairingInput(context = context, rawInput = clean).fold(
+                        onSuccess = { (hostName, _) ->
+                            onServerConfigChanged()
+                            refreshTrigger += 1
+                            android.widget.Toast.makeText(
+                                context,
+                                "已配对并切换到主机：$hostName",
+                                android.widget.Toast.LENGTH_SHORT,
+                            ).show()
+                        },
+                        onFailure = { err ->
+                            android.widget.Toast.makeText(
+                                context,
+                                err.message ?: "主机配对二维码无效",
+                                android.widget.Toast.LENGTH_SHORT,
+                            ).show()
+                        },
+                    )
+                    return@launch
+                }
+                GroupChatApi.joinByInvite(clean, "").fold(
                     onSuccess = { (gid, enteredNow) ->
                         reloadGroups()
                         android.widget.Toast.makeText(
@@ -1218,7 +1241,7 @@ private fun MessagesScreen(
     fun reloadNotices() {
         scope.launch {
             noticesLoading = true
-            WorkbenchApi.listServiceNotices(60).onSuccess {
+            WorkbenchApi.listServiceNotices(200).onSuccess {
                 notices = it
                 onUnreadNoticeCount(it.unreadCount)
             }
@@ -1279,7 +1302,13 @@ private fun MessagesScreen(
     val visible = remember(sorted, resolvedPreviews, query, filter) {
         val needle = query.trim().lowercase(Locale.getDefault())
         sorted.filter { agent ->
-            val matchesQuery = needle.isBlank() || listOf(displayName(agent), agent.role, agent.id)
+            val matchesQuery = needle.isBlank() || listOf(
+                displayName(agent),
+                agent.nickname,
+                agent.name,
+                agent.role,
+                agent.id,
+            )
                 .joinToString(" ")
                 .lowercase(Locale.getDefault())
                 .contains(needle)
@@ -1371,7 +1400,7 @@ private fun MessagesScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    if (hostSpaces.size > 1) {
+                    if (hostSpaces.isNotEmpty()) {
                         Box {
                             Box(
                                 contentAlignment = Alignment.Center,
@@ -1386,7 +1415,7 @@ private fun MessagesScreen(
                             ) {
                                 Icon(
                                     painter = painterResource(R.drawable.ic_lucide_server),
-                                    contentDescription = "切换主机空间",
+                                    contentDescription = "切换或扫码添加主机",
                                     tint = colors.brandBright,
                                     modifier = Modifier.size(16.dp),
                                 )
@@ -1412,6 +1441,14 @@ private fun MessagesScreen(
                                             ).show()
                                         }
                                     }
+                                }
+                                ThemedMenuItem(
+                                    label = "扫码添加主机",
+                                    selected = false,
+                                    brand = false,
+                                ) {
+                                    spaceMenuOpen = false
+                                    quickScanGroupQr()
                                 }
                             }
                         }
@@ -1482,6 +1519,14 @@ private fun MessagesScreen(
                 },
                 onDismiss = { globalBoardOpen = false },
             )
+            // 工单 #28：全局看板浮层 Back 同样走分层回退（来源非消息页时回来源核心页）。
+            if (overlayReturnTarget != null) {
+                BackHandler(enabled = true) {
+                    haptics.tick()
+                    globalBoardOpen = false
+                    onOverlayReturnToSource()
+                }
+            }
         }
         AnimatedVisibility(
             visible = reconnecting || (error.isNotBlank() && agents.isNotEmpty()),
@@ -1669,7 +1714,11 @@ private fun MessagesScreen(
         ServiceNoticesOverlayScreen(
             notices = notices,
             loading = noticesLoading,
-            onBack = { noticesOpen = false },
+            onBack = {
+                noticesOpen = false
+                // 工单 #28：通知浮层若以非消息核心页为来源打开，Back 回来源核心页。
+                if (overlayReturnTarget != null) onOverlayReturnToSource()
+            },
             onRefresh = ::reloadNotices,
             onMarkAllRead = {
                 scope.launch {
@@ -2146,6 +2195,7 @@ private fun ChatScreen(
     val sending = currentTurn.sending
     val currentSending = rememberUpdatedState(sending)
     var remoteRun by remember(agent.id, session) { mutableStateOf<RemoteChatRun?>(null) }
+    var liveTurnUsage by remember(agent.id, session) { mutableStateOf<TurnTokenUsage?>(null) }
     var localHandledSeq by remember(agent.id, session) { mutableLongStateOf(-1L) }
     val error = currentTurn.error
     var settingsError by remember(agent.id) { mutableStateOf("") }
@@ -2370,6 +2420,7 @@ private fun ChatScreen(
             pendingRemoteRun[0] = null
             lastRemoteCommitMs[0] = nowMs
             remoteRun = resolution.remoteRun
+            resolution.remoteRun?.usage?.let { liveTurnUsage = it }
             resolution.completedSteps?.let { completedSteps = it }
             resolution.liveError?.let { liveErr ->
                 updateSessionTurn(watchedSession) { it.copy(error = liveErr) }
@@ -2396,6 +2447,7 @@ private fun ChatScreen(
         if (active.assistantEntryId.isBlank() || journal.any { it.id == active.assistantEntryId }) {
             completedSteps = active.steps
             remoteRun = null
+            liveTurnUsage = null
         }
     }
     var workClients by remember(agent.id) { mutableStateOf<List<WorkClient>>(emptyList()) }
@@ -2496,10 +2548,43 @@ private fun ChatScreen(
     val lines = remember(transcript) {
         transcript.filter { line -> line.side != MessageSide.Note || line.text.isNotBlank() }
     }
+    val lineKeys = remember(lines) {
+        val seen = HashSet<String>(lines.size)
+        lines.mapIndexed { index, item ->
+            val base = item.id.ifBlank { "message-$index" }
+            if (seen.add(base)) base else "$base#$index"
+        }
+    }
+    val currentLineKeys = rememberUpdatedState(lineKeys)
     val listState = key(agent.id, session) {
-        rememberLazyListState(initialFirstVisibleItemIndex = lines.lastIndex.coerceAtLeast(0))
+        rememberLazyListState(
+            initialFirstVisibleItemIndex = lines.lastIndex.coerceAtLeast(0),
+            initialFirstVisibleItemScrollOffset = if (lines.isNotEmpty()) 100_000 else 0,
+        )
     }
     val forkBridge = remember(agent.id) { MessageFork() }
+
+    val suppressFollow = remember(agent.id, session) { booleanArrayOf(false) }
+    val userDraggedTowardBottom = remember(agent.id, session) { booleanArrayOf(false) }
+    var hasUnreadReply by remember(agent.id, session) { mutableStateOf(false) }
+    var lastSeenTailReplyId by remember(agent.id, session) { mutableStateOf("") }
+    var lastLoadEarlierOldestId by remember(agent.id, session) { mutableStateOf("") }
+    val currentImeVisible = rememberUpdatedState(imeVisible)
+    val density = LocalDensity.current
+    val bottomSnapThresholdPx = with(density) { 24.dp.roundToPx() }.coerceAtLeast(CHAT_BOTTOM_SNAP_THRESHOLD_PX)
+
+    fun currentDistanceToBottomPx(): Int {
+        val layout = listState.layoutInfo
+        val last = layout.visibleItemsInfo.lastOrNull()
+        return distanceToChatBottomPx(
+            totalItemsCount = layout.totalItemsCount,
+            lastVisibleIndex = last?.index,
+            lastVisibleEndOffset = last?.let { it.offset + it.size },
+            viewportEndOffset = layout.viewportEndOffset,
+            canScrollForward = listState.canScrollForward,
+            afterContentPadding = layout.afterContentPadding,
+        )
+    }
 
     fun loadEarlier() {
         if (loadingEarlier || !hasMore) return
@@ -2507,48 +2592,102 @@ private fun ChatScreen(
         val targetSession = session
         val baseJournal = journal
         val oldest = baseJournal.firstOrNull { it.id.isNotBlank() }?.id ?: return
+        lastLoadEarlierOldestId = oldest
         loadingEarlier = true
         followBottom = false
+        userDraggedTowardBottom[0] = false
         scope.launch {
-            val first = listState.firstVisibleItemIndex
-            val offset = listState.firstVisibleItemScrollOffset
-            val beforeCount = listState.layoutInfo.totalItemsCount
             WorkbenchApi.journal(targetAgentId, targetSession, limit = 24, before = oldest).fold(
                 onSuccess = { page ->
                     val seen = baseJournal.map { it.id }.toSet()
                     val older = page.messages.filter { it.id.isBlank() || it.id !in seen }
-                    rememberJournal(older + baseJournal, page.hasMore, targetAgentId, targetSession)
-                    if (isViewing(targetAgentId, targetSession)) {
+                    if (!isViewing(targetAgentId, targetSession)) {
+                        rememberJournal(older + baseJournal, page.hasMore, targetAgentId, targetSession)
+                        return@fold
+                    }
+                    if (older.isEmpty()) {
+                        rememberJournal(baseJournal, page.hasMore, targetAgentId, targetSession)
+                        loadingEarlier = false
+                        return@fold
+                    }
+                    // Capture the visible message anchor right before prepending so mid-flight user scrolls stay intact.
+                    val anchorItem = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key != "earlier-messages" }
+                    val anchorKey = anchorItem?.key as? String
+                    val anchorOffsetPx = anchorItem?.offset ?: 0
+                    val fallbackFirst = listState.firstVisibleItemIndex
+                    val fallbackOffset = listState.firstVisibleItemScrollOffset
+                    val beforeCount = listState.layoutInfo.totalItemsCount
+                    suppressFollow[0] = true
+                    try {
+                        rememberJournal(older + baseJournal, page.hasMore, targetAgentId, targetSession)
+                        loadingEarlier = false
                         withFrameNanos { }
-                        val added = (listState.layoutInfo.totalItemsCount - beforeCount).coerceAtLeast(0)
-                        if (added > 0) listState.scrollToItem(first + added, offset)
+                        val newAnchorIndex = computePrependedAnchorIndex(
+                            anchorKey = anchorKey,
+                            updatedMessageKeys = currentLineKeys.value,
+                            hasEarlierHeader = page.hasMore,
+                            fallbackFirstVisibleIndex = fallbackFirst,
+                            beforeTotalCount = beforeCount,
+                            afterTotalCount = listState.layoutInfo.totalItemsCount,
+                        )
+                        if (anchorItem != null) {
+                            if (anchorOffsetPx <= 0) {
+                                listState.scrollToItem(newAnchorIndex, -anchorOffsetPx)
+                            } else {
+                                listState.scrollToItem(newAnchorIndex, 0)
+                                listState.scroll { scrollBy(-anchorOffsetPx.toFloat()) }
+                            }
+                        } else {
+                            listState.scrollToItem(newAnchorIndex, fallbackOffset)
+                        }
+                        withFrameNanos { }
+                    } finally {
+                        suppressFollow[0] = false
                     }
                 },
                 onFailure = { err ->
+                    if (isViewing(targetAgentId, targetSession)) {
+                        lastLoadEarlierOldestId = ""
+                        loadingEarlier = false
+                    }
                     updateSessionTurn(targetSession) {
                         it.copy(error = err.message ?: "更早的消息没有读到")
                     }
                 },
             )
-            if (isViewing(targetAgentId, targetSession)) {
-                loadingEarlier = false
-            }
         }
     }
 
-    val suppressFollow = remember(agent.id, session) { booleanArrayOf(false) }
-
-    LaunchedEffect(listState) {
-        snapshotFlow { listState.isScrollInProgress to listState.canScrollForward }.collect { (scrolling, canScrollFwd) ->
-            if (suppressFollow[0]) return@collect
-            if (canScrollFwd && scrolling) {
-                val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
-                if (lastVisible < listState.layoutInfo.totalItemsCount - 2) {
-                    followBottom = false
-                }
-            } else if (!scrolling && listState.layoutInfo.totalItemsCount > 0) {
-                val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
-                followBottom = lastVisible >= listState.layoutInfo.totalItemsCount - 2
+    LaunchedEffect(listState, bottomSnapThresholdPx) {
+        snapshotFlow {
+            val scrolling = listState.isScrollInProgress
+            val layout = listState.layoutInfo
+            val last = layout.visibleItemsInfo.lastOrNull()
+            val withinBottom = isWithinChatBottomThreshold(
+                totalItemsCount = layout.totalItemsCount,
+                lastVisibleIndex = last?.index,
+                lastVisibleEndOffset = last?.let { it.offset + it.size },
+                viewportEndOffset = layout.viewportEndOffset,
+                canScrollForward = listState.canScrollForward,
+                afterContentPadding = layout.afterContentPadding,
+                thresholdPx = bottomSnapThresholdPx,
+            )
+            scrolling to withinBottom
+        }.collect { (scrolling, withinBottom) ->
+            if (shouldReattachFollowOnSettle(
+                    followBottom = followBottom,
+                    isScrollInProgress = scrolling,
+                    suppressFollow = suppressFollow[0],
+                    loadingEarlier = loadingEarlier,
+                    userDraggedTowardBottom = userDraggedTowardBottom[0],
+                    withinBottomThreshold = withinBottom,
+                )
+            ) {
+                followBottom = true
+                hasUnreadReply = false
+                userDraggedTowardBottom[0] = false
+            } else if (!scrolling && !suppressFollow[0]) {
+                userDraggedTowardBottom[0] = false
             }
         }
     }
@@ -2556,29 +2695,64 @@ private fun ChatScreen(
     LaunchedEffect(listState, hasMore, initialPositioned) {
         snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
             .collect { (idx, off) ->
-                if (initialPositioned && hasMore && !loadingEarlier && idx == 0 && off <= 24) {
+                val oldestId = currentJournal.value.firstOrNull { it.id.isNotBlank() }?.id.orEmpty()
+                if (shouldAutoLoadEarlier(
+                        initialPositioned = initialPositioned,
+                        hasMore = hasMore,
+                        loadingEarlier = loadingEarlier,
+                        suppressFollow = suppressFollow[0],
+                        followBottom = followBottom,
+                        firstVisibleIndex = idx,
+                        firstVisibleOffset = off,
+                        oldestMessageId = oldestId,
+                        lastAttemptedOldestId = lastLoadEarlierOldestId,
+                    )
+                ) {
                     loadEarlier()
                 }
             }
     }
 
     suspend fun revealBottom(index: Int, jump: Boolean, animate: Boolean = false) {
-        val layout = listState.layoutInfo
-        val targetIdx = if (layout.totalItemsCount > 0) {
-            maxOf(index, layout.totalItemsCount - 1)
-        } else {
-            index
-        }
-        val tail = if (jump) null else layout.visibleItemsInfo.lastOrNull { it.index == targetIdx }
-        val overflow = if (tail == null) Int.MAX_VALUE else tail.offset + tail.size - layout.viewportEndOffset
-        if (!jump && tail != null && overflow <= 0) return
         suppressFollow[0] = true
         try {
+            val layout = listState.layoutInfo
+            val targetIdx = if (layout.totalItemsCount > 0) {
+                maxOf(index, layout.totalItemsCount - 1)
+            } else {
+                index.coerceAtLeast(0)
+            }
+            if (jump) {
+                listState.scrollToItem(targetIdx, 100_000)
+                withFrameNanos { }
+                val afterLayout = listState.layoutInfo
+                val afterTarget = (afterLayout.totalItemsCount - 1).coerceAtLeast(targetIdx)
+                val remaining = currentDistanceToBottomPx()
+                if (remaining > 0) {
+                    if (remaining < Int.MAX_VALUE && afterLayout.visibleItemsInfo.lastOrNull()?.index == afterTarget) {
+                        listState.scroll { scrollBy(remaining.toFloat()) }
+                    } else {
+                        listState.scrollToItem(afterTarget, 100_000)
+                    }
+                }
+                return
+            }
+            val remaining = currentDistanceToBottomPx()
+            if (remaining <= 0) return
             when {
-                jump -> listState.scrollToItem(targetIdx)
-                animate -> listState.animateScrollToItem(targetIdx)
-                tail != null -> listState.scroll { scrollBy(overflow.toFloat()) }
-                else -> listState.scroll { scrollBy(1_000_000f) }
+                animate -> {
+                    listState.animateScrollToItem(targetIdx)
+                    val postRemaining = currentDistanceToBottomPx()
+                    if (postRemaining > 0) {
+                        if (postRemaining < Int.MAX_VALUE) {
+                            listState.scroll { scrollBy(postRemaining.toFloat()) }
+                        } else {
+                            listState.scrollToItem(targetIdx, 100_000)
+                        }
+                    }
+                }
+                remaining < Int.MAX_VALUE -> listState.scroll { scrollBy(remaining.toFloat()) }
+                else -> listState.scrollToItem(targetIdx, 100_000)
             }
         } finally {
             withFrameNanos { }
@@ -2637,8 +2811,13 @@ private fun ChatScreen(
     LaunchedEffect(agent.id, session, listState) {
         var prevHeight = 0
         snapshotFlow { listState.layoutInfo.viewportSize.height }.collect { currHeight ->
-            if (prevHeight > 0 && currHeight > 0 && currHeight < prevHeight && initialPositioned) {
-                val shrinkPx = (prevHeight - currHeight).toFloat()
+            val shrinkPx = viewportShrinkScrollDeltaPx(
+                previousHeightPx = prevHeight,
+                currentHeightPx = currHeight,
+                initialPositioned = initialPositioned,
+                followBottom = followBottom,
+            )
+            if (shrinkPx > 0f) {
                 suppressFollow[0] = true
                 try {
                     listState.scroll { scrollBy(shrinkPx) }
@@ -2646,12 +2825,21 @@ private fun ChatScreen(
                     withFrameNanos { }
                     suppressFollow[0] = false
                 }
-                if (followBottom) {
-                    val bottomSentinel = computeBottomSentinelIndex()
-                    if (bottomSentinel > 0) revealBottom(bottomSentinel, jump = false)
-                }
+                val bottomSentinel = computeBottomSentinelIndex()
+                if (bottomSentinel > 0) revealBottom(bottomSentinel, jump = false)
             }
             if (currHeight > 0) prevHeight = currHeight
+        }
+    }
+
+    LaunchedEffect(agent.id, session, lines, followBottom, initialPositioned) {
+        val latestTheirsId = lines.lastOrNull { it.side == MessageSide.Theirs }?.id.orEmpty()
+        if (followBottom || !initialPositioned) {
+            hasUnreadReply = false
+            lastSeenTailReplyId = latestTheirsId
+        } else if (latestTheirsId.isNotBlank() && latestTheirsId != lastSeenTailReplyId) {
+            hasUnreadReply = true
+            lastSeenTailReplyId = latestTheirsId
         }
     }
 
@@ -2676,6 +2864,8 @@ private fun ChatScreen(
         val targetSession = session
         haptics.tap()
         followBottom = true
+        hasUnreadReply = false
+        userDraggedTowardBottom[0] = false
         updateSessionTurn(targetSession) {
             it.copy(
                 pending = message,
@@ -2764,6 +2954,12 @@ private fun ChatScreen(
                             )
                         }
                     }
+                    "usage" -> {
+                        // 系统端 liveUsage：运行中实时展示 token 用量摘要
+                        if (event.usage != null && isViewing(targetAgentId, targetSession)) {
+                            liveTurnUsage = event.usage
+                        }
+                    }
                     "error" -> {
                         val errMsg = event.message.ifBlank { "没有写完" }
                         updateSessionTurn(targetSession) { it.copy(error = errMsg) }
@@ -2785,6 +2981,7 @@ private fun ChatScreen(
                         completedSteps = bufferedSteps
                         quotedReply = ""
                     }
+                    liveTurnUsage = null
                     reloadJournal(targetAgentId, targetSession)
                     reloadBoard()
                     reloadContextTelemetry(targetSession)
@@ -3269,14 +3466,43 @@ private fun ChatScreen(
                 }
             },
         )
-        val showScrollToBottom by remember {
-            derivedStateOf { (!followBottom || listState.canScrollForward) && lines.size > 2 }
+        val keyboardController = LocalSoftwareKeyboardController.current
+        val chatScrollNestedConnection = remember(listState, focusManager, keyboardController) {
+            object : NestedScrollConnection {
+                override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                    val isUser = source == NestedScrollSource.UserInput
+                    val canScroll = listState.canScrollBackward || listState.canScrollForward
+                    if (shouldDetachFollowOnPreScroll(available.y, isUserInput = isUser, canScroll = canScroll)) {
+                        followBottom = false
+                        userDraggedTowardBottom[0] = false
+                        if (currentImeVisible.value) {
+                            keyboardController?.hide()
+                            focusManager.clearFocus()
+                        }
+                    } else if (isUser && available.y < 0f) {
+                        userDraggedTowardBottom[0] = true
+                    }
+                    return Offset.Zero
+                }
+            }
         }
-        val lineKeys = remember(lines) {
-            val seen = HashSet<String>(lines.size)
-            lines.mapIndexed { index, item ->
-                val base = item.id.ifBlank { "message-$index" }
-                if (seen.add(base)) base else "$base#$index"
+        val scrollToBottomPillMode by remember(
+            initialPositioned,
+            followBottom,
+            effectiveSending,
+            hasUnreadReply,
+            bottomSnapThresholdPx,
+        ) {
+            derivedStateOf {
+                resolveScrollToBottomPillMode(
+                    initialPositioned = initialPositioned,
+                    followBottom = followBottom,
+                    canScrollForward = listState.canScrollForward,
+                    distanceToBottomPx = currentDistanceToBottomPx(),
+                    streaming = effectiveSending,
+                    hasUnreadReply = hasUnreadReply,
+                    showThresholdPx = bottomSnapThresholdPx,
+                )
             }
         }
         val onOpenProcessDrawer = remember(haptics) {
@@ -3371,7 +3597,8 @@ private fun ChatScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier
                 .fillMaxSize()
-                .background(colors.chat),
+                .background(colors.chat)
+                .nestedScroll(chatScrollNestedConnection),
         ) {
             if (hasMore || loadingEarlier) {
                 item(key = "earlier-messages") {
@@ -3480,20 +3707,6 @@ private fun ChatScreen(
                     }
                 }
             }
-            if (effectiveSending) {
-                item(key = "inline-live-capsule") {
-                    Box(modifier = Modifier.animateItem()) {
-                        InlineLiveTurnCapsule(
-                            steps = activeSteps,
-                            startedAtMs = activeRunStartedAtMs,
-                            onClick = {
-                                windowsOpen = false
-                                processOpen = true
-                            },
-                        )
-                    }
-                }
-            }
             if (effectiveSending || remoteRun != null) {
                 if (liveAnswer.isNotBlank()) {
                     item(key = "live-answer") {
@@ -3509,9 +3722,32 @@ private fun ChatScreen(
                     }
                 }
             }
+            if (effectiveSending) {
+                item(key = "inline-live-capsule") {
+                    Box(modifier = Modifier.animateItem()) {
+                        InlineLiveTurnCapsule(
+                            steps = activeSteps,
+                            startedAtMs = activeRunStartedAtMs,
+                            usageSummary = formatTurnUsageSummary(liveTurnUsage),
+                            agentName = displayName(agent),
+                            agentSeed = agent.id,
+                            composing = liveAnswer.isNotBlank(),
+                            onClick = {
+                                windowsOpen = false
+                                processOpen = true
+                            },
+                        )
+                    }
+                }
+            }
             item(key = "chat-bottom-sentinel") {
                 Spacer(modifier = Modifier.height(1.dp))
             }
+        }
+        val showScrollToBottom = scrollToBottomPillMode != ScrollToBottomPillMode.Hidden
+        val isLatestReplyPill = scrollToBottomPillMode == ScrollToBottomPillMode.LatestReply
+        val pillLabel = scrollToBottomPillLabel(scrollToBottomPillMode).ifBlank {
+            if (effectiveSending || hasUnreadReply) "最新回复" else "回到底部"
         }
         androidx.compose.animation.AnimatedVisibility(
             visible = showScrollToBottom,
@@ -3526,44 +3762,71 @@ private fun ChatScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
                 modifier = Modifier
-                    .height(36.dp)
+                    .height(34.dp)
                     .shadow(8.dp, CircleShape)
                     .clip(CircleShape)
-                    .background(colors.popover)
+                    .background(colors.popover.copy(alpha = 0.96f))
                     .border(
                         1.dp,
-                        if (effectiveSending) colors.statusRunning.copy(alpha = 0.55f) else colors.borderAccent,
+                        if (isLatestReplyPill) colors.statusRunning.copy(alpha = 0.48f) else colors.borderAccent,
                         CircleShape,
                     )
                     .bouncyClickable(pressedScale = 0.90f) {
                         haptics.tick()
                         followBottom = true
+                        hasUnreadReply = false
+                        userDraggedTowardBottom[0] = false
                         scope.launch {
-                            val target = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
-                            listState.animateScrollToItem(target)
+                            val target = computeBottomSentinelIndex()
+                            revealBottom(target, jump = false, animate = true)
                         }
                     }
-                    .padding(horizontal = if (effectiveSending) 12.dp else 10.dp),
+                    .padding(horizontal = 12.dp),
             ) {
-                if (effectiveSending) {
+                if (isLatestReplyPill) {
+                    val pulseTransition = rememberInfiniteTransition(label = "latest-reply-dot")
+                    val pulseAlpha by pulseTransition.animateFloat(
+                        initialValue = 0.36f,
+                        targetValue = 1f,
+                        animationSpec = infiniteRepeatable(
+                            animation = tween(durationMillis = 850, easing = LinearEasing),
+                            repeatMode = RepeatMode.Reverse,
+                        ),
+                        label = "latest-reply-dot-alpha",
+                    )
+                    val pulseScale by pulseTransition.animateFloat(
+                        initialValue = 0.84f,
+                        targetValue = 1.14f,
+                        animationSpec = infiniteRepeatable(
+                            animation = tween(durationMillis = 850, easing = LinearEasing),
+                            repeatMode = RepeatMode.Reverse,
+                        ),
+                        label = "latest-reply-dot-scale",
+                    )
                     Box(
                         modifier = Modifier
                             .size(6.dp)
+                            .graphicsLayer {
+                                alpha = pulseAlpha
+                                scaleX = pulseScale
+                                scaleY = pulseScale
+                            }
                             .clip(CircleShape)
                             .background(colors.statusRunning),
-                    )
-                    Text(
-                        text = "生成中",
-                        color = colors.statusRunning,
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.Medium,
                     )
                 }
                 Icon(
                     painter = painterResource(R.drawable.ic_lucide_arrow_down),
-                    contentDescription = "回到底部",
-                    tint = if (effectiveSending) colors.statusRunning else colors.foreground,
-                    modifier = Modifier.size(16.dp),
+                    contentDescription = pillLabel,
+                    tint = if (isLatestReplyPill) colors.statusRunning else colors.mutedForeground,
+                    modifier = Modifier.size(14.dp),
+                )
+                Text(
+                    text = pillLabel,
+                    color = if (isLatestReplyPill) colors.statusRunning else colors.foreground,
+                    fontSize = 12.sp,
+                    fontWeight = if (isLatestReplyPill) FontWeight.Medium else FontWeight.Normal,
+                    maxLines = 1,
                 )
             }
         }
@@ -4060,6 +4323,12 @@ private fun ThreadLineView(
                     modifier = Modifier.align(Alignment.CenterHorizontally),
                 )
             }
+        }
+        if (line.side == MessageSide.Note && line.text.isBlank() && line.steps.isNotEmpty() && onOpenProcess != null) {
+            CompletedTurnStepsPill(
+                steps = line.steps,
+                onClick = onOpenProcess,
+            )
         }
         if (line.side != MessageSide.Note) {
             MessageBubble(
@@ -4655,7 +4924,7 @@ private fun NewSessionDialog(
     }
 }
 
-private fun sessionLabel(
+internal fun sessionLabel(
     agentId: String,
     sessionId: String,
     titles: Map<String, String>,
@@ -4664,10 +4933,29 @@ private fun sessionLabel(
     if (title.isNotBlank()) return title
     return when {
         isMainSessionId(agentId, sessionId) -> "主会话"
+        sessionId == "mind-tactical" -> "统筹调度脑"
+        sessionId == "mind-ops" -> "守门自愈脑"
+        sessionId == "mind-strategy" -> "战略反思脑"
         sessionId == "auto:coordinator" -> "后台主控"
-        else -> "会话"
+        sessionId == "review" -> "审校会话"
+        sessionId.startsWith("chat-") -> "会话 ${sessionId.removePrefix("chat-").take(6)}"
+        sessionId.startsWith("fork-") -> "分叉 ${sessionId.removePrefix("fork-").take(6)}"
+        else -> sessionId.ifBlank { "会话" }
     }
 }
+
+/**
+ * 工单 #84（要点 3）：长消息默认折叠判定——超过 360 字符或超过 9 行即视为「超长回复」。
+ * 单聊（用户侧/智能体侧）与群聊智能体卡片共用同一阈值，保证跨入口体验一致。
+ */
+internal fun shouldCollapseLongMessage(text: String): Boolean =
+    text.length > 360 || text.lines().size > 9
+
+/**
+ * 工单 #84（要点 3）：折叠态预览——取前 7 行、截断到 320 字符并加省略号。
+ */
+internal fun collapsePreview(text: String): String =
+    text.lines().take(7).joinToString("\n").take(320) + "…"
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -4701,7 +4989,7 @@ private fun MessageBubble(
         var copied by remember(line.id, line.text) { mutableStateOf(false) }
         var expanded by remember(line.id) { mutableStateOf(false) }
         val collapsing = remember(line.text) {
-            line.text.length > 360 || line.text.lines().size > 9
+            shouldCollapseLongMessage(line.text)
         }
         val chevronRotation by animateFloatAsState(
             targetValue = if (expanded) 180f else 0f,
@@ -4709,7 +4997,7 @@ private fun MessageBubble(
             label = "user-bubble-chevron",
         )
         val shownText = if (collapsing && !expanded) {
-            line.text.lines().take(7).joinToString("\n").take(320) + "…"
+            collapsePreview(line.text)
         } else {
             line.text
         }
@@ -4865,12 +5153,45 @@ private fun MessageBubble(
                     onClick = onOpenProcess,
                 )
             }
+            // 工单 #84（要点 3）：智能体长回复默认折叠，超阈值时提供「展开全文 / 收起」，
+            // 避免单条长回复霸占多屏；流式输出中不折叠。
+            var assistantExpanded by remember(line.id) { mutableStateOf(false) }
+            val assistantCollapsing = remember(line.text) { shouldCollapseLongMessage(line.text) }
+            val assistantShown = if (assistantCollapsing && !assistantExpanded && !streaming) {
+                collapsePreview(line.text)
+            } else {
+                line.text
+            }
             SelectionContainer {
                 MarkdownText(
-                    text = line.text,
+                    text = assistantShown,
                     color = colors.foreground,
                     roomy = true,
                 )
+            }
+            if (assistantCollapsing && !streaming) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier
+                        .padding(top = 4.dp)
+                        .clickable {
+                            haptics.tick()
+                            assistantExpanded = !assistantExpanded
+                        },
+                ) {
+                    Text(
+                        text = if (assistantExpanded) "收起" else "展开全文",
+                        color = colors.mutedForeground,
+                        fontSize = 12.sp,
+                    )
+                    Icon(
+                        painter = painterResource(R.drawable.ic_lucide_chevron_down),
+                        contentDescription = null,
+                        tint = colors.mutedForeground,
+                        modifier = Modifier.size(13.dp),
+                    )
+                }
             }
             if (streaming) {
                 val streamTransition = rememberInfiniteTransition(label = "stream-indicator")
@@ -5780,10 +6101,11 @@ private fun ChatComposer(
                 Spacer(modifier = Modifier.width(6.dp))
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                     modifier = Modifier
                         .weight(1f)
-                        .horizontalScroll(rememberScrollState()),
+                        .horizontalScroll(rememberScrollState())
+                        .padding(end = 2.dp),
                 ) {
                     val isAcp = acpAgent.isNotBlank() && !acpDisabled
                     val activeSpec = acpAgents.find { it.id == acpAgent }
@@ -5810,7 +6132,7 @@ private fun ChatComposer(
                     }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                         modifier = Modifier
                             .height(30.dp)
                             .clip(RoundedCornerShape(999.dp))
@@ -5818,7 +6140,7 @@ private fun ChatComposer(
                                 if (isAcp) colors.brand.copy(alpha = 0.15f) else colors.muted.copy(alpha = 0.75f),
                             )
                             .clickable(enabled = !busy) { engineDialogOpen = true }
-                            .padding(horizontal = 9.dp),
+                            .padding(horizontal = 8.dp),
                     ) {
                         Icon(
                             painter = painterResource(R.drawable.ic_lucide_zap),
@@ -5841,11 +6163,11 @@ private fun ChatComposer(
                             } else {
                                 colors.mutedForeground
                             },
-                            fontSize = 12.sp,
+                            fontSize = 11.5.sp,
                             fontWeight = if (isAcp) FontWeight.Medium else FontWeight.Normal,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.widthIn(max = 112.dp),
+                            modifier = Modifier.widthIn(max = 98.dp),
                         )
                         Icon(
                             painter = painterResource(R.drawable.ic_lucide_chevron_down),
@@ -5877,7 +6199,7 @@ private fun ChatComposer(
                         )
                         val securityShortLabel = when (securityMode) {
                             "read_only" -> "只读"
-                            "danger_full_access" -> "完全权限"
+                            "danger_full_access" -> "全权"
                             else -> "写入"
                         }
                         MenuSelect(
@@ -5911,10 +6233,17 @@ private fun ChatComposer(
                                 ?: acpModeOptions.firstOrNull()?.value
                                 ?: "auto"
                         }
+                        val acpModeShortLabel = when (effectiveAcpMode) {
+                            "read-only", "read_only" -> "只读"
+                            "auto", "default" -> "默认"
+                            "full-access", "bypassPermissions", "danger_full_access" -> "全权"
+                            else -> acpModeOptions.firstOrNull { it.value == effectiveAcpMode }?.label ?: effectiveAcpMode
+                        }
                         MenuSelect(
                             icon = painterResource(R.drawable.ic_lucide_shield_check),
                             label = "权限模式",
                             value = effectiveAcpMode,
+                            displayText = acpModeShortLabel,
                             options = acpModeOptions,
                             enabled = !busy,
                             pill = true,
@@ -7524,13 +7853,13 @@ private fun MenuSelect(
     Box {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(if (pill) 3.dp else 4.dp),
             modifier = Modifier
                 .height(if (pill) 30.dp else 28.dp)
                 .clip(if (pill) RoundedCornerShape(999.dp) else RoundedCornerShape(6.dp))
                 .background(bgColor)
                 .clickable(enabled = enabled) { expanded = true }
-                .padding(horizontal = if (pill) 9.dp else 6.dp),
+                .padding(horizontal = if (pill) 7.dp else 6.dp),
         ) {
             Icon(
                 painter = icon,
@@ -7541,11 +7870,11 @@ private fun MenuSelect(
             Text(
                 text = displayText ?: selected?.label ?: value.ifBlank { label },
                 color = fgTint,
-                fontSize = 12.sp,
+                fontSize = if (pill) 11.5.sp else 12.sp,
                 fontWeight = if (highlightBrand) FontWeight.Medium else FontWeight.Normal,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.widthIn(max = 88.dp),
+                modifier = Modifier.widthIn(max = if (pill) 76.dp else 88.dp),
             )
             if (showCaret) {
                 Icon(
@@ -8151,37 +8480,18 @@ internal fun Face(
     mine: Boolean = false,
     size: Dp,
     fontSize: TextUnit,
+    running: Boolean = false,
+    activity: AvatarActivity = AvatarActivity.Idle,
 ) {
-    val colors = LocalWorkbenchColors.current
-    val avatarColor = if (mine) colors.brand else faceColor(seed)
-    val highlightColor = Color(
-        red = (avatarColor.red * 0.85f + 0.15f).coerceIn(0f, 1f),
-        green = (avatarColor.green * 0.85f + 0.15f).coerceIn(0f, 1f),
-        blue = (avatarColor.blue * 0.85f + 0.15f).coerceIn(0f, 1f),
-        alpha = avatarColor.alpha,
+    AstmoraVectorFace(
+        name = name,
+        seed = seed,
+        mine = mine,
+        size = size,
+        fontSize = fontSize,
+        running = running,
+        activity = activity,
     )
-    val labelColor = if (mine) colors.onBrand else Color.White
-    val shape = RoundedCornerShape(percent = 25)
-    Box(
-        contentAlignment = Alignment.Center,
-        modifier = Modifier
-            .size(size)
-            .clip(shape)
-            .background(
-                Brush.linearGradient(
-                    colors = listOf(highlightColor, avatarColor),
-                ),
-            )
-            .border(1.dp, Color.White.copy(alpha = 0.16f), shape),
-    ) {
-        Text(
-            text = if (mine) "我" else faceText(name, seed),
-            color = labelColor,
-            fontSize = fontSize,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1,
-        )
-    }
 }
 
 @Composable
@@ -8450,9 +8760,58 @@ private fun ShareTargetDialog(
 }
 
 internal fun displayName(agent: AgentSummary): String {
+    val nickname = agent.nickname.trim()
+    if (nickname.isNotBlank()) return nickname
     val name = agent.name.trim()
     if (name.isNotBlank() && name != agent.id) return name
     return agent.role.trim().ifBlank { name.ifBlank { agent.id } }
+}
+
+internal fun toTranscriptSearchHit(
+    row: ServerHistorySearchHit,
+    needle: String,
+): TranscriptSearchHit? {
+    val role = row.role.trim().lowercase(Locale.ROOT)
+    if (role != "user" && role != "assistant") return null
+    val trimmed = row.content.trim()
+    if (trimmed.isEmpty()) return null
+    val looksLikeJsonReceipt = (trimmed.startsWith("{") && trimmed.endsWith("}") && trimmed.contains("\"ok\":")) ||
+        trimmed.startsWith("{\"ok\":") ||
+        trimmed.startsWith("[{\"")
+    if (looksLikeJsonReceipt) return null
+    if (
+        trimmed.startsWith("[系统唤醒]") ||
+        trimmed.startsWith("[内部通知]") ||
+        trimmed.startsWith("[定时任务]") ||
+        trimmed.startsWith("[后台收件箱]") ||
+        trimmed.startsWith("[收件箱]")
+    ) {
+        return null
+    }
+    val clean = plainText(trimmed).replace(Regex("\\s+"), " ").trim()
+    if (clean.isBlank()) return null
+    val trimmedNeedle = needle.trim()
+    val snippet = if (trimmedNeedle.isNotEmpty()) {
+        val idx = clean.lowercase(Locale.getDefault())
+            .indexOf(trimmedNeedle.lowercase(Locale.getDefault()))
+        if (idx >= 0) {
+            val start = (idx - 16).coerceAtLeast(0)
+            val end = (idx + trimmedNeedle.length + 44).coerceAtMost(clean.length)
+            val prefix = if (start > 0) "…" else ""
+            val suffix = if (end < clean.length) "…" else ""
+            prefix + clean.substring(start, end) + suffix
+        } else {
+            clean.take(120)
+        }
+    } else {
+        clean.take(120)
+    }
+    return TranscriptSearchHit(
+        agentId = row.agentId,
+        sessionId = row.sessionId,
+        snippet = snippet,
+        at = row.createdAt,
+    )
 }
 
 internal fun agentSubtitle(agent: AgentSummary): String {
@@ -8473,7 +8832,8 @@ private fun stepFromText(
     ok: Boolean? = null,
 ): TraceStep {
     val fallbackLine = body.trim().lines().firstOrNull().orEmpty()
-    val line = detail.trim().ifBlank { fallbackLine }.ifBlank { "处理了一步" }
+    val safeFallback = fallbackLine.takeIf { !it.startsWith("{") && !it.startsWith("[") }.orEmpty()
+    val line = detail.trim().ifBlank { safeFallback }.ifBlank { "工具调用" }
     val full = body.trim().ifBlank { line }
     val failed = ok == false || receiptFailed(full)
     val executed = Regex("^执行\\s+([\\s\\S]+)$").find(line)
@@ -8594,7 +8954,7 @@ internal fun threadLines(entries: List<ChatMessage>): List<ThreadLine> {
     }
 
     entries.forEach { entry ->
-        if (entry.kind == "tool") {
+        if (entry.kind == "tool" || entry.kind == "tool_result") {
             val stage = stageNote(entry)
             if (stage.isNotEmpty()) {
                 val steps = takeSteps()
@@ -8604,6 +8964,10 @@ internal fun threadLines(entries: List<ChatMessage>): List<ThreadLine> {
             }
             tools.add(entry)
             toolAt = entry.at
+            return@forEach
+        }
+        if (entry.kind == "system") return@forEach
+        if (entry.kind == "assistant" && entry.text.isBlank() && entry.stop.isBlank()) {
             return@forEach
         }
         val steps = takeSteps()

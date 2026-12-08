@@ -7,6 +7,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -40,6 +42,7 @@ import kotlinx.coroutines.launch
  * 主机切换：列出已保存的主机空间 + 自动发现（局域网 UDP 广播 / 端口扫描 / Mesh 组网）的主机，
  * 点按即可切换。取代旧的「服务端地址」手动填写列表。
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun HostSwitcherCard(
     context: Context,
@@ -54,6 +57,7 @@ internal fun HostSwitcherCard(
     val scanning by HostDiscoveryCache.scanning.collectAsState()
     var scannedOnce by remember { mutableStateOf(HostDiscoveryCache.hasResult) }
     var connectingKey by remember { mutableStateOf("") }
+    var pairingBusy by remember { mutableStateOf(false) }
     var pairTarget by remember { mutableStateOf<DiscoveredHost?>(null) }
     var pairImportOpen by remember { mutableStateOf(false) }
 
@@ -158,6 +162,32 @@ internal fun HostSwitcherCard(
         }
     }
 
+    fun handleScannedHostQr(raw: String) {
+        if (pairingBusy) return
+        pairingBusy = true
+        scope.launch {
+            redeemHostPairingInput(context = context, rawInput = raw).fold(
+                onSuccess = { (hostName, _) ->
+                    pairingBusy = false
+                    refreshSpaces()
+                    onHostsChanged()
+                    Toast.makeText(context, "已配对并切换到主机：$hostName", Toast.LENGTH_SHORT).show()
+                    scope.launch { probeSaved() }
+                },
+                onFailure = { err ->
+                    pairingBusy = false
+                    Toast.makeText(context, err.message ?: "扫码配对失败", Toast.LENGTH_SHORT).show()
+                },
+            )
+        }
+    }
+
+    val launchHostCameraScan = rememberQrScanner(
+        prompt = "扫描电脑端 Astmora 配对二维码",
+        onScanned = ::handleScannedHostQr,
+    )
+    val launchHostAlbumScan = rememberAlbumQrPicker(onScanned = ::handleScannedHostQr)
+
     LaunchedEffect(serverConfigRevision) { refreshSpaces() }
     LaunchedEffect(Unit) { scan() }
 
@@ -167,35 +197,48 @@ internal fun HostSwitcherCard(
 
     CardShell {
         Column(modifier = Modifier.fillMaxWidth()) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
+            Column(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 14.dp, vertical = 13.dp),
             ) {
-                Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
-                    Text(
-                        text = "主机切换",
-                        color = colors.foreground,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Medium,
-                    )
-                    Text(
-                        text = "自动发现局域网与 Mesh 组网中的 Astmora 主机，点按即可切换",
-                        color = colors.mutedForeground,
-                        fontSize = 12.sp,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(top = 2.dp),
-                    )
-                }
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
-                    TextButton(label = "配对码", enabled = true) { pairImportOpen = true }
+                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                        Text(
+                            text = "主机切换",
+                            color = colors.foreground,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            text = "自动发现局域网与 Mesh 组网中的 Astmora 主机，也支持扫码直接配对",
+                            color = colors.mutedForeground,
+                            fontSize = 12.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(top = 2.dp),
+                        )
+                    }
                     SmallButton(label = if (scanning) "发现中…" else "重新发现", enabled = !scanning) {
                         scope.launch { scan() }
+                    }
+                }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    TextButton(label = if (pairingBusy) "配对中…" else "扫码配对", enabled = !pairingBusy) {
+                        launchHostCameraScan()
+                    }
+                    TextButton(label = "相册识别", enabled = !pairingBusy) {
+                        launchHostAlbumScan()
+                    }
+                    TextButton(label = "配对码 / 链接", enabled = !pairingBusy) {
+                        pairImportOpen = true
                     }
                 }
             }
@@ -273,7 +316,7 @@ internal fun HostSwitcherCard(
                 Text(
                     text = when {
                         scanning || !scannedOnce -> "正在扫描局域网与 Mesh 组网…"
-                        else -> "未发现新的主机。请确认电脑端 Astmora 已启动并与手机处于同一 Wi-Fi；跨网主机可点「配对码」添加。"
+                        else -> "未发现新的主机。请确认电脑端 Astmora 已启动并与手机处于同一 Wi-Fi；跨网主机可点「扫码配对」或「配对码 / 链接」添加。"
                     },
                     color = colors.mutedForeground,
                     fontSize = 12.sp,

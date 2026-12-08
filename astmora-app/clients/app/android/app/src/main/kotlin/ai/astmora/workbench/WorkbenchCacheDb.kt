@@ -69,6 +69,7 @@ private val cacheJson = Json {
 internal data class CachedAgentRecord(
     val id: String,
     val name: String = "",
+    val nickname: String = "",
     val role: String = "",
     val status: String = "",
     val model: String = "",
@@ -118,6 +119,7 @@ internal fun encodeAgentsCacheJson(agents: List<AgentSummary>): String {
         CachedAgentRecord(
             id = it.id,
             name = it.name,
+            nickname = it.nickname,
             role = it.role,
             status = it.status,
             model = it.model,
@@ -175,6 +177,7 @@ internal fun decodeAgentsCacheJson(raw: String): List<AgentSummary> {
             AgentSummary(
                 id = it.id,
                 name = it.name,
+                nickname = it.nickname,
                 role = it.role,
                 status = it.status,
                 model = it.model,
@@ -243,7 +246,7 @@ internal fun decodeJournalCacheJson(raw: String): JournalPage? {
                     mine = it.mine,
                     text = it.text,
                     at = it.at,
-                    kind = it.kind,
+                    kind = if (it.kind == "tool_result") "tool" else it.kind,
                     detail = it.detail,
                     stop = it.stop,
                     ok = it.ok,

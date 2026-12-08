@@ -207,7 +207,7 @@ internal fun ServiceNoticesOverlayScreen(
     ) {
         PhoneBar(
             title = "服务通知",
-            subtitle = if (notices.unreadCount > 0) "${notices.unreadCount} 条未读 · L0–L3 注意力总线" else "L0–L3 注意力总线",
+            subtitle = if (notices.unreadCount > 0) "${notices.unreadCount} 条未读" else "L0–L3 注意力总线",
             navigation = {
                 Box(
                     contentAlignment = Alignment.Center,
@@ -296,12 +296,12 @@ internal fun ServiceNoticesOverlayScreen(
         ) {
             AnimatedFilterChip(
                 label = NoticeFilter.All.label,
-                count = notices.items.size,
+                count = notices.total.coerceAtLeast(notices.items.size),
                 selected = filter == NoticeFilter.All,
             ) { filter = NoticeFilter.All }
             AnimatedFilterChip(
                 label = NoticeFilter.Unread.label,
-                count = unreadItems.size,
+                count = notices.unreadCount.coerceAtLeast(unreadItems.size),
                 selected = filter == NoticeFilter.Unread,
             ) { filter = NoticeFilter.Unread }
             AnimatedFilterChip(
@@ -431,11 +431,9 @@ internal fun ServiceNoticesOverlayScreen(
                         }
                     }
                     if (item.detail.isNotBlank()) {
-                        Text(
+                        MarkdownText(
                             text = item.detail,
                             color = colors.mutedForeground,
-                            fontSize = 12.5.sp,
-                            lineHeight = 18.sp,
                             modifier = Modifier.padding(top = 6.dp),
                         )
                     }
@@ -640,14 +638,13 @@ private fun formatTokenCount(tokens: Long): String {
     }
 }
 
-internal enum class CapabilityCenterTab { Plugins, Market, Packs, Blueprints, Mcp }
-private enum class PackInspectorInnerTab { Skills, Prompt, Quality }
+internal enum class CapabilityCenterTab { Plugins, Market, Blueprints, Mcp }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun CapabilityCenterScreen(
     existingAgentIds: Set<String>,
-    initialTab: CapabilityCenterTab = CapabilityCenterTab.Packs,
+    initialTab: CapabilityCenterTab = CapabilityCenterTab.Plugins,
     onBack: () -> Unit,
     onSpawnedAgent: (String) -> Unit,
 ) {
@@ -662,14 +659,12 @@ internal fun CapabilityCenterScreen(
     var marketLoading by remember { mutableStateOf(true) }
     var marketSyncing by remember { mutableStateOf(false) }
     var marketError by remember { mutableStateOf("") }
-    var packs by remember { mutableStateOf<List<CapabilityPackItem>>(emptyList()) }
     var blueprints by remember { mutableStateOf<List<CapabilityBlueprintItem>>(emptyList()) }
     var mcpServers by remember { mutableStateOf<List<McpServerItem>>(emptyList()) }
     var mcpProbing by remember { mutableStateOf<Set<String>>(emptySet()) }
     var mcpProbeResults by remember { mutableStateOf<Map<String, McpProbeResult>>(emptyMap()) }
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf("") }
-    var inspectPackId by remember { mutableStateOf("") }
     var spawningBlueprintId by remember { mutableStateOf("") }
     var customId by remember { mutableStateOf("") }
     var customName by remember { mutableStateOf("") }
@@ -725,11 +720,10 @@ internal fun CapabilityCenterScreen(
         scope.launch {
             loading = true
             error = ""
-            WorkbenchApi.listCapabilityPacks().fold(
-                onSuccess = { packs = it },
-                onFailure = { error = it.message ?: "能力包没有读到" },
+            WorkbenchApi.listCapabilityBlueprints().fold(
+                onSuccess = { blueprints = it },
+                onFailure = { error = it.message ?: "专家蓝图没有读到" },
             )
-            WorkbenchApi.listCapabilityBlueprints().onSuccess { blueprints = it }
             WorkbenchApi.listMcpServers().onSuccess { mcpServers = it }
             loading = false
         }
@@ -738,44 +732,18 @@ internal fun CapabilityCenterScreen(
     LaunchedEffect(Unit) { reload() }
 
     BackHandler {
-        if (inspectPackId.isNotBlank()) {
-            inspectPackId = ""
-        } else {
-            onBack()
-        }
+        onBack()
     }
 
-    AnimatedContent(
-        targetState = inspectPackId,
-        transitionSpec = {
-            if (targetState.isNotBlank()) {
-                (slideInHorizontally(spring(stiffness = Spring.StiffnessMediumLow)) { (it * 0.3f).toInt() } + fadeIn(tween(180))) togetherWith
-                    (slideOutHorizontally(spring(stiffness = Spring.StiffnessMediumLow)) { -(it * 0.15f).toInt() } + fadeOut(tween(140)))
-            } else {
-                (slideInHorizontally(spring(stiffness = Spring.StiffnessMediumLow)) { -(it * 0.15f).toInt() } + fadeIn(tween(180))) togetherWith
-                    (slideOutHorizontally(spring(stiffness = Spring.StiffnessMediumLow)) { (it * 0.3f).toInt() } + fadeOut(tween(140)))
-            }
-        },
+    Column(
         modifier = Modifier
             .fillMaxSize()
             .background(colors.background),
-        label = "capability-center-nav",
-    ) { activePackId ->
-        if (activePackId.isNotBlank()) {
-            CapabilityPackInspectorView(
-                packId = activePackId,
-                onBack = { inspectPackId = "" },
-            )
-        } else {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(colors.background),
-            ) {
-                PhoneBar(
-                    title = "插件与能力中心",
-                    subtitle = "${pluginsCatalog?.summary?.enabled ?: 0} 启用插件 · ${packs.size} 能力包 · ${blueprints.size} 蓝图",
-                    navigation = {
+    ) {
+        PhoneBar(
+            title = "插件与能力中心",
+            subtitle = "${pluginsCatalog?.summary?.enabled ?: 0} 启用插件 · ${blueprints.size} 蓝图",
+            navigation = {
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
@@ -831,11 +799,6 @@ internal fun CapabilityCenterScreen(
                         selected = tab == CapabilityCenterTab.Market,
                     ) { tab = CapabilityCenterTab.Market }
                     AnimatedFilterChip(
-                        label = "能力包",
-                        count = packs.size,
-                        selected = tab == CapabilityCenterTab.Packs,
-                    ) { tab = CapabilityCenterTab.Packs }
-                    AnimatedFilterChip(
                         label = "专家蓝图",
                         count = blueprints.size,
                         selected = tab == CapabilityCenterTab.Blueprints,
@@ -877,7 +840,6 @@ internal fun CapabilityCenterScreen(
                             onInstalled = { reload() },
                         )
 
-                        CapabilityCenterTab.Packs,
                         CapabilityCenterTab.Blueprints,
                         CapabilityCenterTab.Mcp -> Column(modifier = Modifier.fillMaxSize()) {
                             if (error.isNotBlank()) {
@@ -895,104 +857,12 @@ internal fun CapabilityCenterScreen(
                                 contentPadding = PaddingValues(14.dp),
                                 verticalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                if (loading && packs.isEmpty() && blueprints.isEmpty()) {
+                                if (loading && blueprints.isEmpty()) {
                                     item(key = "cap-shimmer") {
                                         ShimmerSkeletonRows(count = 5, chatMode = false)
                                     }
                                 }
-                                if (currentTab == CapabilityCenterTab.Packs) {
-                items(packs, key = { it.id }) { pack ->
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(colors.card)
-                            .border(1.dp, colors.border, RoundedCornerShape(14.dp))
-                            .clickable {
-                                haptics.tick()
-                                inspectPackId = pack.id
-                            }
-                            .padding(14.dp),
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text(
-                                text = pack.name,
-                                color = colors.foreground,
-                                fontSize = 14.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                modifier = Modifier.weight(1f),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = "${pack.skillCount} 技能",
-                                color = colors.mutedForeground,
-                                fontSize = 11.sp,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(colors.muted)
-                                    .padding(horizontal = 6.dp, vertical = 2.dp),
-                            )
-                            Icon(
-                                painter = painterResource(R.drawable.ic_lucide_chevron_right),
-                                contentDescription = null,
-                                tint = colors.extraMuted,
-                                modifier = Modifier.size(15.dp),
-                            )
-                        }
-                        Text(
-                            text = pack.id + if (pack.reserved) " · 中枢专属" else "",
-                            color = colors.extraMuted,
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                            modifier = Modifier.padding(top = 2.dp),
-                        )
-                        if (pack.description.isNotBlank()) {
-                            Text(
-                                text = pack.description,
-                                color = colors.mutedForeground,
-                                fontSize = 12.5.sp,
-                                lineHeight = 18.sp,
-                                modifier = Modifier.padding(top = 6.dp),
-                            )
-                        }
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                            modifier = Modifier.padding(top = 8.dp),
-                        ) {
-                            if (pack.mainSkills.isNotEmpty()) {
-                                Text(
-                                    text = "⚡ 主窗 ${pack.mainSkills.size}",
-                                    color = colors.mutedForeground,
-                                    fontSize = 11.sp,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(colors.background)
-                                        .border(1.dp, colors.border, RoundedCornerShape(6.dp))
-                                        .padding(horizontal = 7.dp, vertical = 3.dp),
-                                )
-                            }
-                            if (pack.forkSkills.isNotEmpty()) {
-                                Text(
-                                    text = "⑂ Fork ${pack.forkSkills.size}",
-                                    color = colors.mutedForeground,
-                                    fontSize = 11.sp,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(colors.background)
-                                        .border(1.dp, colors.border, RoundedCornerShape(6.dp))
-                                        .padding(horizontal = 7.dp, vertical = 3.dp),
-                                )
-                            }
-                        }
-                    }
-                }
-                } else if (currentTab == CapabilityCenterTab.Blueprints) {
+                                if (currentTab == CapabilityCenterTab.Blueprints) {
                 items(blueprints, key = { it.id }) { bp ->
                     val formOpen = spawningBlueprintId == bp.id
                     Column(
@@ -1062,10 +932,9 @@ internal fun CapabilityCenterScreen(
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                             modifier = Modifier.padding(top = 8.dp),
                         ) {
-                            bp.capabilityPacks.forEach { spec ->
-                                val base = spec.substringBefore('[')
+                            bp.plugins.forEach { pid ->
                                 Text(
-                                    text = spec,
+                                    text = pid,
                                     color = colors.foreground,
                                     fontSize = 11.sp,
                                     fontFamily = FontFamily.Monospace,
@@ -1073,7 +942,7 @@ internal fun CapabilityCenterScreen(
                                         .clip(RoundedCornerShape(6.dp))
                                         .background(colors.background)
                                         .border(1.dp, colors.border, RoundedCornerShape(6.dp))
-                                        .clickable { inspectPackId = base }
+                                        .clickable { tab = CapabilityCenterTab.Plugins }
                                         .padding(horizontal = 7.dp, vertical = 3.dp),
                                 )
                             }
@@ -1293,249 +1162,5 @@ internal fun CapabilityCenterScreen(
     }
     }
     }
-    }
-    }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun CapabilityPackInspectorView(
-    packId: String,
-    onBack: () -> Unit,
-) {
-    val colors = LocalWorkbenchColors.current
-    val haptics = rememberWorkbenchHaptics()
-    var detail by remember(packId) { mutableStateOf<CapabilityPackDetailData?>(null) }
-    var loading by remember(packId) { mutableStateOf(true) }
-    var error by remember(packId) { mutableStateOf("") }
-    var innerTab by remember(packId) { mutableStateOf(PackInspectorInnerTab.Skills) }
-    var expandedSkill by remember(packId) { mutableStateOf("") }
-
-    LaunchedEffect(packId) {
-        loading = true
-        error = ""
-        WorkbenchApi.readCapabilityPack(packId).fold(
-            onSuccess = { detail = it },
-            onFailure = { error = it.message ?: "读取失败" },
-        )
-        loading = false
-    }
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(colors.background),
-    ) {
-        PhoneBar(
-            title = detail?.name ?: packId,
-            subtitle = packId + (detail?.let { " · v${it.version}" } ?: ""),
-            navigation = {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(34.dp)
-                        .clip(RoundedCornerShape(9.dp))
-                        .bouncyClickable(pressedScale = 0.90f, onClick = onBack),
-                ) {
-                    Icon(
-                        painter = painterResource(R.drawable.ic_lucide_chevron_left),
-                        contentDescription = "返回",
-                        tint = colors.foreground,
-                        modifier = Modifier.size(20.dp),
-                    )
-                }
-            },
-        )
-
-        Column(
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
-                .verticalScroll(rememberScrollState())
-                .padding(14.dp),
-        ) {
-            if (loading) {
-                ShimmerSkeletonRows(count = 4, chatMode = false)
-            }
-            if (error.isNotBlank()) {
-                Text(error, color = colors.destructive, fontSize = 13.5.sp)
-            }
-            val pack = detail ?: return@Column
-            if (pack.description.isNotBlank()) {
-                Text(pack.description, color = colors.foreground, fontSize = 13.5.sp, lineHeight = 20.sp)
-            }
-            if (pack.requiredTools.isNotEmpty()) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(colors.card)
-                        .border(1.dp, colors.border, RoundedCornerShape(12.dp))
-                        .padding(12.dp),
-                ) {
-                    Text("依赖原子工具", color = colors.mutedForeground, fontSize = 11.5.sp)
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                        modifier = Modifier.padding(top = 6.dp),
-                    ) {
-                        pack.requiredTools.forEach { tool ->
-                            Text(
-                                text = tool,
-                                color = colors.foreground,
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(colors.muted)
-                                    .padding(horizontal = 7.dp, vertical = 3.dp),
-                            )
-                        }
-                    }
-                }
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                AnimatedFilterChip(
-                    label = "双速子技能",
-                    count = pack.skills.size,
-                    selected = innerTab == PackInspectorInnerTab.Skills,
-                ) { innerTab = PackInspectorInnerTab.Skills }
-                AnimatedFilterChip(
-                    label = "总纲",
-                    count = null,
-                    selected = innerTab == PackInspectorInnerTab.Prompt,
-                ) { innerTab = PackInspectorInnerTab.Prompt }
-                if (pack.qualityBarMd.isNotBlank()) {
-                    AnimatedFilterChip(
-                        label = "质量红线",
-                        count = null,
-                        selected = innerTab == PackInspectorInnerTab.Quality,
-                    ) { innerTab = PackInspectorInnerTab.Quality }
-                }
-            }
-            AnimatedContent(
-                targetState = innerTab,
-                transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(110)) },
-                label = "pack-inspector-inner-tab",
-            ) { currentInnerTab ->
-                when (currentInnerTab) {
-                    PackInspectorInnerTab.Skills -> {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            pack.skills.forEach { skill ->
-                                val open = expandedSkill == skill.id
-                                val isMain = pack.mainSkills.contains(skill.id)
-                                val isFork = pack.forkSkills.contains(skill.id)
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(colors.card)
-                                        .border(1.dp, colors.border, RoundedCornerShape(12.dp))
-                                        .clickable {
-                                            haptics.tick()
-                                            expandedSkill = if (open) "" else skill.id
-                                        }
-                                        .padding(12.dp),
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    ) {
-                                        Text(
-                                            text = skill.id,
-                                            color = colors.foreground,
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            fontFamily = FontFamily.Monospace,
-                                            modifier = Modifier.weight(1f),
-                                        )
-                                        if (isMain || isFork) {
-                                            Text(
-                                                text = if (isMain) "主窗轻" else "Fork 重",
-                                                color = if (isMain) colors.statusRunning else colors.brandBright,
-                                                fontSize = 10.5.sp,
-                                                modifier = Modifier
-                                                    .clip(RoundedCornerShape(5.dp))
-                                                    .background(colors.muted)
-                                                    .padding(horizontal = 6.dp, vertical = 2.dp),
-                                            )
-                                        }
-                                    }
-                                    if (skill.description.isNotBlank()) {
-                                        Text(
-                                            text = skill.description,
-                                            color = colors.mutedForeground,
-                                            fontSize = 12.sp,
-                                            lineHeight = 17.sp,
-                                            modifier = Modifier.padding(top = 4.dp),
-                                        )
-                                    }
-                                    AnimatedVisibility(
-                                        visible = open && skill.body.isNotBlank(),
-                                        enter = expandVertically(tween(180)) + fadeIn(tween(150)),
-                                        exit = shrinkVertically(tween(140)) + fadeOut(tween(100)),
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(top = 8.dp)
-                                                .clip(RoundedCornerShape(8.dp))
-                                                .background(colors.background)
-                                                .border(1.dp, colors.border.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
-                                                .padding(10.dp),
-                                        ) {
-                                            SelectionContainer {
-                                                MarkdownText(
-                                                    text = skill.body,
-                                                    color = colors.foreground,
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    PackInspectorInnerTab.Prompt -> {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(colors.card)
-                                .border(1.dp, colors.border, RoundedCornerShape(12.dp))
-                                .padding(12.dp),
-                        ) {
-                            SelectionContainer {
-                                MarkdownText(
-                                    text = pack.promptMd.ifBlank { "(暂无 PROMPT.md)" },
-                                    color = colors.foreground,
-                                    roomy = true,
-                                )
-                            }
-                        }
-                    }
-                    PackInspectorInnerTab.Quality -> {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(colors.card)
-                                .border(1.dp, colors.border, RoundedCornerShape(12.dp))
-                                .padding(12.dp),
-                        ) {
-                            SelectionContainer {
-                                MarkdownText(
-                                    text = pack.qualityBarMd.ifBlank { "(暂无 QUALITY_BAR.md)" },
-                                    color = colors.foreground,
-                                    roomy = true,
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
     }
 }

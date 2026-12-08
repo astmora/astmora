@@ -72,7 +72,6 @@ private enum class PluginOriginFilter(val id: String, val label: String) {
 
 private enum class MarketSubTab(val label: String) {
     Plugins("插件"),
-    Sops("SOP 技能包"),
     Blueprints("角色模板"),
 }
 
@@ -527,7 +526,6 @@ internal fun PluginMarketTabView(
     val categories = remember(market, subTab) {
         val raw = when (subTab) {
             MarketSubTab.Plugins -> market?.plugins.orEmpty().map { it.category }
-            MarketSubTab.Sops -> market?.sops.orEmpty().map { it.category }
             MarketSubTab.Blueprints -> market?.blueprints.orEmpty().map { it.category }
         }
         raw.map { it.trim() }.filter { it.isNotBlank() }.distinct().sorted()
@@ -560,7 +558,7 @@ internal fun PluginMarketTabView(
                     text = when {
                         lastErr.isNotBlank() -> "索引同步异常：$lastErr"
                         latestSync.isNotBlank() -> "上次同步：${shortUpdatedAt(latestSync).ifBlank { latestSync.take(16) }}"
-                        else -> "浏览插件、SOP 技能包与专家角色模板"
+                        else -> "浏览插件与专家角色模板"
                     },
                     color = if (lastErr.isNotBlank()) colors.destructive else colors.mutedForeground,
                     fontSize = 11.5.sp,
@@ -609,11 +607,6 @@ internal fun PluginMarketTabView(
                 count = market?.plugins?.size,
                 selected = subTab == MarketSubTab.Plugins,
             ) { subTab = MarketSubTab.Plugins }
-            AnimatedFilterChip(
-                label = "SOP 技能包",
-                count = market?.sops?.size,
-                selected = subTab == MarketSubTab.Sops,
-            ) { subTab = MarketSubTab.Sops }
             AnimatedFilterChip(
                 label = "角色模板",
                 count = market?.blueprints?.size,
@@ -768,68 +761,6 @@ internal fun PluginMarketTabView(
                         }
                     }
 
-                    MarketSubTab.Sops -> {
-                        val list = market?.sops.orEmpty().filter { item ->
-                            (category == "all" || item.category == category) &&
-                                (needle.isBlank() || listOf(
-                                    item.id,
-                                    item.name,
-                                    item.description,
-                                    item.tags.joinToString(" "),
-                                ).any { it.lowercase(Locale.ROOT).contains(needle) })
-                        }
-                        if (list.isEmpty()) {
-                            item(key = "market-sops-empty") {
-                                PluginFeedbackCard("暂无匹配的 SOP 技能包", "可点击上方「同步索引」拉取官方技能包。")
-                            }
-                        } else {
-                            items(list, key = { "${it.sourceId}:${it.id}" }) { item ->
-                                val key = "sop:${item.sourceId}:${item.id}"
-                                val busy = installingKeys.contains(key)
-                                val pills = buildList {
-                                    if (item.mainPlugins.isNotEmpty()) add("主窗 ${item.mainPlugins.size}")
-                                    if (item.forkPlugins.isNotEmpty()) add("Fork ${item.forkPlugins.size}")
-                                    if (item.missingPlugins.isNotEmpty()) add("将自动安装 ${item.missingPlugins.size} 依赖")
-                                    addAll(item.tags.take(4))
-                                }
-                                MarketItemCard(
-                                    title = item.name,
-                                    id = item.id,
-                                    version = item.version,
-                                    source = item.sourceName.ifBlank { item.sourceId },
-                                    category = item.category,
-                                    description = item.description,
-                                    pills = pills,
-                                    installed = item.installed,
-                                    installedLabel = "已安装",
-                                    busy = busy,
-                                    onInstall = {
-                                        installError = ""
-                                        installingKeys = installingKeys + key
-                                        scope.launch {
-                                            WorkbenchApi.installMarketSop(item.id, item.sourceId).fold(
-                                                onSuccess = { pluginsInstalled ->
-                                                    haptics.confirm()
-                                                    installNotice = if (pluginsInstalled.isNotEmpty()) {
-                                                        "已安装 ${item.name}（含 ${pluginsInstalled.size} 个依赖插件）"
-                                                    } else {
-                                                        "已安装 SOP 技能包 ${item.name}"
-                                                    }
-                                                    onInstalled()
-                                                },
-                                                onFailure = { err ->
-                                                    haptics.reject()
-                                                    installError = err.message ?: "安装技能包失败"
-                                                },
-                                            )
-                                            installingKeys = installingKeys - key
-                                        }
-                                    },
-                                )
-                            }
-                        }
-                    }
-
                     MarketSubTab.Blueprints -> {
                         val list = market?.blueprints.orEmpty().filter { item ->
                             (category == "all" || item.category == category) &&
@@ -847,7 +778,7 @@ internal fun PluginMarketTabView(
                             items(list, key = { "${it.sourceId}:${it.id}" }) { item ->
                                 val key = "bp:${item.sourceId}:${item.id}"
                                 val busy = installingKeys.contains(key)
-                                val pills = (item.requiresSops + item.requiresPlugins).distinct().take(6)
+                                val pills = item.requiresPlugins.distinct().take(6)
                                 MarketItemCard(
                                     title = item.name,
                                     id = item.id,
@@ -864,9 +795,9 @@ internal fun PluginMarketTabView(
                                         installingKeys = installingKeys + key
                                         scope.launch {
                                             WorkbenchApi.installMarketBlueprint(item.id, item.sourceId).fold(
-                                                onSuccess = { (sops, plugins) ->
+                                                onSuccess = { plugins ->
                                                     haptics.confirm()
-                                                    installNotice = "已安装角色模板 ${item.name}（${sops.size} 技能包 / ${plugins.size} 插件）"
+                                                    installNotice = "已安装角色模板 ${item.name}（${plugins.size} 插件）"
                                                     onInstalled()
                                                 },
                                                 onFailure = { err ->

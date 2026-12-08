@@ -1,13 +1,19 @@
 package ai.astmora.workbench
 
 import android.Manifest
+import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color as AndroidColor
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.widget.Toast
+import java.io.File
+import java.io.FileOutputStream
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
@@ -31,9 +37,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * Generates a crisp black-on-white QR code [ImageBitmap] offline (no Play Services required).
+ * Generates a crisp black-on-white QR code [Bitmap] offline.
  */
-internal fun generateQrBitmap(content: String, sizePx: Int = 560): ImageBitmap? {
+internal fun generateQrAndroidBitmap(content: String, sizePx: Int = 560): Bitmap? {
     if (content.isBlank()) return null
     return runCatching {
         val hints = mapOf(
@@ -52,8 +58,69 @@ internal fun generateQrBitmap(content: String, sizePx: Int = 560): ImageBitmap? 
         }
         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         bmp.setPixels(pixels, 0, w, 0, 0, w, h)
-        bmp.asImageBitmap()
+        bmp
     }.getOrNull()
+}
+
+/**
+ * Generates a crisp black-on-white QR code [ImageBitmap] offline (no Play Services required).
+ */
+internal fun generateQrBitmap(content: String, sizePx: Int = 560): ImageBitmap? =
+    generateQrAndroidBitmap(content, sizePx)?.asImageBitmap()
+
+/**
+ * Renders [content] to a PNG QR code image and saves it into the user's Pictures/Astmora gallery
+ * so single-phone users can scan it directly inside WeChat ("扫一扫 -> 相册").
+ */
+internal suspend fun saveQrCodeToGallery(
+    context: Context,
+    content: String,
+    filePrefix: String = "astmora_wechat_qr",
+): Result<String> = withContext(Dispatchers.IO) {
+    runCatching {
+        val bitmap = generateQrAndroidBitmap(content, sizePx = 720)
+            ?: error("二维码内容为空")
+        try {
+            val fileName = "${filePrefix}_${System.currentTimeMillis()}.png"
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val resolver = context.contentResolver
+                val values = ContentValues().apply {
+                    put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                    put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Astmora")
+                    put(MediaStore.Images.Media.IS_PENDING, 1)
+                }
+                val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                    ?: error("无法写入系统相册")
+                try {
+                    resolver.openOutputStream(uri)?.use { out ->
+                        if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                            error("PNG 编码失败")
+                        }
+                    } ?: error("无法打开相册输出流")
+                    values.clear()
+                    values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                    resolver.update(uri, values, null, null)
+                } catch (err: Throwable) {
+                    runCatching { resolver.delete(uri, null, null) }
+                    throw err
+                }
+                "已保存到系统相册 Pictures/Astmora/$fileName"
+            } else {
+                val baseDir = context.getExternalFilesDir(Environment.DIRECTORY_PICTURES) ?: context.filesDir
+                val dir = File(baseDir, "Astmora").apply { mkdirs() }
+                val outFile = File(dir, fileName)
+                FileOutputStream(outFile).use { out ->
+                    if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                        error("PNG 编码失败")
+                    }
+                }
+                "已保存到 ${outFile.absolutePath}"
+            }
+        } finally {
+            bitmap.recycle()
+        }
+    }
 }
 
 /**

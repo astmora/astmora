@@ -268,7 +268,7 @@ object LocalRootServerController {
         if (!res.rootGranted) {
             return@withContext LocalRootServerStatus(
                 rootAvailable = false,
-                error = res.stderr.trim().ifBlank { "未获得 Root 授权（请在 KernelSU 中允许 Astmora）" },
+                error = friendlyRootError(res.stderr),
             )
         }
         parseLocalRootStatusJson(res.stdout, rootAvailable = true)
@@ -348,7 +348,7 @@ object LocalRootServerController {
         val res = execWithSu(script, timeoutSeconds = timeoutSeconds)
         if (!res.rootGranted) {
             return@withContext Result.failure(
-                IllegalStateException(res.stderr.trim().ifBlank { "未获得 Root 授权（请在 KernelSU 中允许 Astmora）" }),
+                IllegalStateException(friendlyRootError(res.stderr)),
             )
         }
         if (res.timedOut) {
@@ -375,5 +375,22 @@ object LocalRootServerController {
             "${'$'}CTL" $subcommand
         """.trimIndent()
         return execWithSu(script, timeoutSeconds)
+    }
+}
+
+internal fun friendlyRootError(stderr: String): String {
+    val trimmed = stderr.trim()
+    val lower = trimmed.lowercase(java.util.Locale.ROOT)
+    val looksUnrootedOrMissingSu = trimmed.isEmpty() ||
+        lower.contains("cannot run program \"su\"") ||
+        lower.contains("error=13") ||
+        lower.contains("error=2") ||
+        lower.contains("permission denied") ||
+        lower.contains("no such file or directory") ||
+        lower.contains("not found")
+    return if (looksUnrootedOrMissingSu) {
+        "设备未开启 Root 或未在 KernelSU 中授权 Astmora"
+    } else {
+        trimmed.take(160)
     }
 }

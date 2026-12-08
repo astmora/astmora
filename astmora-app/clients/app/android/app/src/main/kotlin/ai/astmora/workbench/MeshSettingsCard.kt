@@ -661,12 +661,21 @@ internal fun MeshSettingsCard(
                             errorMsg = ""
                         },
                     )
+                    val launchMeshAlbumScan = rememberAlbumQrPicker(
+                        onScanned = { scanned ->
+                            pairDraft = scanned
+                            errorMsg = ""
+                        },
+                    )
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         TextButton(label = "扫码", enabled = busyAction.isEmpty()) {
                             launchMeshQrScan()
+                        }
+                        TextButton(label = "相册", enabled = busyAction.isEmpty()) {
+                            launchMeshAlbumScan()
                         }
                         TextButton(label = "粘贴剪贴板", enabled = busyAction.isEmpty()) {
                             val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager

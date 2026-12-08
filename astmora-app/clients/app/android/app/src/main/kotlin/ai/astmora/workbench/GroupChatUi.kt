@@ -121,10 +121,16 @@ internal data class GroupWsSignalData(
     val event: String,
     val groupId: String,
     val seq: Long? = null,
+    val nodeId: String = "",
     val agentId: String = "",
     val agentName: String = "",
     val typing: Boolean? = null,
     val error: String = "",
+    val searchCount: Int? = null,
+    val toolCount: Int? = null,
+    val activeTool: String = "",
+    val toolPreview: String = "",
+    val startedAt: String = "",
 )
 
 internal object GroupWsBus {
@@ -154,11 +160,15 @@ internal data class GroupItemData(
     val name: String,
     val description: String = "",
     val visibility: String = "invite_only",
+    val requireApproval: Boolean = true,
     val isDefault: Boolean = false,
     val latestSeq: Long = 0L,
     val memberCount: Long = 0L,
     val updatedAt: String = "",
-)
+) {
+    val isOpenPublic: Boolean
+        get() = isDefault || (visibility == "public" && !requireApproval)
+}
 
 @Immutable
 internal data class GroupListMetaData(
@@ -201,12 +211,33 @@ internal data class GroupFailedTurnItem(
 @Immutable
 internal data class GroupPendingTurnItem(
     val groupId: String,
+    val nodeId: String = "",
     val agentId: String,
     val agentName: String,
     val triggerSeq: Long,
     val attempts: Long = 0L,
     val createdAt: String = "",
     val lastError: String = "",
+    val searchCount: Int = 0,
+    val toolCount: Int = 0,
+    val activeTool: String = "",
+    val toolPreview: String = "",
+    val startedAt: String = "",
+)
+
+@Immutable
+private data class GroupActiveTypingItem(
+    val key: String,
+    val agentId: String,
+    val agentName: String,
+    val nodeId: String = "",
+    val isRemote: Boolean = false,
+    val hostName: String = "",
+    val searchCount: Int = 0,
+    val toolCount: Int = 0,
+    val activeTool: String = "",
+    val toolPreview: String = "",
+    val startedAtMs: Long = 0L,
 )
 
 @Immutable
@@ -285,10 +316,14 @@ internal data class GroupAgentItem(
     val nodeId: String,
     val agentId: String,
     val agentName: String,
+    val nickname: String = "",
     val role: String = "",
     val deviceName: String = "",
     val online: Boolean = false,
-)
+) {
+    val displayName: String
+        get() = nickname.ifBlank { agentName.ifBlank { agentId } }
+}
 
 @Immutable
 internal data class GroupMentionTarget(
@@ -402,6 +437,7 @@ internal object GroupChatApi {
                     name = g.strVal("name").ifBlank { id },
                     description = g.strVal("description"),
                     visibility = g.strVal("visibility").ifBlank { "invite_only" },
+                    requireApproval = (g["require_approval"] as? JsonPrimitive)?.booleanOrNull ?: true,
                     isDefault = g.boolVal("is_default"),
                     latestSeq = g.longVal("latest_seq"),
                     memberCount = g.longVal("member_count"),
@@ -506,7 +542,9 @@ internal object GroupChatApi {
                     e2eeStatus = payloadObj?.strVal("e2ee_status").orEmpty(),
                     senderType = payloadObj?.strVal("sender_type").orEmpty().ifBlank { "user" },
                     senderAgentId = payloadObj?.strVal("sender_agent_id").orEmpty(),
-                    senderAgentName = payloadObj?.strVal("sender_agent_name").orEmpty(),
+                    senderAgentName = payloadObj?.strVal("sender_agent_nickname")
+                        ?.takeIf { it.isNotBlank() }
+                        ?: payloadObj?.strVal("sender_agent_name").orEmpty(),
                     turnStatus = payloadObj?.strVal("turn_status").orEmpty(),
                     replyToSeq = replySeq,
                     mentions = mentions,
@@ -533,15 +571,21 @@ internal object GroupChatApi {
                 val p = el as? JsonObject ?: return@mapNotNull null
                 val aid = p.strVal("agent_id")
                 val tseq = p.longVal("trigger_seq")
-                if (aid.isBlank() || tseq <= 0L) return@mapNotNull null
+                if (aid.isBlank()) return@mapNotNull null
                 GroupPendingTurnItem(
                     groupId = p.strVal("group_id").ifBlank { groupId },
+                    nodeId = p.strVal("node_id"),
                     agentId = aid,
                     agentName = p.strVal("agent_name").ifBlank { aid },
                     triggerSeq = tseq,
                     attempts = p.longVal("attempts"),
                     createdAt = p.strVal("created_at"),
                     lastError = p.strVal("last_error"),
+                    searchCount = p.longVal("search_count").toInt().coerceAtLeast(0),
+                    toolCount = p.longVal("tool_count").toInt().coerceAtLeast(0),
+                    activeTool = p.strVal("active_tool"),
+                    toolPreview = p.strVal("tool_preview"),
+                    startedAt = p.strVal("started_at"),
                 )
             }.orEmpty()
             val backgroundTasks = (obj["background_tasks"] as? JsonArray)?.mapNotNull { el ->
@@ -1057,6 +1101,7 @@ internal object GroupChatApi {
                     nodeId = nid,
                     agentId = aid,
                     agentName = a.strVal("agent_name").ifBlank { aid },
+                    nickname = a.strVal("nickname"),
                     role = a.strVal("role"),
                     deviceName = a.strVal("device_name").ifBlank { nid.take(10) },
                     online = a.boolVal("online"),
@@ -1282,20 +1327,12 @@ internal fun GroupChatRosterSection(
                         .padding(horizontal = 12.dp, vertical = 10.dp),
                 ) {
                     Box(contentAlignment = Alignment.Center) {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(40.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(colors.muted),
-                        ) {
-                            Text(
-                                text = g.name.take(1).ifBlank { "群" },
-                                color = colors.foreground,
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        }
+                        GroupAvatar(
+                            members = emptyList(),
+                            fallbackName = g.name,
+                            fallbackSeed = g.id,
+                            size = 40.dp,
+                        )
                         if (encrypted) {
                             Box(
                                 contentAlignment = Alignment.Center,
@@ -1511,7 +1548,7 @@ internal fun GroupChatOverlayScreen(
     var groupAgents by remember(group.id) { mutableStateOf<List<GroupAgentItem>>(emptyList()) }
     var groupFilesPage by remember(group.id) { mutableStateOf(GroupFilesPageData(group.id)) }
     var localAgents by remember(group.id) { mutableStateOf<List<AgentSummary>>(emptyList()) }
-    var typingAgents by remember(group.id) { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var typingAgents by remember(group.id) { mutableStateOf<Map<String, GroupActiveTypingItem>>(emptyMap()) }
     var requests by remember(group.id) { mutableStateOf<List<GroupJoinRequestItem>>(emptyList()) }
     var loading by remember(group.id) { mutableStateOf(true) }
     var error by remember(group.id) { mutableStateOf("") }
@@ -1694,11 +1731,35 @@ internal fun GroupChatOverlayScreen(
         val unsubscribe = GroupWsBus.subscribeSignals { sig ->
             if (sig.groupId == group.id || sig.groupId.isEmpty()) {
                 if (sig.event == "agent_typing" && sig.agentId.isNotBlank()) {
+                    val cleanNode = sig.nodeId.trim()
+                    val tKey = if (cleanNode.isNotEmpty()) "$cleanNode:${sig.agentId}" else "local:${sig.agentId}"
                     typingAgents = if (sig.typing == true) {
-                        typingAgents + (sig.agentId to sig.agentName.ifBlank { sig.agentId })
+                        val prev = typingAgents[tKey]
+                        val parsedStart = parseIsoMillis(sig.startedAt)
+                        typingAgents + (
+                            tKey to GroupActiveTypingItem(
+                                key = tKey,
+                                agentId = sig.agentId,
+                                agentName = sig.agentName.ifBlank { prev?.agentName.orEmpty().ifBlank { sig.agentId } },
+                                nodeId = cleanNode,
+                                searchCount = sig.searchCount ?: (prev?.searchCount ?: 0),
+                                toolCount = sig.toolCount ?: (prev?.toolCount ?: 0),
+                                activeTool = sig.activeTool.ifBlank { prev?.activeTool.orEmpty() },
+                                toolPreview = sig.toolPreview.ifBlank { prev?.toolPreview.orEmpty() },
+                                startedAtMs = when {
+                                    parsedStart > 0L -> parsedStart
+                                    prev != null && prev.startedAtMs > 0L -> prev.startedAtMs
+                                    else -> System.currentTimeMillis()
+                                },
+                            )
+                        )
                     } else {
                         reloadSeq += 1
-                        typingAgents - sig.agentId
+                        if (cleanNode.isEmpty()) {
+                            typingAgents - tKey
+                        } else {
+                            typingAgents - tKey - "local:${sig.agentId}"
+                        }
                     }
                 } else {
                     reloadSeq += 1
@@ -1753,10 +1814,76 @@ internal fun GroupChatOverlayScreen(
     val selfDeviceName = page?.selfDeviceName.orEmpty()
     val hasKey = page?.hasKey ?: true
 
-    val activeTypingAgents = remember(pendingTurns, typingAgents) {
-        buildMap {
-            pendingTurns.forEach { put(it.agentId, it.agentName.ifBlank { it.agentId }) }
-            putAll(typingAgents)
+    val activeTypingAgents = remember(pendingTurns, typingAgents, selfNodeId, groupAgents, members) {
+        buildMap<String, GroupActiveTypingItem> {
+            fun resolveHost(nodeId: String, agentId: String): String {
+                if (nodeId.isBlank()) return ""
+                return groupAgents.find { it.nodeId == nodeId && it.agentId == agentId }?.deviceName?.takeIf { it.isNotBlank() }
+                    ?: members.find { it.nodeId == nodeId }?.deviceName.orEmpty()
+            }
+            fun putEntry(
+                agentId: String,
+                agentName: String,
+                nodeId: String,
+                searchCount: Int = 0,
+                toolCount: Int = 0,
+                activeTool: String = "",
+                toolPreview: String = "",
+                startedAtMs: Long = 0L,
+            ) {
+                val cleanNode = nodeId.trim()
+                val remote = cleanNode.isNotEmpty() && (selfNodeId.isBlank() || cleanNode != selfNodeId)
+                val key = if (remote) "$cleanNode:$agentId" else "local:$agentId"
+                val prev = this[key]
+                val mergedStart = when {
+                    prev != null && prev.startedAtMs > 0L && startedAtMs > 0L -> minOf(prev.startedAtMs, startedAtMs)
+                    startedAtMs > 0L -> startedAtMs
+                    prev != null -> prev.startedAtMs
+                    else -> 0L
+                }
+                put(
+                    key,
+                    GroupActiveTypingItem(
+                        key = key,
+                        agentId = agentId,
+                        agentName = agentName.ifBlank { prev?.agentName.orEmpty().ifBlank { agentId } },
+                        nodeId = cleanNode,
+                        isRemote = remote,
+                        hostName = if (remote) resolveHost(cleanNode, agentId) else "",
+                        searchCount = maxOf(prev?.searchCount ?: 0, searchCount),
+                        toolCount = maxOf(prev?.toolCount ?: 0, toolCount),
+                        activeTool = activeTool.ifBlank { prev?.activeTool.orEmpty() },
+                        toolPreview = toolPreview.ifBlank { prev?.toolPreview.orEmpty() },
+                        startedAtMs = mergedStart,
+                    ),
+                )
+            }
+            pendingTurns.forEach {
+                val parsedStart = parseIsoMillis(it.startedAt).takeIf { ms -> ms > 0L }
+                    ?: parseIsoMillis(it.createdAt)
+                putEntry(
+                    agentId = it.agentId,
+                    agentName = it.agentName,
+                    nodeId = it.nodeId,
+                    searchCount = it.searchCount,
+                    toolCount = it.toolCount,
+                    activeTool = it.activeTool,
+                    toolPreview = it.toolPreview,
+                    startedAtMs = parsedStart,
+                )
+            }
+            typingAgents.values.forEach {
+                putEntry(
+                    agentId = it.agentId,
+                    agentName = it.agentName,
+                    nodeId = it.nodeId,
+                    searchCount = it.searchCount,
+                    toolCount = it.toolCount,
+                    activeTool = it.activeTool,
+                    toolPreview = it.toolPreview,
+                    startedAtMs = it.startedAtMs,
+                )
+            }
         }
     }
     val resolvedReplyKeys = remember(events) {
@@ -1831,11 +1958,24 @@ internal fun GroupChatOverlayScreen(
             GroupChatApi.retryEvent(group.id, seq, agentId).fold(
                 onSuccess = { retried ->
                     if (!agentId.isNullOrBlank()) {
-                        val name = groupAgents.find { it.nodeId == selfNodeId && it.agentId == agentId }?.agentName ?: agentId
-                        typingAgents = typingAgents + (agentId to name)
+                        val name = groupAgents.find { it.nodeId == selfNodeId && it.agentId == agentId }?.displayName ?: agentId
+                        val tKey = "local:$agentId"
+                        typingAgents = typingAgents + (
+                            tKey to GroupActiveTypingItem(
+                                key = tKey,
+                                agentId = agentId,
+                                agentName = name,
+                            )
+                        )
                     } else if (retried.isNotEmpty()) {
-                        val extra = retried.associateWith { aid ->
-                            groupAgents.find { it.nodeId == selfNodeId && it.agentId == aid }?.agentName ?: aid
+                        val extra = retried.associate { aid ->
+                            val name = groupAgents.find { it.nodeId == selfNodeId && it.agentId == aid }?.displayName ?: aid
+                            val tKey = "local:$aid"
+                            tKey to GroupActiveTypingItem(
+                                key = tKey,
+                                agentId = aid,
+                                agentName = name,
+                            )
                         }
                         typingAgents = typingAgents + extra
                     }
@@ -1854,7 +1994,7 @@ internal fun GroupChatOverlayScreen(
         val agentTargets = groupAgents.map { a ->
             GroupMentionTarget(
                 key = "agent:${a.nodeId}:${a.agentId}",
-                label = a.agentName.ifBlank { a.agentId },
+                label = a.displayName,
                 hostName = a.deviceName.ifBlank { shortGroupNode(a.nodeId) },
                 role = a.role,
                 nodeId = a.nodeId,
@@ -1979,7 +2119,7 @@ internal fun GroupChatOverlayScreen(
             subtitle = buildString {
                 append("${members.size.takeIf { it > 0 } ?: group.memberCount} 人")
                 if (groupAgents.isNotEmpty()) append(" · ${groupAgents.size} 智能体")
-                if (!hasKey) append(" · 缺少密钥")
+                if (!hasKey && !group.isOpenPublic) append(" · 缺少密钥")
             },
             navigation = {
                 Box(
@@ -2297,18 +2437,39 @@ internal fun GroupChatOverlayScreen(
                 }
 
                 // In-stream animated typing agent cards
-                activeTypingAgents.entries.forEach { (aid, aname) ->
-                    item(key = "typing-$aid") {
+                activeTypingAgents.entries.forEach { (tKey, item) ->
+                    item(key = "typing-$tKey") {
+                        val countHeadline = formatLiveToolHeadline(
+                            searchCount = item.searchCount,
+                            toolCount = item.toolCount,
+                            compact = true,
+                            suffix = if (item.isRemote) item.hostName else "",
+                        )
+                        val statusText = countHeadline.ifBlank {
+                            when {
+                                item.isRemote && item.hostName.isNotBlank() -> "正在思考 · ${item.hostName}…"
+                                item.isRemote -> "远程节点正在思考…"
+                                else -> "正在思考…"
+                            }
+                        }
+                        val preview = item.toolPreview.ifBlank { item.activeTool }
                         GroupAgentTypingRowAndroid(
-                            agentName = aname,
-                            onStop = {
-                                haptics.tick()
-                                typingAgents = typingAgents - aid
-                                scope.launch {
-                                    GroupChatApi.stopAgent(group.id, aid).onFailure {
-                                        Toast.makeText(context, it.message ?: "停止失败", Toast.LENGTH_SHORT).show()
+                            agentName = item.agentName,
+                            statusText = statusText,
+                            toolPreview = preview,
+                            startedAtMs = item.startedAtMs,
+                            onStop = if (item.isRemote) {
+                                null
+                            } else {
+                                {
+                                    haptics.tick()
+                                    typingAgents = typingAgents - tKey
+                                    scope.launch {
+                                        GroupChatApi.stopAgent(group.id, item.agentId).onFailure {
+                                            Toast.makeText(context, it.message ?: "停止失败", Toast.LENGTH_SHORT).show()
+                                        }
+                                        reloadSeq += 1
                                     }
-                                    reloadSeq += 1
                                 }
                             },
                             modifier = Modifier.padding(top = 10.dp),
@@ -2439,20 +2600,12 @@ internal fun GroupChatOverlayScreen(
                                     .clickable { pickMention(target, replaceInline = inlineMention != null) }
                                     .padding(horizontal = 8.dp, vertical = 7.dp),
                             ) {
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier
-                                        .size(28.dp)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(colors.brand.copy(alpha = 0.14f)),
-                                ) {
-                                    Icon(
-                                        painter = painterResource(R.drawable.ic_lucide_sparkles),
-                                        contentDescription = null,
-                                        tint = colors.brandBright,
-                                        modifier = Modifier.size(14.dp),
-                                    )
-                                }
+                                Face(
+                                    name = target.label,
+                                    seed = target.agentId?.ifBlank { null } ?: target.nodeId,
+                                    size = 28.dp,
+                                    fontSize = 11.sp,
+                                )
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         text = target.label,
@@ -2960,7 +3113,7 @@ internal fun GroupChatOverlayScreen(
                 pickMention(
                     GroupMentionTarget(
                         key = "agent:${ga.nodeId}:${ga.agentId}",
-                        label = ga.agentName.ifBlank { ga.agentId },
+                        label = ga.displayName,
                         hostName = ga.deviceName.ifBlank { shortGroupNode(ga.nodeId) },
                         role = ga.role,
                         nodeId = ga.nodeId,
@@ -3651,19 +3804,12 @@ private fun GroupMessageRowAndroid(
                     horizontalArrangement = Arrangement.spacedBy(7.dp),
                     modifier = Modifier.padding(bottom = 6.dp),
                 ) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(22.dp)
-                            .clip(CircleShape)
-                            .background(tint.copy(alpha = 0.16f))
-                            .clickable(onClick = onMention),
-                    ) {
-                        Text(
-                            text = displayName.take(1).uppercase(),
-                            color = tint,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
+                    Box(modifier = Modifier.clickable(onClick = onMention)) {
+                        Face(
+                            name = displayName,
+                            seed = ev.senderAgentId.ifBlank { displayName },
+                            size = 24.dp,
+                            fontSize = 10.sp,
                         )
                     }
                     Text(
@@ -3750,12 +3896,45 @@ private fun GroupMessageRowAndroid(
                     }
                 }
             } else {
+                // 工单 #84（要点 3）：群聊智能体长卡片默认折叠（与单聊同阈值），
+                // 提供「展开全文 / 收起」，避免单条长回复霸占多屏。
+                var cardExpanded by remember(ev.seq, ev.senderAgentId, ev.senderNodeId) { mutableStateOf(false) }
+                val cardCollapsing = remember(ev.body) { shouldCollapseLongMessage(ev.body) }
+                val cardShown = if (cardCollapsing && !cardExpanded) {
+                    collapsePreview(ev.body)
+                } else {
+                    ev.body
+                }
                 SelectionContainer {
                     MarkdownText(
-                        text = ev.body,
+                        text = cardShown,
                         color = colors.foreground,
                         roomy = true,
                     )
+                }
+                if (cardCollapsing) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier
+                            .padding(top = 4.dp)
+                            .clickable {
+                                haptics.tick()
+                                cardExpanded = !cardExpanded
+                            },
+                    ) {
+                        Text(
+                            text = if (cardExpanded) "收起" else "展开全文",
+                            color = colors.mutedForeground,
+                            fontSize = 12.sp,
+                        )
+                        Icon(
+                            painter = painterResource(R.drawable.ic_lucide_chevron_down),
+                            contentDescription = null,
+                            tint = colors.mutedForeground,
+                            modifier = Modifier.size(13.dp),
+                        )
+                    }
                 }
             }
             GroupMessageFilesAndroid(
@@ -4035,7 +4214,10 @@ private fun QuotePreviewChipAndroid(
 @Composable
 private fun GroupAgentTypingRowAndroid(
     agentName: String,
-    onStop: () -> Unit,
+    statusText: String = "正在思考…",
+    toolPreview: String = "",
+    startedAtMs: Long = 0L,
+    onStop: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalWorkbenchColors.current
@@ -4049,14 +4231,30 @@ private fun GroupAgentTypingRowAndroid(
         ),
         label = "typing-pulse",
     )
+    var elapsedSec by remember(startedAtMs) {
+        mutableStateOf(
+            if (startedAtMs > 0L) ((System.currentTimeMillis() - startedAtMs) / 1000L).toInt().coerceAtLeast(0) else 0,
+        )
+    }
+    LaunchedEffect(startedAtMs) {
+        while (true) {
+            delay(1000)
+            elapsedSec = if (startedAtMs > 0L) {
+                ((System.currentTimeMillis() - startedAtMs) / 1000L).toInt().coerceAtLeast(0)
+            } else {
+                elapsedSec + 1
+            }
+        }
+    }
     Row(
-        verticalAlignment = Alignment.CenterVertically,
+        verticalAlignment = Alignment.Top,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         modifier = modifier.fillMaxWidth(),
     ) {
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
+                .padding(top = 4.dp)
                 .size(26.dp)
                 .clip(RoundedCornerShape(8.dp))
                 .background(colors.brand.copy(alpha = 0.14f)),
@@ -4068,37 +4266,64 @@ private fun GroupAgentTypingRowAndroid(
                 modifier = Modifier.size(13.dp),
             )
         }
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        Column(
+            verticalArrangement = Arrangement.spacedBy(3.dp),
             modifier = Modifier
+                .weight(1f, fill = false)
                 .clip(RoundedCornerShape(14.dp))
                 .background(colors.card)
                 .border(1.dp, colors.border, RoundedCornerShape(14.dp))
                 .padding(horizontal = 12.dp, vertical = 7.dp),
         ) {
-            Box(
-                modifier = Modifier
-                    .size(7.dp)
-                    .clip(CircleShape)
-                    .background(colors.brandBright.copy(alpha = alpha)),
-            )
-            Text(
-                text = "$agentName 正在思考…",
-                color = colors.mutedForeground,
-                fontSize = 12.sp,
-            )
-            Text(
-                text = "停止",
-                color = colors.destructive,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Medium,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(colors.destructive.copy(alpha = 0.10f))
-                    .clickable(onClick = onStop)
-                    .padding(horizontal = 7.dp, vertical = 2.dp),
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(colors.brandBright.copy(alpha = alpha)),
+                )
+                Text(
+                    text = "$agentName $statusText",
+                    color = colors.foreground,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                Text(
+                    text = "${elapsedSec}s",
+                    color = colors.mutedForeground,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                )
+                if (onStop != null) {
+                    Text(
+                        text = "停止",
+                        color = colors.destructive,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(colors.destructive.copy(alpha = 0.10f))
+                            .clickable(onClick = onStop)
+                            .padding(horizontal = 7.dp, vertical = 2.dp),
+                    )
+                }
+            }
+            if (toolPreview.isNotBlank()) {
+                Text(
+                    text = toolPreview,
+                    color = colors.mutedForeground,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(start = 15.dp),
+                )
+            }
         }
     }
 }
@@ -4582,23 +4807,15 @@ private fun GroupInspectorBottomSheet(
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                                         ) {
-                                            Box(
-                                                contentAlignment = Alignment.Center,
-                                                modifier = Modifier
-                                                    .size(34.dp)
-                                                    .clip(RoundedCornerShape(10.dp))
-                                                    .background(colors.brand.copy(alpha = 0.14f)),
-                                            ) {
-                                                Icon(
-                                                    painter = painterResource(R.drawable.ic_lucide_sparkles),
-                                                    contentDescription = null,
-                                                    tint = colors.brandBright,
-                                                    modifier = Modifier.size(16.dp),
-                                                )
-                                            }
+                                            Face(
+                                                name = ga.displayName,
+                                                seed = ga.agentId,
+                                                size = 34.dp,
+                                                fontSize = 13.sp,
+                                            )
                                             Column(modifier = Modifier.weight(1f)) {
                                                 Text(
-                                                    text = ga.agentName.ifBlank { ga.agentId },
+                                                    text = ga.displayName,
                                                     color = colors.foreground,
                                                     fontSize = 14.sp,
                                                     fontWeight = FontWeight.SemiBold,
@@ -4655,13 +4872,19 @@ private fun GroupInspectorBottomSheet(
                                 addableAgents.forEach { la ->
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .clip(RoundedCornerShape(12.dp))
                                             .background(colors.muted.copy(alpha = 0.55f))
                                             .padding(horizontal = 12.dp, vertical = 9.dp),
                                     ) {
+                                        Face(
+                                            name = la.name.ifBlank { la.id },
+                                            seed = la.id,
+                                            size = 30.dp,
+                                            fontSize = 12.sp,
+                                        )
                                         Column(modifier = Modifier.weight(1f)) {
                                             Text(
                                                 text = la.name.ifBlank { la.id },
@@ -5042,11 +5265,17 @@ private fun GroupInspectorBottomSheet(
                                         Icon(
                                             painter = painterResource(R.drawable.ic_lucide_shield_check),
                                             contentDescription = null,
-                                            tint = if (hasKey) colors.statusOnline else colors.destructive,
+                                            tint = if (hasKey) colors.statusOnline else if (group.isOpenPublic) colors.brandBright else colors.destructive,
                                             modifier = Modifier.size(16.dp),
                                         )
                                         Text(
-                                            text = if (hasKey) "AES-256-GCM 端到端加密已就绪" else "缺少端到端群密钥",
+                                            text = if (hasKey) {
+                                                "AES-256-GCM 端到端加密已就绪"
+                                            } else if (group.isOpenPublic) {
+                                                "公开社区群（全员免密钥可读）"
+                                            } else {
+                                                "缺少端到端群密钥"
+                                            },
                                             color = colors.foreground,
                                             fontSize = 13.sp,
                                             fontWeight = FontWeight.SemiBold,

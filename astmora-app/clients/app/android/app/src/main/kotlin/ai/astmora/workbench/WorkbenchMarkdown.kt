@@ -46,6 +46,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.DisableSelection
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
@@ -231,7 +232,7 @@ internal fun parseFileReference(rawUrl: String): ParsedFileReference {
     )
 }
 
-internal fun parseMarkdownBlocks(text: String): List<RichMarkdownBlock> {
+private fun parseMarkdownBlocksImpl(text: String): List<RichMarkdownBlock> {
     val source = text.replace("\r\n", "\n").replace('\r', '\n')
     val lines = source.lines()
     val blocks = mutableListOf<RichMarkdownBlock>()
@@ -421,6 +422,16 @@ internal fun parseMarkdownBlocks(text: String): List<RichMarkdownBlock> {
     return blocks
 }
 
+/**
+ * Markdown 块解析入口：**永不抛异常**。
+ * 任何解析异常都记录到 [WorkbenchCrashLog] 并降级为单个纯文本块，保证组合期不会因为
+ * 不受控的 `detail` 内容而整屏黑屏（工单 #4 / P0）。
+ */
+internal fun parseMarkdownBlocks(text: String): List<RichMarkdownBlock> =
+    runCatching { parseMarkdownBlocksImpl(text) }
+        .onFailure { WorkbenchCrashLog.record("parseMarkdownBlocks", it) }
+        .getOrElse { listOf(RichMarkdownBlock(RichBlockKind.Text, text)) }
+
 private val CODE_KEYWORDS = setOf(
     "abstract", "as", "async", "await", "break", "case", "catch", "class", "companion",
     "const", "continue", "crate", "data", "def", "default", "defer", "del", "do", "dyn",
@@ -470,7 +481,16 @@ private val SYNTAX_REGEX = Regex(
 
 private val YAML_KEY_LINE_REGEX = Regex("""^(\s*-?\s*)([A-Za-z0-9_.-]+)(\s*:)(.*)$""")
 
+/** 代码高亮入口：**永不抛异常**，异常时降级为无高亮纯文本（工单 #4 / P0）。 */
 internal fun highlightCodeSyntax(
+    code: String,
+    language: String,
+    dark: Boolean,
+): AnnotatedString = runCatching { highlightCodeSyntaxImpl(code, language, dark) }
+    .onFailure { WorkbenchCrashLog.record("highlightCodeSyntax", it) }
+    .getOrElse { AnnotatedString(code) }
+
+private fun highlightCodeSyntaxImpl(
     code: String,
     language: String,
     dark: Boolean,
@@ -911,7 +931,35 @@ internal fun stripInlineMarkdownLinear(text: String): String {
     }
 }
 
+/** 行内富文本入口：**永不抛异常**，异常时降级为纯文本 AnnotatedString（工单 #4 / P0）。 */
 internal fun inlineRichMarkdown(
+    text: String,
+    color: Color,
+    codeColor: Color,
+    nested: Boolean = false,
+    codeBg: Color = Color.Transparent,
+    linkColor: Color = Color(0xFF5179B0),
+    boldColor: Color = color,
+    highlightBg: Color = Color(0x36F59E0B),
+    depth: Int = if (nested) 1 else 0,
+    onFileLinkClick: ((cleanPath: String, workspaceRelativePath: String?) -> Unit)? = null,
+): AnnotatedString = runCatching {
+    inlineRichMarkdownImpl(
+        text = text,
+        color = color,
+        codeColor = codeColor,
+        nested = nested,
+        codeBg = codeBg,
+        linkColor = linkColor,
+        boldColor = boldColor,
+        highlightBg = highlightBg,
+        depth = depth,
+        onFileLinkClick = onFileLinkClick,
+    )
+}.onFailure { WorkbenchCrashLog.record("inlineRichMarkdown", it) }
+    .getOrElse { AnnotatedString(text) }
+
+private fun inlineRichMarkdownImpl(
     text: String,
     color: Color,
     codeColor: Color,
@@ -1413,6 +1461,84 @@ internal fun MarkdownText(
                     }
                 }
             }
+        }
+    }
+}
+
+/**
+ * 富文本安全渲染：任何解析异常都不会让整屏消失。
+ *
+ * 工单 #4 P0：详情页曾因不受控的 `detail` 富文本渲染异常整屏黑屏且 Back 失效。
+ * 注意：Compose 编译器禁止在组合调用点外包 try/catch（"Try catch is not supported around
+ * composable function invocations"），因此这里改为**源头不抛**：
+ * 解析链路全部改为永不抛异常的纯函数（见 [parseMarkdownBlocks] / [inlineRichMarkdown] /
+ * [highlightCodeSyntax]），并在组合前先做一次预检；预检失败或内容异常时直接降级为可选纯文本。
+ */
+@Composable
+internal fun SafeMarkdownText(
+    text: String,
+    color: Color,
+    modifier: Modifier = Modifier,
+    roomy: Boolean = false,
+    onFallback: (Throwable) -> Unit = {},
+) {
+    val probe = remember(text) { WorkbenchMarkdownGuard.probe(text) }
+    if (probe != null) {
+        onFallback(probe)
+        PlainMarkdownFallback(text = text, color = color, modifier = modifier, throwable = probe)
+        return
+    }
+    MarkdownText(text = text, color = color, modifier = modifier, roomy = roomy)
+}
+
+/** 预检：在组合之前把整条解析链路跑一遍，任何异常都提前拦下并降级为纯文本。 */
+internal object WorkbenchMarkdownGuard {
+    fun probe(text: String): Throwable? = runCatching {
+        val blocks = parseMarkdownBlocks(text)
+        blocks.forEach { block ->
+            inlineRichMarkdown(
+                text = block.text,
+                color = Color.Black,
+                codeColor = Color.Gray,
+                linkColor = Color.Blue,
+            )
+            highlightCodeSyntax(block.text, block.language, dark = true)
+        }
+    }.exceptionOrNull()?.also { WorkbenchCrashLog.record("markdown-probe", it) }
+}
+
+@Composable
+private fun PlainMarkdownFallback(
+    text: String,
+    color: Color,
+    modifier: Modifier = Modifier,
+    throwable: Throwable? = null,
+) {
+    val colors = LocalWorkbenchColors.current
+    Column(
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        Text(
+            text = "富文本渲染失败，已切换纯文本显示。",
+            color = colors.mutedForeground,
+            fontSize = 12.sp,
+        )
+        SelectionContainer {
+            Text(
+                text = text,
+                color = color,
+                fontSize = 14.5.sp,
+                lineHeight = 22.sp,
+            )
+        }
+        if (throwable != null) {
+            Text(
+                text = "${throwable::class.java.simpleName}: ${throwable.message.orEmpty().take(160)}",
+                color = colors.extraMuted,
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+            )
         }
     }
 }

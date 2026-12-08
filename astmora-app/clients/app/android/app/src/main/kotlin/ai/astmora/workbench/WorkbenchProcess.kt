@@ -5,6 +5,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.EaseInOut
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
@@ -29,6 +30,7 @@ import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
@@ -58,6 +60,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -66,21 +69,26 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.abs
 import kotlinx.coroutines.delay
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -1981,200 +1989,304 @@ private fun CopyMiniButton(
     }
 }
 
+internal const val PIXEL_WAVE_PERIOD_MS = 650
+
+internal val PIXEL_WAVE_CHEVRON_DELAYS_MS: IntArray = IntArray(9) { index ->
+    val row = index / 3
+    val col = index % 3
+    (col + abs(row - 1)) * 90
+}
+
+/** Alpha curve matching Web `astmora-pixel-on` keyframes across a 650ms cycle. */
+internal fun pixelWaveDotAlpha(cycleProgress: Float, delayMs: Int, periodMs: Int = PIXEL_WAVE_PERIOD_MS): Float {
+    val phaseOffset = delayMs.toFloat() / periodMs.coerceAtLeast(1).toFloat()
+    val raw = (cycleProgress - phaseOffset) % 1f
+    val p = if (raw < 0f) raw + 1f else raw
+    val minAlpha = 0.16f
+    return when {
+        p < 0.18f -> {
+            val u = p / 0.18f
+            val smooth = u * u * (3f - 2f * u)
+            minAlpha + (1f - minAlpha) * smooth
+        }
+        p <= 0.42f -> 1f
+        p < 0.62f -> {
+            val u = (p - 0.42f) / 0.20f
+            val smooth = u * u * (3f - 2f * u)
+            1f - (1f - minAlpha) * smooth
+        }
+        else -> minAlpha
+    }
+}
+
+internal data class LiveTurnStatusDisplay(
+    val headline: String,
+    val detail: String,
+    val detailMonospace: Boolean,
+    val stepBadge: String,
+    val activity: AvatarActivity,
+)
+
+internal fun resolveLiveTurnStatus(
+    steps: List<TraceStep>,
+    composing: Boolean,
+): LiveTurnStatusDisplay {
+    val cleaned = cleanProcessSteps(steps, activeRun = true)
+    val activitySummary = summarizeLiveStepsActivity(cleaned)
+    val toolCount = cleaned.count { !isThinkingTitle(it.title) }
+    val hasActivityCounts = activitySummary.searchCount > 0 || activitySummary.toolCount > 0
+    val latest = cleaned.lastOrNull()
+    val isThinking = latest == null || isThinkingTitle(latest.title)
+
+    if (composing) {
+        val completedSummary = formatCompletedToolSummary(
+            searchCount = activitySummary.searchCount,
+            toolCount = activitySummary.toolCount,
+        ).ifBlank {
+            if (toolCount > 0) "已执行 $toolCount 步" else ""
+        }
+        return LiveTurnStatusDisplay(
+            headline = "回复中",
+            detail = completedSummary,
+            detailMonospace = false,
+            stepBadge = "",
+            activity = AvatarActivity.Composing,
+        )
+    }
+
+    val headline = formatLiveToolHeadline(
+        searchCount = activitySummary.searchCount,
+        toolCount = activitySummary.toolCount,
+        compact = true,
+    ).ifBlank {
+        when {
+            isThinking -> "正在思考"
+            else -> {
+                val cmd = activityCommandsForStep(latest!!).firstOrNull().orEmpty().trim()
+                if (cmd.isNotBlank()) "正在执行 $cmd" else "正在处理 ${latest.title}".trim()
+            }
+        }
+    }
+    val isToolPreviewLine = activitySummary.latestToolPreview.isNotBlank() &&
+        (!isThinking || latest?.body?.lineSequence()?.none { it.isNotBlank() } != false)
+    val detail = when {
+        isToolPreviewLine -> activitySummary.latestToolPreview
+        latest == null -> ""
+        isThinking -> latest.body.lineSequence().map { it.trim() }.lastOrNull { it.isNotBlank() }
+            ?.take(84).orEmpty()
+        else -> latest.summary.takeIf { it.isNotBlank() && it != latest.title }
+            ?: latest.body.lineSequence().map { it.trim() }.lastOrNull { it.isNotBlank() }
+                ?.take(84).orEmpty()
+    }
+    val stepBadge = if (toolCount > 0 && !hasActivityCounts) "· $toolCount 步" else ""
+    val activity = inferAvatarActivity(
+        running = true,
+        composing = false,
+        latestToolName = if (!isThinking) activitySummary.latestToolName else "",
+        actionText = headline,
+        thinking = isThinking,
+    )
+    return LiveTurnStatusDisplay(
+        headline = headline,
+        detail = detail,
+        detailMonospace = isToolPreviewLine || !isThinking,
+        stepBadge = stepBadge,
+        activity = activity,
+    )
+}
+
 @Composable
 internal fun InlineLiveTurnCapsule(
     steps: List<TraceStep>,
     startedAtMs: Long = 0L,
+    usageSummary: String = "",
+    agentName: String = "",
+    agentSeed: String = "",
+    composing: Boolean = false,
     onClick: () -> Unit,
 ) {
     val colors = LocalWorkbenchColors.current
     val haptics = rememberWorkbenchHaptics()
-    var inlineExpanded by remember { mutableStateOf(false) }
-    var elapsedSec by remember(startedAtMs) {
-        mutableIntStateOf(
-            if (startedAtMs > 0L) ((System.currentTimeMillis() - startedAtMs) / 1000L).toInt().coerceAtLeast(0) else 0,
-        )
+    val effectiveStartMs = remember(startedAtMs) {
+        if (startedAtMs > 0L) startedAtMs else System.currentTimeMillis()
     }
-    LaunchedEffect(startedAtMs) {
+    var nowMs by remember(effectiveStartMs) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(effectiveStartMs) {
+        nowMs = System.currentTimeMillis()
         while (true) {
-            delay(1000)
-            elapsedSec = if (startedAtMs > 0L) {
-                ((System.currentTimeMillis() - startedAtMs) / 1000L).toInt().coerceAtLeast(0)
-            } else {
-                elapsedSec + 1
-            }
+            delay(200)
+            nowMs = System.currentTimeMillis()
         }
     }
 
-    val cleaned = remember(steps) { cleanProcessSteps(steps, activeRun = true) }
-    val toolCount = remember(cleaned) { cleaned.count { !isThinkingTitle(it.title) } }
-    val latest = cleaned.lastOrNull()
-    val isThinking = latest == null || isThinkingTitle(latest.title)
-    val headline = when {
-        isThinking -> "正在思考"
-        else -> {
-            val cmd = activityCommandsForStep(latest!!).firstOrNull().orEmpty().trim()
-            if (cmd.isNotBlank()) "正在执行 $cmd" else "正在处理 ${latest.title}".trim()
-        }
-    }
-    val previewLine = remember(latest, isThinking) {
-        when {
-            latest == null -> ""
-            isThinking -> latest.body.lineSequence().map { it.trim() }.lastOrNull { it.isNotBlank() }
-                ?.take(84).orEmpty()
-            else -> latest.summary.takeIf { it.isNotBlank() && it != latest.title }
-                ?: latest.body.lineSequence().map { it.trim() }.lastOrNull { it.isNotBlank() }
-                    ?.take(84).orEmpty()
-        }
-    }
+    val status = remember(steps, composing) { resolveLiveTurnStatus(steps, composing) }
+    val elapsedLabel = formatElapsedTenths(effectiveStartMs, nowMs)
+    val inlineDetail = status.detail.isNotBlank() && status.headline.length <= 6
 
-    Column(
-        verticalArrangement = Arrangement.spacedBy(4.dp),
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(colors.card)
-            .border(1.dp, colors.statusRunning.copy(alpha = 0.48f), RoundedCornerShape(12.dp))
-            .animateContentSize(
-                animationSpec = spring(
-                    dampingRatio = Spring.DampingRatioNoBouncy,
-                    stiffness = Spring.StiffnessMediumLow,
-                ),
-            )
+            .clip(RoundedCornerShape(10.dp))
             .bouncyClickable(pressedScale = 0.985f) {
                 haptics.tick()
-                if (cleaned.isNotEmpty()) {
-                    inlineExpanded = !inlineExpanded
-                } else {
-                    onClick()
-                }
+                onClick()
             }
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+            .padding(horizontal = 4.dp, vertical = 4.dp),
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.fillMaxWidth(),
+        AstmoraVectorFace(
+            name = agentName,
+            seed = agentSeed,
+            size = 28.dp,
+            fontSize = 11.sp,
+            surfaceColor = colors.chat,
+            running = true,
+            activity = status.activity,
+        )
+        Column(
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+            modifier = Modifier.weight(1f),
         ) {
-            CircularProgressIndicator(
-                color = colors.statusRunning,
-                strokeWidth = 1.6.dp,
-                modifier = Modifier.size(14.dp),
-            )
-            AnimatedContent(
-                targetState = headline,
-                transitionSpec = {
-                    (slideInVertically { it / 3 } + fadeIn(tween(140))) togetherWith
-                        (slideOutVertically { -it / 3 } + fadeOut(tween(110)))
-                },
-                modifier = Modifier.weight(1f),
-                label = "live-capsule-headline",
-            ) { currentHeadline ->
-                LiveShimmerLabel(
-                    text = currentHeadline,
-                    color = colors.foreground,
-                    shimmerColor = colors.statusRunning,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                )
-            }
-            if (toolCount > 0) {
-                Text(
-                    text = "· $toolCount 步",
-                    color = colors.mutedForeground,
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
-                )
-            }
-            Text(
-                text = "${elapsedSec}s",
-                color = colors.mutedForeground,
-                fontSize = 11.sp,
-                fontFamily = FontFamily.Monospace,
-            )
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(colors.muted.copy(alpha = 0.75f))
-                    .bouncyClickable(pressedScale = 0.92f) {
-                        haptics.tick()
-                        onClick()
-                    }
-                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                modifier = Modifier.fillMaxWidth(),
             ) {
+                PixelWaveLoader(color = colors.foreground)
+                AnimatedContent(
+                    targetState = status.headline,
+                    transitionSpec = {
+                        (slideInVertically { it / 3 } + fadeIn(tween(140))) togetherWith
+                            (slideOutVertically { -it / 3 } + fadeOut(tween(110)))
+                    },
+                    modifier = if (inlineDetail) Modifier else Modifier.weight(1f, fill = false),
+                    label = "live-capsule-headline",
+                ) { currentHeadline ->
+                    LiveShimmerLabel(
+                        text = currentHeadline,
+                        color = colors.mutedForeground,
+                        shimmerColor = colors.foreground,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+                if (inlineDetail) {
+                    Text(
+                        text = status.detail,
+                        color = colors.mutedForeground.copy(alpha = 0.78f),
+                        fontSize = 11.5.sp,
+                        fontFamily = if (status.detailMonospace) FontFamily.Monospace else FontFamily.Default,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                if (status.stepBadge.isNotBlank()) {
+                    Text(
+                        text = status.stepBadge,
+                        color = colors.mutedForeground.copy(alpha = 0.85f),
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                    )
+                }
                 Text(
-                    text = "过程",
+                    text = elapsedLabel,
                     color = colors.mutedForeground,
-                    fontSize = 11.sp,
+                    style = TextStyle(
+                        fontSize = 11.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontFeatureSettings = "tnum",
+                    ),
+                    maxLines = 1,
                 )
-                Icon(
-                    painter = painterResource(R.drawable.ic_lucide_chevron_right),
-                    contentDescription = null,
-                    tint = colors.mutedForeground,
-                    modifier = Modifier.size(11.dp),
-                )
-            }
-        }
-        if (previewLine.isNotBlank() && !inlineExpanded) {
-            Text(
-                text = previewLine,
-                color = colors.mutedForeground,
-                fontSize = 12.sp,
-                lineHeight = 17.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(start = 22.dp),
-            )
-        }
-        AnimatedVisibility(
-            visible = inlineExpanded && cleaned.isNotEmpty(),
-            enter = expandVertically(tween(180)) + fadeIn(tween(150)),
-            exit = shrinkVertically(tween(140)) + fadeOut(tween(110)),
-        ) {
-            Column(
-                verticalArrangement = Arrangement.spacedBy(5.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 22.dp, top = 4.dp),
-            ) {
-                cleaned.takeLast(5).forEachIndexed { idx, step ->
-                    val thinking = isThinkingTitle(step.title)
-                    val isNewest = idx == cleaned.takeLast(5).lastIndex
-                    val stepSummary = if (thinking) {
-                        step.body.lineSequence().map { it.trim() }.lastOrNull { it.isNotBlank() }?.take(72) ?: "推理分析中"
-                    } else {
-                        activityCommandsForStep(step).firstOrNull().orEmpty().ifBlank { step.title }
-                    }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(5.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    when {
-                                        step.failed -> colors.destructive
-                                        isNewest -> colors.statusRunning
-                                        else -> colors.statusOnline
-                                    },
-                                ),
-                        )
-                        Text(
-                            text = stepSummary,
-                            color = if (isNewest) colors.foreground else colors.mutedForeground,
-                            fontSize = 11.5.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
+                if (usageSummary.isNotBlank()) {
+                    Text(
+                        text = "· $usageSummary",
+                        color = colors.mutedForeground.copy(alpha = 0.80f),
+                        style = TextStyle(
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontFeatureSettings = "tnum",
+                        ),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(0.35f, fill = false),
+                    )
                 }
             }
+            if (status.detail.isNotBlank() && !inlineDetail) {
+                Text(
+                    text = status.detail,
+                    color = colors.mutedForeground.copy(alpha = 0.78f),
+                    fontSize = 11.5.sp,
+                    fontFamily = if (status.detailMonospace) FontFamily.Monospace else FontFamily.Default,
+                    lineHeight = 16.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+/** 对齐系统端 formatElapsed：`0.0s` / `12.7s` / `1m 2.3s`（tenths = 十分之一秒计数）。 */
+internal fun formatElapsedTenths(tenths: Int): String {
+    val safe = tenths.coerceAtLeast(0).toLong()
+    val minutes = safe / 600L
+    val remainder = safe % 600L
+    val wholeSec = remainder / 10L
+    val fracSec = remainder % 10L
+    return if (minutes == 0L) "$wholeSec.${fracSec}s" else "${minutes}m $wholeSec.${fracSec}s"
+}
+
+/** 对齐系统端 `formatElapsed(startedAtMs, nowMs)`：`0.0s` / `1m 2.3s`（四舍五入到 0.1s）。 */
+internal fun formatElapsedTenths(startedAtMs: Long, nowMs: Long): String {
+    val elapsedMs = (nowMs - startedAtMs).coerceAtLeast(0L)
+    val totalTenths = ((elapsedMs + 50L) / 100L)
+    val minutes = totalTenths / 600L
+    val remainder = totalTenths % 600L
+    val wholeSec = remainder / 10L
+    val fracSec = remainder % 10L
+    return if (minutes == 0L) "$wholeSec.${fracSec}s" else "${minutes}m $wholeSec.${fracSec}s"
+}
+
+/** 3x3 像素波浪 loader（对齐系统端 PixelWaveLoader：650ms 周期、CHEVRON_DELAYS 相位波前）。 */
+@Composable
+internal fun PixelWaveLoader(
+    color: Color = LocalWorkbenchColors.current.foreground,
+    modifier: Modifier = Modifier,
+    dotSize: Dp = 3.5.dp,
+    gap: Dp = 1.5.dp,
+    cornerRadius: Dp = 1.dp,
+) {
+    val transition = rememberInfiniteTransition(label = "pixel-wave")
+    val phase by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = PIXEL_WAVE_PERIOD_MS, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "pixel-wave-phase",
+    )
+    val totalSize = dotSize * 3 + gap * 2
+    Canvas(modifier = modifier.size(totalSize)) {
+        val dotPx = dotSize.toPx()
+        val gapPx = gap.toPx()
+        val corner = CornerRadius(cornerRadius.toPx(), cornerRadius.toPx())
+        val rectSize = Size(dotPx, dotPx)
+        for (i in 0 until 9) {
+            val row = i / 3
+            val col = i % 3
+            val alpha = pixelWaveDotAlpha(phase, PIXEL_WAVE_CHEVRON_DELAYS_MS[i])
+            drawRoundRect(
+                color = color.copy(alpha = alpha),
+                topLeft = Offset(col * (dotPx + gapPx), row * (dotPx + gapPx)),
+                size = rectSize,
+                cornerRadius = corner,
+            )
         }
     }
 }

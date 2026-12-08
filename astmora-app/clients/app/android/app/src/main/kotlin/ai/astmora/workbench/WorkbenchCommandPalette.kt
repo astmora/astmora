@@ -127,9 +127,9 @@ internal val ANDROID_SLASH_COMMANDS: List<SlashCommandItem> = listOf(
     SlashCommandItem(
         id = "plugins",
         cmd = "/plugins",
-        aliases = listOf("/blueprints", "/packs"),
+        aliases = listOf("/blueprints"),
         title = "打开插件与能力中心",
-        description = "管理插件、SOP 技能包、市场与 MCP 服务",
+        description = "管理插件、角色模板、市场与 MCP 服务",
         iconRes = R.drawable.ic_lucide_sparkles,
     ),
     SlashCommandItem(
@@ -325,6 +325,8 @@ internal fun CommandPaletteDialog(
         sortAgents(agents).filter { item ->
             needle.isEmpty() ||
                 displayName(item).lowercase(Locale.ROOT).contains(needle) ||
+                item.nickname.lowercase(Locale.ROOT).contains(needle) ||
+                item.name.lowercase(Locale.ROOT).contains(needle) ||
                 item.role.lowercase(Locale.ROOT).contains(needle) ||
                 item.id.lowercase(Locale.ROOT).contains(needle)
         }
@@ -334,8 +336,8 @@ internal fun CommandPaletteDialog(
         listOf(
             Triple(PaletteDestination.Notices, "服务通知", "系统报错、任务提醒与 L0-L3 注意力总线"),
             Triple(PaletteDestination.GlobalBoard, "全局实时看板", "跨会话工作焦点、DAG 与定时日程"),
-            Triple(PaletteDestination.Plugins, "插件与官方市场", "安装插件、SOP 技能包、蓝图与 MCP 服务"),
-            Triple(PaletteDestination.Contacts, "通讯录", "管理智能体成员、记忆与能力包配置"),
+            Triple(PaletteDestination.Plugins, "插件与官方市场", "安装插件、角色模板与 MCP 服务"),
+            Triple(PaletteDestination.Contacts, "通讯录", "管理智能体成员、记忆与插件配置"),
             Triple(PaletteDestination.Files, "工作区文件", "浏览、编辑与上传本机或远端文件"),
             Triple(PaletteDestination.Issues, "问题与优化", "工作台任务看板与关联追踪"),
             Triple(PaletteDestination.Settings, "设置与配置中心", "服务器节点、渠道密钥、外观与悬浮球"),

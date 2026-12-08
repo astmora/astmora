@@ -51,6 +51,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -62,6 +63,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -738,7 +740,7 @@ private fun WorkspaceFileViewer(
             .background(colors.background),
     ) {
         PhoneBar(
-            bottomBorder = true,
+            bottomBorder = editing || (textPreview == null && preview !is WorkspaceFilePreview.Image),
             navigation = {
                 IconButton(tint = colors.foreground, onClick = onBack) {
                     Icon(
@@ -789,87 +791,25 @@ private fun WorkspaceFileViewer(
                                 saving = false
                             }
                         }
-                    } else {
-                        if (isMarkdown && textPreview != null) {
-                            SmallButton(
-                                label = if (renderMarkdown) "源码" else "排版",
-                                enabled = true,
+                    } else if (agents.isNotEmpty()) {
+                        Box {
+                            SmallButton(label = "问助理", enabled = true) {
+                                haptics.tick()
+                                sendMenuOpen = true
+                            }
+                            WorkbenchDropdownMenu(
+                                expanded = sendMenuOpen,
+                                onDismiss = { sendMenuOpen = false },
                             ) {
-                                haptics.tick()
-                                renderMarkdown = !renderMarkdown
-                            }
-                        }
-                        if (textPreview != null && (!isMarkdown || !renderMarkdown)) {
-                            TextButton(
-                                label = if (softWrap) "换行" else "横向",
-                                onClick = {
-                                    haptics.tick()
-                                    softWrap = !softWrap
-                                },
-                            )
-                        }
-                        if (canEdit) {
-                            SmallButton(label = "编辑", enabled = true) {
-                                haptics.tick()
-                                editDraft = textPreview!!.content
-                                editing = true
-                                confirmTrash = false
-                            }
-                        }
-                        if (textPreview != null) {
-                            TextButton(
-                                label = if (copied) "已复制" else "复制",
-                                onClick = {
-                                    haptics.tick()
-                                    copyText(textPreview.content)
-                                    copied = true
-                                },
-                            )
-                        }
-                        if (preview is WorkspaceFilePreview.Text || preview is WorkspaceFilePreview.Image) {
-                            TextButton(
-                                label = "分享",
-                                onClick = ::shareCurrentFile,
-                            )
-                        }
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(30.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(if (confirmTrash) colors.destructive.copy(alpha = 0.16f) else colors.muted)
-                                .clickable {
-                                    haptics.tick()
-                                    confirmTrash = !confirmTrash
-                                },
-                        ) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_lucide_trash_2),
-                                contentDescription = "移入回收站",
-                                tint = if (confirmTrash) colors.destructive else colors.mutedForeground,
-                                modifier = Modifier.size(14.dp),
-                            )
-                        }
-                        if (agents.isNotEmpty()) {
-                            Box {
-                                SmallButton(label = "问助理", enabled = true) {
-                                    haptics.tick()
-                                    sendMenuOpen = true
-                                }
-                                WorkbenchDropdownMenu(
-                                    expanded = sendMenuOpen,
-                                    onDismiss = { sendMenuOpen = false },
-                                ) {
-                                    sortAgents(agents).forEach { agent ->
-                                        ThemedMenuItem(
-                                            label = displayName(agent),
-                                            onClick = {
-                                                haptics.tick()
-                                                sendMenuOpen = false
-                                                onAskAgent(agent.id, "请查看工作区文件 `${entry.path}`：\n")
-                                            },
-                                        )
-                                    }
+                                sortAgents(agents).forEach { agent ->
+                                    ThemedMenuItem(
+                                        label = displayName(agent),
+                                        onClick = {
+                                            haptics.tick()
+                                            sendMenuOpen = false
+                                            onAskAgent(agent.id, "请查看工作区文件 `${entry.path}`：\n")
+                                        },
+                                    )
                                 }
                             }
                         }
@@ -877,6 +817,85 @@ private fun WorkspaceFileViewer(
                 }
             },
         )
+
+        if (!editing && (textPreview != null || preview is WorkspaceFilePreview.Image)) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.background)
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+            ) {
+                if (isMarkdown && textPreview != null) {
+                    SmallButton(
+                        label = if (renderMarkdown) "源码" else "排版",
+                        enabled = true,
+                    ) {
+                        haptics.tick()
+                        renderMarkdown = !renderMarkdown
+                    }
+                }
+                if (textPreview != null && (!isMarkdown || !renderMarkdown)) {
+                    TextButton(
+                        label = if (softWrap) "换行" else "横向",
+                        onClick = {
+                            haptics.tick()
+                            softWrap = !softWrap
+                        },
+                    )
+                }
+                if (canEdit) {
+                    SmallButton(label = "编辑", enabled = true) {
+                        haptics.tick()
+                        editDraft = textPreview!!.content
+                        editing = true
+                        confirmTrash = false
+                    }
+                }
+                if (textPreview != null) {
+                    TextButton(
+                        label = if (copied) "已复制" else "复制",
+                        onClick = {
+                            haptics.tick()
+                            copyText(textPreview.content)
+                            copied = true
+                        },
+                    )
+                }
+                if (preview is WorkspaceFilePreview.Text || preview is WorkspaceFilePreview.Image) {
+                    TextButton(
+                        label = "分享",
+                        onClick = ::shareCurrentFile,
+                    )
+                }
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(30.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (confirmTrash) colors.destructive.copy(alpha = 0.16f) else colors.muted)
+                        .clickable {
+                            haptics.tick()
+                            confirmTrash = !confirmTrash
+                        },
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_lucide_trash_2),
+                        contentDescription = "移入回收站",
+                        tint = if (confirmTrash) colors.destructive else colors.mutedForeground,
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(colors.border),
+            )
+        }
 
         AnimatedVisibility(visible = confirmTrash) {
             Row(
@@ -1104,9 +1123,9 @@ private fun WorkspaceFileViewer(
     }
 }
 
-private enum class IssueViewFilter(val label: String) {
+internal enum class IssueViewFilter(val label: String) {
     Queue("待分派"),
-    Handling("处理中"),
+    Handling("处理中·含待验收"),
     Closed("已收口"),
     All("全部"),
 }
@@ -1159,32 +1178,44 @@ internal fun IssuesScreen(
         selectedIssueId = null
     }
 
-    val openCount = issues.count { it.status == "open" }
-    val handlingCount = issues.count { it.status == "handling" }
-    val closedCount = issues.count { it.status == "done" || it.status == "dismissed" }
+    // Activity 级兜底：组合树异常时 Compose 自己的 BackHandler 可能已经失效
+    DisposableEffect(selectedIssueId) {
+        WorkbenchCrashLog.detailOpen = selectedIssueId != null
+        WorkbenchBackRegistry.onBack = if (selectedIssueId != null) {
+            {
+                selectedIssueId = null
+                Unit
+            }
+        } else {
+            null
+        }
+        onDispose {
+            WorkbenchBackRegistry.onBack = null
+            WorkbenchCrashLog.detailOpen = false
+        }
+    }
+
     val distinctProjects = remember(issues) {
         issues.map { it.project.trim() }.filter { it.isNotBlank() }.distinct().sorted()
     }
+    // 展示名归一化：`projects/astmora` 与 `astmora` 必须合并成同一个胶囊（工单 #4 / P1）
+    val projectChips = remember(issues) { issueProjectChips(issues) }
+    val kindChips = remember(issues) { issueKindChips(issues) }
 
     val needle = query.trim().lowercase(Locale.getDefault())
-    val visible = issues.filter { item ->
-        val matchesStatus = when (filter) {
-            IssueViewFilter.Queue -> item.status == "open"
-            IssueViewFilter.Handling -> item.status == "handling"
-            IssueViewFilter.Closed -> item.status == "done" || item.status == "dismissed"
-            IssueViewFilter.All -> true
-        }
-        val matchesKind = kindFilter.isBlank() || item.kind == kindFilter
-        val matchesProject = projectFilter.isBlank() || item.project == projectFilter
-        val matchesQuery = needle.isBlank() || listOf(
-            item.title,
-            item.detail,
-            item.project,
-            item.handler,
-            "#${item.id}",
-        ).joinToString(" ").lowercase(Locale.getDefault()).contains(needle)
-        matchesStatus && matchesKind && matchesProject && matchesQuery
-    }
+    // 计数与列表必须同源：先套用种类/项目/搜索，再按状态分桶（工单 #4 / P1）
+    val board = issueBoardSnapshot(
+        issues = issues,
+        statusFilter = filter,
+        kindFilter = kindFilter,
+        projectFilter = projectFilter,
+        needle = needle,
+    )
+    val openCount = board.openCount
+    val handlingCount = board.handlingCount
+    val closedCount = board.closedCount
+    val allCount = board.allCount
+    val visible = board.visible
 
     AnimatedContent(
         targetState = selectedIssueId,
@@ -1203,21 +1234,35 @@ internal fun IssuesScreen(
         label = "issues-nav",
     ) { activeIssueId ->
         if (activeIssueId != null) {
-            WorkIssueDetailScreen(
-                issueId = activeIssueId,
-                agents = agents,
-                onBack = {
-                    haptics.tick()
-                    selectedIssueId = null
-                },
-                onUpdated = { updated ->
-                    issues = issues.map { if (it.id == updated.id) updated else it }
-                },
-                onSendToAgent = { agentId, prompt ->
-                    selectedIssueId = null
-                    onSendIssueToAgent(agentId, prompt)
-                },
-            )
+            val safeMode = remember(activeIssueId) { WorkbenchCrashLog.shouldEnterDetailSafeMode() }
+            if (safeMode) {
+                WorkIssueDetailFallback(
+                    throwable = remember(activeIssueId) {
+                        IllegalStateException(WorkbenchCrashLog.latestSummary(3))
+                    },
+                    onBack = {
+                        haptics.tick()
+                        WorkbenchCrashLog.clearRecent()
+                        selectedIssueId = null
+                    },
+                )
+            } else {
+                WorkIssueDetailScreen(
+                    issueId = activeIssueId,
+                    agents = agents,
+                    onBack = {
+                        haptics.tick()
+                        selectedIssueId = null
+                    },
+                    onUpdated = { updated ->
+                        issues = issues.map { if (it.id == updated.id) updated else it }
+                    },
+                    onSendToAgent = { agentId, prompt ->
+                        selectedIssueId = null
+                        onSendIssueToAgent(agentId, prompt)
+                    },
+                )
+            }
         } else {
             Column(modifier = Modifier.fillMaxSize()) {
                 PhoneBar(
@@ -1317,39 +1362,51 @@ internal fun IssuesScreen(
                     ) { filter = IssueViewFilter.Closed }
                     AnimatedFilterChip(
                         label = IssueViewFilter.All.label,
-                        count = issues.size,
+                        count = allCount,
                         selected = filter == IssueViewFilter.All,
                     ) { filter = IssueViewFilter.All }
                 }
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
-                        .padding(start = 14.dp, end = 14.dp, bottom = 6.dp),
-                ) {
-                    listOf(
-                        "" to "全部类型",
-                        "problem" to "问题",
-                        "requirement" to "需求",
-                        "optimization" to "优化",
-                    ).forEach { (id, label) ->
+                Box(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(start = 14.dp, end = 14.dp, bottom = 6.dp),
+                    ) {
                         AnimatedFilterChip(
-                            label = label,
-                            selected = kindFilter == id,
-                        ) { kindFilter = id }
-                    }
-                    if (distinctProjects.size > 1) {
-                        distinctProjects.forEach { proj ->
-                            val shortName = proj.removePrefix("projects/")
+                            label = "全部类型",
+                            selected = kindFilter.isBlank(),
+                        ) { kindFilter = "" }
+                        kindChips.forEach { chip ->
                             AnimatedFilterChip(
-                                label = shortName,
-                                selected = projectFilter == proj,
-                            ) {
-                                projectFilter = if (projectFilter == proj) "" else proj
+                                label = chip.label,
+                                selected = kindFilter == chip.key,
+                            ) { kindFilter = if (kindFilter == chip.key) "" else chip.key }
+                        }
+                        if (projectChips.size > 1) {
+                            projectChips.forEach { chip ->
+                                AnimatedFilterChip(
+                                    label = chip.label,
+                                    selected = projectFilter == chip.key,
+                                ) {
+                                    projectFilter = if (projectFilter == chip.key) "" else chip.key
+                                }
                             }
                         }
                     }
+                    // 横向溢出提示：右侧渐隐，避免胶囊被裁切却没有任何可滚动信号（工单 #4 / P1）
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .width(28.dp)
+                            .height(34.dp)
+                            .background(
+                                Brush.horizontalGradient(
+                                    listOf(Color.Transparent, colors.background),
+                                ),
+                            ),
+                    )
                 }
 
                 PullToRefreshBox(
@@ -1540,6 +1597,7 @@ private fun WorkIssueDetailScreen(
     var editOpen by remember(issueId) { mutableStateOf(false) }
     var relationMode by remember(issueId) { mutableStateOf("") }
     var relationTargetId by remember(issueId) { mutableStateOf("") }
+    var notice by remember(issueId) { mutableStateOf("") }
 
     suspend fun reloadDetail() {
         WorkbenchApi.readWorkIssue(issueId).fold(
@@ -1633,6 +1691,9 @@ private fun WorkIssueDetailScreen(
             if (error.isNotBlank() && item != null) {
                 Text(error, color = colors.destructive, fontSize = 12.sp)
             }
+            if (notice.isNotBlank()) {
+                Text(notice, color = colors.statusOnline, fontSize = 12.5.sp)
+            }
             when {
                 loading && item == null -> ShimmerSkeletonRows(count = 4, chatMode = false)
                 error.isNotBlank() && item == null -> EmptyText(error, colors.destructive)
@@ -1706,7 +1767,7 @@ private fun WorkIssueDetailScreen(
                                         .background(colors.border.copy(alpha = 0.6f)),
                                 )
                                 SelectionContainer {
-                                    MarkdownText(
+                                    SafeMarkdownText(
                                         text = item.detail,
                                         color = colors.foreground,
                                         roomy = true,
@@ -1816,11 +1877,18 @@ private fun WorkIssueDetailScreen(
                                         val tid = parsedTarget ?: return@SmallButton
                                         haptics.tick()
                                         mutating = true
+                                        val mode = relationMode
                                         scope.launch {
-                                            WorkbenchApi.relateWorkIssue(item.id, relationMode, tid).fold(
+                                            WorkbenchApi.relateWorkIssue(item.id, mode, tid).fold(
                                                 onSuccess = {
                                                     relationMode = ""
                                                     relationTargetId = ""
+                                                    // 明确告诉用户这条被放到哪儿去了（工单 #4 / P1）
+                                                    notice = when (mode) {
+                                                        "duplicate" -> "已标记为重复单，这条已归入「已收口」，可在「全部」里找到。"
+                                                        "block" -> "已标记为被阻塞，这条已归入「已收口」，可在「全部」里找到。"
+                                                        else -> "关联已更新。"
+                                                    }
                                                     reloadDetail()
                                                 },
                                                 onFailure = { err -> error = err.message ?: "关联失败" },
@@ -1937,18 +2005,30 @@ private fun EditWorkIssueDialog(
                 fontSize = 16.sp,
                 fontWeight = FontWeight.SemiBold,
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf("problem" to "问题", "requirement" to "需求", "optimization" to "优化").forEach { (id, label) ->
-                    AnimatedFilterChip(label = label, selected = kind == id) { kind = id }
-                }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+            ) {
+                // 种类选项必须覆盖库里真实存在的值（bug / feature 等），否则保存即静默丢数据（工单 #4 / P2）
+                (listOf("problem", "requirement", "optimization", "bug", "feature") + item.kind)
+                    .map { it.trim() }
+                    .filter { it.isNotBlank() }
+                    .distinct()
+                    .forEach { id ->
+                        AnimatedFilterChip(label = issueKindLabel(id), selected = kind == id) { kind = id }
+                    }
             }
             Row(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
             ) {
-                listOf("open" to "待分派", "handling" to "处理中", "done" to "已收口", "dismissed" to "已放下").forEach { (id, label) ->
-                    AnimatedFilterChip(label = label, selected = status == id) { status = id }
-                }
+                (listOf("open", "handling", "done", "dismissed") + item.status)
+                    .map { it.trim() }
+                    .filter { it.isNotBlank() }
+                    .distinct()
+                    .forEach { id ->
+                        AnimatedFilterChip(label = issueStatusLabel(id), selected = status == id) { status = id }
+                    }
             }
             BasicTextField(
                 value = title,
@@ -2149,10 +2229,13 @@ private fun NewWorkIssueDialog(
                 fontSize = 16.sp,
                 fontWeight = FontWeight.SemiBold,
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf("problem" to "问题", "requirement" to "需求", "optimization" to "优化").forEach { (id, label) ->
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+            ) {
+                listOf("problem", "requirement", "optimization", "bug", "feature").forEach { id ->
                     AnimatedFilterChip(
-                        label = label,
+                        label = issueKindLabel(id),
                         selected = kind == id,
                     ) { kind = id }
                 }
@@ -2298,19 +2381,221 @@ private fun formatWorkspaceBytes(size: Long): String = when {
     else -> String.format(Locale.US, "%.1f MB", size / (1024f * 1024f))
 }
 
-internal fun issueKindLabel(kind: String): String = when (kind) {
+internal data class IssueFilterChipOption(val key: String, val label: String)
+
+/** 问题看板快照：Tab 计数与列表严格同源，任何条目都必须落在某个 Tab 里（工单 #4 / P1）。 */
+internal data class IssueBoardSnapshot(
+    val scoped: List<WorkIssueItem>,
+    val visible: List<WorkIssueItem>,
+    val openCount: Int,
+    val handlingCount: Int,
+    val closedCount: Int,
+    val allCount: Int,
+)
+
+internal fun issueBoardSnapshot(
+    issues: List<WorkIssueItem>,
+    statusFilter: IssueViewFilter,
+    kindFilter: String,
+    projectFilter: String,
+    needle: String,
+): IssueBoardSnapshot {
+    val scoped = issues.filter { item ->
+        val matchesKind = kindFilter.isBlank() || issueKindGroup(item.kind) == kindFilter
+        val matchesProject = projectFilter.isBlank() || normalizeProjectKey(item.project) == projectFilter
+        val matchesQuery = issueMatchesQuery(item, needle)
+        matchesKind && matchesProject && matchesQuery
+    }
+    val visible = scoped.filter { item ->
+        when (statusFilter) {
+            IssueViewFilter.Queue -> issueStatusBucket(item.status) == "open"
+            IssueViewFilter.Handling -> issueStatusBucket(item.status) == "handling"
+            IssueViewFilter.Closed -> issueStatusBucket(item.status) == "closed"
+            IssueViewFilter.All -> true
+        }
+    }
+    // 工单 #84（要点 2）：「全部」Tab 按活跃度沉底——活跃态（待分派/处理中/待验收）置顶，
+    // 已收口（done/dismissed/duplicate/blocked/fixed 等）沉底，不霸占首屏；同桶内新单优先。
+    val ordered = if (statusFilter == IssueViewFilter.All) {
+        visible.sortedWith(
+            compareBy({ issueActiveRank(it.status) }, { -it.id }),
+        )
+    } else {
+        visible
+    }
+    return IssueBoardSnapshot(
+        scoped = scoped,
+        visible = ordered,
+        openCount = scoped.count { issueStatusBucket(it.status) == "open" },
+        handlingCount = scoped.count { issueStatusBucket(it.status) == "handling" },
+        closedCount = scoped.count { issueStatusBucket(it.status) == "closed" },
+        allCount = scoped.size,
+    )
+}
+
+/**
+ * 「全部」Tab 沉底排序的活跃度权重（工单 #84 要点 2）：0=待分派、1=处理中/待验收（最活跃）、2=已收口。
+ */
+internal fun issueActiveRank(status: String): Int = when (issueStatusBucket(status)) {
+    "open" -> 0
+    "handling" -> 1
+    else -> 2
+}
+
+/**
+ * 搜索匹配（工单 #50）：haystack 对齐 Web 端 work-issues.ts `matches` 的基准，
+ * 并按 Android 界面实际展示的写法补充：
+ * - 关联徽标「与 #X 重复」「被 #X 阻挡」——搜关联编号（如 #2 搜 "1"）能命中；
+ * - 跟进备注 note、种类中文名（缺陷/需求/优化…）、状态中文名（已重复/被阻塞/已收口…）。
+ * 「被 #X 挡住」为 Web 端写法，一并纳入保证跨端搜索词一致。
+ * 纯函数自行 trim + 小写化，不依赖调用方预处理。
+ */
+internal fun issueMatchesQuery(item: WorkIssueItem, needle: String): Boolean {
+    val query = needle.trim().lowercase(Locale.ROOT)
+    if (query.isEmpty()) return true
+    return listOf(
+        item.title,
+        item.detail,
+        item.project,
+        item.handler,
+        item.note,
+        item.id.toString(),
+        "#${item.id}",
+        item.duplicateOf?.let { "与 #${it} 重复" }.orEmpty(),
+        item.blockedBy?.let { "被 #${it} 阻挡" }.orEmpty(),
+        item.blockedBy?.let { "被 #${it} 挡住" }.orEmpty(),
+        issueKindLabel(item.kind),
+        issueStatusLabel(item.status),
+    ).joinToString("\n").lowercase(Locale.ROOT).contains(query)
+}
+
+/** 项目展示名：`projects/astmora` / ` astmora ` / `astmora` 都归一为 `astmora`。 */
+internal fun projectDisplayName(raw: String): String {
+    var name = raw.trim()
+    name = name.removePrefix("projects/").removePrefix("/")
+    return name.trim()
+}
+
+/** 项目筛选键：小写展示名，避免带前缀/空格/大小写差异导致点击胶囊筛出空列表。 */
+internal fun normalizeProjectKey(raw: String): String = projectDisplayName(raw).lowercase(Locale.ROOT)
+
+/** 项目胶囊：按归一化展示名去重，同名合并为一个胶囊。 */
+internal fun issueProjectChips(issues: List<WorkIssueItem>): List<IssueFilterChipOption> =
+    issues.asSequence()
+        .map { it.project }
+        .filter { it.isNotBlank() }
+        .map { IssueFilterChipOption(normalizeProjectKey(it), projectDisplayName(it)) }
+        .filter { it.key.isNotBlank() }
+        .distinctBy { it.key }
+        .sortedBy { it.label.lowercase(Locale.ROOT) }
+        .toList()
+
+/** 种类分组：与服务端 `kind_clause` 的分组保持一致（problem 组含 bug，requirement 组含 feature）。 */
+internal fun issueKindGroup(kind: String): String = when (kind.trim().lowercase(Locale.ROOT)) {
+    "requirement", "feature", "req", "request" -> "requirement"
+    "problem", "bug", "issue", "defect" -> "problem"
+    "optimization", "optimisation", "improve", "improvement", "enhancement" -> "optimization"
+    else -> "other"
+}
+
+internal fun issueKindGroupLabel(group: String): String = when (group) {
     "requirement" -> "需求"
     "problem" -> "问题"
     "optimization" -> "优化"
-    else -> kind.ifBlank { "事项" }
+    else -> "其他"
 }
 
-internal fun issueStatusLabel(status: String): String = when (status) {
+/** 种类胶囊：按库里真实存在的种类动态生成，保证每一个筛选项都能命中。 */
+internal fun issueKindChips(issues: List<WorkIssueItem>): List<IssueFilterChipOption> {
+    val present = issues.map { issueKindGroup(it.kind) }.toSet()
+    val ordered = listOf("requirement", "problem", "optimization", "other").filter { it in present }
+    return ordered.map { IssueFilterChipOption(it, issueKindGroupLabel(it)) }
+}
+
+/**
+ * 状态分桶：任何已落库状态都必须能在某个 Tab 里找到（工单 #4 / P1）。
+ * `duplicate` / `blocked` / `fixed` / `done` / `dismissed` 全部归入「已收口」。
+ * 工单 #84（要点 2）：`review` / `reviewing`（体验官复测中）与 `handling` 同属活跃态，
+ * 归入「处理中」，与 Web 端 work-issues.ts `active()` 口径一致；
+ * `backlog` 为规划池，与 Web 端 classifyFlowColumn 的 todo 列一致归「待分派」。
+ */
+internal fun issueStatusBucket(status: String): String = when (status.trim().lowercase(Locale.ROOT)) {
+    "open", "backlog" -> "open"
+    "handling", "review", "reviewing" -> "handling"
+    else -> "closed"
+}
+
+internal fun issueKindLabel(kind: String): String = when (kind.trim().lowercase(Locale.ROOT)) {
+    "requirement", "feature" -> "需求"
+    "problem" -> "问题"
+    "bug" -> "缺陷"
+    "optimization" -> "优化"
+    else -> if (kind.isBlank()) "事项" else "其他"
+}
+
+internal fun issueStatusLabel(status: String): String = when (status.trim().lowercase(Locale.ROOT)) {
     "open" -> "待分派"
+    "backlog" -> "规划池"
     "handling" -> "处理中"
+    "review", "reviewing" -> "待验收"
     "done" -> "已收口"
     "dismissed" -> "已放下"
-    else -> status.ifBlank { "未知" }
+    "duplicate" -> "已重复"
+    "blocked" -> "被阻塞"
+    "fixed" -> "已修复"
+    else -> if (status.isBlank()) "未知" else "其他"
+}
+
+/** 详情页安全模式：崩溃后重建组合时展示，保留可用的返回按钮与崩溃栈摘要。 */
+@Composable
+private fun WorkIssueDetailFallback(
+    throwable: Throwable,
+    onBack: () -> Unit,
+) {
+    val colors = LocalWorkbenchColors.current
+    Column(
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.background),
+    ) {
+        PhoneBar(
+            bottomBorder = true,
+            navigation = {
+                IconButton(tint = colors.foreground, onClick = onBack) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_lucide_chevron_left),
+                        contentDescription = "返回问题列表",
+                        tint = colors.foreground,
+                        modifier = Modifier.size(19.dp),
+                    )
+                }
+            },
+            title = "问题详情",
+            subtitle = "安全模式",
+        )
+        Column(
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+        ) {
+            Text(
+                text = "详情渲染失败，已切换到安全模式。点左上角返回即可回到问题列表。",
+                color = colors.foreground,
+                fontSize = 14.sp,
+            )
+            Text(
+                text = "${throwable::class.java.name}: ${throwable.message.orEmpty().take(200)}",
+                color = colors.destructive,
+                fontSize = 12.sp,
+                fontFamily = FontFamily.Monospace,
+            )
+            WorkbenchCrashSummaryPanel()
+        }
+    }
 }
 
 private fun issueEventSummary(event: WorkIssueEventItem): String {

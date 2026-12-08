@@ -106,6 +106,8 @@ internal data class AgentMemoryItem(
 
 internal data class AgentProfileData(
     val title: String,
+    val nickname: String = "",
+    val name: String = "",
     val roleLine: String,
     val status: String,
     val facts: List<AgentFact>,
@@ -116,7 +118,7 @@ internal data class AgentProfileData(
     val persona: String = "",
     val workflow: String = "",
     val trigger: String = "event_only",
-    val capabilityPacks: List<String> = emptyList(),
+    val plugins: List<String> = emptyList(),
     val ownedProjects: List<String> = emptyList(),
     val hotMemory: String = "",
 )
@@ -134,6 +136,7 @@ internal fun parseAgentProfileJson(raw: String, fallbackId: String): AgentProfil
     val agentObj = (root["agent"] as? JsonObject) ?: root
     val id = agentObj.pStr("id").ifBlank { fallbackId }
     val name = agentObj.pStr("name")
+    val nickname = agentObj.pStr("nickname").trim()
     val roleEl = agentObj["role"]
     val roleObj = roleEl as? JsonObject
     val roleName = if (roleEl is JsonPrimitive) {
@@ -144,6 +147,7 @@ internal fun parseAgentProfileJson(raw: String, fallbackId: String): AgentProfil
     val roleDescription = roleObj?.pStr("description").orEmpty().ifBlank { agentObj.pStr("description") }
     val instructions = roleObj?.get("instructions").pStringList()
     val title = when {
+        nickname.isNotBlank() -> nickname
         name.isNotBlank() && name != id -> name
         roleName.isNotBlank() -> roleName
         name.isNotBlank() -> name
@@ -159,12 +163,15 @@ internal fun parseAgentProfileJson(raw: String, fallbackId: String): AgentProfil
         val obj = el as? JsonObject ?: return@mapNotNull null
         val wid = obj.pStr("id")
         if (wid.isBlank()) return@mapNotNull null
-        val goalObj = obj["goal"] as? JsonObject
+        val goalEl = obj["goal"]
+        val goalObj = goalEl as? JsonObject
+        val goalStr = (goalEl as? JsonPrimitive)?.takeUnless { it is JsonNull }?.contentOrNull?.trim().orEmpty()
         val tasks = (obj["tasks"] as? JsonArray)?.size ?: 0
         val lines = buildList {
             obj.pStr("place").takeIf { it.isNotBlank() }?.let { add("位置" to profilePlaceLabel(it)) }
             obj.pStr("kind").takeIf { it.isNotBlank() }?.let { add("类型" to it) }
             obj.pStr("project").takeIf { it.isNotBlank() }?.let { add("项目" to it) }
+            goalStr.takeIf { it.isNotBlank() }?.let { add("目标" to it) }
             goalObj?.pStr("text")?.takeIf { it.isNotBlank() }?.let { add("目标" to it) }
             goalObj?.pStr("expected")?.takeIf { it.isNotBlank() }?.let { add("预期" to it) }
             if (tasks > 0) add("任务" to "$tasks 个")
@@ -185,7 +192,7 @@ internal fun parseAgentProfileJson(raw: String, fallbackId: String): AgentProfil
         }
         AgentSessionInfo(
             id = wid,
-            title = obj.pStr("title"),
+            title = obj.pStr("title").trim().ifBlank { goalStr }.ifBlank { goalObj?.pStr("text").orEmpty().trim() },
             status = obj.pStr("status"),
             lines = lines,
         )
@@ -194,19 +201,15 @@ internal fun parseAgentProfileJson(raw: String, fallbackId: String): AgentProfil
     val memoryArray = ((root["memory"] as? JsonObject)?.get("items") as? JsonArray).orEmpty()
     val parsedMemories = memoryArray.mapNotNull { el ->
         val entry = el as? JsonObject ?: return@mapNotNull null
-        val summary = entry.pStr("summary").replace(Regex("\\s+"), " ").trim().take(180)
+        val summary = entry.pStr("summary").trim().take(400)
         if (summary.isBlank()) return@mapNotNull null
         val at = entry.pStr("created_at").ifBlank { entry.pStr("updated_at") }
         AgentMemoryItem(summary = summary, at = at)
     }
     val hotMemory = root.pStr("hot_memory").trim()
-    val memories = if (parsedMemories.isNotEmpty() || hotMemory.isBlank()) {
-        parsedMemories
-    } else {
-        listOf(AgentMemoryItem(summary = hotMemory.replace(Regex("\\s+"), " ").take(240), at = ""))
-    }
+    val memories = parsedMemories
 
-    val capabilityPacks = agentObj["capability_packs"].pStringList()
+    val plugins = agentObj["plugins"].pStringList()
     val skills = (agentObj["skills"] ?: agentObj["granted_skills"] ?: agentObj["extra_skills"]).pStringList()
     val projects = agentObj["owned_projects"].pStringList()
     val guides = agentObj["guide_ids"].pStringList()
@@ -217,6 +220,8 @@ internal fun parseAgentProfileJson(raw: String, fallbackId: String): AgentProfil
     val trigger = agentObj.pStr("trigger")
     val facts = listOf(
         AgentFact("编号", id),
+        AgentFact("昵称", nickname),
+        AgentFact("原名", if (nickname.isNotBlank() && name.isNotBlank() && name != nickname) name else ""),
         AgentFact("角色", roleName),
         AgentFact("人格", persona),
         AgentFact("工作流", workflow),
@@ -233,7 +238,7 @@ internal fun parseAgentProfileJson(raw: String, fallbackId: String): AgentProfil
         AgentFact("说明", roleDescription, wide = true),
         AgentFact("职责", instructions.joinToString("\n"), wide = true),
         AgentFact("项目", items = projects, wide = true),
-        AgentFact("能力包", items = capabilityPacks, wide = true),
+        AgentFact("插件", items = plugins, wide = true),
         AgentFact("技能", items = skills, wide = true),
         AgentFact("指南", items = guides, wide = true),
     ).filter { it.value.isNotBlank() || it.items.isNotEmpty() }
@@ -248,17 +253,19 @@ internal fun parseAgentProfileJson(raw: String, fallbackId: String): AgentProfil
 
     return AgentProfileData(
         title = title,
+        nickname = nickname,
+        name = name,
         roleLine = roleLine,
         status = status,
         facts = facts,
         windows = windows,
         memories = memories.take(8),
-        memoryCount = if (memoryArray.isNotEmpty()) memoryArray.size else memories.size,
+        memoryCount = if (memoryArray.isNotEmpty()) memoryArray.size else if (hotMemory.isNotBlank()) 1 else 0,
         description = roleDescription,
         persona = persona,
         workflow = workflow,
         trigger = trigger.ifBlank { "event_only" },
-        capabilityPacks = capabilityPacks,
+        plugins = plugins,
         ownedProjects = projects,
         hotMemory = hotMemory,
     )
@@ -432,6 +439,8 @@ private fun ContactListView(
         val needle = query.trim().lowercase(Locale.getDefault())
         val matchesQuery = needle.isBlank() || listOf(
             displayName(agent),
+            agent.nickname,
+            agent.name,
             agent.role,
             agent.id,
             agent.model,
@@ -503,12 +512,12 @@ private fun ContactListView(
                     ) {
                         Icon(
                             painter = painterResource(R.drawable.ic_lucide_sparkles),
-                            contentDescription = "能力包中心",
+                            contentDescription = "能力中心",
                             tint = colors.brandBright,
                             modifier = Modifier.size(13.5.dp),
                         )
                         Text(
-                            text = "能力包",
+                            text = "能力",
                             color = colors.brandBright,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
@@ -901,7 +910,7 @@ private fun ContactProfileView(
     var defError by remember(agentId) { mutableStateOf("") }
     var defText by remember(agentId) { mutableStateOf<String?>(null) }
     var copiedJson by remember { mutableStateOf(false) }
-    var allPacks by remember(agentId) { mutableStateOf<List<CapabilityPackItem>>(emptyList()) }
+    var allPlugins by remember(agentId) { mutableStateOf<List<InstalledPluginItem>>(emptyList()) }
     var hotMemoryDraft by remember(agentId) { mutableStateOf("") }
     var editingHotMemory by remember(agentId) { mutableStateOf(false) }
     var savingHotMemory by remember(agentId) { mutableStateOf(false) }
@@ -924,7 +933,9 @@ private fun ContactProfileView(
 
     LaunchedEffect(agentId) {
         reloadProfile()
-        WorkbenchApi.listCapabilityPacks().onSuccess { allPacks = it }
+        WorkbenchApi.listPlugins().onSuccess { catalog ->
+            allPlugins = catalog.plugins.filter { it.enabled }
+        }
         WorkbenchApi.getHotMemory("agent:$agentId").onSuccess { hot ->
             hotMemoryDraft = hot.content
         }
@@ -1211,7 +1222,7 @@ private fun ContactProfileView(
                         AgentEmpowerEditorCard(
                             agentId = agentId,
                             profile = data,
-                            availablePacks = allPacks,
+                            availablePlugins = allPlugins,
                             onSaved = {
                                 defText = null
                                 onMutated()
@@ -1230,10 +1241,12 @@ private fun ContactProfileView(
                         CardShell {
                             Column(modifier = Modifier.fillMaxWidth()) {
                                 windows.forEachIndexed { index, window ->
-                                    val isMain = window.id == "main" || window.id == "user:$agentId"
-                                    val label = window.title.ifBlank {
-                                        if (isMain) "主会话" else "会话"
-                                    }
+                                    val isMain = isMainSessionId(agentId, window.id)
+                                    val label = sessionLabel(
+                                        agentId,
+                                        window.id,
+                                        if (window.title.isNotBlank()) mapOf(window.id to window.title) else emptyMap(),
+                                    )
                                     val dotColor = when (window.status) {
                                         "running" -> colors.statusRunning
                                         "failed" -> colors.destructive
@@ -1520,11 +1533,9 @@ private fun ContactProfileView(
                     memories.forEach { item ->
                         CardShell {
                             Column(modifier = Modifier.padding(14.dp)) {
-                                Text(
+                                MarkdownText(
                                     text = item.summary,
                                     color = colors.foreground,
-                                    fontSize = 13.5.sp,
-                                    lineHeight = 19.sp,
                                 )
                                 if (item.at.isNotBlank()) {
                                     Text(
@@ -1710,13 +1721,14 @@ private fun ProfileHeroCard(
 private fun AgentEmpowerEditorCard(
     agentId: String,
     profile: AgentProfileData,
-    availablePacks: List<CapabilityPackItem>,
+    availablePlugins: List<InstalledPluginItem>,
     onSaved: () -> Unit,
     onRetired: () -> Unit,
 ) {
     val colors = LocalWorkbenchColors.current
     val scope = rememberCoroutineScope()
     val haptics = rememberWorkbenchHaptics()
+    var nickname by remember(agentId, profile.nickname) { mutableStateOf(profile.nickname) }
     var description by remember(agentId, profile.description) { mutableStateOf(profile.description) }
     var persona by remember(agentId, profile.persona) { mutableStateOf(profile.persona) }
     var workflow by remember(agentId, profile.workflow) { mutableStateOf(profile.workflow) }
@@ -1724,8 +1736,8 @@ private fun AgentEmpowerEditorCard(
     var ownedProjectsText by remember(agentId, profile.ownedProjects) {
         mutableStateOf(profile.ownedProjects.joinToString(", "))
     }
-    var selectedPacks by remember(agentId, profile.capabilityPacks) {
-        mutableStateOf(profile.capabilityPacks.toSet())
+    var selectedPlugins by remember(agentId, profile.plugins) {
+        mutableStateOf(profile.plugins.toSet())
     }
     var saving by remember { mutableStateOf(false) }
     var feedback by remember { mutableStateOf("") }
@@ -1738,6 +1750,12 @@ private fun AgentEmpowerEditorCard(
             modifier = Modifier.padding(14.dp),
         ) {
             Text("4 轴赋能配置", color = colors.foreground, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            ContactFieldBox(
+                label = "昵称（全局显示名，留空恢复原名）",
+                value = nickname,
+                onValueChange = { nickname = it },
+                placeholder = profile.name.ifBlank { agentId },
+            )
             ContactFieldBox("职责说明", description, { description = it }, placeholder = "描述该智能体的职责范围")
             ContactFieldBox("人格 (persona)", persona, { persona = it }, placeholder = "如 architect / developer / analyst")
             ContactFieldBox("工作流 (workflow)", workflow, { workflow = it }, placeholder = "如 plan_execute / iterative_dev")
@@ -1757,19 +1775,19 @@ private fun AgentEmpowerEditorCard(
                 }
             }
 
-            if (availablePacks.isNotEmpty()) {
-                Text("挂载能力包 (${selectedPacks.size})", color = colors.mutedForeground, fontSize = 11.5.sp)
+            if (availablePlugins.isNotEmpty()) {
+                Text("挂载插件 (${selectedPlugins.size})", color = colors.mutedForeground, fontSize = 11.5.sp)
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    availablePacks.filter { !it.reserved || agentId == "intelligence-hub" }.forEach { pack ->
-                        val active = selectedPacks.any { it.substringBefore('[') == pack.id }
-                        AnimatedFilterChip(label = pack.name, selected = active) {
-                            selectedPacks = if (active) {
-                                selectedPacks.filterNot { it.substringBefore('[') == pack.id }.toSet()
+                    availablePlugins.forEach { plugin ->
+                        val active = selectedPlugins.contains(plugin.id)
+                        AnimatedFilterChip(label = plugin.name, selected = active) {
+                            selectedPlugins = if (active) {
+                                selectedPlugins - plugin.id
                             } else {
-                                selectedPacks + pack.id
+                                selectedPlugins + plugin.id
                             }
                         }
                     }
@@ -1796,9 +1814,10 @@ private fun AgentEmpowerEditorCard(
                     scope.launch {
                         WorkbenchApi.saveAgentEmpowerment(
                             agentId = agentId,
+                            nickname = nickname,
                             persona = persona,
                             workflow = workflow,
-                            capabilityPacks = selectedPacks.toList(),
+                            plugins = selectedPlugins.toList(),
                             trigger = trigger,
                             description = description,
                             ownedProjects = projs,
@@ -1890,8 +1909,8 @@ private fun CreateAgentDialog(
     var persona by remember { mutableStateOf("") }
     var workflow by remember { mutableStateOf("") }
     var trigger by remember { mutableStateOf("event_only") }
-    var packs by remember { mutableStateOf<List<CapabilityPackItem>>(emptyList()) }
-    var selectedPacks by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var plugins by remember { mutableStateOf<List<InstalledPluginItem>>(emptyList()) }
+    var selectedPlugins by remember { mutableStateOf<Set<String>>(emptySet()) }
     var workClients by remember { mutableStateOf<List<WorkClient>>(emptyList()) }
     var localAcpAgents by remember { mutableStateOf<List<AcpAgentOption>>(emptyList()) }
     var selectedDeviceId by remember { mutableStateOf("") }
@@ -1902,7 +1921,9 @@ private fun CreateAgentDialog(
     var error by remember { mutableStateOf("") }
 
     LaunchedEffect(Unit) {
-        WorkbenchApi.listCapabilityPacks().onSuccess { packs = it }
+        WorkbenchApi.listPlugins().onSuccess { catalog ->
+            plugins = catalog.plugins.filter { it.enabled }
+        }
         WorkbenchApi.clients().onSuccess { workClients = it }
         WorkbenchApi.modelCatalog().onSuccess { localAcpAgents = it.acpAgents }
     }
@@ -1967,16 +1988,16 @@ private fun CreateAgentDialog(
                     AnimatedFilterChip(label = label, selected = trigger == tid) { trigger = tid }
                 }
             }
-            if (packs.isNotEmpty()) {
-                Text("挂载能力包", color = colors.mutedForeground, fontSize = 11.5.sp)
+            if (plugins.isNotEmpty()) {
+                Text("挂载插件", color = colors.mutedForeground, fontSize = 11.5.sp)
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    packs.filterNot { it.reserved }.forEach { pack ->
-                        val active = selectedPacks.contains(pack.id)
-                        AnimatedFilterChip(label = pack.name, selected = active) {
-                            selectedPacks = if (active) selectedPacks - pack.id else selectedPacks + pack.id
+                    plugins.forEach { plugin ->
+                        val active = selectedPlugins.contains(plugin.id)
+                        AnimatedFilterChip(label = plugin.name, selected = active) {
+                            selectedPlugins = if (active) selectedPlugins - plugin.id else selectedPlugins + plugin.id
                         }
                     }
                 }
@@ -2080,7 +2101,7 @@ private fun CreateAgentDialog(
                             description = description.trim(),
                             persona = persona.trim(),
                             workflow = workflow.trim(),
-                            capabilityPacks = selectedPacks.toList(),
+                            plugins = selectedPlugins.toList(),
                             trigger = trigger,
                             deviceId = selectedDeviceId,
                             acpDevice = if (engineMode == "acp") selectedAcpDevice else "",

@@ -47,6 +47,7 @@ import java.util.concurrent.TimeUnit
 data class AgentSummary(
     val id: String,
     val name: String,
+    val nickname: String = "",
     val role: String,
     val status: String,
     val model: String,
@@ -63,7 +64,7 @@ data class AgentSummary(
     val windowTitles: Map<String, String> = emptyMap(),
     val windowStatuses: Map<String, String> = emptyMap(),
     val trigger: String = "event_only",
-    val capabilityPacks: List<String> = emptyList(),
+    val plugins: List<String> = emptyList(),
 )
 
 @Immutable
@@ -91,45 +92,6 @@ data class ServiceNoticeListData(
 )
 
 @Immutable
-data class CapabilityPackItem(
-    val id: String,
-    val name: String,
-    val version: String,
-    val description: String,
-    val source: String,
-    val reserved: Boolean,
-    val mainSkills: List<String>,
-    val forkSkills: List<String>,
-    val requiredTools: List<String>,
-    val skillCount: Int,
-)
-
-@Immutable
-data class CapabilityPackSkillItem(
-    val id: String,
-    val name: String,
-    val description: String,
-    val tools: List<String>,
-    val body: String,
-)
-
-@Immutable
-data class CapabilityPackDetailData(
-    val id: String,
-    val name: String,
-    val version: String,
-    val description: String,
-    val source: String,
-    val reserved: Boolean,
-    val requiredTools: List<String>,
-    val mainSkills: List<String>,
-    val forkSkills: List<String>,
-    val promptMd: String,
-    val qualityBarMd: String,
-    val skills: List<CapabilityPackSkillItem>,
-)
-
-@Immutable
 data class CapabilityBlueprintItem(
     val id: String,
     val name: String,
@@ -137,7 +99,7 @@ data class CapabilityBlueprintItem(
     val persona: String,
     val workflow: String,
     val trigger: String,
-    val capabilityPacks: List<String>,
+    val plugins: List<String>,
 )
 
 @Immutable
@@ -568,7 +530,55 @@ data class ChatStreamEvent(
     val callId: String = "",
     val ok: Boolean = true,
     val calls: List<ChatStreamToolCall> = emptyList(),
+    val usage: TurnTokenUsage? = null,
 )
+
+/** SSE `type: "usage"`（RuntimeEvent::Usage）负载，字段与系统端 TokenUsage 一致。 */
+@Immutable
+data class TurnTokenUsage(
+    val promptTokens: Long = 0L,
+    val completionTokens: Long = 0L,
+    val totalTokens: Long = 0L,
+    val cachedTokens: Long = 0L,
+    val reasoningTokens: Long = 0L,
+)
+
+/** 对齐系统端 formatUsageSummary：`上下文 1.2k · 输出 340 · 缓存 63% · 思考 5.1k`。 */
+internal fun formatTurnUsageSummary(usage: TurnTokenUsage?): String {
+    val u = usage ?: return ""
+    if (u.promptTokens <= 0 && u.completionTokens <= 0 && u.totalTokens <= 0) return ""
+    val parts = mutableListOf<String>()
+    if (u.promptTokens > 0 && u.completionTokens > 0) {
+        parts += "上下文 ${formatTurnTokenCount(u.promptTokens)} · 输出 ${formatTurnTokenCount(u.completionTokens)}"
+    } else {
+        parts += "${formatTurnTokenCount(u.totalTokens.takeIf { it > 0 } ?: u.promptTokens.takeIf { it > 0 } ?: u.completionTokens)} tokens"
+    }
+    if (u.cachedTokens > 0 && u.promptTokens > 0) {
+        val pct = Math.round((u.cachedTokens.toDouble() / u.promptTokens) * 100.0).coerceAtMost(100L)
+        parts += "缓存 $pct%"
+    }
+    if (u.reasoningTokens > 0) {
+        parts += "思考 ${formatTurnTokenCount(u.reasoningTokens)}"
+    }
+    return parts.joinToString(" · ")
+}
+
+/** 对齐系统端 formatTokenCount：123 / 1.2k / 100k / 1.2M。 */
+internal fun formatTurnTokenCount(tokens: Long): String {
+    if (tokens <= 0) return "0"
+    if (tokens < 1_000) return tokens.toString()
+    if (tokens < 1_000_000) {
+        val k = if (tokens >= 100_000) {
+            (tokens / 1_000).toString()
+        } else {
+            val v = tokens / 1_000.0
+            if (v >= 9.95) (v + 0.5).toLong().toString() else String.format(java.util.Locale.ROOT, "%.1f", v)
+        }
+        return "${k.removeSuffix(".0")}k"
+    }
+    val m = String.format(java.util.Locale.ROOT, "%.1f", tokens / 1_000_000.0)
+    return "${m.removeSuffix(".0")}M"
+}
 
 @Immutable
 data class ChatStreamToolCall(
@@ -593,6 +603,7 @@ internal data class RemoteChatRun(
     val steps: List<TraceStep> = emptyList(),
     val liveAnswer: String = "",
     val assistantEntryId: String = "",
+    val usage: TurnTokenUsage? = null,
 )
 
 @Immutable
@@ -673,22 +684,6 @@ data class MarketPluginItem(
 )
 
 @Immutable
-data class MarketSopItem(
-    val id: String,
-    val sourceId: String,
-    val sourceName: String,
-    val name: String,
-    val version: String,
-    val category: String,
-    val tags: List<String>,
-    val description: String,
-    val mainPlugins: List<String>,
-    val forkPlugins: List<String>,
-    val missingPlugins: List<String>,
-    val installed: Boolean,
-)
-
-@Immutable
 data class MarketBlueprintItem(
     val id: String,
     val sourceId: String,
@@ -697,7 +692,6 @@ data class MarketBlueprintItem(
     val version: String,
     val category: String,
     val description: String,
-    val requiresSops: List<String>,
     val requiresPlugins: List<String>,
     val installed: Boolean,
 )
@@ -706,7 +700,6 @@ data class MarketBlueprintItem(
 data class PluginMarketData(
     val sources: List<MarketSourceItem> = emptyList(),
     val plugins: List<MarketPluginItem> = emptyList(),
-    val sops: List<MarketSopItem> = emptyList(),
     val blueprints: List<MarketBlueprintItem> = emptyList(),
 )
 
@@ -1282,7 +1275,7 @@ object WorkbenchApi {
         }
     }
 
-    private fun request(
+    internal fun request(
         path: String,
         method: String = "GET",
         body: JsonObject? = null,
@@ -1368,7 +1361,13 @@ object WorkbenchApi {
                 if (acpModel.isNotEmpty()) {
                     windowAcpModels[id] = acpModel
                 }
-                val title = item.str("title").trim()
+                val rawGoal = item["goal"]
+                val goalText = when (rawGoal) {
+                    is JsonPrimitive -> rawGoal.takeUnless { it is JsonNull }?.contentOrNull?.trim().orEmpty()
+                    is JsonObject -> rawGoal.str("text").trim()
+                    else -> ""
+                }
+                val title = item.str("title").trim().ifBlank { goalText }
                 if (title.isNotEmpty()) windowTitles[id] = title
                 if (windowStatus.isNotEmpty()) windowStatuses[id] = windowStatus
             }
@@ -1384,12 +1383,13 @@ object WorkbenchApi {
             agentObj.str("description")
         }
         val trigger = agentObj.str("trigger").ifBlank { "event_only" }
-        val capabilityPacks = agentObj.arr("capability_packs").orEmpty().mapNotNull { el ->
+        val plugins = agentObj.arr("plugins").orEmpty().mapNotNull { el ->
             (el as? JsonPrimitive)?.takeUnless { it is JsonNull }?.contentOrNull?.trim()?.ifBlank { null }
         }
         return AgentSummary(
             id = agentId,
             name = agentObj.str("name").ifBlank { fallbackName },
+            nickname = agentObj.str("nickname").trim(),
             role = roleText,
             status = agentObj.str("status").ifBlank { row.str("status") }.ifBlank { "stopped" },
             model = agentObj.str("model"),
@@ -1406,7 +1406,7 @@ object WorkbenchApi {
             windowTitles = windowTitles,
             windowStatuses = windowStatuses,
             trigger = trigger,
-            capabilityPacks = capabilityPacks,
+            plugins = plugins,
         )
     }
 
@@ -1687,7 +1687,7 @@ object WorkbenchApi {
             }
         }
 
-    suspend fun listServiceNotices(limit: Int = 60): Result<ServiceNoticeListData> =
+    suspend fun listServiceNotices(limit: Int = 200): Result<ServiceNoticeListData> =
         withContext(Dispatchers.IO) {
             runCatching {
                 val (status, body) = request("/api/service-notices?limit=$limit")
@@ -1734,24 +1734,6 @@ object WorkbenchApi {
             }
         }
 
-    suspend fun listCapabilityPacks(): Result<List<CapabilityPackItem>> =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val (status, body) = request("/api/capabilities/packs")
-                if (status !in 200..299) error(readError(body, "能力包列表没有读到"))
-                parseCapabilityPacksJson(body)
-            }
-        }
-
-    suspend fun readCapabilityPack(packId: String): Result<CapabilityPackDetailData> =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val (status, body) = request("/api/capabilities/packs/${android.net.Uri.encode(packId)}")
-                if (status !in 200..299) error(readError(body, "能力包详情没有读到"))
-                parseCapabilityPackDetailJson(body) ?: error("能力包详情没有读到")
-            }
-        }
-
     suspend fun listCapabilityBlueprints(): Result<List<CapabilityBlueprintItem>> =
         withContext(Dispatchers.IO) {
             runCatching {
@@ -1776,29 +1758,13 @@ object WorkbenchApi {
                 put("persona", blueprint.persona)
                 put("workflow", blueprint.workflow)
                 put("trigger", blueprint.trigger)
-                put("capability_packs", JsonArray(blueprint.capabilityPacks.map { JsonPrimitive(it) }))
+                put("plugins", JsonArray(blueprint.plugins.map { JsonPrimitive(it) }))
             }
             val (status, body) = request("/api/agent", "POST", payload)
             if (status !in 200..299) error(readError(body, "按蓝图创建失败"))
             parseAgentSummaryJson(body) ?: agentSummary(id).getOrThrow()
         }
     }
-
-    suspend fun updateAgentCapabilityPacks(agentId: String, packs: List<String>): Result<AgentSummary> =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val payload = buildJsonObject {
-                    put("skill_packs", JsonArray(packs.map { JsonPrimitive(it) }))
-                }
-                val (status, body) = request(
-                    "/api/agent/${android.net.Uri.encode(agentId)}/empowerment",
-                    "POST",
-                    payload,
-                )
-                if (status !in 200..299) error(readError(body, "能力包挂载保存失败"))
-                parseAgentSummaryJson(body) ?: agentSummary(agentId).getOrThrow()
-            }
-        }
 
     suspend fun sessionContext(agentId: String, sessionId: String): Result<SessionContextTelemetry?> =
         withContext(Dispatchers.IO) {
@@ -1908,8 +1874,9 @@ object WorkbenchApi {
                         val body = response.body.string()
                         if (response.code !in 200..299) error("对话没有读到")
                         val messages = parseHistoryMessagesJson(body)
+                        val rawCount = countHistoryRowsJson(body)
                         val hasMore = response.header("x-journal-more") == "1" ||
-                            (limit != null && limit > 0 && messages.size >= limit)
+                            (limit != null && limit > 0 && rawCount >= limit)
                         JournalPage(messages, hasMore)
                     }
                 }
@@ -1955,10 +1922,20 @@ object WorkbenchApi {
                 if (status !in 200..299) error(readError(response, "新建会话失败"))
                 val createdId = parseJsonObject(response)?.obj("session")?.str("id").orEmpty()
                 val refreshed = agentSummary(agent).getOrThrow()
-                if (createdId.isNotBlank() && refreshed.windows.contains(createdId)) {
-                    refreshed.copy(windows = refreshed.windows.filterNot { it == createdId } + createdId)
+                val cleanTitle = title.trim()
+                val withTitle = if (
+                    createdId.isNotBlank() &&
+                    cleanTitle.isNotBlank() &&
+                    refreshed.windowTitles[createdId].isNullOrBlank()
+                ) {
+                    refreshed.copy(windowTitles = refreshed.windowTitles + (createdId to cleanTitle))
                 } else {
                     refreshed
+                }
+                if (createdId.isNotBlank() && withTitle.windows.contains(createdId)) {
+                    withTitle.copy(windows = withTitle.windows.filterNot { it == createdId } + createdId)
+                } else {
+                    withTitle
                 }
             }
         }
@@ -2028,7 +2005,7 @@ object WorkbenchApi {
         description: String,
         persona: String = "",
         workflow: String = "",
-        capabilityPacks: List<String> = emptyList(),
+        plugins: List<String> = emptyList(),
         trigger: String = "event_only",
         ownedProjects: List<String> = emptyList(),
         deviceId: String = "",
@@ -2045,7 +2022,7 @@ object WorkbenchApi {
                 put("description", description.trim())
                 if (persona.isNotBlank()) put("persona", persona.trim())
                 if (workflow.isNotBlank()) put("workflow", workflow.trim())
-                put("capability_packs", JsonArray(capabilityPacks.map { JsonPrimitive(it) }))
+                put("plugins", JsonArray(plugins.map { JsonPrimitive(it) }))
                 if (ownedProjects.isNotEmpty()) {
                     put("owned_projects", JsonArray(ownedProjects.map { JsonPrimitive(it) }))
                 }
@@ -2062,19 +2039,21 @@ object WorkbenchApi {
 
     suspend fun saveAgentEmpowerment(
         agentId: String,
+        nickname: String? = null,
         persona: String? = null,
         workflow: String? = null,
-        capabilityPacks: List<String>? = null,
+        plugins: List<String>? = null,
         trigger: String? = null,
         description: String? = null,
         ownedProjects: List<String>? = null,
     ): Result<AgentSummary> = withContext(Dispatchers.IO) {
         runCatching {
             val payload = buildJsonObject {
+                if (nickname != null) put("nickname", nickname.trim())
                 if (persona != null) put("persona", persona.trim())
                 if (workflow != null) put("workflow", workflow.trim())
-                if (capabilityPacks != null) {
-                    put("skill_packs", JsonArray(capabilityPacks.map { JsonPrimitive(it) }))
+                if (plugins != null) {
+                    put("plugins", JsonArray(plugins.map { JsonPrimitive(it) }))
                 }
                 if (trigger != null) put("trigger", trigger.trim())
                 if (description != null) put("description", description.trim())
@@ -2197,28 +2176,10 @@ object WorkbenchApi {
             }
         }
 
-    suspend fun installMarketSop(id: String, sourceId: String = ""): Result<List<String>> =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val payload = buildJsonObject {
-                    put("id", id)
-                    if (sourceId.isNotBlank()) put("source_id", sourceId)
-                }
-                val (status, body) = request(
-                    "/api/plugins/market/install/sop",
-                    "POST",
-                    payload,
-                    readTimeoutMs = 45_000L,
-                )
-                if (status !in 200..299) error(readError(body, "安装技能包失败"))
-                parseJsonObject(body)?.arr("installed_plugins").asStringList()
-            }
-        }
-
     suspend fun installMarketBlueprint(
         id: String,
         sourceId: String = "",
-    ): Result<Pair<List<String>, List<String>>> = withContext(Dispatchers.IO) {
+    ): Result<List<String>> = withContext(Dispatchers.IO) {
         runCatching {
             val payload = buildJsonObject {
                 put("id", id)
@@ -2232,9 +2193,7 @@ object WorkbenchApi {
             )
             if (status !in 200..299) error(readError(body, "安装角色模板失败"))
             val root = parseJsonObject(body)
-            val sops = root?.arr("installed_sops").asStringList()
-            val plugins = root?.arr("installed_plugins").asStringList()
-            sops to plugins
+            root?.arr("installed_plugins").asStringList()
         }
     }
 
@@ -2467,17 +2426,17 @@ object WorkbenchApi {
                 if (status.isNotBlank()) append("&status=").append(android.net.Uri.encode(status))
                 if (kind.isNotBlank()) append("&kind=").append(android.net.Uri.encode(kind))
             }
-            val (code, body) = request("/api/work-issues?$qs")
-            if (code !in 200..299) error(readError(body, "问题看板没有读到"))
+            val (code, body) = request("/api/projects/tasks?$qs")
+            if (code !in 200..299) error(readError(body, "任务看板没有读到"))
             parseWorkIssuesListJson(body)
         }
     }
 
     suspend fun readWorkIssue(id: Int): Result<WorkIssueDetail> = withContext(Dispatchers.IO) {
         runCatching {
-            val (code, body) = request("/api/work-issues/$id")
-            if (code !in 200..299) error(readError(body, "问题详情没有读到"))
-            parseWorkIssueDetailJson(body) ?: error("问题详情没有读到")
+            val (code, body) = request("/api/projects/tasks/$id")
+            if (code !in 200..299) error(readError(body, "任务详情没有读到"))
+            parseWorkIssueDetailJson(body) ?: error("任务详情没有读到")
         }
     }
 
@@ -2491,10 +2450,10 @@ object WorkbenchApi {
             val payload = buildJsonObject {
                 put("kind", kind)
                 put("title", title)
-                put("detail", detail)
+                put("description", detail)
                 put("project", project)
             }
-            val (code, body) = request("/api/work-issues", "POST", payload)
+            val (code, body) = request("/api/projects/tasks", "POST", payload)
             if (code !in 200..299) error(readError(body, "新建失败"))
             parseWorkIssueJson(body) ?: error("新建失败")
         }
@@ -2513,14 +2472,13 @@ object WorkbenchApi {
         runCatching {
             val payload = buildJsonObject {
                 put("title", title)
-                put("detail", detail)
+                put("description", detail)
                 put("kind", kind)
-                put("project", project)
                 put("handler", handler)
-                if (!status.isNullOrBlank()) put("status", status.trim())
+                if (!status.isNullOrBlank()) put("workflow_status", status.trim())
                 if (note != null) put("note", note.trim())
             }
-            val (code, body) = request("/api/work-issues/$id", "PATCH", payload)
+            val (code, body) = request("/api/projects/tasks/$id", "PUT", payload)
             if (code !in 200..299) error(readError(body, "保存失败"))
             parseWorkIssueJson(body) ?: error("保存失败")
         }
@@ -2535,10 +2493,10 @@ object WorkbenchApi {
         runCatching {
             val payload = buildJsonObject {
                 put("action", action)
-                if (relatedId != null && relatedId > 0) put("related_id", relatedId)
+                if (relatedId != null && relatedId > 0) put("related_seq", relatedId)
                 if (note.isNotBlank()) put("note", note.trim())
             }
-            val (code, body) = request("/api/work-issues/$id", "POST", payload)
+            val (code, body) = request("/api/projects/tasks/$id/relate", "POST", payload)
             if (code !in 200..299) error(readError(body, "更新关联关系失败"))
             parseWorkIssueJson(body) ?: error("更新关联关系失败")
         }
@@ -3276,42 +3234,169 @@ object WorkbenchApi {
 internal fun parseAgentSummaryJson(body: String): AgentSummary? =
     parseJsonObject(body)?.let(WorkbenchApi::asAgent)
 
+private fun displayToolName(raw: String): String {
+    val trimmed = raw.trim().ifBlank { "tool" }
+    return if (trimmed.startsWith("mcp__astmora-core__")) {
+        trimmed.removePrefix("mcp__astmora-core__").ifBlank { trimmed }
+    } else {
+        trimmed
+    }
+}
+
+private fun compactToolArgSummary(args: JsonElement?): String {
+    if (args == null || args is JsonNull) return ""
+    if (args is JsonObject) {
+        val keys = listOf("command", "path", "file_path", "pattern", "action", "goal", "query", "url")
+        for (key in keys) {
+            val prim = args[key] as? JsonPrimitive ?: continue
+            if (prim.isString) {
+                val compact = prim.content.replace(Regex("\\s+"), " ").trim()
+                if (compact.isNotEmpty()) return compact.take(120)
+            }
+        }
+        if (args.isEmpty()) return ""
+    }
+    if (args is JsonArray && args.isEmpty()) return ""
+    val raw = args.toString()
+    if (raw.isBlank() || raw == "{}" || raw == "[]") return ""
+    return raw.take(120)
+}
+
+private fun parseToolOkFromContent(content: String, explicitOk: Boolean?): Boolean? {
+    if (explicitOk != null) return explicitOk
+    val trimmed = content.trim()
+    if (trimmed.startsWith("{")) {
+        parseJsonObject(trimmed)?.boolOrNull("ok")?.let { return it }
+    }
+    return true
+}
+
+internal fun countHistoryRowsJson(body: String): Int {
+    val rows = parseJsonObject(body)?.arr("history") ?: parseJsonArray(body)
+    return rows?.size ?: 0
+}
+
 internal fun parseHistoryMessagesJson(body: String): List<ChatMessage> {
     val rows = parseJsonObject(body)?.arr("history")
         ?: parseJsonArray(body)
         ?: JsonArray(emptyList())
-    val indexed = rows.mapIndexedNotNull { idx, element ->
+    val indexedRows = rows.mapIndexedNotNull { idx, element ->
         val row = element as? JsonObject ?: return@mapIndexedNotNull null
+        Triple(row.long("seq", -1L), idx, row)
+    }
+    val hasSeq = indexedRows.any { it.first > 0L }
+    val ordered = if (hasSeq) {
+        indexedRows.sortedWith(compareBy<Triple<Long, Int, JsonObject>>({ it.first }, { it.second }))
+    } else {
+        indexedRows
+    }
+    val callArgsById = mutableMapOf<String, JsonElement>()
+    for ((_, _, row) in ordered) {
+        val toolCalls = row.arr("tool_calls") ?: continue
+        for (tc in toolCalls) {
+            val callObj = tc as? JsonObject ?: continue
+            val cid = callObj.str("id").trim()
+            val args = callObj["arguments"] ?: continue
+            if (cid.isNotEmpty() && args !is JsonNull) {
+                callArgsById[cid] = args
+            }
+        }
+    }
+    val out = ArrayList<ChatMessage>(ordered.size)
+    for ((seq, idx, row) in ordered) {
         val rawKind = row.str("kind").ifBlank { row.str("role") }.ifBlank { "assistant" }
         val kind = when (rawKind) {
-            "tool" -> "tool_result"
+            "tool", "tool_result" -> "tool"
             else -> rawKind
         }
-        val seq = row.long("seq", -1L)
+        if (kind == "system") continue
         val id = row.str("id").ifBlank { if (seq > 0L) seq.toString() else "msg-$idx" }
-        val text = row.str("text").ifBlank { row.str("content") }
+        val content = row.str("text").ifBlank { row.str("content") }
         val at = row.str("at").ifBlank { row.str("created_at") }
-        val msg = ChatMessage(
-            id = id,
-            mine = kind == "user",
-            text = text,
-            at = at,
-            kind = kind,
-            detail = row.str("detail"),
-            stop = row.str("stop"),
-            ok = row.boolOrNull("ok"),
-            deviceName = row.str("device_name"),
-            deviceKind = row.str("device_kind"),
-        )
-        Triple(seq, idx, msg)
+        val stop = row.str("stop")
+        val deviceName = row.str("device_name")
+        val deviceKind = row.str("device_kind")
+        when (kind) {
+            "assistant" -> {
+                if (content.isBlank() && stop.isBlank()) continue
+                out += ChatMessage(
+                    id = id,
+                    mine = false,
+                    text = content,
+                    at = at,
+                    kind = "assistant",
+                    detail = row.str("detail").ifBlank { row.str("thinking") },
+                    stop = stop,
+                    ok = row.boolOrNull("ok"),
+                    deviceName = deviceName,
+                    deviceKind = deviceKind,
+                )
+            }
+            "tool" -> {
+                val explicitDetail = row.str("detail").trim()
+                val ok = parseToolOkFromContent(content, row.boolOrNull("ok"))
+                if (explicitDetail.isNotEmpty()) {
+                    out += ChatMessage(
+                        id = id,
+                        mine = false,
+                        text = content,
+                        at = at,
+                        kind = "tool",
+                        detail = explicitDetail,
+                        stop = stop,
+                        ok = ok,
+                        deviceName = deviceName,
+                        deviceKind = deviceKind,
+                    )
+                } else {
+                    val toolLabel = displayToolName(row.str("tool_name"))
+                    val toolPath = row.str("tool_path").trim()
+                    val callId = row.str("tool_call_id").trim()
+                    val args = if (callId.isNotEmpty()) callArgsById[callId] else null
+                    val argSummary = compactToolArgSummary(args)
+                    val summary = toolPath.ifBlank { argSummary }
+                    val detail = if (summary.isNotEmpty()) "$toolLabel · $summary" else toolLabel
+                    val hasArgs = args != null &&
+                        args !is JsonNull &&
+                        (args !is JsonObject || args.isNotEmpty()) &&
+                        (args !is JsonArray || args.isNotEmpty())
+                    val receiptText = if (hasArgs) {
+                        val argsStr = args.toString()
+                        if (content.isNotBlank()) "$toolLabel\n$argsStr\n$content" else "$toolLabel\n$argsStr"
+                    } else {
+                        content
+                    }
+                    out += ChatMessage(
+                        id = id,
+                        mine = false,
+                        text = receiptText,
+                        at = at,
+                        kind = "tool",
+                        detail = detail,
+                        stop = stop,
+                        ok = ok,
+                        deviceName = deviceName,
+                        deviceKind = deviceKind,
+                    )
+                }
+            }
+            else -> {
+                out += ChatMessage(
+                    id = id,
+                    mine = kind == "user",
+                    text = content,
+                    at = at,
+                    kind = kind,
+                    detail = row.str("detail"),
+                    stop = stop,
+                    ok = row.boolOrNull("ok"),
+                    deviceName = deviceName,
+                    deviceKind = deviceKind,
+                )
+            }
+        }
     }
-    val hasSeq = indexed.any { it.first > 0L }
-    return if (hasSeq) {
-        indexed.sortedWith(compareBy<Triple<Long, Int, ChatMessage>>({ it.first }, { it.second }))
-            .map { it.third }
-    } else {
-        indexed.map { it.third }
-    }
+    return out
 }
 
 internal fun parseChatSseEvent(row: JsonObject): ChatStreamEvent? {
@@ -3328,6 +3413,7 @@ internal fun parseChatSseEvent(row: JsonObject): ChatStreamEvent? {
             output = row.str("output"),
             callId = row.str("call_id"),
             ok = row.bool("ok", true),
+            usage = row.obj("usage")?.let { parseTurnTokenUsage(it) },
             calls = calls.mapNotNull { element ->
                 val callObj = element as? JsonObject ?: return@mapNotNull null
                 ChatStreamToolCall(
@@ -3340,6 +3426,10 @@ internal fun parseChatSseEvent(row: JsonObject): ChatStreamEvent? {
         )
     }
     return when (row.str("type").trim()) {
+        "usage" -> ChatStreamEvent(
+            event = "usage",
+            usage = row.obj("usage")?.let { parseTurnTokenUsage(it) },
+        )
         "turn_start" -> ChatStreamEvent(
             event = "started",
             content = row.str("session_id"),
@@ -3392,6 +3482,20 @@ internal fun parseChatSseEvent(row: JsonObject): ChatStreamEvent? {
         )
         else -> null
     }
+}
+
+internal fun parseTurnTokenUsage(row: JsonObject): TurnTokenUsage? {
+    val prompt = row.long("prompt_tokens")
+    val completion = row.long("completion_tokens")
+    val total = row.long("total_tokens")
+    if (prompt <= 0L && completion <= 0L && total <= 0L) return null
+    return TurnTokenUsage(
+        promptTokens = prompt,
+        completionTokens = completion,
+        totalTokens = total,
+        cachedTokens = row.long("cached_tokens"),
+        reasoningTokens = row.long("reasoning_tokens"),
+    )
 }
 
 fun findOpenWindowByTitle(body: String, title: String): String {
@@ -3633,6 +3737,13 @@ internal fun foldSharedRun(current: RemoteChatRun?, frame: WorkbenchRunFrame): R
         )
         else -> run.steps
     }
+    if (frame.event.event == "usage" && frame.event.usage != null) {
+        return run.copy(
+            sending = true,
+            seen = (run.seen + stamp).takeLast(600),
+            usage = frame.event.usage,
+        )
+    }
     val done = frame.event.event in setOf("finished", "stopped", "error")
     return run.copy(
         sending = !done,
@@ -3853,10 +3964,16 @@ internal class RunEventWatch internal constructor(
                         val ev = obj.str("event").ifBlank { "updated" }
                         val gid = obj.str("group_id")
                         val seq = (obj["seq"] as? JsonPrimitive)?.longOrNull
+                        val nid = obj.str("node_id")
                         val aid = obj.str("agent_id")
                         val aname = obj.str("agent_name")
                         val typing = (obj["typing"] as? JsonPrimitive)?.booleanOrNull
                         val err = obj.str("error")
+                        val searchCount = (obj["search_count"] as? JsonPrimitive)?.longOrNull?.toInt()
+                        val toolCount = (obj["tool_count"] as? JsonPrimitive)?.longOrNull?.toInt()
+                        val activeTool = obj.str("active_tool")
+                        val toolPreview = obj.str("tool_preview")
+                        val startedAt = obj.str("started_at")
                         handler.post {
                             if (active) {
                                 GroupWsBus.emit(
@@ -3864,10 +3981,16 @@ internal class RunEventWatch internal constructor(
                                         event = ev,
                                         groupId = gid,
                                         seq = seq,
+                                        nodeId = nid,
                                         agentId = aid,
                                         agentName = aname,
                                         typing = typing,
                                         error = err,
+                                        searchCount = searchCount,
+                                        toolCount = toolCount,
+                                        activeTool = activeTool,
+                                        toolPreview = toolPreview,
+                                        startedAt = startedAt,
                                     ),
                                 )
                             }
@@ -3993,7 +4116,9 @@ internal fun parseChoiceCardsJson(raw: String): List<ChoiceCardItem> {
 }
 
 internal fun parseWorkIssueJson(raw: String): WorkIssueItem? =
-    parseJsonObject(raw)?.let(::asWorkIssue)
+    parseJsonObject(raw)?.let { root ->
+        (root.obj("task") ?: root.obj("item") ?: root).let(::asWorkIssue)
+    }
 
 private fun JsonObject.strList(key: String): List<String> =
     arr(key).orEmpty().mapNotNull { el ->
@@ -4204,18 +4329,20 @@ internal fun parseBoardSnapshotJson(raw: String): BoardSnapshotData? {
 }
 
 internal fun parseWorkIssuesListJson(raw: String): List<WorkIssueItem> {
-    val rows = parseJsonObject(raw)?.arr("items") ?: return emptyList()
+    val root = parseJsonObject(raw) ?: return emptyList()
+    val rows = root.arr("tasks") ?: root.arr("items") ?: return emptyList()
     return rows.mapNotNull { el -> (el as? JsonObject)?.let(::asWorkIssue) }
 }
 
 internal fun parseWorkIssueDetailJson(raw: String): WorkIssueDetail? {
     val root = parseJsonObject(raw) ?: return null
-    val item = root.obj("item")?.let(::asWorkIssue) ?: return null
+    val item = (root.obj("task") ?: root.obj("item"))?.let(::asWorkIssue) ?: return null
     val events = root.arr("events").orEmpty().mapNotNull { el ->
         val row = el as? JsonObject ?: return@mapNotNull null
         val id = row.int("id")
-        val issueId = row.int("issue_id")
+        val issueId = row.int("task_seq").takeIf { it > 0 } ?: row.int("issue_id")
         if (id <= 0 || issueId <= 0) return@mapNotNull null
+        val related = row.int("related_seq").takeIf { it > 0 } ?: row.int("related_id")
         WorkIssueEventItem(
             id = id,
             issueId = issueId,
@@ -4224,7 +4351,7 @@ internal fun parseWorkIssueDetailJson(raw: String): WorkIssueDetail? {
             fromStatus = row.str("from_status"),
             toStatus = row.str("to_status"),
             note = row.str("note"),
-            relatedId = row.int("related_id").takeIf { it > 0 },
+            relatedId = related.takeIf { it > 0 },
             createdAt = row.str("created_at"),
         )
     }
@@ -4290,62 +4417,6 @@ internal fun parseServiceNoticesJson(raw: String): ServiceNoticeListData {
     )
 }
 
-internal fun parseCapabilityPacksJson(raw: String): List<CapabilityPackItem> {
-    val rows = parseJsonObject(raw)?.arr("packs") ?: return emptyList()
-    return rows.mapNotNull { el ->
-        val row = el as? JsonObject ?: return@mapNotNull null
-        val id = row.str("id")
-        if (id.isBlank()) return@mapNotNull null
-        val mainSkills = row.arr("main_skills").asStringList()
-        val forkSkills = row.arr("fork_skills").asStringList()
-        CapabilityPackItem(
-            id = id,
-            name = row.str("name").ifBlank { id },
-            version = row.str("version", "0.1.0"),
-            description = row.str("description"),
-            source = row.str("source", "app"),
-            reserved = row.bool("reserved", false) || id == "session-compact",
-            mainSkills = mainSkills,
-            forkSkills = forkSkills,
-            requiredTools = row.arr("required_tools").asStringList(),
-            skillCount = row.int("skill_count", mainSkills.size + forkSkills.size),
-        )
-    }
-}
-
-internal fun parseCapabilityPackDetailJson(raw: String): CapabilityPackDetailData? {
-    val root = parseJsonObject(raw) ?: return null
-    val pack = root.obj("pack") ?: root
-    val id = pack.str("id")
-    if (id.isBlank()) return null
-    val skills = pack.arr("skills").orEmpty().mapNotNull { el ->
-        val row = el as? JsonObject ?: return@mapNotNull null
-        val sid = row.str("id")
-        if (sid.isBlank()) return@mapNotNull null
-        CapabilityPackSkillItem(
-            id = sid,
-            name = row.str("name").ifBlank { sid },
-            description = row.str("description"),
-            tools = row.arr("tools").asStringList(),
-            body = row.str("body"),
-        )
-    }
-    return CapabilityPackDetailData(
-        id = id,
-        name = pack.str("name").ifBlank { id },
-        version = pack.str("version", "0.1.0"),
-        description = pack.str("description"),
-        source = pack.str("source", "app"),
-        reserved = pack.bool("reserved", false) || id == "session-compact",
-        requiredTools = pack.arr("required_tools").asStringList(),
-        mainSkills = pack.arr("main_skills").asStringList(),
-        forkSkills = pack.arr("fork_skills").asStringList(),
-        promptMd = pack.str("prompt_md"),
-        qualityBarMd = pack.str("quality_bar_md"),
-        skills = skills,
-    )
-}
-
 internal fun parseCapabilityBlueprintsJson(raw: String): List<CapabilityBlueprintItem> {
     val rows = parseJsonObject(raw)?.arr("blueprints") ?: return emptyList()
     return rows.mapNotNull { el ->
@@ -4359,7 +4430,7 @@ internal fun parseCapabilityBlueprintsJson(raw: String): List<CapabilityBlueprin
             persona = row.str("persona"),
             workflow = row.str("workflow"),
             trigger = row.str("trigger", "event_only"),
-            capabilityPacks = row.arr("capability_packs").asStringList(),
+            plugins = row.arr("plugins").asStringList(),
         )
     }
 }
@@ -4483,15 +4554,17 @@ internal fun parseAgentForksJson(raw: String): List<AgentForkItem> {
 }
 
 private fun asWorkIssue(row: JsonObject): WorkIssueItem? {
-    val id = row.int("id")
+    val id = row.int("seq").takeIf { it > 0 } ?: row.int("id")
     if (id <= 0) return null
     return WorkIssueItem(
         id = id,
         kind = row.str("kind"),
-        status = row.str("status"),
+        status = row.str("workflow_status").ifBlank { row.str("status") },
         title = row.str("title"),
-        detail = row.str("detail"),
-        project = row.str("project"),
+        detail = row.str("description").ifBlank { row.str("detail") },
+        project = row.str("project_slug").ifBlank {
+            row.str("project_name").ifBlank { row.str("project") }
+        },
         source = row.str("source"),
         windowId = row.str("window_id"),
         handler = row.str("handler"),
@@ -4578,25 +4651,6 @@ internal fun parsePluginMarketJson(raw: String): PluginMarketData {
             installedVersion = row.str("installed_version"),
         )
     }
-    val sops = root.arr("sops").orEmpty().mapNotNull { el ->
-        val row = el as? JsonObject ?: return@mapNotNull null
-        val id = row.str("id").trim()
-        if (id.isBlank()) return@mapNotNull null
-        MarketSopItem(
-            id = id,
-            sourceId = row.str("source_id"),
-            sourceName = row.str("source_name"),
-            name = row.str("name").ifBlank { id },
-            version = row.str("version", "0.1.0"),
-            category = row.str("category", "general"),
-            tags = row.arr("tags").asStringList(),
-            description = row.str("description"),
-            mainPlugins = row.arr("main_plugins").asStringList(),
-            forkPlugins = row.arr("fork_plugins").asStringList(),
-            missingPlugins = row.arr("missing_plugins").asStringList(),
-            installed = row.bool("installed", false),
-        )
-    }
     val blueprints = root.arr("blueprints").orEmpty().mapNotNull { el ->
         val row = el as? JsonObject ?: return@mapNotNull null
         val id = row.str("id").trim()
@@ -4609,7 +4663,6 @@ internal fun parsePluginMarketJson(raw: String): PluginMarketData {
             version = row.str("version", "0.1.0"),
             category = row.str("category", "general"),
             description = row.str("description"),
-            requiresSops = row.arr("requires_sops").asStringList(),
             requiresPlugins = row.arr("requires_plugins").asStringList(),
             installed = row.bool("installed", false),
         )
@@ -4617,7 +4670,6 @@ internal fun parsePluginMarketJson(raw: String): PluginMarketData {
     return PluginMarketData(
         sources = sources,
         plugins = plugins,
-        sops = sops,
         blueprints = blueprints,
     )
 }

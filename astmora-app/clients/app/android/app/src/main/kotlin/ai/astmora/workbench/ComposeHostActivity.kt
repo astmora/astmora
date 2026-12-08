@@ -2,6 +2,7 @@ package ai.astmora.workbench
 
 import android.content.Intent
 import android.os.Bundle
+import androidx.activity.OnBackPressedCallback
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -17,10 +18,34 @@ open class ComposeHostActivity : ComponentActivity() {
     private var notificationRoute by mutableStateOf<WorkbenchNotificationRoute?>(null)
     private var incomingShare by mutableStateOf<WorkbenchIncomingShare?>(null)
 
+    /**
+     * Activity 级 Back 兜底：Compose 组合树崩溃后 `BackHandler` 回调已经不存在，
+     * 这里保证系统 Back 仍然有响应（先回到列表，必要时整棵树重建），绝不出现「黑屏且 Back 无效」。
+     */
+    private val backSafetyNet = object : OnBackPressedCallback(true) {
+        override fun handleOnBackPressed() {
+            val detailBack = WorkbenchBackRegistry.onBack
+            if (detailBack != null) {
+                detailBack()
+                return
+            }
+            if (WorkbenchCrashLog.hasRecentCrash()) {
+                // 组合树刚崩溃过：Compose 的 BackHandler 已经注销，这里整棵树重建，保证能回到列表
+                WorkbenchCrashLog.clearRecent()
+                mountContent()
+                return
+            }
+            isEnabled = false
+            onBackPressedDispatcher.onBackPressed()
+            isEnabled = true
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        WorkbenchCrashLog.install(this)
 
         ServerEndpointStore.init(this)
         WorkbenchCacheDb.init(this)
@@ -31,6 +56,11 @@ open class ComposeHostActivity : ComponentActivity() {
         if (savedInstanceState == null) {
             incomingShare = intent.workbenchIncomingShare()
         }
+        onBackPressedDispatcher.addCallback(this, backSafetyNet)
+        mountContent()
+    }
+
+    private fun mountContent() {
         setContent {
             var themeMode by remember { mutableStateOf(WorkbenchThemeModeStore.read(this)) }
             val systemDark = androidx.compose.foundation.isSystemInDarkTheme()
