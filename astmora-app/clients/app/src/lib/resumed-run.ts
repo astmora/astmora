@@ -1,5 +1,6 @@
 import type { RunEvent, RunFrame } from '../api'
 
+import { formatLiveToolPreview } from './live-activity.ts'
 import { appendLiveToolOutput, findToolOutputTargetIndex } from './runtime-stream.ts'
 
 /** One row of the Execution panel. */
@@ -9,6 +10,8 @@ export type Step = {
   title: string
   summary: string
   body: string
+  toolName?: string
+  toolPreview?: string
   liveOutput?: string
   tone?: 'warning' | 'steer'
   failed: boolean
@@ -168,14 +171,21 @@ export function foldLive(current: Step[], event: RunEvent): Step[] {
     const base = finishLiveText(current)
     return [
       ...base,
-      ...calls.map((call, index) => ({
-        ...stepFromText(
-          `tool-${base.length + index}`,
-          call.detail || call.name || '正在处理',
-          callBody(call.name, call.arguments),
-        ),
-        callId: call.call_id || undefined,
-      })),
+      ...calls.map((call, index) => {
+        const toolName = call.name?.trim() || undefined
+        const toolPreview =
+          formatLiveToolPreview(toolName, call.arguments, call.detail) || undefined
+        return {
+          ...stepFromText(
+            `tool-${base.length + index}`,
+            call.detail || call.name || '正在处理',
+            callBody(call.name, call.arguments),
+          ),
+          callId: call.call_id || undefined,
+          toolName,
+          toolPreview,
+        }
+      }),
     ]
   }
   if (event.event === 'tool_output_delta') {
@@ -198,6 +208,8 @@ export function foldLive(current: Step[], event: RunEvent): Step[] {
       {
         ...stepFromText(`tool-${base.length}`, label, label),
         callId: event.call_id || undefined,
+        toolName: event.name?.trim() || undefined,
+        toolPreview: event.name?.trim() || undefined,
         liveOutput: appendLiveToolOutput('', delta),
       },
     ]
@@ -205,9 +217,12 @@ export function foldLive(current: Step[], event: RunEvent): Step[] {
   if (event.event === 'tool_finished') {
     const detail = event.detail || event.name || '正在处理'
     const output = (event.output || '').trim()
+    const toolName = event.name?.trim() || undefined
     const finished: Step = {
       ...stepFromText('done', detail, detail),
       callId: event.call_id || undefined,
+      toolName,
+      toolPreview: formatLiveToolPreview(toolName, undefined, event.detail) || undefined,
     }
     const base = finishLiveText(current)
     const index = findStep(base, finished)
@@ -216,6 +231,8 @@ export function foldLive(current: Step[], event: RunEvent): Step[] {
       const step = copy[index]
       copy[index] = {
         ...step,
+        toolName: step.toolName || finished.toolName,
+        toolPreview: step.toolPreview || finished.toolPreview,
         failed: event.ok === false || finished.failed || receiptFailed(output),
         body: joinReceipt(step.body, output),
         liveOutput: undefined,
@@ -361,47 +378,104 @@ export function isResumedAnswerLanded(
 }
 
 /**
+ * Fold a batch of socket frames per `agent:session` in one pass so a 4,000-frame
+ * replay burst sorts and replays at most once per session instead of O(B * N log N).
+ */
+export function foldResumedBatch(
+  current: Record<string, ResumedRun>,
+  batch: ReadonlyArray<RunFrame>,
+): Record<string, ResumedRun> {
+  if (batch.length === 0) return current
+
+  const byKey = new Map<string, RunFrame[]>()
+  for (const frame of batch) {
+    const key = turnSessionKey(frame.agentId, frame.session)
+    if (!key) continue
+    const list = byKey.get(key)
+    if (list) list.push(frame)
+    else byKey.set(key, [frame])
+  }
+  if (byKey.size === 0) return current
+
+  let next: Record<string, ResumedRun> | null = null
+
+  for (const [key, incoming] of byKey) {
+    const known = (next ?? current)[key]
+
+    if (known && known.frames.length > 0) {
+      let prev = known.frames[known.frames.length - 1]
+      let allStrictlyAfter = true
+      for (const frame of incoming) {
+        if (
+          frame.event.event === 'started' ||
+          !(frame.seq > prev.seq || (frame.seq === prev.seq && frame.part > prev.part))
+        ) {
+          allStrictlyAfter = false
+          break
+        }
+        prev = frame
+      }
+
+      if (allStrictlyAfter) {
+        const frames = known.frames.slice()
+        for (const frame of incoming) frames.push(frame)
+        if (frames.length > RUN_FRAME_LIMIT) {
+          frames.splice(0, frames.length - RUN_FRAME_LIMIT)
+        }
+        let { userEntryId, assistantEntryId, liveAnswer, done, steps } = known
+        for (const frame of incoming) {
+          const ev = frame.event
+          if (ev.event === 'finished') {
+            assistantEntryId = ev.assistant_entry_id ?? assistantEntryId
+            done = true
+          } else if (ev.event === 'stopped' || ev.event === 'error') {
+            done = true
+          }
+          steps = foldLive(steps, ev)
+          liveAnswer = foldLiveAnswer(liveAnswer, ev)
+        }
+        next ??= { ...current }
+        next[key] = { userEntryId, assistantEntryId, liveAnswer, done, steps, frames }
+        continue
+      }
+    }
+
+    const seen = new Set<string>()
+    if (known) {
+      for (const row of known.frames) {
+        seen.add(`${row.seq}:${row.part}`)
+      }
+    }
+    const added: RunFrame[] = []
+    for (const frame of incoming) {
+      const id = `${frame.seq}:${frame.part}`
+      if (seen.has(id)) continue
+      seen.add(id)
+      added.push(frame)
+    }
+    if (added.length === 0) continue
+
+    const frames = known ? known.frames.slice() : []
+    for (const frame of added) frames.push(frame)
+    frames.sort((a, b) => a.seq - b.seq || a.part - b.part)
+    if (frames.length > RUN_FRAME_LIMIT) {
+      frames.splice(0, frames.length - RUN_FRAME_LIMIT)
+    }
+    const folded = runFromFrames(frames)
+    next ??= { ...current }
+    next[key] = { ...folded, frames }
+  }
+
+  return next ?? current
+}
+
+/**
  * The run a shared socket frame belongs to, so a reload keeps that turn.
  * Every frame carries the number the server gave it, so the copy the server
  * sends again out of its replay is the same frame and is not folded twice.
  */
 export function foldResumed(current: Record<string, ResumedRun>, frame: RunFrame) {
-  const key = turnSessionKey(frame.agentId, frame.session)
-  if (!key) return current
-  const known = current[key]
-  if (known && known.frames.length > 0) {
-    const last = known.frames[known.frames.length - 1]
-    if (last.seq === frame.seq && last.part === frame.part) return current
-    // 99.9% 的实时帧严格递增：O(1) 增量折叠，避免每来一个 token 就全量排序重放整个 frames 数组
-    const strictlyAfter =
-      frame.seq > last.seq || (frame.seq === last.seq && frame.part > last.part)
-    if (strictlyAfter && frame.event.event !== 'started') {
-      const frames = known.frames.slice()
-      frames.push(frame)
-      if (frames.length > RUN_FRAME_LIMIT) frames.splice(0, frames.length - RUN_FRAME_LIMIT)
-      const ev = frame.event
-      const assistantEntryId =
-        ev.event === 'finished'
-          ? (ev.assistant_entry_id ?? known.assistantEntryId)
-          : known.assistantEntryId
-      const done =
-        ev.event === 'finished' || ev.event === 'stopped' || ev.event === 'error'
-          ? true
-          : known.done
-      const steps = foldLive(known.steps, ev)
-      const liveAnswer = foldLiveAnswer(known.liveAnswer, ev)
-      return {
-        ...current,
-        [key]: { userEntryId: known.userEntryId, assistantEntryId, liveAnswer, done, steps, frames },
-      }
-    }
-  }
-  const frames = known ? known.frames.slice() : []
-  if (frames.some((row) => row.seq === frame.seq && row.part === frame.part)) return current
-  frames.push(frame)
-  frames.sort((a, b) => a.seq - b.seq || a.part - b.part)
-  if (frames.length > RUN_FRAME_LIMIT) frames.splice(0, frames.length - RUN_FRAME_LIMIT)
-  return { ...current, [key]: { ...runFromFrames(frames), frames } }
+  return foldResumedBatch(current, [frame])
 }
 
 /**

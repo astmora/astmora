@@ -6,7 +6,9 @@ export type ProjectAppType =
   | 'gantt'
   | 'calendar'
   | 'file'
+  | 'testcase'
   | 'analysis'
+  | 'roadmap'
   | 'activity'
 
 export type FinishType = 'taskCheck' | 'taskStatus' | 'taskBug' | 'custom'
@@ -166,6 +168,8 @@ export type ProjectRecord = {
   cover: string
   background: string
   owner_agent_id: string
+  reviewer_agent_id: string
+  chat_group_id: string
   meta: ProjectMeta
   created_at: string
   updated_at: string
@@ -178,6 +182,7 @@ export type ProjectListRecord = {
   project_id: string
   name: string
   color: string
+  workflow_stage: string
   sort_order: number
   collapsed: boolean
   status: 'active' | 'archived' | 'recycle'
@@ -187,12 +192,23 @@ export type ProjectListRecord = {
 
 export type ProjectTaskRecord = {
   id: string
+  seq: number
   project_id: string
+  project_name: string
+  project_slug: string
   list_id: string
   parent_id: string
   title: string
   description: string
   status: 'active' | 'archived' | 'recycle'
+  kind: string
+  workflow_status: string
+  source: string
+  handler: string
+  window_id: string
+  note: string
+  blocked_by: number | null
+  duplicate_of: number | null
   completed: boolean
   finish_status: string
   priority: TaskPriority
@@ -207,7 +223,6 @@ export type ProjectTaskRecord = {
   custom_values: Record<string, unknown>
   cover_file: string
   sort_order: number
-  linked_issue_id: number | null
   linked_agent_id: string
   linked_session_id: string
   created_at: string
@@ -217,6 +232,19 @@ export type ProjectTaskRecord = {
   subtask_done: number
   attachment_count: number
   comment_count: number
+}
+
+export type ProjectTaskEventRecord = {
+  id: number
+  task_id: string
+  task_seq: number
+  actor: string
+  verb: string
+  from_status: string
+  to_status: string
+  note: string
+  related_seq: number | null
+  created_at: string
 }
 
 export type TaskLinkRecord = {
@@ -295,6 +323,7 @@ export type TaskDetailResponse = {
   desc_versions: TaskDescVersionRecord[]
   activities: ProjectActivityRecord[]
   links: TaskLinkRecord[]
+  events?: ProjectTaskEventRecord[]
 }
 
 export type MyTaskItem = ProjectTaskRecord & {
@@ -552,7 +581,12 @@ export const APP_VIEW_META: Record<ProjectAppType, { defaultLabel: string; descr
   gantt: { defaultLabel: '甘特图', description: '时间线排期、拖拽与依赖连线' },
   calendar: { defaultLabel: '日历', description: '按日/周/月跨度查看与改期' },
   file: { defaultLabel: '文件', description: '项目绑定工作区目录浏览与编辑' },
+  testcase: {
+    defaultLabel: '测试',
+    description: '结构化测试用例库、回归轮次执行、AI 生成代跑与失败转缺陷',
+  },
   analysis: { defaultLabel: '概况', description: '燃尽图、趋势、工作量与项目属性' },
+  roadmap: { defaultLabel: '路线图', description: 'ROADMAP.md 里程碑、Epic 收口进度与 Exit Criteria' },
   activity: { defaultLabel: '动态', description: '项目与任务操作日志流' },
 }
 
@@ -636,6 +670,8 @@ export function deleteProjectWorkspaceApi(workspaceId: string) {
 
 export type ProjectCreateResult = ProjectRecord & {
   owner_agent?: { id: string; name: string }
+  reviewer_agent?: { id: string; name: string }
+  chat_group?: { id: string; name: string }
   init_session_id?: string
 }
 
@@ -671,11 +707,19 @@ export function createProjectApi(body: {
   is_template?: boolean
   template_category?: string
   owner_agent_id?: string
+  reviewer_agent_id?: string
+  chat_group_id?: string
   auto_create_owner?: boolean
   auto_init_owner?: boolean
   owner_name?: string
   owner_model?: string
   owner_engine?: string
+  auto_create_reviewer?: boolean
+  reviewer_name?: string
+  reviewer_model?: string
+  reviewer_engine?: string
+  auto_create_group?: boolean
+  chat_group_name?: string
   skip_template_tasks?: boolean
   meta?: ProjectMeta
 }) {
@@ -692,7 +736,6 @@ export function bootstrapProjectOwnerApi(
     owner_name?: string
     owner_model?: string
     owner_engine?: string
-    capability_packs?: string[]
     auto_init?: boolean
   } = {},
 ) {
@@ -761,6 +804,61 @@ export function getProjectSnapshotApi(projectId: string, includeInactive = false
   return reqJson<ProjectSnapshot>(`/api/projects/${encodeURIComponent(projectId)}${qs}`)
 }
 
+// ---------------------------------------------------------------------------
+// 路线图（工单 #45 · M2-E1）：/api/projects/:id/roadmap → ROADMAP.md 结构化视图
+// ---------------------------------------------------------------------------
+
+export type RoadmapIssueRef = {
+  id: number
+  task_id?: string
+  status: string
+  kind: string
+  title: string
+  handler: string
+  updated_at: string
+}
+
+export type RoadmapEpic = {
+  tag: string
+  title: string
+  description: string
+  done: number
+  total: number
+  open_issues: RoadmapIssueRef[]
+  /** `done / total`；无关联工单时为 null（按 ROADMAP 文本呈现）。 */
+  progress: number | null
+}
+
+export type RoadmapExitCriterion = {
+  text: string
+  marked_done: boolean
+}
+
+export type RoadmapMilestone = {
+  id: string
+  title: string
+  status: 'done' | 'active' | 'later' | 'planned'
+  marker: string
+  closed_at: string
+  goal: string
+  review: string
+  order: number
+  epics: RoadmapEpic[]
+  exit_criteria: RoadmapExitCriterion[]
+}
+
+export type RoadmapDoc = {
+  available: boolean
+  reason: string
+  active_id: string
+  source: string
+  milestones: RoadmapMilestone[]
+}
+
+export function fetchProjectRoadmapApi(projectId: string) {
+  return reqJson<RoadmapDoc>(`/api/projects/${encodeURIComponent(projectId)}/roadmap`)
+}
+
 export function updateProjectApi(
   projectId: string,
   body: Partial<Omit<ProjectRecord, 'id' | 'created_at' | 'updated_at' | 'task_total' | 'task_done'>> & {
@@ -827,7 +925,10 @@ export function deleteGroupApi(groupId: string) {
   })
 }
 
-export function createProjectListApi(projectId: string, body: { name: string; color?: string }) {
+export function createProjectListApi(
+  projectId: string,
+  body: { name: string; color?: string; workflow_stage?: string },
+) {
   return reqJson<ProjectListRecord>(`/api/projects/${encodeURIComponent(projectId)}/lists`, {
     method: 'POST',
     body: JSON.stringify(body),
@@ -836,7 +937,13 @@ export function createProjectListApi(projectId: string, body: { name: string; co
 
 export function updateProjectListApi(
   listId: string,
-  body: { name?: string; color?: string; collapsed?: boolean; status?: string },
+  body: {
+    name?: string
+    color?: string
+    workflow_stage?: string
+    collapsed?: boolean
+    status?: string
+  },
 ) {
   return reqJson<ProjectListRecord>(`/api/projects/lists/${encodeURIComponent(listId)}`, {
     method: 'PUT',
@@ -871,9 +978,11 @@ export function createProjectTaskApi(
     due_date?: string
     plan_hours?: number
     tags?: string[]
-    linked_issue_id?: number | null
+    kind?: string
+    workflow_status?: string
+    handler?: string
+    note?: string
     linked_agent_id?: string
-    from_issue_id?: number
   },
 ) {
   return reqJson<ProjectTaskRecord>(`/api/projects/${encodeURIComponent(projectId)}/tasks`, {
@@ -889,6 +998,18 @@ export function updateProjectTaskApi(
     title: string
     description: string
     status: 'active' | 'archived' | 'recycle'
+    kind: string
+    workflow_status: string
+    handler: string
+    note: string
+    board_reopen: boolean
+    /**
+     * #72 裁决（写侧活跃态降级复核闸门 opt-in）：把 handling/review/reviewing
+     * 任务降级回 open/backlog/blocked 时，人工路径（面板下拉、确认弹窗后重发）
+     * 显式传 true =「已实时复核」；智能体路径不带此字段会被闸门拒绝并记
+     * update_skipped_stale 审计事件（防回归，不可放宽）。
+     */
+    allow_demote: boolean
     completed: boolean
     finish_status: string
     priority: TaskPriority
@@ -902,7 +1023,6 @@ export function updateProjectTaskApi(
     tags: string[]
     custom_values: Record<string, unknown>
     cover_file: string
-    linked_issue_id: number | null
     linked_agent_id: string
     linked_session_id: string
   }>,
@@ -924,10 +1044,15 @@ export function reorderProjectTasksApi(
   projectId: string,
   targetListId: string,
   taskIds: string[],
+  opts?: { allowDemote?: boolean },
 ) {
   return reqJson<{ ok: boolean }>(`/api/projects/${encodeURIComponent(projectId)}/tasks/reorder`, {
     method: 'POST',
-    body: JSON.stringify({ target_list_id: targetListId, task_ids: taskIds }),
+    body: JSON.stringify({
+      target_list_id: targetListId,
+      task_ids: taskIds,
+      allow_demote: opts?.allowDemote ?? false,
+    }),
   })
 }
 
@@ -950,6 +1075,7 @@ export function batchProjectTasksApi(
     priority?: string
     owner?: string
     tag_id?: string
+    allow_demote?: boolean
   },
 ) {
   return reqJson<{ ok: boolean; updated: number }>(
@@ -1259,4 +1385,326 @@ export function syncDirToLibraryApi(collectionId: string, dir: string, name?: st
       },
     )
   })()
+}
+
+export type ProjectChatDraftRef = {
+  kind: 'task' | 'testcase'
+  id: string
+  code?: string
+  title: string
+}
+
+// ---------------------------------------------------------------------------
+// Test Case & Test Run Management API
+// ---------------------------------------------------------------------------
+
+export type TestCasePriority = 'P0' | 'P1' | 'P2' | 'P3'
+export type TestCaseType = 'functional' | 'api' | 'e2e' | 'unit' | 'security' | 'performance'
+export type TestAutomationMode = 'manual' | 'agent' | 'command'
+export type TestExecStatus = 'untested' | 'pending' | 'passed' | 'failed' | 'blocked' | 'skipped'
+
+export type TestCaseStep = {
+  step: string
+  expected: string
+}
+
+export type TestCaseRecord = {
+  id: string
+  project_id: string
+  seq_num: number
+  code: string
+  module: string
+  title: string
+  priority: TestCasePriority
+  case_type: TestCaseType
+  automation: TestAutomationMode
+  automation_cmd: string
+  preconditions: string
+  steps: TestCaseStep[]
+  tags: string[]
+  linked_task_id: string
+  last_status: TestExecStatus
+  last_run_at: string
+  status: 'active' | 'archived'
+  sort_order: number
+  created_by: string
+  created_at: string
+  updated_at: string
+}
+
+export type TestModuleStat = {
+  name: string
+  total: number
+  passed: number
+  failed: number
+  blocked: number
+  untested: number
+}
+
+export type TestSummary = {
+  total_cases: number
+  p0_cases: number
+  automated_cases: number
+  passed_cases: number
+  failed_cases: number
+  blocked_cases: number
+  untested_cases: number
+  pass_rate: number
+  open_runs: number
+}
+
+export type TestRunSummary = {
+  id: string
+  project_id: string
+  name: string
+  description: string
+  environment: string
+  status: 'open' | 'completed' | 'archived'
+  owner: string
+  linked_session_id: string
+  total: number
+  passed: number
+  failed: number
+  blocked: number
+  skipped: number
+  pending: number
+  pass_rate: number
+  created_at: string
+  updated_at: string
+  completed_at: string
+}
+
+export type TestRunItemView = {
+  id: string
+  run_id: string
+  case_id: string
+  code: string
+  module: string
+  title: string
+  priority: TestCasePriority
+  case_type: TestCaseType
+  automation: TestAutomationMode
+  automation_cmd: string
+  preconditions: string
+  steps: TestCaseStep[]
+  linked_task_id: string
+  result: 'pending' | 'passed' | 'failed' | 'blocked' | 'skipped'
+  actual_result: string
+  evidence: string
+  executed_by: string
+  executed_at: string
+  bug_task_id: string
+  bug_task_title: string
+  bug_task_completed: boolean
+  bug_task_seq: number | null
+}
+
+export type TestRunDetail = {
+  run: TestRunSummary
+  items: TestRunItemView[]
+}
+
+export type TestOverviewResponse = {
+  summary: TestSummary
+  modules: TestModuleStat[]
+  cases: TestCaseRecord[]
+  runs: TestRunSummary[]
+}
+
+export function fetchProjectTestOverviewApi(projectId: string, includeArchived = false) {
+  const qs = includeArchived ? '?include_archived=true' : ''
+  return reqJson<TestOverviewResponse>(
+    `/api/projects/${encodeURIComponent(projectId)}/test-overview${qs}`,
+  )
+}
+
+export function createProjectTestCaseApi(
+  projectId: string,
+  payload: {
+    module?: string
+    title: string
+    priority?: string
+    case_type?: string
+    automation?: string
+    automation_cmd?: string
+    preconditions?: string
+    steps?: TestCaseStep[]
+    tags?: string[]
+    linked_task_id?: string
+  },
+) {
+  return reqJson<TestCaseRecord>(`/api/projects/${encodeURIComponent(projectId)}/test-cases`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export function updateProjectTestCaseApi(
+  projectId: string,
+  caseId: string,
+  payload: Partial<{
+    module: string
+    title: string
+    priority: string
+    case_type: string
+    automation: string
+    automation_cmd: string
+    preconditions: string
+    steps: TestCaseStep[]
+    tags: string[]
+    linked_task_id: string
+    last_status: string
+    status: string
+  }>,
+) {
+  return reqJson<TestCaseRecord>(
+    `/api/projects/${encodeURIComponent(projectId)}/test-cases/${encodeURIComponent(caseId)}`,
+    {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    },
+  )
+}
+
+export function deleteProjectTestCaseApi(projectId: string, caseId: string, force = false) {
+  const qs = force ? '?force=true' : ''
+  return reqJson<{ ok: boolean }>(
+    `/api/projects/${encodeURIComponent(projectId)}/test-cases/${encodeURIComponent(caseId)}${qs}`,
+    { method: 'DELETE' },
+  )
+}
+
+export function exportProjectTestCasesApi(projectId: string, format: 'markdown' | 'json') {
+  return reqJson<{ format: string; data: string }>(
+    `/api/projects/${encodeURIComponent(projectId)}/test-cases/export?format=${format}`,
+  )
+}
+
+export function importProjectTestCasesApi(projectId: string, data: string) {
+  return reqJson<{ ok: boolean; imported: number }>(
+    `/api/projects/${encodeURIComponent(projectId)}/test-cases/import`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ data }),
+    },
+  )
+}
+
+export function aiGenerateProjectTestCasesApi(
+  projectId: string,
+  payload: { module?: string; task_id?: string; focus_prompt?: string },
+) {
+  return reqJson<{ ok: boolean; agent_id: string; session_id: string }>(
+    `/api/projects/${encodeURIComponent(projectId)}/test-cases/ai-generate`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+  )
+}
+
+export function createProjectTestRunApi(
+  projectId: string,
+  payload: {
+    name: string
+    description?: string
+    environment?: string
+    case_ids?: string[]
+    module?: string
+    priorities?: string[]
+    only_failed_or_untested?: boolean
+  },
+) {
+  return reqJson<TestRunDetail>(`/api/projects/${encodeURIComponent(projectId)}/test-runs`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export function fetchProjectTestRunDetailApi(projectId: string, runId: string) {
+  return reqJson<TestRunDetail>(
+    `/api/projects/${encodeURIComponent(projectId)}/test-runs/${encodeURIComponent(runId)}`,
+  )
+}
+
+export function updateProjectTestRunApi(
+  projectId: string,
+  runId: string,
+  payload: Partial<{
+    name: string
+    description: string
+    environment: string
+    status: 'open' | 'completed' | 'archived'
+  }>,
+) {
+  return reqJson<TestRunSummary>(
+    `/api/projects/${encodeURIComponent(projectId)}/test-runs/${encodeURIComponent(runId)}`,
+    {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    },
+  )
+}
+
+export function deleteProjectTestRunApi(projectId: string, runId: string) {
+  return reqJson<{ ok: boolean }>(
+    `/api/projects/${encodeURIComponent(projectId)}/test-runs/${encodeURIComponent(runId)}`,
+    { method: 'DELETE' },
+  )
+}
+
+export function recordProjectTestRunItemApi(
+  projectId: string,
+  runId: string,
+  caseId: string,
+  payload: {
+    result: 'pending' | 'passed' | 'failed' | 'blocked' | 'skipped'
+    actual_result?: string
+    evidence?: string
+  },
+) {
+  return reqJson<TestRunItemView>(
+    `/api/projects/${encodeURIComponent(projectId)}/test-runs/${encodeURIComponent(runId)}/items/${encodeURIComponent(caseId)}`,
+    {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    },
+  )
+}
+
+export function createBugFromTestCaseApi(
+  projectId: string,
+  caseId: string,
+  payload: { run_id?: string; actual_result?: string; evidence?: string },
+) {
+  const path = payload.run_id
+    ? `/api/projects/${encodeURIComponent(projectId)}/test-runs/${encodeURIComponent(payload.run_id)}/items/${encodeURIComponent(caseId)}/bug`
+    : `/api/projects/${encodeURIComponent(projectId)}/test-cases/${encodeURIComponent(caseId)}/bug`
+  return reqJson<{ ok: boolean; task: ProjectTaskRecord }>(path, {
+    method: 'POST',
+    body: JSON.stringify({
+      actual_result: payload.actual_result,
+      evidence: payload.evidence,
+    }),
+  })
+}
+
+export function dispatchProjectTestRunApi(
+  projectId: string,
+  runId: string,
+  payload: { agent_id?: string; extra_instructions?: string },
+) {
+  return reqJson<{
+    ok: boolean
+    agent_id: string
+    agent_name: string
+    session_id: string
+    reused_session: boolean
+  }>(
+    `/api/projects/${encodeURIComponent(projectId)}/test-runs/${encodeURIComponent(runId)}/dispatch`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+  )
 }

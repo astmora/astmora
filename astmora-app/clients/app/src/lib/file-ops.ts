@@ -396,7 +396,7 @@ export type FileMetaDetails = {
   version_count: number
   active_share_count: number
   relations: {
-    issues: Array<{ id: number; title: string; status: string; kind: string }>
+    issues: Array<{ id: number; task_id?: string; seq?: number; title: string; status: string; kind: string }>
     kb_docs: Array<{ id: string; title: string; collection_id: string; source_path: string }>
   }
 }

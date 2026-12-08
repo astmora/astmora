@@ -4,6 +4,7 @@ import { test } from 'node:test'
 import {
   foldLiveAnswer,
   foldResumed,
+  foldResumedBatch,
   isResumedAnswerLanded,
   runFromFrames,
   turnSessionKey,
@@ -162,4 +163,67 @@ test('the final answer stays until the journal carries the named closing entry',
   assert.equal(isResumedAnswerLanded({ done: true, assistantEntryId: '' }, lines, false, 0), true)
   assert.equal(isResumedAnswerLanded({ done: true, assistantEntryId: '' }, lines, true, 0), false)
   assert.equal(isResumedAnswerLanded(null, lines, false, 0), false)
+})
+
+test('foldResumedBatch folds a 4000-frame replay burst cleanly in one pass', () => {
+  const burst = [frame(1, { event: 'started', user_entry_id: 'u-burst' })]
+  for (let seq = 2; seq <= 3999; seq += 1) {
+    burst.push(frame(seq, { event: 'answer_delta', text: 'x' }, { replay: true }))
+  }
+  burst.push(
+    frame(4000, { event: 'finished', assistant_entry_id: 'a-burst', content: '' }, { replay: true }),
+  )
+
+  const t0 = Date.now()
+  const next = foldResumedBatch({}, burst)
+  const elapsedMs = Date.now() - t0
+
+  const run = next[KEY]
+  assert.ok(run)
+  assert.equal(run.frames.length, 4000)
+  assert.equal(run.done, true)
+  assert.equal(run.userEntryId, 'u-burst')
+  assert.equal(run.assistantEntryId, 'a-burst')
+  assert.equal(run.liveAnswer.length, 3998)
+  assert.ok(elapsedMs < 1000, `expected <1000ms for 4000-frame batch, got ${elapsedMs}ms`)
+})
+
+test('foldResumedBatch returns the exact same reference for duplicate replay frames', () => {
+  const initial = foldResumedBatch({}, replayFrames())
+  const duplicate = foldResumedBatch(
+    initial,
+    replayFrames().map((row) => ({ ...row, replay: true })),
+  )
+  assert.equal(duplicate, initial)
+})
+
+test('foldResumedBatch handles out-of-order frames, started turn reset, and multi-session keys', () => {
+  const mixed = [
+    frame(1, { event: 'started', user_entry_id: 'u-1' }),
+    frame(3, { event: 'answer_delta', text: '世界' }),
+    frame(2, { event: 'answer_delta', text: '你好' }),
+    {
+      ...frame(1, { event: 'started', user_entry_id: 'u-other' }),
+      agentId: 'agent-2',
+      session: 'win-2',
+    },
+    {
+      ...frame(2, { event: 'answer_delta', text: '另一会话' }),
+      agentId: 'agent-2',
+      session: 'win-2',
+    },
+  ]
+
+  const first = foldResumedBatch({}, mixed)
+  assert.equal(first[KEY].liveAnswer, '你好世界')
+  const otherKey = turnSessionKey('agent-2', 'win-2')
+  assert.equal(first[otherKey].liveAnswer, '另一会话')
+
+  const reset = foldResumedBatch(first, [
+    frame(4, { event: 'started', user_entry_id: 'u-2' }),
+    frame(5, { event: 'answer_delta', text: '新回合' }),
+  ])
+  assert.equal(reset[KEY].userEntryId, 'u-2')
+  assert.equal(reset[KEY].liveAnswer, '新回合')
+  assert.equal(reset[otherKey], first[otherKey])
 })

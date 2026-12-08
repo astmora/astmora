@@ -42,7 +42,7 @@ export function categoryMeta(raw: string | undefined | null): DomainCategoryMeta
     CATEGORY_MAP.get(slug) ?? {
       slug: 'engineering',
       label: raw?.trim() || '其他领域',
-      subtitle: '领域能力包与专职专家',
+      subtitle: '领域插件与专职专家',
     }
   )
 }

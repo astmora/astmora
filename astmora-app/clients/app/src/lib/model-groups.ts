@@ -80,7 +80,7 @@ export function extractModelPrefix(id: string, displayLabel?: string): ModelPref
     }
   }
 
-  const target = id.trim() || full
+  const target = displayLabel?.trim() || id.trim() || full
   const sepMatch = target.match(/^([^-\s_:./]+)[-_:.\s]/u)
   const rawToken = (sepMatch ? sepMatch[1] : target).trim()
   if (!rawToken) {

@@ -16,6 +16,8 @@ const notifiedKeys = new Set<string>()
 let baseDocumentTitle: string | null = null
 
 export function focusDesktopWindow() {
+  // 受限上下文没有窗口控制授权，直接短路。
+  if (!isTauriDesktop()) return
   const invoke = getTauriInvoke()
   if (invoke) {
     void invoke('desktop_focus_main_window').catch(() => {})

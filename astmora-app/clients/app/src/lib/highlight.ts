@@ -300,7 +300,15 @@ function splitTokens(tokens: HighlightToken[], lineCount: number): HighlightToke
 
 type Scan = { tokens: HighlightToken[]; end: number }
 
-function scan(code: string, family: Family, stopAtBrace: boolean, language = ''): Scan {
+const MAX_TEMPLATE_DEPTH = 16
+
+function scan(
+  code: string,
+  family: Family,
+  stopAtBrace: boolean,
+  language = '',
+  templateDepth = 0,
+): Scan {
   const tokens: HighlightToken[] = []
   const keywords = keywordsOf(family, language)
   const slashComment = family !== 'sh' && family !== 'py' && family !== 'rb' && family !== 'lua'
@@ -326,208 +334,220 @@ function scan(code: string, family: Family, stopAtBrace: boolean, language = '')
   }
 
   while (i < n) {
+    const before = i
     const c = code[i]
     if (stopAtBrace && c === '}' && depth === 0) return { tokens, end: i }
 
-    if (c === ' ' || c === '\t' || c === '\n' || c === '\r') {
-      let j = i + 1
-      while (j < n && (code[j] === ' ' || code[j] === '\t' || code[j] === '\n' || code[j] === '\r')) j += 1
-      push(code.slice(i, j), null)
-      i = j
-      continue
-    }
+    do {
+      if (c === ' ' || c === '\t' || c === '\n' || c === '\r') {
+        let j = i + 1
+        while (j < n && (code[j] === ' ' || code[j] === '\t' || code[j] === '\n' || code[j] === '\r')) j += 1
+        push(code.slice(i, j), null)
+        i = j
+        continue
+      }
 
-    if (slashComment && c === '/' && code[i + 1] === '/') {
-      const start = i
-      i += 2
-      while (i < n && code[i] !== '\n') i += 1
-      push(code.slice(start, i), 'comment')
-      expectRegex = false
-      continue
-    }
-    if (family === 'sql' && c === '-' && code[i + 1] === '-') {
-      const start = i
-      i += 2
-      while (i < n && code[i] !== '\n') i += 1
-      push(code.slice(start, i), 'comment')
-      expectRegex = false
-      continue
-    }
-    if (family === 'lua' && c === '-' && code[i + 1] === '-') {
-      const start = i
-      if (code.startsWith('--[[', i)) {
-        const end = code.indexOf(']]', i + 4)
-        i = end < 0 ? n : end + 2
-      } else {
+      if (slashComment && c === '/' && code[i + 1] === '/') {
+        const start = i
         i += 2
         while (i < n && code[i] !== '\n') i += 1
+        push(code.slice(start, i), 'comment')
+        expectRegex = false
+        continue
       }
-      push(code.slice(start, i), 'comment')
-      expectRegex = false
-      continue
-    }
-    if (hashComment && c === '#') {
-      const start = i
-      i += 1
-      while (i < n && code[i] !== '\n') i += 1
-      push(code.slice(start, i), 'comment')
-      expectRegex = false
-      continue
-    }
-    if ((language === 'c' || language === 'cpp') && c === '#' && onlySpaceBefore(code, i)) {
-      const end = readIdent(code, i + 1)
-      push(code.slice(i, end), 'keyword')
-      i = end
-      expectRegex = false
-      continue
-    }
-
-    if (slashComment && c === '/' && code[i + 1] === '*') {
-      const start = i
-      i += 2
-      while (i < n && !(code[i] === '*' && code[i + 1] === '/')) i += 1
-      i = Math.min(n, i + 2)
-      push(code.slice(start, i), 'comment')
-      expectRegex = false
-      continue
-    }
-
-    if (family === 'js' && c === '/' && expectRegex) {
-      const end = scanRegex(code, i)
-      if (end > i) {
-        push(code.slice(i, end), 'regexp')
+      if (family === 'sql' && c === '-' && code[i + 1] === '-') {
+        const start = i
+        i += 2
+        while (i < n && code[i] !== '\n') i += 1
+        push(code.slice(start, i), 'comment')
+        expectRegex = false
+        continue
+      }
+      if (family === 'lua' && c === '-' && code[i + 1] === '-') {
+        const start = i
+        if (code.startsWith('--[[', i)) {
+          const end = code.indexOf(']]', i + 4)
+          i = end < 0 ? n : end + 2
+        } else {
+          i += 2
+          while (i < n && code[i] !== '\n') i += 1
+        }
+        push(code.slice(start, i), 'comment')
+        expectRegex = false
+        continue
+      }
+      if (hashComment && c === '#') {
+        const start = i
+        i += 1
+        while (i < n && code[i] !== '\n') i += 1
+        push(code.slice(start, i), 'comment')
+        expectRegex = false
+        continue
+      }
+      if ((language === 'c' || language === 'cpp') && c === '#' && onlySpaceBefore(code, i)) {
+        const end = readIdent(code, i + 1)
+        push(code.slice(i, end), 'keyword')
         i = end
         expectRegex = false
         continue
       }
-    }
 
-    if (family === 'go' && c === '`') {
-      const end = code.indexOf('`', i + 1)
-      const stop = end < 0 ? n : end + 1
-      push(code.slice(i, stop), 'string')
-      i = stop
-      expectRegex = false
-      continue
-    }
+      if (slashComment && c === '/' && code[i + 1] === '*') {
+        const start = i
+        i += 2
+        while (i < n && !(code[i] === '*' && code[i + 1] === '/')) i += 1
+        i = Math.min(n, i + 2)
+        push(code.slice(start, i), 'comment')
+        expectRegex = false
+        continue
+      }
 
-    if (family === 'rs' && c === 'r' && (code[i + 1] === '#' || code[i + 1] === '"')) {
-      const end = scanRustRaw(code, i)
-      if (end > i) {
+      if (family === 'js' && c === '/' && expectRegex) {
+        const end = scanRegex(code, i)
+        if (end > i) {
+          push(code.slice(i, end), 'regexp')
+          i = end
+          expectRegex = false
+          continue
+        }
+      }
+
+      if (family === 'go' && c === '`') {
+        const end = code.indexOf('`', i + 1)
+        const stop = end < 0 ? n : end + 1
+        push(code.slice(i, stop), 'string')
+        i = stop
+        expectRegex = false
+        continue
+      }
+
+      if (family === 'rs' && c === 'r' && (code[i + 1] === '#' || code[i + 1] === '"')) {
+        const end = scanRustRaw(code, i)
+        if (end > i) {
+          push(code.slice(i, end), 'string')
+          i = end
+          expectRegex = false
+          continue
+        }
+      }
+
+      if (family === 'py' && isIdentStart(c)) {
+        const end = readIdent(code, i)
+        const word = code.slice(i, end)
+        if (isPyPrefix(word) && (code[end] === '"' || code[end] === "'")) {
+          i = scanQuoted(code, end, tokens, word, templateDepth)
+          expectRegex = false
+          markSignificant(word)
+          continue
+        }
+      }
+
+      if (c === '"' || c === "'" || (family === 'js' && c === '`')) {
+        if (family === 'rs' && c === "'" && !isRustChar(code, i)) {
+          const end = readIdent(code, i + 1)
+          push(code.slice(i, end), 'type')
+          i = end
+          expectRegex = false
+          continue
+        }
+        i = scanQuoted(code, i, tokens, '', templateDepth)
+        expectRegex = false
+        continue
+      }
+
+      if (isDigit(c) || (c === '.' && isDigit(code[i + 1] ?? ''))) {
+        const end = scanNumber(code, i)
+        if (end > i) {
+          push(code.slice(i, end), 'number')
+          i = end
+          expectRegex = false
+          continue
+        }
+      }
+
+      if (family === 'sh' && c === '$') {
+        const end = scanShellDollar(code, i)
+        push(code.slice(i, end), 'variable')
+        i = end
+        expectRegex = false
+        continue
+      }
+
+      if (language === 'php' && c === '$') {
+        const end = isIdentStart(code[i + 1] ?? '') ? readIdent(code, i + 1) : i + 1
+        push(code.slice(i, end), 'variable')
+        i = end
+        expectRegex = false
+        continue
+      }
+
+      if (
+        (language === 'java' || language === 'kt' || language === 'scala' || language === 'cs') &&
+        c === '@' &&
+        isIdentStart(code[i + 1] ?? '')
+      ) {
+        const end = readIdent(code, i + 1)
+        push(code.slice(i, end), 'function')
+        i = end
+        expectRegex = false
+        continue
+      }
+
+      if (family === 'rb' && c === '@') {
+        let j = i + 1
+        if (code[j] === '@') j += 1
+        const end = isIdentStart(code[j] ?? '') ? readIdent(code, j) : j
+        push(code.slice(i, end), 'variable')
+        i = end
+        expectRegex = false
+        continue
+      }
+
+      if (family === 'rb' && c === ':' && code[i + 1] !== ':' && isIdentStart(code[i + 1] ?? '')) {
+        const end = readIdent(code, i + 1)
         push(code.slice(i, end), 'string')
         i = end
         expectRegex = false
         continue
       }
-    }
 
-    if (family === 'py' && isIdentStart(c)) {
-      const end = readIdent(code, i)
-      const word = code.slice(i, end)
-      if (isPyPrefix(word) && (code[end] === '"' || code[end] === "'")) {
-        i = scanQuoted(code, end, tokens, word)
-        expectRegex = false
-        markSignificant(word)
-        continue
+      if (isIdentStart(c)) {
+        const end = readIdent(code, i)
+        if (end > i) {
+          const word = code.slice(i, end)
+          let style: HighlightStyle = 'variable'
+          const nextCall = nextNonSpace(code, end) === '('
+          if (LITERALS.has(word) || (family === 'go' && (word === 'nil' || word === 'iota')) || ((family === 'c' || family === 'rb' || family === 'lua') && (word === 'nil' || word === 'nullptr'))) style = 'literal'
+          else if (keywords.has(word)) style = 'keyword'
+          else if (CLASS_KEYWORDS.has(prevText)) style = 'class'
+          else if (DEF_KEYWORDS.has(prevText)) style = 'definition'
+          else if (nextCall) style = 'function'
+          else if (prevText === '.' || prevText === '?.') style = 'property'
+          else if ((family === 'js' || family === 'rs' || family === 'c') && /[A-Z]/.test(word[0] ?? '')) style = 'type'
+          push(word, style)
+          i = end
+          expectRegex = style === 'keyword'
+          markSignificant(word)
+          continue
+        }
       }
+
+      if (c === '{') depth += 1
+      if (c === '}' && depth > 0) depth -= 1
+
+      const opEnd = scanOperator(code, i)
+      const text = code.slice(i, opEnd)
+      const punct = '()[]{},.;:'.includes(text)
+      push(text, punct ? 'punctuation' : 'operator')
+      i = opEnd
+      expectRegex = !(')]}'.includes(text))
+      markSignificant(text)
+    } while (false)
+
+    if (i <= before) {
+      push(code[before] ?? '', null)
+      i = before + 1
     }
-
-    if (c === '"' || c === "'" || (family === 'js' && c === '`')) {
-      if (family === 'rs' && c === "'" && !isRustChar(code, i)) {
-        const end = readIdent(code, i + 1)
-        push(code.slice(i, end), 'type')
-        i = end
-        expectRegex = false
-        continue
-      }
-      i = scanQuoted(code, i, tokens, '')
-      expectRegex = false
-      continue
-    }
-
-    if (isDigit(c) || (c === '.' && isDigit(code[i + 1] ?? ''))) {
-      const end = scanNumber(code, i)
-      push(code.slice(i, end), 'number')
-      i = end
-      expectRegex = false
-      continue
-    }
-
-    if (family === 'sh' && c === '$') {
-      const end = scanShellDollar(code, i)
-      push(code.slice(i, end), 'variable')
-      i = end
-      expectRegex = false
-      continue
-    }
-
-    if (language === 'php' && c === '$') {
-      const end = isIdentStart(code[i + 1] ?? '') ? readIdent(code, i + 1) : i + 1
-      push(code.slice(i, end), 'variable')
-      i = end
-      expectRegex = false
-      continue
-    }
-
-    if (
-      (language === 'java' || language === 'kt' || language === 'scala' || language === 'cs') &&
-      c === '@' &&
-      isIdentStart(code[i + 1] ?? '')
-    ) {
-      const end = readIdent(code, i + 1)
-      push(code.slice(i, end), 'function')
-      i = end
-      expectRegex = false
-      continue
-    }
-
-    if (family === 'rb' && c === '@') {
-      let j = i + 1
-      if (code[j] === '@') j += 1
-      const end = isIdentStart(code[j] ?? '') ? readIdent(code, j) : j
-      push(code.slice(i, end), 'variable')
-      i = end
-      expectRegex = false
-      continue
-    }
-
-    if (family === 'rb' && c === ':' && code[i + 1] !== ':' && isIdentStart(code[i + 1] ?? '')) {
-      const end = readIdent(code, i + 1)
-      push(code.slice(i, end), 'string')
-      i = end
-      expectRegex = false
-      continue
-    }
-
-    if (isIdentStart(c)) {
-      const end = readIdent(code, i)
-      const word = code.slice(i, end)
-      let style: HighlightStyle = 'variable'
-      const nextCall = nextNonSpace(code, end) === '('
-      if (LITERALS.has(word) || (family === 'go' && (word === 'nil' || word === 'iota')) || ((family === 'c' || family === 'rb' || family === 'lua') && (word === 'nil' || word === 'nullptr'))) style = 'literal'
-      else if (keywords.has(word)) style = 'keyword'
-      else if (CLASS_KEYWORDS.has(prevText)) style = 'class'
-      else if (DEF_KEYWORDS.has(prevText)) style = 'definition'
-      else if (nextCall) style = 'function'
-      else if (prevText === '.' || prevText === '?.') style = 'property'
-      else if ((family === 'js' || family === 'rs' || family === 'c') && /[A-Z]/.test(word[0] ?? '')) style = 'type'
-      push(word, style)
-      i = end
-      expectRegex = style === 'keyword'
-      markSignificant(word)
-      continue
-    }
-
-    if (c === '{' ) depth += 1
-    if (c === '}' && depth > 0) depth -= 1
-
-    const opEnd = scanOperator(code, i)
-    const text = code.slice(i, opEnd)
-    const punct = '()[]{},.;:'.includes(text)
-    push(text, punct ? 'punctuation' : 'operator')
-    i = opEnd
-    expectRegex = !(')]}'.includes(text))
-    markSignificant(text)
   }
 
   return { tokens, end: n }
@@ -547,92 +567,100 @@ function scanMarkdown(code: string): HighlightToken[] {
   let i = 0
   let fence = ''
   while (i < n) {
-    const lineStart = i === 0 || code[i - 1] === '\n'
-    if (fence) {
+    const before = i
+    do {
+      const lineStart = i === 0 || code[i - 1] === '\n'
+      if (fence) {
+        if (code[i] === '\n') {
+          pushToken(tokens, '\n', null)
+          i += 1
+          continue
+        }
+        if (lineStart && code.startsWith(fence, i)) {
+          let j = i + fence.length
+          while (j < n && code[j] !== '\n') j += 1
+          pushToken(tokens, code.slice(i, j), 'keyword')
+          fence = ''
+          i = j
+          continue
+        }
+        let j = i
+        while (j < n && code[j] !== '\n') j += 1
+        pushToken(tokens, code.slice(i, j), 'string')
+        i = j
+        continue
+      }
+      if (lineStart && (code.startsWith('```', i) || code.startsWith('~~~', i))) {
+        const mark = code[i]
+        let j = i
+        while (j < n && code[j] === mark) j += 1
+        fence = code.slice(i, j)
+        while (j < n && code[j] !== '\n') j += 1
+        pushToken(tokens, code.slice(i, j), 'keyword')
+        i = j
+        continue
+      }
+      if (lineStart) {
+        let j = i
+        let spaces = 0
+        while (code[j] === ' ' && spaces < 3) {
+          j += 1
+          spaces += 1
+        }
+        if (code[j] === '#') {
+          while (j < n && code[j] !== '\n') j += 1
+          pushToken(tokens, code.slice(i, j), 'keyword')
+          i = j
+          continue
+        }
+        if (code[j] === '>') {
+          while (j < n && code[j] !== '\n') j += 1
+          pushToken(tokens, code.slice(i, j), 'comment')
+          i = j
+          continue
+        }
+      }
+      if (code[i] === '`') {
+        const end = code.indexOf('`', i + 1)
+        const nl = code.indexOf('\n', i + 1)
+        if (end > i && (nl < 0 || end < nl)) {
+          pushToken(tokens, code.slice(i, end + 1), 'string')
+          i = end + 1
+          continue
+        }
+      }
+      if (code[i] === '[') {
+        const close = code.indexOf(']', i + 1)
+        const nl = code.indexOf('\n', i + 1)
+        if (close > i && (nl < 0 || close < nl) && code[close + 1] === '(') {
+          const urlEnd = code.indexOf(')', close + 2)
+          const nl2 = code.indexOf('\n', close + 2)
+          if (urlEnd > close && (nl2 < 0 || urlEnd < nl2)) {
+            pushToken(tokens, '[', 'punctuation')
+            pushToken(tokens, code.slice(i + 1, close), 'property')
+            pushToken(tokens, '](', 'punctuation')
+            pushToken(tokens, code.slice(close + 2, urlEnd), 'string')
+            pushToken(tokens, ')', 'punctuation')
+            i = urlEnd + 1
+            continue
+          }
+        }
+      }
       if (code[i] === '\n') {
         pushToken(tokens, '\n', null)
         i += 1
         continue
       }
-      if (lineStart && code.startsWith(fence, i)) {
-        let j = i + fence.length
-        while (j < n && code[j] !== '\n') j += 1
-        pushToken(tokens, code.slice(i, j), 'keyword')
-        fence = ''
-        i = j
-        continue
-      }
-      let j = i
-      while (j < n && code[j] !== '\n') j += 1
-      pushToken(tokens, code.slice(i, j), 'string')
+      let j = i + 1
+      while (j < n && code[j] !== '\n' && code[j] !== '`' && code[j] !== '[') j += 1
+      pushToken(tokens, code.slice(i, j), null)
       i = j
-      continue
+    } while (false)
+
+    if (i <= before) {
+      pushToken(tokens, code[before] ?? '', null)
+      i = before + 1
     }
-    if (lineStart && (code.startsWith('```', i) || code.startsWith('~~~', i))) {
-      const mark = code[i]
-      let j = i
-      while (j < n && code[j] === mark) j += 1
-      fence = code.slice(i, j)
-      while (j < n && code[j] !== '\n') j += 1
-      pushToken(tokens, code.slice(i, j), 'keyword')
-      i = j
-      continue
-    }
-    if (lineStart) {
-      let j = i
-      let spaces = 0
-      while (code[j] === ' ' && spaces < 3) {
-        j += 1
-        spaces += 1
-      }
-      if (code[j] === '#') {
-        while (j < n && code[j] !== '\n') j += 1
-        pushToken(tokens, code.slice(i, j), 'keyword')
-        i = j
-        continue
-      }
-      if (code[j] === '>') {
-        while (j < n && code[j] !== '\n') j += 1
-        pushToken(tokens, code.slice(i, j), 'comment')
-        i = j
-        continue
-      }
-    }
-    if (code[i] === '`') {
-      const end = code.indexOf('`', i + 1)
-      const nl = code.indexOf('\n', i + 1)
-      if (end > i && (nl < 0 || end < nl)) {
-        pushToken(tokens, code.slice(i, end + 1), 'string')
-        i = end + 1
-        continue
-      }
-    }
-    if (code[i] === '[') {
-      const close = code.indexOf(']', i + 1)
-      const nl = code.indexOf('\n', i + 1)
-      if (close > i && (nl < 0 || close < nl) && code[close + 1] === '(') {
-        const urlEnd = code.indexOf(')', close + 2)
-        const nl2 = code.indexOf('\n', close + 2)
-        if (urlEnd > close && (nl2 < 0 || urlEnd < nl2)) {
-          pushToken(tokens, '[', 'punctuation')
-          pushToken(tokens, code.slice(i + 1, close), 'property')
-          pushToken(tokens, '](', 'punctuation')
-          pushToken(tokens, code.slice(close + 2, urlEnd), 'string')
-          pushToken(tokens, ')', 'punctuation')
-          i = urlEnd + 1
-          continue
-        }
-      }
-    }
-    if (code[i] === '\n') {
-      pushToken(tokens, '\n', null)
-      i += 1
-      continue
-    }
-    let j = i + 1
-    while (j < n && code[j] !== '\n' && code[j] !== '`' && code[j] !== '[') j += 1
-    pushToken(tokens, code.slice(i, j), null)
-    i = j
   }
   return tokens
 }
@@ -643,81 +671,93 @@ function scanCss(code: string): HighlightToken[] {
   let i = 0
   let depth = 0
   while (i < n) {
+    const before = i
     const c = code[i]
-    if (c === ' ' || c === '\t' || c === '\n' || c === '\r') {
-      let j = i + 1
-      while (j < n && /\s/.test(code[j])) j += 1
-      pushToken(tokens, code.slice(i, j), null)
-      i = j
-      continue
-    }
-    if (c === '/' && code[i + 1] === '*') {
-      const start = i
-      i += 2
-      while (i < n && !(code[i] === '*' && code[i + 1] === '/')) i += 1
-      i = Math.min(n, i + 2)
-      pushToken(tokens, code.slice(start, i), 'comment')
-      continue
-    }
-    if (c === '"' || c === "'") {
-      i = scanQuoted(code, i, tokens, '')
-      continue
-    }
-    if (c === '@') {
-      const end = readIdent(code, i + 1)
-      pushToken(tokens, code.slice(i, end), 'keyword')
-      i = end
-      continue
-    }
-    if (c === '#') {
-      let j = i + 1
-      while (j < n && /[0-9a-f]/i.test(code[j])) j += 1
-      const len = j - (i + 1)
-      const color = depth > 0 && [3, 4, 6, 8].includes(len) && !/[A-Za-z0-9_-]/.test(code[j] ?? '')
-      if (color) {
-        pushToken(tokens, code.slice(i, j), 'number')
+    do {
+      if (c === ' ' || c === '\t' || c === '\n' || c === '\r') {
+        let j = i + 1
+        while (j < n && /\s/.test(code[j])) j += 1
+        pushToken(tokens, code.slice(i, j), null)
         i = j
         continue
       }
-      if (depth === 0) {
-        while (j < n && /[A-Za-z0-9_-]/.test(code[j])) j += 1
-        if (j > i + 1) {
-          pushToken(tokens, code.slice(i, j), 'type')
+      if (c === '/' && code[i + 1] === '*') {
+        const start = i
+        i += 2
+        while (i < n && !(code[i] === '*' && code[i + 1] === '/')) i += 1
+        i = Math.min(n, i + 2)
+        pushToken(tokens, code.slice(start, i), 'comment')
+        continue
+      }
+      if (c === '"' || c === "'") {
+        i = scanQuoted(code, i, tokens, '')
+        continue
+      }
+      if (c === '@') {
+        const end = readIdent(code, i + 1)
+        pushToken(tokens, code.slice(i, end), 'keyword')
+        i = end
+        continue
+      }
+      if (c === '#') {
+        let j = i + 1
+        while (j < n && /[0-9a-f]/i.test(code[j])) j += 1
+        const len = j - (i + 1)
+        const color = depth > 0 && [3, 4, 6, 8].includes(len) && !/[A-Za-z0-9_-]/.test(code[j] ?? '')
+        if (color) {
+          pushToken(tokens, code.slice(i, j), 'number')
           i = j
           continue
         }
+        if (depth === 0) {
+          while (j < n && /[A-Za-z0-9_-]/.test(code[j])) j += 1
+          if (j > i + 1) {
+            pushToken(tokens, code.slice(i, j), 'type')
+            i = j
+            continue
+          }
+        }
       }
+      if (c === '!' && /^\s*important/.test(code.slice(i + 1))) {
+        const rest = /^!\s*important/.exec(code.slice(i))
+        const end = i + (rest ? rest[0].length : 1)
+        pushToken(tokens, code.slice(i, end), 'keyword')
+        i = end
+        continue
+      }
+      if (isDigit(c) || (c === '.' && isDigit(code[i + 1] ?? ''))) {
+        let end = scanNumber(code, i)
+        while (end < n && /[a-z%]/i.test(code[end])) end += 1
+        if (end > i) {
+          pushToken(tokens, code.slice(i, end), 'number')
+          i = end
+          continue
+        }
+      }
+      if (isIdentStart(c)) {
+        const end = readIdent(code, i)
+        if (end > i) {
+          const word = code.slice(i, end)
+          const next = nextNonSpace(code, end)
+          let style: HighlightStyle | null = depth === 0 ? 'type' : null
+          if (next === '(') style = 'function'
+          else if (depth > 0 && next === ':') style = 'property'
+          else if (word === 'from' || word === 'to') style = 'keyword'
+          pushToken(tokens, word, style)
+          i = end
+          continue
+        }
+      }
+      if (c === '{') depth += 1
+      if (c === '}' && depth > 0) depth -= 1
+      pushToken(tokens, c, '()[]{},.;:'.includes(c) ? 'punctuation' : 'operator')
+      i += 1
+    } while (false)
+
+    if (i <= before) {
+      pushToken(tokens, code[before] ?? '', null)
+      i = before + 1
     }
-    if (c === '!' && /^\s*important/.test(code.slice(i + 1))) {
-      const rest = /^!\s*important/.exec(code.slice(i))
-      const end = i + (rest ? rest[0].length : 1)
-      pushToken(tokens, code.slice(i, end), 'keyword')
-      i = end
-      continue
-    }
-    if (isDigit(c) || (c === '.' && isDigit(code[i + 1] ?? ''))) {
-      let end = scanNumber(code, i)
-      while (end < n && /[a-z%]/i.test(code[end])) end += 1
-      pushToken(tokens, code.slice(i, end), 'number')
-      i = end
-      continue
-    }
-    if (isIdentStart(c)) {
-      const end = readIdent(code, i)
-      const word = code.slice(i, end)
-      const next = nextNonSpace(code, end)
-      let style: HighlightStyle | null = depth === 0 ? 'type' : null
-      if (next === '(') style = 'function'
-      else if (depth > 0 && next === ':') style = 'property'
-      else if (word === 'from' || word === 'to') style = 'keyword'
-      pushToken(tokens, word, style)
-      i = end
-      continue
-    }
-    if (c === '{') depth += 1
-    if (c === '}' && depth > 0) depth -= 1
-    pushToken(tokens, c, '()[]{},.;:'.includes(c) ? 'punctuation' : 'operator')
-    i += 1
   }
   return tokens
 }
@@ -727,66 +767,84 @@ function scanHtml(code: string): HighlightToken[] {
   const n = code.length
   let i = 0
   while (i < n) {
-    if (code.startsWith('<!--', i)) {
-      const end = code.indexOf('-->', i + 4)
-      const stop = end < 0 ? n : end + 3
-      pushToken(tokens, code.slice(i, stop), 'comment')
-      i = stop
-      continue
-    }
-    if (code[i] !== '<') {
-      let j = i + 1
-      while (j < n && code[j] !== '<') j += 1
-      pushToken(tokens, code.slice(i, j), null)
-      i = j
-      continue
-    }
-    pushToken(tokens, '<', 'punctuation')
-    i += 1
-    if (code[i] === '/') {
-      pushToken(tokens, '/', 'punctuation')
-      i += 1
-    } else if (code[i] === '!') {
-      const end = readIdent(code, i + 1)
-      pushToken(tokens, code.slice(i, end), 'keyword')
-      i = end
-    }
-    if (isIdentStart(code[i] ?? '')) {
-      const end = readIdent(code, i)
-      pushToken(tokens, code.slice(i, end), 'keyword')
-      i = end
-    }
-    while (i < n && code[i] !== '>') {
-      const c = code[i]
-      if (c === '"' || c === "'") {
-        i = scanQuoted(code, i, tokens, '')
+    const before = i
+    do {
+      if (code.startsWith('<!--', i)) {
+        const end = code.indexOf('-->', i + 4)
+        const stop = end < 0 ? n : end + 3
+        pushToken(tokens, code.slice(i, stop), 'comment')
+        i = stop
         continue
       }
-      if (c === ' ' || c === '\t' || c === '\n' || c === '\r') {
+      if (code[i] !== '<') {
         let j = i + 1
-        while (j < n && /\s/.test(code[j]) && code[j] !== '>') j += 1
+        while (j < n && code[j] !== '<') j += 1
         pushToken(tokens, code.slice(i, j), null)
         i = j
         continue
       }
-      if (c === '=') {
-        pushToken(tokens, '=', 'operator')
+      pushToken(tokens, '<', 'punctuation')
+      i += 1
+      if (code[i] === '/') {
+        pushToken(tokens, '/', 'punctuation')
         i += 1
-        continue
-      }
-      if (isIdentStart(c)) {
-        const end = readIdent(code, i)
-        const next = nextNonSpace(code, end)
-        pushToken(tokens, code.slice(i, end), next === '=' ? 'property' : 'variable')
+      } else if (code[i] === '!') {
+        const end = readIdent(code, i + 1)
+        pushToken(tokens, code.slice(i, end), 'keyword')
         i = end
-        continue
       }
-      pushToken(tokens, c, 'punctuation')
-      i += 1
-    }
-    if (code[i] === '>') {
-      pushToken(tokens, '>', 'punctuation')
-      i += 1
+      if (isIdentStart(code[i] ?? '')) {
+        const end = readIdent(code, i)
+        pushToken(tokens, code.slice(i, end), 'keyword')
+        i = end
+      }
+      while (i < n && code[i] !== '>') {
+        const innerBefore = i
+        const c = code[i]
+        do {
+          if (c === '"' || c === "'") {
+            i = scanQuoted(code, i, tokens, '')
+            continue
+          }
+          if (c === ' ' || c === '\t' || c === '\n' || c === '\r') {
+            let j = i + 1
+            while (j < n && /\s/.test(code[j]) && code[j] !== '>') j += 1
+            pushToken(tokens, code.slice(i, j), null)
+            i = j
+            continue
+          }
+          if (c === '=') {
+            pushToken(tokens, '=', 'operator')
+            i += 1
+            continue
+          }
+          if (isIdentStart(c)) {
+            const end = readIdent(code, i)
+            if (end > i) {
+              const next = nextNonSpace(code, end)
+              pushToken(tokens, code.slice(i, end), next === '=' ? 'property' : 'variable')
+              i = end
+              continue
+            }
+          }
+          pushToken(tokens, c, 'punctuation')
+          i += 1
+        } while (false)
+
+        if (i <= innerBefore) {
+          pushToken(tokens, code[innerBefore] ?? '', null)
+          i = innerBefore + 1
+        }
+      }
+      if (code[i] === '>') {
+        pushToken(tokens, '>', 'punctuation')
+        i += 1
+      }
+    } while (false)
+
+    if (i <= before) {
+      pushToken(tokens, code[before] ?? '', null)
+      i = before + 1
     }
   }
   return tokens
@@ -797,60 +855,73 @@ function scanToml(code: string): HighlightToken[] {
   const n = code.length
   let i = 0
   while (i < n) {
+    const before = i
     const c = code[i]
     const lineStart = i === 0 || code[i - 1] === '\n'
-    if (c === ' ' || c === '\t' || c === '\n' || c === '\r') {
-      let j = i + 1
-      while (j < n && /\s/.test(code[j])) j += 1
-      pushToken(tokens, code.slice(i, j), null)
-      i = j
-      continue
-    }
-    if (c === '#' || c === ';') {
-      let j = i + 1
-      while (j < n && code[j] !== '\n') j += 1
-      pushToken(tokens, code.slice(i, j), 'comment')
-      i = j
-      continue
-    }
-    if (c === '"' || c === "'") {
-      i = scanQuoted(code, i, tokens, '')
-      continue
-    }
-    if (lineStart && c === '[') {
-      let j = i
-      while (j < n && code[j] !== '\n' && code[j] !== '#') j += 1
-      const chunk = code.slice(i, j).trim()
-      const inner = chunk.replace(/^\[+/, '').replace(/\]+$/, '')
-      if (chunk.startsWith('[') && chunk.endsWith(']') && inner && !inner.includes(',') && !/^\d/.test(inner)) {
-        pushToken(tokens, code.slice(i, j), 'keyword')
+    do {
+      if (c === ' ' || c === '\t' || c === '\n' || c === '\r') {
+        let j = i + 1
+        while (j < n && /\s/.test(code[j])) j += 1
+        pushToken(tokens, code.slice(i, j), null)
         i = j
         continue
       }
-    }
-    if (isIdentStart(c) || isDigit(c)) {
-      let j = i
-      while (j < n && /[A-Za-z0-9_-]/.test(code[j])) j += 1
-      let k = j
-      while (k < n && (code[k] === '.' || code[k] === ' ')) {
-        const next = k + 1
-        if (!/[A-Za-z0-9_-]/.test(code[next] ?? '')) break
-        k = next
-        while (k < n && /[A-Za-z0-9_-]/.test(code[k])) k += 1
+      if (c === '#' || c === ';') {
+        let j = i + 1
+        while (j < n && code[j] !== '\n') j += 1
+        pushToken(tokens, code.slice(i, j), 'comment')
+        i = j
+        continue
       }
-      const word = code.slice(i, k)
-      const bare = word.trim()
-      const next = nextNonSpace(code, k)
-      let style: HighlightStyle | null = 'variable'
-      if (next === '=') style = 'property'
-      else if (bare === 'true' || bare === 'false') style = 'literal'
-      else if (/^\d/.test(bare)) style = 'number'
-      pushToken(tokens, code.slice(i, k), style)
-      i = k
-      continue
+      if (c === '"' || c === "'") {
+        i = scanQuoted(code, i, tokens, '')
+        continue
+      }
+      if (lineStart && c === '[') {
+        let j = i
+        while (j < n && code[j] !== '\n' && code[j] !== '#') j += 1
+        const chunk = code.slice(i, j).trim()
+        const inner = chunk.replace(/^\[+/, '').replace(/\]+$/, '')
+        if (chunk.startsWith('[') && chunk.endsWith(']') && inner && !inner.includes(',') && !/^\d/.test(inner)) {
+          pushToken(tokens, code.slice(i, j), 'keyword')
+          i = j
+          continue
+        }
+      }
+      if (/[A-Za-z0-9_-]/.test(c)) {
+        let j = i
+        while (j < n && /[A-Za-z0-9_-]/.test(code[j])) j += 1
+        let k = j
+        while (k < n && (code[k] === '.' || code[k] === ' ')) {
+          const next = k + 1
+          if (!/[A-Za-z0-9_-]/.test(code[next] ?? '')) break
+          k = next
+          while (k < n && /[A-Za-z0-9_-]/.test(code[k])) k += 1
+        }
+        if (k === i) {
+          pushToken(tokens, c, 'punctuation')
+          i += 1
+          continue
+        }
+        const word = code.slice(i, k)
+        const bare = word.trim()
+        const next = nextNonSpace(code, k)
+        let style: HighlightStyle | null = 'variable'
+        if (next === '=') style = 'property'
+        else if (bare === 'true' || bare === 'false') style = 'literal'
+        else if (/^\d/.test(bare)) style = 'number'
+        pushToken(tokens, code.slice(i, k), style)
+        i = k
+        continue
+      }
+      pushToken(tokens, c, c === '=' || c === '.' ? 'operator' : 'punctuation')
+      i += 1
+    } while (false)
+
+    if (i <= before) {
+      pushToken(tokens, code[before] ?? '', null)
+      i = before + 1
     }
-    pushToken(tokens, c, c === '=' || c === '.' ? 'operator' : 'punctuation')
-    i += 1
   }
   return tokens
 }
@@ -860,59 +931,75 @@ function scanYaml(code: string): HighlightToken[] {
   const n = code.length
   let i = 0
   while (i < n) {
+    const before = i
     const c = code[i]
     const lineStart = i === 0 || code[i - 1] === '\n'
-    if (c === ' ' || c === '\t' || c === '\n' || c === '\r') {
-      let j = i + 1
-      while (j < n && (code[j] === ' ' || code[j] === '\t' || code[j] === '\n' || code[j] === '\r')) j += 1
-      pushToken(tokens, code.slice(i, j), null)
-      i = j
-      continue
-    }
-    if (c === '#') {
-      let j = i + 1
-      while (j < n && code[j] !== '\n') j += 1
-      pushToken(tokens, code.slice(i, j), 'comment')
-      i = j
-      continue
-    }
-    if (c === '"' || c === "'") {
-      i = scanQuoted(code, i, tokens, '')
-      continue
-    }
-    if (lineStart && (code.startsWith('---', i) || code.startsWith('...', i))) {
-      pushToken(tokens, code.slice(i, i + 3), 'keyword')
-      i += 3
-      continue
-    }
-    if (c === '-' && (lineStart || code[i - 1] === ' ') && (code[i + 1] === ' ' || code[i + 1] === '\n' || i + 1 === n)) {
-      pushToken(tokens, '-', 'punctuation')
-      i += 1
-      continue
-    }
-    if (isIdentStart(c) || isDigit(c)) {
-      const end = isDigit(c) ? scanNumber(code, i) : readIdent(code, i)
-      const word = code.slice(i, end)
-      let j = end
-      while (code[j] === ' ' || code[j] === '\t') j += 1
-      const literal = ['true', 'false', 'null', 'yes', 'no', 'on', 'off'].includes(word)
-      if (!isDigit(c) && code[j] === ':' && (j + 1 === n || /[\s]/.test(code[j + 1] ?? ' '))) {
-        pushToken(tokens, word, 'property')
-        if (j > end) pushToken(tokens, code.slice(end, j), null)
-        pushToken(tokens, ':', 'punctuation')
-        i = j + 1
+    do {
+      if (c === ' ' || c === '\t' || c === '\n' || c === '\r') {
+        let j = i + 1
+        while (j < n && (code[j] === ' ' || code[j] === '\t' || code[j] === '\n' || code[j] === '\r')) j += 1
+        pushToken(tokens, code.slice(i, j), null)
+        i = j
         continue
       }
-      pushToken(tokens, word, literal ? 'literal' : isDigit(c) ? 'number' : null)
-      i = end
-      continue
+      if (c === '#') {
+        let j = i + 1
+        while (j < n && code[j] !== '\n') j += 1
+        pushToken(tokens, code.slice(i, j), 'comment')
+        i = j
+        continue
+      }
+      if (c === '"' || c === "'") {
+        i = scanQuoted(code, i, tokens, '')
+        continue
+      }
+      if (lineStart && (code.startsWith('---', i) || code.startsWith('...', i))) {
+        pushToken(tokens, code.slice(i, i + 3), 'keyword')
+        i += 3
+        continue
+      }
+      if (c === '-' && (lineStart || code[i - 1] === ' ') && (code[i + 1] === ' ' || code[i + 1] === '\n' || i + 1 === n)) {
+        pushToken(tokens, '-', 'punctuation')
+        i += 1
+        continue
+      }
+      if (isIdentStart(c) || isDigit(c)) {
+        const end = isDigit(c) ? scanNumber(code, i) : readIdent(code, i)
+        if (end > i) {
+          const word = code.slice(i, end)
+          let j = end
+          while (code[j] === ' ' || code[j] === '\t') j += 1
+          const literal = ['true', 'false', 'null', 'yes', 'no', 'on', 'off'].includes(word)
+          if (!isDigit(c) && code[j] === ':' && (j + 1 === n || /[\s]/.test(code[j + 1] ?? ' '))) {
+            pushToken(tokens, word, 'property')
+            if (j > end) pushToken(tokens, code.slice(end, j), null)
+            pushToken(tokens, ':', 'punctuation')
+            i = j + 1
+            continue
+          }
+          pushToken(tokens, word, literal ? 'literal' : isDigit(c) ? 'number' : null)
+          i = end
+          continue
+        }
+      }
+      pushToken(tokens, c, c === '|' || c === '>' || c === '&' || c === '*' ? 'operator' : 'punctuation')
+      i += 1
+    } while (false)
+
+    if (i <= before) {
+      pushToken(tokens, code[before] ?? '', null)
+      i = before + 1
     }
-    pushToken(tokens, c, c === '|' || c === '>' || c === '&' || c === '*' ? 'operator' : 'punctuation')
-    i += 1
   }
   return tokens
 }
-function scanQuoted(code: string, start: number, tokens: HighlightToken[], prefix: string): number {
+function scanQuoted(
+  code: string,
+  start: number,
+  tokens: HighlightToken[],
+  prefix: string,
+  templateDepth = 0,
+): number {
   const push = (text: string, style: HighlightStyle | null) => {
     if (!text) return
     const last = tokens[tokens.length - 1]
@@ -935,11 +1022,11 @@ function scanQuoted(code: string, start: number, tokens: HighlightToken[], prefi
     plain = ''
   }
   while (i < code.length) {
-    if (quote === '`' && code.startsWith('${', i)) {
+    if (quote === '`' && templateDepth < MAX_TEMPLATE_DEPTH && code.startsWith('${', i)) {
       flush()
       push('${', 'punctuation')
       i += 2
-      const inner = scan(code.slice(i), 'js', true)
+      const inner = scan(code.slice(i), 'js', true, '', templateDepth + 1)
       for (const token of inner.tokens) push(token.text, token.style)
       i += inner.end
       if (code[i] === '}') {
@@ -1069,35 +1156,45 @@ function scanJson(code: string): HighlightToken[] {
   }
   let i = 0
   while (i < code.length) {
+    const before = i
     const c = code[i]
-    if (c === ' ' || c === '\t' || c === '\n' || c === '\r') {
-      let j = i + 1
-      while (j < code.length && /\s/.test(code[j])) j += 1
-      push(code.slice(i, j), null)
-      i = j
-      continue
+    do {
+      if (c === ' ' || c === '\t' || c === '\n' || c === '\r') {
+        let j = i + 1
+        while (j < code.length && /\s/.test(code[j])) j += 1
+        push(code.slice(i, j), null)
+        i = j
+        continue
+      }
+      if (c === '"') {
+        const end = endOfJsonString(code, i)
+        const after = nextNonSpace(code, end)
+        push(code.slice(i, end), after === ':' ? 'property' : 'string')
+        i = end
+        continue
+      }
+      if (isDigit(c) || (c === '-' && isDigit(code[i + 1] ?? ''))) {
+        const end = scanNumber(code, c === '-' ? i + 1 : i)
+        if (end > i) {
+          push(code.slice(i, end), 'number')
+          i = end
+          continue
+        }
+      }
+      if (code.startsWith('true', i) || code.startsWith('false', i) || code.startsWith('null', i)) {
+        const word = code.startsWith('true', i) ? 'true' : code.startsWith('false', i) ? 'false' : 'null'
+        push(word, 'literal')
+        i += word.length
+        continue
+      }
+      push(c, 'punctuation')
+      i += 1
+    } while (false)
+
+    if (i <= before) {
+      push(code[before] ?? '', null)
+      i = before + 1
     }
-    if (c === '"') {
-      const end = endOfJsonString(code, i)
-      const after = nextNonSpace(code, end)
-      push(code.slice(i, end), after === ':' ? 'property' : 'string')
-      i = end
-      continue
-    }
-    if (isDigit(c) || (c === '-' && isDigit(code[i + 1] ?? ''))) {
-      const end = scanNumber(code, c === '-' ? i + 1 : i)
-      push(code.slice(i, end), 'number')
-      i = end
-      continue
-    }
-    if (code.startsWith('true', i) || code.startsWith('false', i) || code.startsWith('null', i)) {
-      const word = code.startsWith('true', i) ? 'true' : code.startsWith('false', i) ? 'false' : 'null'
-      push(word, 'literal')
-      i += word.length
-      continue
-    }
-    push(c, 'punctuation')
-    i += 1
   }
   return tokens
 }

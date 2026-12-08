@@ -87,6 +87,28 @@ function extractFallbackCommandFromBody(body?: string): string {
   return ''
 }
 
+function extractThinkingPreview(body?: string): string {
+  if (!body) return ''
+  const lines = body
+    .split(/\r?\n/)
+    .map((line) =>
+      line
+        .trim()
+        .replace(/^(?:#{1,6}\s+|[-*+]\s+|>\s+|\d+\.\s+)/, '')
+        .replace(/^`+|`+$/g, '')
+        .replace(/\*\*([^*]+)\*\*/g, '$1')
+        .replace(/\*([^*]+)\*/g, '$1')
+        .replace(/`([^`]+)`/g, '$1')
+        .replace(/\s+/g, ' ')
+        .trim(),
+    )
+    .filter(Boolean)
+  if (lines.length === 0) return ''
+  const last = lines[lines.length - 1]
+  if (last.length <= 120) return last
+  return `${last.slice(0, 119)}…`
+}
+
 export function cleanShellSummary(raw: string): { detail: string; badge?: string } {
   const collapsed = raw.replace(/\s+/g, ' ').trim()
   if (!collapsed) return { detail: '' }
@@ -175,7 +197,7 @@ export function parseActivityCommand(
 ): ParsedActivityStep {
   const collapsed = rawCommand.replace(/\s+/g, ' ').trim()
   if (opts.thinking) {
-    return { kind: 'think', label: '思考', detail: collapsed }
+    return { kind: 'think', label: '思考', detail: collapsed || extractThinkingPreview(opts.body) }
   }
   if (opts.tone === 'steer') {
     return { kind: 'steer', label: '纠偏', detail: collapsed }

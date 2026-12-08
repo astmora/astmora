@@ -33,7 +33,7 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
     aliases: ['/spawn', '/new-agent'],
     argHint: '[模板ID]',
     title: '创建智能体',
-    description: '通过角色模板或自定义能力包创建新智能体',
+    description: '通过角色模板或自定义插件创建新智能体',
     category: 'agent',
   },
   {
@@ -124,9 +124,9 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
   {
     id: 'plugins',
     cmd: '/plugins',
-    aliases: ['/blueprints', '/packs'],
+    aliases: ['/blueprints'],
     title: '打开插件与能力中心',
-    description: '管理插件、SOP 技能包、角色模板与官方市场',
+    description: '管理插件、角色模板、官方市场与 MCP 服务',
     category: 'workspace',
   },
   {
