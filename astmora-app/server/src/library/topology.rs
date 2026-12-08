@@ -370,21 +370,23 @@ impl MindStore {
             } else {
                 "memory"
             };
-            nodes_map.entry(rec.id.clone()).or_insert_with(|| MindGraphNode {
-                id: rec.id.clone(),
-                layer: layer.to_owned(),
-                label: short_label(&rec.content, 36),
-                subtitle: format!("{} · {} · {}", rec.scope, rec.kind, rec.tier),
-                scope: rec.scope.clone(),
-                origin_or_authority: rec.origin.clone(),
-                community_id: 0,
-                degree: 0,
-                is_god_node: false,
-                is_orphan: false,
-                status: rec.status.clone(),
-                pinned: rec.pinned,
-                updated_at: rec.updated_at.to_rfc3339(),
-            });
+            nodes_map
+                .entry(rec.id.clone())
+                .or_insert_with(|| MindGraphNode {
+                    id: rec.id.clone(),
+                    layer: layer.to_owned(),
+                    label: short_label(&rec.content, 36),
+                    subtitle: format!("{} · {} · {}", rec.scope, rec.kind, rec.tier),
+                    scope: rec.scope.clone(),
+                    origin_or_authority: rec.origin.clone(),
+                    community_id: 0,
+                    degree: 0,
+                    is_god_node: false,
+                    is_orphan: false,
+                    status: rec.status.clone(),
+                    pinned: rec.pinned,
+                    updated_at: rec.updated_at.to_rfc3339(),
+                });
             if let Some(ref next_id) = rec.superseded_by {
                 let eid = format!("csup:{}:{}", rec.id, next_id);
                 if seen_edges.insert(eid.clone()) {
@@ -410,30 +412,32 @@ impl MindStore {
                 .first()
                 .map(|p| format!("domain:{p}"))
                 .unwrap_or_else(|| "user".to_owned());
-            nodes_map.entry(card.id.clone()).or_insert_with(|| MindGraphNode {
-                id: card.id.clone(),
-                layer: "experience".to_owned(),
-                label: short_label(&card.title, 36),
-                subtitle: format!(
-                    "{} · {} · {}",
-                    card.kind,
-                    card.status,
-                    if card.projects.is_empty() {
-                        "通用".to_owned()
-                    } else {
-                        card.projects.join(",")
-                    }
-                ),
-                scope,
-                origin_or_authority: card.kind.clone(),
-                community_id: 0,
-                degree: 0,
-                is_god_node: false,
-                is_orphan: false,
-                status: card.status.clone(),
-                pinned: card.load == "always",
-                updated_at: card.updated_at.clone(),
-            });
+            nodes_map
+                .entry(card.id.clone())
+                .or_insert_with(|| MindGraphNode {
+                    id: card.id.clone(),
+                    layer: "experience".to_owned(),
+                    label: short_label(&card.title, 36),
+                    subtitle: format!(
+                        "{} · {} · {}",
+                        card.kind,
+                        card.status,
+                        if card.projects.is_empty() {
+                            "通用".to_owned()
+                        } else {
+                            card.projects.join(",")
+                        }
+                    ),
+                    scope,
+                    origin_or_authority: card.kind.clone(),
+                    community_id: 0,
+                    degree: 0,
+                    is_god_node: false,
+                    is_orphan: false,
+                    status: card.status.clone(),
+                    pinned: card.load == "always",
+                    updated_at: card.updated_at.clone(),
+                });
         }
 
         // 2. Add KB document nodes (`distilled_kb` | `imported_kb`)
@@ -791,7 +795,11 @@ impl MindStore {
                 .flatten()
                 .collect();
             for (mid, title, fname, kind, space, starred, updated_at) in curated_media {
-                let label = if title.trim().is_empty() { fname.clone() } else { title };
+                let label = if title.trim().is_empty() {
+                    fname.clone()
+                } else {
+                    title
+                };
                 nodes_map.entry(mid.clone()).or_insert(MindGraphNode {
                     id: mid,
                     layer: "media".to_owned(),
@@ -810,9 +818,7 @@ impl MindStore {
             }
 
             let mut mlstmt = conn
-                .prepare(
-                    "SELECT doc_id, asset_id, raw_ref FROM media_note_links",
-                )
+                .prepare("SELECT doc_id, asset_id, raw_ref FROM media_note_links")
                 .map_err(|e| e.to_string())?;
             let media_links: Vec<(String, String, String)> = mlstmt
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
@@ -993,17 +999,11 @@ impl MindStore {
             let kb_count = members
                 .iter()
                 .filter(|m| {
-                    m.layer == "distilled_kb"
-                        || m.layer == "imported_kb"
-                        || m.layer == "experience"
+                    m.layer == "distilled_kb" || m.layer == "imported_kb" || m.layer == "experience"
                 })
                 .count();
             let entity_count = members.iter().filter(|m| m.layer == "entity").count();
-            let top_nodes = sorted_m
-                .iter()
-                .take(4)
-                .map(|m| m.label.clone())
-                .collect();
+            let top_nodes = sorted_m.iter().take(4).map(|m| m.label.clone()).collect();
             communities.push(CommunitySummary {
                 community_id: *cid,
                 label,
@@ -1074,8 +1074,13 @@ impl MindStore {
                 id: "sug_media_inbox".to_owned(),
                 kind: "triage_media_inbox".to_owned(),
                 priority: "high".to_owned(),
-                title: format!("媒体收件箱有 {} 个待分拣文件（图片/MP4/素材）", stats.media_inbox_count),
-                description: "前往收件箱分诊台一键归档到个人相册、视频库或工作素材，或直接转为链式笔记。".to_owned(),
+                title: format!(
+                    "媒体收件箱有 {} 个待分拣文件（图片/MP4/素材）",
+                    stats.media_inbox_count
+                ),
+                description:
+                    "前往收件箱分诊台一键归档到个人相册、视频库或工作素材，或直接转为链式笔记。"
+                        .to_owned(),
                 payload: json!({ "media_inbox_count": stats.media_inbox_count }),
             });
         }
@@ -1108,7 +1113,9 @@ impl MindStore {
                     kind: "review_doc".to_owned(),
                     priority: "medium".to_owned(),
                     title: format!("沉淀文档待复审：《{}》", d.title),
-                    description: "该 Distilled 知识文档的源记忆已被遗忘或变更，请打开复核并更新内容。".to_owned(),
+                    description:
+                        "该 Distilled 知识文档的源记忆已被遗忘或变更，请打开复核并更新内容。"
+                            .to_owned(),
                     payload: json!({ "doc_id": d.id, "title": d.title }),
                 });
             }
@@ -1116,10 +1123,8 @@ impl MindStore {
 
         // 4. Community-based promotable memory clusters (>=2 verified unfolded memories in same community)
         let active_mems = self.list_memories(None, false, 200)?;
-        let mem_by_id: HashMap<String, MemoryItem> = active_mems
-            .into_iter()
-            .map(|m| (m.id.clone(), m))
-            .collect();
+        let mem_by_id: HashMap<String, MemoryItem> =
+            active_mems.into_iter().map(|m| (m.id.clone(), m)).collect();
         let mut by_comm: BTreeMap<usize, Vec<&MemoryItem>> = BTreeMap::new();
         for n in &overview.nodes {
             if (n.layer == "memory" || n.layer == "core") && n.community_id > 0 {
@@ -1152,7 +1157,10 @@ impl MindStore {
             let mut ids = Vec::new();
             for m in &members {
                 ids.push(m.id.clone());
-                md.push_str(&format!("- **[{} · {}]** {}\n", m.scope, m.origin, m.content));
+                md.push_str(&format!(
+                    "- **[{} · {}]** {}\n",
+                    m.scope, m.origin, m.content
+                ));
             }
             out.push(OrganizeSuggestion {
                 id: format!("sug_promote_comm_{cid}"),
@@ -1264,7 +1272,11 @@ impl MindStore {
             for b in overview.surprising_bridges.iter().take(8) {
                 md.push_str(&format!(
                     "- **{}** (社区 #{}) —[{}]→ **{}** (社区 #{})\n",
-                    b.source_label, b.source_community, b.relation, b.target_label, b.target_community
+                    b.source_label,
+                    b.source_community,
+                    b.relation,
+                    b.target_label,
+                    b.target_community
                 ));
             }
             md.push('\n');
@@ -1275,7 +1287,12 @@ impl MindStore {
             md.push_str("- 当前记忆库与知识库状态整洁，无待处理整理项。\n");
         } else {
             for s in &suggestions {
-                md.push_str(&format!("- **[{}]** {} — {}\n", s.priority.to_uppercase(), s.title, s.description));
+                md.push_str(&format!(
+                    "- **[{}]** {} — {}\n",
+                    s.priority.to_uppercase(),
+                    s.title,
+                    s.description
+                ));
             }
         }
 
@@ -1296,7 +1313,11 @@ impl MindStore {
 
     /// Understand-Anything style Impact Ripple analysis: preview the exact downstream blast radius
     /// before forgetting a memory or updating a KB document!
-    pub fn impact_ripple(&self, target_type: &str, target_id: &str) -> Result<ImpactRippleReport, String> {
+    pub fn impact_ripple(
+        &self,
+        target_type: &str,
+        target_id: &str,
+    ) -> Result<ImpactRippleReport, String> {
         let mut affected = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         let target_label: String;
@@ -1333,7 +1354,8 @@ impl MindStore {
                             .to_owned(),
                             label: doc.title,
                             severity: "critical".to_owned(),
-                            reason: "血缘级联：遗忘此记忆将自动把该沉淀文档标记为 `needs_review`".to_owned(),
+                            reason: "血缘级联：遗忘此记忆将自动把该沉淀文档标记为 `needs_review`"
+                                .to_owned(),
                         });
                     }
                 }
@@ -1399,7 +1421,9 @@ impl MindStore {
                             .to_owned(),
                             label: doc.title,
                             severity: "info".to_owned(),
-                            reason: "共享实体关联：阅读该文档时将不再附带此记忆的 Memory Caveat 补充".to_owned(),
+                            reason:
+                                "共享实体关联：阅读该文档时将不再附带此记忆的 Memory Caveat 补充"
+                                    .to_owned(),
                         });
                     }
                 }
@@ -1547,7 +1571,11 @@ impl MindStore {
                         timestamp: m.created_at.clone(),
                         title: format!(
                             "{}记忆 [{} · {}]",
-                            if m.valid_to.is_some() { "历史已被替代" } else { "有效" },
+                            if m.valid_to.is_some() {
+                                "历史已被替代"
+                            } else {
+                                "有效"
+                            },
                             m.origin,
                             m.scope
                         ),
@@ -1560,7 +1588,8 @@ impl MindStore {
 
         // 3. Matching KB Documents (distilled + imported, including superseded v1 -> v2)
         for d in self.list_documents(None, true)? {
-            let hay = format!("{} {} {}", d.title, d.l0_abstract, d.l1_overview).to_ascii_lowercase();
+            let hay =
+                format!("{} {} {}", d.title, d.l0_abstract, d.l1_overview).to_ascii_lowercase();
             if hay.contains(&needle) {
                 let phase = if d.authority == "distilled" {
                     "distilled_kb"
@@ -1576,7 +1605,11 @@ impl MindStore {
                         timestamp: d.created_at.clone(),
                         title: format!(
                             "{}文档《{}》v{}",
-                            if d.authority == "distilled" { "沉淀" } else { "权威导入" },
+                            if d.authority == "distilled" {
+                                "沉淀"
+                            } else {
+                                "权威导入"
+                            },
                             d.title,
                             d.version
                         ),
@@ -1631,17 +1664,18 @@ impl MindStore {
     ) -> Result<NodeBacklinksReport, String> {
         let depth = depth.clamp(1, 3);
         let overview = self.graph_overview(None, true, 180)?;
-        let node_map: HashMap<String, &MindGraphNode> = overview
-            .nodes
-            .iter()
-            .map(|n| (n.id.clone(), n))
-            .collect();
+        let node_map: HashMap<String, &MindGraphNode> =
+            overview.nodes.iter().map(|n| (n.id.clone(), n)).collect();
 
         // Build adjacency map for flexible 1..=3 hop Local Star-Map BFS
         let mut adj: HashMap<String, Vec<String>> = HashMap::new();
         for e in &overview.edges {
-            adj.entry(e.source.clone()).or_default().push(e.target.clone());
-            adj.entry(e.target.clone()).or_default().push(e.source.clone());
+            adj.entry(e.source.clone())
+                .or_default()
+                .push(e.target.clone());
+            adj.entry(e.target.clone())
+                .or_default()
+                .push(e.source.clone());
         }
 
         let mut local_ids: HashSet<String> = HashSet::new();
@@ -1720,7 +1754,10 @@ impl MindStore {
                             label: other.label.clone(),
                             relation: format!(
                                 "共享实体 · {}",
-                                node_map.get(&e.source).map(|n| n.label.as_str()).unwrap_or("")
+                                node_map
+                                    .get(&e.source)
+                                    .map(|n| n.label.as_str())
+                                    .unwrap_or("")
                             ),
                             snippet: other.subtitle.clone(),
                             confidence_tag: e.confidence_tag.clone(),
@@ -1736,7 +1773,10 @@ impl MindStore {
                             label: other.label.clone(),
                             relation: format!(
                                 "共享实体 · {}",
-                                node_map.get(&e.target).map(|n| n.label.as_str()).unwrap_or("")
+                                node_map
+                                    .get(&e.target)
+                                    .map(|n| n.label.as_str())
+                                    .unwrap_or("")
                             ),
                             snippet: other.subtitle.clone(),
                             confidence_tag: e.confidence_tag.clone(),
@@ -1942,11 +1982,12 @@ impl MindStore {
                         .collect();
                 }
             } else if let Ok(Some(d)) = self.get_document(node_id) {
-                entity_names = extract_entities_from_text(&format!("{} {}", d.title, d.l0_abstract))
-                    .into_iter()
-                    .map(|(n, _)| n)
-                    .take(8)
-                    .collect();
+                entity_names =
+                    extract_entities_from_text(&format!("{} {}", d.title, d.l0_abstract))
+                        .into_iter()
+                        .map(|(n, _)| n)
+                        .take(8)
+                        .collect();
             }
         }
 

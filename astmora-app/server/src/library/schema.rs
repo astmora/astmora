@@ -428,7 +428,12 @@ pub fn normalize_scope(raw: Option<&str>, fallback_agent_id: &str) -> String {
 /// Build the ordered list of readable scopes for a caller context.
 pub fn readable_scopes_for_context(ctx: &astmora_core::runtime::MemoryScopeContext) -> Vec<String> {
     let mut scopes = vec!["user".to_owned()];
-    if let Some(ws) = ctx.workspace.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(ws) = ctx
+        .workspace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let norm = ws.replace('\\', "/");
         let slug = norm
             .rsplit('/')

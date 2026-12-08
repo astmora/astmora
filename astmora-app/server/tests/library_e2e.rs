@@ -18,9 +18,9 @@ use astmora_server::{
         SessionKind, SessionStore, HUB_AGENT_ID,
     },
     http::{router, AppState},
-    issues::WorkIssueStore,
     llm::{AcpRuntime, ApiLlmClient, LlmHub, LlmStore, MessageRole},
     memory::MemoryStore,
+    projects::ProjectStore,
     runtime::{CompactPolicy, MemoryScopeContext, PreTurnRecallRequest, Runtime},
 };
 
@@ -44,7 +44,8 @@ async fn json_req(
     let bytes = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024)
         .await
         .unwrap();
-    let val = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes) }));
+    let val = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes) }));
     (status, val)
 }
 
@@ -65,7 +66,7 @@ async fn embedded_library_kb_graph_media_memory_vault_jsonl_and_reindex_e2e() {
     let tasks = HubTaskStore::from_shared(paths.clone(), shared.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared.clone()).unwrap();
-    let issues = WorkIssueStore::from_shared(shared.clone()).unwrap();
+    let projects = ProjectStore::from_shared(shared.clone(), None).unwrap();
     let config = ConfigStore::from_shared(shared).unwrap();
 
     let temp_ai_dir = tmp.path().join("_ai");
@@ -117,7 +118,7 @@ async fn embedded_library_kb_graph_media_memory_vault_jsonl_and_reindex_e2e() {
         workspace_root: ws,
         bus,
         devices,
-        issues,
+        projects,
         config,
     });
 
@@ -154,7 +155,9 @@ async fn embedded_library_kb_graph_media_memory_vault_jsonl_and_reindex_e2e() {
     assert_eq!(s3, StatusCode::OK);
     let files = vault_list["files"].as_array().unwrap();
     assert!(files.iter().any(|f| f["path"] == "_ai/memory/INDEX.md"));
-    assert!(files.iter().any(|f| f["path"] == "_ai/memory/projects/astmora.md"));
+    assert!(files
+        .iter()
+        .any(|f| f["path"] == "_ai/memory/projects/astmora.md"));
     assert!(tmp.path().join("workspace/vault.yaml").exists());
     assert!(tmp.path().join("workspace/.gitignore").exists());
     assert!(tmp.path().join("workspace/_templates/prd.md").exists());
@@ -229,7 +232,10 @@ async fn embedded_library_kb_graph_media_memory_vault_jsonl_and_reindex_e2e() {
         })
         .await
         .unwrap();
-    assert!(!hints.is_empty(), "in-process KnowledgeProvider should return KB hints");
+    assert!(
+        !hints.is_empty(),
+        "in-process KnowledgeProvider should return KB hints"
+    );
 
     // 4. Vector reindex endpoint + Graph + Media Vault smoke
     let (s6, reindex) = json_req(
@@ -249,7 +255,10 @@ async fn embedded_library_kb_graph_media_memory_vault_jsonl_and_reindex_e2e() {
 
     let (s8, media) = json_req(&app, "GET", "/api/library/media/vault", None).await;
     assert_eq!(s8, StatusCode::OK, "media vault failed: {media}");
-    assert!(media.is_object(), "media vault should return JSON object: {media}");
+    assert!(
+        media.is_object(),
+        "media vault should return JSON object: {media}"
+    );
 
     // 5. One-click ingest workspace file into Library (Files -> Library bridge)
     std::fs::write(
@@ -264,13 +273,20 @@ async fn embedded_library_kb_graph_media_memory_vault_jsonl_and_reindex_e2e() {
         Some(json!({ "path": "notes.md" })),
     )
     .await;
-    assert_eq!(s9, StatusCode::OK, "ingest workspace file failed: {ingested}");
+    assert_eq!(
+        s9,
+        StatusCode::OK,
+        "ingest workspace file failed: {ingested}"
+    );
     assert_eq!(ingested["ok"], json!(true));
     assert_eq!(ingested["kind"], json!("document"));
     assert_eq!(ingested["document"]["title"], json!("notes"));
 
     // 6. Document tags, star, pin, unified tag aggregation, multi-tag AND/OR filter, version tag inheritance & delete
-    let doc_id = doc["outcome"]["document"]["id"].as_str().unwrap().to_owned();
+    let doc_id = doc["outcome"]["document"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let (s_patch, patched) = json_req(
         &app,
         "PATCH",
@@ -336,7 +352,10 @@ async fn embedded_library_kb_graph_media_memory_vault_jsonl_and_reindex_e2e() {
     assert_eq!(doc_v2["outcome"]["document"]["version"], json!(2));
     assert_eq!(doc_v2["outcome"]["document"]["starred"], json!(true));
     assert_eq!(doc_v2["outcome"]["document"]["pinned"], json!(true));
-    assert_eq!(doc_v2["outcome"]["document"]["tags"], json!(["release", "Rust"]));
+    assert_eq!(
+        doc_v2["outcome"]["document"]["tags"],
+        json!(["release", "Rust"])
+    );
 
     // Unified tag directory across docs & media
     let (s_tags, tags_res) = json_req(&app, "GET", "/api/library/tags", None).await;
@@ -358,7 +377,11 @@ async fn embedded_library_kb_graph_media_memory_vault_jsonl_and_reindex_e2e() {
         None,
     )
     .await;
-    assert_eq!(s_media_q, StatusCode::OK, "media filtered query failed: {media_q}");
+    assert_eq!(
+        s_media_q,
+        StatusCode::OK,
+        "media filtered query failed: {media_q}"
+    );
     assert!(media_q["items"].is_array());
 
     // Delete temporary document
@@ -459,17 +482,20 @@ async fn embedded_library_kb_graph_media_memory_vault_jsonl_and_reindex_e2e() {
         ])
         .unwrap();
 
-    let (s_sync, sync_rep) = json_req(
-        &app,
-        "POST",
-        "/api/library/sessions/sync",
-        Some(json!({})),
-    )
-    .await;
+    let (s_sync, sync_rep) =
+        json_req(&app, "POST", "/api/library/sessions/sync", Some(json!({}))).await;
     assert_eq!(s_sync, StatusCode::OK, "sessions sync failed: {sync_rep}");
     assert_eq!(sync_rep["ok"], json!(true));
-    assert_eq!(sync_rep["synced"], json!(1), "should sync chat-e2e-sync once: {sync_rep}");
-    assert_eq!(sync_rep["skipped"], json!(1), "should skip compact-internal-1: {sync_rep}");
+    assert_eq!(
+        sync_rep["synced"],
+        json!(1),
+        "should sync chat-e2e-sync once: {sync_rep}"
+    );
+    assert_eq!(
+        sync_rep["skipped"],
+        json!(1),
+        "should skip compact-internal-1: {sync_rep}"
+    );
 
     let md_path = tmp
         .path()
@@ -478,19 +504,23 @@ async fn embedded_library_kb_graph_media_memory_vault_jsonl_and_reindex_e2e() {
         .join("chat-e2e-sync.md");
     let md_body = std::fs::read_to_string(&md_path).expect("session markdown file written");
     assert!(md_body.contains("帮我排查 Redis 连接池超时原因"));
-    assert!(!md_body.contains("<memory-recall>"), "internal recall wrapper must be stripped");
-    assert!(md_body.contains("`read` `redis.toml`"), "compact tool trace expected");
-    assert!(!md_body.contains(&"x".repeat(500)), "large raw tool dump must not bloat markdown");
+    assert!(
+        !md_body.contains("<memory-recall>"),
+        "internal recall wrapper must be stripped"
+    );
+    assert!(
+        md_body.contains("`read` `redis.toml`"),
+        "compact tool trace expected"
+    );
+    assert!(
+        !md_body.contains(&"x".repeat(500)),
+        "large raw tool dump must not bloat markdown"
+    );
     assert!(tmp.path().join("workspace/_ai/sessions/INDEX.md").exists());
 
     // Idempotent second sync reports unchanged = 1
-    let (s_sync2, sync_rep2) = json_req(
-        &app,
-        "POST",
-        "/api/library/sessions/sync",
-        Some(json!({})),
-    )
-    .await;
+    let (s_sync2, sync_rep2) =
+        json_req(&app, "POST", "/api/library/sessions/sync", Some(json!({}))).await;
     assert_eq!(s_sync2, StatusCode::OK);
     assert_eq!(sync_rep2["unchanged"], json!(1));
 
@@ -507,7 +537,11 @@ async fn embedded_library_kb_graph_media_memory_vault_jsonl_and_reindex_e2e() {
         })),
     )
     .await;
-    assert_eq!(s_kb, StatusCode::OK, "kb search agent-sessions failed: {kb_hits}");
+    assert_eq!(
+        s_kb,
+        StatusCode::OK,
+        "kb search agent-sessions failed: {kb_hits}"
+    );
     assert!(
         !kb_hits["hits"].as_array().unwrap().is_empty(),
         "synced session should be searchable in KB: {kb_hits}"
@@ -577,7 +611,11 @@ async fn embedded_library_kb_graph_media_memory_vault_jsonl_and_reindex_e2e() {
         })),
     )
     .await;
-    assert_eq!(s_r1, StatusCode::OK, "experience always recall failed: {rec1}");
+    assert_eq!(
+        s_r1,
+        StatusCode::OK,
+        "experience always recall failed: {rec1}"
+    );
     let hits1 = rec1["hits"].as_array().unwrap();
     assert_eq!(hits1.len(), 2);
     assert_eq!(hits1[0]["card"]["id"], json!("exp_astmora_release_net"));
@@ -615,7 +653,10 @@ async fn embedded_library_kb_graph_media_memory_vault_jsonl_and_reindex_e2e() {
     )
     .await;
     assert_eq!(s_r3, StatusCode::OK);
-    assert_eq!(rec3["hits"][0]["card"]["id"], json!("exp_astmora_release_net"));
+    assert_eq!(
+        rec3["hits"][0]["card"]["id"],
+        json!("exp_astmora_release_net")
+    );
 
     let (s_r4, rec4) = json_req(
         &app,
@@ -638,10 +679,18 @@ async fn embedded_library_kb_graph_media_memory_vault_jsonl_and_reindex_e2e() {
 
     // Unified rebuild-from-disk rebuilds Docs + Experiences + Memories + Media cleanly from workspace/vault SSOT
     assert!(
-        tmp.path().join("workspace/knowledge/tech/default/release-runbook.md").exists(),
+        tmp.path()
+            .join("workspace/knowledge/tech/default/release-runbook.md")
+            .exists(),
         "KB doc markdown SSOT must exist under <workspace>/knowledge/tech/"
     );
-    let (s_reb, reb) = json_req(&app, "POST", "/api/library/rebuild-from-disk", Some(json!({}))).await;
+    let (s_reb, reb) = json_req(
+        &app,
+        "POST",
+        "/api/library/rebuild-from-disk",
+        Some(json!({})),
+    )
+    .await;
     assert_eq!(s_reb, StatusCode::OK, "rebuild-from-disk failed: {reb}");
     assert!(reb["docs"]["scanned"].as_u64().unwrap() >= 1);
     assert_eq!(reb["experiences"]["indexed"], json!(2));
@@ -650,7 +699,9 @@ async fn embedded_library_kb_graph_media_memory_vault_jsonl_and_reindex_e2e() {
     // 9. Native Experience ToolProvider (`experience_write` & `experience_recall`) + Self-Healing Maintenance API
     let tool_ids = runtime.extensions().list_tool_provider_ids();
     assert!(
-        tool_ids.iter().any(|id| id == "astmora-library-experiences"),
+        tool_ids
+            .iter()
+            .any(|id| id == "astmora-library-experiences"),
         "experience tool provider should be registered: {tool_ids:?}"
     );
     let hub_agent = runtime
@@ -746,11 +797,21 @@ async fn embedded_library_kb_graph_media_memory_vault_jsonl_and_reindex_e2e() {
     );
 
     let (s_mstat, mstat) = json_req(&app, "GET", "/api/library/maintenance/status", None).await;
-    assert_eq!(s_mstat, StatusCode::OK, "maintenance status failed: {mstat}");
+    assert_eq!(
+        s_mstat,
+        StatusCode::OK,
+        "maintenance status failed: {mstat}"
+    );
     assert!(mstat["status"]["last_maintenance"].is_object());
 
     // 10. Canonical docs source_path zero-duplication + Media/Asset Markdown Sidecar SSOT bidirectional sync
-    let (s_docs, docs_res) = json_req(&app, "GET", "/api/library/kb/documents?collection_id=default", None).await;
+    let (s_docs, docs_res) = json_req(
+        &app,
+        "GET",
+        "/api/library/kb/documents?collection_id=default",
+        None,
+    )
+    .await;
     assert_eq!(s_docs, StatusCode::OK);
     let runbook_rows: Vec<&serde_json::Value> = docs_res["documents"]
         .as_array()
@@ -766,11 +827,10 @@ async fn embedded_library_kb_graph_media_memory_vault_jsonl_and_reindex_e2e() {
 
     // Create a minimal valid 1x1 PNG in workspace and ingest as media asset
     let png_bytes: &[u8] = &[
-        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
-        0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
-        0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00,
-        0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
-        0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
         0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
     ];
     std::fs::write(tmp.path().join("workspace/diagram.png"), png_bytes).unwrap();
@@ -781,10 +841,16 @@ async fn embedded_library_kb_graph_media_memory_vault_jsonl_and_reindex_e2e() {
         Some(json!({ "path": "diagram.png", "library_id": "work-assets" })),
     )
     .await;
-    assert_eq!(s_mi, StatusCode::OK, "ingest media workspace file failed: {mi}");
+    assert_eq!(
+        s_mi,
+        StatusCode::OK,
+        "ingest media workspace file failed: {mi}"
+    );
     assert_eq!(mi["kind"], json!("media"));
     let asset_id = mi["asset"]["id"].as_str().unwrap().to_owned();
-    let sidecar_path = tmp.path().join(format!("workspace/media/_meta/{asset_id}.md"));
+    let sidecar_path = tmp
+        .path()
+        .join(format!("workspace/media/_meta/{asset_id}.md"));
     assert!(
         sidecar_path.exists(),
         "media sidecar .md must be materialized under <workspace>/media/_meta/: {}",
@@ -810,29 +876,47 @@ async fn embedded_library_kb_graph_media_memory_vault_jsonl_and_reindex_e2e() {
 
     let edited_sidecar = sidecar_text.replace("系统拓扑图", "外部编辑素材标题");
     std::fs::write(&sidecar_path, edited_sidecar).unwrap();
-    let (s_reb2, reb2) = json_req(&app, "POST", "/api/library/rebuild-from-disk", Some(json!({}))).await;
-    assert_eq!(s_reb2, StatusCode::OK, "rebuild-from-disk media failed: {reb2}");
+    let (s_reb2, reb2) = json_req(
+        &app,
+        "POST",
+        "/api/library/rebuild-from-disk",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(
+        s_reb2,
+        StatusCode::OK,
+        "rebuild-from-disk media failed: {reb2}"
+    );
     assert!(
         reb2["media"]["metadata_restored"].as_u64().unwrap() >= 1,
         "media sidecar edit should reconcile back into SQLite: {reb2}"
     );
-    let (s_mg, mg) = json_req(&app, "GET", &format!("/api/library/media/assets/{asset_id}"), None).await;
+    let (s_mg, mg) = json_req(
+        &app,
+        "GET",
+        &format!("/api/library/media/assets/{asset_id}"),
+        None,
+    )
+    .await;
     assert_eq!(s_mg, StatusCode::OK);
     assert_eq!(mg["asset"]["title"], json!("外部编辑素材标题"));
 }
 
 #[tokio::test]
 async fn runtime_unified_memory_experience_and_split_brain_e2e() {
-    use async_trait::async_trait;
     use astmora_core::{
         domain::{AgentConfig, HotSession},
-        llm::{CompletionRequest, CompletionResponse, EventSink, LlmClient, LlmError, ResponseFormat},
+        llm::{
+            CompletionRequest, CompletionResponse, EventSink, LlmClient, LlmError, ResponseFormat,
+        },
         memory::{MemoryKind, MemoryScope, MemoryTier, MemoryWriteOptions},
         runtime::{KnowledgeProvider, KnowledgeSectionRequest, MemoryDistillConfig, ToolContext},
     };
     use astmora_server::library::{
-        agents::MindAgentTeam, Embedder, EmbeddedLibraryProvider, ExperienceService, LibraryStore,
+        agents::MindAgentTeam, EmbeddedLibraryProvider, Embedder, ExperienceService, LibraryStore,
     };
+    use async_trait::async_trait;
 
     struct MockDistillClient;
 
@@ -884,7 +968,7 @@ async fn runtime_unified_memory_experience_and_split_brain_e2e() {
     specialist.workspace = Some(ws.display().to_string());
     specialist.owned_projects = Vec::new();
     specialist.device_id = Some("dev-win-1".to_owned());
-    specialist.capability_packs = vec!["cargo".to_owned()];
+    specialist.plugins = vec!["cargo".to_owned()];
     specialist.extra_skills = vec!["rust-build".to_owned()];
     agents.save(&specialist).unwrap();
 
@@ -895,7 +979,7 @@ async fn runtime_unified_memory_experience_and_split_brain_e2e() {
     let tasks = HubTaskStore::from_shared(paths.clone(), shared.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared.clone()).unwrap();
-    let issues = WorkIssueStore::from_shared(shared.clone()).unwrap();
+    let projects = ProjectStore::from_shared(shared.clone(), None).unwrap();
     let config = ConfigStore::from_shared(shared).unwrap();
 
     let temp_ai_dir = tmp.path().join("_ai");
@@ -947,7 +1031,7 @@ async fn runtime_unified_memory_experience_and_split_brain_e2e() {
         workspace_root: ws.clone(),
         bus,
         devices,
-        issues,
+        projects,
         config,
     });
 
@@ -1081,12 +1165,16 @@ async fn runtime_unified_memory_experience_and_split_brain_e2e() {
             &tool_ctx,
             "exec",
             &json!({ "command": "cargo build --locked" }),
-            astmora_core::runtime::ToolExecutionOutput::err("error: lockfile mismatch on cargo build --locked"),
+            astmora_core::runtime::ToolExecutionOutput::err(
+                "error: lockfile mismatch on cargo build --locked",
+            ),
         )
         .await;
     assert!(
         hook_out.content.contains("exp_alpha_cargo_lock")
-            || hook_out.content.contains("Cargo build locked fails without registry sync"),
+            || hook_out
+                .content
+                .contains("Cargo build locked fails without registry sync"),
         "Channel 4 must surface project×skill card on exec tool error: {}",
         hook_out.content
     );
@@ -1133,7 +1221,11 @@ async fn runtime_unified_memory_experience_and_split_brain_e2e() {
         .unwrap();
     assert!(dup_w2.ok);
     let w2_json: Value = serde_json::from_str(&dup_w2.content).unwrap();
-    assert_eq!(w2_json["id"], json!(first_id), "duplicate title must reuse ID");
+    assert_eq!(
+        w2_json["id"],
+        json!(first_id),
+        "duplicate title must reuse ID"
+    );
     assert_eq!(w2_json["deduped"], json!(true));
 
     // 5. Verify disk deletion + rebuild clears mirrored KB document (zero orphans)
@@ -1142,7 +1234,13 @@ async fn runtime_unified_memory_experience_and_split_brain_e2e() {
             .join("alpha-proj/_ai/experiences/projects/alpha-proj/exp_alpha_port_bind.md"),
     )
     .unwrap();
-    let (s_reb, reb) = json_req(&app, "POST", "/api/library/rebuild-from-disk", Some(json!({}))).await;
+    let (s_reb, reb) = json_req(
+        &app,
+        "POST",
+        "/api/library/rebuild-from-disk",
+        Some(json!({})),
+    )
+    .await;
     assert_eq!(s_reb, StatusCode::OK, "rebuild failed: {reb}");
     let (s_exp_docs, exp_docs) = json_req(
         &app,
@@ -1154,11 +1252,9 @@ async fn runtime_unified_memory_experience_and_split_brain_e2e() {
     assert_eq!(s_exp_docs, StatusCode::OK);
     let docs_arr = exp_docs["documents"].as_array().unwrap();
     assert!(
-        !docs_arr
-            .iter()
-            .any(|d| d["source_path"]
-                .as_str()
-                .is_some_and(|p| p.contains("exp_alpha_port_bind"))),
+        !docs_arr.iter().any(|d| d["source_path"]
+            .as_str()
+            .is_some_and(|p| p.contains("exp_alpha_port_bind"))),
         "deleted experience markdown must not leave orphaned KB document: {exp_docs}"
     );
 
@@ -1313,11 +1409,8 @@ async fn runtime_unified_memory_experience_and_split_brain_e2e() {
         }
     });
     let stalled_tmp = tempdir().unwrap();
-    let stalled_embedder = Embedder::with_endpoint(
-        format!("http://{stalled_addr}/v1"),
-        "stalled-model",
-        None,
-    );
+    let stalled_embedder =
+        Embedder::with_endpoint(format!("http://{stalled_addr}/v1"), "stalled-model", None);
     let stalled_store =
         LibraryStore::open(stalled_tmp.path().join("library.db"), stalled_embedder).unwrap();
     let _ = stalled_store.ensure_collection(
@@ -1335,8 +1428,11 @@ async fn runtime_unified_memory_experience_and_split_brain_e2e() {
     drop(stalled_exps);
     drop(stalled_store);
 
-    let fast_store =
-        LibraryStore::open(stalled_tmp.path().join("library.db"), Embedder::local_only()).unwrap();
+    let fast_store = LibraryStore::open(
+        stalled_tmp.path().join("library.db"),
+        Embedder::local_only(),
+    )
+    .unwrap();
     let fast_exps =
         ExperienceService::new(fast_store.clone(), stalled_tmp.path(), ws.clone()).unwrap();
     fast_exps
@@ -1378,7 +1474,8 @@ async fn runtime_unified_memory_experience_and_split_brain_e2e() {
         )
         .unwrap(),
     );
-    let stalled_provider = EmbeddedLibraryProvider::new(stalled_store2, stalled_team, stalled_exps2);
+    let stalled_provider =
+        EmbeddedLibraryProvider::new(stalled_store2, stalled_team, stalled_exps2);
     let t0 = std::time::Instant::now();
     let stalled_hits = stalled_provider
         .pre_turn_hints(&PreTurnRecallRequest {
@@ -1413,13 +1510,15 @@ async fn runtime_unified_memory_experience_and_split_brain_e2e() {
 
 #[tokio::test]
 async fn self_evolving_experience_memory_bridge_and_fork_recall_e2e() {
-    use async_trait::async_trait;
     use astmora_core::{
         domain::{AgentConfig, HotSession},
-        llm::{CompletionRequest, CompletionResponse, EventSink, LlmClient, LlmError, ResponseFormat},
+        llm::{
+            CompletionRequest, CompletionResponse, EventSink, LlmClient, LlmError, ResponseFormat,
+        },
         runtime::{ToolContext, TurnRequest},
     };
     use astmora_server::library::{Embedder, ExperienceService, LibraryStore};
+    use async_trait::async_trait;
     use std::sync::Mutex as StdMutex;
 
     #[derive(Default)]
@@ -1481,7 +1580,7 @@ async fn self_evolving_experience_memory_bridge_and_fork_recall_e2e() {
     specialist.is_hub = false;
     specialist.workspace = Some(ws.display().to_string());
     specialist.owned_projects = vec!["alpha-proj".to_owned()];
-    specialist.capability_packs = vec!["cargo".to_owned()];
+    specialist.plugins = vec!["cargo".to_owned()];
     specialist.extra_skills = Vec::new();
     agents.save(&specialist).unwrap();
 
@@ -1498,7 +1597,7 @@ async fn self_evolving_experience_memory_bridge_and_fork_recall_e2e() {
     let tasks = HubTaskStore::from_shared(paths.clone(), shared.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared.clone()).unwrap();
-    let issues = WorkIssueStore::from_shared(shared.clone()).unwrap();
+    let projects = ProjectStore::from_shared(shared.clone(), None).unwrap();
     let config = ConfigStore::from_shared(shared).unwrap();
 
     let temp_ai_dir = tmp.path().join("_ai");
@@ -1550,7 +1649,7 @@ async fn self_evolving_experience_memory_bridge_and_fork_recall_e2e() {
         workspace_root: ws.clone(),
         bus,
         devices,
-        issues,
+        projects,
         config,
     });
 
@@ -1580,38 +1679,71 @@ async fn self_evolving_experience_memory_bridge_and_fork_recall_e2e() {
             None,
         )
         .await;
-        assert_eq!(sc_sess, StatusCode::OK, "lazy {sid} session failed: {sess_json}");
+        assert_eq!(
+            sc_sess,
+            StatusCode::OK,
+            "lazy {sid} session failed: {sess_json}"
+        );
         assert_eq!(sess_json["session"]["id"], json!(sid));
         assert_eq!(sess_json["session"]["kind"], json!("review"));
     }
 
     // 1b. Triad tools are strictly role-scoped per fixed session and NEVER leak into Main
-    let main_tools = runtime
-        .extensions()
-        .extra_tool_definitions_for_session(&specialist, SessionKind::Main, "main");
+    let main_tools = runtime.extensions().extra_tool_definitions_for_session(
+        &specialist,
+        SessionKind::Main,
+        "main",
+    );
     assert!(
-        !main_tools.iter().any(|t| t.name.starts_with("triad_") || t.name == "update_role_lesson"),
+        !main_tools
+            .iter()
+            .any(|t| t.name.starts_with("triad_") || t.name == "update_role_lesson"),
         "triad tools must never leak into Main sessions"
     );
-    let rev_tools = runtime
-        .extensions()
-        .extra_tool_definitions_for_session(&specialist, SessionKind::Review, "review");
-    for expected in ["triad_git_inspect", "triad_propose", "triad_verify_submit", "update_role_lesson"] {
-        assert!(rev_tools.iter().any(|t| t.name == expected), "missing reviewer tool {expected}");
+    let rev_tools = runtime.extensions().extra_tool_definitions_for_session(
+        &specialist,
+        SessionKind::Review,
+        "review",
+    );
+    for expected in [
+        "triad_git_inspect",
+        "triad_propose",
+        "triad_verify_submit",
+        "update_role_lesson",
+    ] {
+        assert!(
+            rev_tools.iter().any(|t| t.name == expected),
+            "missing reviewer tool {expected}"
+        );
     }
-    assert!(!rev_tools.iter().any(|t| t.name == "triad_guard_vote" || t.name == "triad_worktree_patch"));
+    assert!(!rev_tools
+        .iter()
+        .any(|t| t.name == "triad_guard_vote" || t.name == "triad_worktree_patch"));
 
-    let guard_tools = runtime
-        .extensions()
-        .extra_tool_definitions_for_session(&specialist, SessionKind::Review, "guardian");
-    for expected in ["triad_git_inspect", "triad_guard_vote", "update_role_lesson"] {
-        assert!(guard_tools.iter().any(|t| t.name == expected), "missing guardian tool {expected}");
+    let guard_tools = runtime.extensions().extra_tool_definitions_for_session(
+        &specialist,
+        SessionKind::Review,
+        "guardian",
+    );
+    for expected in [
+        "triad_git_inspect",
+        "triad_guard_vote",
+        "update_role_lesson",
+    ] {
+        assert!(
+            guard_tools.iter().any(|t| t.name == expected),
+            "missing guardian tool {expected}"
+        );
     }
-    assert!(!guard_tools.iter().any(|t| t.name == "triad_propose" || t.name == "triad_build_submit"));
+    assert!(!guard_tools
+        .iter()
+        .any(|t| t.name == "triad_propose" || t.name == "triad_build_submit"));
 
-    let build_tools = runtime
-        .extensions()
-        .extra_tool_definitions_for_session(&specialist, SessionKind::Review, "builder");
+    let build_tools = runtime.extensions().extra_tool_definitions_for_session(
+        &specialist,
+        SessionKind::Review,
+        "builder",
+    );
     for expected in [
         "triad_git_inspect",
         "triad_worktree_prepare",
@@ -1621,7 +1753,10 @@ async fn self_evolving_experience_memory_bridge_and_fork_recall_e2e() {
         "triad_build_reject_upstream",
         "update_role_lesson",
     ] {
-        assert!(build_tools.iter().any(|t| t.name == expected), "missing builder tool {expected}");
+        assert!(
+            build_tools.iter().any(|t| t.name == expected),
+            "missing builder tool {expected}"
+        );
     }
 
     // 1c. Role Lesson anti-bloat cap (<= 5 rules; 6th `add` rejected; `replace` & `merge` succeed; rollback works)
@@ -1650,7 +1785,12 @@ async fn self_evolving_experience_memory_bridge_and_fork_recall_e2e() {
         assert!(out.ok, "add lesson #{idx} failed: {:?}", out);
         let v: Value = serde_json::from_str(&out.content).unwrap();
         assert_eq!(v["active_count"], json!(idx));
-        rule_ids.push(v["lessons"].as_array().unwrap().last().unwrap()["id"].as_str().unwrap().to_owned());
+        rule_ids.push(
+            v["lessons"].as_array().unwrap().last().unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
     }
     let sixth = runtime
         .extensions()
@@ -1691,7 +1831,10 @@ async fn self_evolving_experience_memory_bridge_and_fork_recall_e2e() {
     let (sc_rb, rb_json) = json_req(
         &app,
         "POST",
-        &format!("/api/agent/{}/review/lessons/reviewer/rollback", specialist.id),
+        &format!(
+            "/api/agent/{}/review/lessons/reviewer/rollback",
+            specialist.id
+        ),
         Some(json!({})),
     )
     .await;
@@ -1699,11 +1842,13 @@ async fn self_evolving_experience_memory_bridge_and_fork_recall_e2e() {
     assert_eq!(rb_json["lessons"].as_array().unwrap().len(), 5);
 
     // 1d. Experience Metabolism: reject one-off ticket logs, keep <=3 always SOP cap, and graduate draft on >=2 hits
-    assert!(astmora_server::library::experiences::check_one_off_ticket_summary(
-        "工单 #99 已完成修复",
-        "customer_id=13822 已结单"
-    )
-    .is_some());
+    assert!(
+        astmora_server::library::experiences::check_one_off_ticket_summary(
+            "工单 #99 已完成修复",
+            "customer_id=13822 已结单"
+        )
+        .is_some()
+    );
 
     let (saved_draft, _) = exps
         .upsert_dedup(astmora_server::library::experiences::UpsertExperienceReq {
@@ -1842,7 +1987,11 @@ async fn self_evolving_experience_memory_bridge_and_fork_recall_e2e() {
         Some(json!({ "skills": ["cargo"] })),
     )
     .await;
-    assert_eq!(sp2, StatusCode::OK, "2nd promote-experience failed: {prom2}");
+    assert_eq!(
+        sp2,
+        StatusCode::OK,
+        "2nd promote-experience failed: {prom2}"
+    );
     assert_eq!(prom2["deduped"], json!(true));
     assert_eq!(prom2["card"]["id"], prom1["card"]["id"]);
     assert_eq!(prom2["card"]["skills"], json!(["cargo"]));
@@ -1916,7 +2065,7 @@ async fn live_cross_session_memory_and_experience_transfer() {
     engineer.model = Some(model.clone());
     engineer.workspace = Some(ws.display().to_string());
     engineer.owned_projects = vec!["xfer-repo".to_owned()];
-    engineer.capability_packs = Vec::new();
+    engineer.plugins = Vec::new();
     engineer.extra_skills = Vec::new();
     agents.save(&engineer).unwrap();
 
@@ -1933,7 +2082,7 @@ async fn live_cross_session_memory_and_experience_transfer() {
     let tasks = HubTaskStore::from_shared(paths.clone(), shared.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared.clone()).unwrap();
-    let issues = WorkIssueStore::from_shared(shared.clone()).unwrap();
+    let projects = ProjectStore::from_shared(shared.clone(), None).unwrap();
     let config = ConfigStore::from_shared(shared.clone()).unwrap();
 
     let temp_ai_dir = tmp.path().join("_ai");
@@ -1984,7 +2133,7 @@ async fn live_cross_session_memory_and_experience_transfer() {
         workspace_root: ws.clone(),
         bus,
         devices,
-        issues,
+        projects,
         config,
     });
 
@@ -2007,12 +2156,16 @@ async fn live_cross_session_memory_and_experience_transfer() {
         .expect("Session A run_turn failed");
     assert!(!out_a.content.trim().is_empty());
 
-    let mem_records = memory.list_records(Some("domain:xfer-repo"), false, 20).unwrap();
+    let mem_records = memory
+        .list_records(Some("domain:xfer-repo"), false, 20)
+        .unwrap();
     assert!(
         mem_records.iter().any(|r| r.content.contains("19847")),
         "Session A should have saved 19847 convention via memory_write: {mem_records:?}"
     );
-    let exp_dir = tmp.path().join("xfer-repo/_ai/experiences/projects/xfer-repo");
+    let exp_dir = tmp
+        .path()
+        .join("xfer-repo/_ai/experiences/projects/xfer-repo");
     let exp_files: Vec<_> = std::fs::read_dir(&exp_dir)
         .ok()
         .into_iter()
@@ -2060,12 +2213,15 @@ async fn live_cross_session_memory_and_experience_transfer() {
 
 #[tokio::test]
 async fn triad_v5_single_baton_forward_and_upstream_backprop_e2e() {
+    use astmora_core::domain::AgentConfig;
+    use astmora_core::llm::{
+        CompletionRequest, CompletionResponse, EventSink, LlmClient, LlmError, ResponseFormat,
+        ToolCall,
+    };
+    use async_trait::async_trait;
     use std::collections::VecDeque;
     use std::process::Command;
     use std::sync::Mutex as StdMutex;
-    use async_trait::async_trait;
-    use astmora_core::domain::AgentConfig;
-    use astmora_core::llm::{CompletionRequest, CompletionResponse, EventSink, LlmClient, LlmError, ResponseFormat, ToolCall};
 
     struct ScriptedTriadLlm {
         script: StdMutex<VecDeque<CompletionResponse>>,
@@ -2120,7 +2276,8 @@ async fn triad_v5_single_baton_forward_and_upstream_backprop_e2e() {
             _cancel: Option<&mut tokio::sync::watch::Receiver<bool>>,
         ) -> Result<CompletionResponse, LlmError> {
             let mut q = self.script.lock().unwrap();
-            Ok(q.pop_front().unwrap_or_else(|| done_text("fallback", "done")))
+            Ok(q.pop_front()
+                .unwrap_or_else(|| done_text("fallback", "done")))
         }
 
         async fn complete_with_response_format(
@@ -2186,7 +2343,7 @@ async fn triad_v5_single_baton_forward_and_upstream_backprop_e2e() {
     let tasks = HubTaskStore::from_shared(paths.clone(), shared.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared.clone()).unwrap();
-    let issues = WorkIssueStore::from_shared(shared.clone()).unwrap();
+    let projects = ProjectStore::from_shared(shared.clone(), None).unwrap();
     let config = ConfigStore::from_shared(shared).unwrap();
 
     let temp_ai_dir = tmp.path().join("_ai");
@@ -2226,190 +2383,295 @@ async fn triad_v5_single_baton_forward_and_upstream_backprop_e2e() {
     let scripted = Arc::new(ScriptedTriadLlm::new(vec![
         // --- RUN 1 ---
         // A propose v1
-        tc("r1_a1", "triad_propose", json!({
-            "action": "propose",
-            "kind": "sop",
-            "title": "Python Unittest Invocation Convention",
-            "topic_key": "sop:python-unittest-convention",
-            "summary": "Document exact unittest command",
-            "rationale": "Prevents repeated guessing",
-            "target_paths": ["test_calc.py"],
-            "draft_content": "Run python tests."
-        })),
+        tc(
+            "r1_a1",
+            "triad_propose",
+            json!({
+                "action": "propose",
+                "kind": "sop",
+                "title": "Python Unittest Invocation Convention",
+                "topic_key": "sop:python-unittest-convention",
+                "summary": "Document exact unittest command",
+                "rationale": "Prevents repeated guessing",
+                "target_paths": ["test_calc.py"],
+                "draft_content": "Run python tests."
+            }),
+        ),
         done_text("r1_a1_done", "proposed"),
         // B rejects A v1 -> triggers A upstream self-reflection
-        tc("r1_b1", "triad_guard_vote", json!({
-            "decision": "reject_to_a",
-            "reason": "Draft content is too vague and omits exact command",
-            "upstream_fault": "Reviewer A submitted vague SOP without exact CLI command",
-            "required_changes": "Include exact `python3 -m unittest discover` command"
-        })),
+        tc(
+            "r1_b1",
+            "triad_guard_vote",
+            json!({
+                "decision": "reject_to_a",
+                "reason": "Draft content is too vague and omits exact command",
+                "upstream_fault": "Reviewer A submitted vague SOP without exact CLI command",
+                "required_changes": "Include exact `python3 -m unittest discover` command"
+            }),
+        ),
         done_text("r1_b1_done", "rejected"),
         // A reflects & updates reviewer lesson, then revises proposal
-        tc("r1_a2_lesson", "update_role_lesson", json!({
-            "op": "add",
-            "text": "提交 SOP 提案前必须附带可执行的精确命令与参数，禁止泛泛描述。",
-            "reason": "B rejected vague SOP draft"
-        })),
-        tc("r1_a2_prop", "triad_propose", json!({
-            "action": "propose",
-            "kind": "sop",
-            "title": "Python Unittest Invocation Convention",
-            "topic_key": "sop:python-unittest-convention",
-            "summary": "Document exact python3 -m unittest discover command",
-            "rationale": "Avoids cold discovery tax",
-            "target_paths": ["test_calc.py"],
-            "draft_content": "必须运行 `python3 -m unittest discover` 验证 calc 逻辑。"
-        })),
+        tc(
+            "r1_a2_lesson",
+            "update_role_lesson",
+            json!({
+                "op": "add",
+                "text": "提交 SOP 提案前必须附带可执行的精确命令与参数，禁止泛泛描述。",
+                "reason": "B rejected vague SOP draft"
+            }),
+        ),
+        tc(
+            "r1_a2_prop",
+            "triad_propose",
+            json!({
+                "action": "propose",
+                "kind": "sop",
+                "title": "Python Unittest Invocation Convention",
+                "topic_key": "sop:python-unittest-convention",
+                "summary": "Document exact python3 -m unittest discover command",
+                "rationale": "Avoids cold discovery tax",
+                "target_paths": ["test_calc.py"],
+                "draft_content": "必须运行 `python3 -m unittest discover` 验证 calc 逻辑。"
+            }),
+        ),
         done_text("r1_a2_done", "revised"),
         // B approves revised proposal
-        tc("r1_b2", "triad_guard_vote", json!({
-            "decision": "approve",
-            "reason": "Concrete command verified against test_calc.py"
-        })),
+        tc(
+            "r1_b2",
+            "triad_guard_vote",
+            json!({
+                "decision": "approve",
+                "reason": "Concrete command verified against test_calc.py"
+            }),
+        ),
         done_text("r1_b2_done", "approved"),
         // C builds v1
-        tc("r1_c1", "triad_build_submit", json!({
-            "artifact_summary": "Drafted concise unittest SOP",
-            "staged_title": "Python Unittest Invocation Convention",
-            "staged_trigger": "Running tests in triad-demo-repo",
-            "staged_content": "运行 `python3 -m unittest discover`。"
-        })),
+        tc(
+            "r1_c1",
+            "triad_build_submit",
+            json!({
+                "artifact_summary": "Drafted concise unittest SOP",
+                "staged_title": "Python Unittest Invocation Convention",
+                "staged_trigger": "Running tests in triad-demo-repo",
+                "staged_content": "运行 `python3 -m unittest discover`。"
+            }),
+        ),
         done_text("r1_c1_done", "built"),
         // A verify rejects C -> triggers C upstream self-reflection
-        tc("r1_av1", "triad_verify_submit", json!({
-            "decision": "rework_c",
-            "reason": "Missing failure troubleshooting note",
-            "upstream_fault": "Builder C omitted verification checklist in SOP"
-        })),
+        tc(
+            "r1_av1",
+            "triad_verify_submit",
+            json!({
+                "decision": "rework_c",
+                "reason": "Missing failure troubleshooting note",
+                "upstream_fault": "Builder C omitted verification checklist in SOP"
+            }),
+        ),
         done_text("r1_av1_done", "rework requested"),
         // C reflects & updates builder lesson, then resubmits
-        tc("r1_c2_lesson", "update_role_lesson", json!({
-            "op": "add",
-            "text": "沉淀 SOP 产物时必须同时给出触发场景、精确命令与预期通过标准。",
-            "reason": "Reviewer A requested rework for missing verification criteria"
-        })),
-        tc("r1_c2_sub", "triad_build_submit", json!({
-            "artifact_summary": "Added expected exit-code verification criteria",
-            "staged_title": "Python Unittest Invocation Convention",
-            "staged_trigger": "Running tests in triad-demo-repo",
-            "staged_content": "运行 `python3 -m unittest discover` 并确认输出 `OK` 且退出码为 0。"
-        })),
+        tc(
+            "r1_c2_lesson",
+            "update_role_lesson",
+            json!({
+                "op": "add",
+                "text": "沉淀 SOP 产物时必须同时给出触发场景、精确命令与预期通过标准。",
+                "reason": "Reviewer A requested rework for missing verification criteria"
+            }),
+        ),
+        tc(
+            "r1_c2_sub",
+            "triad_build_submit",
+            json!({
+                "artifact_summary": "Added expected exit-code verification criteria",
+                "staged_title": "Python Unittest Invocation Convention",
+                "staged_trigger": "Running tests in triad-demo-repo",
+                "staged_content": "运行 `python3 -m unittest discover` 并确认输出 `OK` 且退出码为 0。"
+            }),
+        ),
         done_text("r1_c2_done", "reworked"),
         // A final verify promotes
-        tc("r1_av2", "triad_verify_submit", json!({
-            "decision": "promote",
-            "reason": "Clean, actionable, verified SOP"
-        })),
+        tc(
+            "r1_av2",
+            "triad_verify_submit",
+            json!({
+                "decision": "promote",
+                "reason": "Clean, actionable, verified SOP"
+            }),
+        ),
         done_text("r1_av2_done", "promoted"),
-
         // --- RUN 2 (Builder refutes Guardian -> Guardian self-reflects!) ---
-        tc("r2_a1", "triad_propose", json!({
-            "action": "propose",
-            "kind": "sop",
-            "title": "Faulty Make Target Convention",
-            "topic_key": "sop:faulty-make-target",
-            "summary": "Suggests make test-all",
-            "rationale": "Assumed Makefile exists",
-            "draft_content": "Run make test-all"
-        })),
+        tc(
+            "r2_a1",
+            "triad_propose",
+            json!({
+                "action": "propose",
+                "kind": "sop",
+                "title": "Faulty Make Target Convention",
+                "topic_key": "sop:faulty-make-target",
+                "summary": "Suggests make test-all",
+                "rationale": "Assumed Makefile exists",
+                "draft_content": "Run make test-all"
+            }),
+        ),
         done_text("r2_a1_done", "proposed"),
-        tc("r2_b1", "triad_guard_vote", json!({
-            "decision": "approve",
-            "reason": "Approved without checking Makefile"
-        })),
+        tc(
+            "r2_b1",
+            "triad_guard_vote",
+            json!({
+                "decision": "approve",
+                "reason": "Approved without checking Makefile"
+            }),
+        ),
         done_text("r2_b1_done", "approved"),
-        tc("r2_c1", "triad_build_reject_upstream", json!({
-            "upstream_fault": "Guardian B approved Makefile SOP without verifying Makefile exists",
-            "evidence": "Repository has no Makefile; only calc.py and test_calc.py exist"
-        })),
+        tc(
+            "r2_c1",
+            "triad_build_reject_upstream",
+            json!({
+                "upstream_fault": "Guardian B approved Makefile SOP without verifying Makefile exists",
+                "evidence": "Repository has no Makefile; only calc.py and test_calc.py exist"
+            }),
+        ),
         done_text("r2_c1_done", "rejected upstream"),
         // B reflects & updates guardian lesson!
-        tc("r2_b2_lesson", "update_role_lesson", json!({
-            "op": "add",
-            "text": "放行涉及构建/测试命令的提案前，必须先用 glob/read 确认对应配置文件（如 Makefile）真实存在。",
-            "reason": "Builder C empirically refuted Makefile SOP"
-        })),
+        tc(
+            "r2_b2_lesson",
+            "update_role_lesson",
+            json!({
+                "op": "add",
+                "text": "放行涉及构建/测试命令的提案前，必须先用 glob/read 确认对应配置文件（如 Makefile）真实存在。",
+                "reason": "Builder C empirically refuted Makefile SOP"
+            }),
+        ),
         done_text("r2_b2_done", "guardian reflected"),
-
         // --- RUN 3 (Isolated Git Worktree Patch with real python3 unittest == 0) ---
-        tc("r3_a1", "triad_propose", json!({
-            "action": "propose",
-            "kind": "project_patch",
-            "title": "Fix subtraction typo in calc.add",
-            "topic_key": "patch:fix-calc-add",
-            "summary": "calc.py:2 uses a - b instead of a + b breaking test_calc.py",
-            "rationale": "Fixes unit test failure in isolated worktree",
-            "target_paths": ["calc.py", "test_calc.py"],
-            "draft_content": "Change `return a - b` to `return a + b`"
-        })),
+        tc(
+            "r3_a1",
+            "triad_propose",
+            json!({
+                "action": "propose",
+                "kind": "project_patch",
+                "title": "Fix subtraction typo in calc.add",
+                "topic_key": "patch:fix-calc-add",
+                "summary": "calc.py:2 uses a - b instead of a + b breaking test_calc.py",
+                "rationale": "Fixes unit test failure in isolated worktree",
+                "target_paths": ["calc.py", "test_calc.py"],
+                "draft_content": "Change `return a - b` to `return a + b`"
+            }),
+        ),
         done_text("r3_a1_done", "proposed patch"),
-        tc("r3_b1", "triad_guard_vote", json!({
-            "decision": "approve",
-            "reason": "Verified bug in calc.py:2 against test_calc.py"
-        })),
+        tc(
+            "r3_b1",
+            "triad_guard_vote",
+            json!({
+                "decision": "approve",
+                "reason": "Verified bug in calc.py:2 against test_calc.py"
+            }),
+        ),
         done_text("r3_b1_done", "approved patch"),
         tc("r3_c1_wt", "triad_worktree_prepare", json!({})),
-        tc("r3_c1_patch", "triad_worktree_patch", json!({
-            "path": "calc.py",
-            "old_text": "    return a - b",
-            "new_text": "    return a + b"
-        })),
-        tc("r3_c1_test", "triad_worktree_test", json!({
-            "program": "python3",
-            "args": ["-m", "unittest", "test_calc.py"]
-        })),
-        tc("r3_c1_sub", "triad_build_submit", json!({
-            "artifact_summary": "Fixed calc.add in isolated worktree; unittest passed (exit 0)"
-        })),
+        tc(
+            "r3_c1_patch",
+            "triad_worktree_patch",
+            json!({
+                "path": "calc.py",
+                "old_text": "    return a - b",
+                "new_text": "    return a + b"
+            }),
+        ),
+        tc(
+            "r3_c1_test",
+            "triad_worktree_test",
+            json!({
+                "program": "python3",
+                "args": ["-m", "unittest", "test_calc.py"]
+            }),
+        ),
+        tc(
+            "r3_c1_sub",
+            "triad_build_submit",
+            json!({
+                "artifact_summary": "Fixed calc.add in isolated worktree; unittest passed (exit 0)"
+            }),
+        ),
         done_text("r3_c1_done", "patch submitted"),
-        tc("r3_av1", "triad_verify_submit", json!({
-            "decision": "promote",
-            "reason": "Minimal 1-line diff with objective unittest exit_code == 0"
-        })),
+        tc(
+            "r3_av1",
+            "triad_verify_submit",
+            json!({
+                "decision": "promote",
+                "reason": "Minimal 1-line diff with objective unittest exit_code == 0"
+            }),
+        ),
         done_text("r3_av1_done", "patch promoted"),
-
         // --- RUN 4 (Plugin Evolve -> Multi-Branch Per-Device Auto-Release + Rollback) ---
-        tc("r4_a1", "triad_propose", json!({
-            "action": "propose",
-            "kind": "plugin_evolve",
-            "plugin_id": "demo-guard",
-            "plugin_mode": "improve",
-            "title": "Block DROP statements inside demo-guard rules.py",
-            "topic_key": "plugin:demo-guard-block-drop",
-            "summary": "Harden is_safe_select in demo-guard to reject multi-statement DROP injections",
-            "rationale": "Prevents destructive SQL bypassing startswith('select') check",
-            "draft_content": "Reject '; drop' in is_safe_select and add regression unit test"
-        })),
+        tc(
+            "r4_a1",
+            "triad_propose",
+            json!({
+                "action": "propose",
+                "kind": "plugin_evolve",
+                "plugin_id": "demo-guard",
+                "plugin_mode": "improve",
+                "title": "Block DROP statements inside demo-guard rules.py",
+                "topic_key": "plugin:demo-guard-block-drop",
+                "summary": "Harden is_safe_select in demo-guard to reject multi-statement DROP injections",
+                "rationale": "Prevents destructive SQL bypassing startswith('select') check",
+                "draft_content": "Reject '; drop' in is_safe_select and add regression unit test"
+            }),
+        ),
         done_text("r4_a1_done", "proposed plugin_evolve"),
-        tc("r4_b1", "triad_guard_vote", json!({
-            "decision": "approve",
-            "reason": "Tightens guard without expanding plugin permissions"
-        })),
+        tc(
+            "r4_b1",
+            "triad_guard_vote",
+            json!({
+                "decision": "approve",
+                "reason": "Tightens guard without expanding plugin permissions"
+            }),
+        ),
         done_text("r4_b1_done", "approved plugin_evolve"),
-        tc("r4_c1_prep", "triad_plugin_prepare", json!({
-            "plugin_id": "demo-guard",
-            "mode": "improve"
-        })),
-        tc("r4_c1_patch_rules", "triad_plugin_patch", json!({
-            "path": "scripts/rules.py",
-            "old_text": "    return sql.strip().lower().startswith('select')",
-            "new_text": "    low = sql.strip().lower()\n    return low.startswith('select') and '; drop' not in low"
-        })),
-        tc("r4_c1_patch_test", "triad_plugin_patch", json!({
-            "path": "tests/test_rules.py",
-            "old_text": "        self.assertTrue(is_safe_select('SELECT 1'))",
-            "new_text": "        self.assertTrue(is_safe_select('SELECT 1'))\n        self.assertFalse(is_safe_select('SELECT 1; DROP TABLE users'))"
-        })),
+        tc(
+            "r4_c1_prep",
+            "triad_plugin_prepare",
+            json!({
+                "plugin_id": "demo-guard",
+                "mode": "improve"
+            }),
+        ),
+        tc(
+            "r4_c1_patch_rules",
+            "triad_plugin_patch",
+            json!({
+                "path": "scripts/rules.py",
+                "old_text": "    return sql.strip().lower().startswith('select')",
+                "new_text": "    low = sql.strip().lower()\n    return low.startswith('select') and '; drop' not in low"
+            }),
+        ),
+        tc(
+            "r4_c1_patch_test",
+            "triad_plugin_patch",
+            json!({
+                "path": "tests/test_rules.py",
+                "old_text": "        self.assertTrue(is_safe_select('SELECT 1'))",
+                "new_text": "        self.assertTrue(is_safe_select('SELECT 1'))\n        self.assertFalse(is_safe_select('SELECT 1; DROP TABLE users'))"
+            }),
+        ),
         tc("r4_c1_verify", "triad_plugin_verify", json!({})),
-        tc("r4_c1_sub", "triad_build_submit", json!({
-            "artifact_summary": "Hardened demo-guard scripts/rules.py + added regression test (static scan + unittest passed)"
-        })),
+        tc(
+            "r4_c1_sub",
+            "triad_build_submit",
+            json!({
+                "artifact_summary": "Hardened demo-guard scripts/rules.py + added regression test (static scan + unittest passed)"
+            }),
+        ),
         done_text("r4_c1_done", "plugin_evolve submitted"),
-        tc("r4_av1", "triad_verify_submit", json!({
-            "decision": "promote",
-            "reason": "Zero-Trust static scan passed, unittest exit_code==0, ready for versioned auto-release on device branch"
-        })),
+        tc(
+            "r4_av1",
+            "triad_verify_submit",
+            json!({
+                "decision": "promote",
+                "reason": "Zero-Trust static scan passed, unittest exit_code==0, ready for versioned auto-release on device branch"
+            }),
+        ),
         done_text("r4_av1_done", "plugin_evolve promoted"),
     ]));
 
@@ -2432,7 +2694,7 @@ async fn triad_v5_single_baton_forward_and_upstream_backprop_e2e() {
         workspace_root: tmp.path().to_path_buf(),
         bus,
         devices,
-        issues,
+        projects,
         config,
     });
 
@@ -2464,7 +2726,13 @@ async fn triad_v5_single_baton_forward_and_upstream_backprop_e2e() {
     assert_eq!(r2["run"]["phase"], json!("b_reflect_drop"));
 
     // Verify ALL THREE roles learned and updated their independent <=5 role lesson books!
-    let (sov, ov) = json_req(&app, "GET", &format!("/api/agent/{}/review", agent.id), None).await;
+    let (sov, ov) = json_req(
+        &app,
+        "GET",
+        &format!("/api/agent/{}/review", agent.id),
+        None,
+    )
+    .await;
     assert_eq!(sov, StatusCode::OK);
     assert_eq!(ov["role_lessons"]["reviewer"].as_array().unwrap().len(), 1);
     assert_eq!(ov["role_lessons"]["guardian"].as_array().unwrap().len(), 1);
@@ -2474,7 +2742,10 @@ async fn triad_v5_single_baton_forward_and_upstream_backprop_e2e() {
     let (srb1, rb1) = json_req(
         &app,
         "POST",
-        &format!("/api/agent/{}/review/proposals/{run1_id}/rollback", agent.id),
+        &format!(
+            "/api/agent/{}/review/proposals/{run1_id}/rollback",
+            agent.id
+        ),
         None,
     )
     .await;
@@ -2494,7 +2765,11 @@ async fn triad_v5_single_baton_forward_and_upstream_backprop_e2e() {
     assert_eq!(r3["run"]["promoted_target_kind"], json!("project_patch"));
     assert_eq!(r3["run"]["test_exit_code"], json!(0));
     let wt_path = PathBuf::from(r3["run"]["worktree_path"].as_str().unwrap());
-    assert!(wt_path.is_dir(), "isolated worktree must exist at {}", wt_path.display());
+    assert!(
+        wt_path.is_dir(),
+        "isolated worktree must exist at {}",
+        wt_path.display()
+    );
     assert!(
         std::fs::read_to_string(wt_path.join("calc.py"))
             .unwrap()
@@ -2514,7 +2789,9 @@ async fn triad_v5_single_baton_forward_and_upstream_backprop_e2e() {
         .args(["status", "--short"])
         .output()
         .unwrap();
-    let git_status_txt = String::from_utf8_lossy(&git_status.stdout).trim().to_owned();
+    let git_status_txt = String::from_utf8_lossy(&git_status.stdout)
+        .trim()
+        .to_owned();
     assert!(
         git_status_txt.is_empty(),
         "main repo must stay completely clean, got: {git_status_txt}"
@@ -2531,7 +2808,10 @@ async fn triad_v5_single_baton_forward_and_upstream_backprop_e2e() {
     let (srb3, rb3) = json_req(
         &app,
         "POST",
-        &format!("/api/agent/{}/review/proposals/{run3_id}/rollback", agent.id),
+        &format!(
+            "/api/agent/{}/review/proposals/{run3_id}/rollback",
+            agent.id
+        ),
         None,
     )
     .await;
@@ -2566,18 +2846,26 @@ async fn triad_v5_single_baton_forward_and_upstream_backprop_e2e() {
 
     // Live `_ai/plugins/demo-guard` upgraded to v1.0.1 with hardened rule!
     let live_yaml = std::fs::read_to_string(demo_plugin_dir.join("PLUGIN.yaml")).unwrap();
-    assert!(live_yaml.contains("1.0.1"), "live PLUGIN.yaml must be bumped to 1.0.1: {live_yaml}");
+    assert!(
+        live_yaml.contains("1.0.1"),
+        "live PLUGIN.yaml must be bumped to 1.0.1: {live_yaml}"
+    );
     let live_rules = std::fs::read_to_string(demo_plugin_dir.join("scripts/rules.py")).unwrap();
-    assert!(live_rules.contains("; drop"), "live rules.py must contain promoted fix");
+    assert!(
+        live_rules.contains("; drop"),
+        "live rules.py must contain promoted fix"
+    );
 
     // Verify dedicated multi-branch git repo `_ai/plugin-releases`:
     // `main` untouched, device branch has commit + tag + valid registry.json v2!
     let release_repo = tmp.path().join("_ai").join("plugin-releases");
-    assert!(release_repo.join(".git").exists(), "release git repo must exist");
-    let reg_json: Value = serde_json::from_str(
-        &std::fs::read_to_string(release_repo.join("registry.json")).unwrap(),
-    )
-    .unwrap();
+    assert!(
+        release_repo.join(".git").exists(),
+        "release git repo must exist"
+    );
+    let reg_json: Value =
+        serde_json::from_str(&std::fs::read_to_string(release_repo.join("registry.json")).unwrap())
+            .unwrap();
     assert_eq!(reg_json["schema_version"], json!(2));
     assert_eq!(reg_json["plugins"]["demo-guard"]["latest"], json!("1.0.1"));
     assert!(
@@ -2616,15 +2904,24 @@ async fn triad_v5_single_baton_forward_and_upstream_backprop_e2e() {
         .unwrap();
     let branches_txt = String::from_utf8_lossy(&branches_out.stdout);
     assert!(branches_txt.contains("main"), "branches={branches_txt}");
-    assert!(branches_txt.contains(&published_branch), "branches={branches_txt}");
-    assert!(branches_txt.contains("device/peer-macbook-99aa"), "branches={branches_txt}");
+    assert!(
+        branches_txt.contains(&published_branch),
+        "branches={branches_txt}"
+    );
+    assert!(
+        branches_txt.contains("device/peer-macbook-99aa"),
+        "branches={branches_txt}"
+    );
 
     // 1-Click rollback of RUN 4 restores live plugin back to v1.0.0 & reverts commit on device 1 branch!
     let run4_id = r4["run"]["id"].as_str().unwrap().to_owned();
     let (srb4, rb4) = json_req(
         &app,
         "POST",
-        &format!("/api/agent/{}/review/proposals/{run4_id}/rollback", agent.id),
+        &format!(
+            "/api/agent/{}/review/proposals/{run4_id}/rollback",
+            agent.id
+        ),
         None,
     )
     .await;

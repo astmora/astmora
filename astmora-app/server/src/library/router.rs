@@ -22,8 +22,8 @@ use astmora_core::{
     },
     runtime::{
         EpisodeIngestPayload, KnowledgeCapabilities, KnowledgeSearchRequest,
-        KnowledgeSectionRequest, MemoryCapabilities, MemoryRecallRequest, MemoryScopeContext,
-        MemoryWriteRequest, PreTurnRecallRequest,
+        KnowledgeSectionRequest, KnowledgeTreeRequest, MemoryCapabilities, MemoryRecallRequest,
+        MemoryScopeContext, MemoryWriteRequest, PreTurnRecallRequest,
     },
 };
 
@@ -31,7 +31,9 @@ use super::{
     agents::{MindAgentTeam, MindChatRequest},
     doc_vault,
     evals::run_eval_suite,
-    experiences::{ExperienceFilter, ExperienceRecallQuery, ExperienceService, UpsertExperienceReq},
+    experiences::{
+        ExperienceFilter, ExperienceRecallQuery, ExperienceService, UpsertExperienceReq,
+    },
     maintenance::EnduranceService,
     media::{
         BatchTriageReq, CreateExternalLibraryReq, MediaListFilter, OrganizeAssetReq,
@@ -146,11 +148,12 @@ async fn read_bounded_text_field(
     cap: usize,
 ) -> Result<String, (StatusCode, Json<Value>)> {
     let mut buf = Vec::new();
-    while let Some(chunk) = field
-        .chunk()
-        .await
-        .map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("multipart read error: {e}")))?
-    {
+    while let Some(chunk) = field.chunk().await.map_err(|e| {
+        api_err(
+            StatusCode::BAD_REQUEST,
+            format!("multipart read error: {e}"),
+        )
+    })? {
         if buf.len().saturating_add(chunk.len()) > cap {
             return Err(api_err(
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -159,8 +162,12 @@ async fn read_bounded_text_field(
         }
         buf.extend_from_slice(&chunk);
     }
-    String::from_utf8(buf)
-        .map_err(|_| api_err(StatusCode::BAD_REQUEST, "multipart text field is not valid UTF-8"))
+    String::from_utf8(buf).map_err(|_| {
+        api_err(
+            StatusCode::BAD_REQUEST,
+            "multipart text field is not valid UTF-8",
+        )
+    })
 }
 
 struct StagedUpload {
@@ -193,11 +200,12 @@ async fn stage_multipart_uploads(
         caption: None,
     };
 
-    while let Some(mut field) = multipart
-        .next_field()
-        .await
-        .map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("multipart read error: {e}")))?
-    {
+    while let Some(mut field) = multipart.next_field().await.map_err(|e| {
+        api_err(
+            StatusCode::BAD_REQUEST,
+            format!("multipart read error: {e}"),
+        )
+    })? {
         let field_name = field.name().unwrap_or("").to_owned();
         let file_name_opt = field.file_name().map(str::to_owned);
 
@@ -210,14 +218,12 @@ async fn stage_multipart_uploads(
             }
             let tmp_path = tmp_dir.join(format!("up_{}.tmp", Uuid::new_v4().simple()));
             let guard = StagedTempGuard::new(tmp_path);
-            let mut out_file = tokio::fs::File::create(guard.path())
-                .await
-                .map_err(|e| {
-                    api_err(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("create tmp upload: {e}"),
-                    )
-                })?;
+            let mut out_file = tokio::fs::File::create(guard.path()).await.map_err(|e| {
+                api_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("create tmp upload: {e}"),
+                )
+            })?;
             let mut hasher = Sha256::new();
             let mut size_bytes = 0u64;
 
@@ -293,6 +299,7 @@ pub fn library_router(state: MemoryServerState) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/capabilities", get(capabilities))
+        .route("/mcp", post(super::mcp_server::handle_library_mcp))
         .route("/reindex-vectors", post(reindex_vectors))
         .route("/rebuild-from-disk", post(rebuild_all_from_disk))
         .route("/vault/templates", get(list_vault_templates_handler))
@@ -307,12 +314,17 @@ pub fn library_router(state: MemoryServerState) -> Router {
         .route("/sessions/status", get(sessions_sync_status))
         .route("/sessions/sync", post(sessions_sync_trigger))
         // Multi-Dimensional Experiences (MD SSOT + Problem-Side Vector + Specificity Recall)
-        .route("/experiences", get(list_experiences).post(upsert_experience))
+        .route(
+            "/experiences",
+            get(list_experiences).post(upsert_experience),
+        )
         .route("/experiences/recall", post(recall_experiences))
         .route("/experiences/rebuild", post(rebuild_experiences))
         .route(
             "/experiences/{id}",
-            get(get_experience).put(put_experience).delete(delete_experience),
+            get(get_experience)
+                .put(put_experience)
+                .delete(delete_experience),
         )
         // Unified Core Agent Memory (Markdown SSOT: .data/memory-vault/scopes/*.md + SQLite/2560d Vector Index)
         .route(
@@ -321,7 +333,10 @@ pub fn library_router(state: MemoryServerState) -> Router {
         )
         .route("/core-memory/items/{id}", delete(core_forget_memory))
         .route("/core-memory/items/{id}/pin", post(core_pin_memory))
-        .route("/core-memory/items/{id}/tags", patch(core_update_memory_tags))
+        .route(
+            "/core-memory/items/{id}/tags",
+            patch(core_update_memory_tags),
+        )
         .route(
             "/core-memory/items/{id}/promote-experience",
             post(core_promote_memory_to_experience),
@@ -329,7 +344,10 @@ pub fn library_router(state: MemoryServerState) -> Router {
         .route("/core-memory/recall", post(core_recall_memories))
         .route("/core-memory/stats", get(core_memory_stats))
         .route("/core-memory/vault", get(core_memory_vault_list))
-        .route("/core-memory/vault/rebuild", post(core_memory_vault_rebuild))
+        .route(
+            "/core-memory/vault/rebuild",
+            post(core_memory_vault_rebuild),
+        )
         .route(
             "/core-memory/vault/sync-from-disk",
             post(core_memory_vault_sync_from_disk),
@@ -374,13 +392,12 @@ pub fn library_router(state: MemoryServerState) -> Router {
             get(list_collections).post(create_collection),
         )
         .route("/kb/collections-summary", post(kb_collections_summary))
-        .route(
-            "/kb/documents",
-            get(list_documents).post(ingest_document),
-        )
+        .route("/kb/documents", get(list_documents).post(ingest_document))
         .route(
             "/kb/documents/{id}",
-            get(get_document).patch(patch_document).delete(delete_document),
+            get(get_document)
+                .patch(patch_document)
+                .delete(delete_document),
         )
         .route("/kb/documents/{id}/raw", get(get_document_raw))
         .route(
@@ -390,6 +407,7 @@ pub fn library_router(state: MemoryServerState) -> Router {
         .route("/kb/wikilink/convert", post(kb_convert_wikilink))
         .route("/kb/upload", post(kb_upload_files))
         .route("/kb/sync-dir", post(sync_directory))
+        .route("/kb/tree", post(kb_tree))
         .route("/kb/search", post(kb_search))
         .route("/kb/pre-turn", post(kb_pre_turn))
         .route("/kb/section", post(kb_read_section))
@@ -401,10 +419,7 @@ pub fn library_router(state: MemoryServerState) -> Router {
         .route("/loop/run", post(loop_run))
         .route("/loop/promote", post(loop_promote))
         .route("/loop/conflicts", get(list_conflicts))
-        .route(
-            "/loop/conflicts/{id}/resolve",
-            post(resolve_conflict),
-        )
+        .route("/loop/conflicts/{id}/resolve", post(resolve_conflict))
         .route("/loop/export-wiki", post(export_wiki))
         .route("/evals/run", post(run_evals_endpoint))
         // Media Vault, Unified Inbox, Albums, External Mounts & HTTP 206 MP4 Range Streaming
@@ -433,27 +448,15 @@ pub fn library_router(state: MemoryServerState) -> Router {
                 .patch(media_update_asset)
                 .delete(media_trash_asset),
         )
-        .route(
-            "/media/assets/{id}/analyze",
-            post(media_analyze_single),
-        )
+        .route("/media/assets/{id}/analyze", post(media_analyze_single))
         .route(
             "/media/assets/{id}/keyframes/{kf_id}",
             get(media_serve_keyframe),
         )
-        .route(
-            "/media/assets/{id}/organize",
-            post(media_organize_asset),
-        )
-        .route(
-            "/media/assets/{id}/restore",
-            post(media_restore_asset),
-        )
+        .route("/media/assets/{id}/organize", post(media_organize_asset))
+        .route("/media/assets/{id}/restore", post(media_restore_asset))
         .route("/media/assets/{id}/purge", post(media_purge_asset))
-        .route(
-            "/media/assets/{id}/to-note",
-            post(media_convert_to_note),
-        )
+        .route("/media/assets/{id}/to-note", post(media_convert_to_note))
         .route("/media/assets/{id}/file", get(media_stream_file))
         .route("/media/assets/{id}/thumb", get(media_serve_thumb))
         .route("/media/triage/batch", post(media_batch_triage))
@@ -871,7 +874,12 @@ async fn list_documents(
     if let Some(st) = q.status.as_deref().filter(|s| !s.is_empty() && *s != "all") {
         documents.retain(|d| d.status == st);
     }
-    if let Some(auth) = q.authority.as_deref().map(str::trim).filter(|s| !s.is_empty() && *s != "all") {
+    if let Some(auth) = q
+        .authority
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all")
+    {
         documents.retain(|d| d.authority == auth);
     }
     if q.starred == Some(true) {
@@ -887,9 +895,13 @@ async fn list_documents(
             .filter(|s| !s.is_empty())
             .collect();
         if !req_tags.is_empty() {
-            let mode_or = q.tag_mode.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("or"));
+            let mode_or = q
+                .tag_mode
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case("or"));
             documents.retain(|d| {
-                let lower_tags: Vec<String> = d.tags.iter().map(|t| t.trim().to_lowercase()).collect();
+                let lower_tags: Vec<String> =
+                    d.tags.iter().map(|t| t.trim().to_lowercase()).collect();
                 if mode_or {
                     req_tags.iter().any(|rt| lower_tags.iter().any(|t| t == rt))
                 } else {
@@ -908,13 +920,21 @@ async fn list_documents(
         });
     }
     match q.sort.as_deref().unwrap_or("updated") {
-        "created" => documents.sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| b.created_at.cmp(&a.created_at))),
+        "created" => documents.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.created_at.cmp(&a.created_at))
+        }),
         "title" => documents.sort_by(|a, b| {
             b.pinned
                 .cmp(&a.pinned)
                 .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
         }),
-        _ => documents.sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| b.updated_at.cmp(&a.updated_at))),
+        _ => documents.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        }),
     }
     documents.truncate(q.limit);
     Ok(Json(json!({ "documents": documents })))
@@ -1146,6 +1166,19 @@ async fn sync_directory(
     Ok(Json(json!({ "ok": true, "report": report })))
 }
 
+async fn kb_tree(
+    State(state): State<MemoryServerState>,
+    headers: HeaderMap,
+    Json(req): Json<KnowledgeTreeRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let tree = state
+        .store
+        .browse_kb_tree(&req)
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(json!({ "ok": true, "tree": tree })))
+}
+
 async fn kb_search(
     State(state): State<MemoryServerState>,
     headers: HeaderMap,
@@ -1172,6 +1205,7 @@ async fn kb_pre_turn(
             scope: req.scope,
             query: req.query,
             collection_id: None,
+            path_prefix: None,
             limit: req.kb_limit.clamp(1, 3),
         })
         .await
@@ -1735,7 +1769,12 @@ async fn media_create_library(
     if let Some(ref w) = state.watcher {
         w.notify_libraries_changed();
     }
-    let refreshed = state.store.get_media_library(&lib.id).ok().flatten().unwrap_or(lib);
+    let refreshed = state
+        .store
+        .get_media_library(&lib.id)
+        .ok()
+        .flatten()
+        .unwrap_or(lib);
     Ok(Json(json!({
         "ok": true,
         "library": refreshed,
@@ -1770,7 +1809,9 @@ async fn media_delete_library(
     if let Some(ref w) = state.watcher {
         w.notify_libraries_changed();
     }
-    Ok(Json(json!({ "ok": true, "unmounted_assets": unmounted_assets })))
+    Ok(Json(
+        json!({ "ok": true, "unmounted_assets": unmounted_assets }),
+    ))
 }
 
 async fn media_scan_library(
@@ -1881,7 +1922,8 @@ async fn media_upload(
         let vault_bg = state.vault_root.clone();
         tokio::spawn(async move {
             for aid in bg_ids {
-                let _ = analyze_media_asset(&store_bg, &team_bg, &vault_bg, &aid, "auto", false).await;
+                let _ =
+                    analyze_media_asset(&store_bg, &team_bg, &vault_bg, &aid, "auto", false).await;
             }
         });
     }
@@ -1937,7 +1979,12 @@ async fn media_get_asset(
         .store
         .get_media_asset(&id)
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?
-        .ok_or_else(|| api_err(StatusCode::NOT_FOUND, format!("media asset `{id}` not found")))?;
+        .ok_or_else(|| {
+            api_err(
+                StatusCode::NOT_FOUND,
+                format!("media asset `{id}` not found"),
+            )
+        })?;
     Ok(Json(json!({ "asset": asset })))
 }
 
@@ -2092,7 +2139,10 @@ fn parse_byte_range(range_hdr: &str, file_len: u64) -> Option<(u64, u64)> {
 /// Injects XSS sandboxing headers on every binary media response.
 fn attach_media_sandbox_headers(mut resp: Response) -> Response {
     let headers = resp.headers_mut();
-    headers.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    headers.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
     headers.insert(
         "content-security-policy",
         HeaderValue::from_static("sandbox; default-src 'none'"),
@@ -2186,13 +2236,18 @@ async fn media_stream_file(
         return e.into_response();
     }
     let Ok(Some((path, mime, filename))) = state.store.get_media_file_path(&id) else {
-        return api_err(StatusCode::NOT_FOUND, format!("media asset `{id}` not found")).into_response();
+        return api_err(
+            StatusCode::NOT_FOUND,
+            format!("media asset `{id}` not found"),
+        )
+        .into_response();
     };
     let Ok(mut file) = tokio::fs::File::open(&path).await else {
         return api_err(StatusCode::NOT_FOUND, "media file missing on disk").into_response();
     };
     let Ok(meta) = file.metadata().await else {
-        return api_err(StatusCode::INTERNAL_SERVER_ERROR, "cannot stat media file").into_response();
+        return api_err(StatusCode::INTERNAL_SERVER_ERROR, "cannot stat media file")
+            .into_response();
     };
     if !meta.is_file() {
         return api_err(StatusCode::NOT_FOUND, "media file missing on disk").into_response();
@@ -2263,8 +2318,8 @@ async fn media_serve_thumb(
     let Ok(bytes) = tokio::fs::read(&path).await else {
         return api_err(StatusCode::NOT_FOUND, "thumbnail missing on disk").into_response();
     };
-    let content_type = HeaderValue::from_str(&mime)
-        .unwrap_or_else(|_| HeaderValue::from_static("image/webp"));
+    let content_type =
+        HeaderValue::from_str(&mime).unwrap_or_else(|_| HeaderValue::from_static("image/webp"));
     build_media_image_response(bytes, content_type)
 }
 
@@ -2501,7 +2556,9 @@ async fn media_watcher_sync_all(
             }
         }
     }
-    Ok(Json(json!({ "ok": true, "added": added, "updated": updated })))
+    Ok(Json(
+        json!({ "ok": true, "added": added, "updated": updated }),
+    ))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -2522,11 +2579,7 @@ async fn reindex_vectors(
         .reindex_vectors(force)
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let experiences_reindexed = state
-        .experiences
-        .reindex_vectors(force)
-        .await
-        .unwrap_or(0);
+    let experiences_reindexed = state.experiences.reindex_vectors(force).await.unwrap_or(0);
     let mut core_memories_reindexed = 0usize;
     if state.core_embedder.is_enabled() {
         if let Some(probe) = state
@@ -2590,7 +2643,10 @@ async fn reindex_vectors(
         }
     }
     if let Some(obj) = report.as_object_mut() {
-        obj.insert("experiences_reindexed".to_owned(), json!(experiences_reindexed));
+        obj.insert(
+            "experiences_reindexed".to_owned(),
+            json!(experiences_reindexed),
+        );
         obj.insert(
             "core_memories_reindexed".to_owned(),
             json!(core_memories_reindexed),
@@ -2706,7 +2762,9 @@ async fn core_write_memory(
                     )
                     .unwrap_or_default();
             }
-            let _ = state.core_memory.upsert_vector(&record.id, &model_key, &vec);
+            let _ = state
+                .core_memory
+                .upsert_vector(&record.id, &model_key, &vec);
         }
     }
     let _ = state.core_memory.materialize_vault();
@@ -3134,20 +3192,28 @@ async fn stage_workspace_media(
     }
     let _ = std::fs::create_dir_all(tmp_dir);
     let guard = StagedTempGuard::new(tmp_dir.join(format!("ws_{}.tmp", Uuid::new_v4().simple())));
-    let mut src = tokio::fs::File::open(target)
-        .await
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, format!("read media: {e}")))?;
-    let mut out = tokio::fs::File::create(guard.path())
-        .await
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, format!("stage media: {e}")))?;
+    let mut src = tokio::fs::File::open(target).await.map_err(|e| {
+        api_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("read media: {e}"),
+        )
+    })?;
+    let mut out = tokio::fs::File::create(guard.path()).await.map_err(|e| {
+        api_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("stage media: {e}"),
+        )
+    })?;
     let mut hasher = Sha256::new();
     let mut size_bytes = 0u64;
     let mut buf = vec![0u8; 64 * 1024];
     loop {
-        let n = src
-            .read(&mut buf)
-            .await
-            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, format!("read media: {e}")))?;
+        let n = src.read(&mut buf).await.map_err(|e| {
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("read media: {e}"),
+            )
+        })?;
         if n == 0 {
             break;
         }
@@ -3158,16 +3224,20 @@ async fn stage_workspace_media(
             ));
         }
         hasher.update(&buf[..n]);
-        out.write_all(&buf[..n])
-            .await
-            .map_err(|e| {
-                api_err(StatusCode::INTERNAL_SERVER_ERROR, format!("stage media: {e}"))
-            })?;
+        out.write_all(&buf[..n]).await.map_err(|e| {
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("stage media: {e}"),
+            )
+        })?;
         size_bytes += n as u64;
     }
-    out.flush()
-        .await
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, format!("stage media: {e}")))?;
+    out.flush().await.map_err(|e| {
+        api_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("stage media: {e}"),
+        )
+    })?;
     drop(out);
     Ok((guard, format!("{:x}", hasher.finalize()), size_bytes))
 }
@@ -3181,8 +3251,12 @@ async fn ingest_workspace_file(
     let rel = body.path.trim().trim_start_matches('/');
     validate_workspace_rel_path(rel)?;
 
-    let ws_canon = std::fs::canonicalize(&state.workspace_root)
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, format!("workspace root: {e}")))?;
+    let ws_canon = std::fs::canonicalize(&state.workspace_root).map_err(|e| {
+        api_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("workspace root: {e}"),
+        )
+    })?;
     let target = std::fs::canonicalize(state.workspace_root.join(rel))
         .map_err(|_| api_err(StatusCode::NOT_FOUND, format!("file not found: '{rel}'")))?;
     if !target.starts_with(&ws_canon) || !target.is_file() {
@@ -3269,7 +3343,11 @@ async fn ingest_workspace_file(
         .unwrap_or("workspace");
     let _ = state.store.ensure_collection(
         col_id,
-        if col_id == "workspace" { "工作区收录" } else { col_id },
+        if col_id == "workspace" {
+            "工作区收录"
+        } else {
+            col_id
+        },
         "从文件管理一键收录的工作区文档",
         "user",
         "",
@@ -3340,8 +3418,14 @@ async fn sessions_sync_trigger(
     };
     let req = body.map(|Json(v)| v).unwrap_or_default();
     if let (Some(aid), Some(sid)) = (
-        req.agent_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-        req.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        req.agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        req.session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
     ) {
         let doc = svc
             .sync_session(aid, sid)
@@ -3403,7 +3487,12 @@ async fn get_experience(
         .experiences
         .get(&id)
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?
-        .ok_or_else(|| api_err(StatusCode::NOT_FOUND, format!("experience '{id}' not found")))?;
+        .ok_or_else(|| {
+            api_err(
+                StatusCode::NOT_FOUND,
+                format!("experience '{id}' not found"),
+            )
+        })?;
     Ok(Json(json!({ "ok": true, "experience": card })))
 }
 
@@ -3562,7 +3651,12 @@ async fn create_vault_project_handler(
     // Optionally enrich newly created README.md with user's description.
     let readme_path = project_dir.join("README.md");
     if let Ok(mut content) = std::fs::read_to_string(&readme_path) {
-        if let Some(desc) = req.description.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(desc) = req
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             content = content.replace("## 项目目标\n\n-", &format!("## 项目目标\n\n- {desc}"));
             let _ = astmora_core::domain::atomic_write_bytes(&readme_path, content.as_bytes());
         }
@@ -3589,7 +3683,9 @@ async fn create_vault_project_handler(
         .ok()
         .and_then(|docs| {
             docs.into_iter()
-                .find(|d| d.source_path.ends_with(&readme_source) || d.title.eq_ignore_ascii_case(&slug))
+                .find(|d| {
+                    d.source_path.ends_with(&readme_source) || d.title.eq_ignore_ascii_case(&slug)
+                })
                 .map(|d| d.id)
         });
 
@@ -3696,10 +3792,13 @@ async fn update_vault_config_handler(
         cfg.poll_interval_secs = poll_opt.map(|n| if n == 0 { 0 } else { n.clamp(15, 3600) });
     }
 
-    write_vault_path_config(&state.data_dir, &VaultPathConfig {
-        vault_dir: cfg.vault_dir.clone(),
-        poll_interval_secs: cfg.poll_interval_secs,
-    })
+    write_vault_path_config(
+        &state.data_dir,
+        &VaultPathConfig {
+            vault_dir: cfg.vault_dir.clone(),
+            poll_interval_secs: cfg.poll_interval_secs,
+        },
+    )
     .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     let new_root = vault_layout::resolve_vault_root(&state.data_dir);
@@ -3830,11 +3929,17 @@ mod tests {
     #[test]
     fn constant_time_token_comparison_accepts_only_exact_tokens() {
         let mut headers = HeaderMap::new();
-        headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer s3cret"));
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer s3cret"),
+        );
         assert!(bearer_token_matches(&headers, "s3cret"));
         assert!(!bearer_token_matches(&headers, "s3cre"));
         assert!(!bearer_token_matches(&headers, "s3cretX"));
-        headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer  s3cret "));
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer  s3cret "),
+        );
         assert!(bearer_token_matches(&headers, "s3cret"));
         assert!(!bearer_token_matches(&HeaderMap::new(), "s3cret"));
 
@@ -3867,7 +3972,10 @@ mod tests {
             StatusCode::BAD_REQUEST
         );
         assert_eq!(
-            validate_workspace_rel_path("a/../../etc/passwd").err().unwrap().0,
+            validate_workspace_rel_path("a/../../etc/passwd")
+                .err()
+                .unwrap()
+                .0,
             StatusCode::BAD_REQUEST
         );
         assert_eq!(
@@ -3883,11 +3991,17 @@ mod tests {
             StatusCode::FORBIDDEN
         );
         assert_eq!(
-            validate_workspace_rel_path("sub/.data/x.png").err().unwrap().0,
+            validate_workspace_rel_path("sub/.data/x.png")
+                .err()
+                .unwrap()
+                .0,
             StatusCode::FORBIDDEN
         );
         assert_eq!(
-            validate_workspace_rel_path("db/astmora.db").err().unwrap().0,
+            validate_workspace_rel_path("db/astmora.db")
+                .err()
+                .unwrap()
+                .0,
             StatusCode::FORBIDDEN
         );
         assert!(validate_workspace_rel_path(".gitignore").is_ok());
@@ -3908,15 +4022,27 @@ mod tests {
                 Body::empty(),
             );
             assert_eq!(
-                resp.headers().get("x-content-type-options").unwrap().to_str().unwrap(),
+                resp.headers()
+                    .get("x-content-type-options")
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
                 "nosniff"
             );
             assert_eq!(
-                resp.headers().get("content-security-policy").unwrap().to_str().unwrap(),
+                resp.headers()
+                    .get("content-security-policy")
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
                 "sandbox; default-src 'none'"
             );
             assert_eq!(
-                resp.headers().get(header::CACHE_CONTROL).unwrap().to_str().unwrap(),
+                resp.headers()
+                    .get(header::CACHE_CONTROL)
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
                 "private, max-age=3600"
             );
             assert!(resp.headers().contains_key(header::CONTENT_DISPOSITION));
@@ -3924,11 +4050,19 @@ mod tests {
 
         let img = build_media_image_response(vec![1, 2, 3], HeaderValue::from_static("image/webp"));
         assert_eq!(
-            img.headers().get("x-content-type-options").unwrap().to_str().unwrap(),
+            img.headers()
+                .get("x-content-type-options")
+                .unwrap()
+                .to_str()
+                .unwrap(),
             "nosniff"
         );
         assert_eq!(
-            img.headers().get("content-security-policy").unwrap().to_str().unwrap(),
+            img.headers()
+                .get("content-security-policy")
+                .unwrap()
+                .to_str()
+                .unwrap(),
             "sandbox; default-src 'none'"
         );
         assert_eq!(MEDIA_IMAGE_CACHE_CONTROL, "private, max-age=86400");
@@ -3939,7 +4073,11 @@ mod tests {
     fn upload_byte_cap_check_is_overflow_safe() {
         assert!(!upload_bytes_exceed_cap(0, 10, 10));
         assert!(upload_bytes_exceed_cap(0, 11, 10));
-        assert!(upload_bytes_exceed_cap(u64::MAX, 1, MAX_MEDIA_UPLOAD_FILE_BYTES));
+        assert!(upload_bytes_exceed_cap(
+            u64::MAX,
+            1,
+            MAX_MEDIA_UPLOAD_FILE_BYTES
+        ));
         assert!(!upload_bytes_exceed_cap(u64::MAX, 0, u64::MAX));
     }
 
@@ -3965,7 +4103,11 @@ mod tests {
         let dir = tmp_dir("text413");
         let body = multipart_body(&[
             ("file", Some("a.png"), b"hello".to_vec()),
-            ("title", None, vec![b'x'; MAX_MULTIPART_TEXT_FIELD_BYTES + 1024]),
+            (
+                "title",
+                None,
+                vec![b'x'; MAX_MULTIPART_TEXT_FIELD_BYTES + 1024],
+            ),
         ]);
         let mut mp = multipart_from(body).await;
         let err = stage_multipart_uploads(&mut mp, &dir).await.err().unwrap();
@@ -3997,7 +4139,10 @@ mod tests {
         let form = stage_multipart_uploads(&mut mp, &dir).await.unwrap();
         assert_eq!(form.staged.len(), 2);
         assert_eq!(form.title.as_deref(), Some("My Trip"));
-        assert_eq!(form.staged[0].sha256, format!("{:x}", Sha256::digest(b"hello")));
+        assert_eq!(
+            form.staged[0].sha256,
+            format!("{:x}", Sha256::digest(b"hello"))
+        );
         assert_eq!(form.staged[1].size_bytes, 6);
         assert_eq!(count_files(&dir), 2);
         drop(form); // simulates a failed ingest / early return

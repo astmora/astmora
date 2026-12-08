@@ -385,9 +385,18 @@ pub fn classify_extension(ext: &str) -> (&'static str, &'static str) {
 
         "pdf" => ("document", "application/pdf"),
         "epub" => ("document", "application/epub+zip"),
-        "doc" | "docx" => ("document", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
-        "xls" | "xlsx" => ("document", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
-        "ppt" | "pptx" => ("document", "application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+        "doc" | "docx" => (
+            "document",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ),
+        "xls" | "xlsx" => (
+            "document",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ),
+        "ppt" | "pptx" => (
+            "document",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        ),
 
         _ => ("other", "application/octet-stream"),
     }
@@ -398,14 +407,16 @@ pub fn is_supported_media_ext(ext: &str) -> bool {
 }
 
 pub fn sanitize_filename(raw: &str) -> String {
-    let base = raw
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or("unnamed")
-        .trim();
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("unnamed").trim();
     let mut cleaned: String = base
         .chars()
-        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | '\0' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '/' | '\\' | '\0' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+                )
+        })
         .collect();
     while cleaned.starts_with('.') {
         cleaned.remove(0);
@@ -449,7 +460,11 @@ fn unique_dest_path(dir: &Path, filename: &str) -> PathBuf {
             return next;
         }
     }
-    dir.join(format!("{}_{}", &Uuid::new_v4().simple().to_string()[..8], filename))
+    dir.join(format!(
+        "{}_{}",
+        &Uuid::new_v4().simple().to_string()[..8],
+        filename
+    ))
 }
 
 fn move_file_safely(src: &Path, dst: &Path) -> Result<(), String> {
@@ -474,7 +489,9 @@ pub fn hash_file_sha256(path: &Path) -> Result<String, String> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 65536];
     loop {
-        let n = f.read(&mut buf).map_err(|e| format!("read for sha256: {e}"))?;
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| format!("read for sha256: {e}"))?;
         if n == 0 {
             break;
         }
@@ -542,7 +559,11 @@ fn read_exif_ascii(tiff: &[u8], entry_off: usize, count: usize, le: bool) -> Opt
         .trim_end_matches('\0')
         .trim()
         .to_owned();
-    if s.is_empty() { None } else { Some(s) }
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
 }
 
 fn read_gps_dms(tiff: &[u8], entry_off: usize, count: usize, le: bool) -> Option<f64> {
@@ -570,13 +591,7 @@ fn normalize_exif_datetime(raw: &str) -> Option<String> {
     }
     let bytes = s.as_bytes();
     if bytes[4] == b':' && bytes[7] == b':' && bytes[10] == b' ' {
-        let iso = format!(
-            "{}-{}-{}T{}Z",
-            &s[0..4],
-            &s[5..7],
-            &s[8..10],
-            &s[11..19]
-        );
+        let iso = format!("{}-{}-{}T{}Z", &s[0..4], &s[5..7], &s[8..10], &s[11..19]);
         if DateTime::parse_from_rfc3339(&iso).is_ok() {
             return Some(iso);
         }
@@ -612,9 +627,15 @@ fn parse_tiff_exif(tiff: &[u8]) -> ExifInfo {
     if let Some(count) = read_u16(tiff, ifd0_off, le) {
         for i in 0..count.min(128) as usize {
             let off = ifd0_off + 2 + i * 12;
-            let Some(tag) = read_u16(tiff, off, le) else { break };
-            let Some(typ) = read_u16(tiff, off + 2, le) else { break };
-            let Some(cnt) = read_u32(tiff, off + 4, le) else { break };
+            let Some(tag) = read_u16(tiff, off, le) else {
+                break;
+            };
+            let Some(typ) = read_u16(tiff, off + 2, le) else {
+                break;
+            };
+            let Some(cnt) = read_u32(tiff, off + 4, le) else {
+                break;
+            };
             match tag {
                 0x010F if typ == 2 => info.make = read_exif_ascii(tiff, off, cnt as usize, le),
                 0x0110 if typ == 2 => info.model = read_exif_ascii(tiff, off, cnt as usize, le),
@@ -640,9 +661,15 @@ fn parse_tiff_exif(tiff: &[u8]) -> ExifInfo {
         if let Some(count) = read_u16(tiff, eoff, le) {
             for i in 0..count.min(128) as usize {
                 let off = eoff + 2 + i * 12;
-                let Some(tag) = read_u16(tiff, off, le) else { break };
-                let Some(typ) = read_u16(tiff, off + 2, le) else { break };
-                let Some(cnt) = read_u32(tiff, off + 4, le) else { break };
+                let Some(tag) = read_u16(tiff, off, le) else {
+                    break;
+                };
+                let Some(typ) = read_u16(tiff, off + 2, le) else {
+                    break;
+                };
+                let Some(cnt) = read_u32(tiff, off + 4, le) else {
+                    break;
+                };
                 if matches!(tag, 0x9003 | 0x9004) && typ == 2 {
                     if let Some(dt) = read_exif_ascii(tiff, off, cnt as usize, le)
                         .and_then(|s| normalize_exif_datetime(&s))
@@ -668,9 +695,15 @@ fn parse_tiff_exif(tiff: &[u8]) -> ExifInfo {
         if let Some(count) = read_u16(tiff, goff, le) {
             for i in 0..count.min(64) as usize {
                 let off = goff + 2 + i * 12;
-                let Some(tag) = read_u16(tiff, off, le) else { break };
-                let Some(typ) = read_u16(tiff, off + 2, le) else { break };
-                let Some(cnt) = read_u32(tiff, off + 4, le) else { break };
+                let Some(tag) = read_u16(tiff, off, le) else {
+                    break;
+                };
+                let Some(typ) = read_u16(tiff, off + 2, le) else {
+                    break;
+                };
+                let Some(cnt) = read_u32(tiff, off + 4, le) else {
+                    break;
+                };
                 match tag {
                     0x0001 if typ == 2 => lat_ref = read_exif_ascii(tiff, off, cnt as usize, le),
                     0x0002 if typ == 5 => lat_val = read_gps_dms(tiff, off, cnt as usize, le),
@@ -774,7 +807,10 @@ fn parse_fps_ratio(raw: &str) -> Option<f64> {
         }
         return None;
     }
-    trimmed.parse::<f64>().ok().filter(|v| *v > 0.0 && *v <= 240.0)
+    trimmed
+        .parse::<f64>()
+        .ok()
+        .filter(|v| *v > 0.0 && *v <= 240.0)
 }
 
 async fn run_ffprobe(path: &Path) -> Option<Value> {
@@ -940,10 +976,26 @@ async fn probe_and_build_thumbnails(
         if ext != "svg" {
             let sm_rel = format!("thumbs/{asset_id}_sm.webp");
             let md_rel = format!("thumbs/{asset_id}_md.webp");
-            if run_ffmpeg_thumb(abs_path, &thumbs_dir.join(format!("{asset_id}_sm.webp")), 480, None, 80).await {
+            if run_ffmpeg_thumb(
+                abs_path,
+                &thumbs_dir.join(format!("{asset_id}_sm.webp")),
+                480,
+                None,
+                80,
+            )
+            .await
+            {
                 meta.thumb_rel_path = Some(sm_rel);
             }
-            if run_ffmpeg_thumb(abs_path, &thumbs_dir.join(format!("{asset_id}_md.webp")), 1440, None, 84).await {
+            if run_ffmpeg_thumb(
+                abs_path,
+                &thumbs_dir.join(format!("{asset_id}_md.webp")),
+                1440,
+                None,
+                84,
+            )
+            .await
+            {
                 meta.preview_rel_path = Some(md_rel);
             }
         }
@@ -1085,7 +1137,6 @@ pub fn media_trash_dir(vault_root: &Path) -> PathBuf {
 }
 
 impl MindStore {
-
     /// Ensure human-readable Vault directories exist and seed the system media libraries.
     pub fn init_media_vault(&self, vault_root: &Path) -> Result<(), String> {
         let cache_dir = media_cache_dir(vault_root);
@@ -1499,7 +1550,11 @@ impl MindStore {
     }
 
     /// Unmount an external library (index-only; NEVER touches external files on disk!).
-    pub fn delete_external_media_library(&self, id: &str, vault_root: &Path) -> Result<usize, String> {
+    pub fn delete_external_media_library(
+        &self,
+        id: &str,
+        vault_root: &Path,
+    ) -> Result<usize, String> {
         let lib = self
             .get_media_library(id)?
             .ok_or_else(|| format!("library `{id}` not found"))?;
@@ -1514,7 +1569,9 @@ impl MindStore {
             )
             .map_err(|e| e.to_string())?;
         let assets: Vec<(String, Option<String>, Option<String>, Option<String>)> = stmt
-            .query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .query_map(params![id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
             .map_err(|e| e.to_string())?
             .flatten()
             .collect();
@@ -1524,22 +1581,45 @@ impl MindStore {
             for rel in [t, p, po].into_iter().flatten() {
                 let _ = std::fs::remove_file(cache_dir.join(rel));
             }
-            let _ = conn.execute("DELETE FROM media_assets_fts WHERE asset_id = ?1", params![aid]);
-            let _ = conn.execute("DELETE FROM media_album_items WHERE asset_id = ?1", params![aid]);
-            let _ = conn.execute("DELETE FROM media_note_links WHERE asset_id = ?1", params![aid]);
-            let _ = conn.execute("DELETE FROM media_vectors WHERE asset_id = ?1", params![aid]);
-            let _ = conn.execute("DELETE FROM media_ai_state WHERE asset_id = ?1", params![aid]);
-            if let Ok(mut kstmt) = conn.prepare("SELECT rel_path FROM media_keyframes WHERE asset_id = ?1") {
+            let _ = conn.execute(
+                "DELETE FROM media_assets_fts WHERE asset_id = ?1",
+                params![aid],
+            );
+            let _ = conn.execute(
+                "DELETE FROM media_album_items WHERE asset_id = ?1",
+                params![aid],
+            );
+            let _ = conn.execute(
+                "DELETE FROM media_note_links WHERE asset_id = ?1",
+                params![aid],
+            );
+            let _ = conn.execute(
+                "DELETE FROM media_vectors WHERE asset_id = ?1",
+                params![aid],
+            );
+            let _ = conn.execute(
+                "DELETE FROM media_ai_state WHERE asset_id = ?1",
+                params![aid],
+            );
+            if let Ok(mut kstmt) =
+                conn.prepare("SELECT rel_path FROM media_keyframes WHERE asset_id = ?1")
+            {
                 if let Ok(krows) = kstmt.query_map(params![aid], |r| r.get::<_, String>(0)) {
                     for krel in krows.flatten() {
                         let _ = std::fs::remove_file(cache_dir.join(krel));
                     }
                 }
             }
-            let _ = conn.execute("DELETE FROM media_keyframes WHERE asset_id = ?1", params![aid]);
+            let _ = conn.execute(
+                "DELETE FROM media_keyframes WHERE asset_id = ?1",
+                params![aid],
+            );
         }
-        conn.execute("DELETE FROM media_assets WHERE library_id = ?1", params![id])
-            .map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM media_assets WHERE library_id = ?1",
+            params![id],
+        )
+        .map_err(|e| e.to_string())?;
         conn.execute("DELETE FROM media_libraries WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;
         Ok(assets.len())
@@ -1948,7 +2028,9 @@ impl MindStore {
         let order_sql = match filter.sort.as_deref().unwrap_or("newest") {
             "oldest" => "ORDER BY COALESCE(a.taken_at, a.created_at) ASC, a.created_at ASC",
             "size_desc" => "ORDER BY a.size_bytes DESC, a.created_at DESC",
-            "name_asc" => "ORDER BY LOWER(COALESCE(NULLIF(a.title, ''), a.filename)) ASC, a.created_at DESC",
+            "name_asc" => {
+                "ORDER BY LOWER(COALESCE(NULLIF(a.title, ''), a.filename)) ASC, a.created_at DESC"
+            }
             _ => "ORDER BY COALESCE(a.taken_at, a.created_at) DESC, a.created_at DESC",
         };
 
@@ -1965,15 +2047,30 @@ impl MindStore {
             _ => clauses.push("a.triage_status != 'trashed'".to_owned()),
         }
 
-        if let Some(sp) = filter.space.as_deref().map(str::trim).filter(|s| !s.is_empty() && *s != "all") {
+        if let Some(sp) = filter
+            .space
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "all")
+        {
             bound.push(sp.to_owned().into());
             clauses.push(format!("a.space = ?{}", bound.len()));
         }
-        if let Some(lib_id) = filter.library_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(lib_id) = filter
+            .library_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             bound.push(lib_id.to_owned().into());
             clauses.push(format!("a.library_id = ?{}", bound.len()));
         }
-        if let Some(kind) = filter.media_kind.as_deref().map(str::trim).filter(|s| !s.is_empty() && *s != "all") {
+        if let Some(kind) = filter
+            .media_kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "all")
+        {
             bound.push(kind.to_owned().into());
             clauses.push(format!("a.media_kind = ?{}", bound.len()));
         }
@@ -1986,7 +2083,12 @@ impl MindStore {
             clauses.push("COALESCE(a.agent_visible_override, l.agent_visible) = 1".to_owned());
             clauses.push("a.triage_status != 'trashed'".to_owned());
         }
-        if let Some(alb_id) = filter.album_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(alb_id) = filter
+            .album_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             bound.push(alb_id.to_owned().into());
             clauses.push(format!(
                 "EXISTS (SELECT 1 FROM media_album_items ai WHERE ai.asset_id = a.id AND ai.album_id = ?{})",
@@ -1994,7 +2096,12 @@ impl MindStore {
             ));
         }
 
-        if let Some(q) = filter.query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(q) = filter
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let fts_q = build_fts_query(q);
             let like_pat = format!("%{}%", q.to_lowercase());
             if let Some(fts_str) = fts_q.filter(|s| !s.is_empty()) {
@@ -2056,11 +2163,16 @@ impl MindStore {
 
         if has_tag_filter {
             items.retain(|asset| {
-                let lower_tags: Vec<String> = asset.tags.iter().map(|t| t.trim().to_lowercase()).collect();
+                let lower_tags: Vec<String> =
+                    asset.tags.iter().map(|t| t.trim().to_lowercase()).collect();
                 if tag_mode_or {
-                    required_tags.iter().any(|req_t| lower_tags.iter().any(|t| t == req_t))
+                    required_tags
+                        .iter()
+                        .any(|req_t| lower_tags.iter().any(|t| t == req_t))
                 } else {
-                    required_tags.iter().all(|req_t| lower_tags.iter().any(|t| t == req_t))
+                    required_tags
+                        .iter()
+                        .all(|req_t| lower_tags.iter().any(|t| t == req_t))
                 }
             });
             items = items.into_iter().skip(offset).take(limit).collect();
@@ -2126,7 +2238,10 @@ impl MindStore {
     }
 
     /// Return disk path & MIME type for streaming file or thumbnail.
-    pub fn get_media_file_path(&self, id: &str) -> Result<Option<(PathBuf, String, String)>, String> {
+    pub fn get_media_file_path(
+        &self,
+        id: &str,
+    ) -> Result<Option<(PathBuf, String, String)>, String> {
         let conn = self.conn().lock().expect("mind sqlite poisoned");
         conn.query_row(
             "SELECT abs_path, mime_type, filename FROM media_assets WHERE id = ?1",
@@ -2188,11 +2303,7 @@ impl MindStore {
     // UPDATE, INBOX ORGANIZE (PHYSICAL FILING), TRASH / RESTORE / PURGE
     // ========================================================================
 
-    pub fn update_media_asset(
-        &self,
-        id: &str,
-        req: &UpdateAssetReq,
-    ) -> Result<MediaAsset, String> {
+    pub fn update_media_asset(&self, id: &str, req: &UpdateAssetReq) -> Result<MediaAsset, String> {
         let now = Utc::now().to_rfc3339();
         {
             let conn = self.conn().lock().expect("mind sqlite poisoned");
@@ -2201,7 +2312,16 @@ impl MindStore {
                     "SELECT title, caption, ocr_text, tags_json, starred, agent_visible_override
                      FROM media_assets WHERE id = ?1",
                     params![id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    },
                 )
                 .optional()
                 .map_err(|e| e.to_string())?;
@@ -2212,8 +2332,9 @@ impl MindStore {
             let caption = req.caption.clone().unwrap_or(cur_cap);
             let ocr_text = req.ocr_text.clone().unwrap_or(cur_ocr);
             let tags_json = match &req.tags {
-                Some(t) => serde_json::to_string(&normalize_tags(t))
-                    .unwrap_or_else(|_| "[]".to_owned()),
+                Some(t) => {
+                    serde_json::to_string(&normalize_tags(t)).unwrap_or_else(|_| "[]".to_owned())
+                }
                 None => cur_tags,
             };
             let starred = req
@@ -2441,7 +2562,11 @@ impl MindStore {
             }
         }
 
-        let next_status = if space == "inbox" { "inbox" } else { "organized" };
+        let next_status = if space == "inbox" {
+            "inbox"
+        } else {
+            "organized"
+        };
         let now = Utc::now().to_rfc3339();
         let conn = self.conn().lock().expect("mind sqlite poisoned");
         conn.execute(
@@ -2489,19 +2614,36 @@ impl MindStore {
         if storage_mode == "managed" {
             let _ = std::fs::remove_file(&abs_path);
         }
-        let _ = conn.execute("DELETE FROM media_assets_fts WHERE asset_id = ?1", params![id]);
-        let _ = conn.execute("DELETE FROM media_album_items WHERE asset_id = ?1", params![id]);
-        let _ = conn.execute("DELETE FROM media_note_links WHERE asset_id = ?1", params![id]);
+        let _ = conn.execute(
+            "DELETE FROM media_assets_fts WHERE asset_id = ?1",
+            params![id],
+        );
+        let _ = conn.execute(
+            "DELETE FROM media_album_items WHERE asset_id = ?1",
+            params![id],
+        );
+        let _ = conn.execute(
+            "DELETE FROM media_note_links WHERE asset_id = ?1",
+            params![id],
+        );
         let _ = conn.execute("DELETE FROM media_vectors WHERE asset_id = ?1", params![id]);
-        let _ = conn.execute("DELETE FROM media_ai_state WHERE asset_id = ?1", params![id]);
-        if let Ok(mut kstmt) = conn.prepare("SELECT rel_path FROM media_keyframes WHERE asset_id = ?1") {
+        let _ = conn.execute(
+            "DELETE FROM media_ai_state WHERE asset_id = ?1",
+            params![id],
+        );
+        if let Ok(mut kstmt) =
+            conn.prepare("SELECT rel_path FROM media_keyframes WHERE asset_id = ?1")
+        {
             if let Ok(krows) = kstmt.query_map(params![id], |r| r.get::<_, String>(0)) {
                 for krel in krows.flatten() {
                     let _ = std::fs::remove_file(cache_dir.join(krel));
                 }
             }
         }
-        let _ = conn.execute("DELETE FROM media_keyframes WHERE asset_id = ?1", params![id]);
+        let _ = conn.execute(
+            "DELETE FROM media_keyframes WHERE asset_id = ?1",
+            params![id],
+        );
         conn.execute("DELETE FROM media_assets WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;
         Ok(())
@@ -2675,13 +2817,20 @@ impl MindStore {
 
     pub fn delete_media_album(&self, id: &str) -> Result<(), String> {
         let conn = self.conn().lock().expect("mind sqlite poisoned");
-        let _ = conn.execute("DELETE FROM media_album_items WHERE album_id = ?1", params![id]);
+        let _ = conn.execute(
+            "DELETE FROM media_album_items WHERE album_id = ?1",
+            params![id],
+        );
         conn.execute("DELETE FROM media_albums WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;
         Ok(())
     }
 
-    pub fn add_assets_to_album(&self, album_id: &str, asset_ids: &[String]) -> Result<usize, String> {
+    pub fn add_assets_to_album(
+        &self,
+        album_id: &str,
+        asset_ids: &[String],
+    ) -> Result<usize, String> {
         let now = Utc::now().to_rfc3339();
         let conn = self.conn().lock().expect("mind sqlite poisoned");
         let mut added = 0usize;
@@ -2705,7 +2854,11 @@ impl MindStore {
         Ok(added)
     }
 
-    pub fn remove_assets_from_album(&self, album_id: &str, asset_ids: &[String]) -> Result<usize, String> {
+    pub fn remove_assets_from_album(
+        &self,
+        album_id: &str,
+        asset_ids: &[String],
+    ) -> Result<usize, String> {
         let conn = self.conn().lock().expect("mind sqlite poisoned");
         let mut removed = 0usize;
         for aid in asset_ids {
@@ -2728,8 +2881,11 @@ impl MindStore {
         let embeds = extract_media_embeds_from_markdown(raw_content);
         let now = Utc::now().to_rfc3339();
         let conn = self.conn().lock().expect("mind sqlite poisoned");
-        conn.execute("DELETE FROM media_note_links WHERE doc_id = ?1", params![doc_id])
-            .map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM media_note_links WHERE doc_id = ?1",
+            params![doc_id],
+        )
+        .map_err(|e| e.to_string())?;
         let mut linked = 0usize;
         for raw_ref in embeds {
             let asset_id: Option<String> = conn
@@ -2786,8 +2942,14 @@ impl MindStore {
             .to_owned();
 
         let mut meta_lines = vec![
-            format!("- **素材文件**：`{}`（{}）", asset.filename, asset.media_kind),
-            format!("- **所属空间**：`{}` / `{}`", asset.space, asset.library_name),
+            format!(
+                "- **素材文件**：`{}`（{}）",
+                asset.filename, asset.media_kind
+            ),
+            format!(
+                "- **所属空间**：`{}` / `{}`",
+                asset.space, asset.library_name
+            ),
         ];
         if let Some(ref t) = asset.taken_at {
             meta_lines.push(format!("- **拍摄 / 创建时间**：`{t}`"));
@@ -2829,7 +2991,11 @@ impl MindStore {
                 &outcome.document.id,
                 None,
                 None,
-                if asset.tags.is_empty() { None } else { Some(asset.tags.clone()) },
+                if asset.tags.is_empty() {
+                    None
+                } else {
+                    Some(asset.tags.clone())
+                },
                 if asset.starred { Some(true) } else { None },
                 None,
             ) {
@@ -3070,9 +3236,13 @@ pub(crate) fn sync_media_fts_locked(conn: &Connection, asset_id: &str) -> Result
         )
         .optional()
         .map_err(|e| e.to_string())?;
-    conn.execute("DELETE FROM media_assets_fts WHERE asset_id = ?1", params![asset_id])
-        .map_err(|e| e.to_string())?;
-    let Some((space, filename, title, caption, ocr_text, tags_json, make, model, kind)) = row else {
+    conn.execute(
+        "DELETE FROM media_assets_fts WHERE asset_id = ?1",
+        params![asset_id],
+    )
+    .map_err(|e| e.to_string())?;
+    let Some((space, filename, title, caption, ocr_text, tags_json, make, model, kind)) = row
+    else {
         return Ok(());
     };
     let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();

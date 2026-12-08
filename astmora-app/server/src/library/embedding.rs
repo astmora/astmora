@@ -157,6 +157,67 @@ impl Embedder {
         embed_local(text)
     }
 
+    /// Batch-embed multiple documents with chunked remote `/v1/embeddings` requests (16 items/batch),
+    /// falling back per-item to `embed_local` when offline or on remote failure.
+    pub async fn embed_batch(&self, texts: &[String]) -> Vec<Vec<f32>> {
+        if texts.is_empty() {
+            return Vec::new();
+        }
+        let (Some(endpoint), Some(model)) = (self.endpoint.as_deref(), self.model.as_deref())
+        else {
+            return texts.iter().map(|t| embed_local(t)).collect();
+        };
+
+        let mut results: Vec<Option<Vec<f32>>> = vec![None; texts.len()];
+        let mut misses: Vec<(usize, String, String)> = Vec::new();
+        for (idx, text) in texts.iter().enumerate() {
+            let key = format!("doc:{}", text.trim());
+            if let Some(cached) = self.cache_get(&key) {
+                results[idx] = Some(cached);
+            } else {
+                misses.push((idx, key, text.clone()));
+            }
+        }
+
+        for chunk in misses.chunks(16) {
+            let inputs: Vec<String> = chunk
+                .iter()
+                .map(|(_, _, t)| t.chars().take(4000).collect::<String>())
+                .collect();
+            match self.embed_remote_batch(endpoint, model, &inputs).await {
+                Ok(vecs) if vecs.len() == chunk.len() => {
+                    for ((idx, key, text), vec) in chunk.iter().zip(vecs.into_iter()) {
+                        if !vec.is_empty() {
+                            self.cache_put(key.clone(), vec.clone());
+                            results[*idx] = Some(vec);
+                        } else {
+                            results[*idx] = Some(embed_local(text));
+                        }
+                    }
+                }
+                _ => {
+                    // Fallback per item (allows partial remote recovery or clean local fallback)
+                    for (idx, key, text) in chunk {
+                        let vec = match self.embed_remote(endpoint, model, text).await {
+                            Ok(v) if !v.is_empty() => {
+                                self.cache_put(key.clone(), v.clone());
+                                v
+                            }
+                            _ => embed_local(text),
+                        };
+                        results[*idx] = Some(vec);
+                    }
+                }
+            }
+        }
+
+        results
+            .into_iter()
+            .enumerate()
+            .map(|(i, opt)| opt.unwrap_or_else(|| embed_local(&texts[i])))
+            .collect()
+    }
+
     /// Embed a search query with asymmetric instruction prefix when using models such as
     /// Qwen3-Embedding or E5; falls back cleanly to raw local dense projection offline.
     pub async fn embed_query(&self, query: &str) -> Vec<f32> {
@@ -178,12 +239,17 @@ impl Embedder {
 
     /// Fail-open query embedding bounded by `timeout`: returns `Some(vec)` immediately when offline/local
     /// or cached, `Some(vec)` on remote hit before deadline, or `None` on timeout/remote error so FTS5 still runs.
-    pub async fn embed_query_with_timeout(&self, query: &str, timeout: Duration) -> Option<Vec<f32>> {
+    pub async fn embed_query_with_timeout(
+        &self,
+        query: &str,
+        timeout: Duration,
+    ) -> Option<Vec<f32>> {
         let clean = query.trim();
         if clean.is_empty() {
             return None;
         }
-        let (Some(endpoint), Some(model)) = (self.endpoint.as_deref(), self.model.as_deref()) else {
+        let (Some(endpoint), Some(model)) = (self.endpoint.as_deref(), self.model.as_deref())
+        else {
             return Some(embed_local(clean));
         };
         let formatted = format_query_for_model(model, clean);
@@ -237,6 +303,65 @@ impl Embedder {
         l2_normalize(&mut out);
         Ok(out)
     }
+
+    async fn embed_remote_batch(
+        &self,
+        endpoint: &str,
+        model: &str,
+        inputs: &[String],
+    ) -> Result<Vec<Vec<f32>>, String> {
+        if inputs.len() == 1 {
+            return Ok(vec![self.embed_remote(endpoint, model, &inputs[0]).await?]);
+        }
+        let url = if endpoint.ends_with("/embeddings") {
+            endpoint.to_owned()
+        } else {
+            format!("{}/embeddings", endpoint.trim_end_matches('/'))
+        };
+        let mut req = self.http.post(&url).json(&json!({
+            "model": model,
+            "input": inputs,
+        }));
+        if let Some(key) = self.api_key.as_deref() {
+            req = req.bearer_auth(key);
+        }
+        let resp = req.send().await.map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("embed batch HTTP {}", resp.status()));
+        }
+        let body: Value = resp.json().await.map_err(|e| e.to_string())?;
+        let data = body
+            .get("data")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing batch data array".to_owned())?;
+        if data.len() != inputs.len() {
+            return Err(format!(
+                "embed batch length mismatch: expected {}, got {}",
+                inputs.len(),
+                data.len()
+            ));
+        }
+        let mut indexed: Vec<(usize, Vec<f32>)> = Vec::with_capacity(data.len());
+        for (fallback_idx, item) in data.iter().enumerate() {
+            let idx = item
+                .get("index")
+                .and_then(Value::as_u64)
+                .map(|u| u as usize)
+                .unwrap_or(fallback_idx);
+            let arr = item
+                .get("embedding")
+                .and_then(Value::as_array)
+                .ok_or_else(|| "missing batch embedding array".to_owned())?;
+            let mut vec: Vec<f32> = arr
+                .iter()
+                .filter_map(|v| v.as_f64().map(|f| f as f32))
+                .collect();
+            l2_normalize(&mut vec);
+            indexed.push((idx, vec));
+        }
+        indexed.sort_by_key(|(idx, _)| *idx);
+        Ok(indexed.into_iter().map(|(_, v)| v).collect())
+    }
 }
 
 fn format_query_for_model(model: &str, query: &str) -> String {
@@ -273,7 +398,11 @@ pub fn embed_local(text: &str) -> Vec<f32> {
         if tok.is_empty() {
             continue;
         }
-        let weight = if tok.chars().count() >= 2 { 1.4_f32 } else { 0.6_f32 };
+        let weight = if tok.chars().count() >= 2 {
+            1.4_f32
+        } else {
+            0.6_f32
+        };
         project_feature(&mut vec, tok, weight);
         // Subword trigrams for ASCII words >= 4 chars (helps morphological similarity).
         if tok.is_ascii() && tok.len() >= 4 {
@@ -306,14 +435,68 @@ pub fn embed_local(text: &str) -> Vec<f32> {
 }
 
 const CONCEPT_CLUSTERS: &[(&str, &[&str])] = &[
-    ("__c:deploy", &["蓝绿", "灰度", "发布", "部署", "切流", "deploy", "release", "rollout", "canary"]),
-    ("__c:port", &["端口", "监听", "port", "listen", "bind", "8000", "8100", "8200"]),
-    ("__c:auth", &["认证", "鉴权", "令牌", "token", "bearer", "password", "secret", "密钥", "凭据"]),
-    ("__c:build", &["编译", "构建", "cargo", "tauri", "vite", "npm", "build", "compile"]),
-    ("__c:db", &["数据库", "sqlite", "fts5", "mysql", "postgres", "sql", "表", "索引"]),
-    ("__c:device", &["设备", "桌面", "windows", "linux", "android", "work-m", "远程", "接入"]),
-    ("__c:memory", &["记忆", "遗忘", "冲突", "知识库", "文档", "memory", "knowledge", "wiki"]),
-    ("__c:pref", &["偏好", "习惯", "不要", "禁止", "必须", "规则", "prefer", "never", "always"]),
+    (
+        "__c:deploy",
+        &[
+            "蓝绿", "灰度", "发布", "部署", "切流", "deploy", "release", "rollout", "canary",
+        ],
+    ),
+    (
+        "__c:port",
+        &[
+            "端口", "监听", "port", "listen", "bind", "8000", "8100", "8200",
+        ],
+    ),
+    (
+        "__c:auth",
+        &[
+            "认证", "鉴权", "令牌", "token", "bearer", "password", "secret", "密钥", "凭据",
+        ],
+    ),
+    (
+        "__c:build",
+        &[
+            "编译", "构建", "cargo", "tauri", "vite", "npm", "build", "compile",
+        ],
+    ),
+    (
+        "__c:db",
+        &[
+            "数据库",
+            "sqlite",
+            "fts5",
+            "mysql",
+            "postgres",
+            "sql",
+            "表",
+            "索引",
+        ],
+    ),
+    (
+        "__c:device",
+        &[
+            "设备", "桌面", "windows", "linux", "android", "work-m", "远程", "接入",
+        ],
+    ),
+    (
+        "__c:memory",
+        &[
+            "记忆",
+            "遗忘",
+            "冲突",
+            "知识库",
+            "文档",
+            "memory",
+            "knowledge",
+            "wiki",
+        ],
+    ),
+    (
+        "__c:pref",
+        &[
+            "偏好", "习惯", "不要", "禁止", "必须", "规则", "prefer", "never", "always",
+        ],
+    ),
 ];
 
 fn project_feature(vec: &mut [f32], feature: &str, weight: f32) {
@@ -349,10 +532,7 @@ pub fn l2_normalize(vec: &mut [f32]) {
 }
 
 pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
-    if a.is_empty() || a.len() != b.len() {
-        return 0.0;
-    }
-    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+    astmora_core::memory::dot_f32_unrolled(a, b)
 }
 
 pub fn encode_vec_bytes(vec: &[f32]) -> Vec<u8> {

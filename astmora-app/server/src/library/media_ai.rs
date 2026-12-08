@@ -15,11 +15,12 @@ use uuid::Uuid;
 use astmora_core::{
     domain::build_fts_query,
     llm::ImageAttachment,
+    memory::cosine_similarity_f32_le_bytes,
 };
 
 use super::{
     agents::MindAgentTeam,
-    embedding::{cosine_similarity, decode_vec_bytes, encode_vec_bytes},
+    embedding::encode_vec_bytes,
     media::{binary_exists_in_path, sync_media_fts_locked, MediaAsset},
     store::MindStore,
 };
@@ -192,7 +193,9 @@ async fn prepare_vlm_jpeg_attachment(src: &Path, cache_dir: &Path) -> Option<Ima
             .unwrap_or("")
             .to_ascii_lowercase();
         if matches!(ext.as_str(), "jpg" | "jpeg" | "png")
-            && std::fs::metadata(src).map(|m| m.len() <= 2_500_000).unwrap_or(false)
+            && std::fs::metadata(src)
+                .map(|m| m.len() <= 2_500_000)
+                .unwrap_or(false)
         {
             std::fs::read(src).ok()?
         } else {
@@ -271,7 +274,9 @@ fn heuristic_triage_suggestion(asset: &MediaAsset, ocr_text: &str) -> (String, S
         .filter(|kw| lower_ocr.contains(**kw) || lower_name.contains(**kw))
         .count();
 
-    let personal_doc_keywords = ["发票", "账单", "合同", "体检", "护照", "机票", "酒店", "保单", "receipt", "invoice"];
+    let personal_doc_keywords = [
+        "发票", "账单", "合同", "体检", "护照", "机票", "酒店", "保单", "receipt", "invoice",
+    ];
     let personal_doc_hits = personal_doc_keywords
         .iter()
         .filter(|kw| lower_ocr.contains(**kw) || lower_name.contains(**kw))
@@ -492,7 +497,10 @@ pub async fn analyze_media_asset(
         match asset.media_kind.as_str() {
             "image" => {
                 // Convert to clean temp JPEG if webp/heic/avif so tesseract reads reliably
-                let ocr_src = if matches!(asset.ext.as_str(), "jpg" | "jpeg" | "png" | "bmp" | "tif" | "tiff") {
+                let ocr_src = if matches!(
+                    asset.ext.as_str(),
+                    "jpg" | "jpeg" | "png" | "bmp" | "tif" | "tiff"
+                ) {
                     abs_path.clone()
                 } else {
                     let tmp = cache_dir.join(format!("ocr_tmp_{}.jpg", Uuid::new_v4().simple()));
@@ -523,30 +531,46 @@ pub async fn analyze_media_asset(
                 // Clear old keyframes for this asset
                 {
                     let conn = store.conn().lock().expect("mind sqlite poisoned");
-                    if let Ok(mut stmt) = conn.prepare("SELECT rel_path FROM media_keyframes WHERE asset_id = ?1") {
-                        if let Ok(rows) = stmt.query_map(params![asset_id], |r| r.get::<_, String>(0)) {
+                    if let Ok(mut stmt) =
+                        conn.prepare("SELECT rel_path FROM media_keyframes WHERE asset_id = ?1")
+                    {
+                        if let Ok(rows) =
+                            stmt.query_map(params![asset_id], |r| r.get::<_, String>(0))
+                        {
                             for rel in rows.flatten() {
                                 let _ = std::fs::remove_file(cache_dir.join(rel));
                             }
                         }
                     }
-                    let _ = conn.execute("DELETE FROM media_keyframes WHERE asset_id = ?1", params![asset_id]);
+                    let _ = conn.execute(
+                        "DELETE FROM media_keyframes WHERE asset_id = ?1",
+                        params![asset_id],
+                    );
                 }
 
                 let mut kf_ocr_snippets = Vec::new();
                 for (idx, ratio) in ratios.iter().enumerate() {
                     let ts_ms = ((dur_ms as f64) * ratio).round() as i64;
                     let seek_secs = ts_ms as f64 / 1000.0;
-                    let kf_id = format!("kf_{}_{}", &asset_id[asset_id.len().saturating_sub(8)..], idx);
+                    let kf_id = format!(
+                        "kf_{}_{}",
+                        &asset_id[asset_id.len().saturating_sub(8)..],
+                        idx
+                    );
                     let rel_path = format!("keyframes/{asset_id}_kf_{idx}.jpg");
                     let full_path = cache_dir.join(&rel_path);
-                    if extract_single_jpeg_frame(&abs_path, &full_path, 960, Some(seek_secs)).await {
+                    if extract_single_jpeg_frame(&abs_path, &full_path, 960, Some(seek_secs)).await
+                    {
                         keyframes_extracted += 1;
                         let kf_ocr = run_tesseract_ocr(&full_path).await.unwrap_or_default();
                         if !kf_ocr.is_empty() {
                             used_local_ocr = true;
                             let snippet: String = kf_ocr.chars().take(240).collect();
-                            kf_ocr_snippets.push(format!("[{}] {}", format_ts_mmss(ts_ms), snippet));
+                            kf_ocr_snippets.push(format!(
+                                "[{}] {}",
+                                format_ts_mmss(ts_ms),
+                                snippet
+                            ));
                         }
                         let conn = store.conn().lock().expect("mind sqlite poisoned");
                         let _ = conn.execute(
@@ -679,7 +703,11 @@ pub async fn analyze_media_asset(
         asset.space
     );
     let vec = store.embedder().embed(&combined_for_vec).await;
-    let status = if used_vlm { "indexed_vlm" } else { "indexed_local" };
+    let status = if used_vlm {
+        "indexed_vlm"
+    } else {
+        "indexed_local"
+    };
     let tags_json = serde_json::to_string(&merged_tags).unwrap_or_else(|_| "[]".to_owned());
 
     {
@@ -874,26 +902,34 @@ impl MindStore {
                 }
             }
 
-            // 3. Dense vector cosine similarity (for indexed assets)
+            // 3. Dense vector cosine similarity (zero-alloc LE scan, no LIMIT 300 blind spot)
+            let vec_min_cos: f32 = if self.embedder().is_remote_enabled() {
+                0.38
+            } else {
+                0.24
+            };
             let vec_sql = format!(
                 "SELECT v.asset_id, v.vec_blob
                  FROM media_vectors v
                  JOIN media_assets a ON a.id = v.asset_id
                  JOIN media_libraries l ON l.id = a.library_id
-                 WHERE {privacy_clause}
-                 LIMIT 300"
+                 WHERE {privacy_clause}"
             );
-            if let Ok(mut stmt) = conn.prepare(&vec_sql) {
-                if let Ok(rows) = stmt.query_map([], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
-                }) {
-                    for (aid, blob) in rows.flatten() {
-                        let v = decode_vec_bytes(&blob);
-                        let sim = cosine_similarity(&q_vec, &v);
-                        if sim >= 0.28 {
-                            let entry = scores.entry(aid).or_insert((0.0, HashSet::new()));
-                            entry.0 += sim * 0.45;
-                            entry.1.insert("语义向量");
+            if !q_vec.is_empty() {
+                if let Ok(mut stmt) = conn.prepare(&vec_sql) {
+                    if let Ok(rows) = stmt.query_map([], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+                    }) {
+                        for (aid, blob) in rows.flatten() {
+                            if blob.len() != q_vec.len() * 4 {
+                                continue;
+                            }
+                            let sim = cosine_similarity_f32_le_bytes(&q_vec, &blob);
+                            if sim >= vec_min_cos {
+                                let entry = scores.entry(aid).or_insert((0.0, HashSet::new()));
+                                entry.0 += sim * 0.45;
+                                entry.1.insert("语义向量");
+                            }
                         }
                     }
                 }

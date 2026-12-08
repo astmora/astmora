@@ -243,7 +243,9 @@ async fn gate_3_promotion_gate_guard() -> EvalGateResult {
 
         match attempt {
             Ok(_) => Err("Promotion Gate FAILED to reject unverified inferred memory!".to_owned()),
-            Err(msg) => Ok(format!("Promotion Gate blocked unverified memory cleanly: {msg}")),
+            Err(msg) => Ok(format!(
+                "Promotion Gate blocked unverified memory cleanly: {msg}"
+            )),
         }
     }
     .await;
@@ -320,6 +322,7 @@ async fn gate_4_forward_loop_memory_to_kb() -> EvalGateResult {
                 scope: scope_ctx("dev", Some("astmora")),
                 query: "Tauri custom-protocol 构建".to_owned(),
                 collection_id: None,
+                path_prefix: None,
                 limit: 5,
             })
             .await?;
@@ -497,7 +500,10 @@ async fn gate_6_lineage_cascade_and_undo() -> EvalGateResult {
             .get_document(&promo.document.id)?
             .ok_or_else(|| "distilled doc missing".to_owned())?;
         if doc.status != "needs_review" {
-            return Err(format!("expected doc status=needs_review, got {}", doc.status));
+            return Err(format!(
+                "expected doc status=needs_review, got {}",
+                doc.status
+            ));
         }
 
         let snaps = store.list_snapshots(10)?;

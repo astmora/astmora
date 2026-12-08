@@ -4,7 +4,8 @@ use async_trait::async_trait;
 
 use astmora_core::runtime::{
     KnowledgeCapabilities, KnowledgeHit, KnowledgeProvider, KnowledgeSearchRequest,
-    KnowledgeSectionContent, KnowledgeSectionRequest, MemoryScopeContext, PreTurnRecallRequest,
+    KnowledgeSectionContent, KnowledgeSectionRequest, KnowledgeTreeRequest, MemoryScopeContext,
+    PreTurnRecallRequest,
 };
 
 use super::{
@@ -25,11 +26,7 @@ pub struct EmbeddedLibraryProvider {
 }
 
 impl EmbeddedLibraryProvider {
-    pub fn new(
-        store: MindStore,
-        team: Arc<MindAgentTeam>,
-        experiences: ExperienceService,
-    ) -> Self {
+    pub fn new(store: MindStore, team: Arc<MindAgentTeam>, experiences: ExperienceService) -> Self {
         Self {
             store,
             team,
@@ -94,6 +91,7 @@ impl KnowledgeProvider for EmbeddedLibraryProvider {
             scope: req.scope.clone(),
             query: req.query.clone(),
             collection_id: None,
+            path_prefix: None,
             limit: max_total,
         };
 
@@ -187,7 +185,10 @@ impl KnowledgeProvider for EmbeddedLibraryProvider {
             }
             out.push(ah);
         }
-        if !exp_items.is_empty() && !kb_items.is_empty() && effective_cap.saturating_sub(out.len()) >= 2 {
+        if !exp_items.is_empty()
+            && !kb_items.is_empty()
+            && effective_cap.saturating_sub(out.len()) >= 2
+        {
             let rem = effective_cap.saturating_sub(out.len());
             let exp_cap = if rem >= 3 { 2 } else { 1 };
             let mut exp_iter = exp_items.into_iter();
@@ -225,6 +226,10 @@ impl KnowledgeProvider for EmbeddedLibraryProvider {
 
     async fn search(&self, req: &KnowledgeSearchRequest) -> Result<Vec<KnowledgeHit>, String> {
         self.store.search_kb(req).await
+    }
+
+    async fn browse_tree(&self, req: &KnowledgeTreeRequest) -> Result<serde_json::Value, String> {
+        self.store.browse_kb_tree(req)
     }
 
     async fn read_section(
@@ -279,7 +284,8 @@ mod tests {
     use serde_json::json;
 
     #[tokio::test]
-    async fn project_sop_write_immediately_indexed_and_deterministically_recalled_with_scope_isolation() {
+    async fn project_sop_write_immediately_indexed_and_deterministically_recalled_with_scope_isolation(
+    ) {
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path().join(".data");
         let ws_root = tmp.path().join("workspace");
@@ -297,14 +303,9 @@ mod tests {
         )
         .unwrap();
 
-        let issues = crate::issues::WorkIssueStore::in_memory().unwrap();
-        let proj_engine = crate::projects::ProjectEngine::open(
-            data_dir.clone(),
-            ws_root.clone(),
-            issues,
-        )
-        .unwrap()
-        .with_experiences(lib.state().experiences.clone());
+        let proj_engine = crate::projects::ProjectEngine::open(data_dir.clone(), ws_root.clone())
+            .unwrap()
+            .with_experiences(lib.state().experiences.clone());
 
         let created = proj_engine
             .store
@@ -369,9 +370,13 @@ mod tests {
             .expect("SOP must be indexed synchronously on write_sop");
         assert_eq!(card.kind, "playbook");
         assert_eq!(card.load, "always");
-        assert!(!card.trigger_text.is_empty(), "trigger_text must be populated");
         assert!(
-            card.solution_brief.contains("JAVA_HOME=/usr/lib/jvm/java-17-openjdk"),
+            !card.trigger_text.is_empty(),
+            "trigger_text must be populated"
+        );
+        assert!(
+            card.solution_brief
+                .contains("JAVA_HOME=/usr/lib/jvm/java-17-openjdk"),
             "solution_brief should retain exact build command: {}",
             card.solution_brief
         );
@@ -397,8 +402,10 @@ mod tests {
             .unwrap();
         assert!(
             hits.iter().any(|h| h.doc_id == sop_id
-                && h.l0_summary.contains("JAVA_HOME=/usr/lib/jvm/java-17-openjdk")
-                && h.heading_path.contains("_ai/experiences/projects/acme-demo/")),
+                && h.l0_summary
+                    .contains("JAVA_HOME=/usr/lib/jvm/java-17-openjdk")
+                && h.heading_path
+                    .contains("_ai/experiences/projects/acme-demo/")),
             "expected deterministic project SOP in Round-0 hints, got: {hits:#?}"
         );
 
@@ -434,7 +441,9 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(sec.content.contains("-Dsurefire.failIfNoSpecifiedTests=false"));
+        assert!(sec
+            .content
+            .contains("-Dsurefire.failIfNoSpecifiedTests=false"));
     }
 
     #[tokio::test]
@@ -473,7 +482,10 @@ mod tests {
             Some(llm_hub.api().clone()),
         )
         .unwrap();
-        assert!(lib.state().team.llm_configured(), "shared UI LLM provider must mark team configured");
+        assert!(
+            lib.state().team.llm_configured(),
+            "shared UI LLM provider must mark team configured"
+        );
         let (_, model) = lib
             .state()
             .team
@@ -482,15 +494,10 @@ mod tests {
         assert_eq!(model, "ui-custom-model");
 
         // Seam 2 & 3: Unified project_overview snapshot + cascade delete cleanup
-        let issues = crate::issues::WorkIssueStore::in_memory().unwrap();
-        let proj_engine = crate::projects::ProjectEngine::open(
-            data_dir.clone(),
-            ws_root.clone(),
-            issues,
-        )
-        .unwrap()
-        .with_experiences(lib.state().experiences.clone())
-        .with_library_store(lib.state().store.clone());
+        let proj_engine = crate::projects::ProjectEngine::open(data_dir.clone(), ws_root.clone())
+            .unwrap()
+            .with_experiences(lib.state().experiences.clone())
+            .with_library_store(lib.state().store.clone());
 
         let created = proj_engine
             .store
@@ -583,7 +590,11 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(overview_out.ok, "project_overview failed: {}", overview_out.content);
+        assert!(
+            overview_out.ok,
+            "project_overview failed: {}",
+            overview_out.content
+        );
         let snap_val: serde_json::Value = serde_json::from_str(&overview_out.content).unwrap();
         assert_eq!(snap_val["knowledge_context"]["kb_docs_count"], json!(1));
         assert_eq!(snap_val["knowledge_context"]["sops_count"], json!(1));
@@ -598,14 +609,19 @@ mod tests {
             .unwrap()
             .is_empty());
 
-        let purged = core_mem.purge_scope_records("domain:closed-loop-demo").unwrap();
+        let purged = core_mem
+            .purge_scope_records("domain:closed-loop-demo")
+            .unwrap();
         assert_eq!(purged, 1);
         assert!(core_mem
             .list_records(Some("domain:closed-loop-demo"), true, 10)
             .unwrap()
             .is_empty());
         assert_eq!(
-            core_mem.list_records(Some("user"), false, 10).unwrap().len(),
+            core_mem
+                .list_records(Some("user"), false, 10)
+                .unwrap()
+                .len(),
             1,
             "user scope must remain untouched"
         );

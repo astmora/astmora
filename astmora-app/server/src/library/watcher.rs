@@ -10,11 +10,7 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
 use tokio::sync::{mpsc, Notify};
 
-use super::{
-    agents::MindAgentTeam,
-    media_ai::analyze_pending_media,
-    store::MindStore,
-};
+use super::{agents::MindAgentTeam, media_ai::analyze_pending_media, store::MindStore};
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct WatcherStatus {
@@ -60,7 +56,11 @@ impl MediaVaultWatcher {
         let mut total_updated = 0usize;
         for lib in libs {
             if Path::new(&lib.root_path).is_dir() {
-                if let Ok(rep) = self.store.scan_media_library(&lib.id, &self.vault_root).await {
+                if let Ok(rep) = self
+                    .store
+                    .scan_media_library(&lib.id, &self.vault_root)
+                    .await
+                {
                     total_added += rep.added;
                     total_updated += rep.updated;
                 }
@@ -95,35 +95,38 @@ impl MediaVaultWatcher {
                 .ok();
 
             let mut watched_map: HashMap<PathBuf, String> = HashMap::new();
-            let refresh_watches = |w: &mut Option<RecommendedWatcher>,
-                                   watched: &mut HashMap<PathBuf, String>,
-                                   store: &MindStore,
-                                   status: &Arc<Mutex<WatcherStatus>>| {
-                let Ok(libs) = store.list_media_libraries() else { return };
-                let mut desired: HashMap<PathBuf, String> = HashMap::new();
-                for lib in libs {
-                    let p = PathBuf::from(&lib.root_path);
-                    if p.is_dir() {
-                        desired.insert(p, lib.id);
-                    }
-                }
-                if let Some(ref mut rw) = w {
-                    for old in watched.keys() {
-                        if !desired.contains_key(old) {
-                            let _ = rw.unwatch(old);
+            let refresh_watches =
+                |w: &mut Option<RecommendedWatcher>,
+                 watched: &mut HashMap<PathBuf, String>,
+                 store: &MindStore,
+                 status: &Arc<Mutex<WatcherStatus>>| {
+                    let Ok(libs) = store.list_media_libraries() else {
+                        return;
+                    };
+                    let mut desired: HashMap<PathBuf, String> = HashMap::new();
+                    for lib in libs {
+                        let p = PathBuf::from(&lib.root_path);
+                        if p.is_dir() {
+                            desired.insert(p, lib.id);
                         }
                     }
-                    for new_dir in desired.keys() {
-                        if !watched.contains_key(new_dir) {
-                            let _ = rw.watch(new_dir, RecursiveMode::Recursive);
+                    if let Some(ref mut rw) = w {
+                        for old in watched.keys() {
+                            if !desired.contains_key(old) {
+                                let _ = rw.unwatch(old);
+                            }
+                        }
+                        for new_dir in desired.keys() {
+                            if !watched.contains_key(new_dir) {
+                                let _ = rw.watch(new_dir, RecursiveMode::Recursive);
+                            }
                         }
                     }
-                }
-                *watched = desired;
-                let mut st = status.lock().expect("watcher status poisoned");
-                st.active = w.is_some();
-                st.watched_dirs = watched.len();
-            };
+                    *watched = desired;
+                    let mut st = status.lock().expect("watcher status poisoned");
+                    st.active = w.is_some();
+                    st.watched_dirs = watched.len();
+                };
 
             refresh_watches(&mut watcher, &mut watched_map, &self.store, &self.status);
             tracing::info!(

@@ -2,9 +2,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use astmora_core::domain::{
-    atomic_write_bytes, default_vault_dir, read_vault_path_config,
-};
+use astmora_core::domain::{atomic_write_bytes, default_vault_dir, read_vault_path_config};
 
 /// Resolve the unified human-owned `vault/` root directory.
 /// Matches `DataPaths::vault_dir()`:
@@ -230,7 +228,11 @@ pub fn list_vault_templates(vault_root: &Path) -> Vec<VaultTemplateItem> {
         "contract" => 60,
         _ => 100,
     };
-    items.sort_by(|a, b| rank(&a.id).cmp(&rank(&b.id)).then_with(|| a.label.cmp(&b.label)));
+    items.sort_by(|a, b| {
+        rank(&a.id)
+            .cmp(&rank(&b.id))
+            .then_with(|| a.label.cmp(&b.label))
+    });
     items
 }
 
@@ -643,8 +645,17 @@ mod tests {
         ] {
             assert!(root.join(rel).is_dir(), "expected {rel} to exist");
         }
-        assert!(!root.join("capabilities").exists(), "capabilities/ must not be created");
-        assert!(!root.join("memory").exists(), "legacy top-level memory/ must not be created");
-        assert!(!root.join("sessions").exists(), "legacy top-level sessions/ must not be created");
+        assert!(
+            !root.join("capabilities").exists(),
+            "capabilities/ must not be created"
+        );
+        assert!(
+            !root.join("memory").exists(),
+            "legacy top-level memory/ must not be created"
+        );
+        assert!(
+            !root.join("sessions").exists(),
+            "legacy top-level sessions/ must not be created"
+        );
     }
 }

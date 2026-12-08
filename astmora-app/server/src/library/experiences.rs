@@ -15,7 +15,10 @@ use uuid::Uuid;
 use astmora_core::{
     domain::{atomic_write_bytes, build_fts_or_query, tokenize_for_fts, AgentConfig, SessionKind},
     llm::{LlmClient, ToolDefinition},
-    memory::{cosine_similarity, decode_vec_f32_le, encode_vec_f32_le, MemoryRecord},
+    memory::{
+        cosine_similarity_f32_le_bytes, encode_vec_f32_le, sqlite_data_version, MemoryRecord,
+        VectorSlab,
+    },
     runtime::{RuntimeHook, ToolContext, ToolExecutionOutput, ToolProvider, ToolSafetyClass},
 };
 
@@ -204,12 +207,20 @@ pub struct ExperienceRebuildReport {
     pub errors: Vec<String>,
 }
 
+#[derive(Default)]
+struct ExpVecCache {
+    loaded: bool,
+    data_version: i64,
+    slab: Option<VectorSlab<String>>,
+}
+
 #[derive(Clone)]
 pub struct ExperienceService {
     store: MindStore,
     exp_dir: PathBuf,
     workspace_root: PathBuf,
     dirty_hits: Arc<StdMutex<HashSet<String>>>,
+    vec_cache: Arc<StdMutex<ExpVecCache>>,
 }
 
 impl ExperienceService {
@@ -235,6 +246,7 @@ impl ExperienceService {
             exp_dir,
             workspace_root,
             dirty_hits: Arc::new(StdMutex::new(HashSet::new())),
+            vec_cache: Arc::new(StdMutex::new(ExpVecCache::default())),
         })
     }
 
@@ -337,11 +349,17 @@ impl ExperienceService {
         self.upsert_inner(req).await.map(|(card, _)| card)
     }
 
-    pub async fn upsert_dedup(&self, req: UpsertExperienceReq) -> Result<(ExperienceCard, bool), String> {
+    pub async fn upsert_dedup(
+        &self,
+        req: UpsertExperienceReq,
+    ) -> Result<(ExperienceCard, bool), String> {
         self.upsert_inner(req).await
     }
 
-    async fn upsert_inner(&self, req: UpsertExperienceReq) -> Result<(ExperienceCard, bool), String> {
+    async fn upsert_inner(
+        &self,
+        req: UpsertExperienceReq,
+    ) -> Result<(ExperienceCard, bool), String> {
         let title = req.title.trim();
         if title.is_empty() {
             return Err("experience title cannot be empty".to_owned());
@@ -425,7 +443,13 @@ impl ExperienceService {
         };
         let priority = req
             .priority
-            .or_else(|| if deduped { existing.as_ref().map(|e| e.priority) } else { None })
+            .or_else(|| {
+                if deduped {
+                    existing.as_ref().map(|e| e.priority)
+                } else {
+                    None
+                }
+            })
             .unwrap_or(50)
             .clamp(0, 100);
         let hits = existing.as_ref().map(|e| e.hits).unwrap_or(0);
@@ -508,13 +532,48 @@ impl ExperienceService {
 
     pub fn list(&self, filter: &ExperienceFilter) -> Result<Vec<ExperienceCard>, String> {
         let all = self.list_all_raw()?;
-        let proj = filter.project.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_lowercase);
-        let skill = filter.skill.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_lowercase);
-        let agent = filter.agent.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_lowercase);
-        let kind = filter.kind.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_lowercase);
-        let status = filter.status.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_lowercase);
-        let tag = filter.tag.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|s| s.trim_start_matches('#').to_lowercase());
-        let needle = filter.q.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_lowercase);
+        let proj = filter
+            .project
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+        let skill = filter
+            .skill
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+        let agent = filter
+            .agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+        let kind = filter
+            .kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+        let status = filter
+            .status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+        let tag = filter
+            .tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.trim_start_matches('#').to_lowercase());
+        let needle = filter
+            .q
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
 
         let mut out: Vec<ExperienceCard> = all
             .into_iter()
@@ -585,16 +644,29 @@ impl ExperienceService {
         let _ = std::fs::remove_file(self.exp_dir.join(&card.rel_path));
         {
             let conn = self.store.conn().lock().expect("mind sqlite poisoned");
-            conn.execute("DELETE FROM experience_cards WHERE id = ?1", params![card.id])
-                .map_err(|e| e.to_string())?;
-            conn.execute("DELETE FROM experience_cards_fts WHERE id = ?1", params![card.id])
-                .map_err(|e| e.to_string())?;
-            conn.execute("DELETE FROM experience_vectors WHERE exp_id = ?1", params![card.id])
-                .map_err(|e| e.to_string())?;
+            conn.execute(
+                "DELETE FROM experience_cards WHERE id = ?1",
+                params![card.id],
+            )
+            .map_err(|e| e.to_string())?;
+            conn.execute(
+                "DELETE FROM experience_cards_fts WHERE id = ?1",
+                params![card.id],
+            )
+            .map_err(|e| e.to_string())?;
+            conn.execute(
+                "DELETE FROM experience_vectors WHERE exp_id = ?1",
+                params![card.id],
+            )
+            .map_err(|e| e.to_string())?;
         }
+        self.vec_cache_remove(&card.id);
         // Also remove mirrored KB document if present.
         let source_path = format!("experiences/{}", card.rel_path);
-        if let Ok(docs) = self.store.list_documents(Some(EXPERIENCES_COLLECTION_ID), false) {
+        if let Ok(docs) = self
+            .store
+            .list_documents(Some(EXPERIENCES_COLLECTION_ID), false)
+        {
             for d in docs {
                 if d.source_path == source_path {
                     let _ = self.store.delete_document(&d.id);
@@ -649,9 +721,9 @@ impl ExperienceService {
         let threshold = min_hits.max(1);
         let candidate_ids: Vec<String> = {
             let conn = self.store.conn().lock().expect("mind sqlite poisoned");
-            let Ok(mut stmt) = conn.prepare(
-                "SELECT id FROM experience_cards WHERE status = 'draft' AND hits >= ?1",
-            ) else {
+            let Ok(mut stmt) = conn
+                .prepare("SELECT id FROM experience_cards WHERE status = 'draft' AND hits >= ?1")
+            else {
                 return 0;
             };
             stmt.query_map(params![threshold], |r| r.get::<_, String>(0))
@@ -863,7 +935,8 @@ impl ExperienceService {
                 let conn = self.store.conn().lock().expect("mind sqlite poisoned");
                 conn.prepare("SELECT exp_id, dim FROM experience_vectors")
                     .and_then(|mut s| {
-                        let rows = s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+                        let rows =
+                            s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
                         Ok(rows.filter_map(Result::ok).collect::<HashMap<_, _>>())
                     })
                     .unwrap_or_default()
@@ -878,32 +951,44 @@ impl ExperienceService {
         };
         let now = Utc::now().to_rfc3339();
         let mut reindexed = 0usize;
-        for card in targets {
-            let problem_embed_input = format!(
-                "{} | 触发场景: {} | 项目: {} | Skill: {} | 标签: {}",
-                card.title,
-                if card.trigger_text.is_empty() {
-                    &card.solution_brief
-                } else {
-                    &card.trigger_text
-                },
-                card.projects.join(" "),
-                card.skills.join(" "),
-                card.tags.join(" "),
-            );
-            let vec = self.store.embedder().embed(&problem_embed_input).await;
-            if vec.is_empty() {
-                continue;
+        for chunk in targets.chunks(32) {
+            let inputs: Vec<String> = chunk
+                .iter()
+                .map(|card| {
+                    format!(
+                        "{} | 触发场景: {} | 项目: {} | Skill: {} | 标签: {}",
+                        card.title,
+                        if card.trigger_text.is_empty() {
+                            &card.solution_brief
+                        } else {
+                            &card.trigger_text
+                        },
+                        card.projects.join(" "),
+                        card.skills.join(" "),
+                        card.tags.join(" "),
+                    )
+                })
+                .collect();
+            let vecs = self.store.embedder().embed_batch(&inputs).await;
+            let mut conn = self.store.conn().lock().expect("mind sqlite poisoned");
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            for (card, vec) in chunk.iter().zip(vecs.iter()) {
+                if vec.is_empty() {
+                    continue;
+                }
+                let blob = encode_vec_f32_le(vec);
+                tx.execute(
+                    "INSERT OR REPLACE INTO experience_vectors (exp_id, dim, vec_blob, updated_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![card.id, vec.len() as i64, blob, now],
+                )
+                .map_err(|e| format!("upsert experience_vectors: {e}"))?;
+                reindexed += 1;
             }
-            let blob = encode_vec_f32_le(&vec);
-            let conn = self.store.conn().lock().expect("mind sqlite poisoned");
-            conn.execute(
-                "INSERT OR REPLACE INTO experience_vectors (exp_id, dim, vec_blob, updated_at)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![card.id, vec.len() as i64, blob, now],
-            )
-            .map_err(|e| format!("upsert experience_vectors: {e}"))?;
-            reindexed += 1;
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+        if reindexed > 0 {
+            self.vec_cache_invalidate();
         }
         Ok(reindexed)
     }
@@ -966,6 +1051,9 @@ impl ExperienceService {
                 }
             }
         }
+        if healed > 0 {
+            self.vec_cache_invalidate();
+        }
         healed
     }
 
@@ -989,12 +1077,15 @@ impl ExperienceService {
             let _ = conn.execute("DELETE FROM experience_cards_fts", []);
             let _ = conn.execute("DELETE FROM experience_vectors", []);
         }
+        self.vec_cache_invalidate();
 
         let mut live_source_paths: HashSet<String> = HashSet::new();
         for path in files {
             report.scanned += 1;
             let Ok(raw) = std::fs::read_to_string(&path) else {
-                report.errors.push(format!("read failed: {}", path.display()));
+                report
+                    .errors
+                    .push(format!("read failed: {}", path.display()));
                 continue;
             };
             let rel_path = path
@@ -1016,7 +1107,10 @@ impl ExperienceService {
                 Err(e) => report.errors.push(format!("{rel_path}: {e}")),
             }
         }
-        if let Ok(docs) = self.store.list_documents(Some(EXPERIENCES_COLLECTION_ID), true) {
+        if let Ok(docs) = self
+            .store
+            .list_documents(Some(EXPERIENCES_COLLECTION_ID), true)
+        {
             for doc in docs {
                 if !live_source_paths.contains(&doc.source_path) {
                     let _ = self.store.delete_document(&doc.id);
@@ -1061,7 +1155,9 @@ impl ExperienceService {
         for path in files {
             report.scanned += 1;
             let Ok(raw) = std::fs::read_to_string(&path) else {
-                report.errors.push(format!("read failed: {}", path.display()));
+                report
+                    .errors
+                    .push(format!("read failed: {}", path.display()));
                 continue;
             };
             let rel_path = path
@@ -1118,11 +1214,23 @@ impl ExperienceService {
                 let conn = self.store.conn().lock().expect("mind sqlite poisoned");
                 for (id, _) in &stale_entries {
                     let _ = conn.execute("DELETE FROM experience_cards WHERE id = ?1", params![id]);
-                    let _ = conn.execute("DELETE FROM experience_cards_fts WHERE id = ?1", params![id]);
-                    let _ = conn.execute("DELETE FROM experience_vectors WHERE exp_id = ?1", params![id]);
+                    let _ = conn.execute(
+                        "DELETE FROM experience_cards_fts WHERE id = ?1",
+                        params![id],
+                    );
+                    let _ = conn.execute(
+                        "DELETE FROM experience_vectors WHERE exp_id = ?1",
+                        params![id],
+                    );
                 }
             }
-            if let Ok(docs) = self.store.list_documents(Some(EXPERIENCES_COLLECTION_ID), true) {
+            for (id, _) in &stale_entries {
+                self.vec_cache_remove(id);
+            }
+            if let Ok(docs) = self
+                .store
+                .list_documents(Some(EXPERIENCES_COLLECTION_ID), true)
+            {
                 let stale_paths: HashSet<&str> =
                     stale_entries.iter().map(|(_, p)| p.as_str()).collect();
                 for d in docs {
@@ -1213,7 +1321,10 @@ impl ExperienceService {
                     continue; // Hard gate: wrong project!
                 }
             } else if !query_lower.is_empty()
-                && card.projects.iter().any(|cp| query_lower.contains(&cp.to_lowercase()))
+                && card
+                    .projects
+                    .iter()
+                    .any(|cp| query_lower.contains(&cp.to_lowercase()))
             {
                 true
             } else {
@@ -1231,7 +1342,10 @@ impl ExperienceService {
                     true
                 } else if !always_only
                     && !query_lower.is_empty()
-                    && card.skills.iter().any(|cs| query_lower.contains(&cs.to_lowercase()))
+                    && card
+                        .skills
+                        .iter()
+                        .any(|cs| query_lower.contains(&cs.to_lowercase()))
                 {
                     true
                 } else if req.relaxed_skill_gate && !always_only && !query_lower.is_empty() {
@@ -1241,7 +1355,10 @@ impl ExperienceService {
                 }
             } else if !always_only
                 && !query_lower.is_empty()
-                && card.skills.iter().any(|cs| query_lower.contains(&cs.to_lowercase()))
+                && card
+                    .skills
+                    .iter()
+                    .any(|cs| query_lower.contains(&cs.to_lowercase()))
             {
                 true
             } else if req.relaxed_skill_gate && !always_only && !query_lower.is_empty() {
@@ -1298,9 +1415,12 @@ impl ExperienceService {
                         e.matched_agent,
                         e.matched_device,
                     );
-                    let status_mult = if e.card.status == "verified" { 1.15 } else { 0.9 };
-                    let score =
-                        spec_mult * status_mult * (0.5 + (e.card.priority as f32 / 100.0));
+                    let status_mult = if e.card.status == "verified" {
+                        1.15
+                    } else {
+                        0.9
+                    };
+                    let score = spec_mult * status_mult * (0.5 + (e.card.priority as f32 / 100.0));
                     ExperienceHit {
                         card: e.card,
                         score,
@@ -1330,6 +1450,9 @@ impl ExperienceService {
         };
         let fts_query = build_fts_or_query(&req.query);
 
+        let is_remote_embed = !self.store.embedder().is_local_hash();
+        let cos_threshold: f32 = if is_remote_embed { 0.44 } else { 0.32 };
+
         let (fts_ranks, vec_sims): (HashMap<String, usize>, HashMap<String, f32>) = {
             let conn = self.store.conn().lock().expect("mind sqlite poisoned");
             let mut fts_map = HashMap::new();
@@ -1345,21 +1468,15 @@ impl ExperienceService {
                 }
             }
 
-            let mut sim_map = HashMap::new();
-            if !query_vec.is_empty() {
-                if let Ok(mut stmt) = conn.prepare("SELECT exp_id, vec_blob FROM experience_vectors") {
-                    if let Ok(rows) = stmt.query_map([], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
-                    }) {
-                        for (id, blob) in rows.flatten() {
-                            let vec = decode_vec_f32_le(&blob);
-                            if vec.len() == query_vec.len() {
-                                sim_map.insert(id, cosine_similarity(&query_vec, &vec));
-                            }
-                        }
-                    }
-                }
-            }
+            let eligible_ids: HashSet<&str> = eligible.iter().map(|e| e.card.id.as_str()).collect();
+            let slab_min = (cos_threshold - 0.12).max(0.15);
+            let sim_map = self.search_exp_vec_slab_locked(
+                &conn,
+                &query_vec,
+                &eligible_ids,
+                slab_min,
+                (limit * 6).clamp(24, 64),
+            )?;
             (fts_map, sim_map)
         };
 
@@ -1374,9 +1491,6 @@ impl ExperienceService {
             .enumerate()
             .map(|(i, (id, _))| (id, i))
             .collect();
-
-        let is_remote_embed = !self.store.embedder().is_local_hash();
-        let cos_threshold: f32 = if is_remote_embed { 0.44 } else { 0.32 };
 
         let mut scored: Vec<ExperienceHit> = Vec::new();
         for e in eligible {
@@ -1415,7 +1529,11 @@ impl ExperienceService {
                 e.matched_agent,
                 e.matched_device,
             );
-            let status_mult = if e.card.status == "verified" { 1.15 } else { 0.90 };
+            let status_mult = if e.card.status == "verified" {
+                1.15
+            } else {
+                0.90
+            };
             let hits_mult = 1.0 + (0.08 * ((1.0 + e.card.hits.max(0) as f32).ln())).min(0.25);
             let final_score = rrf * spec_mult * status_mult * hits_mult;
 
@@ -1510,8 +1628,11 @@ impl ExperienceService {
             )
             .map_err(|e| format!("upsert experience_cards: {e}"))?;
 
-            tx.execute("DELETE FROM experience_cards_fts WHERE id = ?1", params![card.id])
-                .map_err(|e| e.to_string())?;
+            tx.execute(
+                "DELETE FROM experience_cards_fts WHERE id = ?1",
+                params![card.id],
+            )
+            .map_err(|e| e.to_string())?;
             tx.execute(
                 "INSERT INTO experience_cards_fts (id, title_tokens, trigger_tokens, body_tokens, tags_tokens)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -1528,6 +1649,9 @@ impl ExperienceService {
                 .map_err(|e| format!("upsert experience_vectors: {e}"))?;
             }
             tx.commit().map_err(|e| e.to_string())?;
+        }
+        if !vec.is_empty() {
+            self.vec_cache_upsert(&card.id, &vec);
         }
 
         // Mirror into the built-in `experiences` KB collection so it is also browsable/editable in Docs & Graph.
@@ -1566,6 +1690,139 @@ impl ExperienceService {
         Ok(())
     }
 
+    fn vec_cache_invalidate(&self) {
+        if let Ok(mut cache) = self.vec_cache.lock() {
+            cache.loaded = false;
+            cache.slab = None;
+        }
+    }
+
+    fn vec_cache_upsert(&self, exp_id: &str, vec: &[f32]) {
+        if vec.is_empty() {
+            return;
+        }
+        if let Ok(mut cache) = self.vec_cache.lock() {
+            if let Some(ref mut slab) = cache.slab {
+                if slab.dim() == vec.len() {
+                    slab.upsert_f32(exp_id.to_owned(), exp_id.to_owned(), vec);
+                } else {
+                    cache.loaded = false;
+                    cache.slab = None;
+                }
+            }
+        }
+    }
+
+    fn vec_cache_remove(&self, exp_id: &str) {
+        if let Ok(mut cache) = self.vec_cache.lock() {
+            if let Some(ref mut slab) = cache.slab {
+                slab.remove(exp_id);
+            }
+        }
+    }
+
+    /// In-memory contiguous SQ8/F32 slab search over `experience_vectors`, pre-filtered by
+    /// `eligible_ids` and exact-reranked via batched SQLite PK lookup when SQ8-compressed (>512d).
+    /// Lock invariant: caller holds `conn`; `vec_cache` is acquired strictly inside and released
+    /// before any follow-up SQLite queries.
+    fn search_exp_vec_slab_locked(
+        &self,
+        conn: &rusqlite::Connection,
+        query_vec: &[f32],
+        eligible_ids: &HashSet<&str>,
+        min_cos: f32,
+        top_k: usize,
+    ) -> Result<HashMap<String, f32>, String> {
+        if query_vec.is_empty() || eligible_ids.is_empty() || top_k == 0 {
+            return Ok(HashMap::new());
+        }
+        let dim = query_vec.len();
+        let dv = sqlite_data_version(conn);
+        let needs_reload = {
+            let cache = self.vec_cache.lock().expect("exp vec_cache poisoned");
+            !cache.loaded
+                || cache.data_version != dv
+                || cache.slab.as_ref().map(|s| s.dim()) != Some(dim)
+        };
+        if needs_reload {
+            let mut slab = VectorSlab::new(dim);
+            if let Ok(mut stmt) =
+                conn.prepare("SELECT exp_id, vec_blob FROM experience_vectors WHERE dim = ?1")
+            {
+                if let Ok(rows) = stmt.query_map(params![dim as i64], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+                }) {
+                    for (id, blob) in rows.flatten() {
+                        slab.upsert_le_bytes(id.clone(), id, &blob);
+                    }
+                }
+            }
+            let mut cache = self.vec_cache.lock().expect("exp vec_cache poisoned");
+            cache.loaded = true;
+            cache.data_version = dv;
+            cache.slab = Some(slab);
+        }
+
+        let (use_sq8, coarse): (bool, Vec<(String, f32)>) = {
+            let cache = self.vec_cache.lock().expect("exp vec_cache poisoned");
+            let Some(ref slab) = cache.slab else {
+                return Ok(HashMap::new());
+            };
+            let sq8 = slab.is_sq8();
+            let coarse_k = if sq8 {
+                (top_k * 4).clamp(24, 96)
+            } else {
+                top_k
+            };
+            let coarse_min = if sq8 {
+                (min_cos - 0.06).max(-1.0)
+            } else {
+                min_cos
+            };
+            let hits = slab.search_filtered(query_vec, coarse_k, coarse_min, |id| {
+                eligible_ids.contains(id.as_str())
+            });
+            (sq8, hits)
+        };
+
+        if coarse.is_empty() {
+            return Ok(HashMap::new());
+        }
+        if !use_sq8 {
+            return Ok(coarse.into_iter().collect());
+        }
+
+        // Exact f32 rerank via batched SQLite PK lookup on ONLY the top coarse candidates.
+        let mut bound: Vec<rusqlite::types::Value> = Vec::with_capacity(coarse.len());
+        let ph: Vec<String> = coarse
+            .iter()
+            .map(|(id, _)| {
+                bound.push(id.clone().into());
+                format!("?{}", bound.len())
+            })
+            .collect();
+        let sql = format!(
+            "SELECT exp_id, vec_blob FROM experience_vectors WHERE exp_id IN ({})",
+            ph.join(", ")
+        );
+        let mut exact: HashMap<String, f32> = HashMap::with_capacity(coarse.len());
+        if let Ok(mut stmt) = conn.prepare(&sql) {
+            if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(bound), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+            }) {
+                for (id, blob) in rows.flatten() {
+                    if blob.len() == dim * 4 {
+                        let sim = cosine_similarity_f32_le_bytes(query_vec, &blob);
+                        if sim >= min_cos {
+                            exact.insert(id, sim);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(exact)
+    }
+
     fn list_all_raw(&self) -> Result<Vec<ExperienceCard>, String> {
         let conn = self.store.conn().lock().expect("mind sqlite poisoned");
         let mut stmt = conn
@@ -1593,11 +1850,7 @@ impl ExperienceService {
             .file_name()
             .and_then(|s| s.to_str())
             .filter(|s| !s.is_empty())
-            .or_else(|| {
-                self.workspace_root
-                    .file_name()
-                    .and_then(|s| s.to_str())
-            })?;
+            .or_else(|| self.workspace_root.file_name().and_then(|s| s.to_str()))?;
         // Normalize `astmora-app` -> `astmora` when inside a repo subdirectory.
         if name.eq_ignore_ascii_case("astmora-app") {
             Some("astmora".to_owned())
@@ -1640,17 +1893,13 @@ impl RuntimeHook for ExperienceRuntimeHook {
         arguments: &Value,
         mut output: ToolExecutionOutput,
     ) -> ToolExecutionOutput {
-        let project = resolve_project_from_scope(&ctx.agent.owned_projects, ctx.agent.workspace.as_deref())
-            .or_else(|| self.service.infer_project_name(ctx));
+        let project =
+            resolve_project_from_scope(&ctx.agent.owned_projects, ctx.agent.workspace.as_deref())
+                .or_else(|| self.service.infer_project_name(ctx));
         let device_id = ctx.agent.device_id.clone();
         let active_skills: Vec<String> = {
             let mut s = Vec::new();
-            for item in ctx
-                .agent
-                .capability_packs
-                .iter()
-                .chain(ctx.agent.extra_skills.iter())
-            {
+            for item in ctx.agent.plugins.iter().chain(ctx.agent.extra_skills.iter()) {
                 let trimmed = item.trim();
                 if !trimmed.is_empty() && !s.iter().any(|existing| existing == trimmed) {
                     s.push(trimmed.to_owned());
@@ -1741,14 +1990,13 @@ impl RuntimeHook for ExperienceRuntimeHook {
                 tokio::time::timeout(Duration::from_millis(240), self.service.recall(&req)).await
             {
                 if !hits.is_empty() {
-                    output.content.push_str("\n\n<experience-hints trigger=\"tool-error\">\n");
+                    output
+                        .content
+                        .push_str("\n\n<experience-hints trigger=\"tool-error\">\n");
                     for h in hits {
                         output.content.push_str(&format!(
                             "- [{} · {}] **{}**: {}\n",
-                            h.specificity_label,
-                            h.card.kind,
-                            h.card.title,
-                            h.card.solution_brief
+                            h.specificity_label, h.card.kind, h.card.title, h.card.solution_brief
                         ));
                     }
                     output.content.push_str("</experience-hints>");
@@ -1789,7 +2037,11 @@ pub fn check_one_off_ticket_summary(title: &str, body: &str) -> Option<&'static 
         || combined.contains("never")
         || combined.contains("must ")
         || combined.contains("use ");
-    if !has_actionable && (combined.contains("customer_id") || combined.contains("已结单") || combined.contains("ticket #")) {
+    if !has_actionable
+        && (combined.contains("customer_id")
+            || combined.contains("已结单")
+            || combined.contains("ticket #"))
+    {
         return Some("content records a specific customer/ticket lookup without reusable SOP rules or commands");
     }
     None
@@ -2038,10 +2290,7 @@ impl ToolProvider for ExperienceToolProvider {
                             .collect()
                     })
                     .unwrap_or_default();
-                let limit = arguments
-                    .get("limit")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(4) as usize;
+                let limit = arguments.get("limit").and_then(Value::as_u64).unwrap_or(4) as usize;
                 let req = ExperienceRecallQuery {
                     query,
                     project,
@@ -2230,7 +2479,10 @@ pub fn encode_experience_markdown(card: &ExperienceCard) -> String {
     md.push_str(&format!("kind: {}\n", card.kind));
     md.push_str(&format!("status: {}\n", card.status));
     md.push_str(&format!("load: {}\n", card.load));
-    md.push_str(&format!("projects: [{}]\n", format_yaml_list(&card.projects)));
+    md.push_str(&format!(
+        "projects: [{}]\n",
+        format_yaml_list(&card.projects)
+    ));
     md.push_str(&format!("skills: [{}]\n", format_yaml_list(&card.skills)));
     if !card.agents.is_empty() {
         md.push_str(&format!("agents: [{}]\n", format_yaml_list(&card.agents)));
@@ -2258,7 +2510,11 @@ pub fn encode_experience_markdown(card: &ExperienceCard) -> String {
 }
 
 fn format_yaml_list(items: &[String]) -> String {
-    items.iter().map(|s| yaml_scalar(s)).collect::<Vec<_>>().join(", ")
+    items
+        .iter()
+        .map(|s| yaml_scalar(s))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 pub fn parse_experience_markdown(rel_path: &str, raw: &str) -> Option<ExperienceCard> {
@@ -2308,7 +2564,9 @@ pub fn parse_experience_markdown(rel_path: &str, raw: &str) -> Option<Experience
                     "kind" => kind = normalize_kind(&unquote(val)),
                     "status" => status = normalize_status(&unquote(val)),
                     "load" | "load_policy" => load = normalize_load(&unquote(val)),
-                    "projects" | "project" => projects = normalize_list(&parse_yaml_inline_list(val)),
+                    "projects" | "project" => {
+                        projects = normalize_list(&parse_yaml_inline_list(val))
+                    }
                     "skills" | "skill" => skills = normalize_list(&parse_yaml_inline_list(val)),
                     "agents" | "agent" => agents = normalize_list(&parse_yaml_inline_list(val)),
                     "devices" | "device" => devices = normalize_list(&parse_yaml_inline_list(val)),
@@ -2510,7 +2768,10 @@ fn collect_md_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in entries.flatten() {
         let path = entry.path();
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if name.starts_with('.') || name.starts_with('_') || super::vault_layout::is_sync_conflict_filename(name) {
+        if name.starts_with('.')
+            || name.starts_with('_')
+            || super::vault_layout::is_sync_conflict_filename(name)
+        {
             continue;
         }
         if path.is_dir() {

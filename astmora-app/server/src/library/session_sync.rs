@@ -212,7 +212,10 @@ impl SessionSyncService {
         let safe_session = sanitize_filename_part(session_id);
         let rel_vault_file = format!("{safe_agent}/{safe_session}.md");
         let source_path = format!("sessions/{safe_agent}/{safe_session}.md");
-        let abs_vault_file = self.vault_dir.join(&safe_agent).join(format!("{safe_session}.md"));
+        let abs_vault_file = self
+            .vault_dir
+            .join(&safe_agent)
+            .join(format!("{safe_session}.md"));
 
         let title = build_session_title(
             &agent_name,
@@ -241,8 +244,9 @@ impl SessionSyncService {
         }
         let existing_disk = std::fs::read_to_string(&abs_vault_file).ok();
         if existing_disk.as_deref() != Some(markdown.as_str()) {
-            atomic_write_bytes(&abs_vault_file, markdown.as_bytes())
-                .map_err(|e| format!("write session markdown '{}': {e}", abs_vault_file.display()))?;
+            atomic_write_bytes(&abs_vault_file, markdown.as_bytes()).map_err(|e| {
+                format!("write session markdown '{}': {e}", abs_vault_file.display())
+            })?;
         }
 
         let outcome = self
@@ -319,22 +323,22 @@ impl SessionSyncService {
             .map(|a| a.id)
             .collect();
 
-        let summaries: Vec<ArchivedSessionSummary> =
-            match self.archive.list_archived_sessions(500) {
-                Ok(list) => list,
-                Err(e) => {
-                    return SessionSyncReport {
-                        ok: false,
-                        collection_id: AGENT_SESSIONS_COLLECTION_ID.to_owned(),
-                        vault_dir: self.vault_dir.display().to_string(),
-                        synced: 0,
-                        unchanged: 0,
-                        skipped: 0,
-                        errors: vec![format!("list archived sessions: {e}")],
-                        docs: Vec::new(),
-                    };
-                }
-            };
+        let summaries: Vec<ArchivedSessionSummary> = match self.archive.list_archived_sessions(500)
+        {
+            Ok(list) => list,
+            Err(e) => {
+                return SessionSyncReport {
+                    ok: false,
+                    collection_id: AGENT_SESSIONS_COLLECTION_ID.to_owned(),
+                    vault_dir: self.vault_dir.display().to_string(),
+                    synced: 0,
+                    unchanged: 0,
+                    skipped: 0,
+                    errors: vec![format!("list archived sessions: {e}")],
+                    docs: Vec::new(),
+                };
+            }
+        };
 
         let mut synced = 0usize;
         let mut unchanged = 0usize;
@@ -406,7 +410,9 @@ impl SessionSyncService {
             let updated = DateTime::parse_from_rfc3339(&doc.updated_at)
                 .map(|dt| format_local_ts(&dt.with_timezone(&Utc)))
                 .unwrap_or_else(|_| doc.updated_at.clone());
-            md.push_str(&format!("| [{safe_title}](./{rel}) | `{rel}` | {updated} |\n"));
+            md.push_str(&format!(
+                "| [{safe_title}](./{rel}) | `{rel}` | {updated} |\n"
+            ));
         }
         let index_path = self.vault_dir.join("INDEX.md");
         atomic_write_bytes(&index_path, md.as_bytes())
@@ -496,7 +502,11 @@ fn session_kind_label(session_id: &str, session_kind: &str) -> &'static str {
         "守门"
     } else if session_id == "builder" {
         "实作"
-    } else if session_id == "review" || session_id == "coach" || session_kind == "review" || session_kind == "coach" {
+    } else if session_id == "review"
+        || session_id == "coach"
+        || session_kind == "review"
+        || session_kind == "coach"
+    {
         "审校"
     } else if session_id == "main" {
         "主会话"
@@ -556,7 +566,12 @@ struct TurnBlock {
 
 fn strip_internal_xml_blocks(raw: &str) -> String {
     let mut text = raw.to_owned();
-    for tag in ["memory-recall", "kb-hints", "system-reminder", "context-hints"] {
+    for tag in [
+        "memory-recall",
+        "kb-hints",
+        "system-reminder",
+        "context-hints",
+    ] {
         let open = format!("<{tag}>");
         let close = format!("</{tag}>");
         loop {
@@ -626,7 +641,10 @@ fn summarize_tool_row(row: &HistoryRow) -> String {
             );
         }
         if val.get("content").is_some() && bytes > 400 {
-            return format!("`{name}`{path_note} — 已读取 ({})", format_bytes_compact(bytes));
+            return format!(
+                "`{name}`{path_note} — 已读取 ({})",
+                format_bytes_compact(bytes)
+            );
         }
     }
 
@@ -738,9 +756,7 @@ fn render_session_markdown(
 
     let engine_spec = hot_session
         .map(|h| {
-            let default_eng = agent_cfg
-                .map(|a| a.engine.clone())
-                .unwrap_or_default();
+            let default_eng = agent_cfg.map(|a| a.engine.clone()).unwrap_or_default();
             h.effective_engine(&default_eng).as_spec()
         })
         .or_else(|| agent_cfg.map(|a| a.engine.as_spec()))
@@ -840,14 +856,13 @@ fn render_session_markdown(
 }
 
 fn format_local_ts(dt: &DateTime<Utc>) -> String {
-    dt.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string()
+    dt.with_timezone(&Local)
+        .format("%Y-%m-%d %H:%M")
+        .to_string()
 }
 
 fn truncate_single_line(raw: &str, max_chars: usize) -> String {
-    let single: String = raw
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let single: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut iter = single.chars();
     let head: String = iter.by_ref().take(max_chars).collect();
     if iter.next().is_some() {

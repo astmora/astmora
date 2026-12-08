@@ -308,7 +308,10 @@ pub fn extract_entities_from_text(text: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     let mut push_unique = |name: String, kind: &str| {
         let clean = name.trim().trim_matches(|c: char| {
-            matches!(c, '`' | '"' | '\'' | '(' | ')' | '[' | ']' | ',' | '.' | ':' | ';')
+            matches!(
+                c,
+                '`' | '"' | '\'' | '(' | ')' | '[' | ']' | ',' | '.' | ':' | ';'
+            )
         });
         if clean.len() < 2 || clean.len() > 64 {
             return;
@@ -374,7 +377,11 @@ pub fn extract_entities_from_text(text: &str) -> Vec<(String, String)> {
             break;
         };
         let token = after[..end].trim();
-        if !token.is_empty() && !token.contains('\n') && token.len() <= 48 && token.split_whitespace().count() <= 2 {
+        if !token.is_empty()
+            && !token.contains('\n')
+            && token.len() <= 48
+            && token.split_whitespace().count() <= 2
+        {
             let kind = classify_entity_kind(token);
             push_unique(token.to_owned(), kind);
         }
@@ -387,8 +394,32 @@ pub fn extract_entities_from_text(text: &str) -> Vec<(String, String)> {
         c.is_whitespace()
             || matches!(
                 c,
-                '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '|' | '+' | '='
-                    | '，' | '。' | '：' | '；' | '（' | '）' | '《' | '》' | '「' | '」' | '、' | '！' | '？'
+                '`' | '"'
+                    | '\''
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | ','
+                    | ';'
+                    | '|'
+                    | '+'
+                    | '='
+                    | '，'
+                    | '。'
+                    | '：'
+                    | '；'
+                    | '（'
+                    | '）'
+                    | '《'
+                    | '》'
+                    | '「'
+                    | '」'
+                    | '、'
+                    | '！'
+                    | '？'
             )
     }) {
         let tok = raw_tok.trim_matches(|c: char| matches!(c, '.' | ':' | '/' | '-' | '_'));
@@ -437,7 +468,19 @@ pub fn extract_entities_from_text(text: &str) -> Vec<(String, String)> {
                 .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
             && !matches!(
                 tok,
-                "THE" | "AND" | "FOR" | "NOT" | "ALL" | "NEW" | "USE" | "RUN" | "SET" | "GET" | "ADD" | "TODO" | "NOTE"
+                "THE"
+                    | "AND"
+                    | "FOR"
+                    | "NOT"
+                    | "ALL"
+                    | "NEW"
+                    | "USE"
+                    | "RUN"
+                    | "SET"
+                    | "GET"
+                    | "ADD"
+                    | "TODO"
+                    | "NOTE"
             );
 
         if (tok.len() >= 3 && (has_hyphen || has_underscore || is_file))
@@ -466,13 +509,26 @@ pub fn extract_entities_from_text(text: &str) -> Vec<(String, String)> {
 
 fn classify_entity_kind(tok: &str) -> &'static str {
     let low = tok.to_ascii_lowercase();
-    if low.ends_with(".service") || low.contains("server") || low.contains("daemon") || low.contains("gateway") {
+    if low.ends_with(".service")
+        || low.contains("server")
+        || low.contains("daemon")
+        || low.contains("gateway")
+    {
         "service"
-    } else if low.ends_with(".rs") || low.ends_with(".tsx") || low.ends_with(".ts") || low.ends_with(".md") || low.ends_with(".toml") {
+    } else if low.ends_with(".rs")
+        || low.ends_with(".tsx")
+        || low.ends_with(".ts")
+        || low.ends_with(".md")
+        || low.ends_with(".toml")
+    {
         "file"
     } else if low.starts_with("astmora-") || low.starts_with("mora") {
         "project"
-    } else if tok.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-') && tok.contains('-') {
+    } else if tok
+        .chars()
+        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-')
+        && tok.contains('-')
+    {
         "device"
     } else {
         "concept"

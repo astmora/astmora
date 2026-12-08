@@ -171,7 +171,8 @@ impl EnduranceService {
 
         let docs = doc_vault::rebuild_docs_from_disk(&self.store, &self.data_dir).await;
         let experiences = self.experiences.sync_from_disk_incremental().await;
-        let media = media_vault::reconcile_media_from_disk(&self.store, &self.data_dir, &vault_root).await;
+        let media =
+            media_vault::reconcile_media_from_disk(&self.store, &self.data_dir, &vault_root).await;
 
         let (memory, memory_reembedded) = match self.core_memory.rebuild_index_from_vault() {
             Ok(rep) => {
@@ -484,8 +485,16 @@ impl EnduranceService {
         *self.last_maintenance.write().await = Some(report.clone());
         tracing::info!(
             duration_ms = report.duration_ms,
-            llm_bodies_cleared = report.llm_logs.as_ref().map(|r| r.bodies_cleared).unwrap_or(0),
-            llm_vacuumed = report.llm_logs.as_ref().map(|r| r.vacuumed).unwrap_or(false),
+            llm_bodies_cleared = report
+                .llm_logs
+                .as_ref()
+                .map(|r| r.bodies_cleared)
+                .unwrap_or(0),
+            llm_vacuumed = report
+                .llm_logs
+                .as_ref()
+                .map(|r| r.vacuumed)
+                .unwrap_or(false),
             experiences_graduated = report.experiences_graduated,
             hits_flushed = report.experience_hits_flushed,
             locks_swept = report.session_locks_swept,
@@ -727,10 +736,8 @@ impl EnduranceService {
             if probe.len() > 256 {
                 let target_dim = probe.len();
                 rep.target_dim = Some(target_dim);
-                rep.experiences_healed = self
-                    .experiences
-                    .heal_degraded_vectors(target_dim, 64)
-                    .await;
+                rep.experiences_healed =
+                    self.experiences.heal_degraded_vectors(target_dim, 64).await;
 
                 let has_degraded_kb = {
                     let conn = self.store.conn().lock().expect("mind sqlite poisoned");
@@ -811,12 +818,7 @@ fn snapshot_vault_mtime(vault_root: &Path) -> BTreeMap<String, (u64, i64)> {
     out
 }
 
-fn walk_mtime(
-    vault_root: &Path,
-    dir: &Path,
-    depth: usize,
-    out: &mut BTreeMap<String, (u64, i64)>,
-) {
+fn walk_mtime(vault_root: &Path, dir: &Path, depth: usize, out: &mut BTreeMap<String, (u64, i64)>) {
     if depth > 8 || out.len() >= 25_000 {
         return;
     }

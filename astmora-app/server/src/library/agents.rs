@@ -1,9 +1,4 @@
-use std::{
-    collections::HashSet,
-    path::Path,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::HashSet, path::Path, sync::Arc, time::Duration};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -147,7 +142,8 @@ impl MindAgentTeam {
                 .is_some_and(|v| !v.trim().is_empty());
         let llm_configured = has_store_providers || !default_model.trim().is_empty() || has_env;
         let llm_client: Arc<dyn LlmClient> = llm_api.clone();
-        let mut team = Self::with_client(store, _data_dir, llm_client, default_model, llm_configured)?;
+        let mut team =
+            Self::with_client(store, _data_dir, llm_client, default_model, llm_configured)?;
         team.shared_llm_api = Some(llm_api);
         Ok(team)
     }
@@ -343,7 +339,11 @@ impl MindAgentTeam {
     }
 
     /// Deep multi-hop recall across active + historical memories + entity graph.
-    pub async fn deep_recall(&self, req: &MemoryRecallRequest, use_llm: bool) -> Result<String, String> {
+    pub async fn deep_recall(
+        &self,
+        req: &MemoryRecallRequest,
+        use_llm: bool,
+    ) -> Result<String, String> {
         let mut hist_req = req.clone();
         hist_req.include_historical = true;
         hist_req.limit = req.limit.max(12);
@@ -588,6 +588,7 @@ impl MindAgentTeam {
                     scope: req.scope.clone(),
                     query: last_user.clone(),
                     collection_id: None,
+                    path_prefix: None,
                     limit: 6,
                 })
                 .await
@@ -601,6 +602,7 @@ impl MindAgentTeam {
                         scope: req.scope.clone(),
                         query: last_user.clone(),
                         collection_id: Some(cid.clone()),
+                        path_prefix: None,
                         limit: 4,
                     })
                     .await
@@ -759,7 +761,11 @@ impl MindAgentTeam {
                     origin_or_authority: mh.match_reason.clone(),
                     snippet: truncate_str(raw_snip, 180),
                     memory_caveats: Vec::new(),
-                    thumb_url: mh.asset.thumb_url.clone().or_else(|| mh.asset.poster_url.clone()),
+                    thumb_url: mh
+                        .asset
+                        .thumb_url
+                        .clone()
+                        .or_else(|| mh.asset.poster_url.clone()),
                     media_kind: Some(mh.asset.media_kind.clone()),
                     space: Some(mh.asset.space.clone()),
                 });
@@ -898,10 +904,7 @@ fn build_deterministic_chat_reply(
     kb_sections: &[astmora_core::runtime::KnowledgeSectionContent],
     media_hits: &[super::media_ai::MediaSearchHit],
 ) -> String {
-    if mem_hits.is_empty()
-        && exp_hits.is_empty()
-        && kb_sections.is_empty()
-        && media_hits.is_empty()
+    if mem_hits.is_empty() && exp_hits.is_empty() && kb_sections.is_empty() && media_hits.is_empty()
     {
         return format!(
             "当前记忆库、知识库与可见媒体库中尚未找到与「{query}」直接相关的内容。你可以先在左侧导入文档、上传图片/MP4，或开启「含个人相册/视频」再检索。"
@@ -930,7 +933,11 @@ fn build_deterministic_chat_reply(
     if !mem_hits.is_empty() {
         out.push_str("### 相关记忆\n");
         for m in mem_hits.iter().take(5) {
-            let status = if m.valid_to.is_some() { "（历史已被替代）" } else { "" };
+            let status = if m.valid_to.is_some() {
+                "（历史已被替代）"
+            } else {
+                ""
+            };
             out.push_str(&format!(
                 "- [`{}`] ({} · {}){}: {}\n",
                 m.id, m.scope, m.origin, status, m.content

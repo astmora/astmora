@@ -7,6 +7,7 @@ pub mod evals;
 pub mod experiences;
 pub mod kb_ingest;
 pub mod maintenance;
+pub mod mcp_server;
 pub mod media;
 pub mod media_ai;
 pub mod media_vault;

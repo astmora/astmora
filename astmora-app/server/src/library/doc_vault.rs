@@ -9,7 +9,9 @@ use super::{
     schema::KbDocument,
     session_sync::AGENT_SESSIONS_COLLECTION_ID,
     store::MindStore,
-    vault_layout::{is_archive_rel_path, is_private_rel_path, is_sync_conflict_filename, resolve_vault_root},
+    vault_layout::{
+        is_archive_rel_path, is_private_rel_path, is_sync_conflict_filename, resolve_vault_root,
+    },
 };
 
 pub fn docs_vault_dir(data_dir: &Path) -> PathBuf {
@@ -108,7 +110,10 @@ pub fn encode_doc_markdown(doc: &KbDocument, raw_body: &str) -> String {
     let mut fm = String::new();
     fm.push_str("---\n");
     fm.push_str(&format!("title: {}\n", yaml_scalar(&doc.title)));
-    fm.push_str(&format!("collection: {}\n", yaml_scalar(&doc.collection_id)));
+    fm.push_str(&format!(
+        "collection: {}\n",
+        yaml_scalar(&doc.collection_id)
+    ));
     fm.push_str(&format!("authority: {}\n", yaml_scalar(&doc.authority)));
     if !doc.tags.is_empty() {
         let items: Vec<String> = doc.tags.iter().map(|t| yaml_scalar(t)).collect();
@@ -129,6 +134,18 @@ pub fn encode_doc_markdown(doc: &KbDocument, raw_body: &str) -> String {
     fm
 }
 
+/// Returns `true` when `rel` falls inside a Git-managed project repository
+/// (`projects/<slug>/...` where `<vault_dir>/projects/<slug>/.git` exists,
+/// covering both normal repos and worktrees). Knowledge-base indexing for Git
+/// repositories MUST stay strictly read-only so metadata edits or KB deletes
+/// never inject frontmatter or delete tracked business repo files.
+pub(crate) fn is_git_project_rel_path(vault_dir: &Path, rel: &str) -> bool {
+    rel.strip_prefix("projects/")
+        .and_then(|rest| rest.split('/').next())
+        .filter(|slug| !slug.is_empty())
+        .is_some_and(|slug| vault_dir.join("projects").join(slug).join(".git").exists())
+}
+
 /// Write a knowledge document atomically to `<data_dir>/docs/<collection>/<slug>.md`.
 pub fn write_doc_to_disk(
     data_dir: &Path,
@@ -139,13 +156,17 @@ pub fn write_doc_to_disk(
         return Ok(None);
     }
     let rel = doc_disk_rel_path(&doc.collection_id, &doc.title, &doc.source_path);
-    let abs = docs_vault_dir(data_dir).join(&rel);
+    let vault_dir = docs_vault_dir(data_dir);
+    if is_git_project_rel_path(&vault_dir, &rel) {
+        return Ok(None);
+    }
+    let abs = vault_dir.join(&rel);
     if let Some(parent) = abs.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("create docs dir '{}': {e}", parent.display()))?;
     }
-    let encoded = encode_doc_markdown(doc, raw_body);
     let existing = std::fs::read_to_string(&abs).ok();
+    let encoded = encode_doc_markdown(doc, raw_body);
     if existing.as_deref() != Some(encoded.as_str()) {
         atomic_write_bytes(&abs, encoded.as_bytes())
             .map_err(|e| format!("write doc markdown '{}': {e}", abs.display()))?;
@@ -159,7 +180,11 @@ pub fn remove_doc_from_disk(data_dir: &Path, doc: &KbDocument) {
         return;
     }
     let rel = doc_disk_rel_path(&doc.collection_id, &doc.title, &doc.source_path);
-    let abs = docs_vault_dir(data_dir).join(&rel);
+    let vault_dir = docs_vault_dir(data_dir);
+    if is_git_project_rel_path(&vault_dir, &rel) {
+        return;
+    }
+    let abs = vault_dir.join(&rel);
     let _ = std::fs::remove_file(abs);
 }
 
@@ -169,9 +194,17 @@ pub fn materialize_existing_docs_to_disk(store: &MindStore, data_dir: &Path) -> 
     let Ok(docs) = store.list_documents(None, false) else {
         return 0;
     };
+    let vault_dir = docs_vault_dir(data_dir);
     let mut written = 0usize;
     for doc in docs {
         if !is_managed_doc_collection(&doc.collection_id) {
+            continue;
+        }
+        let rel = doc_disk_rel_path(&doc.collection_id, &doc.title, &doc.source_path);
+        if is_git_project_rel_path(&vault_dir, &rel) {
+            continue;
+        }
+        if vault_dir.join(&rel).is_file() {
             continue;
         }
         let Ok(Some((_, raw))) = store.get_document_raw(&doc.id) else {
@@ -419,7 +452,9 @@ pub(crate) fn yaml_scalar(s: &str) -> String {
 
 pub(crate) fn unquote(raw: &str) -> String {
     let t = raw.trim();
-    if t.len() >= 2 && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\''))) {
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
+    {
         t[1..t.len() - 1]
             .replace("\\\"", "\"")
             .replace("\\\\", "\\")
@@ -524,5 +559,100 @@ fn collect_md_files(dir: &Path, out: &mut Vec<PathBuf>) {
         ) {
             out.push(path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn sample_doc(collection_id: &str, title: &str, source_path: &str) -> KbDocument {
+        KbDocument {
+            id: "doc_test_1".to_owned(),
+            collection_id: collection_id.to_owned(),
+            title: title.to_owned(),
+            source_path: source_path.to_owned(),
+            authority: "imported".to_owned(),
+            version: 1,
+            content_hash: "hash".to_owned(),
+            status: "active".to_owned(),
+            superseded_by: None,
+            l0_abstract: String::new(),
+            l1_overview: String::new(),
+            toc: Vec::new(),
+            derived_from: Vec::new(),
+            tags: vec!["ops".to_owned()],
+            starred: false,
+            pinned: false,
+            created_at: "2026-12-08T00:00:00Z".to_owned(),
+            updated_at: "2026-12-08T00:00:00Z".to_owned(),
+        }
+    }
+
+    #[test]
+    fn non_git_vault_doc_writes_frontmatter_and_removes_cleanly() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join(".data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let doc = sample_doc("work", "Note", "work/docs/note.md");
+
+        let written = write_doc_to_disk(&data_dir, &doc, "# Heading\nhello").unwrap();
+        let path = written.expect("non-git vault doc must write to disk");
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(on_disk.starts_with("---\n"));
+        assert!(on_disk.contains("title: Note\n"));
+        assert!(on_disk.contains("# Heading\nhello"));
+
+        remove_doc_from_disk(&data_dir, &doc);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn git_project_docs_are_strictly_read_only_for_write_and_remove() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join(".data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let vault_dir = docs_vault_dir(&data_dir);
+
+        // Normal git repo (`.git` directory) with an un-frontmattered README and a legacy
+        // frontmattered doc: neither may be modified or deleted by KB mutations.
+        let myo_dir = vault_dir.join("projects").join("myo");
+        std::fs::create_dir_all(myo_dir.join(".git")).unwrap();
+        let readme_path = myo_dir.join("README.md");
+        std::fs::write(&readme_path, "# Myo\nclean\n").unwrap();
+        let readme_doc = sample_doc("project:myo", "README", "projects/myo/README.md");
+        assert_eq!(
+            write_doc_to_disk(&data_dir, &readme_doc, "# Modified").unwrap(),
+            None
+        );
+        assert_eq!(
+            std::fs::read_to_string(&readme_path).unwrap(),
+            "# Myo\nclean\n"
+        );
+        remove_doc_from_disk(&data_dir, &readme_doc);
+        assert!(readme_path.is_file());
+
+        let legacy_fm_path = myo_dir.join("docs").join("spec.md");
+        std::fs::create_dir_all(legacy_fm_path.parent().unwrap()).unwrap();
+        let original_fm = "---\ntitle: Legacy\n---\n\nbody\n";
+        std::fs::write(&legacy_fm_path, original_fm).unwrap();
+        let legacy_doc = sample_doc("project:myo", "Spec", "projects/myo/docs/spec.md");
+        assert_eq!(
+            write_doc_to_disk(&data_dir, &legacy_doc, "changed").unwrap(),
+            None
+        );
+        assert_eq!(std::fs::read_to_string(&legacy_fm_path).unwrap(), original_fm);
+
+        // Git worktree (`.git` file) must also be treated as strictly read-only.
+        let wt_dir = vault_dir.join("projects").join("wt");
+        std::fs::create_dir_all(wt_dir.join("docs")).unwrap();
+        std::fs::write(wt_dir.join(".git"), "gitdir: /tmp/main/.git/worktrees/wt\n").unwrap();
+        let wt_doc = sample_doc("project:wt", "Spec", "projects/wt/docs/spec.md");
+        assert_eq!(
+            write_doc_to_disk(&data_dir, &wt_doc, "# Spec").unwrap(),
+            None
+        );
+        assert!(!wt_dir.join("docs/spec.md").exists());
     }
 }

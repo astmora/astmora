@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -11,16 +11,17 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use astmora_core::{
-    domain::{build_fts_query, tokenize_for_fts},
+    domain::{build_fts_and_query, build_fts_or_query, tokenize_for_fts},
+    memory::{cosine_similarity_f32_le_bytes, sqlite_data_version, VectorSlab},
     runtime::{
         EpisodeIngestPayload, KnowledgeHit, KnowledgeSearchRequest, KnowledgeSectionContent,
-        KnowledgeSectionRequest, MemoryRecallRequest, MemoryScopeContext, MemoryWriteRequest,
-        MemoryWriteResult, PreTurnRecallRequest, RecalledMemoryItem,
+        KnowledgeSectionRequest, KnowledgeTreeRequest, MemoryRecallRequest, MemoryScopeContext,
+        MemoryWriteRequest, MemoryWriteResult, PreTurnRecallRequest, RecalledMemoryItem,
     },
 };
 
 use super::{
-    embedding::{cosine_similarity, decode_vec_bytes, encode_vec_bytes, Embedder},
+    embedding::{encode_vec_bytes, Embedder},
     kb_ingest::{
         build_toc_entries, collect_syncable_files, extract_entities_from_text,
         parse_hierarchical_document, summarize_l0,
@@ -33,6 +34,35 @@ use super::{
     },
 };
 
+#[derive(Clone, Debug)]
+struct KbVecMeta {
+    doc_id: String,
+    collection_id: String,
+    source_path: String,
+}
+
+#[derive(Clone, Debug)]
+struct MemVecMeta {
+    scope: String,
+    active: bool,
+}
+
+struct CachedKbSlab {
+    data_version: i64,
+    slab: VectorSlab<KbVecMeta>,
+}
+
+struct CachedMemSlab {
+    data_version: i64,
+    slab: VectorSlab<MemVecMeta>,
+}
+
+#[derive(Default)]
+struct MindVecCache {
+    kb_slabs: HashMap<usize, CachedKbSlab>,
+    mem_slabs: HashMap<usize, CachedMemSlab>,
+}
+
 /// 0-Token deterministic persistence, hybrid retrieval, bi-temporal reconciliation,
 /// entity graph, and Memory <-> Knowledge Base loop store.
 #[derive(Clone)]
@@ -40,6 +70,7 @@ pub struct MindStore {
     conn: Arc<Mutex<Connection>>,
     embedder: Embedder,
     db_path: PathBuf,
+    vec_cache: Arc<Mutex<MindVecCache>>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -72,7 +103,8 @@ impl MindStore {
     }
 
     pub fn open_in_memory(embedder: Embedder) -> Result<Self, String> {
-        let conn = Connection::open_in_memory().map_err(|e| format!("open in-memory sqlite: {e}"))?;
+        let conn =
+            Connection::open_in_memory().map_err(|e| format!("open in-memory sqlite: {e}"))?;
         Self::init(conn, PathBuf::from(":memory:"), embedder)
     }
 
@@ -97,6 +129,7 @@ impl MindStore {
             conn: Arc::new(Mutex::new(conn)),
             embedder,
             db_path,
+            vec_cache: Arc::new(Mutex::new(MindVecCache::default())),
         };
         // Ensure the built-in Distilled KB collection exists for the Memory -> KB forward loop.
         let _ = store.ensure_collection(
@@ -200,7 +233,11 @@ impl MindStore {
         })
     }
 
-    pub fn list_episodes(&self, status: Option<&str>, limit: usize) -> Result<Vec<EpisodeRecord>, String> {
+    pub fn list_episodes(
+        &self,
+        status: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<EpisodeRecord>, String> {
         let limit = limit.clamp(1, 100) as i64;
         let conn = self.conn.lock().expect("mind sqlite poisoned");
         let (sql, bound): (String, Vec<rusqlite::types::Value>) = if let Some(st) = status {
@@ -295,22 +332,57 @@ impl MindStore {
 
         if supersede_candidate.is_none() {
             let conn = self.conn.lock().expect("mind sqlite poisoned");
+            // Check exact text duplicates first in memory (zero SQLite round trips)
             for item in &existing_in_scope {
                 if item.content.trim().eq_ignore_ascii_case(clean) {
                     exact_dup = Some(item.clone());
                     break;
                 }
-                let sim = Self::cosine_against_mem_locked(&conn, &item.id, &vec);
-                // Detect likely value mutation conflict (same topic/entity + different concrete numbers/ports/paths).
-                if sim >= 0.72 && item.kind == kind && looks_like_factual_update(&item.content, clean) {
-                    if authority >= item.authority || origin == "user_explicit" || origin == "tool_verified" {
-                        supersede_candidate = Some(item.clone());
-                        break;
+            }
+            if exact_dup.is_none() && !vec.is_empty() {
+                // Full-scope vector similarity scan via in-memory slab (zero N+1 queries, no 200-item blind spot).
+                let scope_vec = [scope.clone()];
+                let sim_hits = self
+                    .search_mem_vec_slab_locked(&conn, &vec, Some(&scope_vec), false, 0.70, 24)
+                    .unwrap_or_default();
+                let by_id: HashMap<&str, &MemoryItem> = existing_in_scope
+                    .iter()
+                    .map(|m| (m.id.as_str(), m))
+                    .collect();
+                for (cand_id, sim) in sim_hits {
+                    let owned_item;
+                    let item = if let Some(found) = by_id.get(cand_id.as_str()) {
+                        *found
+                    } else if let Ok(Some(fetched)) = conn
+                        .query_row(
+                            "SELECT id, kind, scope, origin, authority, confidence, pinned, hit_count, valid_from, valid_to, superseded_by, evidence_quote, source_episode_id, l0_summary, content, folded_into_doc, created_at, updated_at, last_confirmed_at
+                             FROM mem_items WHERE id = ?1",
+                            params![cand_id],
+                            row_to_mem_item,
+                        )
+                        .optional()
+                    {
+                        owned_item = fetched;
+                        &owned_item
+                    } else {
+                        continue;
+                    };
+                    if sim >= 0.72
+                        && item.kind == kind
+                        && looks_like_factual_update(&item.content, clean)
+                    {
+                        if authority >= item.authority
+                            || origin == "user_explicit"
+                            || origin == "tool_verified"
+                        {
+                            supersede_candidate = Some(item.clone());
+                            break;
+                        }
                     }
-                }
-                if sim >= 0.90 && item.kind == kind {
-                    if merge_candidate.as_ref().is_none_or(|(_, s)| sim > *s) {
-                        merge_candidate = Some((item.clone(), sim));
+                    if sim >= 0.90 && item.kind == kind {
+                        if merge_candidate.as_ref().is_none_or(|(_, s)| sim > *s) {
+                            merge_candidate = Some((item.clone(), sim));
+                        }
                     }
                 }
             }
@@ -387,8 +459,14 @@ impl MindStore {
                         &json!({"id": target.id, "content": merged_content}),
                         &now,
                     )?;
+                    self.vec_cache_upsert_mem(&target.id, &target.scope, true, &merged_vec);
                 }
-                self.link_entities_for_source("memory", &target.id, &target.scope, &merged_content)?;
+                self.link_entities_for_source(
+                    "memory",
+                    &target.id,
+                    &target.scope,
+                    &merged_content,
+                )?;
                 let _ = self.recompile_core_block(&target.scope);
                 return Ok(MemoryWriteResult {
                     action: "MERGE".to_owned(),
@@ -454,6 +532,10 @@ impl MindStore {
                 &now,
             )?;
             tx.commit().map_err(|e| e.to_string())?;
+            if let Some(ref old) = supersede_candidate {
+                self.vec_cache_mark_mem_inactive(&old.id);
+            }
+            self.vec_cache_upsert_mem(&new_id, &scope, true, &vec);
         }
 
         self.link_entities_for_source("memory", &new_id, &scope, clean)?;
@@ -564,6 +646,7 @@ impl MindStore {
                 &now,
             )?;
             tx.commit().map_err(|e| e.to_string())?;
+            self.vec_cache_mark_mem_inactive(id);
             count
         };
         let _ = self.recompile_core_block(&before.scope);
@@ -571,7 +654,12 @@ impl MindStore {
     }
 
     /// Promote a verified memory's scope (e.g. `agent:software-lead` -> `workspace:astmora` -> `user`).
-    pub fn promote_memory_scope(&self, id: &str, target_scope: &str, actor: &str) -> Result<MemoryItem, String> {
+    pub fn promote_memory_scope(
+        &self,
+        id: &str,
+        target_scope: &str,
+        actor: &str,
+    ) -> Result<MemoryItem, String> {
         let now = Utc::now().to_rfc3339();
         let clean_scope = normalize_scope(Some(target_scope), "");
         let Some(before) = self.get_memory(id)? else {
@@ -597,6 +685,7 @@ impl MindStore {
                 &json!({"id": id, "scope": clean_scope}),
                 &now,
             )?;
+            self.vec_cache_update_mem_scope(id, &clean_scope);
         }
         let _ = self.recompile_core_block(&before.scope);
         let _ = self.recompile_core_block(&clean_scope);
@@ -658,7 +747,10 @@ impl MindStore {
 
         if op_summary.starts_with("FORGET ") {
             if let Some(id) = before.get("id").and_then(Value::as_str) {
-                let pinned = before.get("pinned").and_then(Value::as_bool).unwrap_or(false);
+                let pinned = before
+                    .get("pinned")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 conn.execute(
                     "UPDATE mem_items SET valid_to = NULL, pinned = ?1, updated_at = ?2 WHERE id = ?3",
                     params![i64::from(pinned), now, id],
@@ -709,7 +801,10 @@ impl MindStore {
             params![snapshot_id],
         )
         .map_err(|e| e.to_string())?;
-        Ok(json!({"ok": true, "reverted": true, "snapshot_id": snapshot_id, "op_summary": op_summary}))
+        self.vec_cache_invalidate_mem();
+        Ok(
+            json!({"ok": true, "reverted": true, "snapshot_id": snapshot_id, "op_summary": op_summary}),
+        )
     }
 
     // ========================================================================
@@ -721,37 +816,47 @@ impl MindStore {
         req: &MemoryRecallRequest,
     ) -> Result<Vec<RecalledMemoryItem>, String> {
         let limit = req.limit.clamp(1, 30);
-        let allowed_scopes: Option<Vec<String>> =
-            if let Some(raw_sc) = req.requested_scope.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                let normalized = normalize_scope(Some(raw_sc), &req.scope.agent_id);
-                if !req.scope.is_hub && !req.scope.agent_id.trim().is_empty() {
-                    let readable = readable_scopes_for_context(&req.scope);
-                    if !readable.iter().any(|s| s == &normalized) {
-                        return Err(format!(
-                            "permission denied: agent '{}' cannot access memory scope '{normalized}'",
-                            req.scope.agent_id
-                        ));
-                    }
+        let allowed_scopes: Option<Vec<String>> = if let Some(raw_sc) = req
+            .requested_scope
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let normalized = normalize_scope(Some(raw_sc), &req.scope.agent_id);
+            if !req.scope.is_hub && !req.scope.agent_id.trim().is_empty() {
+                let readable = readable_scopes_for_context(&req.scope);
+                if !readable.iter().any(|s| s == &normalized) {
+                    return Err(format!(
+                        "permission denied: agent '{}' cannot access memory scope '{normalized}'",
+                        req.scope.agent_id
+                    ));
                 }
-                Some(vec![normalized])
-            } else if req.scope.is_hub {
-                None
-            } else {
-                Some(readable_scopes_for_context(&req.scope))
-            };
+            }
+            Some(vec![normalized])
+        } else if req.scope.is_hub {
+            None
+        } else {
+            Some(readable_scopes_for_context(&req.scope))
+        };
 
         let query_vec = self.embedder.embed_query(&req.query).await;
         let query_entities: Vec<String> = extract_entities_from_text(&req.query)
             .into_iter()
             .map(|(n, _)| n.to_ascii_lowercase())
             .collect();
-        let fts_q = build_fts_query(&req.query);
+        let strict_fts = build_fts_and_query(&req.query);
+        let or_fts = build_fts_or_query(&req.query);
+        let query_terms = extract_coverage_terms(&req.query);
+        let query_blank = req.query.trim().is_empty();
+        let is_remote_embed = self.embedder.is_remote_enabled();
+        let vec_min_cos: f32 = if is_remote_embed { 0.40 } else { 0.20 };
+        let has_vec = !query_blank && !query_vec.is_empty();
 
         let ranked = {
             let conn = self.conn.lock().expect("mind sqlite poisoned");
-            // Signal 1: FTS5 BM25 rank map
-            let mut fts_rank: HashMap<String, usize> = HashMap::new();
-            if let Some(ref fq) = fts_q {
+            // Signal 1: Dual-tier FTS5 BM25 rank maps (keep strict AND separate from partial OR!)
+            let mut strict_fts_rank: HashMap<String, usize> = HashMap::new();
+            if let Some(ref fq) = strict_fts {
                 let mut stmt = conn
                     .prepare(
                         "SELECT id FROM mem_items_fts WHERE mem_items_fts MATCH ?1 ORDER BY bm25(mem_items_fts) LIMIT 60",
@@ -759,9 +864,27 @@ impl MindStore {
                     .map_err(|e| e.to_string())?;
                 if let Ok(rows) = stmt.query_map(params![fq], |r| r.get::<_, String>(0)) {
                     for (rank, id) in rows.flatten().enumerate() {
-                        fts_rank.insert(id, rank + 1);
+                        strict_fts_rank.insert(id, rank + 1);
                     }
                 };
+            }
+            let mut or_fts_rank: HashMap<String, usize> = HashMap::new();
+            if strict_fts_rank.len() < limit * 2 {
+                if let Some(ref fq_or) = or_fts {
+                    if strict_fts.as_deref() != Some(fq_or.as_str()) {
+                        let mut stmt = conn
+                            .prepare(
+                                "SELECT id FROM mem_items_fts WHERE mem_items_fts MATCH ?1 ORDER BY bm25(mem_items_fts) LIMIT 60",
+                            )
+                            .map_err(|e| e.to_string())?;
+                        if let Ok(rows) = stmt.query_map(params![fq_or], |r| r.get::<_, String>(0))
+                        {
+                            for (rank, id) in rows.flatten().enumerate() {
+                                or_fts_rank.insert(id, rank + 1);
+                            }
+                        };
+                    }
+                }
             }
 
             // Signal 2: Entity Graph 1-hop memory IDs
@@ -784,8 +907,27 @@ impl MindStore {
                 }
             }
 
-            // Load candidate memory rows filtered by scope & temporal status:
-            // union of (FTS5/Graph hits) + (pinned memories) + (400 most recent) so older matches are never truncated.
+            // Signal 3: Full-corpus in-memory contiguous vector slab search (ZERO LIMIT 400 truncation, ZERO N+1!)
+            // Use slightly relaxed slab floor (vec_min_cos - 0.10) so borderline lexical+vector hybrids can be scored accurately.
+            let slab_min = (vec_min_cos - 0.10).max(0.12);
+            let vec_hits: Vec<(String, f32)> = if has_vec {
+                self.search_mem_vec_slab_locked(
+                    &conn,
+                    &query_vec,
+                    allowed_scopes.as_deref(),
+                    req.include_historical,
+                    slab_min,
+                    (limit * 8).clamp(48, 120),
+                )?
+            } else {
+                Vec::new()
+            };
+            let mut vec_rank: HashMap<String, (usize, f32)> = HashMap::with_capacity(vec_hits.len());
+            for (idx, (id, sim)) in vec_hits.iter().enumerate() {
+                vec_rank.insert(id.clone(), (idx + 1, *sim));
+            }
+
+            // Hydrate ONLY the matched candidate IDs (Vector ∪ Strict FTS ∪ OR FTS ∪ Graph), or pinned+recent if query is blank.
             let mut base_sql = String::from(
                 "SELECT id, kind, scope, origin, authority, confidence, pinned, hit_count, valid_from, valid_to, superseded_by, evidence_quote, source_episode_id, l0_summary, content, folded_into_doc, created_at, updated_at, last_confirmed_at
                  FROM mem_items WHERE 1=1",
@@ -810,109 +952,140 @@ impl MindStore {
             let mut candidates: Vec<MemoryItem> = Vec::new();
             let mut seen_ids: HashSet<String> = HashSet::new();
 
-            let mut priority_ids: Vec<String> = Vec::new();
-            for id in fts_rank.keys().chain(graph_mem_ids.iter()) {
-                if !priority_ids.contains(id) {
-                    priority_ids.push(id.clone());
-                }
-                if priority_ids.len() >= 300 {
-                    break;
-                }
-            }
-            if !priority_ids.is_empty() {
-                let mut prio_bound = base_bound.clone();
-                let ph: Vec<String> = priority_ids
-                    .iter()
-                    .map(|id| {
-                        prio_bound.push(id.clone().into());
-                        format!("?{}", prio_bound.len())
-                    })
-                    .collect();
-                let prio_sql = format!("{base_sql} AND id IN ({})", ph.join(", "));
-                let mut stmt = conn.prepare(&prio_sql).map_err(|e| e.to_string())?;
-                let matched: Vec<MemoryItem> = stmt
-                    .query_map(rusqlite::params_from_iter(prio_bound), row_to_mem_item)
-                    .map_err(|e| e.to_string())?
-                    .flatten()
-                    .collect();
-                for item in matched {
-                    if seen_ids.insert(item.id.clone()) {
-                        candidates.push(item);
-                    }
-                }
-            }
-
-            {
-                let pin_sql = format!("{base_sql} AND pinned = 1 ORDER BY updated_at DESC LIMIT 200");
-                let mut stmt = conn.prepare(&pin_sql).map_err(|e| e.to_string())?;
-                let pinned_rows: Vec<MemoryItem> = stmt
-                    .query_map(rusqlite::params_from_iter(base_bound.clone()), row_to_mem_item)
-                    .map_err(|e| e.to_string())?
-                    .flatten()
-                    .collect();
-                for item in pinned_rows {
-                    if seen_ids.insert(item.id.clone()) {
-                        candidates.push(item);
-                    }
-                }
-            }
-
-            {
-                let recent_sql = format!("{base_sql} ORDER BY updated_at DESC LIMIT 400");
-                let mut stmt = conn.prepare(&recent_sql).map_err(|e| e.to_string())?;
-                let recent_rows: Vec<MemoryItem> = stmt
+            if query_blank {
+                let blank_sql = format!(
+                    "{base_sql} ORDER BY pinned DESC, updated_at DESC LIMIT {}",
+                    (limit * 3).max(30)
+                );
+                let mut stmt = conn.prepare(&blank_sql).map_err(|e| e.to_string())?;
+                let rows: Vec<MemoryItem> = stmt
                     .query_map(rusqlite::params_from_iter(base_bound), row_to_mem_item)
                     .map_err(|e| e.to_string())?
                     .flatten()
                     .collect();
-                for item in recent_rows {
+                for item in rows {
                     if seen_ids.insert(item.id.clone()) {
                         candidates.push(item);
                     }
                 }
-            }
-
-            // Signal 3: Cosine vector similarity ranks
-            let mut vec_scores: Vec<(String, f32)> = candidates
-                .iter()
-                .map(|m| (m.id.clone(), Self::cosine_against_mem_locked(&conn, &m.id, &query_vec)))
-                .collect();
-            vec_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
-            let mut vec_rank: HashMap<String, (usize, f32)> = HashMap::new();
-            for (idx, (id, sim)) in vec_scores.into_iter().enumerate() {
-                if sim > 0.12 {
-                    vec_rank.insert(id, (idx + 1, sim));
+            } else {
+                let mut candidate_ids: Vec<String> = Vec::new();
+                let mut added_id: HashSet<&str> = HashSet::new();
+                for id in vec_hits
+                    .iter()
+                    .map(|(id, _)| id.as_str())
+                    .chain(strict_fts_rank.keys().map(String::as_str))
+                    .chain(or_fts_rank.keys().map(String::as_str))
+                    .chain(graph_mem_ids.iter().map(String::as_str))
+                {
+                    if added_id.insert(id) {
+                        candidate_ids.push(id.to_owned());
+                    }
+                    if candidate_ids.len() >= 250 {
+                        break;
+                    }
+                }
+                if !candidate_ids.is_empty() {
+                    let mut prio_bound = base_bound.clone();
+                    let ph: Vec<String> = candidate_ids
+                        .iter()
+                        .map(|id| {
+                            prio_bound.push(id.clone().into());
+                            format!("?{}", prio_bound.len())
+                        })
+                        .collect();
+                    let prio_sql = format!("{base_sql} AND id IN ({})", ph.join(", "));
+                    let mut stmt = conn.prepare(&prio_sql).map_err(|e| e.to_string())?;
+                    let matched: Vec<MemoryItem> = stmt
+                        .query_map(rusqlite::params_from_iter(prio_bound), row_to_mem_item)
+                        .map_err(|e| e.to_string())?
+                        .flatten()
+                        .collect();
+                    for item in matched {
+                        if seen_ids.insert(item.id.clone()) {
+                            candidates.push(item);
+                        }
+                    }
                 }
             }
 
-            // Cognitive multi-factor RRF fusion
+            // Calibrated Cognitive Multi-Factor RRF Fusion + Abstention Guard
             let now = Utc::now();
             let scope_prefs = readable_scopes_for_context(&req.scope);
             let mut scored: Vec<(MemoryItem, f32)> = Vec::new();
-            let query_blank = req.query.trim().is_empty();
             for item in candidates {
-                let rrf_fts = fts_rank
+                let strict_r = strict_fts_rank.get(&item.id).copied();
+                let or_r = or_fts_rank.get(&item.id).copied();
+                let (v_rank_opt, raw_sim) = vec_rank
                     .get(&item.id)
-                    .map(|&r| 1.0 / (40.0 + r as f32))
-                    .unwrap_or(0.0);
-                let (rrf_vec, raw_sim) = vec_rank
-                    .get(&item.id)
-                    .map(|&(r, sim)| (1.0 / (40.0 + r as f32), sim))
-                    .unwrap_or((0.0, 0.0));
-                let graph_bonus = if graph_mem_ids.contains(&item.id) { 0.025 } else { 0.0 };
+                    .map(|&(r, sim)| (Some(r), sim))
+                    .unwrap_or((None, 0.0));
+                let graph_hit = graph_mem_ids.contains(&item.id);
+                let lex_cov = if query_blank {
+                    0.0
+                } else {
+                    compute_term_coverage(&query_terms, &item.content)
+                };
+
+                // Evidence-calibrated Abstention Guard (prevents noisy OR-only or low-cosine leaks!)
+                if !query_blank {
+                    let strong_vec = raw_sim >= vec_min_cos;
+                    let passes_evidence = if has_vec && is_remote_embed {
+                        strong_vec
+                            || strict_r.is_some()
+                            || (lex_cov >= 0.45 && raw_sim >= (vec_min_cos - 0.08))
+                            || (graph_hit && (raw_sim >= (vec_min_cos - 0.08) || lex_cov >= 0.35))
+                    } else if has_vec {
+                        strong_vec
+                            || strict_r.is_some()
+                            || lex_cov >= 0.45
+                            || graph_hit
+                    } else {
+                        strict_r.is_some() || lex_cov >= 0.40 || graph_hit
+                    };
+                    if !passes_evidence {
+                        continue;
+                    }
+                }
+
+                let fts_score = if let Some(r) = strict_r {
+                    1.15 / (30.0 + r as f32)
+                } else if let Some(r) = or_r {
+                    // Weight partial OR matches strictly by query-term coverage so single-token accidents cannot drown semantic winners.
+                    let cov_scale = if has_vec && is_remote_embed {
+                        0.45 * lex_cov
+                    } else {
+                        0.85 * lex_cov.max(0.25)
+                    };
+                    cov_scale / (30.0 + r as f32)
+                } else {
+                    0.0
+                };
+                let vec_score = if raw_sim >= vec_min_cos {
+                    let rrf_v = v_rank_opt.map(|r| 1.25 / (30.0 + r as f32)).unwrap_or(0.0);
+                    rrf_v + raw_sim * 0.14
+                } else if raw_sim > 0.0 {
+                    raw_sim * 0.04
+                } else {
+                    0.0
+                };
+                let graph_bonus = if graph_hit { 0.018 } else { 0.0 };
                 let base_rel = if query_blank {
                     0.02
                 } else {
-                    rrf_fts * 1.4 + rrf_vec * 1.0 + raw_sim * 0.04 + graph_bonus
+                    fts_score + vec_score + graph_bonus
                 };
-                if !query_blank && base_rel < 0.008 {
+                if !query_blank && base_rel < 0.010 {
                     continue;
                 }
                 let auth_factor = (item.authority as f32 / 100.0).clamp(0.4, 1.1);
                 let conf_factor = item.confidence.clamp(0.3, 1.0);
-                let pin_factor = if item.pinned { 1.25 } else { 1.0 };
-                let scope_factor = if scope_prefs.iter().any(|s| s == &item.scope) {
-                    1.15
+                let pin_factor = if item.pinned { 1.18 } else { 1.0 };
+                // Hub queries across all workspaces must not unfairly handicap workspace:* memories vs user scope.
+                let scope_factor = if req.scope.is_hub {
+                    1.0
+                } else if scope_prefs.iter().any(|s| s == &item.scope) {
+                    1.10
                 } else {
                     0.95
                 };
@@ -926,7 +1099,11 @@ impl MindStore {
                     1.0 / (1.0 + age_days / 45.0)
                 };
                 let hist_penalty = if item.valid_to.is_some() { 0.65 } else { 1.0 };
-                let folded_penalty = if item.folded_into_doc.is_some() { 0.45 } else { 1.0 };
+                let folded_penalty = if item.folded_into_doc.is_some() {
+                    0.45
+                } else {
+                    1.0
+                };
                 let final_score = base_rel
                     * auth_factor
                     * conf_factor
@@ -985,27 +1162,58 @@ impl MindStore {
         Ok(hits.into_iter().filter(|h| h.score >= 0.012).collect())
     }
 
-    /// 5-signal hybrid retrieval debugger exposing exact BM25 / Vector / Graph / Authority / Recency scores.
+    /// 5-signal hybrid retrieval debugger exposing exact Round-2 Dual-Tier BM25 / Vector / Graph /
+    /// Lexical Coverage / Abstention / Authority / Recency scores matching `recall_memories`.
     pub async fn recall_memories_debug(&self, req: &MemoryRecallRequest) -> Result<Value, String> {
         let limit = req.limit.clamp(1, 25);
+        let allowed_scopes: Option<Vec<String>> = if let Some(ref requested) = req.requested_scope {
+            let normalized = normalize_scope(Some(requested), "");
+            Some(vec![normalized])
+        } else if req.scope.is_hub {
+            None
+        } else {
+            Some(readable_scopes_for_context(&req.scope))
+        };
+
         let query_vec = self.embedder.embed_query(&req.query).await;
-        let fts_q = build_fts_query(&req.query);
+        let strict_fts = build_fts_and_query(&req.query);
+        let or_fts = build_fts_or_query(&req.query);
+        let query_terms = extract_coverage_terms(&req.query);
+        let query_blank = req.query.trim().is_empty();
+        let is_remote_embed = self.embedder.is_remote_enabled();
+        let vec_min_cos: f32 = if is_remote_embed { 0.40 } else { 0.20 };
+        let has_vec = !query_blank && !query_vec.is_empty();
         let query_entities: Vec<String> = extract_entities_from_text(&req.query)
             .into_iter()
             .map(|(n, _)| n.to_ascii_lowercase())
             .collect();
 
         let conn = self.conn.lock().expect("mind sqlite poisoned");
-        let mut fts_rank: HashMap<String, usize> = HashMap::new();
-        if let Some(ref fq) = fts_q {
+        let mut strict_fts_rank: HashMap<String, usize> = HashMap::new();
+        if let Some(ref fq) = strict_fts {
             let mut stmt = conn
                 .prepare("SELECT id FROM mem_items_fts WHERE mem_items_fts MATCH ?1 ORDER BY bm25(mem_items_fts) LIMIT 60")
                 .map_err(|e| e.to_string())?;
             if let Ok(rows) = stmt.query_map(params![fq], |r| r.get::<_, String>(0)) {
                 for (rank, id) in rows.flatten().enumerate() {
-                    fts_rank.insert(id, rank + 1);
+                    strict_fts_rank.insert(id, rank + 1);
                 }
             };
+        }
+        let mut or_fts_rank: HashMap<String, usize> = HashMap::new();
+        if strict_fts_rank.len() < limit * 2 {
+            if let Some(ref fq_or) = or_fts {
+                if strict_fts.as_deref() != Some(fq_or.as_str()) {
+                    let mut stmt = conn
+                        .prepare("SELECT id FROM mem_items_fts WHERE mem_items_fts MATCH ?1 ORDER BY bm25(mem_items_fts) LIMIT 60")
+                        .map_err(|e| e.to_string())?;
+                    if let Ok(rows) = stmt.query_map(params![fq_or], |r| r.get::<_, String>(0)) {
+                        for (rank, id) in rows.flatten().enumerate() {
+                            or_fts_rank.insert(id, rank + 1);
+                        }
+                    };
+                }
+            }
         }
         let mut graph_mem_ids: HashSet<String> = HashSet::new();
         for ent in &query_entities {
@@ -1023,45 +1231,153 @@ impl MindStore {
             };
         }
 
-        let mut sql = String::from(
-            "SELECT id, kind, scope, origin, authority, confidence, pinned, hit_count, valid_from, valid_to, superseded_by, evidence_quote, source_episode_id, l0_summary, content, folded_into_doc, created_at, updated_at, last_confirmed_at
-             FROM mem_items WHERE 1=1",
-        );
-        if !req.include_historical {
-            sql.push_str(" AND valid_to IS NULL");
+        let slab_min = (vec_min_cos - 0.10).max(0.12);
+        let vec_hits = if has_vec {
+            self.search_mem_vec_slab_locked(
+                &conn,
+                &query_vec,
+                allowed_scopes.as_deref(),
+                req.include_historical,
+                slab_min,
+                (limit * 8).clamp(48, 120),
+            )?
+        } else {
+            Vec::new()
+        };
+        let mut vec_rank: HashMap<String, (usize, f32)> = HashMap::with_capacity(vec_hits.len());
+        for (idx, (id, sim)) in vec_hits.iter().enumerate() {
+            vec_rank.insert(id.clone(), (idx + 1, *sim));
         }
-        sql.push_str(" ORDER BY updated_at DESC LIMIT 300");
-        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-        let candidates: Vec<MemoryItem> = stmt
-            .query_map([], row_to_mem_item)
-            .map_err(|e| e.to_string())?
-            .flatten()
-            .collect();
 
-        let mut vec_scores: Vec<(String, f32)> = candidates
+        let mut cand_ids: Vec<String> = Vec::new();
+        let mut seen_cand: HashSet<&str> = HashSet::new();
+        for id in vec_hits
             .iter()
-            .map(|m| (m.id.clone(), Self::cosine_against_mem_locked(&conn, &m.id, &query_vec)))
-            .collect();
-        vec_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
-        let mut vec_rank: HashMap<String, (usize, f32)> = HashMap::new();
-        for (idx, (id, sim)) in vec_scores.into_iter().enumerate() {
-            vec_rank.insert(id, (idx + 1, sim));
+            .map(|(id, _)| id.as_str())
+            .chain(strict_fts_rank.keys().map(String::as_str))
+            .chain(or_fts_rank.keys().map(String::as_str))
+            .chain(graph_mem_ids.iter().map(String::as_str))
+        {
+            if seen_cand.insert(id) {
+                cand_ids.push(id.to_owned());
+            }
+            if cand_ids.len() >= 250 {
+                break;
+            }
         }
+        let candidates: Vec<MemoryItem> = if cand_ids.is_empty() {
+            Vec::new()
+        } else {
+            let mut sql = String::from(
+                "SELECT id, kind, scope, origin, authority, confidence, pinned, hit_count, valid_from, valid_to, superseded_by, evidence_quote, source_episode_id, l0_summary, content, folded_into_doc, created_at, updated_at, last_confirmed_at
+                 FROM mem_items WHERE 1=1",
+            );
+            let mut bound: Vec<rusqlite::types::Value> = Vec::with_capacity(cand_ids.len() + 8);
+            if !req.include_historical {
+                sql.push_str(" AND valid_to IS NULL");
+            }
+            if let Some(ref scopes) = allowed_scopes {
+                if !scopes.is_empty() {
+                    let ph_sc: Vec<String> = scopes
+                        .iter()
+                        .map(|s| {
+                            bound.push(s.clone().into());
+                            format!("?{}", bound.len())
+                        })
+                        .collect();
+                    sql.push_str(&format!(" AND scope IN ({})", ph_sc.join(", ")));
+                }
+            }
+            let ph: Vec<String> = cand_ids
+                .iter()
+                .map(|id| {
+                    bound.push(id.clone().into());
+                    format!("?{}", bound.len())
+                })
+                .collect();
+            sql.push_str(&format!(" AND id IN ({})", ph.join(", ")));
+            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+            let out: Vec<MemoryItem> = stmt
+                .query_map(rusqlite::params_from_iter(bound), row_to_mem_item)
+                .map_err(|e| e.to_string())?
+                .flatten()
+                .collect();
+            out
+        };
 
         let now = Utc::now();
+        let scope_prefs = readable_scopes_for_context(&req.scope);
         let mut rows_out: Vec<(f32, Value)> = Vec::new();
         for item in candidates {
-            let fts_r = fts_rank.get(&item.id).copied();
-            let fts_rrf = fts_r.map(|r| 1.0 / (40.0 + r as f32)).unwrap_or(0.0);
-            let (v_r, raw_sim) = vec_rank.get(&item.id).copied().unwrap_or((999, 0.0));
-            let vec_rrf = if raw_sim > 0.12 { 1.0 / (40.0 + v_r as f32) } else { 0.0 };
+            let strict_r = strict_fts_rank.get(&item.id).copied();
+            let or_r = or_fts_rank.get(&item.id).copied();
+            let (v_rank_opt, raw_sim) = vec_rank
+                .get(&item.id)
+                .map(|&(r, sim)| (Some(r), sim))
+                .unwrap_or((None, 0.0));
             let graph_hit = graph_mem_ids.contains(&item.id);
-            let graph_bonus = if graph_hit { 0.025 } else { 0.0 };
-            let base_rel = fts_rrf * 1.4 + vec_rrf * 1.0 + raw_sim.max(0.0) * 0.04 + graph_bonus;
-            if !req.query.trim().is_empty() && base_rel < 0.008 {
+            let lex_cov = if query_blank {
+                0.0
+            } else {
+                compute_term_coverage(&query_terms, &item.content)
+            };
+
+            if !query_blank {
+                let strong_vec = raw_sim >= vec_min_cos;
+                let passes_evidence = if has_vec && is_remote_embed {
+                    strong_vec
+                        || strict_r.is_some()
+                        || (lex_cov >= 0.45 && raw_sim >= (vec_min_cos - 0.08))
+                        || (graph_hit && (raw_sim >= (vec_min_cos - 0.08) || lex_cov >= 0.35))
+                } else if has_vec {
+                    strong_vec || strict_r.is_some() || lex_cov >= 0.45 || graph_hit
+                } else {
+                    strict_r.is_some() || lex_cov >= 0.40 || graph_hit
+                };
+                if !passes_evidence {
+                    continue;
+                }
+            }
+
+            let fts_score = if let Some(r) = strict_r {
+                1.15 / (30.0 + r as f32)
+            } else if let Some(r) = or_r {
+                let cov_scale = if has_vec && is_remote_embed {
+                    0.45 * lex_cov
+                } else {
+                    0.85 * lex_cov.max(0.25)
+                };
+                cov_scale / (30.0 + r as f32)
+            } else {
+                0.0
+            };
+            let vec_score = if raw_sim >= vec_min_cos {
+                let rrf_v = v_rank_opt.map(|r| 1.25 / (30.0 + r as f32)).unwrap_or(0.0);
+                rrf_v + raw_sim * 0.14
+            } else if raw_sim > 0.0 {
+                raw_sim * 0.04
+            } else {
+                0.0
+            };
+            let graph_bonus = if graph_hit { 0.018 } else { 0.0 };
+            let base_rel = if query_blank {
+                0.02
+            } else {
+                fts_score + vec_score + graph_bonus
+            };
+            if !query_blank && base_rel < 0.010 {
                 continue;
             }
             let auth_factor = (item.authority as f32 / 100.0).clamp(0.4, 1.1);
+            let conf_factor = item.confidence.clamp(0.3, 1.0);
+            let pin_factor = if item.pinned { 1.18 } else { 1.0 };
+            let scope_factor = if req.scope.is_hub {
+                1.0
+            } else if scope_prefs.iter().any(|s| s == &item.scope) {
+                1.10
+            } else {
+                0.95
+            };
             let age_days = DateTime::parse_from_rfc3339(&item.last_confirmed_at)
                 .map(|dt| (now - dt.with_timezone(&Utc)).num_hours().max(0) as f32 / 24.0)
                 .unwrap_or(0.0);
@@ -1070,13 +1386,20 @@ impl MindStore {
             } else {
                 1.0 / (1.0 + age_days / 45.0)
             };
+            let hist_penalty = if item.valid_to.is_some() { 0.65 } else { 1.0 };
+            let folded_penalty = if item.folded_into_doc.is_some() {
+                0.45
+            } else {
+                1.0
+            };
             let final_score = base_rel
                 * auth_factor
-                * item.confidence.clamp(0.3, 1.0)
-                * if item.pinned { 1.25 } else { 1.0 }
+                * conf_factor
+                * pin_factor
+                * scope_factor
                 * recency_factor
-                * if item.valid_to.is_some() { 0.65 } else { 1.0 }
-                * if item.folded_into_doc.is_some() { 0.45 } else { 1.0 };
+                * hist_penalty
+                * folded_penalty;
             rows_out.push((
                 final_score,
                 json!({
@@ -1088,10 +1411,16 @@ impl MindStore {
                     "content": item.content,
                     "valid_to": item.valid_to,
                     "breakdown": {
-                        "fts_rank": fts_r,
-                        "fts_score": (fts_rrf * 1.4 * 1000.0).round() / 1000.0,
+                        "fts_rank": strict_r.or(or_r),
+                        "strict_fts_rank": strict_r,
+                        "or_fts_rank": or_r,
+                        "lex_coverage": (lex_cov * 1000.0).round() / 1000.0,
+                        "fts_score": (fts_score * 1000.0).round() / 1000.0,
+                        "vec_rank": v_rank_opt,
                         "vec_sim": (raw_sim * 1000.0).round() / 1000.0,
+                        "vec_score": (vec_score * 1000.0).round() / 1000.0,
                         "graph_hit": graph_hit,
+                        "scope_factor": (scope_factor * 100.0).round() / 100.0,
                         "authority_factor": (auth_factor * 100.0).round() / 100.0,
                         "recency_factor": (recency_factor * 100.0).round() / 100.0,
                         "final_score": (final_score * 10000.0).round() / 10000.0
@@ -1103,7 +1432,10 @@ impl MindStore {
         rows_out.truncate(limit);
         Ok(json!({
             "query": req.query,
-            "fts_query": fts_q,
+            "fts_query": strict_fts.as_deref().or(or_fts.as_deref()),
+            "strict_fts_query": strict_fts,
+            "or_fts_query": or_fts,
+            "vec_min_cos": vec_min_cos,
             "query_entities": query_entities,
             "results": rows_out.into_iter().map(|(_, v)| v).collect::<Vec<_>>()
         }))
@@ -1144,7 +1476,10 @@ impl MindStore {
         let items = self.list_memories(Some(scope), false, 80)?;
         let active: Vec<&MemoryItem> = items
             .iter()
-            .filter(|m| m.folded_into_doc.is_none() && (m.pinned || m.authority >= 85 || m.kind == "procedural"))
+            .filter(|m| {
+                m.folded_into_doc.is_none()
+                    && (m.pinned || m.authority >= 85 || m.kind == "procedural")
+            })
             .take(18)
             .collect();
         let mut lines = Vec::new();
@@ -1174,7 +1509,10 @@ impl MindStore {
         Ok(markdown)
     }
 
-    pub fn render_core_block_for_context(&self, ctx: &MemoryScopeContext) -> Result<String, String> {
+    pub fn render_core_block_for_context(
+        &self,
+        ctx: &MemoryScopeContext,
+    ) -> Result<String, String> {
         let scopes = readable_scopes_for_context(ctx);
         let mut sections = Vec::new();
         let mut total_chars = 0usize;
@@ -1259,7 +1597,10 @@ impl MindStore {
             .ok_or_else(|| format!("collection disappeared: {clean_id}"))
     }
 
-    pub fn list_collections(&self, scope_filter: Option<&[String]>) -> Result<Vec<KbCollection>, String> {
+    pub fn list_collections(
+        &self,
+        scope_filter: Option<&[String]>,
+    ) -> Result<Vec<KbCollection>, String> {
         let conn = self.conn.lock().expect("mind sqlite poisoned");
         let mut stmt = conn
             .prepare(
@@ -1312,7 +1653,10 @@ impl MindStore {
         if cols.is_empty() {
             return Ok(String::new());
         }
-        let mut lines = vec!["### Mounted Knowledge Base Collections (use `kb_search` / `kb_read_section`)".to_owned()];
+        let mut lines = vec![
+            "### Mounted Knowledge Base Collections (use `kb_tree` / `kb_search` / `kb_read_section`)"
+                .to_owned(),
+        ];
         for c in cols.into_iter().take(10) {
             lines.push(format!(
                 "- `{}` ({}, {} docs): {}",
@@ -1320,6 +1664,172 @@ impl MindStore {
             ));
         }
         Ok(lines.join("\n"))
+    }
+
+    /// Zero-token hierarchical Knowledge Base directory explorer with synthesized directory-level
+    /// L0 abstracts and document L0/L1 summaries (progressive L0 -> L1 -> L2 navigation).
+    pub fn browse_kb_tree(&self, req: &KnowledgeTreeRequest) -> Result<Value, String> {
+        let max_depth = req.depth.clamp(1, 6);
+        let (effective_col, effective_prefix) = resolve_collection_and_prefix(
+            req.collection_id.as_deref(),
+            req.path_prefix.as_deref(),
+        );
+        let prefix_norm = effective_prefix
+            .as_deref()
+            .map(normalize_kb_rel_path)
+            .filter(|s| !s.is_empty());
+
+        let scope_filter = if req.scope.is_hub {
+            None
+        } else {
+            Some(readable_scopes_for_context(&req.scope))
+        };
+        let collections: Vec<KbCollection> = self
+            .list_collections(scope_filter.as_deref())?
+            .into_iter()
+            .filter(|c| {
+                effective_col
+                    .as_deref()
+                    .map(|cid| c.id == cid)
+                    .unwrap_or(true)
+            })
+            .collect();
+        if collections.is_empty() {
+            return Ok(json!({
+                "collection_filter": effective_col,
+                "path_prefix": prefix_norm,
+                "depth": max_depth,
+                "total_collections": 0,
+                "total_docs": 0,
+                "total_sections": 0,
+                "collections": []
+            }));
+        }
+
+        let allowed_col_ids: HashSet<String> = collections.iter().map(|c| c.id.clone()).collect();
+        struct TreeDocRow {
+            id: String,
+            collection_id: String,
+            title: String,
+            source_path: String,
+            authority: String,
+            l0_abstract: String,
+            l1_overview: String,
+            section_count: usize,
+        }
+
+        let all_docs: Vec<TreeDocRow> = {
+            let conn = self.conn.lock().expect("mind sqlite poisoned");
+            let mut stmt = conn
+                .prepare(
+                    "SELECT d.id, d.collection_id, d.title, d.source_path, d.authority,
+                            d.l0_abstract, d.l1_overview,
+                            (SELECT COUNT(*) FROM kb_sections s WHERE s.doc_id = d.id) AS sec_cnt
+                     FROM kb_documents d
+                     WHERE d.status = 'active'
+                     ORDER BY d.collection_id ASC, d.source_path ASC, d.title ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows: Vec<TreeDocRow> = stmt
+                .query_map([], |r| {
+                    Ok(TreeDocRow {
+                        id: r.get(0)?,
+                        collection_id: r.get(1)?,
+                        title: r.get(2)?,
+                        source_path: r.get(3)?,
+                        authority: r.get(4)?,
+                        l0_abstract: r.get(5)?,
+                        l1_overview: r.get(6)?,
+                        section_count: r.get::<_, i64>(7)?.max(0) as usize,
+                    })
+                })
+                .map_err(|e| e.to_string())?
+                .flatten()
+                .collect();
+            rows
+        };
+
+        let mut docs_by_col: HashMap<String, Vec<TreeDocRow>> = HashMap::new();
+        let mut total_docs = 0usize;
+        let mut total_sections = 0usize;
+        for doc in all_docs {
+            if !allowed_col_ids.contains(&doc.collection_id) {
+                continue;
+            }
+            let norm_path = normalize_kb_rel_path(&doc.source_path);
+            if let Some(ref pfx) = prefix_norm {
+                if !kb_path_matches_prefix(&norm_path, pfx) {
+                    continue;
+                }
+            }
+            total_docs += 1;
+            total_sections += doc.section_count;
+            docs_by_col.entry(doc.collection_id.clone()).or_default().push(doc);
+        }
+
+        // Include compact L1 overview automatically when caller narrowed scope and matched docs <= 15.
+        let include_l1 = (effective_col.is_some() || prefix_norm.is_some()) && total_docs <= 15;
+        let mut rendered_cols: Vec<Value> = Vec::new();
+        for col in collections {
+            let docs = docs_by_col.remove(&col.id).unwrap_or_default();
+            if docs.is_empty() && (effective_col.is_none() || prefix_norm.is_some()) {
+                continue;
+            }
+            let mut root = KbTreeDirNode::new(String::new(), String::new());
+            for doc in docs {
+                let norm_path = normalize_kb_rel_path(&doc.source_path);
+                let rel_for_tree = if let Some(ref pfx) = prefix_norm {
+                    strip_kb_prefix(&norm_path, pfx)
+                } else {
+                    norm_path.clone()
+                };
+                let dir_segments: Vec<&str> = match rel_for_tree.rsplit_once('/') {
+                    Some((dir_part, _file)) if !dir_part.is_empty() => {
+                        dir_part.split('/').filter(|s| !s.is_empty()).collect()
+                    }
+                    _ => Vec::new(),
+                };
+                root.insert_doc(
+                    &dir_segments,
+                    prefix_norm.as_deref().unwrap_or(""),
+                    KbTreeDocSummary {
+                        doc_id: doc.id,
+                        title: doc.title,
+                        source_path: norm_path,
+                        authority: doc.authority,
+                        section_count: doc.section_count,
+                        l0_abstract: doc.l0_abstract,
+                        l1_overview: doc.l1_overview,
+                    },
+                );
+            }
+            root.compact();
+            let col_l0 = if !col.description.trim().is_empty() {
+                truncate_chars(col.description.trim(), 100)
+            } else {
+                root.synthesize_l0()
+            };
+            rendered_cols.push(json!({
+                "collection_id": col.id,
+                "name": col.name,
+                "scope": col.scope,
+                "doc_count": root.doc_count,
+                "section_count": root.section_count,
+                "l0_abstract": col_l0,
+                "tree": root.render(0, max_depth, req.include_docs, include_l1),
+            }));
+        }
+
+        Ok(json!({
+            "collection_filter": effective_col,
+            "path_prefix": prefix_norm,
+            "depth": max_depth,
+            "include_l1": include_l1,
+            "total_collections": rendered_cols.len(),
+            "total_docs": total_docs,
+            "total_sections": total_sections,
+            "collections": rendered_cols,
+        }))
     }
 
     /// Ingest or update a document into a KB collection:
@@ -1390,23 +1900,38 @@ impl MindStore {
         }
 
         let doc_id = format!("doc_{}", Uuid::new_v4().simple());
-        let version = existing.as_ref().map(|(_, _, v, _, _, _, _)| v + 1).unwrap_or(1);
+        let version = existing
+            .as_ref()
+            .map(|(_, _, v, _, _, _, _)| v + 1)
+            .unwrap_or(1);
         let superseded_doc_id = existing.as_ref().map(|(id, _, _, _, _, _, _)| id.clone());
         let inherited_tags_json = existing
             .as_ref()
             .map(|(_, _, _, _, t, _, _)| t.clone())
             .unwrap_or_else(|| "[]".to_owned());
-        let inherited_starred = existing.as_ref().map(|(_, _, _, _, _, s, _)| *s).unwrap_or(0);
-        let inherited_pinned = existing.as_ref().map(|(_, _, _, _, _, _, p)| *p).unwrap_or(0);
+        let inherited_starred = existing
+            .as_ref()
+            .map(|(_, _, _, _, _, s, _)| *s)
+            .unwrap_or(0);
+        let inherited_pinned = existing
+            .as_ref()
+            .map(|(_, _, _, _, _, _, p)| *p)
+            .unwrap_or(0);
 
-        // Precompute embeddings outside SQLite lock.
+        // Precompute embeddings outside SQLite lock (batched HTTP for remote embedders).
+        // Inject directory/collection path context (OpenViking-style path awareness) into both
+        // embeddings and FTS tokens so project-scoped docs match project-qualified queries!
+        let path_ctx = format_kb_path_context(collection_id, source_path.trim());
         let mut section_ids: Vec<String> = Vec::with_capacity(parsed.sections.len());
-        let mut section_vecs: Vec<Vec<f32>> = Vec::with_capacity(parsed.sections.len());
+        let mut embed_inputs: Vec<String> = Vec::with_capacity(parsed.sections.len());
         for s in &parsed.sections {
             section_ids.push(format!("sec_{}", Uuid::new_v4().simple()));
-            let embed_input = format!("{} | {} | {}", parsed.title, s.heading_path, s.content);
-            section_vecs.push(self.embedder.embed(&embed_input).await);
+            embed_inputs.push(format!(
+                "[{path_ctx}] {} | {} | {}",
+                parsed.title, s.heading_path, s.content
+            ));
         }
+        let section_vecs: Vec<Vec<f32>> = self.embedder.embed_batch(&embed_inputs).await;
 
         let mut built_sections: Vec<KbSection> = Vec::with_capacity(parsed.sections.len());
         for (i, s) in parsed.sections.iter().enumerate() {
@@ -1452,8 +1977,11 @@ impl MindStore {
                     params![doc_id, now, old_id],
                 )
                 .map_err(|e| e.to_string())?;
-                tx.execute("DELETE FROM kb_sections_fts WHERE doc_id = ?1", params![old_id])
-                    .map_err(|e| e.to_string())?;
+                tx.execute(
+                    "DELETE FROM kb_sections_fts WHERE doc_id = ?1",
+                    params![old_id],
+                )
+                .map_err(|e| e.to_string())?;
             }
             tx.execute(
                 "INSERT INTO kb_documents
@@ -1498,7 +2026,10 @@ impl MindStore {
                     ],
                 )
                 .map_err(|e| format!("insert kb_section: {e}"))?;
-                let tokens = tokenize_for_fts(&format!("{} {} {}", parsed.title, sec.heading_path, sec.content));
+                let tokens = tokenize_for_fts(&format!(
+                    "{path_ctx} {} {} {}",
+                    parsed.title, sec.heading_path, sec.content
+                ));
                 if !tokens.is_empty() {
                     tx.execute(
                         "INSERT INTO kb_sections_fts (section_id, doc_id, collection_id, content_tokens)
@@ -1535,10 +2066,25 @@ impl MindStore {
                 .map_err(|e| format!("insert kb_lineage: {e}"))?;
             }
             tx.commit().map_err(|e| e.to_string())?;
+            if let Some(ref old_id) = superseded_doc_id {
+                self.vec_cache_remove_kb_doc(old_id);
+            }
+            self.vec_cache_upsert_kb_sections(
+                &doc_id,
+                collection_id,
+                source_path.trim(),
+                &built_sections,
+                &section_vecs,
+            );
         }
 
         // Link shared entities for cross-layer Memory <-> KB bridge.
-        self.link_entities_for_source("kb", &doc_id, &col_scope, &format!("{}\n{}", parsed.title, raw_content))?;
+        self.link_entities_for_source(
+            "kb",
+            &doc_id,
+            &col_scope,
+            &format!("{}\n{}", parsed.title, raw_content),
+        )?;
 
         // Sync WikiLink `![[media]]` embed backlinks.
         let _ = self.sync_media_note_links(&doc_id, raw_content);
@@ -1563,11 +2109,7 @@ impl MindStore {
         })
     }
 
-    pub async fn sync_directory(
-        &self,
-        collection_id: &str,
-        dir: &Path,
-    ) -> Result<Value, String> {
+    pub async fn sync_directory(&self, collection_id: &str, dir: &Path) -> Result<Value, String> {
         if !dir.is_dir() {
             return Err(format!("directory does not exist: {}", dir.display()));
         }
@@ -1691,11 +2233,17 @@ impl MindStore {
                 .unwrap_or(&cur_col)
                 .to_owned();
             let next_tags_json = match tags {
-                Some(t) => serde_json::to_string(&normalize_tags(&t)).unwrap_or_else(|_| "[]".to_owned()),
+                Some(t) => {
+                    serde_json::to_string(&normalize_tags(&t)).unwrap_or_else(|_| "[]".to_owned())
+                }
                 None => cur_tags_json,
             };
-            let next_starred = starred.map(|b| if b { 1i64 } else { 0i64 }).unwrap_or(cur_starred);
-            let next_pinned = pinned.map(|b| if b { 1i64 } else { 0i64 }).unwrap_or(cur_pinned);
+            let next_starred = starred
+                .map(|b| if b { 1i64 } else { 0i64 })
+                .unwrap_or(cur_starred);
+            let next_pinned = pinned
+                .map(|b| if b { 1i64 } else { 0i64 })
+                .unwrap_or(cur_pinned);
 
             let tx = conn.transaction().map_err(|e| e.to_string())?;
             tx.execute(
@@ -1729,11 +2277,17 @@ impl MindStore {
     pub fn delete_document(&self, doc_id: &str) -> Result<(), String> {
         let mut conn = self.conn.lock().expect("mind sqlite poisoned");
         let tx = conn.transaction().map_err(|e| e.to_string())?;
-        let _ = tx.execute("DELETE FROM kb_sections_fts WHERE doc_id = ?1", params![doc_id]);
+        let _ = tx.execute(
+            "DELETE FROM kb_sections_fts WHERE doc_id = ?1",
+            params![doc_id],
+        );
         let _ = tx.execute("DELETE FROM kb_vectors WHERE doc_id = ?1", params![doc_id]);
         let _ = tx.execute("DELETE FROM kb_sections WHERE doc_id = ?1", params![doc_id]);
         let _ = tx.execute("DELETE FROM kb_lineage WHERE doc_id = ?1", params![doc_id]);
-        let _ = tx.execute("DELETE FROM media_note_links WHERE doc_id = ?1", params![doc_id]);
+        let _ = tx.execute(
+            "DELETE FROM media_note_links WHERE doc_id = ?1",
+            params![doc_id],
+        );
         let affected = tx
             .execute("DELETE FROM kb_documents WHERE id = ?1", params![doc_id])
             .map_err(|e| format!("delete kb_document: {e}"))?;
@@ -1741,6 +2295,7 @@ impl MindStore {
             return Err(format!("document `{doc_id}` not found"));
         }
         tx.commit().map_err(|e| e.to_string())?;
+        self.vec_cache_remove_kb_doc(doc_id);
         Ok(())
     }
 
@@ -1765,15 +2320,25 @@ impl MindStore {
             rows
         };
         for doc_id in &doc_ids {
-            let _ = tx.execute("DELETE FROM kb_sections_fts WHERE doc_id = ?1", params![doc_id]);
+            let _ = tx.execute(
+                "DELETE FROM kb_sections_fts WHERE doc_id = ?1",
+                params![doc_id],
+            );
             let _ = tx.execute("DELETE FROM kb_vectors WHERE doc_id = ?1", params![doc_id]);
             let _ = tx.execute("DELETE FROM kb_sections WHERE doc_id = ?1", params![doc_id]);
             let _ = tx.execute("DELETE FROM kb_lineage WHERE doc_id = ?1", params![doc_id]);
-            let _ = tx.execute("DELETE FROM media_note_links WHERE doc_id = ?1", params![doc_id]);
+            let _ = tx.execute(
+                "DELETE FROM media_note_links WHERE doc_id = ?1",
+                params![doc_id],
+            );
         }
-        let _ = tx.execute("DELETE FROM kb_documents WHERE collection_id = ?1", params![clean]);
+        let _ = tx.execute(
+            "DELETE FROM kb_documents WHERE collection_id = ?1",
+            params![clean],
+        );
         let _ = tx.execute("DELETE FROM kb_collections WHERE id = ?1", params![clean]);
         tx.commit().map_err(|e| e.to_string())?;
+        self.vec_cache_invalidate_kb();
         Ok(doc_ids.len())
     }
 
@@ -1825,12 +2390,19 @@ impl MindStore {
                 total: doc_count + media_count,
             })
             .collect();
-        stats.sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.tag.to_lowercase().cmp(&b.tag.to_lowercase())));
+        stats.sort_by(|a, b| {
+            b.total
+                .cmp(&a.total)
+                .then_with(|| a.tag.to_lowercase().cmp(&b.tag.to_lowercase()))
+        });
         Ok(stats)
     }
 
-    pub async fn search_kb(&self, req: &KnowledgeSearchRequest) -> Result<Vec<KnowledgeHit>, String> {
-        self.search_kb_with_embed_timeout(req, None).await
+    pub async fn search_kb(
+        &self,
+        req: &KnowledgeSearchRequest,
+    ) -> Result<Vec<KnowledgeHit>, String> {
+        self.search_kb_scoped(req, None, None).await
     }
 
     pub async fn search_kb_with_embed_timeout(
@@ -1838,7 +2410,25 @@ impl MindStore {
         req: &KnowledgeSearchRequest,
         embed_timeout: Option<Duration>,
     ) -> Result<Vec<KnowledgeHit>, String> {
+        self.search_kb_scoped(req, None, embed_timeout).await
+    }
+
+    /// Directory-aware hybrid KB search supporting explicit `path_prefix` scoping (as well as
+    /// `"path:<prefix>"` syntax inside `req.collection_id`), dual-tier AND/OR FTS5, full-corpus
+    /// SQ8/F32 vector slab retrieval, calibrated abstention gating, heading/title coverage boost,
+    /// and per-document diversity capping so giant docs cannot monopolize Top-K.
+    pub async fn search_kb_scoped(
+        &self,
+        req: &KnowledgeSearchRequest,
+        explicit_path_prefix: Option<&str>,
+        embed_timeout: Option<Duration>,
+    ) -> Result<Vec<KnowledgeHit>, String> {
         let limit = req.limit.clamp(1, 20);
+        // Support directory scoping via explicit arg, `req.path_prefix`, OR `collection_id: "path:<prefix>"`.
+        let merged_prefix = explicit_path_prefix.or(req.path_prefix.as_deref());
+        let (effective_collection_id, effective_path_prefix): (Option<String>, Option<String>) =
+            resolve_collection_and_prefix(req.collection_id.as_deref(), merged_prefix);
+
         let query_vec = if let Some(timeout) = embed_timeout {
             self.embedder
                 .embed_query_with_timeout(&req.query, timeout)
@@ -1847,12 +2437,18 @@ impl MindStore {
         } else {
             self.embedder.embed_query(&req.query).await
         };
-        let fts_q = build_fts_query(&req.query);
+        let strict_fts = build_fts_and_query(&req.query);
+        let or_fts = build_fts_or_query(&req.query);
+        let query_terms = extract_coverage_terms(&req.query);
+        let is_remote_embed = self.embedder.is_remote_enabled();
+        let vec_min_cos: f32 = if is_remote_embed { 0.40 } else { 0.22 };
+        let has_vec = !query_vec.is_empty();
 
         let hits = {
             let conn = self.conn.lock().expect("mind sqlite poisoned");
-            let mut fts_rank: HashMap<String, usize> = HashMap::new();
-            if let Some(ref fq) = fts_q {
+            // Signal 1: Separate strict AND FTS5 ranks vs partial OR FTS5 ranks!
+            let mut strict_fts_rank: HashMap<String, usize> = HashMap::new();
+            if let Some(ref fq) = strict_fts {
                 let mut stmt = conn
                     .prepare(
                         "SELECT section_id FROM kb_sections_fts WHERE kb_sections_fts MATCH ?1 ORDER BY bm25(kb_sections_fts) LIMIT 60",
@@ -1860,103 +2456,204 @@ impl MindStore {
                     .map_err(|e| e.to_string())?;
                 if let Ok(rows) = stmt.query_map(params![fq], |r| r.get::<_, String>(0)) {
                     for (rank, sid) in rows.flatten().enumerate() {
-                        fts_rank.insert(sid, rank + 1);
+                        strict_fts_rank.insert(sid, rank + 1);
                     }
                 };
             }
-
-            let mut base_sql = String::from(
-                "SELECT s.id, s.doc_id, d.collection_id, c.name, d.title, d.authority, s.heading_path, s.line_start, s.line_end, s.l0_summary, s.content
-                 FROM kb_sections s
-                 JOIN kb_documents d ON d.id = s.doc_id
-                 JOIN kb_collections c ON c.id = d.collection_id
-                 WHERE d.status = 'active'",
-            );
-            let mut base_bound: Vec<rusqlite::types::Value> = Vec::new();
-            if let Some(ref cid) = req.collection_id {
-                base_bound.push(cid.clone().into());
-                base_sql.push_str(&format!(" AND d.collection_id = ?{}", base_bound.len()));
+            let mut or_fts_rank: HashMap<String, usize> = HashMap::new();
+            if strict_fts_rank.len() < limit * 2 {
+                if let Some(ref fq_or) = or_fts {
+                    if strict_fts.as_deref() != Some(fq_or.as_str()) {
+                        let mut stmt = conn
+                            .prepare(
+                                "SELECT section_id FROM kb_sections_fts WHERE kb_sections_fts MATCH ?1 ORDER BY bm25(kb_sections_fts) LIMIT 60",
+                            )
+                            .map_err(|e| e.to_string())?;
+                        if let Ok(rows) =
+                            stmt.query_map(params![fq_or], |r| r.get::<_, String>(0))
+                        {
+                            for (rank, sid) in rows.flatten().enumerate() {
+                                or_fts_rank.insert(sid, rank + 1);
+                            }
+                        };
+                    }
+                }
             }
 
-            type KbSectionRow = (String, String, String, String, String, String, String, i64, i64, String, String);
-            let mut rows: Vec<KbSectionRow> = Vec::new();
-            let mut seen_sids: HashSet<String> = HashSet::new();
+            // Signal 2: Full-corpus directory-scoped in-memory vector slab search (ZERO LIMIT 500, ZERO N+1!)
+            let slab_min = (vec_min_cos - 0.10).max(0.14);
+            let vec_hits: Vec<(String, f32)> = if has_vec {
+                self.search_kb_vec_slab_locked(
+                    &conn,
+                    &query_vec,
+                    effective_collection_id.as_deref(),
+                    effective_path_prefix.as_deref(),
+                    slab_min,
+                    (limit * 8).clamp(48, 120),
+                )?
+            } else {
+                Vec::new()
+            };
+            let mut vec_rank: HashMap<String, (usize, f32)> = HashMap::with_capacity(vec_hits.len());
+            for (idx, (sid, sim)) in vec_hits.iter().enumerate() {
+                vec_rank.insert(sid.clone(), (idx + 1, *sim));
+            }
 
-            if !fts_rank.is_empty() {
-                let mut fts_bound = base_bound.clone();
-                let fts_ids: Vec<&String> = fts_rank.keys().take(300).collect();
-                let ph: Vec<String> = fts_ids
-                    .into_iter()
+            let mut candidate_sids: Vec<String> = Vec::new();
+            let mut seen_cand: HashSet<&str> = HashSet::new();
+            for sid in vec_hits
+                .iter()
+                .map(|(s, _)| s.as_str())
+                .chain(strict_fts_rank.keys().map(String::as_str))
+                .chain(or_fts_rank.keys().map(String::as_str))
+            {
+                if seen_cand.insert(sid) {
+                    candidate_sids.push(sid.to_owned());
+                }
+                if candidate_sids.len() >= 250 {
+                    break;
+                }
+            }
+
+            type KbSectionRow = (
+                String,
+                String,
+                String,
+                String,
+                String,
+                String,
+                String,
+                String,
+                i64,
+                i64,
+                String,
+                String,
+            );
+            let rows: Vec<KbSectionRow> = if candidate_sids.is_empty() {
+                Vec::new()
+            } else {
+                let mut base_sql = String::from(
+                    "SELECT s.id, s.doc_id, d.collection_id, c.name, d.title, d.source_path, d.authority, s.heading_path, s.line_start, s.line_end, s.l0_summary, s.content
+                     FROM kb_sections s
+                     JOIN kb_documents d ON d.id = s.doc_id
+                     JOIN kb_collections c ON c.id = d.collection_id
+                     WHERE d.status = 'active'",
+                );
+                let mut bound: Vec<rusqlite::types::Value> = Vec::with_capacity(candidate_sids.len() + 2);
+                if let Some(ref cid) = effective_collection_id {
+                    bound.push(cid.clone().into());
+                    base_sql.push_str(&format!(" AND d.collection_id = ?{}", bound.len()));
+                }
+                if let Some(ref pfx) = effective_path_prefix {
+                    let like_pat = format!("{}%", pfx.replace('%', "\\%").replace('_', "\\_"));
+                    bound.push(like_pat.into());
+                    base_sql.push_str(&format!(
+                        " AND LOWER(d.source_path) LIKE LOWER(?{}) ESCAPE '\\'",
+                        bound.len()
+                    ));
+                }
+                let ph: Vec<String> = candidate_sids
+                    .iter()
                     .map(|sid| {
-                        fts_bound.push(sid.clone().into());
-                        format!("?{}", fts_bound.len())
+                        bound.push(sid.clone().into());
+                        format!("?{}", bound.len())
                     })
                     .collect();
-                let fts_sql = format!("{base_sql} AND s.id IN ({})", ph.join(", "));
-                let mut stmt = conn.prepare(&fts_sql).map_err(|e| e.to_string())?;
-                let matched: Vec<KbSectionRow> = stmt
-                    .query_map(rusqlite::params_from_iter(fts_bound), |r| {
+                base_sql.push_str(&format!(" AND s.id IN ({})", ph.join(", ")));
+                let mut stmt = conn.prepare(&base_sql).map_err(|e| e.to_string())?;
+                let out: Vec<KbSectionRow> = stmt
+                    .query_map(rusqlite::params_from_iter(bound), |r| {
                         Ok((
-                            r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?,
-                            r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?,
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                            r.get(7)?,
+                            r.get(8)?,
+                            r.get(9)?,
+                            r.get(10)?,
+                            r.get(11)?,
                         ))
                     })
                     .map_err(|e| e.to_string())?
                     .flatten()
                     .collect();
-                for row in matched {
-                    if seen_sids.insert(row.0.clone()) {
-                        rows.push(row);
-                    }
-                }
-            }
-
-            let recent_sql = format!("{base_sql} ORDER BY d.updated_at DESC, s.ord ASC LIMIT 500");
-            let mut stmt = conn.prepare(&recent_sql).map_err(|e| e.to_string())?;
-            let recent_rows: Vec<KbSectionRow> = stmt
-                .query_map(rusqlite::params_from_iter(base_bound), |r| {
-                    Ok((
-                        r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?,
-                        r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?,
-                    ))
-                })
-                .map_err(|e| e.to_string())?
-                .flatten()
-                .collect();
-            for row in recent_rows {
-                if seen_sids.insert(row.0.clone()) {
-                    rows.push(row);
-                }
-            }
-
-            let mut vec_scores: Vec<(String, f32)> = rows
-                .iter()
-                .map(|r| (r.0.clone(), Self::cosine_against_kb_locked(&conn, &r.0, &query_vec)))
-                .collect();
-            vec_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
-            let mut vec_rank: HashMap<String, (usize, f32)> = HashMap::new();
-            for (idx, (sid, sim)) in vec_scores.into_iter().enumerate() {
-                if sim > 0.14 {
-                    vec_rank.insert(sid, (idx + 1, sim));
-                }
-            }
+                out
+            };
 
             let mut scored: Vec<KnowledgeHit> = Vec::new();
-            for (sid, doc_id, col_id, col_name, title, authority, heading_path, ls, le, l0, content) in rows {
-                let rrf_fts = fts_rank
+            for (
+                sid,
+                doc_id,
+                col_id,
+                col_name,
+                title,
+                source_path,
+                authority,
+                heading_path,
+                ls,
+                le,
+                l0,
+                content,
+            ) in rows
+            {
+                let strict_r = strict_fts_rank.get(&sid).copied();
+                let or_r = or_fts_rank.get(&sid).copied();
+                let (v_rank_opt, raw_sim) = vec_rank
                     .get(&sid)
-                    .map(|&r| 1.0 / (40.0 + r as f32))
-                    .unwrap_or(0.0);
-                let (rrf_vec, raw_sim) = vec_rank
-                    .get(&sid)
-                    .map(|&(r, sim)| (1.0 / (40.0 + r as f32), sim))
-                    .unwrap_or((0.0, 0.0));
-                let score = rrf_fts * 1.4 + rrf_vec * 1.0 + raw_sim * 0.04;
+                    .map(|&(r, sim)| (Some(r), sim))
+                    .unwrap_or((None, 0.0));
+
+                let path_ctx = format_kb_path_context(&col_id, &source_path);
+                let heading_hay = format!("{path_ctx} {title} {heading_path}");
+                let full_hay = format!("{heading_hay} {content}");
+                let lex_cov = compute_term_coverage(&query_terms, &full_hay);
+                let heading_cov = compute_term_coverage(&query_terms, &heading_hay);
+
+                // Evidence-calibrated Abstention Guard (eliminates false positives on out-of-domain & near-miss queries)
+                let strong_vec = raw_sim >= vec_min_cos;
+                let passes_evidence = if has_vec && is_remote_embed {
+                    strong_vec
+                        || strict_r.is_some()
+                        || (lex_cov >= 0.45 && raw_sim >= (vec_min_cos - 0.08))
+                } else if has_vec {
+                    strong_vec || strict_r.is_some() || lex_cov >= 0.45
+                } else {
+                    strict_r.is_some() || lex_cov >= 0.40
+                };
+                if !passes_evidence {
+                    continue;
+                }
+
+                let fts_score = if let Some(r) = strict_r {
+                    1.15 / (30.0 + r as f32)
+                } else if let Some(r) = or_r {
+                    let cov_scale = if has_vec && is_remote_embed {
+                        0.45 * lex_cov
+                    } else {
+                        0.85 * lex_cov.max(0.25)
+                    };
+                    cov_scale / (30.0 + r as f32)
+                } else {
+                    0.0
+                };
+                let vec_score = if raw_sim >= vec_min_cos {
+                    let rrf_v = v_rank_opt.map(|r| 1.25 / (30.0 + r as f32)).unwrap_or(0.0);
+                    rrf_v + raw_sim * 0.14
+                } else if raw_sim > 0.0 {
+                    raw_sim * 0.04
+                } else {
+                    0.0
+                };
+                let heading_boost = heading_cov * 0.022;
+                let score = fts_score + vec_score + heading_boost;
                 if score < 0.012 {
                     continue;
                 }
-                let auth_boost = if authority == "imported" { 1.1 } else { 1.0 };
-                let caveats = Self::memory_caveats_for_doc_locked(&conn, &doc_id);
+                let auth_boost = if authority == "imported" { 1.06 } else { 1.0 };
                 let snippet: String = content.chars().take(360).collect();
                 scored.push(KnowledgeHit {
                     doc_id,
@@ -1971,12 +2668,41 @@ impl MindStore {
                     l0_summary: l0,
                     snippet,
                     score: score * auth_boost,
-                    memory_caveats: caveats,
+                    memory_caveats: Vec::new(),
                 });
             }
             scored.sort_by(|a, b| b.score.total_cmp(&a.score));
-            scored.truncate(limit);
-            scored
+
+            // Per-Document Diversity Cap: prevent a single multi-section mega-doc from monopolizing Top-K!
+            let max_per_doc = if limit <= 2 { 1 } else if limit <= 6 { 2 } else { 3 };
+            let mut selected: Vec<KnowledgeHit> = Vec::with_capacity(limit);
+            let mut overflow: Vec<KnowledgeHit> = Vec::new();
+            let mut doc_counts: HashMap<String, usize> = HashMap::new();
+            for hit in scored {
+                let cnt = doc_counts.entry(hit.doc_id.clone()).or_insert(0);
+                if *cnt < max_per_doc {
+                    *cnt += 1;
+                    selected.push(hit);
+                    if selected.len() >= limit {
+                        break;
+                    }
+                } else {
+                    overflow.push(hit);
+                }
+            }
+            if selected.len() < limit {
+                for hit in overflow {
+                    selected.push(hit);
+                    if selected.len() >= limit {
+                        break;
+                    }
+                }
+            }
+            // Hydrate cross-layer memory caveats ONLY for final Top-K hits.
+            for hit in &mut selected {
+                hit.memory_caveats = Self::memory_caveats_for_doc_locked(&conn, &hit.doc_id);
+            }
+            selected
         };
 
         // Track repeated Knowledge Gaps when query finds zero KB hits.
@@ -1990,7 +2716,10 @@ impl MindStore {
         Ok(hits)
     }
 
-    pub fn read_kb_section(&self, req: &KnowledgeSectionRequest) -> Result<KnowledgeSectionContent, String> {
+    pub fn read_kb_section(
+        &self,
+        req: &KnowledgeSectionRequest,
+    ) -> Result<KnowledgeSectionContent, String> {
         let doc = self
             .get_document(&req.doc_id)?
             .ok_or_else(|| format!("document not found: {}", req.doc_id))?;
@@ -2179,11 +2908,15 @@ impl MindStore {
         title: &str,
         raw_content: &str,
     ) -> Result<(usize, usize), String> {
-        let doc_vec = self.embedder.embed(&format!("{title}\n{raw_content}")).await;
-        let doc_entities: HashSet<String> = extract_entities_from_text(&format!("{title}\n{raw_content}"))
-            .into_iter()
-            .map(|(n, _)| n.to_ascii_lowercase())
-            .collect();
+        let doc_vec = self
+            .embedder
+            .embed(&format!("{title}\n{raw_content}"))
+            .await;
+        let doc_entities: HashSet<String> =
+            extract_entities_from_text(&format!("{title}\n{raw_content}"))
+                .into_iter()
+                .map(|(n, _)| n.to_ascii_lowercase())
+                .collect();
         let active_mems = self.list_memories(None, false, 300)?;
         let now = Utc::now().to_rfc3339();
 
@@ -2191,6 +2924,14 @@ impl MindStore {
         let mut auto_superseded = 0usize;
 
         let conn = self.conn.lock().expect("mind sqlite poisoned");
+        let vec_sim_map: HashMap<String, f32> = if !doc_vec.is_empty() {
+            self.search_mem_vec_slab_locked(&conn, &doc_vec, None, false, 0.45, 64)
+                .unwrap_or_default()
+                .into_iter()
+                .collect()
+        } else {
+            HashMap::new()
+        };
         for mem in active_mems {
             if mem.folded_into_doc.is_some() {
                 continue;
@@ -2200,7 +2941,7 @@ impl MindStore {
                 .map(|(n, _)| n.to_ascii_lowercase())
                 .collect();
             let shares_entity = !doc_entities.is_disjoint(&mem_entities);
-            let sim = Self::cosine_against_mem_locked(&conn, &mem.id, &doc_vec);
+            let sim = vec_sim_map.get(&mem.id).copied().unwrap_or(0.0);
             if !shares_entity && sim < 0.48 {
                 continue;
             }
@@ -2215,6 +2956,7 @@ impl MindStore {
                     params![now, format!("kb:{doc_id}"), mem.id],
                 )
                 .map_err(|e| e.to_string())?;
+                self.vec_cache_mark_mem_inactive(&mem.id);
                 auto_superseded += 1;
             } else {
                 // High-authority / pinned memory -> open explicit conflict for review (never silently overwrite).
@@ -2275,7 +3017,12 @@ impl MindStore {
         Ok(out)
     }
 
-    pub fn resolve_conflict(&self, conflict_id: &str, action: &str, actor: &str) -> Result<Value, String> {
+    pub fn resolve_conflict(
+        &self,
+        conflict_id: &str,
+        action: &str,
+        actor: &str,
+    ) -> Result<Value, String> {
         let now = Utc::now().to_rfc3339();
         let conflict = self
             .list_conflicts(None)?
@@ -2457,10 +3204,8 @@ impl MindStore {
             .map_err(|e| e.to_string())?
             .flatten()
             .collect();
-        let mut node_map: HashMap<String, EntityNode> = nodes
-            .into_iter()
-            .map(|n| (n.id.clone(), n))
-            .collect();
+        let mut node_map: HashMap<String, EntityNode> =
+            nodes.into_iter().map(|n| (n.id.clone(), n)).collect();
         let seed_ids: Vec<String> = node_map.keys().cloned().collect();
         let mut edges = Vec::new();
         let mut seen_edges: HashSet<String> = HashSet::new();
@@ -2567,7 +3312,13 @@ impl MindStore {
             let safe_title: String = doc
                 .title
                 .chars()
-                .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                .map(|c| {
+                    if c.is_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
                 .take(48)
                 .collect();
             let header = format!(
@@ -2575,7 +3326,10 @@ impl MindStore {
                 doc.id, doc.collection_id, doc.authority, doc.version, doc.status
             );
             std::fs::write(
-                out_dir.join(sub).join(format!("{safe_title}_{}.md", &doc.id[..8.min(doc.id.len())])),
+                out_dir.join(sub).join(format!(
+                    "{safe_title}_{}.md",
+                    &doc.id[..8.min(doc.id.len())]
+                )),
                 format!("{header}{raw}"),
             )
             .map_err(|e| e.to_string())?;
@@ -2602,6 +3356,8 @@ impl MindStore {
 
     /// Re-embed stored KB sections, media assets, and legacy mind memories whose vector dimension
     /// differs from the active embedder (e.g. upgrading 256d local vectors to 2560d Qwen3-Embedding-4B).
+    /// Preserves `[collection_id · source_path]` path-context parity with `ingest_document` and uses
+    /// chunked `embed_batch` + batched SQLite transactions for 5-10x faster reindexing.
     pub async fn reindex_vectors(&self, force: bool) -> Result<Value, String> {
         let probe = self.embedder.embed("vector dimension probe").await;
         if probe.is_empty() {
@@ -2610,60 +3366,75 @@ impl MindStore {
         let target_dim = probe.len() as i64;
         let now = Utc::now().to_rfc3339();
 
-        // 1. Collect KB sections needing reindex.
+        // 1. Collect KB sections needing reindex (with exact path-context parity to ingest_document).
         let kb_targets: Vec<(String, String, String)> = {
             let conn = self.conn.lock().expect("library sqlite poisoned");
             let sql = if force {
-                "SELECT s.id, s.doc_id, COALESCE(d.title, '') || '\n' || COALESCE(s.heading_path, '') || '\n' || COALESCE(s.content, '')
+                "SELECT s.id, s.doc_id, COALESCE(d.collection_id, ''), COALESCE(d.source_path, ''), COALESCE(d.title, ''), COALESCE(s.heading_path, ''), COALESCE(s.content, '')
                  FROM kb_sections s
                  JOIN kb_documents d ON d.id = s.doc_id
                  WHERE d.status != 'archived'"
             } else {
-                "SELECT s.id, s.doc_id, COALESCE(d.title, '') || '\n' || COALESCE(s.heading_path, '') || '\n' || COALESCE(s.content, '')
+                "SELECT s.id, s.doc_id, COALESCE(d.collection_id, ''), COALESCE(d.source_path, ''), COALESCE(d.title, ''), COALESCE(s.heading_path, ''), COALESCE(s.content, '')
                  FROM kb_sections s
                  JOIN kb_documents d ON d.id = s.doc_id
                  LEFT JOIN kb_vectors v ON v.section_id = s.id
                  WHERE d.status != 'archived' AND (v.dim IS NULL OR v.dim != ?1)"
             };
             let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+            let mapper = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(String, String, String)> {
+                let sec_id: String = r.get(0)?;
+                let doc_id: String = r.get(1)?;
+                let col_id: String = r.get(2)?;
+                let src_path: String = r.get(3)?;
+                let title: String = r.get(4)?;
+                let heading: String = r.get(5)?;
+                let content: String = r.get(6)?;
+                let path_ctx = format_kb_path_context(&col_id, src_path.trim());
+                let text = format!("[{path_ctx}] {title} | {heading} | {content}");
+                Ok((sec_id, doc_id, text))
+            };
             let mut rows_out = Vec::new();
             if force {
-                let iter = stmt
-                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                    .map_err(|e| e.to_string())?;
+                let iter = stmt.query_map([], mapper).map_err(|e| e.to_string())?;
                 for row in iter.flatten() {
-                    rows_out.push(row);
+                    if !row.2.trim().is_empty() {
+                        rows_out.push(row);
+                    }
                 }
             } else {
                 let iter = stmt
-                    .query_map(params![target_dim], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .query_map(params![target_dim], mapper)
                     .map_err(|e| e.to_string())?;
                 for row in iter.flatten() {
-                    rows_out.push(row);
+                    if !row.2.trim().is_empty() {
+                        rows_out.push(row);
+                    }
                 }
             }
             rows_out
         };
 
         let mut kb_reindexed = 0usize;
-        for (sec_id, doc_id, text) in kb_targets {
-            let clean = text.trim();
-            if clean.is_empty() {
-                continue;
+        for chunk in kb_targets.chunks(32) {
+            let texts: Vec<String> = chunk.iter().map(|(_, _, t)| t.clone()).collect();
+            let vecs = self.embedder.embed_batch(&texts).await;
+            let mut conn = self.conn.lock().expect("library sqlite poisoned");
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            for ((sec_id, doc_id, _), vec) in chunk.iter().zip(vecs.iter()) {
+                if vec.is_empty() {
+                    continue;
+                }
+                tx.execute(
+                    "INSERT INTO kb_vectors (section_id, doc_id, dim, vec_blob, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(section_id) DO UPDATE SET doc_id = excluded.doc_id, dim = excluded.dim, vec_blob = excluded.vec_blob, updated_at = excluded.updated_at",
+                    params![sec_id, doc_id, vec.len() as i64, encode_vec_bytes(vec), now],
+                )
+                .map_err(|e| e.to_string())?;
+                kb_reindexed += 1;
             }
-            let vec = self.embedder.embed(clean).await;
-            if vec.is_empty() {
-                continue;
-            }
-            let conn = self.conn.lock().expect("library sqlite poisoned");
-            conn.execute(
-                "INSERT INTO kb_vectors (section_id, doc_id, dim, vec_blob, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(section_id) DO UPDATE SET doc_id = excluded.doc_id, dim = excluded.dim, vec_blob = excluded.vec_blob, updated_at = excluded.updated_at",
-                params![sec_id, doc_id, vec.len() as i64, encode_vec_bytes(&vec), now],
-            )
-            .map_err(|e| e.to_string())?;
-            kb_reindexed += 1;
+            tx.commit().map_err(|e| e.to_string())?;
         }
 
         // 2. Collect media assets needing reindex.
@@ -2683,41 +3454,48 @@ impl MindStore {
             let mut rows_out = Vec::new();
             if force {
                 let iter = stmt
-                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
                     .map_err(|e| e.to_string())?;
                 for row in iter.flatten() {
-                    rows_out.push(row);
+                    if !row.1.trim().is_empty() {
+                        rows_out.push(row);
+                    }
                 }
             } else {
                 let iter = stmt
-                    .query_map(params![target_dim], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .query_map(params![target_dim], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })
                     .map_err(|e| e.to_string())?;
                 for row in iter.flatten() {
-                    rows_out.push(row);
+                    if !row.1.trim().is_empty() {
+                        rows_out.push(row);
+                    }
                 }
             }
             rows_out
         };
 
         let mut media_reindexed = 0usize;
-        for (asset_id, text) in media_targets {
-            let clean = text.trim();
-            if clean.is_empty() {
-                continue;
+        for chunk in media_targets.chunks(32) {
+            let texts: Vec<String> = chunk.iter().map(|(_, t)| t.trim().to_owned()).collect();
+            let vecs = self.embedder.embed_batch(&texts).await;
+            let mut conn = self.conn.lock().expect("library sqlite poisoned");
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            for ((asset_id, _), vec) in chunk.iter().zip(vecs.iter()) {
+                if vec.is_empty() {
+                    continue;
+                }
+                tx.execute(
+                    "INSERT INTO media_vectors (asset_id, dim, vec_blob, updated_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(asset_id) DO UPDATE SET dim = excluded.dim, vec_blob = excluded.vec_blob, updated_at = excluded.updated_at",
+                    params![asset_id, vec.len() as i64, encode_vec_bytes(vec), now],
+                )
+                .map_err(|e| e.to_string())?;
+                media_reindexed += 1;
             }
-            let vec = self.embedder.embed(clean).await;
-            if vec.is_empty() {
-                continue;
-            }
-            let conn = self.conn.lock().expect("library sqlite poisoned");
-            conn.execute(
-                "INSERT INTO media_vectors (asset_id, dim, vec_blob, updated_at)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(asset_id) DO UPDATE SET dim = excluded.dim, vec_blob = excluded.vec_blob, updated_at = excluded.updated_at",
-                params![asset_id, vec.len() as i64, encode_vec_bytes(&vec), now],
-            )
-            .map_err(|e| e.to_string())?;
-            media_reindexed += 1;
+            tx.commit().map_err(|e| e.to_string())?;
         }
 
         // 3. Collect internal mind memories if any exist.
@@ -2732,41 +3510,55 @@ impl MindStore {
             let mut rows_out = Vec::new();
             if force {
                 let iter = stmt
-                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
                     .map_err(|e| e.to_string())?;
                 for row in iter.flatten() {
-                    rows_out.push(row);
+                    if !row.1.trim().is_empty() {
+                        rows_out.push(row);
+                    }
                 }
             } else {
                 let iter = stmt
-                    .query_map(params![target_dim], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .query_map(params![target_dim], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })
                     .map_err(|e| e.to_string())?;
                 for row in iter.flatten() {
-                    rows_out.push(row);
+                    if !row.1.trim().is_empty() {
+                        rows_out.push(row);
+                    }
                 }
             }
             rows_out
         };
 
         let mut mem_reindexed = 0usize;
-        for (item_id, content) in mem_targets {
-            let clean = content.trim();
-            if clean.is_empty() {
-                continue;
+        for chunk in mem_targets.chunks(32) {
+            let texts: Vec<String> = chunk.iter().map(|(_, c)| c.trim().to_owned()).collect();
+            let vecs = self.embedder.embed_batch(&texts).await;
+            let mut conn = self.conn.lock().expect("library sqlite poisoned");
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            for ((item_id, _), vec) in chunk.iter().zip(vecs.iter()) {
+                if vec.is_empty() {
+                    continue;
+                }
+                tx.execute(
+                    "INSERT INTO mem_vectors (item_id, dim, vec_blob, updated_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(item_id) DO UPDATE SET dim = excluded.dim, vec_blob = excluded.vec_blob, updated_at = excluded.updated_at",
+                    params![item_id, vec.len() as i64, encode_vec_bytes(vec), now],
+                )
+                .map_err(|e| e.to_string())?;
+                mem_reindexed += 1;
             }
-            let vec = self.embedder.embed(clean).await;
-            if vec.is_empty() {
-                continue;
-            }
-            let conn = self.conn.lock().expect("library sqlite poisoned");
-            conn.execute(
-                "INSERT INTO mem_vectors (item_id, dim, vec_blob, updated_at)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(item_id) DO UPDATE SET dim = excluded.dim, vec_blob = excluded.vec_blob, updated_at = excluded.updated_at",
-                params![item_id, vec.len() as i64, encode_vec_bytes(&vec), now],
-            )
-            .map_err(|e| e.to_string())?;
-            mem_reindexed += 1;
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+
+        if kb_reindexed > 0 {
+            self.vec_cache_invalidate_kb();
+        }
+        if mem_reindexed > 0 {
+            self.vec_cache_invalidate_mem();
         }
 
         Ok(json!({
@@ -2777,6 +3569,356 @@ impl MindStore {
             "media_assets_reindexed": media_reindexed,
             "memories_reindexed": mem_reindexed,
         }))
+    }
+
+    // ========================================================================
+    // In-Memory Contiguous SQ8 / F32 Vector Slab Index Helpers
+    // ========================================================================
+
+    fn vec_cache_invalidate_kb(&self) {
+        if let Ok(mut cache) = self.vec_cache.lock() {
+            cache.kb_slabs.clear();
+        }
+    }
+
+    fn vec_cache_invalidate_mem(&self) {
+        if let Ok(mut cache) = self.vec_cache.lock() {
+            cache.mem_slabs.clear();
+        }
+    }
+
+    fn vec_cache_remove_kb_doc(&self, doc_id: &str) {
+        if let Ok(mut cache) = self.vec_cache.lock() {
+            for entry in cache.kb_slabs.values_mut() {
+                entry.slab.retain(|_, meta| meta.doc_id != doc_id);
+            }
+        }
+    }
+
+    fn vec_cache_upsert_kb_sections(
+        &self,
+        doc_id: &str,
+        collection_id: &str,
+        source_path: &str,
+        sections: &[KbSection],
+        vecs: &[Vec<f32>],
+    ) {
+        if let Ok(mut cache) = self.vec_cache.lock() {
+            for (sec, vec) in sections.iter().zip(vecs.iter()) {
+                if vec.is_empty() {
+                    continue;
+                }
+                if let Some(entry) = cache.kb_slabs.get_mut(&vec.len()) {
+                    entry.slab.upsert_f32(
+                        sec.id.clone(),
+                        KbVecMeta {
+                            doc_id: doc_id.to_owned(),
+                            collection_id: collection_id.to_owned(),
+                            source_path: source_path.to_owned(),
+                        },
+                        vec,
+                    );
+                }
+            }
+        }
+    }
+
+    fn vec_cache_upsert_mem(&self, id: &str, scope: &str, active: bool, vec: &[f32]) {
+        if vec.is_empty() {
+            return;
+        }
+        if let Ok(mut cache) = self.vec_cache.lock() {
+            for (&dim, entry) in cache.mem_slabs.iter_mut() {
+                if dim == vec.len() {
+                    entry.slab.upsert_f32(
+                        id.to_owned(),
+                        MemVecMeta {
+                            scope: scope.to_owned(),
+                            active,
+                        },
+                        vec,
+                    );
+                } else {
+                    entry.slab.remove(id);
+                }
+            }
+        }
+    }
+
+    fn vec_cache_mark_mem_inactive(&self, id: &str) {
+        if let Ok(mut cache) = self.vec_cache.lock() {
+            for entry in cache.mem_slabs.values_mut() {
+                entry.slab.update_meta(id, |m| {
+                    m.active = false;
+                });
+            }
+        }
+    }
+
+    fn vec_cache_update_mem_scope(&self, id: &str, new_scope: &str) {
+        if let Ok(mut cache) = self.vec_cache.lock() {
+            for entry in cache.mem_slabs.values_mut() {
+                entry.slab.update_meta(id, |m| {
+                    m.scope = new_scope.to_owned();
+                });
+            }
+        }
+    }
+
+    fn search_kb_vec_slab_locked(
+        &self,
+        conn: &Connection,
+        query_vec: &[f32],
+        collection_id: Option<&str>,
+        path_prefix: Option<&str>,
+        min_cos: f32,
+        limit: usize,
+    ) -> Result<Vec<(String, f32)>, String> {
+        let dim = query_vec.len();
+        if dim == 0 || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let data_ver = sqlite_data_version(conn);
+        let needs_load = {
+            let cache = self.vec_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache
+                .kb_slabs
+                .get(&dim)
+                .is_none_or(|c| c.data_version != data_ver)
+        };
+        if needs_load {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT v.section_id, v.doc_id, d.collection_id, d.source_path, v.vec_blob
+                     FROM kb_vectors v
+                     JOIN kb_documents d ON d.id = v.doc_id
+                     WHERE d.status = 'active' AND v.dim = ?1",
+                )
+                .map_err(|e| format!("prepare kb vec slab load: {e}"))?;
+            let rows = stmt
+                .query_map(params![dim as i64], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Vec<u8>>(4)?,
+                    ))
+                })
+                .map_err(|e| format!("exec kb vec slab load: {e}"))?;
+            let mut slab = VectorSlab::new(dim);
+            for item in rows.flatten() {
+                let (sid, doc_id, col_id, src_path, blob) = item;
+                slab.upsert_le_bytes(
+                    sid,
+                    KbVecMeta {
+                        doc_id,
+                        collection_id: col_id,
+                        source_path: src_path,
+                    },
+                    &blob,
+                );
+            }
+            let mut cache = self.vec_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.kb_slabs.insert(
+                dim,
+                CachedKbSlab {
+                    data_version: data_ver,
+                    slab,
+                },
+            );
+        }
+
+        let norm_prefix = path_prefix
+            .map(|p| p.trim().trim_start_matches('/').to_ascii_lowercase())
+            .filter(|p| !p.is_empty());
+
+        let (coarse_hits, is_sq8) = {
+            let cache = self.vec_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = cache.kb_slabs.get(&dim) else {
+                return Ok(Vec::new());
+            };
+            let is_sq8 = entry.slab.is_sq8();
+            let oversample = if is_sq8 {
+                (limit * 4).clamp(48, 128)
+            } else {
+                limit
+            };
+            let coarse_min = if is_sq8 {
+                (min_cos - 0.04).max(0.0)
+            } else {
+                min_cos
+            };
+            let hits = entry
+                .slab
+                .search_filtered(query_vec, oversample, coarse_min, |meta| {
+                    if let Some(cid) = collection_id {
+                        if meta.collection_id != cid {
+                            return false;
+                        }
+                    }
+                    if let Some(ref pfx) = norm_prefix {
+                        if !meta.source_path.to_ascii_lowercase().starts_with(pfx) {
+                            return false;
+                        }
+                    }
+                    true
+                });
+            (hits, is_sq8)
+        };
+
+        if coarse_hits.is_empty() || !is_sq8 {
+            return Ok(coarse_hits);
+        }
+
+        // Exact f32 rerank over coarse top-K in ONE batched SQLite PK lookup (zero Vec<f32> alloc).
+        let mut bound: Vec<rusqlite::types::Value> = Vec::with_capacity(coarse_hits.len());
+        let ph: Vec<String> = coarse_hits
+            .iter()
+            .map(|(sid, _)| {
+                bound.push(sid.clone().into());
+                format!("?{}", bound.len())
+            })
+            .collect();
+        let sql = format!(
+            "SELECT section_id, vec_blob FROM kb_vectors WHERE section_id IN ({})",
+            ph.join(", ")
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let mut exact: Vec<(String, f32)> = stmt
+            .query_map(rusqlite::params_from_iter(bound), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .filter_map(|(sid, blob)| {
+                let cos = cosine_similarity_f32_le_bytes(query_vec, &blob);
+                (cos >= min_cos).then_some((sid, cos))
+            })
+            .collect();
+        exact.sort_by(|a, b| b.1.total_cmp(&a.1));
+        exact.truncate(limit);
+        Ok(exact)
+    }
+
+    fn search_mem_vec_slab_locked(
+        &self,
+        conn: &Connection,
+        query_vec: &[f32],
+        allowed_scopes: Option<&[String]>,
+        include_historical: bool,
+        min_cos: f32,
+        limit: usize,
+    ) -> Result<Vec<(String, f32)>, String> {
+        let dim = query_vec.len();
+        if dim == 0 || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let data_ver = sqlite_data_version(conn);
+        let needs_load = {
+            let cache = self.vec_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache
+                .mem_slabs
+                .get(&dim)
+                .is_none_or(|c| c.data_version != data_ver)
+        };
+        if needs_load {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT v.item_id, m.scope, m.valid_to IS NULL, v.vec_blob
+                     FROM mem_vectors v
+                     JOIN mem_items m ON m.id = v.item_id
+                     WHERE v.dim = ?1",
+                )
+                .map_err(|e| format!("prepare mem vec slab load: {e}"))?;
+            let rows = stmt
+                .query_map(params![dim as i64], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)? != 0,
+                        r.get::<_, Vec<u8>>(3)?,
+                    ))
+                })
+                .map_err(|e| format!("exec mem vec slab load: {e}"))?;
+            let mut slab = VectorSlab::new(dim);
+            for item in rows.flatten() {
+                let (id, scope, active, blob) = item;
+                slab.upsert_le_bytes(id, MemVecMeta { scope, active }, &blob);
+            }
+            let mut cache = self.vec_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.mem_slabs.insert(
+                dim,
+                CachedMemSlab {
+                    data_version: data_ver,
+                    slab,
+                },
+            );
+        }
+
+        let (coarse_hits, is_sq8) = {
+            let cache = self.vec_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = cache.mem_slabs.get(&dim) else {
+                return Ok(Vec::new());
+            };
+            let is_sq8 = entry.slab.is_sq8();
+            let oversample = if is_sq8 {
+                (limit * 4).clamp(48, 128)
+            } else {
+                limit
+            };
+            let coarse_min = if is_sq8 {
+                (min_cos - 0.04).max(0.0)
+            } else {
+                min_cos
+            };
+            let hits = entry
+                .slab
+                .search_filtered(query_vec, oversample, coarse_min, |meta| {
+                    if !include_historical && !meta.active {
+                        return false;
+                    }
+                    if let Some(scopes) = allowed_scopes {
+                        if !scopes.is_empty() && !scopes.iter().any(|s| s == &meta.scope) {
+                            return false;
+                        }
+                    }
+                    true
+                });
+            (hits, is_sq8)
+        };
+
+        if coarse_hits.is_empty() || !is_sq8 {
+            return Ok(coarse_hits);
+        }
+
+        let mut bound: Vec<rusqlite::types::Value> = Vec::with_capacity(coarse_hits.len());
+        let ph: Vec<String> = coarse_hits
+            .iter()
+            .map(|(id, _)| {
+                bound.push(id.clone().into());
+                format!("?{}", bound.len())
+            })
+            .collect();
+        let sql = format!(
+            "SELECT item_id, vec_blob FROM mem_vectors WHERE item_id IN ({})",
+            ph.join(", ")
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let mut exact: Vec<(String, f32)> = stmt
+            .query_map(rusqlite::params_from_iter(bound), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .filter_map(|(id, blob)| {
+                let cos = cosine_similarity_f32_le_bytes(query_vec, &blob);
+                (cos >= min_cos).then_some((id, cos))
+            })
+            .collect();
+        exact.sort_by(|a, b| b.1.total_cmp(&a.1));
+        exact.truncate(limit);
+        Ok(exact)
     }
 
     // ========================================================================
@@ -2812,6 +3954,7 @@ impl MindStore {
         Ok(())
     }
 
+    #[allow(dead_code)]
     fn cosine_against_mem_locked(conn: &Connection, mem_id: &str, query_vec: &[f32]) -> f32 {
         let blob: Option<Vec<u8>> = conn
             .query_row(
@@ -2822,11 +3965,12 @@ impl MindStore {
             .optional()
             .unwrap_or(None);
         match blob {
-            Some(b) => cosine_similarity(query_vec, &decode_vec_bytes(&b)),
+            Some(b) => cosine_similarity_f32_le_bytes(query_vec, &b),
             None => 0.0,
         }
     }
 
+    #[allow(dead_code)]
     fn cosine_against_kb_locked(conn: &Connection, section_id: &str, query_vec: &[f32]) -> f32 {
         let blob: Option<Vec<u8>> = conn
             .query_row(
@@ -2837,7 +3981,7 @@ impl MindStore {
             .optional()
             .unwrap_or(None);
         match blob {
-            Some(b) => cosine_similarity(query_vec, &decode_vec_bytes(&b)),
+            Some(b) => cosine_similarity_f32_le_bytes(query_vec, &b),
             None => 0.0,
         }
     }
@@ -2911,6 +4055,331 @@ impl MindStore {
     }
 }
 
+/// Format directory & collection path context prepended into KB embeddings and FTS tokens
+/// so project/directory-qualified queries naturally associate documents with their subtree.
+fn format_kb_path_context(collection_id: &str, source_path: &str) -> String {
+    let col = collection_id.trim();
+    let path = source_path.trim().trim_start_matches('/');
+    match (col.is_empty(), path.is_empty()) {
+        (false, false) => format!("{col} · {path}"),
+        (false, true) => col.to_owned(),
+        (true, false) => path.to_owned(),
+        (true, true) => String::new(),
+    }
+}
+
+fn normalize_kb_rel_path(path: &str) -> String {
+    path.trim()
+        .replace('\\', "/")
+        .trim_matches('/')
+        .to_owned()
+}
+
+fn resolve_collection_and_prefix(
+    raw_collection_id: Option<&str>,
+    raw_path_prefix: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let clean_explicit = raw_path_prefix
+        .map(normalize_kb_rel_path)
+        .filter(|s| !s.is_empty());
+    if let Some(raw_cid) = raw_collection_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(p) = raw_cid.strip_prefix("path:") {
+            let clean_p = normalize_kb_rel_path(p);
+            let pfx = clean_explicit.or_else(|| (!clean_p.is_empty()).then_some(clean_p));
+            (None, pfx)
+        } else {
+            (Some(raw_cid.to_owned()), clean_explicit)
+        }
+    } else {
+        (None, clean_explicit)
+    }
+}
+
+fn kb_path_matches_prefix(norm_path: &str, norm_prefix: &str) -> bool {
+    let p_lower = norm_path.to_ascii_lowercase();
+    let pfx_lower = norm_prefix.to_ascii_lowercase();
+    p_lower == pfx_lower
+        || p_lower.starts_with(&format!("{pfx_lower}/"))
+        || p_lower.starts_with(&pfx_lower)
+}
+
+fn strip_kb_prefix(norm_path: &str, norm_prefix: &str) -> String {
+    let p_lower = norm_path.to_ascii_lowercase();
+    let pfx_lower = norm_prefix.to_ascii_lowercase();
+    let prefix_slash = format!("{pfx_lower}/");
+    if p_lower.starts_with(&prefix_slash) {
+        norm_path[norm_prefix.len() + 1..].to_owned()
+    } else if p_lower == pfx_lower {
+        norm_path
+            .rsplit_once('/')
+            .map(|(_, f)| f.to_owned())
+            .unwrap_or_else(|| norm_path.to_owned())
+    } else {
+        norm_path.to_owned()
+    }
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_owned()
+    } else {
+        let cut: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{cut}…")
+    }
+}
+
+struct KbTreeDocSummary {
+    doc_id: String,
+    title: String,
+    source_path: String,
+    authority: String,
+    section_count: usize,
+    l0_abstract: String,
+    l1_overview: String,
+}
+
+struct KbTreeDirNode {
+    name: String,
+    path: String,
+    doc_count: usize,
+    section_count: usize,
+    sample_highlights: Vec<(String, String)>,
+    direct_docs: Vec<KbTreeDocSummary>,
+    children: BTreeMap<String, KbTreeDirNode>,
+}
+
+impl KbTreeDirNode {
+    fn new(name: String, path: String) -> Self {
+        Self {
+            name,
+            path,
+            doc_count: 0,
+            section_count: 0,
+            sample_highlights: Vec::new(),
+            direct_docs: Vec::new(),
+            children: BTreeMap::new(),
+        }
+    }
+
+    fn insert_doc(&mut self, dir_segments: &[&str], root_prefix: &str, doc: KbTreeDocSummary) {
+        self.doc_count += 1;
+        self.section_count += doc.section_count;
+        if self.sample_highlights.len() < 4 {
+            let l0 = if doc.l0_abstract.trim().is_empty() {
+                String::new()
+            } else {
+                truncate_chars(&doc.l0_abstract, 75)
+            };
+            self.sample_highlights.push((doc.title.clone(), l0));
+        }
+        if let Some((head, tail)) = dir_segments.split_first() {
+            let child_path = if self.path.is_empty() {
+                if root_prefix.is_empty() {
+                    (*head).to_owned()
+                } else {
+                    format!("{root_prefix}/{head}")
+                }
+            } else {
+                format!("{}/{head}", self.path)
+            };
+            let child = self
+                .children
+                .entry((*head).to_owned())
+                .or_insert_with(|| KbTreeDirNode::new((*head).to_owned(), child_path));
+            child.insert_doc(tail, root_prefix, doc);
+        } else {
+            self.direct_docs.push(doc);
+        }
+    }
+
+    /// Collapse single-child pass-through directory chains (e.g. `projects -> alpha -> ops`
+    /// becomes `projects/alpha/ops`) so hierarchical L0 trees minimize depth and token overhead.
+    fn compact(&mut self) {
+        let old_children = std::mem::take(&mut self.children);
+        for (_, mut child) in old_children {
+            child.compact();
+            self.children.insert(child.name.clone(), child);
+        }
+        while !self.name.is_empty() && self.direct_docs.is_empty() && self.children.len() == 1 {
+            let only_key = self.children.keys().next().cloned().unwrap();
+            let child = self.children.remove(&only_key).unwrap();
+            self.name = format!("{}/{}", self.name, child.name);
+            self.path = child.path;
+            self.direct_docs = child.direct_docs;
+            self.children = child.children;
+        }
+    }
+
+    fn synthesize_l0(&self) -> String {
+        if self.doc_count == 0 {
+            return "empty".to_owned();
+        }
+        let mut titles: Vec<String> = Vec::new();
+        for (title, _) in self.sample_highlights.iter().take(3) {
+            titles.push(truncate_chars(title, 32));
+        }
+        let extra = self.doc_count.saturating_sub(titles.len());
+        let mut summary = format!(
+            "{} docs ({} secs): {}",
+            self.doc_count,
+            self.section_count,
+            titles.join(", ")
+        );
+        if extra > 0 {
+            summary.push_str(&format!(" (+{extra})"));
+        }
+        truncate_chars(&summary, 140)
+    }
+
+    fn render(
+        &self,
+        depth: usize,
+        max_depth: usize,
+        include_docs: bool,
+        include_l1: bool,
+    ) -> Value {
+        let mut obj = serde_json::Map::new();
+        if !self.name.is_empty() {
+            obj.insert("name".into(), json!(self.name));
+        }
+        if !self.path.is_empty() {
+            obj.insert("path".into(), json!(self.path));
+        }
+        obj.insert("doc_count".into(), json!(self.doc_count));
+        obj.insert("section_count".into(), json!(self.section_count));
+        // Emit synthesized directory L0 at leaf/collapsed boundaries or nodes with direct docs,
+        // avoiding redundant repetition across expanded empty ancestor containers.
+        let is_expanded_container = !self.children.is_empty() && depth < max_depth;
+        if !is_expanded_container || (!self.direct_docs.is_empty() && !include_docs) {
+            obj.insert("l0_abstract".into(), json!(self.synthesize_l0()));
+        }
+
+        if include_docs && !self.direct_docs.is_empty() {
+            const MAX_DOCS_PER_DIR: usize = 20;
+            let docs_json: Vec<Value> = self
+                .direct_docs
+                .iter()
+                .take(MAX_DOCS_PER_DIR)
+                .map(|d| {
+                    let mut m = serde_json::Map::new();
+                    m.insert("doc_id".into(), json!(d.doc_id));
+                    m.insert("title".into(), json!(d.title));
+                    if !d.source_path.is_empty() {
+                        m.insert("source_path".into(), json!(d.source_path));
+                    }
+                    m.insert("authority".into(), json!(d.authority));
+                    m.insert("section_count".into(), json!(d.section_count));
+                    m.insert(
+                        "l0_abstract".into(),
+                        json!(truncate_chars(&d.l0_abstract, 160)),
+                    );
+                    if include_l1 && !d.l1_overview.trim().is_empty() {
+                        m.insert(
+                            "l1_overview".into(),
+                            json!(truncate_chars(&d.l1_overview, 320)),
+                        );
+                    }
+                    Value::Object(m)
+                })
+                .collect();
+            obj.insert("docs".into(), Value::Array(docs_json));
+            if self.direct_docs.len() > MAX_DOCS_PER_DIR {
+                obj.insert(
+                    "truncated_docs".into(),
+                    json!(self.direct_docs.len() - MAX_DOCS_PER_DIR),
+                );
+            }
+        }
+
+        if !self.children.is_empty() {
+            const MAX_SUBDIRS: usize = 24;
+            if depth < max_depth {
+                let subdirs: Vec<Value> = self
+                    .children
+                    .values()
+                    .take(MAX_SUBDIRS)
+                    .map(|child| child.render(depth + 1, max_depth, include_docs, include_l1))
+                    .collect();
+                obj.insert("subdirs".into(), Value::Array(subdirs));
+                if self.children.len() > MAX_SUBDIRS {
+                    obj.insert(
+                        "truncated_subdirs".into(),
+                        json!(self.children.len() - MAX_SUBDIRS),
+                    );
+                }
+            } else {
+                let collapsed: Vec<Value> = self
+                    .children
+                    .values()
+                    .take(MAX_SUBDIRS)
+                    .map(|child| {
+                        json!({
+                            "name": child.name,
+                            "path": child.path,
+                            "doc_count": child.doc_count,
+                            "l0_abstract": child.synthesize_l0(),
+                        })
+                    })
+                    .collect();
+                obj.insert("subdirs_collapsed".into(), Value::Array(collapsed));
+            }
+        }
+        Value::Object(obj)
+    }
+}
+
+/// Extract distinctive non-stopword query terms (ASCII words >= 2 chars + CJK 2-grams) for
+/// lexical coverage gating and heading/title relevance boosting.
+fn extract_coverage_terms(query: &str) -> Vec<String> {
+    const ASCII_STOPS: &[&str] = &[
+        "a", "an", "the", "is", "are", "was", "were", "be", "been", "to", "of", "in", "on", "at",
+        "for", "by", "as", "or", "and", "with", "from", "that", "this", "it", "how", "does", "do",
+        "did", "can", "could", "should", "would", "what", "when", "where", "which", "who", "why",
+        "we", "you", "my", "our", "their", "not", "no", "if", "into", "about", "there", "use",
+    ];
+    const CJK_STOPS: &[&str] = &[
+        "什么", "怎么", "怎样", "如何", "可以", "是否", "需要", "应该", "哪些", "多少", "注意",
+        "问题", "为什么", "一下", "一个", "我们", "你们", "他们", "这个", "那个", "现在", "当时",
+    ];
+    let lower = query.to_lowercase();
+    let tokenized = tokenize_for_fts(&lower);
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for tok in tokenized.split_whitespace() {
+        let char_len = tok.chars().count();
+        if char_len < 2 {
+            continue;
+        }
+        if tok.is_ascii() && ASCII_STOPS.contains(&tok) {
+            continue;
+        }
+        if !tok.is_ascii() && CJK_STOPS.contains(&tok) {
+            continue;
+        }
+        if seen.insert(tok.to_owned()) {
+            out.push(tok.to_owned());
+        }
+        if out.len() >= 20 {
+            break;
+        }
+    }
+    out
+}
+
+/// Fraction of distinctive query terms matched in `haystack` (0.0..=1.0).
+fn compute_term_coverage(query_terms: &[String], haystack: &str) -> f32 {
+    if query_terms.is_empty() {
+        return 0.0;
+    }
+    let hay_lower = haystack.to_lowercase();
+    let matched = query_terms
+        .iter()
+        .filter(|t| hay_lower.contains(t.as_str()))
+        .count();
+    (matched as f32) / (query_terms.len() as f32)
+}
+
 /// Detect whether `candidate` mutates a concrete fact (port/number/path/key setting) in `existing`.
 pub fn looks_like_factual_update(existing: &str, candidate: &str) -> bool {
     let old_nums = extract_significant_tokens(existing);
@@ -2934,7 +4403,16 @@ pub fn looks_like_factual_update(existing: &str, candidate: &str) -> bool {
     // Explicit Chinese/English change markers
     let low = candidate.to_lowercase();
     let has_update_cue = [
-        "改为", "改成", "迁移到", "换成", "不再", "取消", "switched to", "migrated to", "changed to", "no longer",
+        "改为",
+        "改成",
+        "迁移到",
+        "换成",
+        "不再",
+        "取消",
+        "switched to",
+        "migrated to",
+        "changed to",
+        "no longer",
     ]
     .iter()
     .any(|cue| low.contains(cue));
