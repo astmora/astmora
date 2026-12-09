@@ -411,7 +411,7 @@ impl Runtime {
                     .await
                     .ok()
                     .flatten();
-                let session = if session_id == MAIN_SESSION_ID {
+                let mut session = if session_id == MAIN_SESSION_ID {
                     self.sessions.load_or_create_main(&agent.id).await?
                 } else if crate::domain::is_triad_session_id(&session_id) {
                     self.sessions
@@ -424,6 +424,26 @@ impl Runtime {
                 } else {
                     self.sessions.get(&agent.id, &session_id).await?
                 };
+                if session.id.starts_with("chat-")
+                    && session
+                        .goal
+                        .as_deref()
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .is_empty()
+                {
+                    if let Some(auto_title) =
+                        crate::domain::derive_session_title_from_text(&req.message)
+                    {
+                        if let Ok(updated) = self
+                            .sessions
+                            .set_goal_if_empty(&agent.id, &session.id, &auto_title)
+                            .await
+                        {
+                            session = updated;
+                        }
+                    }
+                }
                 let (effective_engine, effective_model_override) =
                     resolve_turn_engine(&agent, &session, req.model_override.as_deref());
                 let pre_turn_max_seq = session.entries.last().map(|e| e.seq).unwrap_or(0);

@@ -83,6 +83,55 @@ pub fn triad_role_goal(session_id: &str) -> &'static str {
     }
 }
 
+const SYSTEM_TITLE_SKIP_PREFIXES: &[&str] = &[
+    "[Delegation Completed]",
+    "[Background Fork Completed]",
+    "[Scheduled ",
+    "[定时任务]",
+    "[System ",
+    "[Soul Takeover ",
+    "[Attention Gate]",
+    "[Triad ",
+];
+
+/// Derive a clean single-line session title from an arbitrary user prompt.
+pub fn derive_session_title_from_text(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if SYSTEM_TITLE_SKIP_PREFIXES
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+    {
+        return None;
+    }
+    let mut collapsed = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    loop {
+        let stripped = collapsed
+            .strip_prefix("## ")
+            .or_else(|| collapsed.strip_prefix("# "))
+            .or_else(|| collapsed.strip_prefix("> "))
+            .or_else(|| collapsed.strip_prefix("- "))
+            .or_else(|| collapsed.strip_prefix("* "));
+        match stripped {
+            Some(rest) => collapsed = rest.trim_start().to_owned(),
+            None => break,
+        }
+    }
+    let clean = collapsed.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let mut chars = clean.chars();
+    let head: String = chars.by_ref().take(32).collect();
+    if chars.next().is_some() {
+        Some(format!("{head}…"))
+    } else {
+        Some(head)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionKind {
@@ -281,6 +330,8 @@ pub struct SessionSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acp_usage: Option<AcpUsage>,
     pub parent_session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub goal: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capability: Option<String>,
@@ -421,6 +472,25 @@ impl HotSession {
     }
 
     pub fn summary_view(&self) -> SessionSummary {
+        let title = self
+            .goal
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                if self.id != MAIN_SESSION_ID
+                    && !is_triad_session_id(&self.id)
+                    && !is_hub_mind_session_id(&self.id)
+                {
+                    self.entries
+                        .iter()
+                        .filter(|e| e.role == MessageRole::User)
+                        .find_map(|e| derive_session_title_from_text(&e.content))
+                } else {
+                    None
+                }
+            });
         SessionSummary {
             id: self.id.clone(),
             agent_id: self.agent_id.clone(),
@@ -434,6 +504,7 @@ impl HotSession {
             acp_model: self.acp_model.clone(),
             acp_usage: self.acp_usage.clone(),
             parent_session_id: self.parent_session_id.clone(),
+            title,
             goal: self.goal.clone(),
             capability: self.capability.clone(),
             background: self.background,
@@ -1253,6 +1324,37 @@ impl SessionStore {
         Ok(session)
     }
 
+    /// Populate `session.goal` only when it is currently empty/blank.
+    pub async fn set_goal_if_empty(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+        goal: &str,
+    ) -> Result<HotSession, DomainError> {
+        validate_id(agent_id)?;
+        validate_id(session_id)?;
+        let clean = goal.trim();
+        if clean.is_empty() {
+            return self.get(agent_id, session_id).await;
+        }
+        let lock = self.session_lock(agent_id, session_id);
+        let _guard = lock.lock().await;
+        let path = self.paths.session_json_path(agent_id, session_id);
+        if !path.exists() {
+            return Err(DomainError::SessionNotFound {
+                agent_id: agent_id.to_owned(),
+                session_id: session_id.to_owned(),
+            });
+        }
+        let mut session: HotSession = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+        if session.goal.as_deref().map(str::trim).unwrap_or("").is_empty() {
+            session.goal = Some(clean.to_owned());
+            session.updated_at = Utc::now();
+            atomic_write_json(&path, &session)?;
+        }
+        Ok(session)
+    }
+
     /// Mark a kept-open non-main hot session as `Retired` (business migrated elsewhere).
     /// Unlike `Closed`, a retired session is terminal for scheduling: patrol/auto-compact and
     /// issue-window reuse must skip it. Idempotent for already-retired sessions.
@@ -1874,5 +1976,72 @@ mod tests {
                 .unwrap_err();
             assert!(matches!(ret_err, DomainError::ProtectedMainSession));
         }
+    }
+
+    #[test]
+    fn derive_session_title_cleans_markdown_truncates_and_skips_system_wakes() {
+        assert_eq!(derive_session_title_from_text("   \n  ").as_deref(), None);
+        assert_eq!(
+            derive_session_title_from_text("[Delegation Completed] done").as_deref(),
+            None
+        );
+        assert_eq!(
+            derive_session_title_from_text("## > -  修复手机新建会话标题显示\n第二行补充")
+                .as_deref(),
+            Some("修复手机新建会话标题显示 第二行补充")
+        );
+        let long_text = "一二三四五六七八九十甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌亥超长部分";
+        let derived = derive_session_title_from_text(long_text).unwrap();
+        assert!(derived.ends_with('…'));
+        assert_eq!(derived.chars().count(), 33);
+    }
+
+    #[test]
+    fn summary_view_derives_title_from_goal_or_first_user_entry() {
+        let mut chat = HotSession::new_main("agent-a");
+        chat.id = "chat-11223344".into();
+        chat.entries = vec![
+            mk_entry(1, "[System focus] ignored"),
+            mk_entry(2, "# 排查登录接口超时"),
+        ];
+        assert_eq!(
+            chat.summary_view().title.as_deref(),
+            Some("排查登录接口超时")
+        );
+
+        chat.goal = Some("  显式目标标题 ".into());
+        assert_eq!(chat.summary_view().title.as_deref(), Some("显式目标标题"));
+
+        let mut main = HotSession::new_main("agent-a");
+        main.entries = vec![mk_entry(1, "主会话用户消息")];
+        assert_eq!(main.summary_view().title, None);
+
+        let mut mind = HotSession::new_main("intelligence-hub");
+        mind.id = MIND_TACTICAL_SESSION_ID.into();
+        mind.entries = vec![mk_entry(1, "常驻脑用户消息")];
+        assert_eq!(mind.summary_view().title, None);
+    }
+
+    #[tokio::test]
+    async fn set_goal_if_empty_populates_once_without_overwriting() {
+        let dir = tempdir().unwrap();
+        let paths = DataPaths::from_data_dir(dir.path());
+        let store = SessionStore::new(paths);
+
+        let mut chat = HotSession::new_main("agent-a");
+        chat.id = "chat-aabbccdd".into();
+        store.create(&chat).await.unwrap();
+
+        let first = store
+            .set_goal_if_empty("agent-a", "chat-aabbccdd", "  自动标题  ")
+            .await
+            .unwrap();
+        assert_eq!(first.goal.as_deref(), Some("自动标题"));
+
+        let second = store
+            .set_goal_if_empty("agent-a", "chat-aabbccdd", "新标题不应覆盖")
+            .await
+            .unwrap();
+        assert_eq!(second.goal.as_deref(), Some("自动标题"));
     }
 }

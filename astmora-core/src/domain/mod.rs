@@ -53,12 +53,12 @@ pub use schedule::{
     ScheduleKind, ScheduleStatus, ScheduleStore, ScheduleTarget,
 };
 pub use session::{
-    evolve_session_id, hub_mind_role_goal, hub_mind_short_label, is_hub_mind_session_id,
-    is_triad_session_id, parse_evolve_target_id, triad_role_goal, HotSession, SessionEngine,
-    SessionEntry, SessionKind, SessionStatus, SessionStore, SessionSummary, BUILDER_SESSION_ID,
-    COACH_SESSION_ID, EVOLVE_SESSION_PREFIX, GUARDIAN_SESSION_ID, HUB_MIND_SESSION_IDS,
-    MAIN_SESSION_ID, MIND_OPS_SESSION_ID, MIND_STRATEGY_SESSION_ID, MIND_TACTICAL_SESSION_ID,
-    REVIEW_SESSION_ID,
+    derive_session_title_from_text, evolve_session_id, hub_mind_role_goal, hub_mind_short_label,
+    is_hub_mind_session_id, is_triad_session_id, parse_evolve_target_id, triad_role_goal,
+    HotSession, SessionEngine, SessionEntry, SessionKind, SessionStatus, SessionStore,
+    SessionSummary, BUILDER_SESSION_ID, COACH_SESSION_ID, EVOLVE_SESSION_PREFIX,
+    GUARDIAN_SESSION_ID, HUB_MIND_SESSION_IDS, MAIN_SESSION_ID, MIND_OPS_SESSION_ID,
+    MIND_STRATEGY_SESSION_ID, MIND_TACTICAL_SESSION_ID, REVIEW_SESSION_ID,
 };
 pub use task::{
     CreateCompactTaskRequest, EnqueueTaskOutcome, HubTask, HubTaskKind, HubTaskStatus, HubTaskStore,
