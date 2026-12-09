@@ -79,11 +79,33 @@ def _report_fault(message: str, run_id: str) -> int:
     return ENV_FAULT_EXIT
 
 
-def main() -> int:
+def _empty_run(only_arg: str, run_id: str) -> int:
+    """--only 过滤为空（total == 0）收口：补落 last-run.txt 标记 → exit 2（#102）。
+
+    write_report 成功后会 unlink 上次遗留的 last-run.txt；若 total == 0 仅
+    return 2 而不补落标记，下游 filer 看到「exit=2 + 报告新鲜（0/0）+
+    last-run.txt 缺失」会误走 C 分支提「未知故障」噪音单。补落明确空跑标记后，
+    filer 命中 B 分支只留痕不提单。
+    """
+    filter_desc = f"--only={only_arg!r}" if only_arg else "用例清单为空"
+    message = f"空跑跳过（{filter_desc}，匹配 0 条用例，非用例红）"
+    try:
+        config.REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+        (config.REPORTS_DIR / "last-run.txt").write_text(
+            f"empty_run exit={ENV_FAULT_EXIT}\nrun={run_id}\n{message}\n",
+            encoding="utf-8",
+        )
+    except Exception:  # noqa: BLE001
+        pass
+    print(f"[e2e][empty-run] 没有可跑的用例（{filter_desc}）", file=sys.stderr, flush=True)
+    return ENV_FAULT_EXIT
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Astmora Web e2e 回归套件")
     parser.add_argument("--keep", action="store_true", help="保留 fixture 目录与日志")
     parser.add_argument("--only", default="", help="只跑指定用例名（逗号分隔），调试用")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     run_id = f"{int(time.time())}-{uuid.uuid4().hex[:6]}"
     started = time.time()
@@ -168,8 +190,7 @@ def main() -> int:
     print(f"[e2e] 结果 {passed}/{total} 绿，报告：{report}")
 
     if total == 0:
-        print("[e2e] 没有可跑的用例（--only 过滤为空？）")
-        return ENV_FAULT_EXIT
+        return _empty_run(args.only, run_id)
     if passed < total:
         return CASE_FAIL_EXIT
     return 0

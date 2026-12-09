@@ -35,16 +35,21 @@ from pathlib import Path
 E2E_ROOT = Path(__file__).resolve().parent.parent
 APP_ROOT = E2E_ROOT.parent
 REPORT_PATH = E2E_ROOT / ".reports" / "e2e-report.md"
-LAST_RUN_PATH = E2E_ROOT / ".reports" / "last-run.txt"
+LAST_RUN_PATH = (
+    Path(os.environ["E2E_LAST_RUN"])
+    if os.environ.get("E2E_LAST_RUN")
+    else E2E_ROOT / ".reports" / "last-run.txt"
+)
 JOURNAL_UNIT = "astmora-e2e.service"
 JOURNAL_TAIL_LINES = 40
 DEV_API = "http://127.0.0.1:8000"
 TITLE_PREFIX = "[e2e 回归]"
 
-# 退出码契约（run_e2e.py）：
+# 退出码契约（run_e2e.py / filer 自身异常）：
 EXIT_OK = 0
 EXIT_ENV_FAULT = 2
 EXIT_CASE_FAIL = 3
+EXIT_FILER_ERROR = 2
 
 # systemd OnFailure 单元注入的环境变量（man systemd.service）：主命令
 # 的数字退出码在 EXIT_STATUS；EXIT_CODE 是 "exited"/"signal" 类描述符。
@@ -129,15 +134,62 @@ def report_is_stale(report_path: Path, now: float, max_lag_s: float) -> bool:
     return (now - mtime) > max_lag_s
 
 
+class _FilerArgError(Exception):
+    """argparse 参数校验失败，转为可观测落盘与明确退出码（#102）。"""
+
+
+class _FilerArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:  # type: ignore[override]
+        raise _FilerArgError(message)
+
+
+def _record_filer_error(
+    stage: str, detail: str, exit_code: int = EXIT_FILER_ERROR
+) -> int:
+    """filer 自身参数/启动异常收口：写 last-run.txt 可观测标记 + stderr 告警 → 非零退出（#102）。"""
+    now_str = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    marker = (
+        f"filer_error exit={exit_code}\n"
+        f"time={now_str}\n"
+        f"stage={stage}\n"
+        f"{detail}\n"
+    )
+    try:
+        LAST_RUN_PATH.parent.mkdir(parents=True, exist_ok=True)
+        LAST_RUN_PATH.write_text(marker, encoding="utf-8")
+    except OSError as exc:
+        print(
+            f"[e2e-filer][error] 写入 {LAST_RUN_PATH} 失败：{exc}",
+            file=sys.stderr,
+        )
+    print(
+        f"[e2e-filer][error] {stage}异常（exit={exit_code}）：{detail}",
+        file=sys.stderr,
+    )
+    return exit_code
+
+
 def env_fault_note(exit_code: int, report_path: Path, now: _dt.datetime) -> str:
-    """环境级故障说明（不提单、只留痕），含 last-run.txt 环境故障标记与报告 mtime。"""
+    """环境级故障 / 空跑跳过说明（不提单、只留痕），含 last-run.txt 标记与报告 mtime。"""
+    last_run_text = read_last_run()
+    is_empty_run = (
+        last_run_text is not None and last_run_text.lstrip().startswith("empty_run")
+    )
+    if is_empty_run:
+        headline = (
+            "[e2e-filer] 判定空跑跳过（非用例红），不提单（退出码 %d，--only 过滤为空）。"
+            % exit_code
+        )
+    else:
+        headline = (
+            "[e2e-filer] 判定环境级故障，不提单（退出码 %d ≠ 用例红 3，或报告陈旧）。"
+            % exit_code
+        )
     lines = [
-        "[e2e-filer] 判定环境级故障，不提单（退出码 %d ≠ 用例红 3，或报告陈旧）。"
-        % exit_code,
+        headline,
         f"[e2e-filer] 触发时刻：{now.strftime('%Y-%m-%d %H:%M:%S UTC')}（UTC）",
     ]
     stale = report_is_stale(report_path, now.timestamp(), STALE_REPORT_MAX_LAG_S)
-    last_run = report_path.parent / "last-run.txt"
     try:
         mtime = report_path.stat().st_mtime
         stamp = _dt.datetime.fromtimestamp(mtime, tz=_dt.timezone.utc)
@@ -147,7 +199,6 @@ def env_fault_note(exit_code: int, report_path: Path, now: _dt.datetime) -> str:
         )
     except OSError:
         lines.append("[e2e-filer] 报告缺失")
-    last_run_text = read_last_run()
     if last_run_text is not None:
         lines.append("[e2e-filer] last-run.txt：\n" + last_run_text)
     else:
@@ -218,16 +269,7 @@ def find_open_regression_issues() -> list[tuple[int, str]]:
     return hits
 
 
-def main_with_args(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument(
-        "--exit-code",
-        type=int,
-        default=None,
-        help="显式覆盖退出码（手动重放用）；缺省时读 systemd 注入的 $EXIT_STATUS",
-    )
-    args = parser.parse_args(argv)
-    exit_code = args.exit_code
+def _run_filer(exit_code: int | None) -> int:
     if exit_code is None:
         raw = os.environ.get(ENV_EXIT_STATUS, "").strip()
         # 无数字码（信号击杀/未知）⇒ 按环境故障处理（不提单只留痕）。
@@ -245,15 +287,18 @@ def main_with_args(argv: list[str]) -> int:
         )
         return 0
 
-    # ---- 三判据（#100 假阴性盲区修复）----
+    # ---- 三判据（#100 假阴性盲区修复 + #102 空跑/自身异常收口）----
     # A. exit=3 且报告新鲜 ⇒ 用例红，提单（#92 修复保持）；
-    # B. exit≠3 且 last-run.txt 存在 ⇒ 真环境阶段故障，只留痕不提单（#92 保持）；
-    # C. exit≠3 且 last-run.txt 缺失 ⇒ 未知故障（如真红后 write_report 抛异常裸
-    #    exit 1）：旧版判环境故障静默不提单 ⇒ 真实回归永久丢失；现必须提单，
-    #    标题降级为「未知故障」且绝不引用历史报告内容。
+    # B. exit≠3 且 last-run.txt 存在（env_fault/report_fault/empty_run，排除
+    #    filer_error 自写标记）⇒ 真环境阶段故障或 --only 空跑跳过，只留痕不提单；
+    # C. exit≠3 且无 runner 标记 ⇒ 未知故障（如真红后 write_report 抛异常裸
+    #    exit 1）：必须提单，标题降级为「未知故障」且绝不引用历史报告内容。
     report_stale = report_is_stale(REPORT_PATH, now, STALE_REPORT_MAX_LAG_S)
     last_run_text = read_last_run()
-    has_env_fault_mark = last_run_text is not None
+    has_env_fault_mark = (
+        last_run_text is not None
+        and not last_run_text.lstrip().startswith("filer_error")
+    )
 
     if exit_code == EXIT_CASE_FAIL and not report_stale:
         # A：用例红（正路提单，沿用既有标题与报告尾部）。
@@ -271,14 +316,14 @@ def main_with_args(argv: list[str]) -> int:
         return file_regression(exit_code, today, title, detail)
 
     if has_env_fault_mark and (exit_code != EXIT_CASE_FAIL or report_stale):
-        # B：真环境阶段故障（runner 已落生命周期标记）：只留痕不提单。
+        # B：真环境阶段故障或 --only 空跑跳过（runner 已落生命周期标记）：只留痕不提单。
         # #92 根因：旧版读到 16h 前的全绿旧报告 + 硬编码退出码 3，拼出
         # 「结果：6/6 绿」却按失败提单的假红。此处只留痕，下次成功运行会
         # 刷新报告；持续环境故障需人工看 systemd 日志。
         print(env_fault_note(exit_code, REPORT_PATH, now_dt), file=sys.stderr)
         return 0
 
-    # C：未知故障——exit≠3（或 exit=3 但报告陈旧）且无环境故障标记。
+    # C：未知故障——exit≠3（或 exit=3 但报告陈旧）且无 runner 环境故障标记。
     # 典型：真红后 write_report 抛异常（磁盘满/权限/编码）→ 裸 exit 1，
     # #92 版走 B 分支静默吞掉。必须提单且不引用历史报告。
     title = f"{TITLE_PREFIX} 未知故障（exit={exit_code}，报告不可用）（{today}）"
@@ -312,6 +357,54 @@ def main_with_args(argv: list[str]) -> int:
         file=sys.stderr,
     )
     return file_regression(exit_code, today, title, detail)
+
+
+def main_with_args(argv: list[str]) -> int:
+    parser = _FilerArgumentParser(
+        prog="file_failure_issue.py",
+        description="Astmora e2e 夜间回归失败自动提单（OnFailure）",
+    )
+    parser.add_argument(
+        "--exit-code",
+        type=int,
+        default=None,
+        help="显式覆盖退出码（手动重放用）；缺省时读 systemd 注入的 $EXIT_STATUS",
+    )
+    try:
+        args = parser.parse_args(argv)
+    except _FilerArgError as exc:
+        return _record_filer_error(
+            "argparse",
+            f"argv={argv!r}：{exc}",
+            exit_code=EXIT_FILER_ERROR,
+        )
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else EXIT_FILER_ERROR
+        if code == 0:
+            return 0  # --help 正常退出，零副作用
+        return _record_filer_error(
+            "argparse",
+            f"argv={argv!r}：SystemExit({exc.code})",
+            exit_code=code,
+        )
+
+    try:
+        return _run_filer(args.exit_code)
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else EXIT_FILER_ERROR
+        if code == 0:
+            return 0
+        return _record_filer_error(
+            "startup",
+            f"argv={argv!r}：SystemExit({exc.code})",
+            exit_code=code,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return _record_filer_error(
+            "runtime",
+            f"argv={argv!r}：{type(exc).__name__}: {exc}",
+            exit_code=EXIT_FILER_ERROR,
+        )
 
 
 def main() -> int:

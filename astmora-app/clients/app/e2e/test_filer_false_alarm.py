@@ -20,10 +20,12 @@ HTTP 层用本地 monkeypatch 假 server，零真实副作用。
 from __future__ import annotations
 
 import datetime as _dt
-import os
 import importlib.util
+import os
+import subprocess
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -397,3 +399,251 @@ def test_report_freshness_keeps_case_red_filing(
     posts = [c for c in created if c["path"] == "/api/projects/tasks"]
     assert posts
     assert "6/6 绿" in posts[0]["body"]["title"]  # 正路标题仍含汇总
+
+
+# ---------- #102 残留 1：--only 空过滤不触发 C 分支假阳性 ----------
+
+
+def test_only_empty_filter_writes_last_run_and_filer_does_not_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--only 空过滤：write_report 写 0/0 新鲜报告后，_empty_run 补落 last-run.txt，
+    filer 收到 EXIT_STATUS=2 走 B 分支只留痕不提单（消除 C 分支假阳性）。"""
+    if str(_E2E_ROOT) not in sys.path:
+        sys.path.insert(0, str(_E2E_ROOT))
+    import config as e2e_config
+    import report as e2e_report
+    import run_e2e
+
+    reports_dir = tmp_path / ".reports"
+    report_path = reports_dir / "e2e-report.md"
+    monkeypatch.setattr(e2e_config, "REPORTS_DIR", reports_dir)
+    monkeypatch.setattr(e2e_config, "REPORT_PATH", report_path)
+
+    e2e_report.write_report([], "run-empty-test", 0.5)
+    assert report_path.is_file()
+    assert "0/0 绿" in report_path.read_text(encoding="utf-8")
+    assert not (reports_dir / "last-run.txt").exists()  # write_report 先清旧标记
+
+    runner_rc = run_e2e._empty_run("no_such_case", "run-empty-test")
+    assert runner_rc == run_e2e.ENV_FAULT_EXIT
+
+    last_run_path = reports_dir / "last-run.txt"
+    assert last_run_path.is_file()
+    marker = last_run_path.read_text(encoding="utf-8")
+    assert marker.startswith("empty_run exit=2")
+    assert "空跑跳过" in marker
+    assert "no_such_case" in marker
+
+    # 下游 filer 收到 EXIT_STATUS=2 + 新鲜 0/0 报告 + empty_run 标记 ⇒ 不提单。
+    spec = importlib.util.spec_from_file_location(
+        "filer_empty_run", _SYSTEMD_DIR / "file_failure_issue.py"
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod.REPORT_PATH = report_path
+    mod.LAST_RUN_PATH = last_run_path
+
+    monkeypatch.setattr(mod, "dev_server_online", lambda: True)
+    monkeypatch.setattr(mod, "find_open_regression_issues", lambda: [])
+    monkeypatch.setenv("EXIT_STATUS", str(runner_rc))
+    filed: list[dict] = []
+
+    def fake_http_json(method: str, path: str, body: dict | None = None):
+        filed.append({"method": method, "path": path, "body": body})
+        return 200, {"ok": True, "tasks": []}
+
+    monkeypatch.setattr(mod, "http_json", fake_http_json)
+    captured: list[str] = []
+    monkeypatch.setattr(mod.sys, "stderr", SimpleNamespace(write=captured.append))
+
+    filer_rc = mod.main_with_args([])
+
+    assert filer_rc == 0
+    assert filed == []  # 零提单、零评论
+    assert any("空跑跳过" in c for c in captured)
+
+
+def test_run_e2e_main_only_empty_filter_end_to_end_no_ticket(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """run_e2e.main(['--only', 'nonexistent']) 端到端场景复放（桩起服与浏览器）：
+    返回 exit 2、落 0/0 报告与 empty_run 标记，filer 不误提「未知故障」单。"""
+    if str(_E2E_ROOT) not in sys.path:
+        sys.path.insert(0, str(_E2E_ROOT))
+    import config as e2e_config
+    import run_e2e
+
+    reports_dir = tmp_path / ".reports"
+    report_path = reports_dir / "e2e-report.md"
+    monkeypatch.setattr(e2e_config, "REPORTS_DIR", reports_dir)
+    monkeypatch.setattr(e2e_config, "REPORT_PATH", report_path)
+
+    monkeypatch.setattr(run_e2e, "ensure_ports_free", lambda: None)
+    monkeypatch.setattr(run_e2e, "ensure_server_binary", lambda: tmp_path / "fake-bin")
+    monkeypatch.setattr(run_e2e, "prepare_fixture", lambda: None)
+    monkeypatch.setattr(run_e2e, "start_server", lambda _bin: SimpleNamespace())
+    monkeypatch.setattr(run_e2e, "wait_healthy", lambda _proc: None)
+    monkeypatch.setattr(run_e2e, "stop_server", lambda _proc: None)
+    monkeypatch.setattr(run_e2e, "cleanup_fixture", lambda keep=False: None)
+
+    fake_browser = SimpleNamespace(
+        new_context=lambda **_k: SimpleNamespace(new_page=lambda: None),
+        close=lambda: None,
+    )
+    fake_pw = SimpleNamespace(chromium=SimpleNamespace(launch=lambda **_k: fake_browser))
+    fake_sync_api = SimpleNamespace(sync_playwright=lambda: nullcontext(fake_pw))
+    monkeypatch.setitem(sys.modules, "playwright", SimpleNamespace(sync_api=fake_sync_api))
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", fake_sync_api)
+
+    runner_rc = run_e2e.main(["--only", "nonexistent_case_xyz"])
+    assert runner_rc == run_e2e.ENV_FAULT_EXIT
+    assert "0/0 绿" in report_path.read_text(encoding="utf-8")
+    last_run_path = reports_dir / "last-run.txt"
+    assert last_run_path.is_file()
+    assert "empty_run exit=2" in last_run_path.read_text(encoding="utf-8")
+
+    spec = importlib.util.spec_from_file_location(
+        "filer_e2e_empty_replay", _SYSTEMD_DIR / "file_failure_issue.py"
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod.REPORT_PATH = report_path
+    mod.LAST_RUN_PATH = last_run_path
+    monkeypatch.setattr(mod, "dev_server_online", lambda: True)
+    monkeypatch.setenv("EXIT_STATUS", "2")
+    filed: list[dict] = []
+    monkeypatch.setattr(
+        mod,
+        "http_json",
+        lambda m, p, b=None: (filed.append({"method": m, "path": p}) or (200, {"ok": True})),
+    )
+
+    assert mod.main_with_args([]) == 0
+    assert filed == []
+
+
+# ---------- #102 残留 2：filer 自身参数异常可观测 + systemd 漂移校验 ----------
+
+
+def test_filer_invalid_exit_code_arg_writes_marker_and_returns_exit2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """filer 收到非法参数（如旧单元漂移传入 --exit-code bad）：
+    不静默崩溃，落 filer_error 标记到 last-run.txt、stderr 输出错误并返回 exit 2。"""
+    mod = _load_filer_with_last_run(tmp_path, report_age_s=10, exit_code=2, last_run=None)
+    captured: list[str] = []
+    monkeypatch.setattr(mod.sys, "stderr", SimpleNamespace(write=captured.append))
+    filed: list[dict] = []
+    monkeypatch.setattr(
+        mod,
+        "http_json",
+        lambda m, p, b=None: (filed.append({"method": m, "path": p}) or (200, {"ok": True})),
+    )
+
+    rc = mod.main_with_args(["--exit-code", "bad"])
+
+    assert rc == mod.EXIT_FILER_ERROR == 2
+    assert filed == []
+    assert mod.LAST_RUN_PATH.is_file()
+    marker = mod.LAST_RUN_PATH.read_text(encoding="utf-8")
+    assert "filer_error exit=2" in marker
+    assert "stage=argparse" in marker
+    assert "bad" in marker
+    assert any("[e2e-filer][error]" in c and "argparse" in c for c in captured)
+
+
+def test_filer_cli_subprocess_invalid_arg_exits_2_and_writes_marker(
+    tmp_path: Path,
+) -> None:
+    """真实 CLI 子进程传入非法参数：进程以 exit 2 退出且落盘可观测标记。"""
+    last_run_path = tmp_path / ".reports" / "last-run.txt"
+    env = dict(os.environ)
+    env["E2E_LAST_RUN"] = str(last_run_path)
+    proc = subprocess.run(
+        [sys.executable, str(_SYSTEMD_DIR / "file_failure_issue.py"), "--exit-code", "bad"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=10,
+    )
+
+    assert proc.returncode == 2
+    assert "[e2e-filer][error]" in proc.stderr
+    assert last_run_path.is_file()
+    marker = last_run_path.read_text(encoding="utf-8")
+    assert "filer_error exit=2" in marker
+    assert "stage=argparse" in marker
+
+
+def test_filer_error_marker_does_not_mask_subsequent_unknown_fault(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """前次 filer 异常落下的 filer_error 标记，不得掩盖后续 runner 未知故障（C 分支兜底保持）。"""
+    mod = _load_filer_with_last_run(
+        tmp_path,
+        report_age_s=16 * 3600,
+        exit_code=1,
+        last_run="filer_error exit=2\ntime=2026-12-09 00:00:00 UTC\nstage=argparse\nargv=['--exit-code', 'bad']\n",
+    )
+    monkeypatch.setattr(mod, "dev_server_online", lambda: True)
+    monkeypatch.setattr(mod, "journal_tail", lambda *a, **k: "（journal 桩）")
+    monkeypatch.setattr(mod, "find_open_regression_issues", lambda: [])
+    created: list[dict] = []
+    monkeypatch.setattr(
+        mod,
+        "http_json",
+        lambda m, p, b=None: (
+            created.append({"method": m, "path": p, "body": b}) or (200, {"ok": True})
+        ),
+    )
+    monkeypatch.setenv("EXIT_STATUS", "1")
+
+    rc = mod.main_with_args([])
+
+    assert rc == 0
+    posts = [c for c in created if c["path"] == "/api/projects/tasks"]
+    assert posts and "未知故障" in posts[0]["body"]["title"]
+
+
+def test_install_sh_consistency_check_ok_and_drift(tmp_path: Path) -> None:
+    """install.sh 末尾一致性校验：无漂移输出 OK 返回 0；单元漂移输出告警与 diff 返回非 0。"""
+    unit_dir = tmp_path / "systemd-user"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_systemctl = fake_bin / "systemctl"
+    fake_systemctl.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    fake_systemctl.chmod(0o755)
+
+    env = dict(os.environ)
+    env["SYSTEMD_USER_DIR"] = str(unit_dir)
+    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+
+    # 1. 正常安装：安装完成后自动做一致性校验，diff 为空输出 OK。
+    install_proc = subprocess.run(
+        ["bash", str(_SYSTEMD_DIR / "install.sh")],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=10,
+    )
+    assert install_proc.returncode == 0, install_proc.stderr
+    assert "[OK] systemd 单元一致性校验通过" in install_proc.stdout
+
+    # 2. 模拟单元漂移（残留旧版 --exit-code 3）：--check 检出漂移并告警返回非 0。
+    file_unit = unit_dir / "astmora-e2e-file.service"
+    original = file_unit.read_text(encoding="utf-8")
+    file_unit.write_text(original.replace("file_failure_issue.py", "file_failure_issue.py --exit-code 3"), encoding="utf-8")
+
+    drift_proc = subprocess.run(
+        ["bash", str(_SYSTEMD_DIR / "install.sh"), "--check"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=10,
+    )
+    assert drift_proc.returncode != 0
+    assert "[WARN] 单元漂移" in drift_proc.stderr
+    assert "--exit-code 3" in drift_proc.stderr

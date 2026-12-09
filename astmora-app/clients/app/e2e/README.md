@@ -67,6 +67,11 @@ systemctl --user start astmora-e2e.service   # 手动模拟夜间触发
   「[e2e 回归] 未知故障（exit=<码>，报告不可用）」且绝不引用历史报告内容；
   runner 侧 write_report 已包 try/except，失败落 `report_fault` 标记后
   exit 2，源头消灭「无单/无报告/无标记」三无状态；
+- #102 低风险残留收口：`--only` 过滤为空（0/0）时 runner 同样补落
+  `empty_run` 标记到 `last-run.txt` 后 exit 2，避免 filer 误走 C 分支提噪音单；
+  filer 入口捕获参数/启动异常，落 `filer_error` 标记并明确 exit 2（且不掩盖
+  后续未知故障）；`install.sh` 末尾（及 `--check` 只读模式）校验已安装 systemd
+  单元与生成版一致性，有漂移即告警；
 - 成功零副作用（已实测：成功运行 file 单元零触发，失败运行自动提单 + 同日
   去重追加评论，环境故障不提单只留 journal 痕迹）。
 - 提单复用既有安全派发（服务端终态守卫 + 样本识别，#69 防线），只对
