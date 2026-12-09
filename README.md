@@ -1,10 +1,3 @@
----
-title: README
-collection: "project:astmora"
-authority: imported
-updated_at: 2026-12-07T22:29:46.722406531+00:00
----
-
 # Astmora
 
 Astmora is a self-hosted, multi-platform AI agent workbench built on a pure Rust runtime kernel. It combines single-brain multi-window execution, local-first Markdown + SQLite memory, zero-trust capability plugins, an asynchronous triad self-optimization loop, and TUN-less P2P mesh networking across Web, Desktop (Tauri), Android, and CLI/TUI.
