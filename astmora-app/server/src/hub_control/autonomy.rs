@@ -122,6 +122,69 @@ impl HubAutonomyMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct AutonomyCycleBudget {
+    pub hard_timeout_secs: u64,
+    pub soft_wrap_up_secs: u64,
+    pub target_max_tool_calls: usize,
+    pub max_focus_items: usize,
+}
+
+/// Computes mode-aware wall-clock and step budgets for autonomous brain cycles.
+///
+/// `self_heal` runs on `mind-ops` (`SessionKind::Background`), whose runtime tool-round
+/// ceiling (`FORK_MAX_TOOL_ROUNDS = 128`) is far larger than what fits inside a 300s
+/// wall-clock window. Giving `self_heal` a tighter hard cap (<= 240s), an explicit ~60%
+/// soft wrap-up deadline, and a compact tool/focus budget prevents runaway probes from
+/// hitting a hard timeout and evaporating unsaved findings.
+pub fn compute_autonomy_cycle_budget(
+    mode: HubAutonomyMode,
+    policy_cycle_timeout_secs: u64,
+) -> AutonomyCycleBudget {
+    match mode {
+        HubAutonomyMode::SelfHeal => {
+            let hard_timeout_secs = policy_cycle_timeout_secs.clamp(30, 240);
+            let soft_wrap_up_secs = (hard_timeout_secs * 60 / 100).max(20).min(hard_timeout_secs);
+            AutonomyCycleBudget {
+                hard_timeout_secs,
+                soft_wrap_up_secs,
+                target_max_tool_calls: 8,
+                max_focus_items: 2,
+            }
+        }
+        HubAutonomyMode::TacticalPlan => {
+            let hard_timeout_secs = policy_cycle_timeout_secs.clamp(30, 300);
+            let soft_wrap_up_secs = (hard_timeout_secs * 70 / 100).max(20).min(hard_timeout_secs);
+            AutonomyCycleBudget {
+                hard_timeout_secs,
+                soft_wrap_up_secs,
+                target_max_tool_calls: 12,
+                max_focus_items: 3,
+            }
+        }
+        HubAutonomyMode::SelfReflect => {
+            let hard_timeout_secs = policy_cycle_timeout_secs.clamp(30, 300);
+            let soft_wrap_up_secs = (hard_timeout_secs * 70 / 100).max(20).min(hard_timeout_secs);
+            AutonomyCycleBudget {
+                hard_timeout_secs,
+                soft_wrap_up_secs,
+                target_max_tool_calls: 10,
+                max_focus_items: 3,
+            }
+        }
+        HubAutonomyMode::StrategicExplore => {
+            let hard_timeout_secs = policy_cycle_timeout_secs.clamp(30, 300);
+            let soft_wrap_up_secs = (hard_timeout_secs * 70 / 100).max(20).min(hard_timeout_secs);
+            AutonomyCycleBudget {
+                hard_timeout_secs,
+                soft_wrap_up_secs,
+                target_max_tool_calls: 12,
+                max_focus_items: 2,
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ActiveAutonomyRun {
     pub mode: String,
@@ -977,29 +1040,14 @@ impl HubControlService {
             })
     }
 
-    pub fn autonomy_status_snapshot(&self) -> Value {
-        let policy = self.autonomy_policy();
-        let state = self
-            .0
-            .autonomy_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let active_run = self
-            .0
-            .active_autonomy_run
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let sensor = self.sense_system();
-        let mind_files = mind::list_mind_files(self.workspace_root()).unwrap_or_default();
+    fn build_brain_status_views(&self, policy: &HubAutonomyPolicy) -> Vec<Value> {
         let hub_sessions = self
             .0
             .runtime
             .sessions()
             .list(HUB_AGENT_ID)
             .unwrap_or_default();
-        let brains: Vec<Value> = HUB_MIND_SESSION_IDS
+        HUB_MIND_SESSION_IDS
             .iter()
             .map(|sid| {
                 let summary = hub_sessions.iter().find(|s| s.id == *sid);
@@ -1018,7 +1066,26 @@ impl HubControlService {
                     "entry_count": summary.map(|s| s.entry_count).unwrap_or(0),
                 })
             })
-            .collect();
+            .collect()
+    }
+
+    pub fn autonomy_status_snapshot(&self) -> Value {
+        let policy = self.autonomy_policy();
+        let state = self
+            .0
+            .autonomy_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let active_run = self
+            .0
+            .active_autonomy_run
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let sensor = self.sense_system();
+        let mind_files = mind::list_mind_files(self.workspace_root()).unwrap_or_default();
+        let brains = self.build_brain_status_views(&policy);
         json!({
             "policy": policy,
             "state": state,
@@ -1026,6 +1093,39 @@ impl HubControlService {
             "brains": brains,
             "sensor": sensor,
             "mind_files": mind_files,
+        })
+    }
+
+    /// Compact autonomy status snapshot for `hub_overview`: reuses the already-computed
+    /// `sensor` (avoiding a duplicate `sense_system()` / TCP probe pass) and omits
+    /// `mind_files`, `sensor.llm_health`, and `sensor.open_triad_circuits` that are
+    /// already returned as top-level fields in `hub_overview`.
+    pub(super) fn compact_autonomy_status_snapshot(&self, sensor: &HubSensorReport) -> Value {
+        let policy = self.autonomy_policy();
+        let state = self
+            .0
+            .autonomy_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let active_run = self
+            .0
+            .active_autonomy_run
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let brains = self.build_brain_status_views(&policy);
+        let mut sensor_val = serde_json::to_value(sensor).unwrap_or(Value::Null);
+        if let Some(obj) = sensor_val.as_object_mut() {
+            obj.remove("llm_health");
+            obj.remove("open_triad_circuits");
+        }
+        json!({
+            "policy": policy,
+            "state": state,
+            "active_run": active_run,
+            "brains": brains,
+            "sensor": sensor_val,
         })
     }
 
@@ -1056,6 +1156,27 @@ impl HubControlService {
         };
 
         let _ = mind::ensure_mind_bootstrapped(self.workspace_root());
+        let reflection_path =
+            mind::mind_dir(self.workspace_root()).join(super::tools::REFLECTION_LOG_FILE);
+        match super::tools::rotate_reflection_log_if_needed(
+            &reflection_path,
+            super::tools::REFLECTION_LOG_MAX_BYTES,
+            super::tools::REFLECTION_LOG_KEEP_TAIL_BYTES,
+        ) {
+            Ok(Some(report)) => {
+                tracing::info!(
+                    before_bytes = report.before_bytes,
+                    after_bytes = report.after_bytes,
+                    archived_bytes = report.archived_bytes,
+                    archive = %report.archive_rel,
+                    "pre-cycle rotated oversized REFLECTION_LOG.md"
+                );
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(%err, "pre-cycle REFLECTION_LOG.md rotation failed");
+            }
+        }
         self.refresh_router_quota_async_if_stale().await;
         let sensor = self.sense_system();
         if !force && sensor.llm_all_degraded {
@@ -1214,6 +1335,7 @@ impl HubControlService {
         let _active_guard = ActiveRunDropGuard { svc: self.clone() };
         self.0.bus.emit_gatekeeper_updated();
 
+        let budget = compute_autonomy_cycle_budget(mode, policy.cycle_timeout_secs);
         let prompt = build_autonomy_cycle_prompt(
             self.workspace_root(),
             mode,
@@ -1223,7 +1345,7 @@ impl HubControlService {
             &sensor,
         );
         let goal = format!("智能中枢自主运行：{}", mode.label());
-        let timeout = Duration::from_secs(policy.cycle_timeout_secs);
+        let timeout = Duration::from_secs(budget.hard_timeout_secs);
         let outcome = if policy.fixed_brain_windows {
             self.run_fixed_brain_turn(
                 &sid,
@@ -1263,7 +1385,7 @@ impl HubControlService {
                 "timed_out",
                 format!(
                     "自主循环超时（{}s）：{}",
-                    policy.cycle_timeout_secs,
+                    budget.hard_timeout_secs,
                     mode.label()
                 ),
             ),
@@ -1309,6 +1431,7 @@ impl HubControlService {
                 "mode": mode.as_str(),
                 "trigger_reason": trigger_reason,
                 "force": force,
+                "cycle_budget": budget,
                 "health_alerts": sensor.health_alerts,
                 "transient_upstream_error": transient_upstream_error,
                 "router_quota_severity": sensor.router_quota_throttling.severity,
@@ -1394,6 +1517,7 @@ fn build_autonomy_cycle_prompt(
     policy: &HubAutonomyPolicy,
     sensor: &HubSensorReport,
 ) -> String {
+    let budget = compute_autonomy_cycle_budget(mode, policy.cycle_timeout_secs);
     let sensor_json = serde_json::to_string_pretty(sensor).unwrap_or_else(|_| "{}".to_owned());
     let mind_files = mind::list_mind_files(workspace_root)
         .map(|items| {
@@ -1412,10 +1536,11 @@ fn build_autonomy_cycle_prompt(
     let mode_instructions = match mode {
         HubAutonomyMode::SelfHeal => format!(
             "### 本轮模式：系统自愈与故障清零（`self_heal`）\n\
-             1. 检查上方传感器快照中的 `open_triad_circuits`、`stalled_tasks`、`recent_incident_timeouts` 与 `recent_friction_count`。\n\
-             2. 若存在 Triad 熔断且 LLM 已恢复（`llm_all_degraded == false`），核查近期失败原因（如瞬时网络/240s 超时）；当策略允许 `allow_auto_circuit_reset={}` 且确认为可恢复原因时，调用 `hub_trigger_evolution(action=\"reset_circuit\", target_agent_id=...)` 复位熔断。\n\
-             3. 排查卡住的任务与高频摩擦事件，使用 `hub_overview` / `hub_manage_experts` / `hub_manage_tasks` 修复配置或创建具体 `kind=\"bug\"` 修复任务，并调用 `hub_manage_tasks(action=\"reconcile\")` 唤醒空闲泳道。\n\
-             4. 将故障根因、已执行自愈动作与防复发措施追加记录到 `hub_strategic_mind(action=\"append\", file=\"REFLECTION_LOG.md\", ...)`，必要时更新 `EXECUTION_PLAN.md`。",
+             1. **单轮只聚焦最紧迫的 1~{} 个核心告警**（按优先级：`open_triad_circuits` → `stalled_tasks` → `unattended_reviewing_tasks` → 新增 `recent_incident_timeouts` / `recent_friction_count`），其余低优观察项留待下轮，不展开全盘深挖。\n\
+             2. **复用已注入传感器快照，减少探针**：若确需补充全局上下文，最多调用 1 次默认紧凑版 `hub_overview`（不要开 `verbose_triad=true` 或 `verbose_friction=true`）；禁止反复执行同类 sqlite/git/bash 探针或长耗时脚本。\n\
+             3. **快速分步处置**：若存在 Triad 熔断且 LLM 已恢复（`llm_all_degraded == false`），当 `allow_auto_circuit_reset={}` 且确认为可恢复原因时调用 `hub_trigger_evolution(action=\"reset_circuit\", target_agent_id=...)`；对卡住任务或待复测断链，通过 `hub_manage_experts` / `hub_manage_tasks` 修正或建 `kind=\"bug\"` 单，并最多调用 1 次 `hub_manage_tasks(action=\"reconcile\")`。\n\
+             4. **先落盘、早收口**：拿到核心判据与处置结果后，立即将精简结论（≤15 行）追加到 `hub_strategic_mind(action=\"append\", file=\"REFLECTION_LOG.md\", ...)`（必要时顺手更新 `EXECUTION_PLAN.md`），随后直接输出最终总结结束本轮。",
+            budget.max_focus_items,
             policy.allow_auto_circuit_reset
         ),
         HubAutonomyMode::TacticalPlan => {
@@ -1480,6 +1605,20 @@ fn build_autonomy_cycle_prompt(
         String::new()
     };
 
+    let budget_guard_note = format!(
+        "\n\n### 预算上限与早收敛纪律（防超时）\n\
+         - 本轮硬超时：`{}s`；软收口线：`{}s`；建议工具调用上限：`≤ {}` 次；单轮聚焦上限：`≤ {}` 个核心事项。\n\
+         - **先落盘再深挖**：关键判据到手后优先写入 `REFLECTION_LOG.md` / `memory_write`，避免拖到硬超时导致结论蒸发。\n\
+         - **接近预算立即收口**：一旦耗时接近 `{}s` 或工具调用接近 `{}` 次，立刻停止新增只读探针，直接总结已完成动作与遗留项结束本轮。\n\
+         - **禁止长耗时重活**：严禁在自主循环中直接执行全仓编译/回归测试（如 `cargo build` / `cargo test` / `pnpm build` / e2e）或反复探针轮询；需要研发修复或重验证时，通过 `hub_manage_tasks` 创建/委派工单。",
+        budget.hard_timeout_secs,
+        budget.soft_wrap_up_secs,
+        budget.target_max_tool_calls,
+        budget.max_focus_items,
+        budget.soft_wrap_up_secs,
+        budget.target_max_tool_calls,
+    );
+
     format!(
         "[智能中枢自主大脑 · {}]\n\
          - 模式：`{}`\n\
@@ -1489,7 +1628,7 @@ fn build_autonomy_cycle_prompt(
          {mind_files}\n\n\
          ### 当前 0-Token 实时传感器快照\n\
          ```json\n{sensor_json}\n```\n\n\
-         {mode_instructions}{central_note}{freeze_note}{quota_throttle_note}\n\n\
+         {mode_instructions}{budget_guard_note}{central_note}{freeze_note}{quota_throttle_note}\n\n\
          ### 铁律与安全红线\n\
          - 绝不执行 `git push`、绝不直接修改 Prod（`promote-prod` 需人类拍板）、绝不越过安全审批红线；\n\
          - 不直接替项目研发专家长期写业务代码，重工程交付一律经 `hub_manage_tasks` 或 `hub_orchestrate` 委派；\n\
@@ -1504,9 +1643,9 @@ fn build_autonomy_cycle_prompt(
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_autonomy_cycle_outcome, compute_error_backoff_secs,
-        is_transient_upstream_cycle_error, probe_git_dirty_repos, select_due_mode,
-        HubAutonomyMode, HubSensorReport,
+        apply_autonomy_cycle_outcome, build_autonomy_cycle_prompt, compute_autonomy_cycle_budget,
+        compute_error_backoff_secs, is_transient_upstream_cycle_error, probe_git_dirty_repos,
+        select_due_mode, HubAutonomyMode, HubSensorReport,
     };
     use crate::hub_control::store::{HubAutonomyPersistedState, HubAutonomyPolicy};
     use chrono::{DateTime, Duration, Utc};
@@ -1852,5 +1991,60 @@ mod tests {
         );
         assert_eq!(state.cycles_today, 1);
         assert_eq!(state.error_cycles_today, 0);
+    }
+
+    #[test]
+    fn self_heal_cycle_budget_and_prompt_enforce_tight_convergence_guardrails() {
+        let self_heal_budget = compute_autonomy_cycle_budget(HubAutonomyMode::SelfHeal, 300);
+        assert_eq!(self_heal_budget.hard_timeout_secs, 240);
+        assert_eq!(self_heal_budget.soft_wrap_up_secs, 144);
+        assert!(self_heal_budget.soft_wrap_up_secs < self_heal_budget.hard_timeout_secs);
+        assert_eq!(self_heal_budget.target_max_tool_calls, 8);
+        assert_eq!(self_heal_budget.max_focus_items, 2);
+
+        // Respects smaller explicit policy timeouts without inflating them
+        let tight_budget = compute_autonomy_cycle_budget(HubAutonomyMode::SelfHeal, 120);
+        assert_eq!(tight_budget.hard_timeout_secs, 120);
+        assert_eq!(tight_budget.soft_wrap_up_secs, 72);
+
+        // Regular autonomy modes keep 300s cap with explicit 70% soft convergence line
+        let tactical_budget = compute_autonomy_cycle_budget(HubAutonomyMode::TacticalPlan, 300);
+        assert_eq!(tactical_budget.hard_timeout_secs, 300);
+        assert_eq!(tactical_budget.soft_wrap_up_secs, 210);
+        assert!(tactical_budget.target_max_tool_calls > self_heal_budget.target_max_tool_calls);
+
+        let dir = tempdir().unwrap();
+        let policy = HubAutonomyPolicy::autonomous_default();
+        let sensor = HubSensorReport::default();
+        let now = Utc::now();
+
+        let heal_prompt = build_autonomy_cycle_prompt(
+            dir.path(),
+            HubAutonomyMode::SelfHeal,
+            "sensor_loop",
+            now,
+            &policy,
+            &sensor,
+        );
+        assert!(heal_prompt.contains("预算上限与早收敛纪律"));
+        assert!(heal_prompt.contains("240s"));
+        assert!(heal_prompt.contains("144s"));
+        assert!(heal_prompt.contains("≤ 8"));
+        assert!(heal_prompt.contains("1~2 个核心告警"));
+        assert!(heal_prompt.contains("先落盘再深挖"));
+        assert!(heal_prompt.contains("cargo build"));
+        assert!(heal_prompt.contains("verbose_triad=true"));
+
+        let tactical_prompt = build_autonomy_cycle_prompt(
+            dir.path(),
+            HubAutonomyMode::TacticalPlan,
+            "sensor_loop",
+            now,
+            &policy,
+            &sensor,
+        );
+        assert!(tactical_prompt.contains("预算上限与早收敛纪律"));
+        assert!(tactical_prompt.contains("300s"));
+        assert!(tactical_prompt.contains("210s"));
     }
 }

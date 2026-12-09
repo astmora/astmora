@@ -1,13 +1,16 @@
 use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
 use astmora_core::{
     domain::{
         is_protected_system_agent_id, parse_run_at, AgentConfig, CreateScheduleRequest, DelayUnit,
-        HotSession, ScheduleDelay, ScheduleTarget, SessionKind, TriggerMode, HUB_AGENT_ID,
-        MAIN_SESSION_ID,
+        FrictionEventRow, HotSession, ScheduleDelay, ScheduleTarget, SessionKind, TriggerMode,
+        HUB_AGENT_ID, MAIN_SESSION_ID,
     },
     llm::ToolDefinition,
     runtime::{
@@ -185,25 +188,26 @@ impl HubControlToolProvider {
         let devices = inner.devices.list().unwrap_or_default();
         let include_offline = req_bool(args, "include_offline").unwrap_or(false);
         let verbose_triad = req_bool(args, "verbose_triad").unwrap_or(false);
+        let friction_limit = parse_friction_limit(args);
+        let verbose_friction = req_bool(args, "verbose_friction").unwrap_or(false);
         let (devices_json, devices_offline_count) =
             device_overview_slice(&devices, include_offline);
         let triad_overview_raw = inner.triad.global_overview(None).await.ok();
-        let triad_overview: Option<Value> = match triad_overview_raw {
-            Some(overview) if !verbose_triad => Some(compact_triad_overview(overview)),
-            other => other.map(|o| serde_json::to_value(o).unwrap_or(Value::Null)),
-        };
+        let triad_overview = triad_overview_payload(triad_overview_raw, verbose_triad);
         let sensor = self.service.sense_system();
         let active_schedules = inner
             .runtime
             .schedules()
             .list(None, false, 50)
             .unwrap_or_default();
-        let recent_friction = inner
+        let recent_friction_raw = inner
             .runtime
             .archive()
-            .list_friction_events(None, None, 20)
+            .list_friction_events(None, None, MAX_FRICTION_LIMIT)
             .unwrap_or_default();
-        let hub_autonomy = self.service.autonomy_status_snapshot();
+        let (recent_friction, recent_friction_total) =
+            compact_recent_friction(&recent_friction_raw, friction_limit, verbose_friction);
+        let hub_autonomy = self.service.compact_autonomy_status_snapshot(&sensor);
         let strategic_mind_files =
             mind::list_mind_files(self.service.workspace_root()).unwrap_or_default();
         let project_autonomy = inner
@@ -235,6 +239,7 @@ impl HubControlToolProvider {
             "triad_circuits_open": sensor.open_triad_circuits,
             "active_schedules": active_schedules,
             "recent_friction": recent_friction,
+            "recent_friction_total": recent_friction_total,
             "hub_autonomy": hub_autonomy,
             "strategic_mind_files": strategic_mind_files,
             "project_autonomy": project_autonomy,
@@ -995,7 +1000,10 @@ impl HubControlToolProvider {
                     return ToolExecutionOutput::err("missing content");
                 };
                 match mind::write_mind_file(ws, file, content) {
-                    Ok(doc) => json_out(json!({ "ok": true, "doc": doc })),
+                    Ok(mut doc) => {
+                        maybe_rotate_reflection_log_after_mutation(ws, file, &mut doc);
+                        json_out(json!({ "ok": true, "doc": doc }))
+                    }
                     Err(err) => ToolExecutionOutput::err(err),
                 }
             }
@@ -1011,7 +1019,10 @@ impl HubControlToolProvider {
                     return ToolExecutionOutput::err("missing section");
                 };
                 match mind::append_mind_file(ws, file, section) {
-                    Ok(doc) => json_out(json!({ "ok": true, "doc": doc })),
+                    Ok(mut doc) => {
+                        maybe_rotate_reflection_log_after_mutation(ws, file, &mut doc);
+                        json_out(json!({ "ok": true, "doc": doc }))
+                    }
                     Err(err) => ToolExecutionOutput::err(err),
                 }
             }
@@ -1612,6 +1623,27 @@ impl HubControlToolProvider {
     }
 }
 
+pub const REFLECTION_LOG_FILE: &str = "REFLECTION_LOG.md";
+pub const REFLECTION_LOG_MAX_BYTES: usize = 32 * 1024;
+pub const REFLECTION_LOG_KEEP_TAIL_BYTES: usize = 12 * 1024;
+const ARCHIVE_POINTER_PREFIX: &str = "> 归档索引：";
+
+const COMPACT_TRIAD_RUNS_LIMIT: usize = 6;
+const COMPACT_TRIAD_TEXT_MAX_CHARS: usize = 180;
+const DEFAULT_FRICTION_LIMIT: usize = 8;
+const MAX_FRICTION_LIMIT: usize = 50;
+const COMPACT_FRICTION_SAMPLES_LIMIT: usize = 2;
+const COMPACT_FRICTION_SAMPLE_MAX_CHARS: usize = 120;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReflectionLogRotationReport {
+    pub before_bytes: usize,
+    pub after_bytes: usize,
+    pub archived_bytes: usize,
+    pub archive_path: PathBuf,
+    pub archive_rel: String,
+}
+
 fn req_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key)
         .and_then(Value::as_str)
@@ -1621,6 +1653,28 @@ fn req_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
 
 fn req_bool(args: &Value, key: &str) -> Option<bool> {
     args.get(key).and_then(Value::as_bool)
+}
+
+fn parse_friction_limit(args: &Value) -> usize {
+    args.get("friction_limit")
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).min(MAX_FRICTION_LIMIT))
+        .unwrap_or(DEFAULT_FRICTION_LIMIT)
+}
+
+/// UTF-8 character-safe truncation: returns the string unchanged when it has at most
+/// `max_chars` Unicode scalar values; otherwise keeps the leading `max_chars - 1`
+/// characters plus `"…"` so the result is guaranteed `<= max_chars` chars.
+fn truncate_utf8_chars(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if s.char_indices().nth(max_chars).is_none() {
+        return s.to_owned();
+    }
+    let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
 }
 
 /// Slice the `devices` array for `hub_overview`: online devices only by default
@@ -1648,22 +1702,26 @@ fn device_overview_slice(
 }
 
 /// Compact the `triad_overview` payload for `hub_overview`: keep the status summary and a
-/// short list of recent runs (`id / agent_id / status / proposal_title / updated_at /
-/// step_count`), stripping every agent's `role_lessons` details and each run's long
-/// `steps[].summary` bodies. The full view stays available through
+/// short list of recent runs (default 6 runs with `id / agent_id / status / proposal_title /
+/// outcome_reason / updated_at / step_count`), UTF-8 safe truncating long text fields to at
+/// most 180 chars, stripping every agent's `role_lessons` details and each run's long
+/// `steps[].summary` bodies. The full view stays available via `verbose_triad=true` or
 /// `hub_trigger_evolution(action="overview")`.
 fn compact_triad_overview(overview: crate::triad::TriadGlobalOverview) -> Value {
     let agents: Vec<Value> = overview
         .agents
         .iter()
         .map(|a| {
+            let mut guard_status = a.guard_status.clone();
+            guard_status.circuit_reason =
+                truncate_utf8_chars(&guard_status.circuit_reason, COMPACT_TRIAD_TEXT_MAX_CHARS);
             json!({
                 "agent_id": a.agent_id,
                 "agent_name": a.agent_name,
                 "is_hub": a.is_hub,
                 "enabled": a.enabled,
                 "baton": a.baton,
-                "guard_status": a.guard_status,
+                "guard_status": guard_status,
                 "role_lesson_counts": a
                     .role_lessons
                     .iter()
@@ -1675,7 +1733,7 @@ fn compact_triad_overview(overview: crate::triad::TriadGlobalOverview) -> Value 
     let runs: Vec<Value> = overview
         .runs
         .iter()
-        .take(10)
+        .take(COMPACT_TRIAD_RUNS_LIMIT)
         .map(|r| {
             json!({
                 "id": r.id,
@@ -1683,8 +1741,8 @@ fn compact_triad_overview(overview: crate::triad::TriadGlobalOverview) -> Value 
                 "status": r.status,
                 "phase": r.phase,
                 "proposal_kind": r.proposal_kind,
-                "proposal_title": r.proposal_title,
-                "outcome_reason": r.outcome_reason,
+                "proposal_title": truncate_utf8_chars(&r.proposal_title, COMPACT_TRIAD_TEXT_MAX_CHARS),
+                "outcome_reason": truncate_utf8_chars(&r.outcome_reason, COMPACT_TRIAD_TEXT_MAX_CHARS),
                 "updated_at": r.updated_at,
                 "step_count": r.steps.len(),
             })
@@ -1701,6 +1759,356 @@ fn compact_triad_overview(overview: crate::triad::TriadGlobalOverview) -> Value 
     })
 }
 
+fn triad_overview_payload(
+    overview: Option<crate::triad::TriadGlobalOverview>,
+    verbose_triad: bool,
+) -> Option<Value> {
+    match overview {
+        Some(ov) if !verbose_triad => Some(compact_triad_overview(ov)),
+        other => other.map(|o| serde_json::to_value(o).unwrap_or(Value::Null)),
+    }
+}
+
+/// Compact `recent_friction` rows for `hub_overview`: returns `(items, total_count)`.
+/// When `verbose_friction` is false, caps `detail.samples` arrays to at most 2 entries
+/// and truncates each sample safely by UTF-8 characters to at most 120 chars.
+fn compact_recent_friction(
+    rows: &[FrictionEventRow],
+    limit: usize,
+    verbose_friction: bool,
+) -> (Vec<Value>, usize) {
+    let total = rows.len();
+    let capped_limit = limit.min(MAX_FRICTION_LIMIT);
+    let items = rows
+        .iter()
+        .take(capped_limit)
+        .map(|row| {
+            let mut val = serde_json::to_value(row).unwrap_or(Value::Null);
+            if !verbose_friction {
+                if let Some(samples) = val
+                    .get_mut("detail")
+                    .and_then(Value::as_object_mut)
+                    .and_then(|d| d.get_mut("samples"))
+                    .and_then(Value::as_array_mut)
+                {
+                    samples.truncate(COMPACT_FRICTION_SAMPLES_LIMIT);
+                    for sample in samples.iter_mut() {
+                        match sample {
+                            Value::String(s) => {
+                                *s = truncate_utf8_chars(s, COMPACT_FRICTION_SAMPLE_MAX_CHARS);
+                            }
+                            other => {
+                                let serialized = other.to_string();
+                                if serialized.char_indices().nth(COMPACT_FRICTION_SAMPLE_MAX_CHARS).is_some() {
+                                    *other = Value::String(truncate_utf8_chars(
+                                        &serialized,
+                                        COMPACT_FRICTION_SAMPLE_MAX_CHARS,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            val
+        })
+        .collect();
+    (items, total)
+}
+
+fn strip_archive_pointer_lines(raw: &str) -> String {
+    let mut kept_lines: Vec<&str> = Vec::new();
+    for line in raw.lines() {
+        if line.trim_start().starts_with(ARCHIVE_POINTER_PREFIX) {
+            continue;
+        }
+        kept_lines.push(line);
+    }
+    while kept_lines.last().is_some_and(|l| l.trim().is_empty()) {
+        kept_lines.pop();
+    }
+    kept_lines.join("\n")
+}
+
+fn split_reflection_header_and_body(raw: &str) -> (String, &str) {
+    for (pos, _) in raw.match_indices("\n## ") {
+        let heading_start = pos + 1;
+        let line_end = raw[heading_start..]
+            .find('\n')
+            .map(|off| heading_start + off)
+            .unwrap_or(raw.len());
+        let heading_line = raw[heading_start..line_end].trim();
+        if heading_line.starts_with("## 复盘准则") {
+            continue;
+        }
+        let header = strip_archive_pointer_lines(&raw[..heading_start]);
+        return (header, &raw[heading_start..]);
+    }
+    if raw.starts_with("# ") {
+        if let Some(pos) = raw.find("\n### ") {
+            let start = pos + 1;
+            let header = strip_archive_pointer_lines(&raw[..start]);
+            return (header, &raw[start..]);
+        }
+        if let Some(pos) = raw.find("\n\n") {
+            let start = pos + 2;
+            let header = strip_archive_pointer_lines(&raw[..start]);
+            return (header, &raw[start..]);
+        }
+        if let Some(pos) = raw.find('\n') {
+            let start = pos + 1;
+            let header = strip_archive_pointer_lines(&raw[..start]);
+            return (header, &raw[start..]);
+        }
+    }
+    (String::new(), raw)
+}
+
+fn pick_best_boundary(
+    candidates: &[usize],
+    body_len: usize,
+    target: usize,
+    max_tail_bytes: usize,
+) -> Option<usize> {
+    candidates
+        .iter()
+        .copied()
+        .filter(|&idx| idx > 0 && idx < body_len && body_len - idx <= max_tail_bytes)
+        .min_by_key(|&idx| (idx.abs_diff(target), std::cmp::Reverse(idx)))
+}
+
+fn find_reflection_split_index(
+    body: &str,
+    keep_tail_bytes: usize,
+    max_tail_bytes: usize,
+) -> Option<usize> {
+    let body_len = body.len();
+    if body_len <= 1 {
+        return None;
+    }
+    let target = body_len.saturating_sub(keep_tail_bytes);
+    let safe_max_tail = max_tail_bytes.max(1);
+
+    let h2_bounds: Vec<usize> = body.match_indices("\n## ").map(|(pos, _)| pos + 1).collect();
+    if let Some(idx) = pick_best_boundary(&h2_bounds, body_len, target, safe_max_tail) {
+        return Some(idx);
+    }
+
+    let h3_bounds: Vec<usize> = body
+        .match_indices("\n### ")
+        .map(|(pos, _)| pos + 1)
+        .collect();
+    if let Some(idx) = pick_best_boundary(&h3_bounds, body_len, target, safe_max_tail) {
+        return Some(idx);
+    }
+
+    let line_bounds: Vec<usize> = body.match_indices('\n').map(|(pos, _)| pos + 1).collect();
+    if let Some(idx) = pick_best_boundary(&line_bounds, body_len, target, safe_max_tail) {
+        return Some(idx);
+    }
+
+    // Fallback for a single unbroken line: split cleanly on a valid UTF-8 char boundary.
+    let min_idx = body_len.saturating_sub(safe_max_tail).max(1);
+    let mut idx = target.max(min_idx).min(body_len.saturating_sub(1));
+    while idx < body_len && !body.is_char_boundary(idx) {
+        idx += 1;
+    }
+    if idx == 0 || idx >= body_len {
+        idx = target.max(1).min(body_len.saturating_sub(1));
+        while idx > 0 && !body.is_char_boundary(idx) {
+            idx -= 1;
+        }
+    }
+    (idx > 0 && idx < body_len && body.is_char_boundary(idx)).then_some(idx)
+}
+
+/// Losslessly rotates `REFLECTION_LOG.md` when its size exceeds `max_bytes`:
+/// appends older Markdown sections to sibling `archive/REFLECTION_LOG-YYYY-MM.md` first,
+/// then atomically rewrites the hot file with the preserved header, an archive pointer,
+/// and approximately the latest `keep_tail_bytes` of content.
+pub fn rotate_reflection_log_if_needed(
+    path: &Path,
+    max_bytes: usize,
+    keep_tail_bytes: usize,
+) -> Result<Option<ReflectionLogRotationReport>, String> {
+    rotate_reflection_log_if_needed_at(path, max_bytes, keep_tail_bytes, Utc::now())
+}
+
+pub(super) fn rotate_reflection_log_if_needed_at(
+    path: &Path,
+    max_bytes: usize,
+    keep_tail_bytes: usize,
+    now: DateTime<Utc>,
+) -> Result<Option<ReflectionLogRotationReport>, String> {
+    if max_bytes == 0 || !path.is_file() {
+        return Ok(None);
+    }
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("read reflection log '{}': {e}", path.display()))?;
+    let before_bytes = raw.len();
+    if before_bytes <= max_bytes {
+        return Ok(None);
+    }
+
+    let (clean_header, raw_body) = split_reflection_header_and_body(&raw);
+    let body = if clean_header.is_empty() {
+        raw_body
+            .strip_prefix(ARCHIVE_POINTER_PREFIX)
+            .and_then(|rest| rest.find('\n').map(|pos| &rest[pos + 1..]))
+            .unwrap_or(raw_body)
+            .trim_start_matches('\n')
+    } else {
+        raw_body.trim_start_matches('\n')
+    };
+
+    let archive_name = format!("REFLECTION_LOG-{}.md", now.format("%Y-%m"));
+    let archive_rel = format!("archive/{archive_name}");
+    let pointer_sample = format!(
+        "{ARCHIVE_POINTER_PREFIX}较早复盘记录已无损归档至 `{archive_rel}`（最近轮转：{}；本次归档 {} bytes）。",
+        now.to_rfc3339(),
+        body.len(),
+    );
+    let prefix_overhead = if clean_header.is_empty() {
+        pointer_sample.len() + 4
+    } else {
+        clean_header.len() + pointer_sample.len() + 6
+    };
+    let effective_keep = keep_tail_bytes.min(max_bytes);
+    let max_tail_bytes = if max_bytes > prefix_overhead {
+        max_bytes - prefix_overhead
+    } else {
+        effective_keep.max(1)
+    };
+
+    let Some(split_idx) = find_reflection_split_index(body, effective_keep, max_tail_bytes) else {
+        return Ok(None);
+    };
+    let archived_part = &body[..split_idx];
+    let kept_tail = &body[split_idx..];
+    let archived_trimmed = archived_part.trim_end_matches('\n');
+    if archived_trimmed.is_empty() {
+        return Ok(None);
+    }
+    let archived_bytes = archived_part.len();
+
+    let archive_dir = path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("archive");
+    std::fs::create_dir_all(&archive_dir)
+        .map_err(|e| format!("create reflection archive dir '{}': {e}", archive_dir.display()))?;
+    let archive_path = archive_dir.join(&archive_name);
+
+    let archive_exists_nonempty = archive_path
+        .metadata()
+        .map(|m| m.len() > 0)
+        .unwrap_or(false);
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&archive_path)
+            .map_err(|e| format!("open reflection archive '{}': {e}", archive_path.display()))?;
+        if !archive_exists_nonempty {
+            writeln!(
+                f,
+                "# 智能中枢 · 反思自省归档（REFLECTION_LOG-{}）\n",
+                now.format("%Y-%m")
+            )
+            .map_err(|e| {
+                format!(
+                    "write reflection archive header '{}': {e}",
+                    archive_path.display()
+                )
+            })?;
+        } else {
+            writeln!(f).map_err(|e| {
+                format!(
+                    "write reflection archive separator '{}': {e}",
+                    archive_path.display()
+                )
+            })?;
+        }
+        writeln!(f, "{archived_trimmed}").map_err(|e| {
+            format!(
+                "append reflection archive '{}': {e}",
+                archive_path.display()
+            )
+        })?;
+        f.sync_all()
+            .map_err(|e| format!("sync reflection archive '{}': {e}", archive_path.display()))?;
+    }
+
+    let pointer_line = format!(
+        "{ARCHIVE_POINTER_PREFIX}较早复盘记录已无损归档至 `{archive_rel}`（最近轮转：{}；本次归档 {} bytes）。",
+        now.to_rfc3339(),
+        archived_bytes,
+    );
+    let kept_clean = kept_tail.trim_start_matches('\n').trim_end_matches('\n');
+    let mut hot_content = String::with_capacity(prefix_overhead + kept_clean.len() + 8);
+    if !clean_header.is_empty() {
+        hot_content.push_str(&clean_header);
+        hot_content.push_str("\n\n");
+    }
+    hot_content.push_str(&pointer_line);
+    if !kept_clean.is_empty() {
+        hot_content.push_str("\n\n");
+        hot_content.push_str(kept_clean);
+    }
+    hot_content.push('\n');
+
+    let tmp_path = path.with_extension("md.rotate.tmp");
+    std::fs::write(&tmp_path, &hot_content)
+        .map_err(|e| format!("write rotated temp file '{}': {e}", tmp_path.display()))?;
+    std::fs::rename(&tmp_path, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!("replace rotated reflection log '{}': {e}", path.display())
+    })?;
+
+    Ok(Some(ReflectionLogRotationReport {
+        before_bytes,
+        after_bytes: hot_content.len(),
+        archived_bytes,
+        archive_path,
+        archive_rel,
+    }))
+}
+
+fn maybe_rotate_reflection_log_after_mutation(workspace_root: &Path, file: &str, doc: &mut Value) {
+    if file.trim() != REFLECTION_LOG_FILE {
+        return;
+    }
+    let path = mind::mind_dir(workspace_root).join(REFLECTION_LOG_FILE);
+    match rotate_reflection_log_if_needed(
+        &path,
+        REFLECTION_LOG_MAX_BYTES,
+        REFLECTION_LOG_KEEP_TAIL_BYTES,
+    ) {
+        Ok(Some(report)) => {
+            tracing::info!(
+                before_bytes = report.before_bytes,
+                after_bytes = report.after_bytes,
+                archived_bytes = report.archived_bytes,
+                archive = %report.archive_rel,
+                "auto-rotated REFLECTION_LOG.md into archive"
+            );
+            if let Some(obj) = doc.as_object_mut() {
+                obj.insert("size_bytes".to_owned(), json!(report.after_bytes));
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    obj.insert("total_lines".to_owned(), json!(text.lines().count()));
+                }
+                obj.insert("rotated".to_owned(), json!(true));
+                obj.insert("archive_file".to_owned(), json!(report.archive_rel));
+                obj.insert("archived_bytes".to_owned(), json!(report.archived_bytes));
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(%err, "failed auto-rotating REFLECTION_LOG.md");
+        }
+    }
+}
+
 fn json_out(v: Value) -> ToolExecutionOutput {
     ToolExecutionOutput::ok_json(v)
 }
@@ -1708,12 +2116,14 @@ fn json_out(v: Value) -> ToolExecutionOutput {
 fn def_hub_overview() -> ToolDefinition {
     ToolDefinition {
         name: "hub_overview".into(),
-        description: "获取系统全局只读态势快照（中枢守护策略、待决选择与审批、专家团、插件、项目、工单自治、在线设备与三方进化概览）。默认精简：devices 仅在线设备（附 devices_online_count/devices_offline_count/devices_count 摘要），triad_overview 剥离 role_lessons 明细与 runs[].steps 全文（最近 10 条 run 只留 id/agent_id/status/proposal_title/updated_at/step_count，完整细节用 hub_trigger_evolution(action=\"overview\")）。include_offline=true 返回全量设备；verbose_triad=true 返回完整三方进化概览。".into(),
+        description: "获取系统全局只读态势快照（中枢守护策略、待决选择与审批、专家团、插件、项目、工单自治、在线设备与三方进化概览）。默认精简：devices 仅在线设备（附 devices_online_count/devices_offline_count/devices_count 摘要），triad_overview 剥离 role_lessons 明细与 runs[].steps 全文（最近 6 条 run 截断长文本至 180 字符，附 runs_total，完整细节用 verbose_triad=true 或 hub_trigger_evolution(action=\"overview\")），recent_friction 默认返回最近 8 条且 detail.samples 限 2 条×120 字符（附 recent_friction_total）。include_offline=true 返回全量设备；verbose_triad=true 返回完整三方进化概览；friction_limit(默认8，最大50)/verbose_friction=true 控制摩擦事件详情。".into(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "include_offline": { "type": "boolean", "default": false, "description": "包含离线设备（默认仅在线设备）" },
-                "verbose_triad": { "type": "boolean", "default": false, "description": "返回完整 triad_overview（默认紧凑摘要）" }
+                "verbose_triad": { "type": "boolean", "default": false, "description": "返回完整 triad_overview（默认紧凑摘要，最近 6 条 run）" },
+                "friction_limit": { "type": "integer", "default": 8, "minimum": 0, "maximum": 50, "description": "返回 recent_friction 条数上限（默认 8，最大 50）" },
+                "verbose_friction": { "type": "boolean", "default": false, "description": "返回完整 recent_friction detail.samples（默认每条最多 2 条样本、单条 120 字符）" }
             }
         }),
     }
@@ -2170,5 +2580,347 @@ mod overview_payload_tests {
         assert_eq!(runs[0]["proposal_title"], json!("proposal-r1"));
         assert!(runs[0].get("steps").is_none(), "steps must be stripped");
         assert_eq!(compact["runs_total"], json!(2));
+    }
+
+    #[test]
+    fn compact_triad_overview_caps_runs_at_6_and_truncates_utf8_long_fields() {
+        let mut ov = overview();
+        let long_cn_reason = "中文故障根因说明".repeat(40); // 320 chars > 180
+        let long_cn_title = "三方进化长标题提案".repeat(30); // 270 chars > 180
+        ov.agents[0].guard_status.circuit_reason = long_cn_reason.clone();
+        ov.runs = (0..10)
+            .map(|i| {
+                let mut r = run(&format!("r{i}"), 3);
+                r.outcome_reason = format!("第{i}轮：{long_cn_reason}");
+                r.proposal_title = format!("提案{i}：{long_cn_title}");
+                r
+            })
+            .collect();
+
+        let compact = triad_overview_payload(Some(ov.clone()), false).unwrap();
+        assert_eq!(compact["compact"], Value::Bool(true));
+        assert_eq!(compact["runs_total"], json!(10));
+        let runs = compact["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), COMPACT_TRIAD_RUNS_LIMIT);
+        for r in runs {
+            let reason = r["outcome_reason"].as_str().unwrap();
+            assert!(
+                reason.chars().count() <= COMPACT_TRIAD_TEXT_MAX_CHARS,
+                "outcome_reason exceeded 180 chars: {}",
+                reason.chars().count()
+            );
+            assert!(reason.ends_with('…'));
+
+            let title = r["proposal_title"].as_str().unwrap();
+            assert!(
+                title.chars().count() <= COMPACT_TRIAD_TEXT_MAX_CHARS,
+                "proposal_title exceeded 180 chars: {}",
+                title.chars().count()
+            );
+            assert!(title.ends_with('…'));
+        }
+        let circuit_reason = compact["agents"][0]["guard_status"]["circuit_reason"]
+            .as_str()
+            .unwrap();
+        assert!(circuit_reason.chars().count() <= COMPACT_TRIAD_TEXT_MAX_CHARS);
+        assert!(circuit_reason.ends_with('…'));
+
+        // verbose_triad=true keeps full runs, untruncated text, steps, and role_lessons
+        let verbose = triad_overview_payload(Some(ov), true).unwrap();
+        assert!(verbose.get("compact").is_none());
+        let verbose_runs = verbose["runs"].as_array().unwrap();
+        assert_eq!(verbose_runs.len(), 10);
+        assert_eq!(
+            verbose_runs[0]["outcome_reason"].as_str().unwrap(),
+            format!("第0轮：{long_cn_reason}")
+        );
+        assert_eq!(verbose_runs[0]["steps"].as_array().unwrap().len(), 3);
+        assert!(verbose["agents"][0]["role_lessons"].is_object());
+    }
+
+    fn friction_row(id: i64, sample_count: usize, sample_body: &str) -> FrictionEventRow {
+        let samples: Vec<String> = (0..sample_count)
+            .map(|i| format!("样本{i}：{sample_body}"))
+            .collect();
+        FrictionEventRow {
+            id,
+            agent_id: "intelligence-hub".into(),
+            session_id: "mind-ops".into(),
+            turn_span_id: format!("span-{id}"),
+            kind: "cold_discovery_tax".into(),
+            severity: "medium".into(),
+            count: sample_count as i64,
+            detail: json!({
+                "discovery_bash_calls": sample_count,
+                "samples": samples,
+            }),
+            created_at: "2026-12-09T01:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn compact_recent_friction_applies_limits_and_utf8_sample_truncation() {
+        assert_eq!(parse_friction_limit(&json!({})), DEFAULT_FRICTION_LIMIT);
+        assert_eq!(parse_friction_limit(&json!({ "friction_limit": 3 })), 3);
+        assert_eq!(
+            parse_friction_limit(&json!({ "friction_limit": 200 })),
+            MAX_FRICTION_LIMIT
+        );
+        assert_eq!(parse_friction_limit(&json!({ "friction_limit": 0 })), 0);
+
+        let long_sample = "反复探查数据库表结构与日志路径".repeat(15); // 210 chars > 120
+        let rows: Vec<FrictionEventRow> = (1..=15)
+            .map(|i| friction_row(i, 4, &long_sample))
+            .collect();
+
+        // Default compact mode: 8 items, max 2 samples, each <= 120 UTF-8 chars
+        let (compact_items, total) =
+            compact_recent_friction(&rows, DEFAULT_FRICTION_LIMIT, false);
+        assert_eq!(total, 15);
+        assert_eq!(compact_items.len(), 8);
+        for item in &compact_items {
+            let samples = item["detail"]["samples"].as_array().unwrap();
+            assert_eq!(samples.len(), COMPACT_FRICTION_SAMPLES_LIMIT);
+            for s in samples {
+                let text = s.as_str().unwrap();
+                assert!(
+                    text.chars().count() <= COMPACT_FRICTION_SAMPLE_MAX_CHARS,
+                    "sample exceeded 120 chars: {}",
+                    text.chars().count()
+                );
+                assert!(text.ends_with('…'));
+            }
+        }
+
+        // verbose_friction=true with custom friction_limit keeps full samples
+        let (verbose_items, verbose_total) = compact_recent_friction(&rows, 12, true);
+        assert_eq!(verbose_total, 15);
+        assert_eq!(verbose_items.len(), 12);
+        let first_samples = verbose_items[0]["detail"]["samples"].as_array().unwrap();
+        assert_eq!(first_samples.len(), 4);
+        assert_eq!(
+            first_samples[0].as_str().unwrap(),
+            format!("样本0：{long_sample}")
+        );
+    }
+
+    #[test]
+    fn def_hub_overview_schema_includes_new_compaction_parameters() {
+        let def = def_hub_overview();
+        let props = def.parameters["properties"].as_object().unwrap();
+        assert!(props.contains_key("include_offline"));
+        assert!(props.contains_key("verbose_triad"));
+        assert!(props.contains_key("friction_limit"));
+        assert!(props.contains_key("verbose_friction"));
+    }
+}
+
+#[cfg(test)]
+mod reflection_log_rotation_tests {
+    use super::*;
+    use chrono::TimeZone;
+    use tempfile::tempdir;
+
+    fn sample_reflection_header() -> String {
+        "# 智能中枢 · 反思自省与自我迭代账本（REFLECTION_LOG）\n\n\
+         > 定位：中枢对自身代决准确率、超时归因、工具摩擦、Triad 进化效果与自我改进动作的持续复盘。\n\n\
+         ## 复盘准则\n\
+         1. 每次后台分诊超时、误判或升级延迟，必须追查根因并提出具体改进措施；\n\
+         2. 发现系统级缺陷时立即向对应项目提报结构化 Bug 任务或调整策略参数；\n\
+         3. 提炼可复用的判断偏好写入热记忆，并将需要内核自进化的洞见同步喂给 Triad。\n"
+            .to_owned()
+    }
+
+    #[test]
+    fn rotate_reflection_log_auto_archives_losslessly_and_is_idempotent() {
+        let dir = tempdir().unwrap();
+        let mind_root = mind::mind_dir(dir.path());
+        std::fs::create_dir_all(&mind_root).unwrap();
+        let log_path = mind_root.join(REFLECTION_LOG_FILE);
+
+        let mut content = sample_reflection_header();
+        let mut markers = Vec::new();
+        for i in 1..=24 {
+            let marker = format!("UNIQUE_ENTRY_MARKER_{i:02}_中文复盘摘要");
+            markers.push(marker.clone());
+            content.push_str(&format!(
+                "\n## 2026-12-08 {:02}:00Z · self_heal（第 {i} 轮）\n\
+                 - 唯一标记：{marker}\n\
+                 - 详细内容：{}\n",
+                i % 24,
+                "排查熔断、摩擦事件与泳道状态的完整中文取证记录。".repeat(35),
+            ));
+        }
+        assert!(
+            content.len() > REFLECTION_LOG_MAX_BYTES,
+            "fixture must exceed 32 KB threshold, got {}",
+            content.len()
+        );
+        std::fs::write(&log_path, &content).unwrap();
+
+        let fixed_now = Utc.with_ymd_and_hms(2026, 12, 9, 1, 45, 0).unwrap();
+        let report = rotate_reflection_log_if_needed_at(
+            &log_path,
+            REFLECTION_LOG_MAX_BYTES,
+            REFLECTION_LOG_KEEP_TAIL_BYTES,
+            fixed_now,
+        )
+        .unwrap()
+        .expect("oversized REFLECTION_LOG.md must rotate");
+
+        assert!(report.before_bytes > REFLECTION_LOG_MAX_BYTES);
+        assert!(
+            report.after_bytes <= REFLECTION_LOG_MAX_BYTES,
+            "hot file after rotation must be <= max_bytes, got {}",
+            report.after_bytes
+        );
+        assert_eq!(report.archive_rel, "archive/REFLECTION_LOG-2026-12.md");
+        assert!(report.archive_path.is_file());
+
+        let hot = std::fs::read_to_string(&log_path).unwrap();
+        let archived = std::fs::read_to_string(&report.archive_path).unwrap();
+
+        // Top header and archive pointer preserved
+        assert!(hot.contains("# 智能中枢 · 反思自省与自我迭代账本"));
+        assert!(hot.contains("## 复盘准则"));
+        assert!(hot.contains("archive/REFLECTION_LOG-2026-12.md"));
+        assert_eq!(hot.matches(ARCHIVE_POINTER_PREFIX).count(), 1);
+
+        // Zero data loss: every single section marker exists in archive or hot (partitioned)
+        let mut in_archive = 0usize;
+        let mut in_hot = 0usize;
+        for marker in &markers {
+            let a = archived.contains(marker);
+            let h = hot.contains(marker);
+            assert!(
+                a ^ h,
+                "marker {marker} must appear in exactly one of archive({a}) or hot({h})"
+            );
+            if a {
+                in_archive += 1;
+            } else {
+                in_hot += 1;
+            }
+        }
+        assert!(in_archive > 0 && in_hot > 0);
+        // Latest entry stays in hot file; oldest entry moved to archive
+        assert!(archived.contains(&markers[0]));
+        assert!(hot.contains(markers.last().unwrap()));
+
+        // Idempotency: immediate second rotation is a no-op
+        let second = rotate_reflection_log_if_needed_at(
+            &log_path,
+            REFLECTION_LOG_MAX_BYTES,
+            REFLECTION_LOG_KEEP_TAIL_BYTES,
+            fixed_now,
+        )
+        .unwrap();
+        assert!(second.is_none(), "second rotation under threshold must be no-op");
+
+        // Growing past threshold again appends to archive without duplicating pointer or losing prior archive
+        let mut grown = hot;
+        let mut extra_markers = Vec::new();
+        for i in 25..=44 {
+            let marker = format!("SECOND_WAVE_MARKER_{i:02}_二轮中文记录");
+            extra_markers.push(marker.clone());
+            grown.push_str(&format!(
+                "\n## 2026-12-09 {:02}:10Z · self_reflect（第 {i} 轮）\n\
+                 - 唯一标记：{marker}\n\
+                 - 详细内容：{}\n",
+                i % 24,
+                "二轮复盘记录验证多次滚动归档的幂等与零丢失。".repeat(35),
+            ));
+        }
+        std::fs::write(&log_path, &grown).unwrap();
+        let third = rotate_reflection_log_if_needed_at(
+            &log_path,
+            REFLECTION_LOG_MAX_BYTES,
+            REFLECTION_LOG_KEEP_TAIL_BYTES,
+            fixed_now,
+        )
+        .unwrap()
+        .expect("second overflow must rotate");
+        assert!(third.after_bytes <= REFLECTION_LOG_MAX_BYTES);
+
+        let hot2 = std::fs::read_to_string(&log_path).unwrap();
+        let archived2 = std::fs::read_to_string(&third.archive_path).unwrap();
+        assert_eq!(
+            hot2.matches(ARCHIVE_POINTER_PREFIX).count(),
+            1,
+            "pointer line must not duplicate across rotations"
+        );
+        assert!(
+            !archived2.contains(ARCHIVE_POINTER_PREFIX),
+            "archive pointer must not leak into archive file"
+        );
+        for marker in markers.iter().chain(extra_markers.iter()) {
+            assert!(
+                archived2.contains(marker) ^ hot2.contains(marker),
+                "marker {marker} lost or duplicated after second rotation"
+            );
+        }
+    }
+
+    #[test]
+    fn rotate_reflection_log_handles_utf8_h3_and_single_line_fallbacks() {
+        let dir = tempdir().unwrap();
+        let fixed_now = Utc.with_ymd_and_hms(2026, 12, 9, 2, 0, 0).unwrap();
+
+        // 1. Only ### subsections, no ## headings
+        let h3_path = dir.path().join("REFLECTION_LOG.md");
+        let mut h3_content = "# 日志标题\n".to_owned();
+        for i in 1..=10 {
+            h3_content.push_str(&format!(
+                "\n### 小节 {i}（中文子标题）\n{}\n",
+                "子节正文内容".repeat(40)
+            ));
+        }
+        std::fs::write(&h3_path, &h3_content).unwrap();
+        let rep = rotate_reflection_log_if_needed_at(&h3_path, 2048, 800, fixed_now)
+            .unwrap()
+            .expect("h3-only log must rotate");
+        let h3_hot = std::fs::read_to_string(&h3_path).unwrap();
+        let h3_arch = std::fs::read_to_string(&rep.archive_path).unwrap();
+        assert!(h3_hot.len() <= 2048);
+        assert!(h3_arch.contains("### 小节 1（中文子标题）"));
+        assert!(h3_hot.contains("### 小节 10（中文子标题）"));
+
+        // 2. Single unbroken multi-byte UTF-8 line (no newlines at all)
+        let dir2 = tempdir().unwrap();
+        let single_path = dir2.path().join("REFLECTION_LOG.md");
+        let single_line = "中枢自愈稳态验证中文字符".repeat(200); // 7200 bytes, 0 newlines
+        std::fs::write(&single_path, &single_line).unwrap();
+        let rep2 = rotate_reflection_log_if_needed_at(&single_path, 2048, 600, fixed_now)
+            .unwrap()
+            .expect("single-line utf8 log must rotate safely without panicking");
+        assert!(rep2.after_bytes <= 2048);
+        let hot_line = std::fs::read_to_string(&single_path).unwrap();
+        let arch_line = std::fs::read_to_string(&rep2.archive_path).unwrap();
+        let kept_payload = hot_line.lines().last().unwrap();
+        let arch_payload = arch_line.lines().last().unwrap();
+        assert_eq!(
+            format!("{arch_payload}{kept_payload}"),
+            single_line,
+            "single-line UTF-8 split must be byte-exact and lossless"
+        );
+    }
+
+    #[test]
+    fn mutation_hook_rotates_reflection_log_and_leaves_other_mind_files_untouched() {
+        let dir = tempdir().unwrap();
+        let _ = mind::ensure_mind_bootstrapped(dir.path()).unwrap();
+
+        let huge_section = format!(
+            "## 2026-12-09 01:50Z · self_heal\n- {}\n\n## 2026-12-09 01:55Z · self_heal\n- 尾段保留内容\n",
+            "长反思记录正文".repeat(2500)
+        );
+        let mut refl_doc = mind::append_mind_file(dir.path(), REFLECTION_LOG_FILE, &huge_section).unwrap();
+        maybe_rotate_reflection_log_after_mutation(dir.path(), REFLECTION_LOG_FILE, &mut refl_doc);
+        assert_eq!(refl_doc["rotated"], Value::Bool(true));
+        assert!(refl_doc["size_bytes"].as_u64().unwrap() as usize <= REFLECTION_LOG_MAX_BYTES);
+
+        let mut plan_doc = mind::append_mind_file(dir.path(), "EXECUTION_PLAN.md", &huge_section).unwrap();
+        maybe_rotate_reflection_log_after_mutation(dir.path(), "EXECUTION_PLAN.md", &mut plan_doc);
+        assert!(plan_doc.get("rotated").is_none());
     }
 }
