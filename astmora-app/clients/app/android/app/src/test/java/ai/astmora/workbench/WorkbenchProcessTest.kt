@@ -222,4 +222,83 @@ class WorkbenchProcessTest {
         assertEquals("已使用 3 个工具", formatCompletedToolSummary(searchCount = 0, toolCount = 3))
         assertEquals("", formatCompletedToolSummary(searchCount = 0, toolCount = 0))
     }
+
+    @Test
+    fun processDrawerSwipeProgressScrimOpenStateAndImeDismissHelpers() {
+        assertEquals(0f, computeProcessDrawerProgress(currentPage = 0, currentPageOffsetFraction = 0f), 0.0001f)
+        assertEquals(0.35f, computeProcessDrawerProgress(currentPage = 0, currentPageOffsetFraction = 0.35f), 0.0001f)
+        assertEquals(0.75f, computeProcessDrawerProgress(currentPage = 1, currentPageOffsetFraction = -0.25f), 0.0001f)
+        assertEquals(1f, computeProcessDrawerProgress(currentPage = 1, currentPageOffsetFraction = 0f), 0.0001f)
+        assertEquals(0f, computeProcessDrawerProgress(currentPage = 0, currentPageOffsetFraction = -0.2f), 0.0001f)
+        assertEquals(1f, computeProcessDrawerProgress(currentPage = 1, currentPageOffsetFraction = 0.2f), 0.0001f)
+
+        assertEquals(0f, computeProcessDrawerScrimAlpha(0f), 0.0001f)
+        assertEquals(0.12f, computeProcessDrawerScrimAlpha(0.5f), 0.0001f)
+        assertEquals(0.24f, computeProcessDrawerScrimAlpha(1f), 0.0001f)
+        assertEquals(0f, computeProcessDrawerScrimAlpha(-0.5f), 0.0001f)
+        assertEquals(0.24f, computeProcessDrawerScrimAlpha(1.8f), 0.0001f)
+
+        assertFalse(isProcessDrawerInteractiveOpen(currentPage = 0, targetPage = 0))
+        assertTrue(isProcessDrawerInteractiveOpen(currentPage = 0, targetPage = 1))
+        assertTrue(isProcessDrawerInteractiveOpen(currentPage = 1, targetPage = 1))
+        assertTrue(isProcessDrawerInteractiveOpen(currentPage = 1, targetPage = 0))
+
+        assertFalse(shouldDismissImeForProcessSwipe(isScrolling = false, currentPage = 0, offsetFraction = 0.2f))
+        assertFalse(shouldDismissImeForProcessSwipe(isScrolling = true, currentPage = 0, offsetFraction = 0.02f))
+        assertFalse(shouldDismissImeForProcessSwipe(isScrolling = true, currentPage = 1, offsetFraction = -0.2f))
+        assertTrue(shouldDismissImeForProcessSwipe(isScrolling = true, currentPage = 0, offsetFraction = 0.05f))
+    }
+
+    @Test
+    fun buildProcessFeedLayoutOrdersNewestFirstAndSpotlightsLatestWithoutDuplication() {
+        val empty = buildProcessFeedLayout(emptyList())
+        assertEquals(null, empty.latest)
+        assertTrue(empty.historyRuns.isEmpty())
+        assertEquals(0, empty.hiddenHistoryRuns)
+
+        val step1 = TraceStep(id = "s1", title = "读取", summary = "a.kt", body = "A")
+        val step2 = TraceStep(id = "s2", title = "编辑", summary = "b.kt", body = "B")
+        val step3 = TraceStep(id = "s3", title = "执行", summary = "gradle test", body = "C")
+
+        val singleStepLayout = buildProcessFeedLayout(
+            listOf(ProcessRun(id = "r1", at = "t1", cue = "first", steps = listOf(step1), live = false)),
+        )
+        assertEquals(step1, singleStepLayout.latest?.step)
+        assertEquals(1, singleStepLayout.latest?.stepNumber)
+        assertEquals(1, singleStepLayout.latest?.totalStepsInRun)
+        assertTrue(singleStepLayout.historyRuns.isEmpty())
+
+        val singleRunLayout = buildProcessFeedLayout(
+            listOf(ProcessRun(id = "r1", at = "t1", cue = "first", steps = listOf(step1, step2, step3), live = true)),
+        )
+        assertEquals(step3, singleRunLayout.latest?.step)
+        assertEquals(3, singleRunLayout.latest?.stepNumber)
+        assertEquals(3, singleRunLayout.latest?.totalStepsInRun)
+        assertEquals(true, singleRunLayout.latest?.isLive)
+        assertEquals(1, singleRunLayout.historyRuns.size)
+        assertEquals("r1:history", singleRunLayout.historyRuns[0].id)
+        assertEquals(listOf(step2, step1), singleRunLayout.historyRuns[0].steps)
+        assertFalse(singleRunLayout.historyRuns[0].live)
+
+        val oldA = TraceStep(id = "oa", title = "读取", summary = "oldA", body = "OA")
+        val oldB = TraceStep(id = "ob", title = "执行", summary = "oldB", body = "OB")
+        val olderRun = ProcessRun(id = "r0", at = "t0", cue = "zero", steps = listOf(oldA, oldB), live = false)
+        val midRun = ProcessRun(id = "r1", at = "t1", cue = "one", steps = listOf(step1), live = false)
+        val newestRun = ProcessRun(id = "r2", at = "t2", cue = "two", steps = listOf(step2, step3), live = true)
+
+        val paged = buildProcessFeedLayout(
+            runs = listOf(olderRun, midRun, newestRun),
+            runWindow = 2,
+        )
+        assertEquals(step3, paged.latest?.step)
+        assertEquals(2, paged.historyRuns.size)
+        assertEquals("r2:history", paged.historyRuns[0].id)
+        assertEquals(listOf(step2), paged.historyRuns[0].steps)
+        assertEquals("r1", paged.historyRuns[1].id)
+        assertEquals(listOf(step1), paged.historyRuns[1].steps)
+        assertEquals(1, paged.hiddenHistoryRuns)
+
+        assertEquals(188, resolveSpotlightBodyHeightDp(760f))
+        assertEquals(124, resolveSpotlightBodyHeightDp(320f))
+    }
 }

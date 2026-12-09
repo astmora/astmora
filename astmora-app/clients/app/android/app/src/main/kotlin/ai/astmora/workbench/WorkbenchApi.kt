@@ -11,6 +11,7 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -44,6 +45,16 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 @Immutable
+@Serializable
+data class SessionWindowMeta(
+    val kind: String = "",
+    val capability: String = "",
+    val updatedAt: String = "",
+    val entryCount: Int = 0,
+    val status: String = "",
+)
+
+@Immutable
 data class AgentSummary(
     val id: String,
     val name: String,
@@ -63,6 +74,7 @@ data class AgentSummary(
     val windowAcpModels: Map<String, String> = emptyMap(),
     val windowTitles: Map<String, String> = emptyMap(),
     val windowStatuses: Map<String, String> = emptyMap(),
+    val windowMeta: Map<String, SessionWindowMeta> = emptyMap(),
     val trigger: String = "event_only",
     val plugins: List<String> = emptyList(),
 )
@@ -621,6 +633,36 @@ data class UploadedChatFile(
     val url: String,
     val mime: String,
 )
+
+@Immutable
+data class AudioTranscriptionResult(
+    val text: String,
+    val language: String = "",
+    val durationSeconds: Double = 0.0,
+    val model: String = "",
+)
+
+@Immutable
+data class AudioVoiceOption(
+    val id: String,
+    val name: String,
+    val language: String = "",
+    val description: String = "",
+)
+
+@Immutable
+data class AudioStatusSnapshot(
+    val asrConfigured: Boolean = false,
+    val asrAvailable: Boolean = false,
+    val asrModel: String = "",
+    val ttsConfigured: Boolean = false,
+    val ttsAvailable: Boolean = false,
+    val ttsModel: String = "",
+    val defaultVoice: String = "vivian",
+    val voiceReady: Boolean = false,
+)
+
+class AsrUnavailableException(message: String) : IllegalStateException(message)
 
 @Immutable
 data class PluginSummaryStats(
@@ -1318,6 +1360,7 @@ object WorkbenchApi {
         val windowAcpModels = linkedMapOf<String, String>()
         val windowTitles = linkedMapOf<String, String>()
         val windowStatuses = linkedMapOf<String, String>()
+        val windowMeta = linkedMapOf<String, SessionWindowMeta>()
         val rawWindows = row.arr("sessions")
             ?: agentObj.arr("sessions")
             ?: row.arr("windows")
@@ -1370,6 +1413,13 @@ object WorkbenchApi {
                 val title = item.str("title").trim().ifBlank { goalText }
                 if (title.isNotEmpty()) windowTitles[id] = title
                 if (windowStatus.isNotEmpty()) windowStatuses[id] = windowStatus
+                windowMeta[id] = SessionWindowMeta(
+                    kind = kind,
+                    capability = item.str("capability").trim(),
+                    updatedAt = item.str("updated_at").trim(),
+                    entryCount = item.int("entry_count"),
+                    status = windowStatus,
+                )
             }
         }
         if (windows.isEmpty() && defaultAcpAgent.isNotEmpty()) {
@@ -1405,6 +1455,7 @@ object WorkbenchApi {
             windowAcpModels = windowAcpModels,
             windowTitles = windowTitles,
             windowStatuses = windowStatuses,
+            windowMeta = windowMeta,
             trigger = trigger,
             plugins = plugins,
         )
@@ -1913,7 +1964,10 @@ object WorkbenchApi {
     suspend fun openWindow(agent: String, title: String): Result<AgentSummary> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val body = buildJsonObject { put("title", title) }
+                val cleanTitle = title.trim()
+                val body = buildJsonObject {
+                    if (cleanTitle.isNotEmpty()) put("title", cleanTitle)
+                }
                 val (status, response) = request(
                     "/api/agent/${android.net.Uri.encode(agent)}/sessions",
                     "POST",
@@ -1922,7 +1976,6 @@ object WorkbenchApi {
                 if (status !in 200..299) error(readError(response, "新建会话失败"))
                 val createdId = parseJsonObject(response)?.obj("session")?.str("id").orEmpty()
                 val refreshed = agentSummary(agent).getOrThrow()
-                val cleanTitle = title.trim()
                 val withTitle = if (
                     createdId.isNotBlank() &&
                     cleanTitle.isNotBlank() &&
@@ -1932,7 +1985,7 @@ object WorkbenchApi {
                 } else {
                     refreshed
                 }
-                if (createdId.isNotBlank() && withTitle.windows.contains(createdId)) {
+                if (createdId.isNotBlank()) {
                     withTitle.copy(windows = withTitle.windows.filterNot { it == createdId } + createdId)
                 } else {
                     withTitle
@@ -2893,6 +2946,136 @@ object WorkbenchApi {
             }
         }
 
+    suspend fun transcribeAudio(
+        bytes: ByteArray,
+        fileName: String = "voice.m4a",
+        mimeType: String = "audio/mp4",
+        language: String = "",
+        prompt: String = "",
+    ): AudioTranscriptionResult = withContext(Dispatchers.IO) {
+        transcribeAudioSync(bytes, fileName, mimeType, language, prompt)
+    }
+
+    @JvmOverloads
+    fun transcribeAudioSync(
+        bytes: ByteArray,
+        fileName: String = "voice.m4a",
+        mimeType: String = "audio/mp4",
+        language: String = "",
+        prompt: String = "",
+    ): AudioTranscriptionResult {
+        if (bytes.isEmpty()) error("录音内容为空")
+        if (bytes.size > 32 * 1024 * 1024) error("单段录音不能超过 32 MB")
+        val safeName = fileName.trim().ifBlank { "voice.m4a" }
+        val safeMime = mimeType.trim().ifBlank { "audio/mp4" }
+        val query = buildList {
+            add("filename=${android.net.Uri.encode(safeName)}")
+            if (language.isNotBlank()) add("language=${android.net.Uri.encode(language.trim())}")
+            if (prompt.isNotBlank()) add("prompt=${android.net.Uri.encode(prompt.trim())}")
+        }.joinToString("&")
+        val mediaType = runCatching { safeMime.toMediaType() }
+            .getOrElse { "audio/mp4".toMediaType() }
+
+        return executeWithFailover(
+            idempotent = true,
+            readTimeoutMs = 90_000L,
+            writeTimeoutMs = 30_000L,
+        ) { attemptClient, baseUrl ->
+            val call = attemptClient.newCall(
+                Request.Builder()
+                    .url("$baseUrl/api/audio/transcriptions?$query")
+                    .header("accept", "application/json")
+                    .header("content-type", safeMime)
+                    .post(bytes.toRequestBody(mediaType))
+                    .build(),
+            )
+            call.execute().use { response ->
+                if (isGatewayProxyFailure(response, idempotent = true)) {
+                    throw EndpointUnreachableException(IOException("HTTP ${response.code}"))
+                }
+                ServerEndpointStore.markSuccess(baseUrl)
+                val body = response.body.string()
+                if (
+                    response.code == 404 ||
+                    (response.code == 503 && body.contains("asr_not_configured"))
+                ) {
+                    throw AsrUnavailableException("服务端尚未启用语音识别 (ASR)")
+                }
+                if (response.code == 413 || body.contains("audio_too_large")) {
+                    error("单段录音不能超过 32 MB")
+                }
+                if (!response.isSuccessful) {
+                    error(readError(body, "语音转写失败").ifBlank { "语音转写失败" })
+                }
+                val parsed = parseJsonObject(body)
+                val text = parsed?.str("text").orEmpty().trim()
+                val duration = (parsed?.get("duration") as? JsonPrimitive)?.doubleOrNull ?: 0.0
+                AudioTranscriptionResult(
+                    text = text,
+                    language = parsed?.str("language").orEmpty(),
+                    durationSeconds = duration,
+                    model = parsed?.str("model").orEmpty(),
+                )
+            }
+        }
+    }
+
+    suspend fun fetchAudioStatus(probe: Boolean = true): AudioStatusSnapshot = withContext(Dispatchers.IO) {
+        val (status, body) = request("/api/audio/status?probe=${if (probe) "true" else "false"}")
+        if (status !in 200..299) return@withContext AudioStatusSnapshot()
+        val obj = parseJsonObject(body) ?: return@withContext AudioStatusSnapshot()
+        val asrObj = obj["asr"] as? JsonObject
+        val ttsObj = obj["tts"] as? JsonObject
+        val asrConfigured = asrObj?.bool("configured") ?: obj.bool("configured")
+        val asrAvailable = asrObj?.bool("available") ?: obj.bool("available")
+        val asrModel = asrObj?.str("model").orEmpty().ifBlank { obj.str("model") }
+        val ttsConfigured = ttsObj?.bool("configured") ?: false
+        val ttsAvailable = ttsObj?.bool("available") ?: false
+        val ttsModel = ttsObj?.str("model").orEmpty()
+        val defaultVoice = ttsObj?.str("voice").orEmpty().ifBlank { "vivian" }
+        AudioStatusSnapshot(
+            asrConfigured = asrConfigured,
+            asrAvailable = asrAvailable,
+            asrModel = asrModel,
+            ttsConfigured = ttsConfigured,
+            ttsAvailable = ttsAvailable,
+            ttsModel = ttsModel,
+            defaultVoice = defaultVoice,
+            voiceReady = obj.bool("voice_ready") || (asrAvailable && ttsAvailable),
+        )
+    }
+
+    suspend fun fetchAudioVoices(): Pair<String, List<AudioVoiceOption>> = withContext(Dispatchers.IO) {
+        val (status, body) = request("/api/audio/voices")
+        if (status !in 200..299) return@withContext ("vivian" to emptyList())
+        val obj = parseJsonObject(body) ?: return@withContext ("vivian" to emptyList())
+        val defaultVoice = obj.str("default_voice").ifBlank { "vivian" }
+        val arr = obj["voices"] as? JsonArray ?: return@withContext (defaultVoice to emptyList())
+        val items = arr.mapNotNull { elem ->
+            when (elem) {
+                is JsonPrimitive -> {
+                    val id = elem.contentOrNull?.trim().orEmpty()
+                    if (id.isNotEmpty()) AudioVoiceOption(id = id, name = id) else null
+                }
+                is JsonObject -> {
+                    val id = elem.str("id").ifBlank { elem.str("name") }.trim()
+                    if (id.isNotEmpty()) {
+                        AudioVoiceOption(
+                            id = id,
+                            name = elem.str("name").ifBlank { id },
+                            language = elem.str("language"),
+                            description = elem.str("description"),
+                        )
+                    } else {
+                        null
+                    }
+                }
+                else -> null
+            }
+        }
+        defaultVoice to items
+    }
+
     suspend fun downloadBytes(url: String): ByteArray = withContext(Dispatchers.IO) {
         val trimmed = url.trim()
         when {
@@ -3501,7 +3684,8 @@ internal fun parseTurnTokenUsage(row: JsonObject): TurnTokenUsage? {
 fun findOpenWindowByTitle(body: String, title: String): String {
     val root = parseJsonObject(body) ?: return ""
     val singleSession = root.obj("session")
-    if (singleSession != null && singleSession.str("title").trim() == title &&
+    if (singleSession != null &&
+        singleSession.str("title").trim().ifBlank { singleSession.str("goal").trim() } == title &&
         !singleSession.str("status").equals("closed", ignoreCase = true)
     ) {
         val id = singleSession.str("id").trim()

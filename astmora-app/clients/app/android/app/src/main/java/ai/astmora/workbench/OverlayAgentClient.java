@@ -81,6 +81,44 @@ public final class OverlayAgentClient {
         void onError(String message);
     }
 
+    public interface TranscribeCallback {
+        void onResult(String text);
+        void onUnavailable();
+        void onError(String message);
+    }
+
+    /**
+     * 调用 Astmora 服务端统一语音转写接口（/api/audio/transcriptions -> Qwen3-ASR 等）。
+     */
+    public static void transcribeAudio(
+        Context context,
+        byte[] audioBytes,
+        String fileName,
+        String mimeType,
+        TranscribeCallback callback
+    ) {
+        final Context app = context.getApplicationContext();
+        WORKER.execute(() -> {
+            try {
+                ServerEndpointStore.init(app);
+                AudioTranscriptionResult res = WorkbenchApi.INSTANCE.transcribeAudioSync(
+                    audioBytes,
+                    isBlank(fileName) ? "voice.m4a" : fileName,
+                    isBlank(mimeType) ? "audio/mp4" : mimeType
+                );
+                String text = res == null ? "" : safe(res.getText());
+                mainHandler().post(() -> callback.onResult(text));
+            } catch (AsrUnavailableException unavailable) {
+                mainHandler().post(callback::onUnavailable);
+            } catch (Throwable err) {
+                Log.w(TAG, "transcribeAudio failed", err);
+                String msg = err.getMessage();
+                String clean = (msg != null && !msg.trim().isEmpty()) ? msg.trim() : readableError(err);
+                mainHandler().post(() -> callback.onError(clean));
+            }
+        });
+    }
+
     public static final class ActiveCall {
         private final AtomicBoolean cancelled = new AtomicBoolean(false);
         private volatile Call currentHttpCall;

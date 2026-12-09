@@ -53,6 +53,7 @@ data class BrowserViewportInfo(
     val width: Int = 390,
     val height: Int = 720,
     val dpr: Double = 2.0,
+    val maxDpr: Double = 2.0,
     val target: String = "",
 )
 
@@ -70,6 +71,7 @@ data class BrowserBackendState(
     val mode: String = "managed",
     val cdpUrl: String = "",
     val connected: Boolean = false,
+    val maxDpr: Double = 2.0,
 )
 
 @Immutable
@@ -263,6 +265,7 @@ internal fun parseBrowserStateJson(raw: String): BrowserStateSnapshot? {
         mode = backendObj?.bStr("mode", "managed").orEmpty().ifBlank { "managed" },
         cdpUrl = backendObj?.bStr("cdp_url").orEmpty(),
         connected = backendObj?.bBool("connected", false) ?: false,
+        maxDpr = backendObj?.bDouble("max_dpr", 2.0)?.coerceIn(1.0, 4.0) ?: 2.0,
     )
     return BrowserStateSnapshot(
         tabs = tabs,
@@ -478,6 +481,7 @@ internal class BrowserStreamWatch(
                                     width = w,
                                     height = h,
                                     dpr = msg.bDouble("dpr", 1.0).coerceAtLeast(1.0),
+                                    maxDpr = msg.bDouble("max_dpr", 2.0).coerceIn(1.0, 4.0),
                                     target = msg.bStr("target"),
                                 )
                                 handler.post { if (active) onViewport(vp) }

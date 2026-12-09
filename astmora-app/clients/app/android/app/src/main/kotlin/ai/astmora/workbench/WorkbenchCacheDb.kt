@@ -85,6 +85,7 @@ internal data class CachedAgentRecord(
     val windowAcpModels: Map<String, String> = emptyMap(),
     val windowTitles: Map<String, String> = emptyMap(),
     val windowStatuses: Map<String, String> = emptyMap(),
+    val windowMeta: Map<String, SessionWindowMeta> = emptyMap(),
 )
 
 @Serializable
@@ -135,6 +136,7 @@ internal fun encodeAgentsCacheJson(agents: List<AgentSummary>): String {
             windowAcpModels = it.windowAcpModels,
             windowTitles = it.windowTitles,
             windowStatuses = it.windowStatuses,
+            windowMeta = it.windowMeta,
         )
     }
     return cacheJson.encodeToString(payload)
@@ -174,6 +176,9 @@ internal fun decodeAgentsCacheJson(raw: String): List<AgentSummary> {
             val normalizedStatuses = it.windowStatuses.entries.associate { (k, v) ->
                 normalizeCachedSessionId(it.id, k) to v
             }
+            val normalizedMeta = it.windowMeta.entries.associate { (k, v) ->
+                normalizeCachedSessionId(it.id, k) to v
+            }
             AgentSummary(
                 id = it.id,
                 name = it.name,
@@ -193,6 +198,7 @@ internal fun decodeAgentsCacheJson(raw: String): List<AgentSummary> {
                 windowAcpModels = normalizedAcpModels,
                 windowTitles = normalizedTitles,
                 windowStatuses = normalizedStatuses,
+                windowMeta = normalizedMeta,
             )
         }
     }.getOrDefault(emptyList())

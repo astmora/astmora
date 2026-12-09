@@ -500,12 +500,14 @@ internal fun KernelTelemetryCard(
     agentId: String,
     sessionId: String,
     live: Boolean,
+    active: Boolean = true,
 ) {
     val colors = LocalWorkbenchColors.current
     var telemetry by remember(agentId, sessionId) { mutableStateOf<SessionContextTelemetry?>(null) }
     var forks by remember(agentId) { mutableStateOf<List<AgentForkItem>>(emptyList()) }
 
-    LaunchedEffect(agentId, sessionId, live) {
+    LaunchedEffect(agentId, sessionId, live, active) {
+        if (!active) return@LaunchedEffect
         while (true) {
             WorkbenchApi.sessionContext(agentId, sessionId).onSuccess { telemetry = it }
             WorkbenchApi.agentForks(agentId).onSuccess { forks = it }

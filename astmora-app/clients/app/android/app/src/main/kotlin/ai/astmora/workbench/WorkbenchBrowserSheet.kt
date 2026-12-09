@@ -10,7 +10,6 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -44,8 +43,10 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.neverEqualPolicy
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -55,11 +56,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
@@ -68,12 +71,15 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -81,23 +87,103 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.io.ByteArrayOutputStream
 import java.util.Locale
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.exp
+import kotlin.math.hypot
+import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-private enum class BrowserViewportPreset(
+internal const val BROWSER_MAX_STREAM_EDGE_PX = 3840.0
+
+internal enum class BrowserViewportPreset(
     val id: String,
     val label: String,
     val width: Int,
     val height: Int,
     val mobile: Boolean,
-    val dpr: Double,
 ) {
-    Auto("auto", "自适应", 0, 0, true, 2.0),
-    Mobile("mobile", "手机", 390, 844, true, 2.0),
-    Tablet("tablet", "平板", 768, 1024, false, 2.0),
-    Desktop("desktop", "桌面", 1280, 800, false, 1.0),
+    Auto("auto", "自适应", 0, 0, true),
+    Mobile("mobile", "手机", 390, 844, true),
+    Tablet("tablet", "平板", 768, 1024, false),
+    Desktop("desktop", "桌面", 1280, 800, false),
+}
+
+internal data class BrowserViewportRequest(
+    val width: Int,
+    val height: Int,
+    val dpr: Double,
+    val mobile: Boolean,
+)
+
+internal fun computeBrowserViewportRequest(
+    preset: BrowserViewportPreset,
+    stageWidthPx: Int,
+    stageHeightPx: Int,
+    density: Float,
+    serverMaxDpr: Double,
+): BrowserViewportRequest? {
+    val safeDensity = density.toDouble().coerceAtLeast(1.0)
+    val maxDpr = serverMaxDpr.coerceIn(1.0, 4.0)
+
+    fun fitDpr(width: Int, height: Int, desired: Double): Double {
+        val edgeCap = min(
+            BROWSER_MAX_STREAM_EDGE_PX / width.toDouble(),
+            BROWSER_MAX_STREAM_EDGE_PX / height.toDouble(),
+        )
+        val clamped = min(desired, edgeCap).coerceIn(1.0, maxDpr)
+        return (clamped * 100.0).roundToInt() / 100.0
+    }
+
+    if (preset == BrowserViewportPreset.Auto) {
+        if (stageWidthPx < 120 || stageHeightPx < 120) return null
+        val logicalW = (stageWidthPx / safeDensity).roundToInt().coerceIn(320, 1280)
+        val logicalH = (stageHeightPx / safeDensity).roundToInt().coerceIn(240, 1600)
+        val dpr = fitDpr(logicalW, logicalH, safeDensity)
+        return BrowserViewportRequest(
+            width = logicalW,
+            height = logicalH,
+            dpr = dpr,
+            mobile = logicalW <= 600,
+        )
+    }
+
+    val defaultDesired = if (preset == BrowserViewportPreset.Mobile) safeDensity else 2.0
+    val fitScale = if (stageWidthPx >= 120 && stageHeightPx >= 120) {
+        min(
+            stageWidthPx / preset.width.toDouble(),
+            stageHeightPx / preset.height.toDouble(),
+        )
+    } else {
+        defaultDesired
+    }
+    val desired = max(2.0, min(safeDensity, fitScale))
+    return BrowserViewportRequest(
+        width = preset.width,
+        height = preset.height,
+        dpr = fitDpr(preset.width, preset.height, desired),
+        mobile = preset.mobile,
+    )
+}
+
+internal fun computeBrowserScrollStep(
+    dragDxPx: Float,
+    dragDyPx: Float,
+    viewportHeight: Int,
+    drawHeightPx: Float,
+): Pair<Double, Double> {
+    val scaleFactor = (viewportHeight.coerceAtLeast(1) / drawHeightPx.coerceAtLeast(1f)).toDouble()
+    return (-dragDxPx * scaleFactor) to (-dragDyPx * scaleFactor)
+}
+
+internal fun decayBrowserFlingVelocity(
+    vxPxPerSec: Float,
+    vyPxPerSec: Float,
+    dtSec: Float,
+    tauSec: Float = 0.28f,
+): Pair<Float, Float> {
+    val factor = exp(-dtSec.coerceAtLeast(0f) / tauSec.coerceAtLeast(0.01f))
+    return (vxPxPerSec * factor) to (vyPxPerSec * factor)
 }
 
 private enum class BrowserDevtoolsPane { None, Console, Network }
@@ -156,7 +242,12 @@ internal fun WorkbenchBrowserSheet(
     var viewport by remember { mutableStateOf(BrowserViewportInfo()) }
     var viewportPreset by remember { mutableStateOf(BrowserViewportPreset.Auto) }
     var stageSizePx by remember { mutableStateOf(IntSize.Zero) }
-    var currentFrame by remember { mutableStateOf<Bitmap?>(null) }
+    // Isolate per-frame ImageBitmap updates to Canvas DrawScope so the 1400-line sheet never recomposes at 60Hz.
+    val currentImageState = remember { mutableStateOf<ImageBitmap?>(null, neverEqualPolicy()) }
+    val latestBitmapRef = remember { AtomicReference<Bitmap?>(null) }
+    var hasFrame by remember { mutableStateOf(false) }
+    var frameSize by remember { mutableStateOf(IntSize.Zero) }
+    var flingJob by remember { mutableStateOf<Job?>(null) }
 
     var pickMode by remember { mutableStateOf(false) }
     var pickedElement by remember { mutableStateOf<BrowserInspectedElement?>(null) }
@@ -172,8 +263,6 @@ internal fun WorkbenchBrowserSheet(
     var capturingShot by remember { mutableStateOf(false) }
     var lastAutoResizeKey by remember { mutableStateOf("") }
 
-    val pendingFrameRef = remember { AtomicReference<ByteArray?>(null) }
-    val decodingFrame = remember { AtomicBoolean(false) }
     val activeStreamRef = remember { AtomicReference<BrowserStreamWatch?>(null) }
 
     suspend fun refreshState() {
@@ -194,47 +283,34 @@ internal fun WorkbenchBrowserSheet(
         logsLoading = false
     }
 
+    val serverMaxDpr = maxOf(viewport.maxDpr, state.backend.maxDpr).coerceIn(1.0, 4.0)
+
     fun sendViewportResize(force: Boolean = false) {
         val activeTab = state.active ?: return
-        val watch = activeStreamRef.get()
-        if (viewportPreset != BrowserViewportPreset.Auto) {
-            val payload = buildJsonObject {
-                put("type", "resize")
-                put("width", viewportPreset.width)
-                put("height", viewportPreset.height)
-                put("dpr", viewportPreset.dpr)
-                put("mobile", viewportPreset.mobile)
-            }
-            if (watch == null || !watch.sendInput(payload)) {
-                scope.launch {
-                    WorkbenchBrowserApi.resize(
-                        viewportPreset.width,
-                        viewportPreset.height,
-                        viewportPreset.dpr,
-                        viewportPreset.mobile,
-                        activeTab.id,
-                    )
-                }
-            }
-            return
-        }
-        if (stageSizePx.width < 120 || stageSizePx.height < 120) return
-        val logicalW = (stageSizePx.width / density.density).roundToInt().coerceIn(320, 1280)
-        val logicalH = (stageSizePx.height / density.density).roundToInt().coerceIn(320, 1600)
-        val dpr = min(2.0, density.density.toDouble().coerceAtLeast(1.0))
-        val key = "${activeTab.id}:${logicalW}x${logicalH}@${String.format(Locale.US, "%.1f", dpr)}"
+        val req = computeBrowserViewportRequest(
+            preset = viewportPreset,
+            stageWidthPx = stageSizePx.width,
+            stageHeightPx = stageSizePx.height,
+            density = density.density,
+            serverMaxDpr = serverMaxDpr,
+        ) ?: return
+        val key = "${activeTab.id}:${viewportPreset.id}:${req.width}x${req.height}@${String.format(Locale.US, "%.2f", req.dpr)}:${req.mobile}"
         if (!force && key == lastAutoResizeKey) return
         lastAutoResizeKey = key
+        val watch = activeStreamRef.get()
         val payload = buildJsonObject {
             put("type", "resize")
-            put("width", logicalW)
-            put("height", logicalH)
-            put("dpr", dpr)
-            put("mobile", logicalW <= 600)
+            put("width", req.width)
+            put("height", req.height)
+            put("dpr", req.dpr)
+            put("mobile", req.mobile)
+            // Motion-JPEG keeps Wi-Fi bandwidth low & Android libjpeg-turbo fast; server settles to lossless PNG at idle.
+            put("format", "jpeg")
+            put("quality", 82)
         }
         if (watch == null || !watch.sendInput(payload)) {
             scope.launch {
-                WorkbenchBrowserApi.resize(logicalW, logicalH, dpr, logicalW <= 600, activeTab.id)
+                WorkbenchBrowserApi.resize(req.width, req.height, req.dpr, req.mobile, activeTab.id)
             }
         }
     }
@@ -268,7 +344,7 @@ internal fun WorkbenchBrowserSheet(
 
     val hasLivePage = state.active?.url?.isNotBlank() == true && state.active?.url != "about:blank"
 
-    LaunchedEffect(hasLivePage, stageSizePx, viewportPreset, state.active?.id, streamStatus) {
+    LaunchedEffect(hasLivePage, stageSizePx, viewportPreset, state.active?.id, streamStatus, serverMaxDpr) {
         if (hasLivePage && streamStatus == "live") {
             delay(90)
             sendViewportResize(force = false)
@@ -278,35 +354,58 @@ internal fun WorkbenchBrowserSheet(
     DisposableEffect(hasLivePage) {
         if (!hasLivePage) {
             streamStatus = "idle"
-            currentFrame = null
+            flingJob?.cancel()
+            flingJob = null
+            currentImageState.value = null
+            latestBitmapRef.set(null)
+            hasFrame = false
+            frameSize = IntSize.Zero
             onDispose { }
         } else {
-            fun drainFrameDecode() {
-                val nextBytes = pendingFrameRef.getAndSet(null) ?: return
-                if (!decodingFrame.compareAndSet(false, true)) {
-                    pendingFrameRef.set(nextBytes)
-                    return
-                }
-                scope.launch {
-                    val decoded = withContext(Dispatchers.Default) {
-                        runCatching { BitmapFactory.decodeByteArray(nextBytes, 0, nextBytes.size) }.getOrNull()
+            val frameChannel = Channel<ByteArray>(capacity = Channel.CONFLATED)
+            val bitmapPool = arrayOfNulls<Bitmap>(3)
+            var poolIndex = 0
+            val decodeJob = scope.launch(Dispatchers.Default) {
+                for (nextBytes in frameChannel) {
+                    val idx = poolIndex
+                    poolIndex = (poolIndex + 1) % bitmapPool.size
+                    val reusable = bitmapPool[idx]?.takeIf { !it.isRecycled && it.isMutable }
+                    val opts = BitmapFactory.Options().apply {
+                        inScaled = false
+                        inPreferredConfig = Bitmap.Config.ARGB_8888
+                        inMutable = true
+                        inBitmap = reusable
+                    }
+                    val decoded = runCatching {
+                        BitmapFactory.decodeByteArray(nextBytes, 0, nextBytes.size, opts)
+                    }.getOrElse {
+                        opts.inBitmap = null
+                        runCatching {
+                            BitmapFactory.decodeByteArray(nextBytes, 0, nextBytes.size, opts)
+                        }.getOrNull()
                     }
                     if (decoded != null) {
-                        currentFrame = decoded
-                        streamStatus = "live"
+                        if (decoded.isMutable) {
+                            bitmapPool[idx] = decoded
+                        }
+                        decoded.prepareToDraw()
+                        val img = decoded.asImageBitmap()
+                        withContext(Dispatchers.Main.immediate) {
+                            latestBitmapRef.set(decoded)
+                            currentImageState.value = img
+                            if (!hasFrame) hasFrame = true
+                            val sz = IntSize(decoded.width, decoded.height)
+                            if (frameSize != sz) frameSize = sz
+                            if (streamStatus != "live") streamStatus = "live"
+                        }
                     }
-                    decodingFrame.set(false)
-                    if (pendingFrameRef.get() != null) drainFrameDecode()
                 }
             }
 
             val watch = WorkbenchBrowserApi.watchStream(
                 context = context,
                 onStatus = { st -> streamStatus = st },
-                onFrame = { bytes ->
-                    pendingFrameRef.set(bytes)
-                    drainFrameDecode()
-                },
+                onFrame = { bytes -> frameChannel.trySend(bytes) },
                 onViewport = { vp -> viewport = vp },
                 onControl = { ctl -> state = state.copy(control = ctl) },
                 onTelemetry = { tel -> state = state.copy(telemetry = tel) },
@@ -318,7 +417,14 @@ internal fun WorkbenchBrowserSheet(
             onDispose {
                 activeStreamRef.compareAndSet(watch, null)
                 watch.cancel()
-                pendingFrameRef.set(null)
+                flingJob?.cancel()
+                flingJob = null
+                frameChannel.close()
+                decodeJob.cancel()
+                currentImageState.value = null
+                latestBitmapRef.set(null)
+                hasFrame = false
+                frameSize = IntSize.Zero
             }
         }
     }
@@ -698,17 +804,24 @@ internal fun WorkbenchBrowserSheet(
                     accent = colors.brandBright,
                     active = capturingShot,
                     iconRes = R.drawable.ic_lucide_camera,
-                    enabled = hasLivePage && currentFrame != null && !capturingShot,
+                    enabled = hasLivePage && hasFrame && !capturingShot,
                     onClick = {
-                        val snapBitmap = currentFrame ?: return@BrowserToolPill
+                        val rawBitmap = latestBitmapRef.get() ?: return@BrowserToolPill
+                        val snapBitmap = runCatching {
+                            rawBitmap.copy(Bitmap.Config.ARGB_8888, false)
+                        }.getOrNull() ?: return@BrowserToolPill
                         haptics.tick()
                         capturingShot = true
                         scope.launch {
                             val encoded = withContext(Dispatchers.Default) {
                                 runCatching {
-                                    ByteArrayOutputStream().use { out ->
-                                        snapBitmap.compress(Bitmap.CompressFormat.JPEG, 88, out)
-                                        out.toByteArray()
+                                    try {
+                                        ByteArrayOutputStream().use { out ->
+                                            snapBitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
+                                            out.toByteArray()
+                                        }
+                                    } finally {
+                                        snapBitmap.recycle()
                                     }
                                 }
                             }
@@ -819,7 +932,6 @@ internal fun WorkbenchBrowserSheet(
                     .background(colors.codeBg)
                     .onSizeChanged { stageSizePx = it },
             ) {
-                val frame = currentFrame
                 if (!hasLivePage) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -839,7 +951,7 @@ internal fun WorkbenchBrowserSheet(
                             fontWeight = FontWeight.SemiBold,
                         )
                         Text(
-                            text = "实时无损画面流，支持触控交互、元素拾取回传对话与 Console / Network 日志排查。",
+                            text = "实时高清画面流，支持触控惯性滚动、元素拾取回传对话与 Console / Network 日志排查。",
                             color = colors.mutedForeground,
                             fontSize = 12.5.sp,
                             lineHeight = 18.sp,
@@ -865,7 +977,7 @@ internal fun WorkbenchBrowserSheet(
                             )
                         }
                     }
-                } else if (frame == null) {
+                } else if (!hasFrame) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -891,8 +1003,8 @@ internal fun WorkbenchBrowserSheet(
                         )
                     }
                 } else {
-                    val bmpW = frame.width.toFloat().coerceAtLeast(1f)
-                    val bmpH = frame.height.toFloat().coerceAtLeast(1f)
+                    val bmpW = frameSize.width.toFloat().coerceAtLeast(1f)
+                    val bmpH = frameSize.height.toFloat().coerceAtLeast(1f)
                     val boxW = stageSizePx.width.toFloat().coerceAtLeast(1f)
                     val boxH = stageSizePx.height.toFloat().coerceAtLeast(1f)
                     val scale = min(boxW / bmpW, boxH / bmpH)
@@ -913,74 +1025,160 @@ internal fun WorkbenchBrowserSheet(
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .pointerInput(pickMode, viewport, stageSizePx, state.active?.id) {
-                                detectTapGestures { pos ->
-                                    val mapped = mapTouchToViewport(pos) ?: return@detectTapGestures
-                                    val (vx, vy) = mapped
-                                    haptics.tick()
-                                    if (pickMode) {
-                                        inspecting = true
-                                        scope.launch {
-                                            WorkbenchBrowserApi.inspectElement(vx, vy, state.active?.id).fold(
-                                                onSuccess = { el ->
-                                                    pickedElement = el
-                                                    pickMode = false
-                                                },
-                                                onFailure = { err ->
-                                                    message = err.message ?: "拾取元素失败"
+                            .pointerInput(pickMode, viewport, stageSizePx, frameSize, state.active?.id) {
+                                detectTapGestures(
+                                    onPress = {
+                                        flingJob?.cancel()
+                                        flingJob = null
+                                        tryAwaitRelease()
+                                    },
+                                    onTap = { pos ->
+                                        val mapped = mapTouchToViewport(pos) ?: return@detectTapGestures
+                                        val (vx, vy) = mapped
+                                        haptics.tick()
+                                        if (pickMode) {
+                                            inspecting = true
+                                            scope.launch {
+                                                WorkbenchBrowserApi.inspectElement(vx, vy, state.active?.id).fold(
+                                                    onSuccess = { el ->
+                                                        pickedElement = el
+                                                        pickMode = false
+                                                    },
+                                                    onFailure = { err ->
+                                                        message = err.message ?: "拾取元素失败"
+                                                    },
+                                                )
+                                                inspecting = false
+                                            }
+                                        } else {
+                                            val ws = activeStreamRef.get() ?: return@detectTapGestures
+                                            ws.sendInput(
+                                                buildJsonObject {
+                                                    put("type", "pointerdown")
+                                                    put("x", vx)
+                                                    put("y", vy)
+                                                    put("button", "left")
+                                                    put("buttons", 1)
+                                                    put("click_count", 1)
                                                 },
                                             )
-                                            inspecting = false
+                                            ws.sendInput(
+                                                buildJsonObject {
+                                                    put("type", "pointerup")
+                                                    put("x", vx)
+                                                    put("y", vy)
+                                                    put("button", "left")
+                                                    put("buttons", 0)
+                                                    put("click_count", 1)
+                                                },
+                                            )
                                         }
-                                    } else {
-                                        val ws = activeStreamRef.get() ?: return@detectTapGestures
-                                        ws.sendInput(
-                                            buildJsonObject {
-                                                put("type", "pointerdown")
-                                                put("x", vx)
-                                                put("y", vy)
-                                                put("button", "left")
-                                                put("buttons", 1)
-                                                put("click_count", 1)
-                                            },
-                                        )
-                                        ws.sendInput(
-                                            buildJsonObject {
-                                                put("type", "pointerup")
-                                                put("x", vx)
-                                                put("y", vy)
-                                                put("button", "left")
-                                                put("buttons", 0)
-                                                put("click_count", 1)
-                                            },
-                                        )
-                                    }
-                                }
+                                    },
+                                )
                             }
-                            .pointerInput(pickMode, viewport, stageSizePx) {
+                            .pointerInput(pickMode, viewport, stageSizePx, frameSize) {
                                 if (pickMode) return@pointerInput
-                                detectDragGestures { change, dragAmount ->
-                                    change.consume()
-                                    val mapped = mapTouchToViewport(change.position) ?: return@detectDragGestures
-                                    val (vx, vy) = mapped
-                                    val ws = activeStreamRef.get() ?: return@detectDragGestures
-                                    val scaleFactor = (viewport.height.coerceAtLeast(1) / drawH).toDouble()
+                                val tracker = VelocityTracker()
+                                var pendingDx = 0f
+                                var pendingDy = 0f
+                                var lastAnchor = Offset.Zero
+                                var lastFlushMs = 0L
+
+                                fun flushScroll(pos: Offset) {
+                                    if (pendingDx == 0f && pendingDy == 0f) return
+                                    val mapped = mapTouchToViewport(pos) ?: return
+                                    val ws = activeStreamRef.get() ?: return
+                                    val (deltaX, deltaY) = computeBrowserScrollStep(
+                                        dragDxPx = pendingDx,
+                                        dragDyPx = pendingDy,
+                                        viewportHeight = viewport.height,
+                                        drawHeightPx = drawH,
+                                    )
+                                    pendingDx = 0f
+                                    pendingDy = 0f
                                     ws.sendInput(
                                         buildJsonObject {
                                             put("type", "scroll")
-                                            put("x", vx)
-                                            put("y", vy)
-                                            put("deltaX", -dragAmount.x * scaleFactor * 1.4)
-                                            put("deltaY", -dragAmount.y * scaleFactor * 1.4)
+                                            put("x", mapped.first)
+                                            put("y", mapped.second)
+                                            put("deltaX", deltaX)
+                                            put("deltaY", deltaY)
                                         },
                                     )
                                 }
+
+                                detectDragGestures(
+                                    onDragStart = { startOffset ->
+                                        flingJob?.cancel()
+                                        flingJob = null
+                                        tracker.resetTracking()
+                                        pendingDx = 0f
+                                        pendingDy = 0f
+                                        lastAnchor = startOffset
+                                        lastFlushMs = 0L
+                                    },
+                                    onDragCancel = {
+                                        pendingDx = 0f
+                                        pendingDy = 0f
+                                        tracker.resetTracking()
+                                    },
+                                    onDragEnd = {
+                                        flushScroll(lastAnchor)
+                                        val velocity = tracker.calculateVelocity()
+                                        tracker.resetTracking()
+                                        var vx = velocity.x
+                                        var vy = velocity.y
+                                        if (hypot(vx, vy) > 180f) {
+                                            val anchorMapped = mapTouchToViewport(lastAnchor)
+                                            if (anchorMapped != null) {
+                                                val (ax, ay) = anchorMapped
+                                                flingJob = scope.launch {
+                                                    var step = 0
+                                                    val dtSec = 0.016f
+                                                    while (step < 55 && hypot(vx, vy) >= 60f) {
+                                                        delay(16L)
+                                                        val ws = activeStreamRef.get() ?: break
+                                                        val (deltaX, deltaY) = computeBrowserScrollStep(
+                                                            dragDxPx = vx * dtSec,
+                                                            dragDyPx = vy * dtSec,
+                                                            viewportHeight = viewport.height,
+                                                            drawHeightPx = drawH,
+                                                        )
+                                                        ws.sendInput(
+                                                            buildJsonObject {
+                                                                put("type", "scroll")
+                                                                put("x", ax)
+                                                                put("y", ay)
+                                                                put("deltaX", deltaX)
+                                                                put("deltaY", deltaY)
+                                                            },
+                                                        )
+                                                        val decayed = decayBrowserFlingVelocity(vx, vy, dtSec)
+                                                        vx = decayed.first
+                                                        vy = decayed.second
+                                                        step++
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    },
+                                    onDrag = { change, dragAmount ->
+                                        change.consume()
+                                        tracker.addPosition(change.uptimeMillis, change.position)
+                                        pendingDx += dragAmount.x
+                                        pendingDy += dragAmount.y
+                                        lastAnchor = change.position
+                                        val nowMs = change.uptimeMillis
+                                        if (lastFlushMs == 0L || nowMs - lastFlushMs >= 16L) {
+                                            flushScroll(change.position)
+                                            lastFlushMs = nowMs
+                                        }
+                                    },
+                                )
                             },
                     ) {
-                        Image(
-                            bitmap = frame.asImageBitmap(),
-                            contentDescription = state.active?.title ?: "浏览器画面",
-                            contentScale = ContentScale.Fit,
+                        BrowserLiveFrameCanvas(
+                            imageState = currentImageState,
                             modifier = Modifier.fillMaxSize(),
                         )
                         // Highlight picked element bounding box on canvas
@@ -1342,6 +1540,31 @@ internal fun WorkbenchBrowserSheet(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun BrowserLiveFrameCanvas(
+    imageState: State<ImageBitmap?>,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier) {
+        val img = imageState.value ?: return@Canvas
+        val bmpW = img.width.toFloat().coerceAtLeast(1f)
+        val bmpH = img.height.toFloat().coerceAtLeast(1f)
+        val boxW = size.width.coerceAtLeast(1f)
+        val boxH = size.height.coerceAtLeast(1f)
+        val scale = min(boxW / bmpW, boxH / bmpH)
+        val drawW = (bmpW * scale).roundToInt().coerceAtLeast(1)
+        val drawH = (bmpH * scale).roundToInt().coerceAtLeast(1)
+        val offX = ((boxW - drawW) / 2f).roundToInt()
+        val offY = ((boxH - drawH) / 2f).roundToInt()
+        drawImage(
+            image = img,
+            dstOffset = IntOffset(offX, offY),
+            dstSize = IntSize(drawW, drawH),
+            filterQuality = FilterQuality.High,
+        )
     }
 }
 

@@ -339,9 +339,11 @@ internal fun LiveShimmerLabel(
 
 internal class VoiceDictationState(
     val listening: Boolean,
+    val transcribing: Boolean = false,
     val rmsLevel: Float,
     val start: () -> Unit,
     val stop: () -> Unit,
+    val cancel: () -> Unit = stop,
 )
 
 @Composable
@@ -351,19 +353,25 @@ internal fun rememberVoiceDictation(
     onNotice: (String) -> Unit,
 ): VoiceDictationState {
     var active by remember { mutableStateOf(false) }
+    var transcribing by remember { mutableStateOf(false) }
     var rmsLevel by remember { mutableFloatStateOf(0f) }
+    var preferSystemSpeech by remember { mutableStateOf(false) }
     val engineRef = remember { arrayOfNulls<SpeechRecognizer>(1) }
+    val streamRef = remember { arrayOfNulls<StreamingVoiceSession>(1) }
     val latestResult by rememberUpdatedState(onResultText)
     val latestNotice by rememberUpdatedState(onNotice)
 
     fun shutdown() {
         active = false
+        transcribing = false
         rmsLevel = 0f
+        runCatching { streamRef[0]?.cancel() }
+        streamRef[0] = null
         runCatching { engineRef[0]?.destroy() }
         engineRef[0] = null
     }
 
-    fun launchSession() {
+    fun launchSystemSpeech() {
         if (!SpeechRecognizer.isRecognitionAvailable(context)) {
             latestNotice("系统未安装语音识别服务")
             return
@@ -436,19 +444,103 @@ internal fun rememberVoiceDictation(
         }
     }
 
+    fun launchServerStreaming() {
+        if (transcribing) return
+        shutdown()
+        latestNotice("")
+        active = true
+        rmsLevel = 0.14f
+        streamRef[0] = StreamingVoiceSession.start(
+            context = context,
+            listener = object : StreamingVoiceListener {
+                override fun onReady() {
+                    active = true
+                    rmsLevel = 0.14f
+                    latestNotice("")
+                }
+
+                override fun onRms(level: Float) {
+                    rmsLevel = level
+                }
+
+                override fun onPartial(text: String) {
+                    if (text.isNotBlank()) {
+                        latestResult(text)
+                    }
+                }
+
+                override fun onFinalizing() {
+                    active = false
+                    rmsLevel = 0f
+                    transcribing = true
+                }
+
+                override fun onFinal(text: String) {
+                    streamRef[0] = null
+                    active = false
+                    transcribing = false
+                    rmsLevel = 0f
+                    if (text.isNotBlank()) {
+                        latestResult(text)
+                    } else {
+                        latestNotice("未识别到语音内容")
+                    }
+                }
+
+                override fun onUnavailable(reason: String) {
+                    streamRef[0] = null
+                    active = false
+                    transcribing = false
+                    rmsLevel = 0f
+                    preferSystemSpeech = true
+                    if (SpeechRecognizer.isRecognitionAvailable(context)) {
+                        latestNotice("服务端未启用 ASR，已切回系统语音识别")
+                        launchSystemSpeech()
+                    } else {
+                        latestNotice(reason.ifBlank { "服务端尚未启用语音识别 (ASR)" })
+                    }
+                }
+
+                override fun onError(message: String) {
+                    streamRef[0] = null
+                    active = false
+                    transcribing = false
+                    rmsLevel = 0f
+                    latestNotice(message.ifBlank { "语音转写失败" })
+                }
+            },
+        )
+    }
+
+    fun launchSession() {
+        if (transcribing) return
+        if (preferSystemSpeech) {
+            launchSystemSpeech()
+        } else {
+            launchServerStreaming()
+        }
+    }
+
     DisposableEffect(Unit) {
         onDispose { shutdown() }
     }
 
     return VoiceDictationState(
         listening = active,
+        transcribing = transcribing,
         rmsLevel = rmsLevel,
         start = ::launchSession,
         stop = {
-            active = false
-            rmsLevel = 0f
-            runCatching { engineRef[0]?.stopListening() }
+            val stream = streamRef[0]
+            if (stream != null) {
+                stream.finish()
+            } else {
+                active = false
+                rmsLevel = 0f
+                runCatching { engineRef[0]?.stopListening() }
+            }
         },
+        cancel = ::shutdown,
     )
 }
 

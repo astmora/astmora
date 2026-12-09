@@ -139,8 +139,14 @@ internal class WorkbenchViewModel : ViewModel() {
     }
 
     fun updateAgent(next: AgentSummary) {
+        var updatedAgents: List<AgentSummary> = emptyList()
         _uiState.update { state ->
-            state.copy(agents = state.agents.map { if (it.id == next.id) next else it })
+            val updated = state.agents.map { if (it.id == next.id) next else it }
+            updatedAgents = updated
+            state.copy(agents = updated)
+        }
+        if (updatedAgents.isNotEmpty()) {
+            WorkbenchCacheDb.writeAgentsAsync(updatedAgents)
         }
     }
 

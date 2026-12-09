@@ -535,6 +535,11 @@ public class AstmoraOverlayService extends Service {
                 }
 
                 @Override
+                public void openVoiceCall(String agentId, String session) {
+                    openAgentVoiceCall(agentId, session);
+                }
+
+                @Override
                 public void openNotificationOriginal(OverlayNotification item) {
                     openNotificationTarget(item);
                 }
@@ -1219,6 +1224,16 @@ public class AstmoraOverlayService extends Service {
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         if (!TextUtils.isEmpty(agentId)) intent.putExtra("reply_agent", agentId);
         if (!TextUtils.isEmpty(session)) intent.putExtra("reply_session", session);
+        startActivity(intent);
+    }
+
+    private void openAgentVoiceCall(String agentId, String session) {
+        Intent intent = new Intent(this, MainActivity.class);
+        intent.setAction(Intent.ACTION_VIEW);
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        intent.putExtra("reply_agent", TextUtils.isEmpty(agentId) ? "intelligence-hub" : agentId);
+        intent.putExtra("reply_session", TextUtils.isEmpty(session) || session.startsWith("overlay:") ? "main" : session);
+        intent.putExtra("open_voice_call", true);
         startActivity(intent);
     }
 

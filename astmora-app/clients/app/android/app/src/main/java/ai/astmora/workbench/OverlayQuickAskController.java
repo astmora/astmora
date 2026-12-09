@@ -57,6 +57,7 @@ import java.util.Locale;
 public final class OverlayQuickAskController {
     public interface HostCallbacks {
         void openWorkbench(String agentId, String session);
+        void openVoiceCall(String agentId, String session);
         void openNotificationOriginal(AstmoraOverlayService.OverlayNotification item);
         void onOpenSelectionSheet(String text);
         void onDismissed();
@@ -97,7 +98,10 @@ public final class OverlayQuickAskController {
     private OverlayAgentClient.ActiveCall activeCall;
 
     private SpeechRecognizer speechRecognizer;
+    private StreamingVoiceSession streamingVoiceSession;
     private boolean listeningVoice;
+    private boolean transcribingVoice;
+    private boolean preferSystemSpeech;
 
     public OverlayQuickAskController(Context context, WindowManager windowManager, HostCallbacks host) {
         this.context = context;
@@ -320,6 +324,20 @@ public final class OverlayQuickAskController {
             openLp.rightMargin = dp(5);
             header.addView(openOrig, openLp);
         }
+
+        TextView voiceCallChip = makeChip("通话", false);
+        voiceCallChip.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            String agent = currentAgent;
+            String session = (currentSession == null || currentSession.startsWith("overlay:"))
+                ? "main"
+                : currentSession;
+            dismiss();
+            if (host != null) host.openVoiceCall(agent, session);
+        });
+        LinearLayout.LayoutParams callLp = new LinearLayout.LayoutParams(-2, -2);
+        callLp.rightMargin = dp(5);
+        header.addView(voiceCallChip, callLp);
 
         expandToggleChip = makeChip("⤢", false);
         expandToggleChip.setOnClickListener(v -> {
@@ -876,8 +894,15 @@ public final class OverlayQuickAskController {
     }
 
     private void toggleVoiceRecognition() {
+        if (transcribingVoice) {
+            return;
+        }
         if (listeningVoice) {
-            stopVoiceRecognition();
+            if (streamingVoiceSession != null) {
+                streamingVoiceSession.finish();
+            } else {
+                stopVoiceRecognition();
+            }
             return;
         }
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
@@ -885,6 +910,106 @@ public final class OverlayQuickAskController {
             Toast.makeText(context, "请先在系统应用权限中开启「麦克风」权限", Toast.LENGTH_SHORT).show();
             return;
         }
+        if (!preferSystemSpeech) {
+            startServerStreamingVoice();
+            return;
+        }
+        startSystemSpeechRecognition();
+    }
+
+    private void startServerStreamingVoice() {
+        stopVoiceRecognition();
+        listeningVoice = true;
+        if (voiceButton != null) {
+            styleChip(voiceButton, true);
+            voiceButton.setText("⏹");
+        }
+        if (statusView != null) statusView.setText("正在实时聆听，请说话…");
+
+        streamingVoiceSession = StreamingVoiceSession.start(context, new StreamingVoiceListener() {
+            @Override
+            public void onReady() {
+                listeningVoice = true;
+                if (statusView != null) statusView.setText("正在实时聆听，点 ⏹ 结束发送…");
+            }
+
+            @Override
+            public void onRms(float level) {}
+
+            @Override
+            public void onPartial(String text) {
+                if (!TextUtils.isEmpty(text) && inputField != null) {
+                    inputField.setText(text);
+                    inputField.setSelection(text.length());
+                }
+            }
+
+            @Override
+            public void onFinalizing() {
+                listeningVoice = false;
+                transcribingVoice = true;
+                if (voiceButton != null) {
+                    styleChip(voiceButton, false);
+                    voiceButton.setText("🎙");
+                }
+                if (statusView != null) statusView.setText("正在精修语音…");
+            }
+
+            @Override
+            public void onFinal(String text) {
+                streamingVoiceSession = null;
+                listeningVoice = false;
+                transcribingVoice = false;
+                if (voiceButton != null) {
+                    styleChip(voiceButton, false);
+                    voiceButton.setText("🎙");
+                }
+                if (!TextUtils.isEmpty(text)) {
+                    String spoken = text.trim();
+                    if (inputField != null) {
+                        inputField.setText(spoken);
+                        inputField.setSelection(spoken.length());
+                    }
+                    submitQuickAsk();
+                } else if (statusView != null) {
+                    statusView.setText("未识别到语音内容，可重试或直接输入");
+                }
+            }
+
+            @Override
+            public void onUnavailable(String reason) {
+                streamingVoiceSession = null;
+                listeningVoice = false;
+                transcribingVoice = false;
+                preferSystemSpeech = true;
+                if (voiceButton != null) {
+                    styleChip(voiceButton, false);
+                    voiceButton.setText("🎙");
+                }
+                if (SpeechRecognizer.isRecognitionAvailable(context)) {
+                    startSystemSpeechRecognition();
+                } else if (statusView != null) {
+                    statusView.setText(TextUtils.isEmpty(reason) ? "服务端未启用 ASR" : reason);
+                }
+            }
+
+            @Override
+            public void onError(String message) {
+                streamingVoiceSession = null;
+                listeningVoice = false;
+                transcribingVoice = false;
+                if (voiceButton != null) {
+                    styleChip(voiceButton, false);
+                    voiceButton.setText("🎙");
+                }
+                if (statusView != null) {
+                    statusView.setText(TextUtils.isEmpty(message) ? "语音转写失败，请重试" : message);
+                }
+            }
+        });
+    }
+
+    private void startSystemSpeechRecognition() {
         if (!SpeechRecognizer.isRecognitionAvailable(context)) {
             Toast.makeText(context, "当前系统未安装语音识别服务", Toast.LENGTH_SHORT).show();
             return;
@@ -966,6 +1091,13 @@ public final class OverlayQuickAskController {
 
     private void stopVoiceRecognition() {
         listeningVoice = false;
+        transcribingVoice = false;
+        if (streamingVoiceSession != null) {
+            try {
+                streamingVoiceSession.cancel();
+            } catch (Exception ignored) {}
+            streamingVoiceSession = null;
+        }
         if (voiceButton != null) {
             styleChip(voiceButton, false);
             voiceButton.setText("🎙");

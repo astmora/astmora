@@ -11,6 +11,7 @@ data class WorkbenchNotificationRoute(
     val decisionKind: String = "",
     val decisionId: String = "",
     val groupId: String = "",
+    val openVoiceCall: Boolean = false,
 )
 
 data class WorkbenchIncomingShare(
@@ -23,9 +24,12 @@ fun Intent.workbenchNotificationRoute(): WorkbenchNotificationRoute? {
     val decisionKind = getStringExtra("decision_kind")?.trim().orEmpty()
     val decisionId = getStringExtra("decision_id")?.trim().orEmpty()
     val groupId = getStringExtra("group_id")?.trim().orEmpty()
+    val openVoiceCall = getBooleanExtra("open_voice_call", false)
     val agent = getStringExtra("reply_agent")?.trim().orEmpty()
+        .ifEmpty { if (openVoiceCall) INTELLIGENCE_HUB_AGENT_ID else "" }
     val rawSession = getStringExtra("reply_session")?.trim().orEmpty()
-    if (groupId.isEmpty() && decisionId.isEmpty() && (agent.isEmpty() || rawSession.isEmpty())) return null
+        .ifEmpty { if (openVoiceCall) "main" else "" }
+    if (!openVoiceCall && groupId.isEmpty() && decisionId.isEmpty() && (agent.isEmpty() || rawSession.isEmpty())) return null
     val session = if (rawSession.isEmpty() || rawSession == "user:$agent") "main" else rawSession
     return WorkbenchNotificationRoute(
         agentId = agent,
@@ -34,6 +38,7 @@ fun Intent.workbenchNotificationRoute(): WorkbenchNotificationRoute? {
         decisionKind = decisionKind,
         decisionId = decisionId,
         groupId = groupId,
+        openVoiceCall = openVoiceCall,
     )
 }
 

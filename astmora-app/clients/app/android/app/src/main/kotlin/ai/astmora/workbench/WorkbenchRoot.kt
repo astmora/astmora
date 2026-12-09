@@ -82,6 +82,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PagerDefaults
+import androidx.compose.foundation.pager.PagerSnapDistance
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -127,6 +131,7 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -380,6 +385,36 @@ fun WorkbenchRoot(
         }
     }
 
+    var rootVoiceCallTarget by remember { mutableStateOf<Triple<String, String, String>?>(null) }
+    var pendingRootVoiceTarget by remember { mutableStateOf<Triple<String, String, String>?>(null) }
+    val rootVoiceMicLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        val pending = pendingRootVoiceTarget
+        pendingRootVoiceTarget = null
+        if (granted && pending != null) {
+            rootVoiceCallTarget = pending
+        }
+    }
+
+    fun launchRootVoiceCall(agentId: String, sessionId: String, agentName: String) {
+        val target = Triple(
+            agentId.ifBlank { INTELLIGENCE_HUB_AGENT_ID },
+            sessionId.ifBlank { "main" },
+            agentName.ifBlank { "智能中枢" },
+        )
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            rootVoiceCallTarget = target
+        } else {
+            pendingRootVoiceTarget = target
+            rootVoiceMicLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
     fun openAgent(id: String, session: String = "") {
         haptics.tick()
         activeGroup = null
@@ -411,6 +446,21 @@ fun WorkbenchRoot(
                     name = "群聊 ${route.groupId.take(8)}",
                 )
             }
+            onNotificationRouteHandled()
+            return@LaunchedEffect
+        }
+        if (route.openVoiceCall) {
+            val resolvedId = route.agentId.ifBlank { INTELLIGENCE_HUB_AGENT_ID }
+            val target = uiState.agents.firstOrNull { it.id == resolvedId }
+            val session = route.sessionId.ifBlank { "main" }
+            if (target != null) {
+                openAgent(resolvedId, session.takeIf { target.windows.contains(it) }.orEmpty())
+            }
+            launchRootVoiceCall(
+                agentId = resolvedId,
+                sessionId = session,
+                agentName = target?.let { displayName(it) } ?: "智能中枢",
+            )
             onNotificationRouteHandled()
             return@LaunchedEffect
         }
@@ -793,6 +843,19 @@ fun WorkbenchRoot(
         }
     }
 
+    val activeRootVoice = rootVoiceCallTarget
+    if (activeRootVoice != null) {
+        VoiceCallSheet(
+            agentId = activeRootVoice.first,
+            agentName = activeRootVoice.third,
+            sessionId = activeRootVoice.second,
+            onDismiss = { rootVoiceCallTarget = null },
+            onTurnCompleted = {
+                rootScope.launch { viewModel.reloadAgents() }
+            },
+        )
+    }
+
     if (commandPaletteOpen) {
         CommandPaletteDialog(
             agents = uiState.agents,
@@ -1069,7 +1132,7 @@ internal object ChatTranscriptCache {
     private fun key(agentId: String, session: String) = agentId + "\u0000" + session
 }
 
-private enum class MessageFilter { All, Active, Running }
+internal enum class MessageFilter { All, Active, Running }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -1300,25 +1363,10 @@ private fun MessagesScreen(
         }
     }
     val visible = remember(sorted, resolvedPreviews, query, filter) {
-        val needle = query.trim().lowercase(Locale.getDefault())
-        sorted.filter { agent ->
-            val matchesQuery = needle.isBlank() || listOf(
-                displayName(agent),
-                agent.nickname,
-                agent.name,
-                agent.role,
-                agent.id,
-            )
-                .joinToString(" ")
-                .lowercase(Locale.getDefault())
-                .contains(needle)
-            val matchesFilter = when (filter) {
-                MessageFilter.All -> true
-                MessageFilter.Active -> agent.status == "running" || !resolvedPreviews[agent.id]?.text.isNullOrBlank()
-                MessageFilter.Running -> agent.status == "running"
-            }
-            matchesQuery && matchesFilter
-        }
+        filterVisibleAgents(sorted, resolvedPreviews, query, filter)
+    }
+    val (pinnedHub, remainingVisible) = remember(visible) {
+        splitPinnedHubAgent(visible)
     }
 
     LaunchedEffect(
@@ -1594,6 +1642,32 @@ private fun MessagesScreen(
                 contentPadding = PaddingValues(start = 12.dp, top = 4.dp, end = 12.dp, bottom = 20.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
+                if (pinnedHub != null) {
+                    item(key = "pinned-hub-${pinnedHub.id}") {
+                        Box(
+                            modifier = Modifier.animateItem(
+                                fadeInSpec = tween(durationMillis = 180),
+                                fadeOutSpec = tween(durationMillis = 140),
+                                placementSpec = spring(
+                                    dampingRatio = Spring.DampingRatioNoBouncy,
+                                    stiffness = Spring.StiffnessMediumLow,
+                                ),
+                            ),
+                        ) {
+                            val preview = resolvedPreview(pinnedHub)
+                            val draftEntry = WorkbenchDraftStore.previewDraftForAgent(pinnedHub, mainSession(pinnedHub))
+                            AgentListRow(
+                                agent = pinnedHub,
+                                preview = preview?.text.orEmpty(),
+                                draftPreview = draftEntry?.second.orEmpty(),
+                                at = preview?.at.orEmpty(),
+                                selected = pinnedHub.id == selectedAgentId,
+                                pinned = true,
+                                onClick = { onOpenAgent(pinnedHub.id, "") },
+                            )
+                        }
+                    }
+                }
                 if (query.isBlank() && filter == MessageFilter.All) {
                     item(key = "service-notices-pinned") {
                         ServiceNoticesPinnedRow(
@@ -1651,7 +1725,7 @@ private fun MessagesScreen(
                         )
                     }
                 }
-                itemsIndexed(visible, key = { _, item -> item.id }) { _, agent ->
+                itemsIndexed(remainingVisible, key = { _, item -> item.id }) { _, agent ->
                     Box(
                         modifier = Modifier.animateItem(
                             fadeInSpec = tween(durationMillis = 180),
@@ -1968,19 +2042,25 @@ private fun AgentListRow(
     draftPreview: String = "",
     at: String,
     selected: Boolean,
+    pinned: Boolean = false,
     onClick: () -> Unit,
 ) {
     val colors = LocalWorkbenchColors.current
     val title = displayName(agent)
     val running = agent.status == "running"
     val rowBackground by animateColorAsState(
-        targetValue = if (selected) colors.sidebarSelected else colors.card.copy(alpha = 0.72f),
+        targetValue = when {
+            selected -> colors.sidebarSelected
+            pinned -> colors.brand.copy(alpha = 0.06f)
+            else -> colors.card.copy(alpha = 0.72f)
+        },
         animationSpec = tween(durationMillis = 160),
         label = "agent-row-bg",
     )
     val rowBorder = when {
         selected -> colors.borderAccent
         running -> colors.statusRunning.copy(alpha = 0.42f)
+        pinned -> colors.brandBright.copy(alpha = 0.30f)
         else -> colors.border.copy(alpha = 0.65f)
     }
     val cleanedPreview = cleanPreview(preview)
@@ -2029,7 +2109,20 @@ private fun AgentListRow(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false),
                     )
-                    if (agent.id == "intelligence-hub" || agent.coordinatorEnabled) {
+                    if (pinned) {
+                        Text(
+                            text = "置顶",
+                            color = colors.statusWarning,
+                            fontSize = 10.sp,
+                            lineHeight = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(colors.statusWarning.copy(alpha = 0.14f))
+                                .padding(horizontal = 5.dp, vertical = 2.dp),
+                        )
+                    }
+                    if (agent.id == INTELLIGENCE_HUB_AGENT_ID || agent.coordinatorEnabled) {
                         Text(
                             text = "主控",
                             color = colors.brandBright,
@@ -2042,9 +2135,10 @@ private fun AgentListRow(
                                 .padding(horizontal = 6.dp, vertical = 2.dp),
                         )
                     }
-                    if (agent.windows.size > 1) {
+                    val activeWinCount = visibleActiveSessionCount(agent)
+                    if (activeWinCount > 1) {
                         Text(
-                            text = "${agent.windows.size} 窗",
+                            text = "$activeWinCount 会话",
                             color = colors.mutedForeground,
                             fontSize = 10.sp,
                             lineHeight = 12.sp,
@@ -2862,6 +2956,12 @@ private fun ChatScreen(
         if (effectiveSending || message.isBlank() || session.isBlank()) return
         val targetAgentId = agent.id
         val targetSession = session
+        if (targetSession.startsWith("chat-") && agent.windowTitles[targetSession].isNullOrBlank()) {
+            val autoTitle = deriveAutoSessionTitle(message)
+            if (autoTitle.isNotBlank()) {
+                onAgentUpdate(agent.copy(windowTitles = agent.windowTitles + (targetSession to autoTitle)))
+            }
+        }
         haptics.tap()
         followBottom = true
         hasUnreadReply = false
@@ -2985,6 +3085,9 @@ private fun ChatScreen(
                     reloadJournal(targetAgentId, targetSession)
                     reloadBoard()
                     reloadContextTelemetry(targetSession)
+                    scope.launch {
+                        WorkbenchApi.agentSummary(targetAgentId).onSuccess { onAgentUpdate(it) }
+                    }
                     updateSessionTurn(targetSession) {
                         it.copy(pending = "", sending = false, liveSteps = emptyList())
                     }
@@ -3213,35 +3316,138 @@ private fun ChatScreen(
     val onForkMessage = remember(agent.id) { { messageId: String -> forkBridge.action(messageId) } }
 
     val windows = agent.windows.ifEmpty { listOf(session) }
-    var processOpen by remember(agent.id) { mutableStateOf(false) }
+    val processPagerState = rememberPagerState(initialPage = 0, pageCount = { 2 })
+    val processSnapSpec = remember {
+        spring<Float>(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = Spring.StiffnessMediumLow,
+        )
+    }
+    val processDrawerOpen by remember {
+        derivedStateOf {
+            isProcessDrawerInteractiveOpen(
+                currentPage = processPagerState.currentPage,
+                targetPage = processPagerState.targetPage,
+            )
+        }
+    }
+    val processProgress by remember {
+        derivedStateOf {
+            computeProcessDrawerProgress(
+                currentPage = processPagerState.currentPage,
+                currentPageOffsetFraction = processPagerState.currentPageOffsetFraction,
+            )
+        }
+    }
     var windowsOpen by remember(agent.id) { mutableStateOf(false) }
+    var refreshingSessions by remember(agent.id) { mutableStateOf(false) }
     var closingId by remember(agent.id) { mutableStateOf("") }
     var createOpen by remember(agent.id) { mutableStateOf(false) }
     var createTitle by remember(agent.id) { mutableStateOf("") }
+    var createError by remember(agent.id) { mutableStateOf("") }
     var creating by remember(agent.id) { mutableStateOf(false) }
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    LaunchedEffect(processPagerState) {
+        var lastSettled = processPagerState.settledPage
+        snapshotFlow { processPagerState.settledPage }.collect { page ->
+            if (page != lastSettled) {
+                lastSettled = page
+                haptics.tick()
+            }
+            if (page == 1) {
+                keyboardController?.hide()
+                focusManager.clearFocus()
+                windowsOpen = false
+                closingId = ""
+            }
+        }
+    }
+    LaunchedEffect(processPagerState) {
+        snapshotFlow {
+            shouldDismissImeForProcessSwipe(
+                isScrolling = processPagerState.isScrollInProgress,
+                currentPage = processPagerState.currentPage,
+                offsetFraction = processPagerState.currentPageOffsetFraction,
+            )
+        }.collect { dismiss ->
+            if (dismiss) {
+                keyboardController?.hide()
+                focusManager.clearFocus()
+            }
+        }
+    }
+    fun openProcessDrawer() {
+        keyboardController?.hide()
+        focusManager.clearFocus()
+        windowsOpen = false
+        closingId = ""
+        scope.launch {
+            processPagerState.animateScrollToPage(1, animationSpec = processSnapSpec)
+        }
+    }
+    fun closeProcessDrawer() {
+        scope.launch {
+            processPagerState.animateScrollToPage(0, animationSpec = processSnapSpec)
+        }
+    }
+    LaunchedEffect(agent.id, serverConfigRevision) {
+        WorkbenchApi.agentSummary(agent.id).onSuccess { onAgentUpdate(it) }
+    }
+    LaunchedEffect(windowsOpen) {
+        if (windowsOpen) {
+            refreshingSessions = true
+            try {
+                WorkbenchApi.agentSummary(agent.id).onSuccess { onAgentUpdate(it) }
+            } finally {
+                refreshingSessions = false
+            }
+        }
+    }
+    fun openSessionSheet() {
+        keyboardController?.hide()
+        focusManager.clearFocus()
+        if (processPagerState.currentPage != 0) {
+            closeProcessDrawer()
+        }
+        closingId = ""
+        windowsOpen = true
+    }
     fun openCreateDialog() {
-        if (effectiveSending || creating) return
+        if (creating) return
+        keyboardController?.hide()
+        focusManager.clearFocus()
         createTitle = ""
+        createError = ""
         windowsOpen = false
         closingId = ""
         createOpen = true
     }
-    fun createSession() {
-        val title = createTitle.trim()
-        if (title.isBlank() || creating) return
+    fun createSession(rawTitle: String = createTitle) {
+        val title = rawTitle.trim()
+        if (creating) return
         creating = true
+        createError = ""
         scope.launch {
-            WorkbenchApi.openWindow(agent.id, title).fold(
-                onSuccess = { next ->
-                    onAgentUpdate(next)
-                    val created = next.windows.lastOrNull()
-                    if (created != null && !isMainSessionId(agent.id, created)) session = created
-                    createOpen = false
-                    settingsError = ""
-                },
-                onFailure = { settingsError = it.message ?: "新建会话失败" },
-            )
-            creating = false
+            try {
+                WorkbenchApi.openWindow(agent.id, title).fold(
+                    onSuccess = { next ->
+                        onAgentUpdate(next)
+                        val created = next.windows.lastOrNull()
+                        if (created != null && !isMainSessionId(agent.id, created)) session = created
+                        createOpen = false
+                        createError = ""
+                        settingsError = ""
+                    },
+                    onFailure = {
+                        val msg = it.message ?: "新建会话失败"
+                        createError = msg
+                        if (!createOpen) settingsError = msg
+                    },
+                )
+            } finally {
+                creating = false
+            }
         }
     }
     fun confirmClose(id: String) {
@@ -3257,15 +3463,14 @@ private fun ChatScreen(
             )
         }
     }
-    BackHandler(enabled = processOpen || windowsOpen) {
+    BackHandler(enabled = processDrawerOpen || windowsOpen) {
         if (windowsOpen) {
             windowsOpen = false
             closingId = ""
         } else {
-            processOpen = false
+            closeProcessDrawer()
         }
     }
-    val focusManager = LocalFocusManager.current
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
@@ -3277,7 +3482,7 @@ private fun ChatScreen(
             ),
     ) {
         val permanentProcessSidebar = maxWidth >= 840.dp
-        val sessionSheetHeight = maxHeight * 0.6f
+        val sessionSheetHeight = maxHeight * 0.72f
         val sidebarSteps = if (sending || (!sending && remoteRun?.sending == true)) {
             if (sending) liveSteps else remoteRun?.steps.orEmpty()
         } else {
@@ -3303,17 +3508,19 @@ private fun ChatScreen(
         }
 
         Box(modifier = Modifier.fillMaxSize()) {
-        Row(modifier = Modifier.fillMaxSize()) {
+        @Composable
+        fun ChatMainPane(paneModifier: Modifier) {
     Column(
-        modifier = Modifier
-            .weight(1f)
+        modifier = paneModifier
             .fillMaxHeight()
             .background(colors.chat),
     ) {
         val chatScrolled by remember {
             derivedStateOf { listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 8 }
         }
-        PhoneBar(
+            val visibleSessionCount = remember(agent) { visibleActiveSessionCount(agent) }
+            val isCurrentMain = isMainSessionId(agent.id, session)
+            PhoneBar(
             surface = colors.chat,
             bottomBorder = chatScrolled,
             navigation = {
@@ -3349,45 +3556,28 @@ private fun ChatScreen(
                 }
             },
             title = displayName(agent),
-            subtitle = if (session == mainSession(agent)) {
-                agentSubtitle(agent).ifBlank { sessionLabel(agent.id, session, agent.windowTitles) }
+            subtitle = if (isCurrentMain) {
+                val roleSub = agentSubtitle(agent)
+                when {
+                    visibleSessionCount > 1 && roleSub.isNotBlank() -> "主会话 · $roleSub"
+                    roleSub.isNotBlank() -> roleSub
+                    else -> "主会话"
+                }
             } else {
                 sessionLabel(agent.id, session, agent.windowTitles)
             },
             onTitle = {
                 haptics.tick()
-                processOpen = false
-                windowsOpen = true
+                openSessionSheet()
             },
             actions = {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     val boardActiveCount = boardSnapshot?.counts?.let {
                         it.activeDags + it.suspendedTotal + it.busyWindows
                     } ?: 0
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(32.dp)
-                            .clip(CircleShape)
-                            .background(
-                                if (browserBanner != null) colors.brand.copy(alpha = 0.16f)
-                                else colors.muted.copy(alpha = 0.65f),
-                            )
-                            .bouncyClickable(pressedScale = 0.90f) {
-                                haptics.tick()
-                                browserOpen = true
-                            },
-                    ) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_lucide_globe),
-                            contentDescription = "打开工作台浏览器",
-                            tint = if (browserBanner != null) colors.brandBright else colors.foreground,
-                            modifier = Modifier.size(15.dp),
-                        )
-                    }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -3406,7 +3596,7 @@ private fun ChatScreen(
                                     reloadContextTelemetry()
                                 }
                             }
-                            .padding(horizontal = 10.dp),
+                            .padding(horizontal = 8.dp),
                     ) {
                         Text(
                             text = if (boardActiveCount > 0) "看板 $boardActiveCount" else "看板",
@@ -3417,56 +3607,92 @@ private fun ChatScreen(
                     }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                         modifier = Modifier
                             .height(32.dp)
                             .clip(RoundedCornerShape(999.dp))
-                            .background(colors.muted.copy(alpha = 0.65f))
-                            .bouncyClickable(pressedScale = 0.92f) {
-                                processOpen = false
-                                windowsOpen = true
-                            }
-                            .padding(horizontal = 10.dp),
+                            .background(colors.muted.copy(alpha = 0.65f)),
                     ) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_lucide_message_square),
-                            contentDescription = "打开会话列表",
-                            tint = colors.mutedForeground,
-                            modifier = Modifier.size(13.dp),
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .bouncyClickable(pressedScale = 0.92f) {
+                                    haptics.tick()
+                                    openSessionSheet()
+                                }
+                                .padding(start = 8.dp, end = 6.dp),
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_lucide_message_square),
+                                contentDescription = "打开会话列表",
+                                tint = colors.mutedForeground,
+                                modifier = Modifier.size(13.dp),
+                            )
+                            Text(
+                                text = "$visibleSessionCount",
+                                color = colors.foreground,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .width(1.dp)
+                                .height(16.dp)
+                                .background(colors.border),
                         )
-                        Text(
-                            text = "${maxOf(windows.size, 1)}",
-                            color = colors.foreground,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .bouncyClickable(enabled = !creating, pressedScale = 0.88f) {
+                                    haptics.tick()
+                                    openCreateDialog()
+                                }
+                                .padding(start = 6.dp, end = 8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Add,
+                                contentDescription = "新建会话",
+                                tint = colors.brandBright.copy(alpha = if (creating) 0.4f else 1f),
+                                modifier = Modifier.size(15.dp),
+                            )
+                        }
                     }
                     if (!permanentProcessSidebar) {
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
-                                .size(34.dp)
+                                .size(32.dp)
                                 .clip(CircleShape)
                                 .background(
-                                    if (effectiveSending) colors.brand.copy(alpha = 0.16f) else colors.muted.copy(alpha = 0.65f),
+                                    if (effectiveSending || processDrawerOpen || browserBanner != null) {
+                                        colors.brand.copy(alpha = 0.16f)
+                                    } else {
+                                        colors.muted.copy(alpha = 0.65f)
+                                    },
                                 )
                                 .bouncyClickable(pressedScale = 0.90f) {
-                                    windowsOpen = false
-                                    processOpen = true
+                                    haptics.tick()
+                                    openProcessDrawer()
                                 },
                         ) {
                             Icon(
                                 painter = painterResource(R.drawable.ic_lucide_panel_right),
                                 contentDescription = "打开执行过程",
-                                tint = if (effectiveSending) colors.brandBright else colors.foreground,
-                                modifier = Modifier.size(16.dp),
+                                tint = if (effectiveSending || processDrawerOpen || browserBanner != null) {
+                                    colors.brandBright
+                                } else {
+                                    colors.foreground
+                                },
+                                modifier = Modifier.size(15.dp),
                             )
                         }
                     }
                 }
             },
         )
-        val keyboardController = LocalSoftwareKeyboardController.current
         val chatScrollNestedConnection = remember(listState, focusManager, keyboardController) {
             object : NestedScrollConnection {
                 override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
@@ -3505,11 +3731,10 @@ private fun ChatScreen(
                 )
             }
         }
-        val onOpenProcessDrawer = remember(haptics) {
+        val onOpenProcessDrawer = remember(haptics, processPagerState) {
             {
                 haptics.tick()
-                windowsOpen = false
-                processOpen = true
+                openProcessDrawer()
             }
         }
         val onQuoteMessage = remember(haptics) { { raw: String -> quoteSnippet(raw) } }
@@ -3733,8 +3958,8 @@ private fun ChatScreen(
                             agentSeed = agent.id,
                             composing = liveAnswer.isNotBlank(),
                             onClick = {
-                                windowsOpen = false
-                                processOpen = true
+                                haptics.tick()
+                                openProcessDrawer()
                             },
                         )
                     }
@@ -3949,6 +4174,7 @@ private fun ChatScreen(
             onAcpMode = ::saveWindowAcpMode,
             onAcpModel = ::saveWindowAcpModel,
             onRefreshAcp = { provider, dev -> probeAcpModels(provider, refresh = true, explicitDevice = dev) },
+            onVoiceTurnCompleted = { scope.launch { reloadJournal() } },
             onSlashCommand = { parsed ->
                 when (parsed.spec.id) {
                     "model" -> {
@@ -3956,8 +4182,9 @@ private fun ChatScreen(
                     }
                     "new" -> {
                         if (parsed.arg.isNotBlank()) {
-                            createTitle = parsed.arg.take(24)
-                            createSession()
+                            val titleArg = parsed.arg.take(48)
+                            createTitle = titleArg
+                            createSession(titleArg)
                         } else {
                             openCreateDialog()
                         }
@@ -3985,70 +4212,76 @@ private fun ChatScreen(
             },
         )
         }
+        }
 
         if (permanentProcessSidebar) {
-            ExecutionProcessPanel(
-                runs = processRuns,
-                sending = effectiveSending,
-                onClose = null,
-                drawerMode = false,
-                headerContent = {
-                    KernelTelemetryCard(
-                        agentId = agent.id,
-                        sessionId = session,
-                        live = effectiveSending,
-                    )
-                },
-                modifier = Modifier
-                    .fillMaxHeight()
-                    .width(360.dp),
-            )
-        }
-        }
-
-        if (!permanentProcessSidebar) {
-            AnimatedVisibility(
-                visible = processOpen,
-                enter = fadeIn(animationSpec = tween(durationMillis = 180)),
-                exit = fadeOut(animationSpec = tween(durationMillis = 120)),
-                modifier = Modifier.fillMaxSize(),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color.Black.copy(alpha = 0.5f))
-                        .pointerInput(Unit) {
-                            detectTapGestures {
-                                processOpen = false
-                            }
-                        },
-                )
-            }
-            AnimatedVisibility(
-                visible = processOpen,
-                enter = slideInHorizontally(animationSpec = spring(stiffness = Spring.StiffnessMediumLow)) { it },
-                exit = slideOutHorizontally(animationSpec = spring(stiffness = Spring.StiffnessMediumLow)) { it },
-                modifier = Modifier
-                    .align(Alignment.CenterEnd)
-                    .fillMaxHeight()
-                    .fillMaxWidth(0.92f)
-                    .widthIn(max = 416.dp)
-                    .pointerInput(Unit) { detectTapGestures { } },
-            ) {
+            Row(modifier = Modifier.fillMaxSize()) {
+                ChatMainPane(paneModifier = Modifier.weight(1f))
                 ExecutionProcessPanel(
                     runs = processRuns,
                     sending = effectiveSending,
-                    onClose = { processOpen = false },
-                    drawerMode = true,
+                    onClose = null,
+                    drawerMode = false,
+                    hasBrowserActivity = browserBanner != null,
+                    onOpenBrowser = { browserOpen = true },
                     headerContent = {
                         KernelTelemetryCard(
                             agentId = agent.id,
                             sessionId = session,
                             live = effectiveSending,
+                            active = true,
                         )
                     },
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .width(360.dp),
                 )
+            }
+        } else {
+            val pagerFling = PagerDefaults.flingBehavior(
+                state = processPagerState,
+                pagerSnapDistance = PagerSnapDistance.atMost(1),
+                snapPositionalThreshold = 0.28f,
+                snapAnimationSpec = processSnapSpec,
+            )
+            HorizontalPager(
+                state = processPagerState,
+                userScrollEnabled = !windowsOpen && !boardDialogOpen && !browserOpen && !createOpen && actionSheetLine == null,
+                beyondViewportPageCount = 1,
+                flingBehavior = pagerFling,
+                modifier = Modifier.fillMaxSize(),
+            ) { page ->
+                if (page == 0) {
+                    ChatMainPane(
+                        paneModifier = Modifier
+                            .fillMaxSize()
+                            .drawWithContent {
+                                drawContent()
+                                val dimAlpha = computeProcessDrawerScrimAlpha(processProgress)
+                                if (dimAlpha > 0.001f) {
+                                    drawRect(Color.Black.copy(alpha = dimAlpha))
+                                }
+                            },
+                    )
+                } else {
+                    ExecutionProcessPanel(
+                        runs = processRuns,
+                        sending = effectiveSending,
+                        onClose = ::closeProcessDrawer,
+                        drawerMode = true,
+                        hasBrowserActivity = browserBanner != null,
+                        onOpenBrowser = { browserOpen = true },
+                        headerContent = {
+                            KernelTelemetryCard(
+                                agentId = agent.id,
+                                sessionId = session,
+                                live = effectiveSending,
+                                active = processProgress > 0.01f,
+                            )
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
             }
         }
 
@@ -4089,9 +4322,11 @@ private fun ChatScreen(
                 windows = windows,
                 titles = agent.windowTitles,
                 statuses = agent.windowStatuses,
+                meta = agent.windowMeta,
                 session = session,
                 closing = closingId,
-                creatingDisabled = effectiveSending || creating,
+                refreshing = refreshingSessions,
+                creatingDisabled = creating,
                 maxHeight = sessionSheetHeight,
                 onDismiss = {
                     windowsOpen = false
@@ -4103,6 +4338,7 @@ private fun ChatScreen(
                     closingId = ""
                 },
                 onAskClose = { closingId = it },
+                onCancelClose = { closingId = "" },
                 onConfirmClose = ::confirmClose,
                 onCreate = ::openCreateDialog,
             )
@@ -4111,9 +4347,13 @@ private fun ChatScreen(
             NewSessionDialog(
                 title = createTitle,
                 creating = creating,
-                onTitle = { createTitle = it.take(24) },
+                error = createError,
+                onTitle = {
+                    createTitle = it.take(48)
+                    if (createError.isNotEmpty()) createError = ""
+                },
                 onDismiss = { if (!creating) createOpen = false },
-                onCreate = ::createSession,
+                onCreate = { createSession() },
             )
         }
         if (boardDialogOpen) {
@@ -4152,6 +4392,8 @@ private fun ChatScreen(
                 initialUrl = browserInitialUrl,
                 onInsertToChat = { snippet ->
                     starterFill = System.nanoTime() to snippet
+                    browserOpen = false
+                    closeProcessDrawer()
                 },
                 onDismiss = { browserOpen = false },
             )
@@ -4546,25 +4788,64 @@ private fun SessionSheet(
     windows: List<String>,
     titles: Map<String, String>,
     statuses: Map<String, String>,
+    meta: Map<String, SessionWindowMeta>,
     session: String,
     closing: String,
+    refreshing: Boolean = false,
     creatingDisabled: Boolean,
     maxHeight: Dp,
     onDismiss: () -> Unit = {},
     onSelect: (String) -> Unit,
     onAskClose: (String) -> Unit,
+    onCancelClose: () -> Unit = {},
     onConfirmClose: (String) -> Unit,
     onCreate: () -> Unit,
 ) {
     val colors = LocalWorkbenchColors.current
     val haptics = rememberWorkbenchHaptics()
-    val scrollMax = (maxHeight - 188.dp).coerceAtLeast(88.dp)
+    val partition = remember(agentId, windows, titles, statuses, meta, session) {
+        partitionAndroidSessionWindows(
+            agentId = agentId,
+            windows = windows,
+            titles = titles,
+            statuses = statuses,
+            meta = meta,
+            activeSessionId = session,
+        )
+    }
+    var systemExpanded by remember(agentId, session) { mutableStateOf(session in partition.systemSessions) }
+    var groupExpanded by remember(agentId, session) { mutableStateOf(session in partition.groupSessions) }
+    var retiredExpanded by remember(agentId, session) { mutableStateOf(session in partition.retiredSessions) }
+    val activeTotalCount = partition.userSessions.size + partition.systemSessions.size + partition.groupSessions.size
     var dragOffsetY by remember { mutableFloatStateOf(0f) }
     val animatedOffsetY by animateFloatAsState(
         targetValue = dragOffsetY,
         animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
         label = "session-sheet-drag",
     )
+
+    @Composable
+    fun renderSessionItem(id: String) {
+        val label = sessionLabel(agentId, id, titles)
+        val itemMeta = meta[id]
+        val running = statuses[id] == "running" || itemMeta?.status == "running"
+        val badge = sessionBadge(agentId, id, label, itemMeta)
+        val metaSub = sessionMetaSubtitle(itemMeta, running)
+        SessionRow(
+            label = label,
+            badge = badge,
+            metaSubtitle = metaSub,
+            selected = id == session,
+            running = running,
+            closable = !isMainSessionId(agentId, id) && !isHubMindSessionId(id),
+            closing = closing == id,
+            onSelect = { onSelect(id) },
+            onAskClose = { onAskClose(id) },
+            onCancelClose = onCancelClose,
+            onConfirmClose = { onConfirmClose(id) },
+        )
+    }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -4609,39 +4890,130 @@ private fun SessionSheet(
                         .background(colors.mutedForeground.copy(alpha = 0.4f)),
                 )
             }
-            Text(
-                text = "窗口",
-                color = colors.foreground,
-                fontSize = 16.sp,
-                fontWeight = FontWeight.Medium,
-                modifier = Modifier.padding(start = 24.dp, top = 8.dp, end = 24.dp, bottom = 8.dp),
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 20.dp, top = 8.dp, end = 20.dp, bottom = 8.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(
+                        text = "会话列表",
+                        color = colors.foreground,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    if (activeTotalCount > 0) {
+                        Text(
+                            text = "$activeTotalCount",
+                            color = colors.mutedForeground,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(colors.muted)
+                                .padding(horizontal = 7.dp, vertical = 2.dp),
+                        )
+                    }
+                    if (refreshing) {
+                        CircularProgressIndicator(
+                            color = colors.brandBright,
+                            strokeWidth = 1.6.dp,
+                            modifier = Modifier.size(12.dp),
+                        )
+                    }
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(colors.brand.copy(alpha = 0.14f))
+                        .bouncyClickable(enabled = !creatingDisabled, pressedScale = 0.94f) {
+                            haptics.tick()
+                            onCreate()
+                        }
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Add,
+                        contentDescription = null,
+                        tint = colors.brandBright.copy(alpha = if (creatingDisabled) 0.4f else 1f),
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = "新建",
+                        color = colors.brandBright.copy(alpha = if (creatingDisabled) 0.4f else 1f),
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+            }
         }
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = scrollMax)
+                .weight(1f, fill = false)
                 .verticalScroll(rememberScrollState())
                 .padding(start = 8.dp, end = 8.dp, bottom = 8.dp),
         ) {
-            Text(
-                text = "会话",
-                color = colors.mutedForeground,
-                fontSize = 12.sp,
-                modifier = Modifier.padding(start = 12.dp, top = 4.dp, end = 12.dp, bottom = 4.dp),
-            )
-            windows.forEach { id ->
-                SessionRow(
-                    label = sessionLabel(agentId, id, titles),
-                    selected = id == session,
-                    running = statuses[id] == "running",
-                    closable = !isMainSessionId(agentId, id),
-                    closing = closing == id,
-                    onSelect = { onSelect(id) },
-                    onAskClose = { onAskClose(id) },
-                    onCancelClose = { onAskClose("") },
-                    onConfirmClose = { onConfirmClose(id) },
+            if (partition.userSessions.isNotEmpty()) {
+                Text(
+                    text = "对话会话",
+                    color = colors.mutedForeground,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(start = 12.dp, top = 4.dp, end = 12.dp, bottom = 4.dp),
                 )
+                partition.userSessions.forEach { id -> renderSessionItem(id) }
+            }
+            if (partition.systemSessions.isNotEmpty()) {
+                SessionGroupHeader(
+                    title = "系统与常驻窗口（${partition.systemSessions.size}）",
+                    expanded = systemExpanded,
+                    onToggle = {
+                        haptics.tick()
+                        systemExpanded = !systemExpanded
+                    },
+                )
+                AnimatedVisibility(visible = systemExpanded) {
+                    Column {
+                        partition.systemSessions.forEach { id -> renderSessionItem(id) }
+                    }
+                }
+            }
+            if (partition.groupSessions.isNotEmpty()) {
+                SessionGroupHeader(
+                    title = "群聊窗口（${partition.groupSessions.size}）",
+                    expanded = groupExpanded,
+                    onToggle = {
+                        haptics.tick()
+                        groupExpanded = !groupExpanded
+                    },
+                )
+                AnimatedVisibility(visible = groupExpanded) {
+                    Column {
+                        partition.groupSessions.forEach { id -> renderSessionItem(id) }
+                    }
+                }
+            }
+            if (partition.retiredSessions.isNotEmpty()) {
+                SessionGroupHeader(
+                    title = "已归档会话（${partition.retiredSessions.size}）",
+                    expanded = retiredExpanded,
+                    onToggle = {
+                        haptics.tick()
+                        retiredExpanded = !retiredExpanded
+                    },
+                )
+                AnimatedVisibility(visible = retiredExpanded) {
+                    Column {
+                        partition.retiredSessions.forEach { id -> renderSessionItem(id) }
+                    }
+                }
             }
         }
         Box(
@@ -4653,29 +5025,29 @@ private fun SessionSheet(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 24.dp, vertical = 12.dp),
+                .padding(horizontal = 20.dp, vertical = 12.dp),
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.Center,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(36.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(colors.muted)
+                    .height(40.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(colors.brand.copy(alpha = if (creatingDisabled) 0.4f else 1f))
                     .bouncyClickable(enabled = !creatingDisabled, pressedScale = 0.97f, onClick = onCreate)
                     .padding(horizontal = 12.dp),
             ) {
                 Icon(
                     imageVector = Icons.Filled.Add,
                     contentDescription = null,
-                    tint = colors.foreground.copy(alpha = if (creatingDisabled) 0.4f else 1f),
+                    tint = colors.onBrand,
                     modifier = Modifier.size(16.dp),
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = "新会话",
-                    color = colors.foreground.copy(alpha = if (creatingDisabled) 0.4f else 1f),
+                    text = "新建会话",
+                    color = colors.onBrand,
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Medium,
                 )
@@ -4685,8 +5057,44 @@ private fun SessionSheet(
 }
 
 @Composable
+private fun SessionGroupHeader(
+    title: String,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+) {
+    val colors = LocalWorkbenchColors.current
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 6.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(onClick = onToggle)
+            .padding(horizontal = 12.dp, vertical = 7.dp),
+    ) {
+        Icon(
+            painter = painterResource(
+                if (expanded) R.drawable.ic_lucide_chevron_down else R.drawable.ic_lucide_chevron_right,
+            ),
+            contentDescription = null,
+            tint = colors.mutedForeground,
+            modifier = Modifier.size(13.dp),
+        )
+        Text(
+            text = title,
+            color = colors.mutedForeground,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+        )
+    }
+}
+
+@Composable
 private fun SessionRow(
     label: String,
+    badge: String? = null,
+    metaSubtitle: String = "",
     selected: Boolean,
     running: Boolean,
     closable: Boolean,
@@ -4703,18 +5111,17 @@ private fun SessionRow(
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .height(44.dp),
+            .heightIn(min = 48.dp),
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier
                 .weight(1f)
-                .fillMaxHeight()
                 .clip(RoundedCornerShape(8.dp))
                 .background(if (selected) colors.accent else Color.Transparent)
                 .clickable(onClick = onSelect)
-                .padding(horizontal = 12.dp),
+                .padding(horizontal = 12.dp, vertical = 8.dp),
         ) {
             if (running) {
                 CircularProgressIndicator(
@@ -4723,15 +5130,53 @@ private fun SessionRow(
                     modifier = Modifier.size(14.dp),
                 )
             }
-            Text(
-                text = label,
-                color = colors.foreground,
-                fontSize = 14.sp,
-                fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+            Column(
+                verticalArrangement = Arrangement.spacedBy(2.dp),
                 modifier = Modifier.weight(1f),
-            )
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = label,
+                        color = colors.foreground,
+                        fontSize = 14.sp,
+                        lineHeight = 19.sp,
+                        fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (!badge.isNullOrBlank()) {
+                        val brandTone = badge == "默认" || badge == "常驻脑"
+                        Text(
+                            text = badge,
+                            color = if (brandTone) colors.brandBright else colors.mutedForeground,
+                            fontSize = 10.sp,
+                            lineHeight = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(
+                                    if (brandTone) colors.brand.copy(alpha = 0.14f) else colors.muted,
+                                )
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                        )
+                    }
+                }
+                if (metaSubtitle.isNotBlank()) {
+                    Text(
+                        text = metaSubtitle,
+                        color = if (running) colors.statusRunning else colors.mutedForeground,
+                        fontSize = 11.5.sp,
+                        lineHeight = 15.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
             if (selected) {
                 Icon(
                     imageVector = Icons.Filled.Check,
@@ -4809,6 +5254,7 @@ private fun SessionRow(
 private fun NewSessionDialog(
     title: String,
     creating: Boolean,
+    error: String = "",
     onTitle: (String) -> Unit,
     onDismiss: () -> Unit,
     onCreate: () -> Unit,
@@ -4841,39 +5287,48 @@ private fun NewSessionDialog(
                     fontWeight = FontWeight.Medium,
                 )
                 Text(
-                    text = "为这个会话填写标题。",
+                    text = "可填写标题，或留空直接新建（发送首条消息时自动命名）。",
                     color = colors.mutedForeground,
-                    fontSize = 14.sp,
+                    fontSize = 13.sp,
                 )
             }
-            BasicTextField(
-                value = title,
-                onValueChange = onTitle,
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                keyboardActions = KeyboardActions(
-                    onDone = {
-                        if (!creating && title.isNotBlank()) onCreate()
-                    },
-                ),
-                textStyle = TextStyle(color = colors.foreground, fontSize = 14.sp),
-                cursorBrush = SolidColor(colors.brandBright),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(40.dp)
-                    .focusRequester(focusRequester)
-                    .clip(RoundedCornerShape(8.dp))
-                    .border(1.dp, colors.input, RoundedCornerShape(8.dp))
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                decorationBox = { inner ->
-                    Box {
-                        if (title.isBlank()) {
-                            Text("会话标题", color = colors.mutedForeground, fontSize = 14.sp)
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                BasicTextField(
+                    value = title,
+                    onValueChange = onTitle,
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(
+                        onDone = {
+                            if (!creating) onCreate()
+                        },
+                    ),
+                    textStyle = TextStyle(color = colors.foreground, fontSize = 14.sp),
+                    cursorBrush = SolidColor(colors.brandBright),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(40.dp)
+                        .focusRequester(focusRequester)
+                        .clip(RoundedCornerShape(8.dp))
+                        .border(1.dp, colors.input, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    decorationBox = { inner ->
+                        Box {
+                            if (title.isBlank()) {
+                                Text("会话标题（选填）", color = colors.mutedForeground, fontSize = 14.sp)
+                            }
+                            inner()
                         }
-                        inner()
-                    }
-                },
-            )
+                    },
+                )
+                if (error.isNotBlank()) {
+                    Text(
+                        text = error,
+                        color = colors.destructive,
+                        fontSize = 12.sp,
+                    )
+                }
+            }
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                 modifier = Modifier.fillMaxWidth(),
@@ -4894,10 +5349,10 @@ private fun NewSessionDialog(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .height(36.dp)
-                        .widthIn(min = 80.dp)
+                        .widthIn(min = 84.dp)
                         .clip(RoundedCornerShape(8.dp))
-                        .background(colors.brand.copy(alpha = if (creating || title.isBlank()) 0.4f else 1f))
-                        .bouncyClickable(enabled = !creating && title.isNotBlank(), pressedScale = 0.96f, onClick = onCreate)
+                        .background(colors.brand.copy(alpha = if (creating) 0.4f else 1f))
+                        .bouncyClickable(enabled = !creating, pressedScale = 0.96f, onClick = onCreate)
                         .padding(horizontal = 12.dp),
                 ) {
                     Row(
@@ -4912,7 +5367,11 @@ private fun NewSessionDialog(
                             )
                         }
                         Text(
-                            text = if (creating) "创建中…" else "创建",
+                            text = when {
+                                creating -> "创建中…"
+                                title.isBlank() -> "直接新建"
+                                else -> "创建"
+                            },
                             color = colors.onBrand,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Medium,
@@ -4922,6 +5381,202 @@ private fun NewSessionDialog(
             }
         }
     }
+}
+
+private val ANDROID_HUB_MIND_IDS = listOf("mind-tactical", "mind-ops", "mind-strategy")
+private val ANDROID_TRIAD_IDS = setOf("review", "guardian", "builder", "coach")
+private val ANDROID_SYSTEM_TITLE_SKIP_PREFIXES = listOf(
+    "[Delegation Completed]",
+    "[Background Fork Completed]",
+    "[Scheduled ",
+    "[定时任务]",
+    "[System ",
+    "[Soul Takeover ",
+    "[Attention Gate]",
+    "[Triad ",
+)
+
+internal fun isTriadSessionId(sessionId: String): Boolean = sessionId.trim() in ANDROID_TRIAD_IDS
+
+internal fun isHubMindSessionId(sessionId: String): Boolean = sessionId.trim() in ANDROID_HUB_MIND_IDS
+
+internal fun isGroupSessionWindow(
+    agentId: String,
+    sessionId: String,
+    title: String,
+    meta: SessionWindowMeta? = null,
+): Boolean {
+    val id = sessionId.trim()
+    if (isMainSessionId(agentId, id)) return false
+    val lowerId = id.lowercase(Locale.ROOT)
+    if (lowerId.startsWith("group-") || lowerId.startsWith("wecom-group-")) return true
+    if (meta?.kind.equals("group", ignoreCase = true)) return true
+    val cleanTitle = title.trim()
+    return cleanTitle.startsWith("群聊接待主窗口") ||
+        cleanTitle.startsWith("对外群聊") ||
+        cleanTitle.startsWith("群聊 ·") ||
+        cleanTitle.startsWith("企业微信 · group:")
+}
+
+internal fun isSystemSessionWindow(
+    agentId: String,
+    sessionId: String,
+    title: String,
+    meta: SessionWindowMeta? = null,
+): Boolean {
+    val id = sessionId.trim()
+    if (isMainSessionId(agentId, id) || isGroupSessionWindow(agentId, id, title, meta)) return false
+    if (isHubMindSessionId(id)) return true
+    val kind = meta?.kind.orEmpty()
+    if (kind.equals("background", ignoreCase = true) || kind.equals("fork", ignoreCase = true)) return true
+    if (id == "auto:coordinator" || id.startsWith("task-") || id.startsWith("bg-") || id.startsWith("cron-")) {
+        return true
+    }
+    val cleanTitle = title.trim()
+    return cleanTitle.startsWith("[Plan Deduction]") ||
+        cleanTitle.startsWith("[Task #") ||
+        cleanTitle.startsWith("[Issue #") ||
+        cleanTitle.startsWith("[M") ||
+        cleanTitle.startsWith("任务 ·")
+}
+
+internal data class AndroidSessionPartition(
+    val userSessions: List<String>,
+    val systemSessions: List<String>,
+    val groupSessions: List<String>,
+    val retiredSessions: List<String>,
+)
+
+internal fun partitionAndroidSessionWindows(
+    agentId: String,
+    windows: List<String>,
+    titles: Map<String, String>,
+    statuses: Map<String, String>,
+    meta: Map<String, SessionWindowMeta> = emptyMap(),
+    activeSessionId: String = "",
+): AndroidSessionPartition {
+    fun isRunning(id: String): Boolean =
+        statuses[id] == "running" || meta[id]?.status == "running"
+
+    fun isRetired(id: String): Boolean =
+        statuses[id].equals("retired", ignoreCase = true) ||
+            meta[id]?.status.equals("retired", ignoreCase = true)
+
+    val byRunningThenNewest = Comparator<String> { a, b ->
+        val runCmp = (if (isRunning(b)) 1 else 0) - (if (isRunning(a)) 1 else 0)
+        if (runCmp != 0) runCmp else meta[b]?.updatedAt.orEmpty().compareTo(meta[a]?.updatedAt.orEmpty())
+    }
+
+    val mainIds = mutableListOf<String>()
+    val manualOthers = mutableListOf<String>()
+    val systemSessions = mutableListOf<String>()
+    val groupSessions = mutableListOf<String>()
+    val retiredSessions = mutableListOf<String>()
+
+    for (rawId in windows.distinct()) {
+        val id = rawId.trim()
+        if (id.isEmpty()) continue
+        if (isTriadSessionId(id)) {
+            if (id == activeSessionId) systemSessions += id
+            continue
+        }
+        val title = titles[id].orEmpty()
+        val itemMeta = meta[id]
+        when {
+            isRetired(id) -> retiredSessions += id
+            isMainSessionId(agentId, id) -> mainIds += id
+            isGroupSessionWindow(agentId, id, title, itemMeta) -> groupSessions += id
+            isSystemSessionWindow(agentId, id, title, itemMeta) -> systemSessions += id
+            else -> manualOthers += id
+        }
+    }
+
+    manualOthers.sortWith(byRunningThenNewest)
+    groupSessions.sortWith(byRunningThenNewest)
+    retiredSessions.sortWith(byRunningThenNewest)
+    systemSessions.sortWith { a, b ->
+        val oa = ANDROID_HUB_MIND_IDS.indexOf(a).let { if (it == -1) Int.MAX_VALUE else it }
+        val ob = ANDROID_HUB_MIND_IDS.indexOf(b).let { if (it == -1) Int.MAX_VALUE else it }
+        if (oa != ob) oa - ob else byRunningThenNewest.compare(a, b)
+    }
+
+    val combinedUser = mainIds + manualOthers
+    val userSessions = if (
+        combinedUser.isEmpty() &&
+        systemSessions.isEmpty() &&
+        groupSessions.isEmpty() &&
+        retiredSessions.isEmpty()
+    ) {
+        listOfNotNull(windows.firstOrNull())
+    } else {
+        combinedUser
+    }
+    return AndroidSessionPartition(
+        userSessions = userSessions,
+        systemSessions = systemSessions,
+        groupSessions = groupSessions,
+        retiredSessions = retiredSessions,
+    )
+}
+
+internal fun visibleActiveSessionCount(agent: AgentSummary): Int {
+    val active = agent.windows.count { rawId ->
+        val id = rawId.trim()
+        if (id.isEmpty() || isTriadSessionId(id)) return@count false
+        val status = agent.windowStatuses[id].orEmpty().ifBlank { agent.windowMeta[id]?.status.orEmpty() }
+        !status.equals("retired", ignoreCase = true)
+    }
+    return maxOf(active, 1)
+}
+
+internal fun deriveAutoSessionTitle(raw: String): String {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return ""
+    if (ANDROID_SYSTEM_TITLE_SKIP_PREFIXES.any { trimmed.startsWith(it) }) return ""
+    var collapsed = trimmed.replace(Regex("\\s+"), " ").trim()
+    while (true) {
+        val next = when {
+            collapsed.startsWith("## ") -> collapsed.removePrefix("## ")
+            collapsed.startsWith("# ") -> collapsed.removePrefix("# ")
+            collapsed.startsWith("> ") -> collapsed.removePrefix("> ")
+            collapsed.startsWith("- ") -> collapsed.removePrefix("- ")
+            collapsed.startsWith("* ") -> collapsed.removePrefix("* ")
+            else -> null
+        } ?: break
+        collapsed = next.trimStart()
+    }
+    val clean = collapsed.trim()
+    if (clean.isEmpty()) return ""
+    return if (clean.length > 32) clean.take(32) + "…" else clean
+}
+
+internal fun sessionBadge(
+    agentId: String,
+    sessionId: String,
+    title: String,
+    meta: SessionWindowMeta? = null,
+): String? = when {
+    isMainSessionId(agentId, sessionId) -> "默认"
+    isHubMindSessionId(sessionId) -> "常驻脑"
+    meta?.status.equals("retired", ignoreCase = true) -> "已归档"
+    isGroupSessionWindow(agentId, sessionId, title, meta) -> "群聊"
+    meta?.kind.equals("fork", ignoreCase = true) || sessionId.startsWith("fork-") -> "分叉"
+    title.startsWith("个人微信") || title.startsWith("企业微信") || sessionId.startsWith("wecom-") -> "渠道"
+    else -> null
+}
+
+internal fun sessionMetaSubtitle(
+    meta: SessionWindowMeta?,
+    running: Boolean,
+): String {
+    val statePart = when {
+        running -> "正在回复"
+        meta != null && meta.entryCount > 0 -> "${meta.entryCount} 条消息"
+        meta != null -> "新会话"
+        else -> ""
+    }
+    val timePart = meta?.updatedAt?.takeIf { it.isNotBlank() }?.let(::shortUpdatedAt).orEmpty()
+    return listOf(statePart, timePart).filter { it.isNotBlank() }.joinToString(" · ")
 }
 
 internal fun sessionLabel(
@@ -4938,6 +5593,12 @@ internal fun sessionLabel(
         sessionId == "mind-strategy" -> "战略反思脑"
         sessionId == "auto:coordinator" -> "后台主控"
         sessionId == "review" -> "审校会话"
+        sessionId == "guardian" -> "守门会话"
+        sessionId == "builder" -> "实作会话"
+        sessionId == "coach" -> "复盘教练"
+        sessionId.startsWith("group-") -> "群聊 ${sessionId.removePrefix("group-").take(6)}"
+        sessionId.startsWith("task-") -> "任务 ${sessionId.removePrefix("task-").take(6)}"
+        sessionId.startsWith("wecom-") -> "企业微信会话"
         sessionId.startsWith("chat-") -> "会话 ${sessionId.removePrefix("chat-").take(6)}"
         sessionId.startsWith("fork-") -> "分叉 ${sessionId.removePrefix("fork-").take(6)}"
         else -> sessionId.ifBlank { "会话" }
@@ -5544,6 +6205,7 @@ private fun ChatComposer(
     onAcpMode: (String) -> Unit,
     onAcpModel: (String) -> Unit,
     onRefreshAcp: (String, String?) -> Unit = { _, _ -> },
+    onVoiceTurnCompleted: () -> Unit = {},
     onSlashCommand: (ParsedAndroidSlashCommand.Command) -> Unit = {},
 ) {
     val colors = LocalWorkbenchColors.current
@@ -5571,6 +6233,8 @@ private fun ChatComposer(
     var plusOpen by remember { mutableStateOf(false) }
     var engineDialogOpen by remember { mutableStateOf(false) }
     var voiceBaseDraft by remember { mutableStateOf("") }
+    var voiceCallOpen by remember { mutableStateOf(false) }
+    var pendingVoiceCallAfterPerm by remember { mutableStateOf(false) }
     var shooting by remember { mutableStateOf(false) }
     var pendingPhotoFile by remember { mutableStateOf<File?>(null) }
     val voice = rememberVoiceDictation(
@@ -5584,14 +6248,37 @@ private fun ChatComposer(
     val micPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
+        val launchCall = pendingVoiceCallAfterPerm
+        pendingVoiceCallAfterPerm = false
         if (granted) {
-            voiceBaseDraft = draft.trim()
-            voice.start()
+            if (launchCall) {
+                voiceCallOpen = true
+            } else {
+                voiceBaseDraft = draft.trim()
+                voice.start()
+            }
         } else {
-            localNotice = "需要麦克风权限才能语音输入"
+            localNotice = if (launchCall) "需要麦克风权限才能语音对话" else "需要麦克风权限才能语音输入"
+        }
+    }
+    fun openVoiceCall() {
+        haptics.tick()
+        if (voice.listening) {
+            voice.cancel()
+        }
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            voiceCallOpen = true
+        } else {
+            pendingVoiceCallAfterPerm = true
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
     }
     fun toggleVoiceInput() {
+        if (voice.transcribing) return
         haptics.tick()
         if (voice.listening) {
             voice.stop()
@@ -5833,7 +6520,7 @@ private fun ChatComposer(
             when (val parsed = parseAndroidSlashCommand(rawMessage)) {
                 is ParsedAndroidSlashCommand.Command -> {
                     plusOpen = false
-                    voice.stop()
+                    voice.cancel()
                     haptics.tick()
                     updateDraft("")
                     onClearQuote()
@@ -5860,7 +6547,7 @@ private fun ChatComposer(
             effectiveRaw
         }
         plusOpen = false
-        voice.stop()
+        voice.cancel()
         haptics.tap()
         val pending = attachments.toList()
         scope.launch {
@@ -5933,12 +6620,13 @@ private fun ChatComposer(
                 .padding(start = 16.dp, top = 11.dp, end = 12.dp, bottom = 10.dp),
         ) {
             AnimatedVisibility(
-                visible = voice.listening,
+                visible = voice.listening || voice.transcribing,
                 enter = expandVertically(tween(180)) + fadeIn(tween(150)),
                 exit = shrinkVertically(tween(140)) + fadeOut(tween(100)),
             ) {
                 VoiceListeningStrip(
                     rmsLevel = voice.rmsLevel,
+                    transcribing = voice.transcribing,
                     onStop = ::toggleVoiceInput,
                 )
             }
@@ -6283,10 +6971,32 @@ private fun ChatComposer(
                     modifier = Modifier
                         .size(32.dp)
                         .clip(CircleShape)
-                        .background(
-                            if (voice.listening) colors.brand.copy(alpha = 0.16f) else colors.muted,
-                        )
+                        .background(colors.muted)
                         .bouncyClickable(enabled = ready && !uploading, pressedScale = 0.88f) {
+                            openVoiceCall()
+                        },
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_lucide_audio_lines),
+                        contentDescription = "实时语音对话",
+                        tint = if (!ready || uploading) {
+                            colors.mutedForeground.copy(alpha = 0.4f)
+                        } else {
+                            colors.brandBright
+                        },
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+                Spacer(modifier = Modifier.width(6.dp))
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (voice.listening || voice.transcribing) colors.brand.copy(alpha = 0.16f) else colors.muted,
+                        )
+                        .bouncyClickable(enabled = ready && !uploading && !voice.transcribing, pressedScale = 0.88f) {
                             toggleVoiceInput()
                         },
                 ) {
@@ -6295,7 +7005,7 @@ private fun ChatComposer(
                         contentDescription = "语音输入",
                         tint = when {
                             !ready || uploading -> colors.mutedForeground.copy(alpha = 0.4f)
-                            voice.listening -> colors.brandBright
+                            voice.listening || voice.transcribing -> colors.brandBright
                             else -> colors.mutedForeground
                         },
                         modifier = Modifier.size(16.dp),
@@ -6412,6 +7122,15 @@ private fun ChatComposer(
                 bitmap = activePreview.first,
                 alt = activePreview.second,
                 onDismiss = { previewAttachment = null },
+            )
+        }
+        if (voiceCallOpen) {
+            VoiceCallSheet(
+                agentId = agentId.ifBlank { INTELLIGENCE_HUB_AGENT_ID },
+                agentName = name.ifBlank { "智能中枢" },
+                sessionId = sessionId.ifBlank { "main" },
+                onDismiss = { voiceCallOpen = false },
+                onTurnCompleted = onVoiceTurnCompleted,
             )
         }
     }
@@ -7907,6 +8626,7 @@ private fun MenuSelect(
 @Composable
 private fun VoiceListeningStrip(
     rmsLevel: Float = 0f,
+    transcribing: Boolean = false,
     onStop: () -> Unit,
 ) {
     val colors = LocalWorkbenchColors.current
@@ -7921,7 +8641,7 @@ private fun VoiceListeningStrip(
         label = "voice-dot-alpha",
     )
     val smoothRms by animateFloatAsState(
-        targetValue = rmsLevel.coerceIn(0.08f, 1f),
+        targetValue = if (transcribing) 0.32f else rmsLevel.coerceIn(0.08f, 1f),
         animationSpec = tween(durationMillis = 120),
         label = "voice-rms-smooth",
     )
@@ -7935,7 +8655,7 @@ private fun VoiceListeningStrip(
             .clip(RoundedCornerShape(10.dp))
             .background(colors.brand.copy(alpha = 0.12f))
             .border(1.dp, colors.brandBright.copy(alpha = 0.24f), RoundedCornerShape(10.dp))
-            .clickable(onClick = onStop)
+            .clickable(enabled = !transcribing, onClick = onStop)
             .padding(horizontal = 10.dp, vertical = 7.dp),
     ) {
         Box(
@@ -7962,22 +8682,24 @@ private fun VoiceListeningStrip(
             }
         }
         Text(
-            text = "正在聆听…",
+            text = if (transcribing) "正在精修…" else "正在聆听…",
             color = colors.brandBright,
             fontSize = 12.sp,
             fontWeight = FontWeight.Medium,
             modifier = Modifier.weight(1f),
         )
-        Text(
-            text = "完成",
-            color = colors.onBrand,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Medium,
-            modifier = Modifier
-                .clip(RoundedCornerShape(999.dp))
-                .background(colors.brand)
-                .padding(horizontal = 9.dp, vertical = 3.dp),
-        )
+        if (!transcribing) {
+            Text(
+                text = "完成",
+                color = colors.onBrand,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(colors.brand)
+                    .padding(horizontal = 9.dp, vertical = 3.dp),
+            )
+        }
     }
 }
 
@@ -9155,11 +9877,52 @@ private fun mergeJournal(existing: List<ChatMessage>, tail: List<ChatMessage>): 
     return MergedJournal(tail, false)
 }
 
-private fun sortConversations(
+internal const val INTELLIGENCE_HUB_AGENT_ID = "intelligence-hub"
+
+internal fun splitPinnedHubAgent(
+    visible: List<AgentSummary>,
+): Pair<AgentSummary?, List<AgentSummary>> {
+    val pinnedHub = visible.firstOrNull { it.id == INTELLIGENCE_HUB_AGENT_ID }
+        ?: return null to visible
+    val remaining = visible.filterNot { it.id == INTELLIGENCE_HUB_AGENT_ID }
+    return pinnedHub to remaining
+}
+
+internal fun filterVisibleAgents(
+    sorted: List<AgentSummary>,
+    resolvedPreviews: Map<String, RosterPreview?>,
+    query: String,
+    filter: MessageFilter,
+): List<AgentSummary> {
+    val needle = query.trim().lowercase(Locale.getDefault())
+    return sorted.filter { agent ->
+        val matchesQuery = needle.isBlank() || listOf(
+            displayName(agent),
+            agent.nickname,
+            agent.name,
+            agent.role,
+            agent.id,
+        )
+            .joinToString(" ")
+            .lowercase(Locale.getDefault())
+            .contains(needle)
+        val matchesFilter = when (filter) {
+            MessageFilter.All -> true
+            MessageFilter.Active -> agent.status == "running" || !resolvedPreviews[agent.id]?.text.isNullOrBlank()
+            MessageFilter.Running -> agent.status == "running"
+        }
+        matchesQuery && matchesFilter
+    }
+}
+
+internal fun sortConversations(
     agents: List<AgentSummary>,
     previews: Map<String, RosterPreview>,
 ): List<AgentSummary> {
     return agents.sortedWith { left, right ->
+        val leftIsHub = left.id == INTELLIGENCE_HUB_AGENT_ID
+        val rightIsHub = right.id == INTELLIGENCE_HUB_AGENT_ID
+        if (leftIsHub != rightIsHub) return@sortedWith if (leftIsHub) -1 else 1
         val leftAt = previews[left.id]?.at?.ifBlank { null } ?: left.updatedAt
         val rightAt = previews[right.id]?.at?.ifBlank { null } ?: right.updatedAt
         val updated = rightAt.compareTo(leftAt)
@@ -9177,8 +9940,9 @@ private fun cleanPreview(value: String): String {
 
 internal fun sortAgents(agents: List<AgentSummary>): List<AgentSummary> {
     return agents.sortedWith { left, right ->
-        if (left.id == "intelligence-hub") return@sortedWith -1
-        if (right.id == "intelligence-hub") return@sortedWith 1
+        val leftIsHub = left.id == INTELLIGENCE_HUB_AGENT_ID
+        val rightIsHub = right.id == INTELLIGENCE_HUB_AGENT_ID
+        if (leftIsHub != rightIsHub) return@sortedWith if (leftIsHub) -1 else 1
         val updated = right.updatedAt.compareTo(left.updatedAt)
         if (updated != 0) updated else displayName(left).compareTo(displayName(right))
     }

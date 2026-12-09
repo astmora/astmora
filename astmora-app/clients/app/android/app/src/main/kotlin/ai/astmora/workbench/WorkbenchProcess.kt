@@ -26,21 +26,21 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -58,7 +58,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -74,7 +73,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -85,7 +83,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlin.math.abs
@@ -101,7 +98,6 @@ import java.util.Date
 import java.util.Locale
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.roundToInt
 
 private const val PROCESS_RUN_PAGE = 12
 private const val MAX_DIFF_LINES = 500
@@ -122,6 +118,67 @@ internal data class ProcessRun(
     val steps: List<TraceStep>,
     val live: Boolean,
 )
+
+@Immutable
+internal data class LatestProcessSpotlight(
+    val run: ProcessRun,
+    val step: TraceStep,
+    val stepNumber: Int,
+    val totalStepsInRun: Int,
+    val isLive: Boolean,
+)
+
+@Immutable
+internal data class ProcessFeedLayout(
+    val latest: LatestProcessSpotlight?,
+    val historyRuns: List<ProcessRun>,
+    val hiddenHistoryRuns: Int,
+)
+
+internal fun resolveSpotlightBodyHeightDp(availableHeightDp: Float): Int =
+    if (availableHeightDp in 1f..359.9f) 124 else 188
+
+internal fun buildProcessFeedLayout(
+    runs: List<ProcessRun>,
+    runWindow: Int = PROCESS_RUN_PAGE,
+): ProcessFeedLayout {
+    val nonEmpty = runs.filter { it.steps.isNotEmpty() }
+    if (nonEmpty.isEmpty()) {
+        return ProcessFeedLayout(latest = null, historyRuns = emptyList(), hiddenHistoryRuns = 0)
+    }
+    val newestRun = nonEmpty.last()
+    val newestStep = newestRun.steps.last()
+    val spotlight = LatestProcessSpotlight(
+        run = newestRun,
+        step = newestStep,
+        stepNumber = newestRun.steps.size,
+        totalStepsInRun = newestRun.steps.size,
+        isLive = newestRun.live,
+    )
+    val allHistory = mutableListOf<ProcessRun>()
+    val remainderSteps = newestRun.steps.dropLast(1).asReversed()
+    if (remainderSteps.isNotEmpty()) {
+        allHistory += newestRun.copy(
+            id = "${newestRun.id}:history",
+            steps = remainderSteps,
+            live = false,
+        )
+    }
+    nonEmpty.dropLast(1).asReversed().forEach { earlier ->
+        allHistory += earlier.copy(
+            steps = earlier.steps.asReversed(),
+            live = false,
+        )
+    }
+    val safeWindow = runWindow.coerceAtLeast(1)
+    val shown = allHistory.take(safeWindow)
+    val hidden = (allHistory.size - shown.size).coerceAtLeast(0)
+    return ProcessFeedLayout(
+        latest = spotlight,
+        historyRuns = shown,
+        hiddenHistoryRuns = hidden,
+    )
+}
 
 @Immutable
 internal data class DiffSegment(
@@ -1021,6 +1078,25 @@ internal fun executionStamp(iso: String): String {
     return "${cal.get(Calendar.MONTH) + 1}月${cal.get(Calendar.DAY_OF_MONTH)}日"
 }
 
+internal fun computeProcessDrawerProgress(
+    currentPage: Int,
+    currentPageOffsetFraction: Float,
+): Float = (currentPage + currentPageOffsetFraction).coerceIn(0f, 1f)
+
+internal fun computeProcessDrawerScrimAlpha(progress: Float): Float =
+    progress.coerceIn(0f, 1f) * 0.24f
+
+internal fun isProcessDrawerInteractiveOpen(
+    currentPage: Int,
+    targetPage: Int,
+): Boolean = currentPage == 1 || targetPage == 1
+
+internal fun shouldDismissImeForProcessSwipe(
+    isScrolling: Boolean,
+    currentPage: Int,
+    offsetFraction: Float,
+): Boolean = isScrolling && currentPage == 0 && offsetFraction > 0.03f
+
 @Composable
 internal fun ExecutionProcessPanel(
     runs: List<ProcessRun>,
@@ -1028,61 +1104,21 @@ internal fun ExecutionProcessPanel(
     onClose: (() -> Unit)?,
     drawerMode: Boolean,
     modifier: Modifier = Modifier,
+    hasBrowserActivity: Boolean = false,
+    onOpenBrowser: (() -> Unit)? = null,
     headerContent: (@Composable () -> Unit)? = null,
 ) {
     val colors = LocalWorkbenchColors.current
     val haptics = rememberWorkbenchHaptics()
     val liveRun = sending || runs.any { it.live }
-    var dragging by remember { mutableStateOf(false) }
-    var dragOffsetX by remember { mutableFloatStateOf(0f) }
-    val animatedDragX by animateFloatAsState(
-        targetValue = if (dragging) dragOffsetX else 0f,
-        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-        label = "process-drawer-drag",
-    )
     var collapseVersion by remember { mutableIntStateOf(0) }
     var hasExpandedSteps by remember { mutableStateOf(false) }
 
     Column(
         modifier = modifier
-            .then(
-                if (drawerMode) {
-                    val x = if (dragging) dragOffsetX else animatedDragX
-                    Modifier.offset { IntOffset(x.roundToInt().coerceAtLeast(0), 0) }
-                } else {
-                    Modifier
-                },
-            )
-            .then(
-                if (drawerMode && onClose != null) {
-                    Modifier.pointerInput(onClose) {
-                        detectHorizontalDragGestures(
-                            onDragStart = { dragging = true },
-                            onDragEnd = {
-                                val threshold = 96.dp.toPx()
-                                val shouldClose = dragOffsetX > threshold
-                                dragging = false
-                                dragOffsetX = 0f
-                                if (shouldClose) {
-                                    haptics.tick()
-                                    onClose()
-                                }
-                            },
-                            onDragCancel = {
-                                dragging = false
-                                dragOffsetX = 0f
-                            },
-                            onHorizontalDrag = { _, delta ->
-                                dragOffsetX = (dragOffsetX + delta).coerceAtLeast(0f)
-                            },
-                        )
-                    }
-                } else {
-                    Modifier
-                },
-            )
             .background(colors.background)
-            .then(if (drawerMode) Modifier.statusBarsPadding().navigationBarsPadding() else Modifier)
+            .statusBarsPadding()
+            .navigationBarsPadding()
             .drawBehind {
                 val stroke = 1.dp.toPx()
                 drawLine(
@@ -1098,51 +1134,75 @@ internal fun ExecutionProcessPanel(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier
                 .fillMaxWidth()
-                .height(44.dp)
-                .padding(horizontal = 8.dp),
+                .height(56.dp)
+                .padding(horizontal = if (drawerMode) 12.dp else 8.dp),
         ) {
+            if (drawerMode && onClose != null) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(colors.muted.copy(alpha = 0.65f))
+                        .bouncyClickable(pressedScale = 0.90f) {
+                            haptics.tick()
+                            onClose()
+                        },
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_lucide_chevron_left),
+                        contentDescription = "返回聊天",
+                        tint = colors.foreground,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier
-                    .height(28.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(colors.muted)
-                    .padding(horizontal = 8.dp),
+                modifier = if (drawerMode) {
+                    Modifier
+                } else {
+                    Modifier
+                        .height(28.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(colors.muted)
+                        .padding(horizontal = 8.dp)
+                },
             ) {
                 if (liveRun) {
                     CircularProgressIndicator(
                         color = colors.statusRunning,
                         strokeWidth = 1.6.dp,
-                        modifier = Modifier.size(13.5.dp),
+                        modifier = Modifier.size(if (drawerMode) 15.dp else 13.5.dp),
                     )
                 } else {
                     Icon(
                         painter = painterResource(R.drawable.ic_lucide_list_tree),
                         contentDescription = null,
-                        tint = colors.foreground,
-                        modifier = Modifier.size(13.5.dp),
+                        tint = if (drawerMode) colors.brandBright else colors.foreground,
+                        modifier = Modifier.size(if (drawerMode) 15.dp else 13.5.dp),
                     )
                 }
                 Text(
                     text = "执行过程",
                     color = colors.foreground,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.Normal,
+                    fontSize = if (drawerMode) 15.sp else 12.5.sp,
+                    fontWeight = if (drawerMode) FontWeight.Medium else FontWeight.Normal,
                 )
                 if (runs.size > 1) {
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(colors.background.copy(alpha = 0.75f))
-                            .padding(horizontal = 4.dp, vertical = 1.dp),
+                            .clip(RoundedCornerShape(if (drawerMode) 999.dp else 4.dp))
+                            .background(if (drawerMode) colors.muted else colors.background.copy(alpha = 0.75f))
+                            .padding(horizontal = if (drawerMode) 6.dp else 4.dp, vertical = 1.dp),
                     ) {
                         Text(
                             text = "${runs.size}",
                             color = colors.mutedForeground,
-                            fontSize = 10.sp,
-                            lineHeight = 12.sp,
+                            fontSize = if (drawerMode) 11.sp else 10.sp,
+                            lineHeight = 13.sp,
                             fontFamily = FontFamily.Monospace,
                         )
                     }
@@ -1151,7 +1211,7 @@ internal fun ExecutionProcessPanel(
             Spacer(modifier = Modifier.weight(1f))
             if (hasExpandedSteps) {
                 Text(
-                    text = "全部收起",
+                    text = if (drawerMode) "收起" else "全部收起",
                     color = colors.mutedForeground,
                     fontSize = 11.sp,
                     modifier = Modifier
@@ -1172,7 +1232,62 @@ internal fun ExecutionProcessPanel(
                     fontSize = 11.sp,
                 )
             }
-            if (onClose != null) {
+            if (onOpenBrowser != null) {
+                if (drawerMode) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        modifier = Modifier
+                            .height(32.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(
+                                if (hasBrowserActivity) colors.brand.copy(alpha = 0.16f)
+                                else colors.muted.copy(alpha = 0.65f),
+                            )
+                            .bouncyClickable(pressedScale = 0.92f) {
+                                haptics.tick()
+                                onOpenBrowser()
+                            }
+                            .padding(horizontal = 10.dp),
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_lucide_globe),
+                            contentDescription = "打开工作台浏览器",
+                            tint = if (hasBrowserActivity) colors.brandBright else colors.foreground,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Text(
+                            text = "浏览器",
+                            color = if (hasBrowserActivity) colors.brandBright else colors.foreground,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                } else {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(
+                                if (hasBrowserActivity) colors.brand.copy(alpha = 0.16f)
+                                else Color.Transparent,
+                            )
+                            .bouncyClickable(pressedScale = 0.90f) {
+                                haptics.tick()
+                                onOpenBrowser()
+                            },
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_lucide_globe),
+                            contentDescription = "打开工作台浏览器",
+                            tint = if (hasBrowserActivity) colors.brandBright else colors.mutedForeground,
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
+                }
+            }
+            if (!drawerMode && onClose != null) {
                 IconButton(
                     tint = colors.mutedForeground,
                     size = 28.dp,
@@ -1219,54 +1334,34 @@ private fun RunProcessBody(
     val colors = LocalWorkbenchColors.current
     val haptics = rememberWorkbenchHaptics()
     var manualOpen by remember { mutableStateOf(emptySet<String>()) }
-    var autoOpen by remember { mutableStateOf("") }
+    var spotlightExpanded by remember { mutableStateOf(true) }
+    var lastLiveSpotlightId by remember { mutableStateOf("") }
     var runWindow by remember { mutableIntStateOf(PROCESS_RUN_PAGE) }
-    var stickToBottom by remember { mutableStateOf(true) }
-    val scrollState = rememberScrollState()
+    val historyScrollState = rememberScrollState()
+
+    val layout = remember(runs, runWindow) { buildProcessFeedLayout(runs, runWindow) }
+    val latestStepId = layout.latest?.step?.id.orEmpty()
+    val latestIsLive = sending || layout.latest?.isLive == true
 
     LaunchedEffect(collapseVersion) {
         if (collapseVersion > 0) {
             manualOpen = emptySet()
-            autoOpen = ""
+            spotlightExpanded = false
         }
     }
 
-    LaunchedEffect(manualOpen, autoOpen) {
-        onExpandedChange(manualOpen.isNotEmpty() || autoOpen.isNotBlank())
-    }
-
-    val lastRun = runs.lastOrNull()
-    val lastStep = lastRun?.steps?.lastOrNull()
-    val newestStepId = lastStep?.id.orEmpty()
-    val lastRunId = lastRun?.id.orEmpty()
-    val watchSignature = "${lastRunId}:${lastRun?.steps?.size ?: 0}:${newestStepId}:${lastStep?.body?.length ?: 0}"
-
-    LaunchedEffect(newestStepId) {
-        if (autoOpen != newestStepId) autoOpen = newestStepId
-    }
-
-    LaunchedEffect(scrollState) {
-        snapshotFlow {
-            scrollState.maxValue - scrollState.value <= 72
-        }.collect { atBottom ->
-            stickToBottom = atBottom
+    LaunchedEffect(latestStepId, latestIsLive) {
+        if (latestIsLive && latestStepId.isNotBlank() && latestStepId != lastLiveSpotlightId) {
+            lastLiveSpotlightId = latestStepId
+            spotlightExpanded = true
         }
     }
 
-    LaunchedEffect(lastRunId) {
-        if (lastRunId.isNotBlank()) {
-            stickToBottom = true
-            scrollState.scrollTo(scrollState.maxValue)
-        }
+    LaunchedEffect(manualOpen, spotlightExpanded, layout.latest != null) {
+        onExpandedChange(manualOpen.isNotEmpty() || (layout.latest != null && spotlightExpanded))
     }
 
-    LaunchedEffect(watchSignature) {
-        if (stickToBottom && watchSignature.isNotBlank()) {
-            scrollState.scrollTo(scrollState.maxValue)
-        }
-    }
-
-    if (runs.isEmpty()) {
+    if (layout.latest == null) {
         Box(modifier = modifier.padding(16.dp)) {
             Text(
                 text = if (sending) {
@@ -1282,71 +1377,278 @@ private fun RunProcessBody(
         return
     }
 
-    val hiddenRuns = (runs.size - runWindow).coerceAtLeast(0)
-    val shownRuns = if (hiddenRuns > 0) runs.drop(hiddenRuns) else runs
+    BoxWithConstraints(modifier = modifier) {
+        val spotlightBodyHeight = resolveSpotlightBodyHeightDp(maxHeight.value).dp
+        Column(modifier = Modifier.fillMaxSize()) {
+            layout.latest.let { spotlight ->
+                LatestProcessSpotlightCard(
+                    spotlight = spotlight,
+                    expanded = spotlightExpanded,
+                    bodyHeight = spotlightBodyHeight,
+                    onToggle = {
+                        haptics.tick()
+                        spotlightExpanded = !spotlightExpanded
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 8.dp),
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(colors.border.copy(alpha = 0.65f)),
+            )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .verticalScroll(historyScrollState)
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+            ) {
+                if (layout.historyRuns.isEmpty()) {
+                    Text(
+                        text = "历史步骤会在完成后按从新到旧排列在下方",
+                        color = colors.extraMuted,
+                        fontSize = 11.5.sp,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 8.dp),
+                    )
+                } else {
+                    layout.historyRuns.forEachIndexed { runIdx, run ->
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 6.dp),
+                        ) {
+                            RunProcessHeading(
+                                run = run,
+                                isCurrentTurnHistory = run.id.endsWith(":history"),
+                            )
+                            run.steps.forEachIndexed { stepIdx, step ->
+                                val hasBody = step.body.isNotBlank()
+                                val open = hasBody && step.id in manualOpen
+                                ActivityRow(
+                                    step = step,
+                                    spinning = false,
+                                    open = open,
+                                    isLast = stepIdx == run.steps.lastIndex,
+                                    onToggle = {
+                                        if (!hasBody) return@ActivityRow
+                                        haptics.tick()
+                                        val id = step.id
+                                        manualOpen = if (id in manualOpen) {
+                                            manualOpen - id
+                                        } else {
+                                            manualOpen + id
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                        if (runIdx < layout.historyRuns.lastIndex) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(1.dp)
+                                    .background(colors.border.copy(alpha = 0.6f)),
+                            )
+                        }
+                    }
+                    if (layout.hiddenHistoryRuns > 0) {
+                        Box(
+                            modifier = Modifier
+                                .padding(start = 4.dp, top = 4.dp, bottom = 8.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(colors.muted.copy(alpha = 0.65f))
+                                .clickable {
+                                    haptics.tick()
+                                    runWindow += PROCESS_RUN_PAGE
+                                }
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                        ) {
+                            Text(
+                                text = "更早记录 (${layout.hiddenHistoryRuns})",
+                                color = colors.mutedForeground,
+                                fontSize = 11.sp,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LatestProcessSpotlightCard(
+    spotlight: LatestProcessSpotlight,
+    expanded: Boolean,
+    bodyHeight: Dp,
+    onToggle: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = LocalWorkbenchColors.current
+    val step = spotlight.step
+    val thinking = isThinkingTitle(step.title)
+    val commandSummary = remember(step.title, step.summary, step.failed, thinking) {
+        if (thinking) {
+            step.summary.ifBlank { step.title }
+        } else {
+            activityCommandsForStep(step)
+                .filter { it.isNotBlank() }
+                .joinToString(" · ")
+                .ifBlank { step.title }
+        }
+    }
+    val chevronAngle by animateFloatAsState(
+        targetValue = if (expanded) 90f else 0f,
+        animationSpec = spring(stiffness = Spring.StiffnessMedium),
+        label = "spotlight-chevron",
+    )
+    val badgeText = when {
+        spotlight.isLive -> "运行中 · 最新"
+        step.failed -> "执行失败 · 最新"
+        else -> "最新步骤"
+    }
+    val badgeColor = when {
+        spotlight.isLive -> colors.statusRunning
+        step.failed -> colors.destructive
+        else -> colors.brandBright
+    }
+    val iconTint = when {
+        step.failed -> colors.destructive
+        spotlight.isLive -> colors.statusRunning
+        !thinking -> colors.statusOnline.copy(alpha = 0.85f)
+        else -> colors.brandBright
+    }
+    val placeholderText = when {
+        spotlight.isLive && thinking -> "正在思考，推理内容将实时显示在这里…"
+        spotlight.isLive -> "命令执行中，等待输出…"
+        else -> "该步骤已完成（无详细输出）"
+    }
 
     Column(
         modifier = modifier
-            .verticalScroll(scrollState)
-            .padding(horizontal = 8.dp, vertical = 8.dp),
+            .clip(RoundedCornerShape(10.dp))
+            .background(colors.card)
+            .border(
+                width = 1.dp,
+                color = if (spotlight.isLive) colors.statusRunning.copy(alpha = 0.45f) else colors.border,
+                shape = RoundedCornerShape(10.dp),
+            ),
     ) {
-        if (hiddenRuns > 0) {
-            Box(
-                modifier = Modifier
-                    .padding(start = 4.dp, bottom = 6.dp)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(colors.muted.copy(alpha = 0.65f))
-                    .clickable {
-                        stickToBottom = false
-                        runWindow += PROCESS_RUN_PAGE
-                    }
-                    .padding(horizontal = 10.dp, vertical = 4.dp),
+        Column(
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onToggle)
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.fillMaxWidth(),
             ) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(badgeColor.copy(alpha = 0.14f))
+                        .padding(horizontal = 7.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        text = badgeText,
+                        color = badgeColor,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
                 Text(
-                    text = "更早记录 ($hiddenRuns)",
+                    text = "${spotlight.stepNumber}/${spotlight.totalStepsInRun}",
                     color = colors.mutedForeground,
-                    fontSize = 11.sp,
+                    fontSize = 10.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                )
+                if (spotlight.run.cue.isNotBlank()) {
+                    Text(
+                        text = spotlight.run.cue,
+                        color = colors.mutedForeground.copy(alpha = 0.85f),
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                } else {
+                    Spacer(modifier = Modifier.weight(1f))
+                }
+                Icon(
+                    painter = painterResource(R.drawable.ic_lucide_chevron_right),
+                    contentDescription = if (expanded) "收起最新步骤" else "展开最新步骤",
+                    tint = colors.mutedForeground,
+                    modifier = Modifier
+                        .size(12.dp)
+                        .graphicsLayer { rotationZ = chevronAngle },
+                )
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                if (spotlight.isLive) {
+                    CircularProgressIndicator(
+                        color = iconTint,
+                        strokeWidth = 1.6.dp,
+                        modifier = Modifier.size(14.dp),
+                    )
+                } else {
+                    Icon(
+                        painter = painterResource(
+                            if (thinking) R.drawable.ic_lucide_brain else R.drawable.ic_lucide_terminal,
+                        ),
+                        contentDescription = null,
+                        tint = iconTint,
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
+                Text(
+                    text = if (thinking) "思考" else "命令",
+                    color = colors.foreground,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+                Text(
+                    text = commandSummary,
+                    color = if (step.failed) colors.destructive else colors.mutedForeground,
+                    fontSize = 12.sp,
+                    fontFamily = if (thinking) FontFamily.Default else FontFamily.Monospace,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
             }
         }
-        shownRuns.forEachIndexed { runIdx, run ->
-            Column(
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 6.dp),
-            ) {
-                RunProcessHeading(run = run)
-                run.steps.forEachIndexed { stepIdx, step ->
-                    val hasBody = step.body.isNotBlank()
-                    val open = hasBody && (step.id in manualOpen || step.id == autoOpen)
-                    val spinning = run.live && stepIdx == run.steps.lastIndex
-                    ActivityRow(
-                        step = step,
-                        spinning = spinning,
-                        open = open,
-                        isLast = stepIdx == run.steps.lastIndex,
-                        onToggle = {
-                            if (!hasBody) return@ActivityRow
-                            haptics.tick()
-                            stickToBottom = false
-                            val id = step.id
-                            if (id in manualOpen || autoOpen == id) {
-                                manualOpen = manualOpen - id
-                                if (autoOpen == id) autoOpen = ""
-                            } else {
-                                manualOpen = manualOpen + id
-                            }
-                        },
-                    )
-                }
-            }
-            if (runIdx < shownRuns.lastIndex) {
+        AnimatedVisibility(
+            visible = expanded,
+            enter = expandVertically(tween(150)) + fadeIn(tween(130)),
+            exit = shrinkVertically(tween(130)) + fadeOut(tween(100)),
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(1.dp)
                         .background(colors.border.copy(alpha = 0.6f)),
+                )
+                ExecutionReceiptView(
+                    body = step.body,
+                    thinking = thinking,
+                    failed = step.failed,
+                    fixedHeight = bodyHeight,
+                    autoFollowBottom = true,
+                    stepKey = step.id,
+                    emptyPlaceholder = placeholderText,
                 )
             }
         }
@@ -1354,9 +1656,16 @@ private fun RunProcessBody(
 }
 
 @Composable
-private fun RunProcessHeading(run: ProcessRun) {
+private fun RunProcessHeading(
+    run: ProcessRun,
+    isCurrentTurnHistory: Boolean = false,
+) {
     val colors = LocalWorkbenchColors.current
-    val stamp = if (run.live) "运行中" else executionStamp(run.at).ifBlank { "回合" }
+    val stamp = when {
+        run.live -> "运行中"
+        isCurrentTurnHistory -> "本轮已完成"
+        else -> executionStamp(run.at).ifBlank { "回合" }
+    }
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1467,20 +1776,6 @@ private fun ActivityCommandRow(
     onClick: () -> Unit,
 ) {
     val colors = LocalWorkbenchColors.current
-    val liveAlphaState = if (live) {
-        val transition = rememberInfiniteTransition(label = "process-live")
-        transition.animateFloat(
-            initialValue = 0.62f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 900, easing = LinearEasing),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "process-live-alpha",
-        )
-    } else {
-        null
-    }
     val rowHighlight by animateColorAsState(
         targetValue = if (highlight) colors.accent.copy(alpha = 0.45f) else Color.Transparent,
         animationSpec = tween(durationMillis = 160),
@@ -1516,13 +1811,6 @@ private fun ActivityCommandRow(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 28.dp)
-            .let { base ->
-                if (liveAlphaState != null) {
-                    base.graphicsLayer { alpha = liveAlphaState.value }
-                } else {
-                    base
-                }
-            }
             .clip(RoundedCornerShape(6.dp))
             .background(rowHighlight)
             .clickable(enabled = clickable, onClick = onClick)
@@ -1595,14 +1883,84 @@ private fun ExecutionReceiptView(
     body: String,
     thinking: Boolean,
     failed: Boolean,
+    fixedHeight: Dp? = null,
+    autoFollowBottom: Boolean = false,
+    stepKey: String = "",
+    emptyPlaceholder: String = "",
 ) {
     val colors = LocalWorkbenchColors.current
     val pieces = remember(body, thinking) {
         if (thinking) listOf(ReceiptPiece.Text(body.trim())) else receiptPieces(body)
     }
-    if (pieces.isEmpty()) return
+    if (pieces.isEmpty() && fixedHeight == null) return
 
     val receiptScroll = rememberScrollState()
+    var stickToBottom by remember(stepKey) { mutableStateOf(true) }
+
+    if (autoFollowBottom) {
+        LaunchedEffect(receiptScroll, stepKey) {
+            snapshotFlow {
+                receiptScroll.maxValue - receiptScroll.value <= 48
+            }.collect { atBottom ->
+                stickToBottom = atBottom
+            }
+        }
+        LaunchedEffect(stepKey) {
+            stickToBottom = true
+            receiptScroll.scrollTo(0)
+        }
+        LaunchedEffect(stepKey, body.length) {
+            if (stickToBottom) {
+                receiptScroll.scrollTo(receiptScroll.maxValue)
+            }
+        }
+    }
+
+    if (fixedHeight != null) {
+        if (pieces.isEmpty()) {
+            Box(
+                contentAlignment = Alignment.TopStart,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(fixedHeight)
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+            ) {
+                Text(
+                    text = emptyPlaceholder,
+                    color = colors.mutedForeground.copy(alpha = 0.78f),
+                    fontSize = 12.sp,
+                )
+            }
+        } else {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(fixedHeight)
+                    .verticalScroll(receiptScroll)
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+            ) {
+                pieces.forEach { piece ->
+                    when (piece) {
+                        is ReceiptPiece.Diff -> ReceiptDiffBlock(path = piece.path, lines = piece.lines)
+                        is ReceiptPiece.Code -> ReceiptCodeBlock(
+                            path = piece.path,
+                            language = piece.language,
+                            code = piece.code,
+                            hidden = piece.hidden,
+                        )
+                        is ReceiptPiece.Text -> ReceiptTextBlock(
+                            text = piece.text,
+                            thinking = thinking,
+                            failed = failed,
+                        )
+                    }
+                }
+            }
+        }
+        return
+    }
+
     Box(
         modifier = Modifier
             .fillMaxWidth()
