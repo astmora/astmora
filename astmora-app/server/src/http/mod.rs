@@ -1,3 +1,4 @@
+pub mod audio;
 pub mod board;
 pub mod browser;
 pub mod bus;
@@ -22,6 +23,7 @@ pub mod runtime_overview;
 pub mod security;
 pub mod system_updates;
 pub mod triad;
+pub mod voice;
 pub mod web_access;
 pub mod wecom;
 pub mod ws;
@@ -471,6 +473,16 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         .route("/api/browser/control", post(browser::set_browser_control))
         .route("/api/browser/backend", post(browser::set_browser_backend))
         .route("/api/browser/policy", post(browser::set_browser_policy))
+        .route("/api/browser/context", post(browser::capture_browser_context))
+        .route(
+            "/api/browser/leases",
+            get(browser::list_browser_leases).post(browser::grant_browser_lease),
+        )
+        .route("/api/browser/leases/{id}", delete(browser::revoke_browser_lease))
+        .route(
+            "/api/browser/approvals/{id}",
+            post(browser::resolve_browser_approval),
+        )
         .route("/api/browser/stream", get(browser::browser_stream_ws))
         .route(
             "/api/browser/native-bridge",
@@ -1061,6 +1073,17 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         .route("/api/llm/acp/agents/{id}/turn", post(llm::acp_turn))
         .route("/api/mcp/{agent_id}", post(mcp_bridge::handle_mcp_bridge))
         .route("/api/llm/calls", get(llm::list_calls))
+        // Local / Remote OpenAI-compatible Audio ASR & TTS proxy + Hub Voice Conversation WS
+        .route("/api/audio/status", get(audio::status))
+        .route("/api/audio/stream", get(audio::stream))
+        .route("/api/audio/speech", post(audio::speech))
+        .route("/api/audio/voices", get(audio::voices))
+        .route(
+            "/api/audio/transcriptions",
+            post(audio::transcribe)
+                .layer(DefaultBodyLimit::max(audio::MAX_AUDIO_UPLOAD_BYTES)),
+        )
+        .route("/api/voice/session", get(voice::session))
         // Live runtime event bus SSE & WebSocket bridge (web, desktop, Android, CLI)
         .route("/api/events", get(stream_events_sse))
         .route("/ws", get(ws::ws_handler))

@@ -1,0 +1,1532 @@
+use std::{net::IpAddr, time::Duration};
+
+use axum::{
+    body::Body,
+    extract::{
+        ws::{Message as AxumWsMsg, WebSocket, WebSocketUpgrade},
+        FromRequest, Multipart, Query, Request, State,
+    },
+    http::{
+        header::{HeaderName, HeaderValue, CONTENT_TYPE},
+        StatusCode,
+    },
+    response::{IntoResponse, Response},
+    Json,
+};
+use futures::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio_tungstenite::tungstenite::{
+    client::IntoClientRequest, http::HeaderValue as WsHeaderValue, Message as UpstreamWsMsg,
+};
+
+use super::{ApiError, AppState};
+
+pub const MAX_AUDIO_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_TTS_INPUT_CHARS: usize = 4096;
+const DEFAULT_ASR_MODEL: &str = "qwen3-asr-1.7b";
+const DEFAULT_TTS_MODEL: &str = "qwen3-tts-1.7b";
+const DEFAULT_TTS_VOICE: &str = "Vivian";
+const ASR_REQUEST_TIMEOUT_SECS: u64 = 120;
+const TTS_REQUEST_TIMEOUT_SECS: u64 = 90;
+const ASR_PROBE_TIMEOUT_SECS: u64 = 3;
+const CLOUD_METADATA_HOSTS: [&str; 2] = ["metadata.google.internal", "metadata.goog"];
+
+#[derive(Debug, Default, Deserialize)]
+pub struct AudioStatusQuery {
+    #[serde(default)]
+    pub probe: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct TranscribeQuery {
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub prompt: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct StreamQuery {
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SpeechRequest {
+    pub input: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub voice: Option<String>,
+    #[serde(default)]
+    pub response_format: Option<String>,
+    #[serde(default)]
+    pub speed: Option<f32>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub instructions: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AsrConfig {
+    pub(crate) transcriptions_url: String,
+    pub(crate) stream_ws_url: String,
+    pub(crate) health_url: String,
+    pub(crate) endpoint_host: String,
+    pub(crate) model: String,
+    pub(crate) api_key: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct TtsConfig {
+    pub(crate) speech_url: String,
+    pub(crate) voices_url: String,
+    pub(crate) health_url: String,
+    pub(crate) endpoint_host: String,
+    pub(crate) model: String,
+    pub(crate) voice: String,
+    pub(crate) api_key: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SynthesizedAudio {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) content_type: String,
+    pub(crate) sample_rate: Option<u32>,
+}
+
+fn is_forbidden_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    ip.is_unspecified() || ip.is_link_local() || ip.is_broadcast() || ip.is_multicast()
+}
+
+fn is_forbidden_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_forbidden_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if v6.is_unspecified() || v6.is_multicast() {
+                return true;
+            }
+            if (v6.segments()[0] & 0xffc0) == 0xfe80 {
+                return true;
+            }
+            v6.to_ipv4_mapped().is_some_and(is_forbidden_ipv4)
+        }
+    }
+}
+
+pub(crate) fn normalize_asr_endpoint(
+    raw: &str,
+) -> Result<(String, String, String, String), ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "ASR endpoint is empty",
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|c| (c as u32) < 0x20 || c as u32 == 0x7f || c.is_whitespace())
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "ASTMORA_ASR_ENDPOINT must not contain control characters or whitespace",
+        ));
+    }
+    let url = reqwest::Url::parse(trimmed).map_err(|e| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("ASTMORA_ASR_ENDPOINT is not a valid URL: {e}"),
+        )
+    })?;
+    let scheme = url.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "ASTMORA_ASR_ENDPOINT must use http or https",
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "ASTMORA_ASR_ENDPOINT must not embed credentials",
+        ));
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "ASTMORA_ASR_ENDPOINT must not contain query or fragment",
+        ));
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "ASTMORA_ASR_ENDPOINT missing host"))?;
+    let host_for_ip = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = host_for_ip.parse::<IpAddr>() {
+        if is_forbidden_ip(ip) {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "ASTMORA_ASR_ENDPOINT must not target a reserved or link-local address",
+            ));
+        }
+    } else {
+        let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+        if CLOUD_METADATA_HOSTS.contains(&normalized.as_str()) {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "ASTMORA_ASR_ENDPOINT must not target a cloud metadata endpoint",
+            ));
+        }
+    }
+
+    let base_clean = url.as_str().trim_end_matches('/');
+    let transcriptions_url = if base_clean.ends_with("/audio/transcriptions") {
+        base_clean.to_owned()
+    } else if base_clean.ends_with("/v1") {
+        format!("{base_clean}/audio/transcriptions")
+    } else {
+        format!("{base_clean}/v1/audio/transcriptions")
+    };
+
+    let ws_scheme = if scheme == "https" { "wss" } else { "ws" };
+    let ws_base = format!(
+        "{ws_scheme}://{}",
+        transcriptions_url
+            .strip_prefix("https://")
+            .or_else(|| transcriptions_url.strip_prefix("http://"))
+            .unwrap_or(&transcriptions_url)
+    );
+    let stream_ws_url = ws_base
+        .strip_suffix("/audio/transcriptions")
+        .map(|prefix| format!("{prefix}/audio/stream"))
+        .unwrap_or_else(|| format!("{ws_base}/audio/stream"));
+
+    let origin = match url.port() {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    };
+    let health_url = format!("{origin}/health");
+    let endpoint_host = match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    };
+
+    Ok((transcriptions_url, stream_ws_url, health_url, endpoint_host))
+}
+
+fn validate_audio_url(raw: &str, env_key: &str) -> Result<reqwest::Url, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("{env_key} is empty"),
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|c| (c as u32) < 0x20 || c as u32 == 0x7f || c.is_whitespace())
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("{env_key} must not contain control characters or whitespace"),
+        ));
+    }
+    let url = reqwest::Url::parse(trimmed).map_err(|e| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("{env_key} is not a valid URL: {e}"),
+        )
+    })?;
+    let scheme = url.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("{env_key} must use http or https"),
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("{env_key} must not embed credentials"),
+        ));
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("{env_key} must not contain query or fragment"),
+        ));
+    }
+    let host = url.host_str().ok_or_else(|| {
+        ApiError::new(StatusCode::BAD_REQUEST, format!("{env_key} missing host"))
+    })?;
+    let host_for_ip = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = host_for_ip.parse::<IpAddr>() {
+        if is_forbidden_ip(ip) {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("{env_key} must not target a reserved or link-local address"),
+            ));
+        }
+    } else {
+        let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+        if CLOUD_METADATA_HOSTS.contains(&normalized.as_str()) {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("{env_key} must not target a cloud metadata endpoint"),
+            ));
+        }
+    }
+    Ok(url)
+}
+
+pub(crate) fn normalize_tts_endpoint(
+    raw: &str,
+) -> Result<(String, String, String, String), ApiError> {
+    let url = validate_audio_url(raw, "ASTMORA_TTS_ENDPOINT")?;
+    let scheme = url.scheme();
+    let host = url
+        .host_str()
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "ASTMORA_TTS_ENDPOINT missing host"))?;
+    let base_clean = url.as_str().trim_end_matches('/');
+    let speech_url = if base_clean.ends_with("/audio/speech") {
+        base_clean.to_owned()
+    } else if base_clean.ends_with("/v1") {
+        format!("{base_clean}/audio/speech")
+    } else {
+        format!("{base_clean}/v1/audio/speech")
+    };
+    let voices_url = speech_url
+        .strip_suffix("/audio/speech")
+        .map(|prefix| format!("{prefix}/audio/voices"))
+        .unwrap_or_else(|| format!("{base_clean}/v1/audio/voices"));
+    let origin = match url.port() {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    };
+    let health_url = format!("{origin}/health");
+    let endpoint_host = match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    };
+    Ok((speech_url, voices_url, health_url, endpoint_host))
+}
+
+fn read_effective_config(state: &AppState, key: &str) -> Option<String> {
+    state
+        .config
+        .get_enabled_value(key)
+        .or_else(|| {
+            std::env::var(key)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        })
+}
+
+pub(crate) fn resolve_asr_config(state: &AppState) -> Result<Option<AsrConfig>, ApiError> {
+    let Some(raw_endpoint) = read_effective_config(state, "ASTMORA_ASR_ENDPOINT") else {
+        return Ok(None);
+    };
+    let (transcriptions_url, stream_ws_url, health_url, endpoint_host) =
+        normalize_asr_endpoint(&raw_endpoint)?;
+    let model = read_effective_config(state, "ASTMORA_ASR_MODEL")
+        .unwrap_or_else(|| DEFAULT_ASR_MODEL.to_owned());
+    let api_key = read_effective_config(state, "ASTMORA_ASR_API_KEY");
+    Ok(Some(AsrConfig {
+        transcriptions_url,
+        stream_ws_url,
+        health_url,
+        endpoint_host,
+        model,
+        api_key,
+    }))
+}
+
+pub(crate) fn resolve_tts_config(state: &AppState) -> Result<Option<TtsConfig>, ApiError> {
+    let Some(raw_endpoint) = read_effective_config(state, "ASTMORA_TTS_ENDPOINT") else {
+        return Ok(None);
+    };
+    let (speech_url, voices_url, health_url, endpoint_host) =
+        normalize_tts_endpoint(&raw_endpoint)?;
+    let model = read_effective_config(state, "ASTMORA_TTS_MODEL")
+        .unwrap_or_else(|| DEFAULT_TTS_MODEL.to_owned());
+    let voice = read_effective_config(state, "ASTMORA_TTS_VOICE")
+        .unwrap_or_else(|| DEFAULT_TTS_VOICE.to_owned());
+    let api_key = read_effective_config(state, "ASTMORA_TTS_API_KEY");
+    Ok(Some(TtsConfig {
+        speech_url,
+        voices_url,
+        health_url,
+        endpoint_host,
+        model,
+        voice,
+        api_key,
+    }))
+}
+
+fn sanitize_filename(raw: Option<&str>, content_type: &str) -> String {
+    let cleaned = raw
+        .unwrap_or("")
+        .trim()
+        .replace(['/', '\\', '\0', '"', '\r', '\n'], "_");
+    if !cleaned.is_empty() && cleaned != "." && cleaned != ".." {
+        return cleaned;
+    }
+    let lower = content_type.to_ascii_lowercase();
+    let ext = if lower.contains("wav") {
+        "wav"
+    } else if lower.contains("mpeg") || lower.contains("mp3") {
+        "mp3"
+    } else if lower.contains("ogg") || lower.contains("opus") {
+        "ogg"
+    } else if lower.contains("webm") {
+        "webm"
+    } else if lower.contains("flac") {
+        "flac"
+    } else if lower.contains("amr") {
+        "amr"
+    } else {
+        "m4a"
+    };
+    format!("voice.{ext}")
+}
+
+async fn probe_health_endpoint(
+    health_url: &str,
+    api_key: Option<&str>,
+) -> (bool, Option<String>, Option<Value>) {
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(ASR_PROBE_TIMEOUT_SECS))
+        .no_proxy()
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => return (false, Some(e.to_string()), None),
+    };
+    let mut req = client.get(health_url);
+    if let Some(key) = api_key {
+        req = req.bearer_auth(key);
+    }
+    match req.send().await {
+        Ok(resp) if resp.status().is_success() => {
+            let body = resp.json::<Value>().await.ok();
+            (true, None, body)
+        }
+        Ok(resp) => (false, Some(format!("HTTP {}", resp.status().as_u16())), None),
+        Err(err) => (false, Some(err.to_string()), None),
+    }
+}
+
+/// `GET /api/audio/status` — reports whether server-side ASR & TTS are configured (and optionally probes health).
+/// Keeps top-level ASR keys (`configured`/`available`/`model`/`endpoint_host`/`probe_error`) for backward compatibility.
+pub async fn status(
+    State(state): State<AppState>,
+    Query(query): Query<AudioStatusQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let (asr_configured, asr_available, asr_model, asr_host, asr_probe_error, asr_error, asr_streaming) =
+        match resolve_asr_config(&state) {
+            Ok(Some(cfg)) => {
+                let (avail, perr, health_json) = if query.probe {
+                    probe_health_endpoint(&cfg.health_url, cfg.api_key.as_deref()).await
+                } else {
+                    (true, None, None)
+                };
+                let streaming = health_json
+                    .as_ref()
+                    .and_then(|v| v.get("streaming"))
+                    .and_then(Value::as_bool);
+                (
+                    true,
+                    avail,
+                    Some(cfg.model),
+                    Some(cfg.endpoint_host),
+                    perr,
+                    None,
+                    streaming,
+                )
+            }
+            Ok(None) => (false, false, None, None, None, None, None),
+            Err(err) => (false, false, None, None, None, Some(err.message), None),
+        };
+
+    let (tts_configured, tts_available, tts_model, tts_voice, tts_host, tts_probe_error, tts_error, tts_voices) =
+        match resolve_tts_config(&state) {
+            Ok(Some(cfg)) => {
+                let (avail, perr, health_json) = if query.probe {
+                    probe_health_endpoint(&cfg.health_url, cfg.api_key.as_deref()).await
+                } else {
+                    (true, None, None)
+                };
+                let voices = health_json
+                    .as_ref()
+                    .and_then(|v| v.get("voices"))
+                    .cloned();
+                (
+                    true,
+                    avail,
+                    Some(cfg.model),
+                    Some(cfg.voice),
+                    Some(cfg.endpoint_host),
+                    perr,
+                    None,
+                    voices,
+                )
+            }
+            Ok(None) => (false, false, None, None, None, None, None, None),
+            Err(err) => (false, false, None, None, None, None, Some(err.message), None),
+        };
+
+    let mut payload = json!({
+        // Backward-compatible top-level ASR fields
+        "configured": asr_configured,
+        "available": asr_available,
+        "model": asr_model,
+        "endpoint_host": asr_host,
+        "probe_error": asr_probe_error,
+        // Unified voice readiness & structured sub-objects
+        "voice_ready": asr_available && tts_available,
+        "asr": {
+            "configured": asr_configured,
+            "available": asr_available,
+            "model": asr_model,
+            "endpoint_host": asr_host,
+            "streaming": asr_streaming,
+            "probe_error": asr_probe_error,
+            "error": asr_error,
+        },
+        "tts": {
+            "configured": tts_configured,
+            "available": tts_available,
+            "model": tts_model,
+            "voice": tts_voice,
+            "endpoint_host": tts_host,
+            "voices": tts_voices,
+            "probe_error": tts_probe_error,
+            "error": tts_error,
+        },
+    });
+    if let Some(err) = asr_error {
+        payload["error"] = Value::String(err);
+    }
+    Ok(Json(payload))
+}
+
+pub(crate) async fn synthesize_speech_upstream(
+    cfg: &TtsConfig,
+    req: &SpeechRequest,
+) -> Result<SynthesizedAudio, ApiError> {
+    let text = req.input.trim();
+    if text.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "tts_empty_input: 语音合成文本不能为空",
+        ));
+    }
+    if text.chars().count() > MAX_TTS_INPUT_CHARS {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("tts_input_too_long: 单次合成文本不能超过 {MAX_TTS_INPUT_CHARS} 字"),
+        ));
+    }
+
+    let effective_model = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&cfg.model);
+    let effective_voice = req
+        .voice
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&cfg.voice);
+    let effective_format = req
+        .response_format
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("wav");
+
+    let mut body = json!({
+        "model": effective_model,
+        "input": text,
+        "voice": effective_voice,
+        "response_format": effective_format,
+    });
+    if let Some(speed) = req.speed {
+        if speed.is_finite() && (0.25..=4.0).contains(&speed) {
+            body["speed"] = json!(speed);
+        }
+    }
+    if let Some(lang) = req
+        .language
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        body["language"] = json!(lang);
+    }
+    if let Some(instr) = req
+        .instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        body["instructions"] = json!(instr);
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(TTS_REQUEST_TIMEOUT_SECS))
+        .no_proxy()
+        .build()
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let mut upstream_req = client.post(&cfg.speech_url).json(&body);
+    if let Some(key) = cfg.api_key.as_deref() {
+        upstream_req = upstream_req.bearer_auth(key);
+    }
+
+    let resp = upstream_req.send().await.map_err(|e| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            format!("tts_upstream_unreachable: 语音合成服务连接失败 ({e})"),
+        )
+    })?;
+
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or(match effective_format {
+            "mp3" => "audio/mpeg",
+            "ogg" | "opus" => "audio/ogg",
+            "pcm" => "audio/pcm",
+            _ => "audio/wav",
+        })
+        .to_owned();
+    let sample_rate = resp
+        .headers()
+        .get("x-audio-sample-rate")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u32>().ok());
+
+    let bytes = resp.bytes().await.map_err(|e| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            format!("tts_upstream_read_failed: {e}"),
+        )
+    })?;
+
+    if !status.is_success() {
+        let preview: String = String::from_utf8_lossy(&bytes)
+            .trim()
+            .chars()
+            .take(240)
+            .collect();
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            format!("tts_upstream_error (HTTP {}): {preview}", status.as_u16()),
+        ));
+    }
+
+    Ok(SynthesizedAudio {
+        bytes: bytes.to_vec(),
+        content_type,
+        sample_rate,
+    })
+}
+
+/// `POST /api/audio/speech` — OpenAI-compatible TTS proxy backed by `ASTMORA_TTS_ENDPOINT`.
+pub async fn speech(
+    State(state): State<AppState>,
+    Json(payload): Json<SpeechRequest>,
+) -> Result<Response, ApiError> {
+    let Some(cfg) = resolve_tts_config(&state)? else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "tts_not_configured: 服务端尚未配置语音合成地址 (ASTMORA_TTS_ENDPOINT)",
+        ));
+    };
+    let synth = synthesize_speech_upstream(&cfg, &payload).await?;
+    let mut resp = Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, synth.content_type);
+    if let Some(sr) = synth.sample_rate {
+        resp = resp.header(
+            HeaderName::from_static("x-audio-sample-rate"),
+            HeaderValue::from_str(&sr.to_string()).unwrap_or_else(|_| HeaderValue::from_static("24000")),
+        );
+    }
+    resp.body(Body::from(synth.bytes))
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+/// `GET /api/audio/voices` — lists selectable TTS voices from the upstream TTS server.
+pub async fn voices(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let Some(cfg) = resolve_tts_config(&state)? else {
+        return Ok(Json(json!({
+            "configured": false,
+            "default_voice": DEFAULT_TTS_VOICE,
+            "voices": [],
+        })));
+    };
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(ASR_PROBE_TIMEOUT_SECS))
+        .no_proxy()
+        .build()
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut req = client.get(&cfg.voices_url);
+    if let Some(key) = cfg.api_key.as_deref() {
+        req = req.bearer_auth(key);
+    }
+    if let Ok(resp) = req.send().await {
+        if resp.status().is_success() {
+            if let Ok(mut parsed) = resp.json::<Value>().await {
+                if let Some(obj) = parsed.as_object_mut() {
+                    obj.entry("configured").or_insert(json!(true));
+                    obj.entry("default_voice").or_insert(json!(cfg.voice));
+                }
+                return Ok(Json(parsed));
+            }
+        }
+    }
+    Ok(Json(json!({
+        "configured": true,
+        "default_voice": cfg.voice,
+        "voices": [
+            { "id": cfg.voice, "name": cfg.voice, "language": "zh" }
+        ],
+    })))
+}
+
+/// `POST /api/audio/transcriptions` — proxies audio transcription to the configured OpenAI-compatible
+/// local/remote ASR engine (`ASTMORA_ASR_ENDPOINT`).
+///
+/// Accepts either:
+/// - `multipart/form-data` with fields `file` (required), `model`, `language`, `prompt`
+/// - raw binary audio body (`audio/*` or `application/octet-stream`) with optional query params
+///   `filename`, `model`, `language`, `prompt`.
+pub async fn transcribe(
+    State(state): State<AppState>,
+    Query(query): Query<TranscribeQuery>,
+    req: Request<Body>,
+) -> Result<Json<Value>, ApiError> {
+    let Some(cfg) = resolve_asr_config(&state)? else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "asr_not_configured: 服务端尚未配置语音识别地址 (ASTMORA_ASR_ENDPOINT)",
+        ));
+    };
+
+    let content_type = req
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+
+    let mut audio_bytes: Vec<u8> = Vec::new();
+    let mut filename: Option<String> = query.filename.clone();
+    let mut file_mime: String = if content_type.is_empty()
+        || content_type
+            .to_ascii_lowercase()
+            .starts_with("multipart/form-data")
+    {
+        "audio/mp4".to_owned()
+    } else {
+        content_type
+            .split(';')
+            .next()
+            .unwrap_or("audio/mp4")
+            .trim()
+            .to_owned()
+    };
+    let mut model = query.model.clone();
+    let mut language = query.language.clone();
+    let mut prompt = query.prompt.clone();
+
+    if content_type
+        .to_ascii_lowercase()
+        .starts_with("multipart/form-data")
+    {
+        let mut multipart = Multipart::from_request(req, &state)
+            .await
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid multipart: {e}")))?;
+        while let Some(field) = multipart
+            .next_field()
+            .await
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("multipart read error: {e}")))?
+        {
+            let name = field.name().unwrap_or("").to_owned();
+            match name.as_str() {
+                "file" | "audio" => {
+                    if let Some(fname) = field.file_name() {
+                        if !fname.trim().is_empty() {
+                            filename = Some(fname.to_owned());
+                        }
+                    }
+                    if let Some(ct) = field.content_type() {
+                        if !ct.trim().is_empty() {
+                            file_mime = ct.to_owned();
+                        }
+                    }
+                    let data = field.bytes().await.map_err(|e| {
+                        ApiError::new(StatusCode::BAD_REQUEST, format!("failed to read audio: {e}"))
+                    })?;
+                    if data.len() > MAX_AUDIO_UPLOAD_BYTES {
+                        return Err(ApiError::new(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "audio_too_large: 单段音频不能超过 32 MB",
+                        ));
+                    }
+                    audio_bytes = data.to_vec();
+                }
+                "model" => {
+                    if let Ok(v) = field.text().await {
+                        if !v.trim().is_empty() {
+                            model = Some(v.trim().to_owned());
+                        }
+                    }
+                }
+                "language" => {
+                    if let Ok(v) = field.text().await {
+                        if !v.trim().is_empty() {
+                            language = Some(v.trim().to_owned());
+                        }
+                    }
+                }
+                "prompt" => {
+                    if let Ok(v) = field.text().await {
+                        if !v.trim().is_empty() {
+                            prompt = Some(v.trim().to_owned());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    } else {
+        let data = axum::body::to_bytes(req.into_body(), MAX_AUDIO_UPLOAD_BYTES + 1)
+            .await
+            .map_err(|e| ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, format!("audio body error: {e}")))?;
+        if data.len() > MAX_AUDIO_UPLOAD_BYTES {
+            return Err(ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "audio_too_large: 单段音频不能超过 32 MB",
+            ));
+        }
+        audio_bytes = data.to_vec();
+    }
+
+    if audio_bytes.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "audio_empty: 音频内容为空",
+        ));
+    }
+
+    let safe_name = sanitize_filename(filename.as_deref(), &file_mime);
+    let effective_model = model
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| cfg.model.clone());
+
+    let safe_mime = if reqwest::multipart::Part::bytes(Vec::new())
+        .mime_str(&file_mime)
+        .is_ok()
+    {
+        file_mime.as_str()
+    } else {
+        "audio/mp4"
+    };
+    let file_part = reqwest::multipart::Part::bytes(audio_bytes)
+        .file_name(safe_name)
+        .mime_str(safe_mime)
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let mut form = reqwest::multipart::Form::new()
+        .part("file", file_part)
+        .text("model", effective_model.clone())
+        .text("response_format", "verbose_json");
+
+    if let Some(lang) = language.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+        form = form.text("language", lang);
+    }
+    if let Some(p) = prompt.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+        form = form.text("prompt", p);
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(ASR_REQUEST_TIMEOUT_SECS))
+        .no_proxy()
+        .build()
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let mut upstream_req = client.post(&cfg.transcriptions_url).multipart(form);
+    if let Some(key) = cfg.api_key.as_deref() {
+        upstream_req = upstream_req.bearer_auth(key);
+    }
+
+    let resp = upstream_req.send().await.map_err(|e| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            format!("asr_upstream_unreachable: 语音识别服务连接失败 ({e})"),
+        )
+    })?;
+
+    let status = resp.status();
+    let body_text = resp.text().await.map_err(|e| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            format!("asr_upstream_read_failed: {e}"),
+        )
+    })?;
+
+    if !status.is_success() {
+        let preview: String = body_text.trim().chars().take(240).collect();
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            format!("asr_upstream_error (HTTP {}): {preview}", status.as_u16()),
+        ));
+    }
+
+    if let Ok(parsed) = serde_json::from_str::<Value>(&body_text) {
+        let text = parsed
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let detected_language = parsed
+            .get("language")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let duration = parsed.get("duration").and_then(Value::as_f64).unwrap_or(0.0);
+        let elapsed_seconds = parsed
+            .get("elapsed_seconds")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let resp_model = parsed
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&effective_model)
+            .to_owned();
+
+        return Ok(Json(json!({
+            "ok": true,
+            "text": text,
+            "language": detected_language,
+            "duration": duration,
+            "model": resp_model,
+            "elapsed_seconds": elapsed_seconds,
+        })));
+    }
+
+    Ok(Json(json!({
+        "ok": true,
+        "text": body_text.trim(),
+        "language": "",
+        "duration": 0.0,
+        "model": effective_model,
+        "elapsed_seconds": 0.0,
+    })))
+}
+
+/// `GET /api/audio/stream` — WebSocket bridge for real-time PCM16 streaming ASR.
+/// Forwards binary 16kHz mono PCM frames & control messages (`{"type":"finish"}` / `{"type":"cancel"}`)
+/// to upstream `<asr_ws>/v1/audio/stream` and relays `ready`/`partial`/`segment`/`final`/`error` JSON frames.
+pub async fn stream(
+    State(state): State<AppState>,
+    Query(query): Query<StreamQuery>,
+    ws: WebSocketUpgrade,
+) -> Result<impl IntoResponse, ApiError> {
+    let Some(cfg) = resolve_asr_config(&state)? else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "asr_not_configured: 服务端尚未配置语音识别地址 (ASTMORA_ASR_ENDPOINT)",
+        ));
+    };
+
+    let mut upstream_url = reqwest::Url::parse(&cfg.stream_ws_url)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid ASR WS URL: {e}")))?;
+    {
+        let mut pairs = upstream_url.query_pairs_mut();
+        if let Some(lang) = query
+            .language
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            pairs.append_pair("language", lang);
+        }
+        if let Some(prompt) = query
+            .prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            pairs.append_pair("prompt", prompt);
+        }
+    }
+    let upstream_url_str = upstream_url.to_string();
+    let api_key = cfg.api_key.clone();
+
+    Ok(ws.on_upgrade(move |client_socket| async move {
+        proxy_audio_stream_ws(client_socket, upstream_url_str, api_key).await;
+    }))
+}
+
+async fn proxy_audio_stream_ws(
+    mut client_socket: WebSocket,
+    upstream_url: String,
+    api_key: Option<String>,
+) {
+    let mut req = match upstream_url.as_str().into_client_request() {
+        Ok(r) => r,
+        Err(err) => {
+            let _ = client_socket
+                .send(AxumWsMsg::Text(
+                    json!({"type": "error", "message": format!("ASR 流式地址无效: {err}")})
+                        .to_string()
+                        .into(),
+                ))
+                .await;
+            let _ = client_socket.close().await;
+            return;
+        }
+    };
+    if let Some(key) = api_key.as_deref().filter(|s| !s.is_empty()) {
+        if let Ok(val) = WsHeaderValue::from_str(&format!("Bearer {key}")) {
+            req.headers_mut().insert("authorization", val);
+        }
+    }
+
+    let upstream_ws = match tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio_tungstenite::connect_async(req),
+    )
+    .await
+    {
+        Ok(Ok((ws, _))) => ws,
+        Ok(Err(err)) => {
+            let _ = client_socket
+                .send(AxumWsMsg::Text(
+                    json!({"type": "error", "message": format!("asr_upstream_unreachable: {err}")})
+                        .to_string()
+                        .into(),
+                ))
+                .await;
+            let _ = client_socket.close().await;
+            return;
+        }
+        Err(_) => {
+            let _ = client_socket
+                .send(AxumWsMsg::Text(
+                    json!({"type": "error", "message": "asr_upstream_timeout: 流式语音服务连接超时"})
+                        .to_string()
+                        .into(),
+                ))
+                .await;
+            let _ = client_socket.close().await;
+            return;
+        }
+    };
+
+    let (mut client_tx, mut client_rx) = client_socket.split();
+    let (mut upstream_tx, mut upstream_rx) = upstream_ws.split();
+
+    loop {
+        tokio::select! {
+            client_msg = client_rx.next() => {
+                match client_msg {
+                    Some(Ok(AxumWsMsg::Binary(data))) => {
+                        if upstream_tx.send(UpstreamWsMsg::Binary(data)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(AxumWsMsg::Text(text))) => {
+                        if upstream_tx.send(UpstreamWsMsg::Text(text.as_str().to_owned().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(AxumWsMsg::Ping(data))) => {
+                        let _ = upstream_tx.send(UpstreamWsMsg::Ping(data)).await;
+                    }
+                    Some(Ok(AxumWsMsg::Pong(data))) => {
+                        let _ = upstream_tx.send(UpstreamWsMsg::Pong(data)).await;
+                    }
+                    Some(Ok(AxumWsMsg::Close(_))) | None => {
+                        let _ = upstream_tx.send(UpstreamWsMsg::Close(None)).await;
+                        break;
+                    }
+                    Some(Err(_)) => break,
+                }
+            }
+            upstream_msg = upstream_rx.next() => {
+                match upstream_msg {
+                    Some(Ok(UpstreamWsMsg::Text(text))) => {
+                        if client_tx.send(AxumWsMsg::Text(text.as_str().to_owned().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(UpstreamWsMsg::Binary(data))) => {
+                        if client_tx.send(AxumWsMsg::Binary(data)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(UpstreamWsMsg::Ping(data))) => {
+                        let _ = client_tx.send(AxumWsMsg::Ping(data)).await;
+                    }
+                    Some(Ok(UpstreamWsMsg::Pong(data))) => {
+                        let _ = client_tx.send(AxumWsMsg::Pong(data)).await;
+                    }
+                    Some(Ok(UpstreamWsMsg::Close(_))) | None => {
+                        let _ = client_tx.send(AxumWsMsg::Close(None)).await;
+                        break;
+                    }
+                    Some(Ok(UpstreamWsMsg::Frame(_))) => {}
+                    Some(Err(_)) => break,
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{path::PathBuf, sync::Arc};
+
+    use async_trait::async_trait;
+    use axum::{routing::post, Router};
+    use tempfile::tempdir;
+    use tokio::sync::watch;
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::{
+        bus::AttentionBus,
+        capability::CapabilityRegistry,
+        config::{ConfigStore, UpsertConfigItem},
+        devices::DeviceHub,
+        domain::{AgentStore, ArchiveStore, DataPaths, HubTaskStore, SessionStore},
+        llm::{
+            AcpRuntime, ApiLlmClient, CompletionRequest, CompletionResponse, EventSink, LlmClient,
+            LlmError, LlmHub, LlmStore,
+        },
+        memory::MemoryStore,
+        projects::ProjectStore,
+        runtime::{CompactPolicy, Runtime},
+    };
+
+    struct EchoLlm;
+
+    #[async_trait]
+    impl LlmClient for EchoLlm {
+        async fn complete(
+            &self,
+            req: CompletionRequest,
+            _events: Option<EventSink>,
+            _cancel: Option<&mut watch::Receiver<bool>>,
+        ) -> Result<CompletionResponse, LlmError> {
+            Ok(CompletionResponse {
+                id: "echo".into(),
+                model: req.model,
+                provider_id: "mock".into(),
+                content: "ok".into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    fn test_state(dir: &tempfile::TempDir) -> AppState {
+        let paths = DataPaths::from_data_dir(dir.path().join(".data"));
+        let agents = AgentStore::new(paths.clone());
+        agents.ensure_hub_bootstrapped().unwrap();
+        let sessions = SessionStore::new(paths.clone());
+        let archive = ArchiveStore::open(paths.db_path()).unwrap();
+        let memory = MemoryStore::open(paths.clone()).unwrap();
+        let tasks = HubTaskStore::open(paths.clone()).unwrap();
+        let caps =
+            CapabilityRegistry::discover(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
+        let llm = LlmHub::new(
+            Arc::new(ApiLlmClient::new(Some(LlmStore::open_in_memory().unwrap()), "mock").unwrap()),
+            AcpRuntime::default(),
+        );
+        let runtime = Runtime::with_custom_client(
+            Arc::new(EchoLlm),
+            AcpRuntime::default(),
+            "mock",
+            agents,
+            sessions,
+            archive,
+            memory,
+            tasks,
+            caps,
+            CompactPolicy::default(),
+            dir.path(),
+        );
+        AppState {
+            llm,
+            runtime,
+            workspace_root: dir.path().to_path_buf(),
+            bus: AttentionBus::in_memory().unwrap(),
+            devices: DeviceHub::in_memory().unwrap(),
+            projects: ProjectStore::in_memory().unwrap(),
+            config: ConfigStore::in_memory().unwrap(),
+        }
+    }
+
+    #[test]
+    fn normalize_endpoint_handles_base_v1_and_full_paths() {
+        let (u1, ws1, h1, host1) = normalize_asr_endpoint("http://127.0.0.1:11436").ok().unwrap();
+        assert_eq!(u1, "http://127.0.0.1:11436/v1/audio/transcriptions");
+        assert_eq!(ws1, "ws://127.0.0.1:11436/v1/audio/stream");
+        assert_eq!(h1, "http://127.0.0.1:11436/health");
+        assert_eq!(host1, "127.0.0.1:11436");
+
+        let (u2, ws2, _, _) = normalize_asr_endpoint("http://192.168.31.104:11436/v1/")
+            .ok()
+            .unwrap();
+        assert_eq!(u2, "http://192.168.31.104:11436/v1/audio/transcriptions");
+        assert_eq!(ws2, "ws://192.168.31.104:11436/v1/audio/stream");
+
+        let (u3, ws3, _, _) =
+            normalize_asr_endpoint("https://asr.example.com/v1/audio/transcriptions")
+                .ok()
+                .unwrap();
+        assert_eq!(u3, "https://asr.example.com/v1/audio/transcriptions");
+        assert_eq!(ws3, "wss://asr.example.com/v1/audio/stream");
+
+        assert!(normalize_asr_endpoint("http://169.254.169.254/latest").is_err());
+        assert!(normalize_asr_endpoint("http://user:pass@127.0.0.1:11436").is_err());
+        assert!(normalize_asr_endpoint("ftp://127.0.0.1:11436").is_err());
+    }
+
+    #[tokio::test]
+    async fn returns_503_when_asr_not_configured() {
+        let dir = tempdir().unwrap();
+        let state = test_state(&dir);
+        // Ensure env doesn't leak into unit test
+        if std::env::var("ASTMORA_ASR_ENDPOINT").is_ok() {
+            return;
+        }
+        let app = Router::new()
+            .route("/api/audio/transcriptions", post(transcribe))
+            .with_state(state);
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/audio/transcriptions?filename=test.m4a")
+            .header("content-type", "audio/mp4")
+            .body(Body::from(vec![1u8, 2, 3, 4]))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(body["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("asr_not_configured"));
+    }
+
+    #[tokio::test]
+    async fn proxies_raw_binary_and_multipart_to_upstream_asr() {
+        let mock_upstream = Router::new().route(
+            "/v1/audio/transcriptions",
+            post(|mut mp: Multipart| async move {
+                let mut got_file = false;
+                let mut got_name = String::new();
+                let mut got_lang = String::new();
+                while let Some(field) = mp.next_field().await.unwrap() {
+                    match field.name().unwrap_or("") {
+                        "file" => {
+                            got_name = field.file_name().unwrap_or("").to_owned();
+                            let bytes = field.bytes().await.unwrap();
+                            got_file = !bytes.is_empty();
+                        }
+                        "language" => {
+                            got_lang = field.text().await.unwrap_or_default();
+                        }
+                        _ => {}
+                    }
+                }
+                assert!(got_file);
+                Json(json!({
+                    "text": format!("识别成功:{got_name}:{got_lang}"),
+                    "language": "Chinese",
+                    "duration": 2.5,
+                    "model": "qwen3-asr-1.7b",
+                    "elapsed_seconds": 0.42
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, mock_upstream).await.unwrap();
+        });
+
+        let dir = tempdir().unwrap();
+        let state = test_state(&dir);
+        state
+            .config
+            .upsert_item(UpsertConfigItem {
+                key: "ASTMORA_ASR_ENDPOINT".to_owned(),
+                value: format!("http://{addr}"),
+                category: Some("llm".to_owned()),
+                description: None,
+                is_secret: Some(false),
+                inject_env: Some(false),
+                enabled: Some(true),
+                preserve_secret_if_empty: false,
+            })
+            .unwrap();
+
+        let app = Router::new()
+            .route("/api/audio/transcriptions", post(transcribe))
+            .with_state(state);
+
+        // 1. Raw binary upload with query params
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/audio/transcriptions?filename=clip.m4a&language=zh")
+            .header("content-type", "audio/mp4")
+            .body(Body::from(b"FAKE_AUDIO_BYTES".to_vec()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["ok"], json!(true));
+        assert_eq!(body["text"], json!("识别成功:clip.m4a:zh"));
+        assert_eq!(body["language"], json!("Chinese"));
+
+        // 2. Standard OpenAI multipart/form-data upload
+        let boundary = "----AstmoraTestBoundary";
+        let multipart_body = format!(
+            "--{boundary}\r\n\
+             Content-Disposition: form-data; name=\"file\"; filename=\"note.wav\"\r\n\
+             Content-Type: audio/wav\r\n\r\n\
+             RIFFDATA\r\n\
+             --{boundary}\r\n\
+             Content-Disposition: form-data; name=\"language\"\r\n\r\n\
+             en\r\n\
+             --{boundary}--\r\n"
+        );
+        let req2 = Request::builder()
+            .method("POST")
+            .uri("/api/audio/transcriptions")
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(Body::from(multipart_body))
+            .unwrap();
+        let resp2 = app.oneshot(req2).await.unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let bytes2 = axum::body::to_bytes(resp2.into_body(), 4096).await.unwrap();
+        let body2: Value = serde_json::from_slice(&bytes2).unwrap();
+        assert_eq!(body2["text"], json!("识别成功:note.wav:en"));
+    }
+
+    #[tokio::test]
+    async fn proxies_websocket_audio_stream_to_upstream() {
+        use axum::routing::get;
+
+        let mock_upstream = Router::new().route(
+            "/v1/audio/stream",
+            get(|ws: WebSocketUpgrade| async move {
+                ws.on_upgrade(|mut sock| async move {
+                    let _ = sock
+                        .send(AxumWsMsg::Text(
+                            json!({"type":"ready","refine_model":"qwen3-asr-1.7b"})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await;
+                    let mut pcm_bytes = 0usize;
+                    while let Some(Ok(msg)) = sock.next().await {
+                        match msg {
+                            AxumWsMsg::Binary(b) => {
+                                pcm_bytes += b.len();
+                                let _ = sock
+                                    .send(AxumWsMsg::Text(
+                                        json!({"type":"partial","text":format!("流式{pcm_bytes}")})
+                                            .to_string()
+                                            .into(),
+                                    ))
+                                    .await;
+                            }
+                            AxumWsMsg::Text(t) if t.contains("finish") => {
+                                let _ = sock
+                                    .send(AxumWsMsg::Text(
+                                        json!({"type":"final","text":format!("最终{pcm_bytes}")})
+                                            .to_string()
+                                            .into(),
+                                    ))
+                                    .await;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                })
+            }),
+        );
+        let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(up_listener, mock_upstream).await.unwrap();
+        });
+
+        let dir = tempdir().unwrap();
+        let state = test_state(&dir);
+        state
+            .config
+            .upsert_item(UpsertConfigItem {
+                key: "ASTMORA_ASR_ENDPOINT".to_owned(),
+                value: format!("http://{up_addr}/v1/audio/transcriptions"),
+                category: Some("llm".to_owned()),
+                description: None,
+                is_secret: Some(false),
+                inject_env: Some(false),
+                enabled: Some(true),
+                preserve_secret_if_empty: false,
+            })
+            .unwrap();
+
+        let proxy_app = Router::new()
+            .route("/api/audio/stream", get(stream))
+            .with_state(state);
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(proxy_listener, proxy_app).await.unwrap();
+        });
+
+        let (mut ws, _) =
+            tokio_tungstenite::connect_async(format!("ws://{proxy_addr}/api/audio/stream?language=zh"))
+                .await
+                .unwrap();
+
+        let ready = ws.next().await.unwrap().unwrap().into_text().unwrap();
+        assert!(ready.contains("\"type\":\"ready\""));
+
+        ws.send(UpstreamWsMsg::Binary(vec![0u8; 3200].into()))
+            .await
+            .unwrap();
+        let partial = ws.next().await.unwrap().unwrap().into_text().unwrap();
+        assert!(partial.contains("流式3200"));
+
+        ws.send(UpstreamWsMsg::Text("{\"type\":\"finish\"}".into()))
+            .await
+            .unwrap();
+        let final_msg = ws.next().await.unwrap().unwrap().into_text().unwrap();
+        assert!(final_msg.contains("最终3200"));
+    }
+
+    #[test]
+    fn normalize_tts_endpoint_handles_base_v1_and_full_paths() {
+        let (s1, v1, h1, host1) = normalize_tts_endpoint("http://192.168.31.104:11437")
+            .ok()
+            .unwrap();
+        assert_eq!(s1, "http://192.168.31.104:11437/v1/audio/speech");
+        assert_eq!(v1, "http://192.168.31.104:11437/v1/audio/voices");
+        assert_eq!(h1, "http://192.168.31.104:11437/health");
+        assert_eq!(host1, "192.168.31.104:11437");
+
+        let (s2, v2, _, _) = normalize_tts_endpoint("http://127.0.0.1:11437/v1/")
+            .ok()
+            .unwrap();
+        assert_eq!(s2, "http://127.0.0.1:11437/v1/audio/speech");
+        assert_eq!(v2, "http://127.0.0.1:11437/v1/audio/voices");
+
+        let (s3, v3, _, _) = normalize_tts_endpoint("https://tts.example.com/v1/audio/speech")
+            .ok()
+            .unwrap();
+        assert_eq!(s3, "https://tts.example.com/v1/audio/speech");
+        assert_eq!(v3, "https://tts.example.com/v1/audio/voices");
+
+        assert!(normalize_tts_endpoint("http://169.254.169.254/latest").is_err());
+    }
+
+    #[tokio::test]
+    async fn proxies_tts_speech_to_upstream() {
+        let mock_upstream = Router::new().route(
+            "/v1/audio/speech",
+            post(|Json(body): Json<Value>| async move {
+                let text = body["input"].as_str().unwrap_or("");
+                let voice = body["voice"].as_str().unwrap_or("");
+                let wav_bytes = format!("RIFF:{voice}:{text}").into_bytes();
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, "audio/wav")
+                    .header("x-audio-sample-rate", "24000")
+                    .body(Body::from(wav_bytes))
+                    .unwrap()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, mock_upstream).await.unwrap();
+        });
+
+        let dir = tempdir().unwrap();
+        let state = test_state(&dir);
+        state
+            .config
+            .upsert_item(UpsertConfigItem {
+                key: "ASTMORA_TTS_ENDPOINT".to_owned(),
+                value: format!("http://{addr}"),
+                category: Some("llm".to_owned()),
+                description: None,
+                is_secret: Some(false),
+                inject_env: Some(false),
+                enabled: Some(true),
+                preserve_secret_if_empty: false,
+            })
+            .unwrap();
+
+        let app = Router::new()
+            .route("/api/audio/speech", post(speech))
+            .with_state(state);
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/audio/speech")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"input":"你好智能中枢","voice":"Vivian"}"#))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("x-audio-sample-rate")
+                .and_then(|v| v.to_str().ok()),
+            Some("24000")
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        assert_eq!(bytes.as_ref(), b"RIFF:Vivian:\xe4\xbd\xa0\xe5\xa5\xbd\xe6\x99\xba\xe8\x83\xbd\xe4\xb8\xad\xe6\x9e\xa2");
+    }
+}

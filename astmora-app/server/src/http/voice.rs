@@ -1,0 +1,1603 @@
+use std::{
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+
+use axum::{
+    extract::{
+        ws::{Message as AxumWsMsg, WebSocket, WebSocketUpgrade},
+        Query, State,
+    },
+    response::IntoResponse,
+};
+use futures::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::sync::{mpsc, watch, Mutex};
+use tokio_tungstenite::tungstenite::{
+    client::IntoClientRequest, http::HeaderValue as WsHeaderValue, Message as UpstreamWsMsg,
+};
+
+use crate::{
+    domain::{HUB_AGENT_ID, MAIN_SESSION_ID},
+    runtime::{RuntimeEvent, TurnRequest},
+};
+
+use super::{
+    audio::{resolve_asr_config, resolve_tts_config, synthesize_speech_upstream, SpeechRequest},
+    ApiError, AppState,
+};
+
+const UPSTREAM_ASR_CONNECT_TIMEOUT_SECS: u64 = 10;
+
+#[derive(Debug, Default, Deserialize)]
+pub struct VoiceSessionQuery {
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub voice: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub instructions: Option<String>,
+    #[serde(default)]
+    pub tts_format: Option<String>,
+}
+
+enum OutboundWs {
+    Text(String),
+    AudioChunk { meta: String, bytes: Vec<u8> },
+}
+
+#[derive(Clone, Debug)]
+struct VoiceRuntimeConfig {
+    agent_id: String,
+    session_id: String,
+    voice: Option<String>,
+    language: Option<String>,
+    instructions: Option<String>,
+    tts_format: String,
+    tts_enabled: bool,
+}
+
+#[derive(Debug)]
+struct TtsJob {
+    turn_id: u64,
+    seq: u32,
+    text: String,
+    voice: Option<String>,
+    language: Option<String>,
+    instructions: Option<String>,
+    response_format: String,
+    is_final_marker: bool,
+}
+
+enum InternalEvent {
+    AsrFinal {
+        asr_gen: u64,
+        text: String,
+        language: String,
+    },
+    AsrClosed {
+        asr_gen: u64,
+        error: Option<String>,
+    },
+}
+
+struct ActiveAsrHandle {
+    asr_gen: u64,
+    tx: mpsc::UnboundedSender<UpstreamWsMsg>,
+    reader_task: tokio::task::JoinHandle<()>,
+}
+
+impl ActiveAsrHandle {
+    fn cancel(self) {
+        let _ = self
+            .tx
+            .send(UpstreamWsMsg::Text(r#"{"type":"cancel"}"#.into()));
+        let _ = self.tx.send(UpstreamWsMsg::Close(None));
+        self.reader_task.abort();
+    }
+}
+
+/// `GET /api/voice/session` — Unified full-duplex voice conversation WebSocket for `intelligence-hub`
+/// (or any Astmora agent).
+///
+/// Orchestrates:
+/// 1. Real-time PCM16 streaming ASR (via `ASTMORA_ASR_ENDPOINT` `/v1/audio/stream`)
+/// 2. Live streaming `Runtime::run_turn` execution synced into the agent's session (`main` by default)
+/// 3. Streaming Markdown cleanup + low-latency sentence chunking -> sequential `ASTMORA_TTS_ENDPOINT`
+///    synthesis with atomic `(tts_chunk_meta + Binary)` framing
+/// 4. Sub-millisecond `barge_in` interruption (cancels TTS queue + `runtime.stop`).
+pub async fn session(
+    State(state): State<AppState>,
+    Query(query): Query<VoiceSessionQuery>,
+    ws: WebSocketUpgrade,
+) -> Result<impl IntoResponse, ApiError> {
+    let agent_id = query
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(HUB_AGENT_ID)
+        .to_owned();
+    let session_id = query
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(MAIN_SESSION_ID)
+        .to_owned();
+    let tts_format = match query
+        .tts_format
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("wav")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "pcm" => "pcm",
+        "mp3" => "mp3",
+        "ogg" | "opus" => "ogg",
+        _ => "wav",
+    }
+    .to_owned();
+
+    let cfg = VoiceRuntimeConfig {
+        agent_id,
+        session_id,
+        voice: query
+            .voice
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+        language: query
+            .language
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+        instructions: query
+            .instructions
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+        tts_format,
+        tts_enabled: true,
+    };
+
+    Ok(ws.on_upgrade(move |socket| async move {
+        handle_voice_session(socket, state, cfg).await;
+    }))
+}
+
+fn send_json(out_tx: &mpsc::UnboundedSender<OutboundWs>, val: Value) {
+    let _ = out_tx.send(OutboundWs::Text(val.to_string()));
+}
+
+async fn handle_voice_session(socket: WebSocket, state: AppState, initial_cfg: VoiceRuntimeConfig) {
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<OutboundWs>();
+
+    // Single ordered WebSocket writer guarantees `tts_chunk_meta` + `Binary` pairs are never interleaved.
+    let writer_task = tokio::spawn(async move {
+        while let Some(item) = out_rx.recv().await {
+            match item {
+                OutboundWs::Text(text) => {
+                    if ws_tx.send(AxumWsMsg::Text(text.into())).await.is_err() {
+                        break;
+                    }
+                }
+                OutboundWs::AudioChunk { meta, bytes } => {
+                    if ws_tx.send(AxumWsMsg::Text(meta.into())).await.is_err() {
+                        break;
+                    }
+                    if ws_tx.send(AxumWsMsg::Binary(bytes.into())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = ws_tx.close().await;
+    });
+
+    let asr_configured = resolve_asr_config(&state).ok().flatten().is_some();
+    let tts_cfg_init = resolve_tts_config(&state).ok().flatten();
+    let tts_configured = tts_cfg_init.is_some();
+    let effective_voice = initial_cfg
+        .voice
+        .clone()
+        .or_else(|| tts_cfg_init.as_ref().map(|c| c.voice.clone()))
+        .unwrap_or_else(|| "Vivian".to_owned());
+
+    send_json(
+        &out_tx,
+        json!({
+            "type": "ready",
+            "agent_id": initial_cfg.agent_id,
+            "session_id": initial_cfg.session_id,
+            "asr_configured": asr_configured,
+            "tts_configured": tts_configured,
+            "voice": effective_voice,
+            "tts_format": initial_cfg.tts_format,
+        }),
+    );
+    send_json(
+        &out_tx,
+        json!({ "type": "state", "state": "idle", "turn_id": 0 }),
+    );
+
+    let cfg = Arc::new(Mutex::new(initial_cfg));
+    let active_turn_gen = Arc::new(AtomicU64::new(0));
+    let (gen_tx, gen_rx) = watch::channel(0u64);
+    let (tts_tx, tts_rx) = mpsc::unbounded_channel::<TtsJob>();
+    let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<InternalEvent>();
+
+    // Dedicated sequential TTS worker: synthesizes sentences back-to-back in FIFO order and
+    // cancels instantly when `active_turn_gen` advances on barge-in or a new turn.
+    let tts_worker = tokio::spawn(run_tts_worker(
+        state.clone(),
+        tts_rx,
+        out_tx.clone(),
+        active_turn_gen.clone(),
+        gen_rx,
+    ));
+
+    let mut asr_gen_counter: u64 = 0;
+    let mut active_asr: Option<ActiveAsrHandle> = None;
+    let mut active_turn_task: Option<tokio::task::JoinHandle<()>> = None;
+
+    loop {
+        tokio::select! {
+            client_frame = ws_rx.next() => {
+                match client_frame {
+                    Some(Ok(AxumWsMsg::Binary(pcm_bytes))) => {
+                        if active_asr.is_none() {
+                            asr_gen_counter += 1;
+                            let cur_asr_gen = asr_gen_counter;
+                            let lang = cfg.lock().await.language.clone();
+                            match open_upstream_asr(
+                                &state,
+                                cur_asr_gen,
+                                lang,
+                                out_tx.clone(),
+                                internal_tx.clone(),
+                            ).await {
+                                Ok(handle) => {
+                                    active_asr = Some(handle);
+                                    let tid = active_turn_gen.load(Ordering::SeqCst);
+                                    send_json(&out_tx, json!({
+                                        "type": "state",
+                                        "state": "listening",
+                                        "turn_id": tid,
+                                    }));
+                                }
+                                Err(err) => {
+                                    send_json(&out_tx, json!({
+                                        "type": "error",
+                                        "code": "asr_connect_failed",
+                                        "message": err,
+                                    }));
+                                    continue;
+                                }
+                            }
+                        }
+                        if let Some(asr) = active_asr.as_ref() {
+                            let _ = asr.tx.send(UpstreamWsMsg::Binary(pcm_bytes));
+                        }
+                    }
+                    Some(Ok(AxumWsMsg::Text(raw_text))) => {
+                        let parsed: Value = match serde_json::from_str(raw_text.as_str()) {
+                            Ok(v) => v,
+                            Err(_) => continue,
+                        };
+                        let msg_type = parsed
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_ascii_lowercase();
+                        match msg_type.as_str() {
+                            "ping" => {
+                                send_json(&out_tx, json!({ "type": "pong" }));
+                            }
+                            "set_config" => {
+                                let mut c = cfg.lock().await;
+                                if let Some(v) = parsed.get("voice").and_then(Value::as_str) {
+                                    let trimmed = v.trim();
+                                    c.voice = if trimmed.is_empty() { None } else { Some(trimmed.to_owned()) };
+                                }
+                                if let Some(v) = parsed.get("language").and_then(Value::as_str) {
+                                    let trimmed = v.trim();
+                                    c.language = if trimmed.is_empty() { None } else { Some(trimmed.to_owned()) };
+                                }
+                                if let Some(v) = parsed.get("instructions").and_then(Value::as_str) {
+                                    let trimmed = v.trim();
+                                    c.instructions = if trimmed.is_empty() { None } else { Some(trimmed.to_owned()) };
+                                }
+                                if let Some(enabled) = parsed.get("tts_enabled").and_then(Value::as_bool) {
+                                    c.tts_enabled = enabled;
+                                }
+                                send_json(&out_tx, json!({
+                                    "type": "config_updated",
+                                    "voice": c.voice,
+                                    "language": c.language,
+                                    "tts_enabled": c.tts_enabled,
+                                }));
+                            }
+                            "start_listening" => {
+                                if let Some(prev) = active_asr.take() {
+                                    prev.cancel();
+                                }
+                                asr_gen_counter += 1;
+                                let cur_asr_gen = asr_gen_counter;
+                                let lang = cfg.lock().await.language.clone();
+                                match open_upstream_asr(
+                                    &state,
+                                    cur_asr_gen,
+                                    lang,
+                                    out_tx.clone(),
+                                    internal_tx.clone(),
+                                ).await {
+                                    Ok(handle) => {
+                                        active_asr = Some(handle);
+                                        let tid = active_turn_gen.load(Ordering::SeqCst);
+                                        send_json(&out_tx, json!({
+                                            "type": "state",
+                                            "state": "listening",
+                                            "turn_id": tid,
+                                        }));
+                                    }
+                                    Err(err) => {
+                                        send_json(&out_tx, json!({
+                                            "type": "error",
+                                            "code": "asr_connect_failed",
+                                            "message": err,
+                                        }));
+                                    }
+                                }
+                            }
+                            "commit_utterance" | "finish_listening" => {
+                                if let Some(asr) = active_asr.as_ref() {
+                                    let tid = active_turn_gen.load(Ordering::SeqCst);
+                                    send_json(&out_tx, json!({
+                                        "type": "state",
+                                        "state": "transcribing",
+                                        "turn_id": tid,
+                                    }));
+                                    let _ = asr.tx.send(UpstreamWsMsg::Text(r#"{"type":"finish"}"#.into()));
+                                }
+                            }
+                            "cancel_listening" => {
+                                if let Some(prev) = active_asr.take() {
+                                    prev.cancel();
+                                }
+                                let tid = active_turn_gen.load(Ordering::SeqCst);
+                                send_json(&out_tx, json!({
+                                    "type": "state",
+                                    "state": "idle",
+                                    "turn_id": tid,
+                                }));
+                            }
+                            "barge_in" | "interrupt" => {
+                                let new_gen = active_turn_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                                let _ = gen_tx.send(new_gen);
+                                if let Some(handle) = active_turn_task.take() {
+                                    handle.abort();
+                                }
+                                let (aid, sid) = {
+                                    let c = cfg.lock().await;
+                                    (c.agent_id.clone(), c.session_id.clone())
+                                };
+                                state.runtime.stop(&aid, &sid);
+                                send_json(&out_tx, json!({
+                                    "type": "state",
+                                    "state": "interrupted",
+                                    "turn_id": new_gen,
+                                }));
+                            }
+                            "text_input" => {
+                                let text = parsed
+                                    .get("text")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_owned();
+                                if text.is_empty() {
+                                    continue;
+                                }
+                                if let Some(prev) = active_asr.take() {
+                                    prev.cancel();
+                                }
+                                let new_gen = active_turn_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                                let _ = gen_tx.send(new_gen);
+                                if let Some(handle) = active_turn_task.take() {
+                                    handle.abort();
+                                }
+                                let snap = cfg.lock().await.clone();
+                                send_json(&out_tx, json!({
+                                    "type": "asr_final",
+                                    "text": text,
+                                    "language": snap.language.clone().unwrap_or_default(),
+                                    "turn_id": new_gen,
+                                }));
+                                active_turn_task = Some(tokio::spawn(run_hub_voice_turn(
+                                    state.clone(),
+                                    snap,
+                                    new_gen,
+                                    text,
+                                    out_tx.clone(),
+                                    tts_tx.clone(),
+                                    active_turn_gen.clone(),
+                                )));
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(Ok(AxumWsMsg::Ping(_))) | Some(Ok(AxumWsMsg::Pong(_))) => {}
+                    Some(Ok(AxumWsMsg::Close(_))) | None | Some(Err(_)) => {
+                        break;
+                    }
+                }
+            }
+            ev = internal_rx.recv() => {
+                match ev {
+                    Some(InternalEvent::AsrFinal { asr_gen, text, language }) => {
+                        if active_asr.as_ref().is_some_and(|a| a.asr_gen == asr_gen) {
+                            active_asr = None;
+                        }
+                        let trimmed = text.trim().to_owned();
+                        if trimmed.is_empty() {
+                            let tid = active_turn_gen.load(Ordering::SeqCst);
+                            send_json(&out_tx, json!({
+                                "type": "asr_final",
+                                "text": "",
+                                "empty": true,
+                                "language": language,
+                                "turn_id": tid,
+                            }));
+                            send_json(&out_tx, json!({
+                                "type": "state",
+                                "state": "idle",
+                                "turn_id": tid,
+                            }));
+                            continue;
+                        }
+                        let new_gen = active_turn_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                        let _ = gen_tx.send(new_gen);
+                        if let Some(handle) = active_turn_task.take() {
+                            handle.abort();
+                        }
+                        let snap = cfg.lock().await.clone();
+                        send_json(&out_tx, json!({
+                            "type": "asr_final",
+                            "text": trimmed,
+                            "language": language,
+                            "turn_id": new_gen,
+                        }));
+                        active_turn_task = Some(tokio::spawn(run_hub_voice_turn(
+                            state.clone(),
+                            snap,
+                            new_gen,
+                            trimmed,
+                            out_tx.clone(),
+                            tts_tx.clone(),
+                            active_turn_gen.clone(),
+                        )));
+                    }
+                    Some(InternalEvent::AsrClosed { asr_gen, error }) => {
+                        if active_asr.as_ref().is_some_and(|a| a.asr_gen == asr_gen) {
+                            active_asr = None;
+                            if let Some(msg) = error {
+                                send_json(&out_tx, json!({
+                                    "type": "error",
+                                    "code": "asr_stream_error",
+                                    "message": msg,
+                                }));
+                                let tid = active_turn_gen.load(Ordering::SeqCst);
+                                send_json(&out_tx, json!({
+                                    "type": "state",
+                                    "state": "idle",
+                                    "turn_id": tid,
+                                }));
+                            }
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+
+    // Clean shutdown
+    let final_gen = active_turn_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    let _ = gen_tx.send(final_gen);
+    if let Some(asr) = active_asr.take() {
+        asr.cancel();
+    }
+    if let Some(handle) = active_turn_task.take() {
+        handle.abort();
+    }
+    drop(tts_tx);
+    tts_worker.abort();
+    drop(out_tx);
+    writer_task.abort();
+}
+
+async fn open_upstream_asr(
+    state: &AppState,
+    asr_gen: u64,
+    language: Option<String>,
+    out_tx: mpsc::UnboundedSender<OutboundWs>,
+    internal_tx: mpsc::UnboundedSender<InternalEvent>,
+) -> Result<ActiveAsrHandle, String> {
+    let asr_cfg = resolve_asr_config(state)
+        .map_err(|e| e.message)?
+        .ok_or_else(|| "服务端尚未配置语音识别地址 (ASTMORA_ASR_ENDPOINT)".to_owned())?;
+
+    let mut upstream_url = reqwest::Url::parse(&asr_cfg.stream_ws_url)
+        .map_err(|e| format!("ASR 流式地址无效: {e}"))?;
+    if let Some(lang) = language.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        upstream_url.query_pairs_mut().append_pair("language", lang);
+    }
+
+    let mut req = upstream_url
+        .as_str()
+        .into_client_request()
+        .map_err(|e| format!("构造 ASR WS 请求失败: {e}"))?;
+    if let Some(key) = asr_cfg.api_key.as_deref().filter(|s| !s.is_empty()) {
+        if let Ok(val) = WsHeaderValue::from_str(&format!("Bearer {key}")) {
+            req.headers_mut().insert("authorization", val);
+        }
+    }
+
+    let (upstream_ws, _) = tokio::time::timeout(
+        Duration::from_secs(UPSTREAM_ASR_CONNECT_TIMEOUT_SECS),
+        tokio_tungstenite::connect_async(req),
+    )
+    .await
+    .map_err(|_| "流式语音识别服务连接超时".to_owned())?
+    .map_err(|e| format!("流式语音识别服务连接失败: {e}"))?;
+
+    let (mut up_tx, mut up_rx) = upstream_ws.split();
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<UpstreamWsMsg>();
+
+    let reader_task = tokio::spawn(async move {
+        let mut saw_final = false;
+        let mut last_error: Option<String> = None;
+
+        let forward_writer = tokio::spawn(async move {
+            while let Some(msg) = cmd_rx.recv().await {
+                if up_tx.send(msg).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        while let Some(msg) = up_rx.next().await {
+            match msg {
+                Ok(UpstreamWsMsg::Text(raw)) => {
+                    if let Ok(v) = serde_json::from_str::<Value>(raw.as_str()) {
+                        match v.get("type").and_then(Value::as_str).unwrap_or("") {
+                            "partial" => {
+                                send_json(
+                                    &out_tx,
+                                    json!({
+                                        "type": "asr_partial",
+                                        "text": v.get("text").and_then(Value::as_str).unwrap_or(""),
+                                        "committed": v.get("committed").and_then(Value::as_str).unwrap_or(""),
+                                        "preview": v.get("preview").and_then(Value::as_str).unwrap_or(""),
+                                    }),
+                                );
+                            }
+                            "segment" => {
+                                send_json(
+                                    &out_tx,
+                                    json!({
+                                        "type": "asr_partial",
+                                        "text": v.get("text").and_then(Value::as_str).unwrap_or(""),
+                                        "segment": v.get("segment").and_then(Value::as_str).unwrap_or(""),
+                                    }),
+                                );
+                            }
+                            "final" => {
+                                saw_final = true;
+                                let text = v
+                                    .get("text")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_owned();
+                                let language = v
+                                    .get("language")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_owned();
+                                let _ = internal_tx.send(InternalEvent::AsrFinal {
+                                    asr_gen,
+                                    text,
+                                    language,
+                                });
+                                break;
+                            }
+                            "error" => {
+                                last_error = Some(
+                                    v.get("message")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("ASR 服务异常")
+                                        .to_owned(),
+                                );
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Ok(UpstreamWsMsg::Close(_)) => break,
+                Err(e) => {
+                    last_error = Some(format!("ASR 流式连接断开: {e}"));
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        forward_writer.abort();
+        if !saw_final {
+            let _ = internal_tx.send(InternalEvent::AsrClosed {
+                asr_gen,
+                error: last_error,
+            });
+        }
+    });
+
+    Ok(ActiveAsrHandle {
+        asr_gen,
+        tx: cmd_tx,
+        reader_task,
+    })
+}
+
+async fn run_hub_voice_turn(
+    state: AppState,
+    cfg: VoiceRuntimeConfig,
+    turn_id: u64,
+    spoken_text: String,
+    out_tx: mpsc::UnboundedSender<OutboundWs>,
+    tts_tx: mpsc::UnboundedSender<TtsJob>,
+    active_turn_gen: Arc<AtomicU64>,
+) {
+    if active_turn_gen.load(Ordering::SeqCst) != turn_id {
+        return;
+    }
+    send_json(
+        &out_tx,
+        json!({
+            "type": "state",
+            "state": "thinking",
+            "turn_id": turn_id,
+        }),
+    );
+
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<RuntimeEvent>();
+    let message = format!("[语音] {spoken_text}");
+    let req = TurnRequest {
+        agent_id: cfg.agent_id.clone(),
+        session_id: cfg.session_id.clone(),
+        message,
+        images: Vec::new(),
+        model_override: None,
+    };
+
+    let rt = state.runtime.clone();
+    let turn_handle = tokio::spawn(async move { rt.run_turn(req, Some(ev_tx)).await });
+
+    let mut chunker = SpeechChunker::new();
+    let mut seq: u32 = 0;
+    let mut full_reply = String::new();
+    let mut queued_any_tts = false;
+
+    while let Some(ev) = ev_rx.recv().await {
+        if active_turn_gen.load(Ordering::SeqCst) != turn_id {
+            break;
+        }
+        match ev {
+            RuntimeEvent::ContentDelta { delta, .. } => {
+                if delta.is_empty() {
+                    continue;
+                }
+                full_reply.push_str(&delta);
+                send_json(
+                    &out_tx,
+                    json!({
+                        "type": "assistant_delta",
+                        "text": delta,
+                        "turn_id": turn_id,
+                    }),
+                );
+                if cfg.tts_enabled {
+                    for sentence in chunker.push_delta(&delta) {
+                        let _ = tts_tx.send(TtsJob {
+                            turn_id,
+                            seq,
+                            text: sentence,
+                            voice: cfg.voice.clone(),
+                            language: cfg.language.clone(),
+                            instructions: cfg.instructions.clone(),
+                            response_format: cfg.tts_format.clone(),
+                            is_final_marker: false,
+                        });
+                        seq += 1;
+                        queued_any_tts = true;
+                    }
+                }
+            }
+            RuntimeEvent::ToolStart { name, .. } => {
+                send_json(
+                    &out_tx,
+                    json!({
+                        "type": "assistant_tool",
+                        "name": name,
+                        "label": friendly_tool_label(&name),
+                        "status": "running",
+                        "turn_id": turn_id,
+                    }),
+                );
+            }
+            RuntimeEvent::Error { message, .. } => {
+                send_json(
+                    &out_tx,
+                    json!({
+                        "type": "error",
+                        "code": "turn_error",
+                        "message": message,
+                        "turn_id": turn_id,
+                    }),
+                );
+            }
+            RuntimeEvent::Done { .. } => break,
+            _ => {}
+        }
+    }
+
+    let turn_res = turn_handle.await;
+    if active_turn_gen.load(Ordering::SeqCst) != turn_id {
+        return;
+    }
+
+    if let Ok(Ok(outcome)) = turn_res {
+        if full_reply.trim().is_empty() && !outcome.content.trim().is_empty() {
+            full_reply = outcome.content;
+            send_json(
+                &out_tx,
+                json!({
+                    "type": "assistant_delta",
+                    "text": full_reply,
+                    "turn_id": turn_id,
+                }),
+            );
+            if cfg.tts_enabled {
+                for sentence in chunker.push_delta(&full_reply) {
+                    let _ = tts_tx.send(TtsJob {
+                        turn_id,
+                        seq,
+                        text: sentence,
+                        voice: cfg.voice.clone(),
+                        language: cfg.language.clone(),
+                        instructions: cfg.instructions.clone(),
+                        response_format: cfg.tts_format.clone(),
+                        is_final_marker: false,
+                    });
+                    seq += 1;
+                    queued_any_tts = true;
+                }
+            }
+        }
+    } else if let Ok(Err(err)) = turn_res {
+        let msg = err.to_string();
+        if !msg.contains("cancelled") {
+            send_json(
+                &out_tx,
+                json!({
+                    "type": "error",
+                    "code": "turn_failed",
+                    "message": msg,
+                    "turn_id": turn_id,
+                }),
+            );
+        }
+    }
+
+    if cfg.tts_enabled {
+        if let Some(tail) = chunker.finish() {
+            let _ = tts_tx.send(TtsJob {
+                turn_id,
+                seq,
+                text: tail,
+                voice: cfg.voice.clone(),
+                language: cfg.language.clone(),
+                instructions: cfg.instructions.clone(),
+                response_format: cfg.tts_format.clone(),
+                is_final_marker: false,
+            });
+            seq += 1;
+            queued_any_tts = true;
+        }
+    }
+
+    send_json(
+        &out_tx,
+        json!({
+            "type": "assistant_done",
+            "text": full_reply,
+            "turn_id": turn_id,
+        }),
+    );
+
+    if cfg.tts_enabled && queued_any_tts {
+        let _ = tts_tx.send(TtsJob {
+            turn_id,
+            seq,
+            text: String::new(),
+            voice: None,
+            language: None,
+            instructions: None,
+            response_format: cfg.tts_format,
+            is_final_marker: true,
+        });
+    } else {
+        send_json(
+            &out_tx,
+            json!({
+                "type": "tts_done",
+                "turn_id": turn_id,
+            }),
+        );
+        send_json(
+            &out_tx,
+            json!({
+                "type": "state",
+                "state": "idle",
+                "turn_id": turn_id,
+            }),
+        );
+    }
+}
+
+async fn run_tts_worker(
+    state: AppState,
+    mut tts_rx: mpsc::UnboundedReceiver<TtsJob>,
+    out_tx: mpsc::UnboundedSender<OutboundWs>,
+    active_turn_gen: Arc<AtomicU64>,
+    mut gen_rx: watch::Receiver<u64>,
+) {
+    let mut speaking_turn_id: Option<u64> = None;
+
+    while let Some(job) = tts_rx.recv().await {
+        if active_turn_gen.load(Ordering::SeqCst) != job.turn_id {
+            continue;
+        }
+
+        if job.is_final_marker {
+            if active_turn_gen.load(Ordering::SeqCst) == job.turn_id {
+                speaking_turn_id = None;
+                send_json(
+                    &out_tx,
+                    json!({
+                        "type": "tts_done",
+                        "turn_id": job.turn_id,
+                    }),
+                );
+                send_json(
+                    &out_tx,
+                    json!({
+                        "type": "state",
+                        "state": "idle",
+                        "turn_id": job.turn_id,
+                    }),
+                );
+            }
+            continue;
+        }
+
+        let tts_cfg = match resolve_tts_config(&state) {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                send_json(
+                    &out_tx,
+                    json!({
+                        "type": "error",
+                        "code": "tts_not_configured",
+                        "message": "服务端尚未配置语音合成地址 (ASTMORA_TTS_ENDPOINT)",
+                        "turn_id": job.turn_id,
+                    }),
+                );
+                continue;
+            }
+            Err(err) => {
+                send_json(
+                    &out_tx,
+                    json!({
+                        "type": "error",
+                        "code": "tts_config_error",
+                        "message": err.message,
+                        "turn_id": job.turn_id,
+                    }),
+                );
+                continue;
+            }
+        };
+
+        let req = SpeechRequest {
+            input: job.text.clone(),
+            model: None,
+            voice: job.voice.clone(),
+            response_format: Some(job.response_format.clone()),
+            speed: None,
+            language: job.language.clone(),
+            instructions: job.instructions.clone(),
+        };
+
+        let synth_result = tokio::select! {
+            res = synthesize_speech_upstream(&tts_cfg, &req) => Some(res),
+            _ = wait_until_generation_changes(&mut gen_rx, job.turn_id) => None,
+        };
+
+        let Some(res) = synth_result else {
+            // Interrupted by barge-in or newer turn
+            speaking_turn_id = None;
+            continue;
+        };
+
+        if active_turn_gen.load(Ordering::SeqCst) != job.turn_id {
+            speaking_turn_id = None;
+            continue;
+        }
+
+        match res {
+            Ok(audio) => {
+                if speaking_turn_id != Some(job.turn_id) {
+                    speaking_turn_id = Some(job.turn_id);
+                    send_json(
+                        &out_tx,
+                        json!({
+                            "type": "state",
+                            "state": "speaking",
+                            "turn_id": job.turn_id,
+                        }),
+                    );
+                }
+                let meta = json!({
+                    "type": "tts_chunk_meta",
+                    "turn_id": job.turn_id,
+                    "seq": job.seq,
+                    "text": job.text,
+                    "mime": audio.content_type,
+                    "sample_rate": audio.sample_rate.unwrap_or(24000),
+                })
+                .to_string();
+                let _ = out_tx.send(OutboundWs::AudioChunk {
+                    meta,
+                    bytes: audio.bytes,
+                });
+            }
+            Err(err) => {
+                send_json(
+                    &out_tx,
+                    json!({
+                        "type": "error",
+                        "code": "tts_synthesis_failed",
+                        "message": err.message,
+                        "turn_id": job.turn_id,
+                    }),
+                );
+            }
+        }
+    }
+}
+
+async fn wait_until_generation_changes(gen_rx: &mut watch::Receiver<u64>, expected: u64) {
+    loop {
+        if *gen_rx.borrow() != expected {
+            return;
+        }
+        if gen_rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+pub(crate) fn friendly_tool_label(tool_name: &str) -> &'static str {
+    match tool_name {
+        "hub_overview" => "正在盘点全局态势",
+        "hub_orchestrate" => "正在委派专家处理",
+        "hub_manage_tasks" | "project_tasks" => "正在查看任务看板",
+        "hub_manage_projects" => "正在查看项目状态",
+        "hub_manage_experts" | "agent_foundry" => "正在调度专家团队",
+        "hub_manage_plugins" | "capability_registry" => "正在检索插件与能力",
+        "hub_strategic_mind" => "正在查阅战略规划",
+        "hub_manage_schedules" | "schedule" => "正在处理日程提醒",
+        "web_search" => "正在联网搜索",
+        "web_fetch" => "正在读取网页内容",
+        "kb_search" | "memory_recall" | "experience_recall" => "正在检索记忆与资料库",
+        "memory_write" => "正在写入记忆",
+        "bash" | "read" | "glob" | "grep" => "正在查询工作区信息",
+        _ => "正在调用工具处理",
+    }
+}
+
+/// Streaming Markdown-aware text cleaner and low-latency sentence chunker for TTS.
+#[derive(Debug, Default)]
+pub(crate) struct SpeechChunker {
+    raw_line: String,
+    clean_buf: String,
+    in_code_block: bool,
+    had_code_block: bool,
+    emitted_count: usize,
+}
+
+impl SpeechChunker {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn push_delta(&mut self, delta: &str) -> Vec<String> {
+        let mut ready = Vec::new();
+        for ch in delta.chars() {
+            if ch == '\n' {
+                let line = std::mem::take(&mut self.raw_line);
+                self.ingest_completed_line(&line, &mut ready);
+            } else {
+                self.raw_line.push(ch);
+            }
+        }
+        // Flush intra-line sentences early for minimal time-to-first-audio (skip while inside code fence
+        // or while typing the opening ``` fence or a markdown link/table).
+        if !self.in_code_block && !self.raw_line.trim_start().starts_with("```") && !self.raw_line.trim_start().starts_with('|') {
+            if let Some(split_byte) = find_inline_flush_boundary(&self.raw_line, self.emitted_count == 0) {
+                let head = self.raw_line[..split_byte].to_owned();
+                let tail = self.raw_line[split_byte..].to_owned();
+                self.raw_line = tail;
+                self.append_cleaned_fragment(&head);
+                self.drain_ready_sentences(&mut ready, false);
+            }
+        }
+        ready
+    }
+
+    pub(crate) fn finish(mut self) -> Option<String> {
+        let mut ready = Vec::new();
+        if !self.raw_line.is_empty() {
+            let line = std::mem::take(&mut self.raw_line);
+            self.ingest_completed_line(&line, &mut ready);
+        }
+        self.drain_ready_sentences(&mut ready, true);
+        let combined = ready.join(" ");
+        let trimmed = combined.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+        if self.emitted_count == 0 && self.had_code_block {
+            return Some("相关代码和详细内容已经显示在屏幕上。".to_owned());
+        }
+        None
+    }
+
+    fn ingest_completed_line(&mut self, line: &str, ready: &mut Vec<String>) {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            self.in_code_block = !self.in_code_block;
+            self.had_code_block = true;
+            self.drain_ready_sentences(ready, true);
+            return;
+        }
+        if self.in_code_block {
+            return;
+        }
+        // Skip Markdown horizontal rules and table separator rows
+        if is_markdown_rule_or_table_sep(trimmed) || trimmed.starts_with('|') {
+            return;
+        }
+        self.append_cleaned_fragment(trimmed);
+        if !self.clean_buf.is_empty() && !ends_with_strong_punct(&self.clean_buf) {
+            self.clean_buf.push('。');
+        }
+        self.drain_ready_sentences(ready, false);
+    }
+
+    fn append_cleaned_fragment(&mut self, raw: &str) {
+        let cleaned = sanitize_markdown_for_speech(raw);
+        if cleaned.is_empty() {
+            return;
+        }
+        if !self.clean_buf.is_empty() {
+            let last = self.clean_buf.chars().last().unwrap_or(' ');
+            let first = cleaned.chars().next().unwrap_or(' ');
+            if last.is_ascii_alphanumeric() && first.is_ascii_alphanumeric() {
+                self.clean_buf.push(' ');
+            }
+        }
+        self.clean_buf.push_str(&cleaned);
+    }
+
+    fn drain_ready_sentences(&mut self, out: &mut Vec<String>, force: bool) {
+        loop {
+            let first_chunk = self.emitted_count == 0;
+            let split_at = if force {
+                if self.clean_buf.trim().is_empty() {
+                    None
+                } else {
+                    Some(self.clean_buf.len())
+                }
+            } else {
+                find_chunk_split(&self.clean_buf, first_chunk)
+            };
+            let Some(idx) = split_at else {
+                break;
+            };
+            let piece = self.clean_buf[..idx].trim().to_owned();
+            self.clean_buf = self.clean_buf[idx..].trim_start().to_owned();
+            if has_speakable_content(&piece) {
+                self.emitted_count += 1;
+                out.push(piece);
+            }
+            if force && self.clean_buf.is_empty() {
+                break;
+            }
+        }
+    }
+}
+
+fn is_strong_punct(ch: char) -> bool {
+    matches!(ch, '。' | '！' | '？' | '!' | '?' | '；' | ';')
+}
+
+fn is_soft_punct(ch: char) -> bool {
+    matches!(ch, '，' | '、' | ',' | '：' | ':')
+}
+
+fn ends_with_strong_punct(s: &str) -> bool {
+    s.trim_end()
+        .chars()
+        .last()
+        .is_some_and(|c| is_strong_punct(c) || c == '.')
+}
+
+fn has_speakable_content(s: &str) -> bool {
+    s.chars()
+        .any(|c| c.is_alphanumeric() || ('\u{4e00}'..='\u{9fff}').contains(&c))
+}
+
+fn is_markdown_rule_or_table_sep(trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return true;
+    }
+    trimmed
+        .chars()
+        .all(|c| matches!(c, '-' | '_' | '*' | '|' | ':' | ' '))
+}
+
+fn find_inline_flush_boundary(raw_line: &str, is_first: bool) -> Option<usize> {
+    // Avoid splitting inside open markdown links `[text](url)` or inline code `` `foo` ``
+    if raw_line.matches('`').count() % 2 != 0 {
+        return None;
+    }
+    if raw_line.matches('[').count() != raw_line.matches(']').count() {
+        return None;
+    }
+    if raw_line.contains("](") && raw_line.matches('(').count() != raw_line.matches(')').count() {
+        return None;
+    }
+    find_chunk_split(raw_line, is_first)
+}
+
+fn find_chunk_split(text: &str, is_first: bool) -> Option<usize> {
+    let min_strong = if is_first { 4 } else { 10 };
+    let min_soft = if is_first { 14 } else { 42 };
+    let hard_cap = if is_first { 52 } else { 84 };
+
+    let mut char_count = 0usize;
+    let mut last_soft: Option<usize> = None;
+    let mut cap_byte: Option<usize> = None;
+
+    for (idx, ch) in text.char_indices() {
+        char_count += 1;
+        let end = idx + ch.len_utf8();
+        if is_strong_punct(ch) && char_count >= min_strong {
+            return Some(end);
+        }
+        // Treat ASCII period as sentence end only when followed by whitespace or end-of-string (avoid 1.5 / file.rs)
+        if ch == '.' && char_count >= min_strong {
+            let next_ch = text[end..].chars().next();
+            if next_ch.is_none_or(|c| c.is_whitespace()) {
+                return Some(end);
+            }
+        }
+        if is_soft_punct(ch) && char_count >= min_soft {
+            last_soft = Some(end);
+            if is_first {
+                return Some(end);
+            }
+        }
+        if char_count >= hard_cap && cap_byte.is_none() {
+            cap_byte = Some(end);
+            break;
+        }
+    }
+
+    last_soft.or(cap_byte)
+}
+
+pub(crate) fn sanitize_markdown_for_speech(input: &str) -> String {
+    let mut s = input.trim().to_owned();
+    if s.is_empty() {
+        return String::new();
+    }
+
+    // Strip leading heading markers (#, ##, ...) and blockquote (> )
+    while let Some(rest) = s
+        .strip_prefix('#')
+        .or_else(|| s.strip_prefix('>'))
+    {
+        s = rest.trim_start().to_owned();
+    }
+    // Strip leading unordered list bullet (`- `, `* `, `• `)
+    if let Some(rest) = s
+        .strip_prefix("- ")
+        .or_else(|| s.strip_prefix("* "))
+        .or_else(|| s.strip_prefix("• "))
+    {
+        s = rest.trim_start().to_owned();
+    }
+
+    // Convert Markdown links `[label](url)` -> `label` (and drop images `![alt](url)` -> `alt`)
+    let mut out = String::with_capacity(s.len());
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '!' && i + 1 < chars.len() && chars[i + 1] == '[' {
+            i += 1;
+            continue;
+        }
+        if chars[i] == '[' {
+            if let Some(close_bracket) = chars[i + 1..].iter().position(|&c| c == ']') {
+                let close_idx = i + 1 + close_bracket;
+                if close_idx + 1 < chars.len() && chars[close_idx + 1] == '(' {
+                    if let Some(close_paren) = chars[close_idx + 2..].iter().position(|&c| c == ')')
+                    {
+                        for &c in &chars[i + 1..close_idx] {
+                            out.push(c);
+                        }
+                        i = close_idx + 2 + close_paren + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+
+    // Strip bare http(s):// URLs and file:// URLs so TTS never reads URLs letter-by-letter
+    let mut no_urls = String::with_capacity(out.len());
+    for token in out.split_whitespace() {
+        let lower = token.to_ascii_lowercase();
+        if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("file://")
+        {
+            continue;
+        }
+        if !no_urls.is_empty() {
+            no_urls.push(' ');
+        }
+        no_urls.push_str(token);
+    }
+
+    // Remove Markdown emphasis/code decorators
+    let cleaned: String = no_urls
+        .chars()
+        .filter(|c| !matches!(c, '`' | '*' | '~'))
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_markdown_strips_links_urls_and_formatting() {
+        assert_eq!(
+            sanitize_markdown_for_speech("### **当前进度**请看 [部署报告](https://example.com/a) 和 `status`"),
+            "当前进度请看 部署报告 和 status"
+        );
+        assert_eq!(
+            sanitize_markdown_for_speech("- 查看 https://astmora.ai/docs 详情"),
+            "查看 详情"
+        );
+    }
+
+    #[test]
+    fn speech_chunker_flushes_first_sentence_fast_and_skips_code_blocks() {
+        let mut chunker = SpeechChunker::new();
+        let mut all = Vec::new();
+        all.extend(chunker.push_delta("好的，我已经帮你看完了全局状态，"));
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0], "好的，我已经帮你看完了全局状态，");
+
+        all.extend(chunker.push_delta("目前一切正常。\n```rust\nfn main() {}\n```\n接下来你可以直接测试。"));
+        if let Some(tail) = chunker.finish() {
+            all.push(tail);
+        }
+        let joined = all.join(" ");
+        assert!(joined.contains("目前一切正常"));
+        assert!(joined.contains("接下来你可以直接测试"));
+        assert!(!joined.contains("fn main"));
+    }
+
+    #[test]
+    fn speech_chunker_provides_code_only_fallback() {
+        let mut chunker = SpeechChunker::new();
+        assert!(chunker.push_delta("```python\nprint('hi')\n```\n").is_empty());
+        let tail = chunker.finish().expect("fallback text");
+        assert!(tail.contains("屏幕"));
+    }
+
+    #[tokio::test]
+    async fn voice_session_streams_asr_to_hub_and_tts_and_supports_barge_in() {
+        use std::path::PathBuf;
+
+        use async_trait::async_trait;
+        use axum::{
+            body::Body,
+            http::{header::CONTENT_TYPE, StatusCode},
+            response::Response,
+            routing::{get, post},
+            Json, Router,
+        };
+        use tempfile::tempdir;
+
+        use crate::{
+            bus::AttentionBus,
+            capability::CapabilityRegistry,
+            config::{ConfigStore, UpsertConfigItem},
+            devices::DeviceHub,
+            domain::{AgentStore, ArchiveStore, DataPaths, HubTaskStore, SessionStore},
+            llm::{
+                AcpRuntime, ApiLlmClient, CompletionRequest, CompletionResponse, EventSink,
+                LlmClient, LlmError, LlmHub, LlmStore, LlmStreamEvent,
+            },
+            memory::MemoryStore,
+            projects::ProjectStore,
+            runtime::{CompactPolicy, Runtime},
+        };
+
+        struct StreamingReplyLlm;
+
+        #[async_trait]
+        impl LlmClient for StreamingReplyLlm {
+            async fn complete(
+                &self,
+                req: CompletionRequest,
+                events: Option<EventSink>,
+                _cancel: Option<&mut watch::Receiver<bool>>,
+            ) -> Result<CompletionResponse, LlmError> {
+                let text = "好的，项目目前运行正常。接下来可以直接测试语音通话。";
+                if let Some(tx) = events {
+                    let _ = tx.send(LlmStreamEvent::ContentDelta("好的，项目目前运行正常。".into()));
+                    let _ = tx.send(LlmStreamEvent::ContentDelta("接下来可以直接测试语音通话。".into()));
+                }
+                Ok(CompletionResponse {
+                    id: "voice-test".into(),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    content: text.into(),
+                    ..Default::default()
+                })
+            }
+        }
+
+        // 1. Mock upstream ASR WS + TTS HTTP
+        let mock_up = Router::new()
+            .route(
+                "/v1/audio/stream",
+                get(|ws: WebSocketUpgrade| async move {
+                    ws.on_upgrade(|mut sock| async move {
+                        let _ = sock
+                            .send(AxumWsMsg::Text(json!({"type":"ready"}).to_string().into()))
+                            .await;
+                        while let Some(Ok(msg)) = sock.next().await {
+                            match msg {
+                                AxumWsMsg::Binary(_) => {
+                                    let _ = sock
+                                        .send(AxumWsMsg::Text(
+                                            json!({"type":"partial","text":"现在项目"})
+                                                .to_string()
+                                                .into(),
+                                        ))
+                                        .await;
+                                }
+                                AxumWsMsg::Text(t) if t.contains("finish") => {
+                                    let _ = sock
+                                        .send(AxumWsMsg::Text(
+                                            json!({"type":"final","text":"现在项目进度怎么样","language":"Chinese"})
+                                                .to_string()
+                                                .into(),
+                                        ))
+                                        .await;
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                    })
+                }),
+            )
+            .route(
+                "/v1/audio/speech",
+                post(|Json(body): Json<Value>| async move {
+                    let spoken = body["input"].as_str().unwrap_or("");
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, "audio/wav")
+                        .header("x-audio-sample-rate", "24000")
+                        .body(Body::from(format!("WAV:{spoken}").into_bytes()))
+                        .unwrap()
+                }),
+            );
+        let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(up_listener, mock_up).await.unwrap();
+        });
+
+        // 2. Real AppState configured with mock upstream ASR & TTS
+        let dir = tempdir().unwrap();
+        let paths = DataPaths::from_data_dir(dir.path().join(".data"));
+        let agents = AgentStore::new(paths.clone());
+        agents.ensure_hub_bootstrapped().unwrap();
+        let sessions = SessionStore::new(paths.clone());
+        let archive = ArchiveStore::open(paths.db_path()).unwrap();
+        let memory = MemoryStore::open(paths.clone()).unwrap();
+        let tasks = HubTaskStore::open(paths.clone()).unwrap();
+        let caps =
+            CapabilityRegistry::discover(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
+        let llm = LlmHub::new(
+            Arc::new(ApiLlmClient::new(Some(LlmStore::open_in_memory().unwrap()), "mock").unwrap()),
+            AcpRuntime::default(),
+        );
+        let runtime = Runtime::with_custom_client(
+            Arc::new(StreamingReplyLlm),
+            AcpRuntime::default(),
+            "mock",
+            agents,
+            sessions,
+            archive,
+            memory,
+            tasks,
+            caps,
+            CompactPolicy::default(),
+            dir.path(),
+        );
+        let state = AppState {
+            llm,
+            runtime,
+            workspace_root: dir.path().to_path_buf(),
+            bus: AttentionBus::in_memory().unwrap(),
+            devices: DeviceHub::in_memory().unwrap(),
+            projects: ProjectStore::in_memory().unwrap(),
+            config: ConfigStore::in_memory().unwrap(),
+        };
+        for (key, value) in [
+            ("ASTMORA_ASR_ENDPOINT", format!("http://{up_addr}")),
+            ("ASTMORA_TTS_ENDPOINT", format!("http://{up_addr}")),
+        ] {
+            state
+                .config
+                .upsert_item(UpsertConfigItem {
+                    key: key.to_owned(),
+                    value,
+                    category: Some("llm".to_owned()),
+                    description: None,
+                    is_secret: Some(false),
+                    inject_env: Some(false),
+                    enabled: Some(true),
+                    preserve_secret_if_empty: false,
+                })
+                .unwrap();
+        }
+
+        let app = Router::new()
+            .route("/api/voice/session", get(session))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        // 3. Connect as a voice client and verify full ASR -> Hub -> TTS binary loop
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+            "ws://{addr}/api/voice/session?agent_id=intelligence-hub&session_id=main&voice=Vivian"
+        ))
+        .await
+        .unwrap();
+
+        let first = ws.next().await.unwrap().unwrap().into_text().unwrap();
+        assert!(first.contains("\"type\":\"ready\""));
+        assert!(first.contains("\"asr_configured\":true"));
+        assert!(first.contains("\"tts_configured\":true"));
+
+        // Stream PCM16 frame + commit utterance
+        ws.send(UpstreamWsMsg::Binary(vec![0u8; 1280].into()))
+            .await
+            .unwrap();
+        ws.send(UpstreamWsMsg::Text(r#"{"type":"commit_utterance"}"#.into()))
+            .await
+            .unwrap();
+
+        let mut saw_asr_final = false;
+        let mut saw_assistant_done = false;
+        let mut saw_tts_audio = false;
+        let mut saw_tts_done = false;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline && !saw_tts_done {
+            let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            match msg {
+                UpstreamWsMsg::Text(t) => {
+                    let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                    match v["type"].as_str().unwrap_or("") {
+                        "asr_final" => {
+                            assert_eq!(v["text"].as_str(), Some("现在项目进度怎么样"));
+                            saw_asr_final = true;
+                        }
+                        "assistant_done" => {
+                            assert!(v["text"].as_str().unwrap_or("").contains("运行正常"));
+                            saw_assistant_done = true;
+                        }
+                        "tts_done" => {
+                            saw_tts_done = true;
+                        }
+                        _ => {}
+                    }
+                }
+                UpstreamWsMsg::Binary(b) => {
+                    assert!(b.starts_with(b"WAV:"));
+                    saw_tts_audio = true;
+                }
+                _ => {}
+            }
+        }
+
+        assert!(saw_asr_final, "missing asr_final");
+        assert!(saw_assistant_done, "missing assistant_done");
+        assert!(saw_tts_audio, "missing synthesized TTS audio frame");
+        assert!(saw_tts_done, "missing tts_done");
+
+        // 4. Verify barge_in returns interrupted state cleanly
+        ws.send(UpstreamWsMsg::Text(r#"{"type":"barge_in"}"#.into()))
+            .await
+            .unwrap();
+        let mut saw_interrupted = false;
+        for _ in 0..5 {
+            let msg = tokio::time::timeout(Duration::from_secs(3), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if let UpstreamWsMsg::Text(t) = msg {
+                if t.contains("\"state\":\"interrupted\"") {
+                    saw_interrupted = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_interrupted, "missing interrupted state after barge_in");
+    }
+}

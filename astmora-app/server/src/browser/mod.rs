@@ -205,6 +205,17 @@ fn parse_screencast_format(raw: Option<&str>) -> ScreencastFormat {
     }
 }
 
+fn parse_client_screencast_format(raw: Option<&str>, quality: Option<u64>) -> Option<ScreencastFormat> {
+    match raw.map(str::trim).unwrap_or("").to_ascii_lowercase().as_str() {
+        "jpeg" | "jpg" => {
+            let q = quality.unwrap_or(82).clamp(55, 95) as u8;
+            Some(ScreencastFormat::Jpeg { quality: q })
+        }
+        "png" => Some(ScreencastFormat::Png),
+        _ => None,
+    }
+}
+
 fn screencast_format_from_env() -> ScreencastFormat {
     parse_screencast_format(
         std::env::var("ASTMORA_BROWSER_STREAM_FORMAT")
@@ -213,9 +224,22 @@ fn screencast_format_from_env() -> ScreencastFormat {
     )
 }
 
+pub const MANAGED_CHROMIUM_MAX_DPR: f64 = 4.0;
+const EXTERNAL_CHROMIUM_MAX_DPR: f64 = 2.0;
+const SCREENCAST_MAX_EDGE_PX: f64 = 3840.0;
+
 fn expected_screencast_pixel_size(vp: &ViewportState) -> (u32, u32) {
-    let w = ((vp.width as f64) * vp.dpr).round().clamp(320.0, 3840.0) as u32;
-    let h = ((vp.height as f64) * vp.dpr).round().clamp(240.0, 2880.0) as u32;
+    let raw_w = ((vp.width as f64) * vp.dpr).max(1.0);
+    let raw_h = ((vp.height as f64) * vp.dpr).max(1.0);
+    let downscale = (SCREENCAST_MAX_EDGE_PX / raw_w)
+        .min(SCREENCAST_MAX_EDGE_PX / raw_h)
+        .min(1.0);
+    let w = (raw_w * downscale)
+        .round()
+        .clamp(320.0, SCREENCAST_MAX_EDGE_PX) as u32;
+    let h = (raw_h * downscale)
+        .round()
+        .clamp(240.0, SCREENCAST_MAX_EDGE_PX) as u32;
     (w, h)
 }
 
@@ -431,6 +455,80 @@ impl TabState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserLeaseMode {
+    ReadOnly,
+    Interactive,
+}
+
+impl BrowserLeaseMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "read_only" | "readonly" => Some(Self::ReadOnly),
+            "interactive" | "read_write" | "write" => Some(Self::Interactive),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BrowserTabLease {
+    pub lease_id: String,
+    pub grantee_agent_id: String,
+    pub source_profile: String,
+    pub target_tab_id: Option<String>,
+    pub mode: BrowserLeaseMode,
+    pub require_high_risk_approval: bool,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
+    pub tab_title: String,
+    pub tab_url: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ActionRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentActionEvent {
+    pub seq: u64,
+    pub agent_id: String,
+    pub action: String,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub y: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rect: Option<ActionRect>,
+    pub risk_level: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_text: Option<String>,
+    pub ts_ms: i64,
+}
+
+struct PendingApprovalEntry {
+    event: AgentActionEvent,
+    profile_agent_id: String,
+    tx: oneshot::Sender<bool>,
+}
+
+struct ResolvedTarget {
+    x: f64,
+    y: f64,
+    rect: Option<ActionRect>,
+    label: String,
+    risk_probe: String,
+}
+
 /// Live events broadcast to connected `/api/browser/stream` WebSocket clients (and `/ws` workbench bridge).
 #[derive(Clone, Debug)]
 pub enum StreamEvent {
@@ -438,6 +536,7 @@ pub enum StreamEvent {
     Viewport(ViewportState),
     Control(ControlState),
     Telemetry(TelemetrySummary),
+    AgentAction(AgentActionEvent),
     Resync,
     AgentOpened {
         agent_id: String,
@@ -453,6 +552,8 @@ struct MutableState {
     viewport: ViewportState,
     control: ControlState,
     backend: BackendState,
+    gpu_mode: Option<&'static str>,
+    stream_format_override: Option<ScreencastFormat>,
     policy: PolicyMode,
     screencast_session_id: Option<String>,
     last_frame: Option<Bytes>,
@@ -473,6 +574,9 @@ struct BrowserPool {
     server_origin: RwLock<String>,
     credentials: RwLock<Option<CredentialStore>>,
     slots: Mutex<HashMap<String, Arc<BrowserManagerInner>>>,
+    leases: Mutex<HashMap<String, BrowserTabLease>>,
+    pending_approvals: Mutex<HashMap<String, PendingApprovalEntry>>,
+    action_seq: AtomicU64,
     global_events_tx: broadcast::Sender<StreamEvent>,
     reaper_started: AtomicBool,
     idle_timeout_secs: AtomicU64,
@@ -518,6 +622,8 @@ impl BrowserManagerInner {
                 viewport: ViewportState::default(),
                 control: ControlState::default(),
                 backend: BackendState::default(),
+                gpu_mode: None,
+                stream_format_override: None,
                 policy: PolicyMode::Auto,
                 screencast_session_id: None,
                 last_frame: None,
@@ -670,6 +776,9 @@ impl BrowserManager {
             server_origin: RwLock::new(default_origin),
             credentials: RwLock::new(None),
             slots: Mutex::new(slots),
+            leases: Mutex::new(HashMap::new()),
+            pending_approvals: Mutex::new(HashMap::new()),
+            action_seq: AtomicU64::new(1),
             global_events_tx,
             reaper_started: AtomicBool::new(false),
             idle_timeout_secs: AtomicU64::new(idle_timeout_secs.max(1)),
@@ -1034,6 +1143,29 @@ impl BrowserManager {
             .clone()
     }
 
+    pub fn max_screencast_dpr(&self) -> f64 {
+        if self.has_native_bridge() {
+            return MANAGED_CHROMIUM_MAX_DPR;
+        }
+        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.backend.mode == BackendMode::Managed {
+            MANAGED_CHROMIUM_MAX_DPR
+        } else {
+            EXTERNAL_CHROMIUM_MAX_DPR
+        }
+    }
+
+    fn effective_screencast_format(&self) -> ScreencastFormat {
+        if let Ok(raw) = std::env::var("ASTMORA_BROWSER_STREAM_FORMAT") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return parse_screencast_format(Some(trimmed));
+            }
+        }
+        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.stream_format_override.unwrap_or(ScreencastFormat::Png)
+    }
+
     pub fn current_control(&self) -> ControlState {
         self.inner
             .state
@@ -1131,6 +1263,7 @@ impl BrowserManager {
                     "mode": "native",
                     "cdp_url": Value::Null,
                     "connected": true,
+                    "max_dpr": MANAGED_CHROMIUM_MAX_DPR,
                 },
                 "native_bridge_connected": true,
                 "policy": { "mode": st.policy },
@@ -1159,6 +1292,11 @@ impl BrowserManager {
         let telemetry = active_tab_ref(&st)
             .map(TabState::telemetry)
             .unwrap_or_default();
+        let max_dpr = if st.backend.mode == BackendMode::Managed {
+            MANAGED_CHROMIUM_MAX_DPR
+        } else {
+            EXTERNAL_CHROMIUM_MAX_DPR
+        };
         json!({
             "ok": true,
             "agent_id": self.inner.agent_id,
@@ -1166,7 +1304,13 @@ impl BrowserManager {
             "tabs": tabs,
             "active": active,
             "control": st.control,
-            "backend": st.backend,
+            "backend": {
+                "mode": st.backend.mode,
+                "cdp_url": st.backend.cdp_url,
+                "connected": st.backend.connected,
+                "max_dpr": max_dpr,
+                "gpu": st.gpu_mode,
+            },
             "native_bridge_connected": false,
             "policy": { "mode": st.policy },
             "telemetry": telemetry,
@@ -1203,7 +1347,7 @@ impl BrowserManager {
             (st.backend.mode, st.backend.cdp_url.clone())
         };
 
-        let (cdp_http_url, ws_url) = match mode {
+        let (cdp_http_url, ws_url, managed_gpu_mode) = match mode {
             BackendMode::Managed => {
                 // Enforce LRU instance cap before acquiring this slot's managed_chrome lock to avoid cross-slot lock ordering hazards.
                 let needs_eviction_check = match self.inner.managed_chrome.lock().await.as_mut() {
@@ -1226,7 +1370,7 @@ impl BrowserManager {
                     *chrome_guard = Some(launched);
                 }
                 let c = chrome_guard.as_ref().unwrap();
-                (c.cdp_http_url.clone(), c.ws_url.clone())
+                (c.cdp_http_url.clone(), c.ws_url.clone(), Some(c.gpu_mode.as_str()))
             }
             BackendMode::External => {
                 let raw = if external_url.trim().is_empty() {
@@ -1234,7 +1378,8 @@ impl BrowserManager {
                 } else {
                     external_url.as_str()
                 };
-                resolve_cdp_ws_url(raw).await?
+                let (ext_http, ext_ws) = resolve_cdp_ws_url(raw).await?;
+                (ext_http, ext_ws, None)
             }
         };
 
@@ -1247,6 +1392,7 @@ impl BrowserManager {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             st.backend.connected = false;
+            st.gpu_mode = None;
             st.screencast_session_id = None;
             st.cdp = None;
             let _ = mgr_for_disconnect
@@ -1262,6 +1408,7 @@ impl BrowserManager {
             st.cdp = Some(client.clone());
             st.backend.cdp_url = cdp_http_url;
             st.backend.connected = true;
+            st.gpu_mode = managed_gpu_mode;
             st.tabs.clear();
             st.active_target_id = None;
             st.screencast_session_id = None;
@@ -1436,12 +1583,12 @@ impl BrowserManager {
 
                         // In default lossless PNG stream mode every frame is already crisp, so never
                         // run concurrent Page.captureScreenshot (which causes compositor viewport wobble).
-                        // Only in opt-in JPEG stream mode do we schedule a quiet-settle lossless PNG.
-                        if matches!(screencast_format_from_env(), ScreencastFormat::Jpeg { .. }) {
+                        // In JPEG stream mode (env or mobile client pref) settle to lossless PNG after 220ms idle.
+                        if matches!(self.effective_screencast_format(), ScreencastFormat::Jpeg { .. }) {
                             let ticket = self.inner.crisp_seq.fetch_add(1, Ordering::Relaxed) + 1;
                             let mgr_crisp = self.clone();
                             tokio::spawn(async move {
-                                tokio::time::sleep(Duration::from_millis(350)).await;
+                                tokio::time::sleep(Duration::from_millis(220)).await;
                                 if mgr_crisp.inner.crisp_seq.load(Ordering::Relaxed) == ticket
                                     && mgr_crisp.subscriber_count() > 0
                                     && mgr_crisp.inner.frame_seq.load(Ordering::Acquire) == seq_now
@@ -1449,11 +1596,12 @@ impl BrowserManager {
                                     let now_ms = Utc::now().timestamp_millis().max(0) as u64;
                                     let last_input =
                                         mgr_crisp.inner.last_input_ms.load(Ordering::Acquire);
-                                    if now_ms.saturating_sub(last_input) >= 350 {
+                                    if now_ms.saturating_sub(last_input) >= 220 {
                                         let _ = mgr_crisp
                                             .capture_screenshot_internal(
                                                 true,
                                                 Some((seq_now, last_input)),
+                                                None,
                                             )
                                             .await;
                                     }
@@ -1663,7 +1811,7 @@ impl BrowserManager {
                             || mgr.inner.frame_seq.load(Ordering::Acquire) == seq_before)
                     {
                         let _ = mgr
-                            .capture_screenshot_internal(true, Some((seq_before, input_before)))
+                            .capture_screenshot_internal(true, Some((seq_before, input_before)), None)
                             .await;
                     }
                 });
@@ -2145,7 +2293,7 @@ impl BrowserManager {
                         || mgr_bg.inner.frame_seq.load(Ordering::Acquire) == seq_before)
                 {
                     let _ = mgr_bg
-                        .capture_screenshot_internal(true, Some((seq_before, input_before)))
+                        .capture_screenshot_internal(true, Some((seq_before, input_before)), None)
                         .await;
                 }
             }
@@ -2348,8 +2496,9 @@ impl BrowserManager {
         }
         let w = width.clamp(320, 2560);
         let h = height.clamp(240, 2400);
+        let max_dpr = self.max_screencast_dpr();
         let scale = if dpr.is_finite() {
-            dpr.clamp(1.0, 3.0)
+            dpr.clamp(1.0, max_dpr)
         } else {
             1.0
         };
@@ -2439,7 +2588,7 @@ impl BrowserManager {
                 .await;
         }
         let (max_w, max_h) = expected_screencast_pixel_size(vp);
-        let stream_params = match screencast_format_from_env() {
+        let stream_params = match self.effective_screencast_format() {
             ScreencastFormat::Png => json!({
                 "format": "png",
                 "maxWidth": max_w,
@@ -2469,7 +2618,7 @@ impl BrowserManager {
                 && mgr.subscriber_count() > 0
             {
                 let _ = mgr
-                    .capture_screenshot_internal(true, Some((seq_before, input_before)))
+                    .capture_screenshot_internal(true, Some((seq_before, input_before)), None)
                     .await;
             }
         });
@@ -2482,6 +2631,7 @@ impl BrowserManager {
         }
         let (client_opt, sid_opt) = {
             let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.stream_format_override = None;
             (st.cdp.clone(), st.screencast_session_id.take())
         };
         if let (Some(client), Some(sid)) = (client_opt, sid_opt) {
@@ -2499,20 +2649,25 @@ impl BrowserManager {
     pub async fn capture_and_broadcast_frame(&self) -> Result<Bytes, String> {
         let seq_before = self.inner.frame_seq.load(Ordering::Acquire);
         let input_before = self.inner.last_input_ms.load(Ordering::Acquire);
-        self.capture_screenshot_internal(true, Some((seq_before, input_before)))
+        self.capture_screenshot_internal(true, Some((seq_before, input_before)), None)
             .await
     }
 
     pub async fn capture_screenshot_only(&self) -> Result<Bytes, String> {
-        self.capture_screenshot_internal(false, None).await
+        self.capture_screenshot_internal(false, None, None).await
+    }
+
+    pub async fn capture_screenshot_for_tab(&self, tab_id: Option<&str>) -> Result<Bytes, String> {
+        self.capture_screenshot_internal(false, None, tab_id).await
     }
 
     async fn capture_screenshot_internal(
         &self,
         broadcast: bool,
         stale_guard: Option<(u64, u64)>,
+        tab_id: Option<&str>,
     ) -> Result<Bytes, String> {
-        let (client, sid) = self.active_or_target_session(None).await?;
+        let (client, sid) = self.active_or_target_session(tab_id).await?;
         let vp = self.current_viewport();
         let emulate_dpr = if (vp.dpr - 1.0).abs() < 0.01 {
             2.0
@@ -2601,11 +2756,38 @@ impl BrowserManager {
             return Ok(());
         };
         if kind == "resize" {
+            if let Some(fmt) = parse_client_screencast_format(
+                msg.get("format").and_then(Value::as_str),
+                msg.get("quality").and_then(Value::as_u64),
+            ) {
+                let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.stream_format_override = Some(fmt);
+            }
             let w = msg.get("width").and_then(Value::as_u64).unwrap_or(1280) as u32;
             let h = msg.get("height").and_then(Value::as_u64).unwrap_or(800) as u32;
             let dpr = msg.get("dpr").and_then(Value::as_f64).unwrap_or(1.5);
             let mobile = msg.get("mobile").and_then(Value::as_bool).unwrap_or(false);
             let _ = self.resize(w, h, dpr, mobile, None).await?;
+            return Ok(());
+        }
+        if kind == "stream_prefs" {
+            if let Some(fmt) = parse_client_screencast_format(
+                msg.get("format").and_then(Value::as_str),
+                msg.get("quality").and_then(Value::as_u64),
+            ) {
+                let changed = {
+                    let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let prev = st.stream_format_override;
+                    st.stream_format_override = Some(fmt);
+                    prev != Some(fmt)
+                };
+                if changed && self.subscriber_count() > 0 && !self.has_native_bridge() {
+                    if let Ok((client, sid)) = self.active_or_target_session(None).await {
+                        let vp = self.current_viewport();
+                        let _ = self.restart_screencast(&client, &sid, &vp).await;
+                    }
+                }
+            }
             return Ok(());
         }
         self.inner.last_input_ms.store(
@@ -3120,8 +3302,9 @@ impl BrowserManager {
         }
         let w = width.clamp(200, 3840);
         let h = height.clamp(160, 2400);
+        let max_dpr = self.max_screencast_dpr();
         let scale = if dpr.is_finite() {
-            dpr.clamp(1.0, 3.0)
+            dpr.clamp(1.0, max_dpr)
         } else {
             1.0
         };
@@ -3391,6 +3574,7 @@ impl BrowserManager {
                 st.backend.cdp_url = "http://127.0.0.1:9222".to_owned();
             }
             st.backend.connected = false;
+            st.gpu_mode = None;
             st.screencast_session_id = None;
             st.tabs.clear();
             st.active_target_id = None;
@@ -3556,6 +3740,430 @@ impl BrowserManager {
         AgentActionGuard { mgr: self.clone() }
     }
 
+    pub fn active_target_id(&self) -> Option<String> {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_target_id
+            .clone()
+    }
+
+    pub fn grant_tab_lease(
+        &self,
+        grantee_agent_id: &str,
+        source_profile: Option<&str>,
+        target_tab_id: Option<String>,
+        mode: BrowserLeaseMode,
+        ttl_secs: u64,
+        require_high_risk_approval: bool,
+        tab_title: String,
+        tab_url: String,
+    ) -> Result<BrowserTabLease, String> {
+        let raw_grantee = grantee_agent_id.trim();
+        if raw_grantee.is_empty() {
+            return Err("grantee_agent_id cannot be empty".to_owned());
+        }
+        let normalized_grantee = normalize_browser_agent_id(Some(raw_grantee));
+        let normalized_source = normalize_browser_agent_id(source_profile);
+        let clamped_ttl = ttl_secs.clamp(60, 3600);
+        let now_ms = Utc::now().timestamp_millis();
+        let expires_at_ms = now_ms + (clamped_ttl as i64) * 1000;
+        let cleaned_tab_id = target_tab_id
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        let lease = BrowserTabLease {
+            lease_id: format!("lease-{}", uuid::Uuid::new_v4().simple()),
+            grantee_agent_id: normalized_grantee.clone(),
+            source_profile: normalized_source.clone(),
+            target_tab_id: cleaned_tab_id,
+            mode,
+            require_high_risk_approval,
+            created_at_ms: now_ms,
+            expires_at_ms,
+            tab_title,
+            tab_url,
+        };
+
+        {
+            let mut leases = self.pool.leases.lock().unwrap_or_else(|e| e.into_inner());
+            leases.retain(|_, item| item.expires_at_ms > now_ms);
+            leases.insert(normalized_grantee, lease.clone());
+        }
+
+        let source_mgr = self.for_agent(Some(&normalized_source));
+        let _ = source_mgr.inner.stream_tx.send(StreamEvent::Resync);
+        Ok(lease)
+    }
+
+    pub fn get_active_lease_for_agent(&self, grantee_agent_id: &str) -> Option<BrowserTabLease> {
+        let normalized = normalize_browser_agent_id(Some(grantee_agent_id));
+        let now_ms = Utc::now().timestamp_millis();
+        let mut leases = self.pool.leases.lock().unwrap_or_else(|e| e.into_inner());
+        leases.retain(|_, item| item.expires_at_ms > now_ms);
+        leases.get(&normalized).cloned()
+    }
+
+    pub fn list_leases(
+        &self,
+        source_profile: Option<&str>,
+        grantee_agent_id: Option<&str>,
+    ) -> Vec<BrowserTabLease> {
+        let source_filter = source_profile
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| normalize_browser_agent_id(Some(s)));
+        let grantee_filter = grantee_agent_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| normalize_browser_agent_id(Some(s)));
+        let now_ms = Utc::now().timestamp_millis();
+        let mut leases = self.pool.leases.lock().unwrap_or_else(|e| e.into_inner());
+        leases.retain(|_, item| item.expires_at_ms > now_ms);
+        let mut items: Vec<BrowserTabLease> = leases
+            .values()
+            .filter(|item| {
+                source_filter
+                    .as_ref()
+                    .map(|f| &item.source_profile == f)
+                    .unwrap_or(true)
+                    && grantee_filter
+                        .as_ref()
+                        .map(|f| &item.grantee_agent_id == f)
+                        .unwrap_or(true)
+            })
+            .cloned()
+            .collect();
+        items.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+        items
+    }
+
+    pub fn revoke_lease(&self, id_or_agent: &str) -> Option<BrowserTabLease> {
+        let trimmed = id_or_agent.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let normalized = normalize_browser_agent_id(Some(trimmed));
+        let removed = {
+            let mut leases = self.pool.leases.lock().unwrap_or_else(|e| e.into_inner());
+            let key = leases
+                .iter()
+                .find(|(_, l)| l.lease_id == trimmed || l.grantee_agent_id == normalized)
+                .map(|(k, _)| k.clone());
+            key.and_then(|k| leases.remove(&k))
+        }?;
+
+        let rejected_entries: Vec<PendingApprovalEntry> = {
+            let mut pending = self
+                .pool
+                .pending_approvals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let matching_ids: Vec<String> = pending
+                .iter()
+                .filter(|(_, entry)| entry.event.agent_id == removed.grantee_agent_id)
+                .map(|(id, _)| id.clone())
+                .collect();
+            matching_ids
+                .into_iter()
+                .filter_map(|id| pending.remove(&id))
+                .collect()
+        };
+        for entry in rejected_entries {
+            let mut ev = entry.event;
+            ev.status = "rejected".to_owned();
+            ev.ts_ms = Utc::now().timestamp_millis();
+            let _ = entry.tx.send(false);
+            let target_mgr = self.for_agent(Some(&entry.profile_agent_id));
+            target_mgr.emit_agent_action(ev);
+        }
+
+        let source_mgr = self.for_agent(Some(&removed.source_profile));
+        let _ = source_mgr.inner.stream_tx.send(StreamEvent::Resync);
+        Some(removed)
+    }
+
+    pub fn pending_approvals_for_profile(&self) -> Vec<AgentActionEvent> {
+        let approvals = self
+            .pool
+            .pending_approvals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut items: Vec<AgentActionEvent> = approvals
+            .values()
+            .filter(|entry| entry.profile_agent_id == self.inner.agent_id)
+            .map(|entry| entry.event.clone())
+            .collect();
+        items.sort_by_key(|ev| ev.seq);
+        items
+    }
+
+    pub fn emit_agent_action(&self, mut ev: AgentActionEvent) -> AgentActionEvent {
+        if ev.seq == 0 {
+            ev.seq = self.pool.action_seq.fetch_add(1, Ordering::Relaxed);
+        }
+        if ev.ts_ms == 0 {
+            ev.ts_ms = Utc::now().timestamp_millis();
+        }
+        let _ = self
+            .inner
+            .stream_tx
+            .send(StreamEvent::AgentAction(ev.clone()));
+        ev
+    }
+
+    pub fn resolve_approval(
+        &self,
+        approval_id: &str,
+        approved: bool,
+    ) -> Result<AgentActionEvent, String> {
+        let entry = {
+            let mut pending = self
+                .pool
+                .pending_approvals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            pending.remove(approval_id.trim())
+        }
+        .ok_or_else(|| format!("approval request not found or already resolved: {approval_id}"))?;
+
+        let mut ev = entry.event;
+        ev.status = if approved { "approved" } else { "rejected" }.to_owned();
+        ev.ts_ms = Utc::now().timestamp_millis();
+        let _ = entry.tx.send(approved);
+        let profile_mgr = self.for_agent(Some(&entry.profile_agent_id));
+        Ok(profile_mgr.emit_agent_action(ev))
+    }
+
+    async fn await_high_risk_approval(
+        &self,
+        agent_id: &str,
+        action: &str,
+        x: f64,
+        y: f64,
+        rect: Option<ActionRect>,
+        label: String,
+        target_text: String,
+        reason: &str,
+    ) -> Result<(), String> {
+        let approval_id = format!("ap-{}", uuid::Uuid::new_v4().simple());
+        let (tx, rx) = oneshot::channel::<bool>();
+
+        let prev_control = self.current_control();
+        let _ = self.set_control_mode(
+            ControlMode::HumanRequested,
+            agent_id,
+            &format!("高危操作确认（{reason}）：{label}"),
+        );
+
+        let event = AgentActionEvent {
+            seq: self.pool.action_seq.fetch_add(1, Ordering::Relaxed),
+            agent_id: normalize_browser_agent_id(Some(agent_id)),
+            action: action.to_owned(),
+            label: label.clone(),
+            x: Some(x),
+            y: Some(y),
+            rect,
+            risk_level: "high".to_owned(),
+            status: "awaiting_approval".to_owned(),
+            approval_id: Some(approval_id.clone()),
+            target_text: Some(target_text),
+            ts_ms: Utc::now().timestamp_millis(),
+        };
+
+        {
+            let mut pending = self
+                .pool
+                .pending_approvals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            pending.insert(
+                approval_id.clone(),
+                PendingApprovalEntry {
+                    event: event.clone(),
+                    profile_agent_id: self.inner.agent_id.clone(),
+                    tx,
+                },
+            );
+        }
+
+        self.emit_agent_action(event.clone());
+
+        struct ApprovalCleanupGuard {
+            mgr: BrowserManager,
+            approval_id: String,
+            restore_mode: ControlMode,
+        }
+
+        impl Drop for ApprovalCleanupGuard {
+            fn drop(&mut self) {
+                {
+                    let mut pending = self
+                        .mgr
+                        .pool
+                        .pending_approvals
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    pending.remove(&self.approval_id);
+                }
+                if self.mgr.current_control().mode == ControlMode::HumanRequested {
+                    let target_mode = match self.restore_mode {
+                        ControlMode::Human => ControlMode::Human,
+                        _ => ControlMode::Agent,
+                    };
+                    let _ = self.mgr.set_control_mode(target_mode, "", "");
+                }
+            }
+        }
+
+        let _cleanup = ApprovalCleanupGuard {
+            mgr: self.clone(),
+            approval_id: approval_id.clone(),
+            restore_mode: prev_control.mode,
+        };
+
+        match tokio::time::timeout(Duration::from_secs(60), rx).await {
+            Ok(Ok(true)) => Ok(()),
+            Ok(Ok(false)) => Err(format!("用户拒绝了高危操作（{reason}）：{label}")),
+            _ => {
+                let mut timed_out = event;
+                timed_out.status = "rejected".to_owned();
+                timed_out.ts_ms = Utc::now().timestamp_millis();
+                self.emit_agent_action(timed_out);
+                Err(format!(
+                    "高危操作（{reason}）等待人工确认超时（60秒），已自动取消"
+                ))
+            }
+        }
+    }
+
+    pub async fn capture_page_context(
+        &self,
+        tab_id: Option<&str>,
+        include_screenshot: bool,
+    ) -> Result<Value, String> {
+        let extract_js = r#"(() => {
+  const title = (document.title || '').trim();
+  const url = location.href || '';
+  let selection = '';
+  try {
+    selection = (window.getSelection && window.getSelection().toString()) || '';
+  } catch (_) {}
+  let rawText = '';
+  try {
+    rawText = (document.body && (document.body.innerText || document.body.textContent)) || '';
+  } catch (_) {}
+  const normalized = rawText.replace(/\r\n/g, '\n').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+  return { title, url, selection: selection.trim(), text: normalized };
+})()"#;
+
+        let extracted = self.evaluate_js(extract_js, tab_id).await?;
+        let url = extracted
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let title = extracted
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let selection = truncate_utf8_chars(
+            extracted
+                .get("selection")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            1000,
+        );
+        let text = truncate_utf8_chars(
+            extracted.get("text").and_then(Value::as_str).unwrap_or(""),
+            8000,
+        );
+
+        let snapshot = self.page_snapshot(tab_id).await.ok();
+        let logs = self.get_logs(tab_id, false);
+        let console_errors: Vec<Value> = logs
+            .get("console")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter(|entry| {
+                        let lvl = entry
+                            .get("level")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        lvl == "error" || lvl == "warning" || lvl == "warn"
+                    })
+                    .rev()
+                    .take(15)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let network_failures: Vec<Value> = logs
+            .get("network")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter(|entry| entry.get("failed").and_then(Value::as_bool) == Some(true))
+                    .rev()
+                    .take(15)
+                    .map(|entry| {
+                        let mut cloned = entry.clone();
+                        if let Some(obj) = cloned.as_object_mut() {
+                            if let Some(raw_u) = obj.get("url").and_then(Value::as_str) {
+                                obj.insert(
+                                    "url".to_owned(),
+                                    Value::String(redact_url_query_secrets(raw_u)),
+                                );
+                            }
+                        }
+                        cloned
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let telemetry = logs
+            .get("summary")
+            .cloned()
+            .unwrap_or_else(|| json!(TelemetrySummary::default()));
+
+        let screenshot = if include_screenshot {
+            let bytes_res = self.capture_screenshot_for_tab(tab_id).await;
+            let bytes_opt = match bytes_res {
+                Ok(b) => Some(b),
+                Err(_) => self.last_frame(),
+            };
+            bytes_opt.map(|bytes| {
+                json!({
+                    "mime_type": "image/png",
+                    "data_base64": base64::engine::general_purpose::STANDARD.encode(&bytes),
+                })
+            })
+        } else {
+            None
+        };
+
+        Ok(json!({
+            "ok": true,
+            "agent_id": self.inner.agent_id,
+            "tab_id": tab_id,
+            "url": redact_url_query_secrets(&url),
+            "title": title,
+            "selection": selection,
+            "text": text,
+            "snapshot": snapshot,
+            "console_errors": console_errors,
+            "network_failures": network_failures,
+            "telemetry": telemetry,
+            "screenshot": screenshot,
+        }))
+    }
+
     /// Returns a first-party `ToolProvider` exposing `browser_control` to all Main & Fork Agents.
     pub fn tool_provider(&self) -> Arc<dyn ToolProvider> {
         Arc::new(BrowserToolProvider { mgr: self.clone() })
@@ -3665,6 +4273,168 @@ fn is_rfc1918_172(host: &str) -> bool {
     (16..=31).contains(&second)
 }
 
+fn truncate_utf8_chars(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 || s.is_empty() {
+        return String::new();
+    }
+    let mut count = 0usize;
+    for (idx, _) in s.char_indices() {
+        if count == max_chars {
+            let mut out = s[..idx].to_owned();
+            out.push_str("\n…[truncated]");
+            return out;
+        }
+        count += 1;
+    }
+    s.to_owned()
+}
+
+fn is_sensitive_param_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    [
+        "token",
+        "key",
+        "secret",
+        "password",
+        "passwd",
+        "pwd",
+        "auth",
+        "sig",
+        "signature",
+        "cookie",
+        "session",
+        "jwt",
+        "code",
+        "ticket",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn redact_url_query_secrets(raw: &str) -> String {
+    let Ok(mut parsed) = reqwest::Url::parse(raw) else {
+        return raw.to_owned();
+    };
+    let pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    if pairs.is_empty() {
+        return raw.to_owned();
+    }
+    if !pairs.iter().any(|(k, _)| is_sensitive_param_key(k)) {
+        return raw.to_owned();
+    }
+    {
+        let mut qp = parsed.query_pairs_mut();
+        qp.clear();
+        for (k, v) in pairs {
+            if is_sensitive_param_key(&k) {
+                qp.append_pair(&k, "[REDACTED]");
+            } else {
+                qp.append_pair(&k, &v);
+            }
+        }
+    }
+    parsed.to_string()
+}
+
+fn contains_ascii_phrase_boundary(haystack_lower: &str, phrase_lower: &str) -> bool {
+    if phrase_lower.is_empty() {
+        return false;
+    }
+    let bytes = haystack_lower.as_bytes();
+    let plen = phrase_lower.len();
+    let mut start = 0usize;
+    while let Some(offset) = haystack_lower[start..].find(phrase_lower) {
+        let idx = start + offset;
+        let end = idx + plen;
+        let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let right_ok = end >= bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+        if start >= haystack_lower.len() {
+            break;
+        }
+    }
+    false
+}
+
+pub fn detect_high_risk_action(probe_text: &str, selector: Option<&str>) -> Option<String> {
+    let combined = match selector {
+        Some(sel) if !sel.trim().is_empty() => format!("{} {}", probe_text, sel),
+        _ => probe_text.to_owned(),
+    };
+    let trimmed = combined.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    const ZH_KEYWORDS: &[&str] = &[
+        "删除",
+        "移除",
+        "销毁",
+        "清空",
+        "注销",
+        "退订",
+        "解散",
+        "发布",
+        "上线",
+        "部署",
+        "提交审批",
+        "确认支付",
+        "立即支付",
+        "付款",
+        "转账",
+        "确认下单",
+        "扣款",
+        "重置密码",
+        "撤销授权",
+        "回收权限",
+        "停用",
+        "封禁",
+    ];
+    for kw in ZH_KEYWORDS {
+        if trimmed.contains(kw) {
+            return Some((*kw).to_owned());
+        }
+    }
+
+    const EN_KEYWORDS: &[&str] = &[
+        "confirm payment",
+        "pay now",
+        "delete",
+        "destroy",
+        "remove",
+        "drop",
+        "truncate",
+        "purge",
+        "uninstall",
+        "revoke",
+        "terminate",
+        "publish",
+        "deploy",
+        "release",
+        "checkout",
+        "purchase",
+        "transfer",
+        "deactivate",
+        "ban",
+    ];
+    let lower = trimmed.to_ascii_lowercase();
+    for kw in EN_KEYWORDS {
+        if contains_ascii_phrase_boundary(&lower, kw) {
+            return Some((*kw).to_owned());
+        }
+    }
+    None
+}
+
 /// First-party `ToolProvider` exposing live shared Chromium CDP control (`browser_control`) to Agents.
 struct BrowserToolProvider {
     mgr: BrowserManager,
@@ -3712,18 +4482,70 @@ impl ToolProvider for BrowserToolProvider {
 }
 
 impl BrowserToolProvider {
+    async fn ensure_leased_tab_active(
+        &self,
+        mgr: &BrowserManager,
+        lease: Option<&BrowserTabLease>,
+        tab_id: Option<&str>,
+    ) {
+        let Some(pinned) = lease
+            .and_then(|l| l.target_tab_id.as_deref())
+            .or(tab_id)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        if mgr.active_target_id().as_deref() != Some(pinned) {
+            let _ = mgr.activate_tab(pinned).await;
+        }
+    }
+
     async fn exec_browser_control(&self, ctx: &ToolContext, args: &Value) -> ToolExecutionOutput {
-        let mgr = self.mgr.for_agent(Some(&ctx.agent.id));
+        let active_lease = self.mgr.get_active_lease_for_agent(&ctx.agent.id);
+        let mgr = if let Some(ref lease) = active_lease {
+            self.mgr.for_agent(Some(&lease.source_profile))
+        } else {
+            self.mgr.for_agent(Some(&ctx.agent.id))
+        };
         let action = args
             .get("action")
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or("");
-        let tab_id = args
+        let explicit_tab_id = args
             .get("tab_id")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let leased_tab_id = active_lease
+            .as_ref()
+            .and_then(|l| l.target_tab_id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let tab_id = explicit_tab_id.or(leased_tab_id);
+
+        if let Some(ref lease) = active_lease {
+            if lease.mode == BrowserLeaseMode::ReadOnly
+                && matches!(
+                    action,
+                    "open"
+                        | "click"
+                        | "type"
+                        | "fill_credential"
+                        | "key"
+                        | "scroll"
+                        | "navigate"
+                        | "switch_tab"
+                        | "close_tab"
+                        | "eval"
+                )
+            {
+                return ToolExecutionOutput::err(
+                    "当前仅拥有该应用标签页的「只读读屏」授权，无法点击或输入；如需操作请让用户在右侧协作面板切换为「允许操作此页」授权。",
+                );
+            }
+        }
 
         // When Desktop Native WebView bridge is connected for this agent, execute directly against
         // this agent's live native WebView (with real-time visual AI cursor/highlight overlays!).
@@ -3739,6 +4561,7 @@ impl BrowserToolProvider {
                         "control": mgr.current_control(),
                         "policy": { "mode": mgr.current_policy() },
                         "backend": { "mode": "native", "connected": true },
+                        "lease": active_lease,
                     }));
                 }
                 "logs" => {
@@ -3874,12 +4697,41 @@ impl BrowserToolProvider {
         }
 
         match action {
-            "state" => ToolExecutionOutput::ok_json(mgr.state_snapshot()),
+            "state" => {
+                let mut snap = mgr.state_snapshot();
+                if let Some(obj) = snap.as_object_mut() {
+                    obj.insert(
+                        "lease".to_owned(),
+                        serde_json::to_value(&active_lease).unwrap_or(Value::Null),
+                    );
+                }
+                ToolExecutionOutput::ok_json(snap)
+            }
 
-            "snapshot" => match mgr.page_snapshot(tab_id).await {
-                Ok(snap) => ToolExecutionOutput::ok_json(snap),
-                Err(e) => ToolExecutionOutput::err(e),
-            },
+            "snapshot" => {
+                let mut ev = mgr.emit_agent_action(AgentActionEvent {
+                    seq: 0,
+                    agent_id: normalize_browser_agent_id(Some(&ctx.agent.id)),
+                    action: "snapshot".to_owned(),
+                    label: "读取页面结构".to_owned(),
+                    x: None,
+                    y: None,
+                    rect: None,
+                    risk_level: "normal".to_owned(),
+                    status: "running".to_owned(),
+                    approval_id: None,
+                    target_text: None,
+                    ts_ms: 0,
+                });
+                let res = mgr.page_snapshot(tab_id).await;
+                ev.status = "done".to_owned();
+                ev.ts_ms = Utc::now().timestamp_millis();
+                mgr.emit_agent_action(ev);
+                match res {
+                    Ok(snap) => ToolExecutionOutput::ok_json(snap),
+                    Err(e) => ToolExecutionOutput::err(e),
+                }
+            }
 
             "logs" => {
                 let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(false);
@@ -3899,7 +4751,25 @@ impl BrowserToolProvider {
                         "inspect requires either `selector` or both `x` and `y`",
                     );
                 }
-                match mgr.inspect_element(x, y, selector, tab_id).await {
+                let mut ev = mgr.emit_agent_action(AgentActionEvent {
+                    seq: 0,
+                    agent_id: normalize_browser_agent_id(Some(&ctx.agent.id)),
+                    action: "inspect".to_owned(),
+                    label: "识别页面元素".to_owned(),
+                    x,
+                    y,
+                    rect: None,
+                    risk_level: "normal".to_owned(),
+                    status: "running".to_owned(),
+                    approval_id: None,
+                    target_text: None,
+                    ts_ms: 0,
+                });
+                let res = mgr.inspect_element(x, y, selector, tab_id).await;
+                ev.status = "done".to_owned();
+                ev.ts_ms = Utc::now().timestamp_millis();
+                mgr.emit_agent_action(ev);
+                match res {
                     Ok(el) => ToolExecutionOutput::ok_json(json!({ "ok": true, "element": el })),
                     Err(e) => ToolExecutionOutput::err(e),
                 }
@@ -3924,9 +4794,26 @@ impl BrowserToolProvider {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let _guard = mgr.begin_agent_action(&ctx.agent.id, "browser_open");
+                let mut ev = mgr.emit_agent_action(AgentActionEvent {
+                    seq: 0,
+                    agent_id: normalize_browser_agent_id(Some(&ctx.agent.id)),
+                    action: "open".to_owned(),
+                    label: format!("打开页面 {}", truncate_utf8_chars(&resolved, 36)),
+                    x: None,
+                    y: None,
+                    rect: None,
+                    risk_level: "normal".to_owned(),
+                    status: "running".to_owned(),
+                    approval_id: None,
+                    target_text: None,
+                    ts_ms: 0,
+                });
                 match mgr.open_url(&resolved, new_tab).await {
                     Ok((tid, final_url)) => {
                         mgr.emit_agent_opened(final_url.clone(), String::new());
+                        ev.status = "done".to_owned();
+                        ev.ts_ms = Utc::now().timestamp_millis();
+                        mgr.emit_agent_action(ev);
                         ToolExecutionOutput::ok_json(json!({
                             "ok": true,
                             "agent_id": mgr.agent_id(),
@@ -3943,14 +4830,14 @@ impl BrowserToolProvider {
                     return ToolExecutionOutput::err(e);
                 }
                 let _guard = mgr.begin_agent_action(&ctx.agent.id, "browser_click");
-                let coords = if let Some(sel) = args
+                let selector = args
                     .get("selector")
                     .and_then(Value::as_str)
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    match self.resolve_selector_center(&mgr, sel, tab_id).await {
-                        Ok(c) => c,
+                    .filter(|s| !s.is_empty());
+                let target = if let Some(sel) = selector {
+                    match self.resolve_selector_target(&mgr, sel, tab_id).await {
+                        Ok(t) => t,
                         Err(e) => return ToolExecutionOutput::err(e),
                     }
                 } else {
@@ -3960,10 +4847,54 @@ impl BrowserToolProvider {
                     let Some(y) = args.get("y").and_then(Value::as_f64) else {
                         return ToolExecutionOutput::err("click requires `selector` or (`x`, `y`)");
                     };
-                    (x, y)
+                    self.probe_point_target(&mgr, x, y, tab_id).await
                 };
-                let (x, y) = coords;
-                mgr.show_cdp_visual_overlay(x, y, "Agent 点击", true, tab_id)
+
+                let require_gate = active_lease
+                    .as_ref()
+                    .map(|l| l.require_high_risk_approval)
+                    .unwrap_or(false)
+                    || mgr.subscriber_count() > 0;
+                if require_gate {
+                    if let Some(reason) = detect_high_risk_action(&target.risk_probe, selector) {
+                        let display_label = format!("点击「{}」", target.label);
+                        if let Err(e) = mgr
+                            .await_high_risk_approval(
+                                &ctx.agent.id,
+                                "click",
+                                target.x,
+                                target.y,
+                                target.rect.clone(),
+                                display_label,
+                                target.label.clone(),
+                                &reason,
+                            )
+                            .await
+                        {
+                            return ToolExecutionOutput::err(e);
+                        }
+                    }
+                }
+
+                let (x, y) = (target.x, target.y);
+                let action_label = format!("点击 {}", target.label);
+                let mut ev = mgr.emit_agent_action(AgentActionEvent {
+                    seq: 0,
+                    agent_id: normalize_browser_agent_id(Some(&ctx.agent.id)),
+                    action: "click".to_owned(),
+                    label: action_label.clone(),
+                    x: Some(x),
+                    y: Some(y),
+                    rect: target.rect.clone(),
+                    risk_level: "normal".to_owned(),
+                    status: "running".to_owned(),
+                    approval_id: None,
+                    target_text: Some(target.label.clone()),
+                    ts_ms: 0,
+                });
+                self.ensure_leased_tab_active(&mgr, active_lease.as_ref(), tab_id)
+                    .await;
+                mgr.show_cdp_visual_overlay(x, y, &action_label, true, tab_id)
                     .await;
                 let _ = mgr
                     .dispatch_input(&json!({ "type": "pointermove", "x": x, "y": y, "buttons": 0 }))
@@ -3987,6 +4918,9 @@ impl BrowserToolProvider {
                     return ToolExecutionOutput::err(e);
                 }
                 tokio::time::sleep(Duration::from_millis(250)).await;
+                ev.status = "done".to_owned();
+                ev.ts_ms = Utc::now().timestamp_millis();
+                mgr.emit_agent_action(ev);
                 ToolExecutionOutput::ok_json(json!({ "ok": true, "x": x, "y": y }))
             }
 
@@ -4022,23 +4956,35 @@ impl BrowserToolProvider {
                     (raw.to_owned(), None)
                 };
                 let _guard = mgr.begin_agent_action(&ctx.agent.id, "browser_type");
+                self.ensure_leased_tab_active(&mgr, active_lease.as_ref(), tab_id)
+                    .await;
+                let mut target_xy: Option<(f64, f64)> = None;
+                let mut target_rect: Option<ActionRect> = None;
+                let mut target_label = if from_credential.is_some() {
+                    "输入框".to_owned()
+                } else {
+                    format!("输入内容（{} 字）", text_owned.chars().count())
+                };
                 if let Some(sel) = args
                     .get("selector")
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    match self.resolve_selector_center(&mgr, sel, tab_id).await {
-                        Ok((x, y)) => {
+                    match self.resolve_selector_target(&mgr, sel, tab_id).await {
+                        Ok(t) => {
+                            target_xy = Some((t.x, t.y));
+                            target_rect = t.rect;
+                            target_label = t.label;
                             let _ = mgr
                                 .dispatch_input(&json!({
-                                    "type": "pointerdown", "x": x, "y": y,
+                                    "type": "pointerdown", "x": t.x, "y": t.y,
                                     "button": "left", "buttons": 1, "click_count": 1,
                                 }))
                                 .await;
                             let _ = mgr
                                 .dispatch_input(&json!({
-                                    "type": "pointerup", "x": x, "y": y,
+                                    "type": "pointerup", "x": t.x, "y": t.y,
                                     "button": "left", "buttons": 0, "click_count": 1,
                                 }))
                                 .await;
@@ -4046,6 +4992,24 @@ impl BrowserToolProvider {
                         Err(e) => return ToolExecutionOutput::err(e),
                     }
                 }
+                let mut ev = mgr.emit_agent_action(AgentActionEvent {
+                    seq: 0,
+                    agent_id: normalize_browser_agent_id(Some(&ctx.agent.id)),
+                    action: "type".to_owned(),
+                    label: if from_credential.is_some() {
+                        format!("在 {} 填充凭证字段", target_label)
+                    } else {
+                        format!("在 {} 输入文本（{} 字）", target_label, text_owned.chars().count())
+                    },
+                    x: target_xy.map(|p| p.0),
+                    y: target_xy.map(|p| p.1),
+                    rect: target_rect,
+                    risk_level: "normal".to_owned(),
+                    status: "running".to_owned(),
+                    approval_id: None,
+                    target_text: None,
+                    ts_ms: 0,
+                });
                 if args.get("clear").and_then(Value::as_bool).unwrap_or(false) {
                     let _ = mgr
                         .dispatch_input(&json!({ "type": "key", "key": "Control+a" }))
@@ -4065,6 +5029,9 @@ impl BrowserToolProvider {
                         .dispatch_input(&json!({ "type": "key", "key": "enter" }))
                         .await;
                 }
+                ev.status = "done".to_owned();
+                ev.ts_ms = Utc::now().timestamp_millis();
+                mgr.emit_agent_action(ev);
                 let mut payload = json!({
                     "ok": true,
                     "typed_chars": text_owned.chars().count(),
@@ -4104,6 +5071,22 @@ impl BrowserToolProvider {
                     );
                 }
                 let _guard = mgr.begin_agent_action(&ctx.agent.id, "browser_fill_credential");
+                self.ensure_leased_tab_active(&mgr, active_lease.as_ref(), tab_id)
+                    .await;
+                let mut ev = mgr.emit_agent_action(AgentActionEvent {
+                    seq: 0,
+                    agent_id: normalize_browser_agent_id(Some(&ctx.agent.id)),
+                    action: "fill_credential".to_owned(),
+                    label: "零泄露填充已存凭证".to_owned(),
+                    x: None,
+                    y: None,
+                    rect: None,
+                    risk_level: "normal".to_owned(),
+                    status: "running".to_owned(),
+                    approval_id: None,
+                    target_text: None,
+                    ts_ms: 0,
+                });
                 let mut filled = Vec::new();
                 if let Some(sel) = user_sel {
                     let val = match self
@@ -4137,17 +5120,44 @@ impl BrowserToolProvider {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    match self.resolve_selector_center(&mgr, sub_sel, tab_id).await {
-                        Ok((x, y)) => {
+                    match self.resolve_selector_target(&mgr, sub_sel, tab_id).await {
+                        Ok(sub_target) => {
+                            let require_gate = active_lease
+                                .as_ref()
+                                .map(|l| l.require_high_risk_approval)
+                                .unwrap_or(false)
+                                || mgr.subscriber_count() > 0;
+                            if require_gate {
+                                if let Some(reason) =
+                                    detect_high_risk_action(&sub_target.risk_probe, Some(sub_sel))
+                                {
+                                    let display_label = format!("点击「{}」", sub_target.label);
+                                    if let Err(e) = mgr
+                                        .await_high_risk_approval(
+                                            &ctx.agent.id,
+                                            "fill_credential",
+                                            sub_target.x,
+                                            sub_target.y,
+                                            sub_target.rect.clone(),
+                                            display_label,
+                                            sub_target.label.clone(),
+                                            &reason,
+                                        )
+                                        .await
+                                    {
+                                        return ToolExecutionOutput::err(e);
+                                    }
+                                }
+                            }
                             let _ = mgr
                                 .dispatch_input(&json!({
-                                    "type": "pointerdown", "x": x, "y": y,
+                                    "type": "pointerdown", "x": sub_target.x, "y": sub_target.y,
                                     "button": "left", "buttons": 1, "click_count": 1,
                                 }))
                                 .await;
                             let _ = mgr
                                 .dispatch_input(&json!({
-                                    "type": "pointerup", "x": x, "y": y,
+                                    "type": "pointerup", "x": sub_target.x, "y": sub_target.y,
                                     "button": "left", "buttons": 0, "click_count": 1,
                                 }))
                                 .await;
@@ -4159,6 +5169,9 @@ impl BrowserToolProvider {
                         .dispatch_input(&json!({ "type": "key", "key": "enter" }))
                         .await;
                 }
+                ev.status = "done".to_owned();
+                ev.ts_ms = Utc::now().timestamp_millis();
+                mgr.emit_agent_action(ev);
                 ToolExecutionOutput::ok_json(json!({
                     "ok": true,
                     "credential_id": cid,
@@ -4180,10 +5193,27 @@ impl BrowserToolProvider {
                     return ToolExecutionOutput::err("key requires non-empty `key`");
                 };
                 let _guard = mgr.begin_agent_action(&ctx.agent.id, "browser_key");
-                match mgr
-                    .dispatch_input(&json!({ "type": "key", "key": key }))
-                    .await
-                {
+                self.ensure_leased_tab_active(&mgr, active_lease.as_ref(), tab_id)
+                    .await;
+                let mut ev = mgr.emit_agent_action(AgentActionEvent {
+                    seq: 0,
+                    agent_id: normalize_browser_agent_id(Some(&ctx.agent.id)),
+                    action: "key".to_owned(),
+                    label: format!("按键 {}", key),
+                    x: None,
+                    y: None,
+                    rect: None,
+                    risk_level: "normal".to_owned(),
+                    status: "running".to_owned(),
+                    approval_id: None,
+                    target_text: None,
+                    ts_ms: 0,
+                });
+                let res = mgr.dispatch_input(&json!({ "type": "key", "key": key })).await;
+                ev.status = "done".to_owned();
+                ev.ts_ms = Utc::now().timestamp_millis();
+                mgr.emit_agent_action(ev);
+                match res {
                     Ok(()) => ToolExecutionOutput::ok_json(json!({ "ok": true, "key": key })),
                     Err(e) => ToolExecutionOutput::err(e),
                 }
@@ -4197,7 +5227,30 @@ impl BrowserToolProvider {
                 let delta_x = args.get("delta_x").and_then(Value::as_f64).unwrap_or(0.0);
                 let delta_y = args.get("delta_y").and_then(Value::as_f64).unwrap_or(420.0);
                 let _guard = mgr.begin_agent_action(&ctx.agent.id, "browser_scroll");
-                match mgr
+                self.ensure_leased_tab_active(&mgr, active_lease.as_ref(), tab_id)
+                    .await;
+                let dir_label = if delta_y < 0.0 {
+                    "向上滚动页面"
+                } else if delta_y > 0.0 {
+                    "向下滚动页面"
+                } else {
+                    "横向滚动页面"
+                };
+                let mut ev = mgr.emit_agent_action(AgentActionEvent {
+                    seq: 0,
+                    agent_id: normalize_browser_agent_id(Some(&ctx.agent.id)),
+                    action: "scroll".to_owned(),
+                    label: dir_label.to_owned(),
+                    x: Some((vp.width as f64) / 2.0),
+                    y: Some((vp.height as f64) / 2.0),
+                    rect: None,
+                    risk_level: "normal".to_owned(),
+                    status: "running".to_owned(),
+                    approval_id: None,
+                    target_text: None,
+                    ts_ms: 0,
+                });
+                let res = mgr
                     .dispatch_input(&json!({
                         "type": "scroll",
                         "x": (vp.width as f64) / 2.0,
@@ -4205,8 +5258,11 @@ impl BrowserToolProvider {
                         "deltaX": delta_x,
                         "deltaY": delta_y,
                     }))
-                    .await
-                {
+                    .await;
+                ev.status = "done".to_owned();
+                ev.ts_ms = Utc::now().timestamp_millis();
+                mgr.emit_agent_action(ev);
+                match res {
                     Ok(()) => ToolExecutionOutput::ok_json(json!({
                         "ok": true,
                         "delta_x": delta_x,
@@ -4225,7 +5281,30 @@ impl BrowserToolProvider {
                     .and_then(Value::as_str)
                     .unwrap_or("reload");
                 let _guard = mgr.begin_agent_action(&ctx.agent.id, "browser_navigate");
-                match mgr.navigate(nav, tab_id).await {
+                let label = match nav {
+                    "back" => "页面后退",
+                    "forward" => "页面前进",
+                    _ => "刷新页面",
+                };
+                let mut ev = mgr.emit_agent_action(AgentActionEvent {
+                    seq: 0,
+                    agent_id: normalize_browser_agent_id(Some(&ctx.agent.id)),
+                    action: "navigate".to_owned(),
+                    label: label.to_owned(),
+                    x: None,
+                    y: None,
+                    rect: None,
+                    risk_level: "normal".to_owned(),
+                    status: "running".to_owned(),
+                    approval_id: None,
+                    target_text: None,
+                    ts_ms: 0,
+                });
+                let res = mgr.navigate(nav, tab_id).await;
+                ev.status = "done".to_owned();
+                ev.ts_ms = Utc::now().timestamp_millis();
+                mgr.emit_agent_action(ev);
+                match res {
                     Ok(()) => ToolExecutionOutput::ok_json(json!({ "ok": true, "nav_action": nav })),
                     Err(e) => ToolExecutionOutput::err(e),
                 }
@@ -4250,25 +5329,45 @@ impl BrowserToolProvider {
                 }
             }
 
-            "screenshot" => match mgr.capture_screenshot_only().await {
-                Ok(bytes) => {
-                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                    let vp = mgr.current_viewport();
-                    let mut out = ToolExecutionOutput::ok_json(json!({
-                        "ok": true,
-                        "width": vp.width,
-                        "height": vp.height,
-                        "bytes": bytes.len(),
-                        "source": "cdp",
-                    }));
-                    out.images.push(ImageAttachment {
-                        mime_type: "image/png".to_owned(),
-                        data_base64: b64,
-                    });
-                    out
+            "screenshot" => {
+                let mut ev = mgr.emit_agent_action(AgentActionEvent {
+                    seq: 0,
+                    agent_id: normalize_browser_agent_id(Some(&ctx.agent.id)),
+                    action: "screenshot".to_owned(),
+                    label: "截取页面画面".to_owned(),
+                    x: None,
+                    y: None,
+                    rect: None,
+                    risk_level: "normal".to_owned(),
+                    status: "running".to_owned(),
+                    approval_id: None,
+                    target_text: None,
+                    ts_ms: 0,
+                });
+                let res = mgr.capture_screenshot_for_tab(tab_id).await;
+                ev.status = "done".to_owned();
+                ev.ts_ms = Utc::now().timestamp_millis();
+                mgr.emit_agent_action(ev);
+                match res {
+                    Ok(bytes) => {
+                        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                        let vp = mgr.current_viewport();
+                        let mut out = ToolExecutionOutput::ok_json(json!({
+                            "ok": true,
+                            "width": vp.width,
+                            "height": vp.height,
+                            "bytes": bytes.len(),
+                            "source": "cdp",
+                        }));
+                        out.images.push(ImageAttachment {
+                            mime_type: "image/png".to_owned(),
+                            data_base64: b64,
+                        });
+                        out
+                    }
+                    Err(e) => ToolExecutionOutput::err(e),
                 }
-                Err(e) => ToolExecutionOutput::err(e),
-            },
+            }
 
             "wait_for" => {
                 let selector = args
@@ -4296,6 +5395,20 @@ impl BrowserToolProvider {
                     .and_then(Value::as_u64)
                     .unwrap_or(5000)
                     .clamp(200, 15_000);
+                let mut wait_ev = mgr.emit_agent_action(AgentActionEvent {
+                    seq: 0,
+                    agent_id: normalize_browser_agent_id(Some(&ctx.agent.id)),
+                    action: "wait_for".to_owned(),
+                    label: "等待页面元素就绪".to_owned(),
+                    x: None,
+                    y: None,
+                    rect: None,
+                    risk_level: "normal".to_owned(),
+                    status: "running".to_owned(),
+                    approval_id: None,
+                    target_text: None,
+                    ts_ms: 0,
+                });
                 let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
                 let splitter = split_text_pseudo_selector_js();
                 let sel_j = serde_json::to_string(&selector.unwrap_or("")).unwrap_or_else(|_| "\"\"".into());
@@ -4331,6 +5444,9 @@ impl BrowserToolProvider {
                 loop {
                     if let Ok(val) = mgr.evaluate_js(&check_js, tab_id).await {
                         if val.get("matched").and_then(Value::as_bool) == Some(true) {
+                            wait_ev.status = "done".to_owned();
+                            wait_ev.ts_ms = Utc::now().timestamp_millis();
+                            mgr.emit_agent_action(wait_ev);
                             return ToolExecutionOutput::ok_json(json!({
                                 "ok": true,
                                 "matched": true,
@@ -4340,6 +5456,9 @@ impl BrowserToolProvider {
                         }
                     }
                     if tokio::time::Instant::now() >= deadline {
+                        wait_ev.status = "done".to_owned();
+                        wait_ev.ts_ms = Utc::now().timestamp_millis();
+                        mgr.emit_agent_action(wait_ev);
                         return ToolExecutionOutput::err(format!(
                             "wait_for timed out after {timeout_ms}ms"
                         ));
@@ -4396,7 +5515,8 @@ impl BrowserToolProvider {
         text: &str,
         tab_id: Option<&str>,
     ) -> Result<(), String> {
-        let (x, y) = self.resolve_selector_center(mgr, selector, tab_id).await?;
+        let target = self.resolve_selector_target(mgr, selector, tab_id).await?;
+        let (x, y) = (target.x, target.y);
         let _ = mgr
             .dispatch_input(&json!({
                 "type": "pointerdown", "x": x, "y": y,
@@ -4506,12 +5626,12 @@ impl BrowserToolProvider {
         Ok(value)
     }
 
-    async fn resolve_selector_center(
+    async fn resolve_selector_target(
         &self,
         mgr: &BrowserManager,
         selector: &str,
         tab_id: Option<&str>,
-    ) -> Result<(f64, f64), String> {
+    ) -> Result<ResolvedTarget, String> {
         let sel_json = serde_json::to_string(selector).map_err(|e| e.to_string())?;
         let splitter = split_text_pseudo_selector_js();
         let expr = format!(
@@ -4538,7 +5658,29 @@ impl BrowserToolProvider {
   if (!visible) return {{ status: 'hidden' }};
   if (typeof visible.scrollIntoView === 'function') visible.scrollIntoView({{ block: 'center', inline: 'center' }});
   const r = visible.getBoundingClientRect();
-  return {{ status: 'ok', x: r.left + r.width / 2, y: r.top + r.height / 2 }};
+  const isPass = visible.tagName === 'INPUT' && String(visible.type || '').toLowerCase() === 'password';
+  const aria = visible.getAttribute('aria-label') || '';
+  const titleAttr = visible.getAttribute('title') || '';
+  const ph = visible.getAttribute('placeholder') || '';
+  const nameAttr = visible.getAttribute('name') || '';
+  const roleAttr = visible.getAttribute('role') || '';
+  const rawTxt = isPass ? '密码输入框' : ((visible.innerText || visible.textContent || aria || titleAttr || ph || nameAttr || visible.tagName || '').replace(/\s+/g, ' ').trim());
+  const label = (rawTxt || visible.tagName || '元素').slice(0, 60);
+  const riskProbe = isPass
+    ? ''
+    : [visible.tagName, visible.getAttribute('type') || '', roleAttr, aria, titleAttr, nameAttr, visible.innerText || visible.textContent || '']
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 240);
+  return {{
+    status: 'ok',
+    x: r.left + r.width / 2,
+    y: r.top + r.height / 2,
+    rect: {{ x: r.left, y: r.top, width: r.width, height: r.height }},
+    label,
+    risk_probe: riskProbe,
+  }};
 }})()"#
         );
         let val = mgr.evaluate_js(&expr, tab_id).await?;
@@ -4559,14 +5701,115 @@ impl BrowserToolProvider {
             .get("y")
             .and_then(Value::as_f64)
             .ok_or_else(|| format!("未找到匹配选择器 `{selector}` 的可见元素"))?;
-        Ok((x, y))
+        let rect = val.get("rect").and_then(|r| {
+            Some(ActionRect {
+                x: r.get("x")?.as_f64()?,
+                y: r.get("y")?.as_f64()?,
+                width: r.get("width")?.as_f64()?,
+                height: r.get("height")?.as_f64()?,
+            })
+        });
+        let label = val
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| truncate_utf8_chars(selector, 48));
+        let risk_probe = val
+            .get("risk_probe")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        Ok(ResolvedTarget {
+            x,
+            y,
+            rect,
+            label,
+            risk_probe,
+        })
+    }
+
+    async fn probe_point_target(
+        &self,
+        mgr: &BrowserManager,
+        x: f64,
+        y: f64,
+        tab_id: Option<&str>,
+    ) -> ResolvedTarget {
+        let expr = format!(
+            r#"(() => {{
+  const hit = document.elementFromPoint({x}, {y});
+  if (!hit) return null;
+  const el = (hit.closest && hit.closest('button,a,[role="button"],input[type="submit"],input[type="button"],[role="menuitem"]')) || hit;
+  const r = el.getBoundingClientRect();
+  const isPass = el.tagName === 'INPUT' && String(el.type || '').toLowerCase() === 'password';
+  const aria = el.getAttribute ? (el.getAttribute('aria-label') || '') : '';
+  const titleAttr = el.getAttribute ? (el.getAttribute('title') || '') : '';
+  const ph = el.getAttribute ? (el.getAttribute('placeholder') || '') : '';
+  const nameAttr = el.getAttribute ? (el.getAttribute('name') || '') : '';
+  const roleAttr = el.getAttribute ? (el.getAttribute('role') || '') : '';
+  const typeAttr = el.getAttribute ? (el.getAttribute('type') || '') : '';
+  const rawTxt = isPass ? '密码输入框' : ((el.innerText || el.textContent || aria || titleAttr || ph || nameAttr || el.tagName || '').replace(/\s+/g, ' ').trim());
+  const riskProbe = isPass
+    ? ''
+    : [el.tagName, typeAttr, roleAttr, aria, titleAttr, nameAttr, el.innerText || el.textContent || '']
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 240);
+  return {{
+    rect: r && r.width > 0 && r.height > 0 ? {{ x: r.left, y: r.top, width: r.width, height: r.height }} : null,
+    label: (rawTxt || el.tagName || '位置').slice(0, 60),
+    risk_probe: riskProbe,
+  }};
+}})()"#
+        );
+        if let Ok(val) = mgr.evaluate_js(&expr, tab_id).await {
+            if val.is_object() {
+                let rect = val.get("rect").and_then(|r| {
+                    Some(ActionRect {
+                        x: r.get("x")?.as_f64()?,
+                        y: r.get("y")?.as_f64()?,
+                        width: r.get("width")?.as_f64()?,
+                        height: r.get("height")?.as_f64()?,
+                    })
+                });
+                let label = val
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| format!("({:.0}, {:.0})", x, y));
+                let risk_probe = val
+                    .get("risk_probe")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                return ResolvedTarget {
+                    x,
+                    y,
+                    rect,
+                    label,
+                    risk_probe,
+                };
+            }
+        }
+        ResolvedTarget {
+            x,
+            y,
+            rect: None,
+            label: format!("({:.0}, {:.0})", x, y),
+            risk_probe: String::new(),
+        }
     }
 }
 
 fn browser_control_tool_def() -> ToolDefinition {
     ToolDefinition {
         name: "browser_control".to_owned(),
-        description: "Control and visually inspect this agent's isolated Workbench browser (Desktop Native WebView or CDP Chromium with per-agent persistent profile). Use `snapshot` for structured DOM/interactive elements, `screenshot` to visually inspect the rendered page with vision, `wait_for` to wait for async UI/AJAX elements, `inspect` to pick an element, `logs` for Console/Network errors, `open`/`click`/`type`/`fill_credential`/`key`/`scroll`/`navigate`/`switch_tab`/`close_tab`/`eval` to interact (supports zero-leak Credential Vault autofill via `credential_id`), or `request_human` for login/CAPTCHA.".to_owned(),
+        description: "Control and visually inspect this agent's isolated Workbench browser (or an App Tab temporarily leased to this agent by the user). Use `snapshot` for structured DOM/interactive elements, `screenshot` to visually inspect the rendered page with vision, `wait_for` to wait for async UI/AJAX elements, `inspect` to pick an element, `logs` for Console/Network errors, `open`/`click`/`type`/`fill_credential`/`key`/`scroll`/`navigate`/`switch_tab`/`close_tab`/`eval` to interact (supports zero-leak Credential Vault autofill via `credential_id`), or `request_human` for login/CAPTCHA.".to_owned(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -4869,5 +6112,275 @@ mod tests {
             Some((3360, 1900)),
             &vp_2x
         ));
+
+        // 3.5x high-DPI portrait mobile (OPPO QHD+ 411x731 @ 3.5 -> 1439x2559 or 1438x2558)
+        let vp_3_5x = ViewportState {
+            width: 411,
+            height: 731,
+            dpr: 3.5,
+            mobile: true,
+            target: None,
+        };
+        assert_eq!(expected_screencast_pixel_size(&vp_3_5x), (1439, 2559));
+        assert!(is_screencast_frame_aligned(
+            Some(&json!({ "deviceWidth": 411, "deviceHeight": 731 })),
+            Some((1439, 2559)),
+            &vp_3_5x
+        ));
+        assert!(is_screencast_frame_aligned(
+            Some(&json!({ "deviceWidth": 411, "deviceHeight": 731 })),
+            Some((1438, 2558)),
+            &vp_3_5x
+        ));
+
+        // 4.0x ultra-high-DPI portrait mobile (411x731 @ 4.0 -> 1644x2924, no 2880 height clip)
+        let vp_4x = ViewportState {
+            width: 411,
+            height: 731,
+            dpr: 4.0,
+            mobile: true,
+            target: None,
+        };
+        assert_eq!(expected_screencast_pixel_size(&vp_4x), (1644, 2924));
+        assert!(is_screencast_frame_aligned(
+            Some(&json!({ "deviceWidth": 411, "deviceHeight": 731 })),
+            Some((1644, 2924)),
+            &vp_4x
+        ));
+
+        // Oversized desktop viewport preserves aspect ratio when clamped to SCREENCAST_MAX_EDGE_PX (3840)
+        let vp_desktop_3_5x = ViewportState {
+            width: 1280,
+            height: 800,
+            dpr: 3.5,
+            mobile: false,
+            target: None,
+        };
+        assert_eq!(expected_screencast_pixel_size(&vp_desktop_3_5x), (3840, 2400));
+        assert!(is_screencast_frame_aligned(
+            Some(&json!({ "deviceWidth": 1280, "deviceHeight": 800 })),
+            Some((3840, 2400)),
+            &vp_desktop_3_5x
+        ));
+    }
+
+    #[test]
+    fn state_snapshot_advertises_managed_max_dpr() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = BrowserManager::new(tmp.path().to_path_buf());
+        let snap = mgr.state_snapshot();
+        assert_eq!(snap["backend"]["mode"], "managed");
+        assert_eq!(snap["backend"]["max_dpr"], MANAGED_CHROMIUM_MAX_DPR);
+        assert_eq!(mgr.max_screencast_dpr(), MANAGED_CHROMIUM_MAX_DPR);
+    }
+
+    #[test]
+    fn client_screencast_format_override_parses_clamps_and_resets() {
+        assert_eq!(parse_client_screencast_format(None, None), None);
+        assert_eq!(parse_client_screencast_format(Some("webp"), Some(80)), None);
+        assert_eq!(
+            parse_client_screencast_format(Some("jpeg"), None),
+            Some(ScreencastFormat::Jpeg { quality: 82 })
+        );
+        assert_eq!(
+            parse_client_screencast_format(Some(" JPG "), Some(20)),
+            Some(ScreencastFormat::Jpeg { quality: 55 })
+        );
+        assert_eq!(
+            parse_client_screencast_format(Some("jpeg"), Some(120)),
+            Some(ScreencastFormat::Jpeg { quality: 95 })
+        );
+        assert_eq!(
+            parse_client_screencast_format(Some("PNG"), None),
+            Some(ScreencastFormat::Png)
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = BrowserManager::new(tmp.path().to_path_buf());
+        assert_eq!(mgr.effective_screencast_format(), ScreencastFormat::Png);
+        {
+            let mut st = mgr.inner.state.lock().unwrap();
+            st.stream_format_override = Some(ScreencastFormat::Jpeg { quality: 82 });
+        }
+        assert_eq!(
+            mgr.effective_screencast_format(),
+            ScreencastFormat::Jpeg { quality: 82 }
+        );
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(mgr.stop_screencast());
+        assert_eq!(mgr.effective_screencast_format(), ScreencastFormat::Png);
+    }
+
+    #[test]
+    fn high_risk_detection_handles_zh_and_english_word_boundaries() {
+        assert_eq!(
+            detect_high_risk_action("确认删除这条记录", None).as_deref(),
+            Some("删除")
+        );
+        assert_eq!(
+            detect_high_risk_action("立即发布生产版本", None).as_deref(),
+            Some("发布")
+        );
+        assert_eq!(
+            detect_high_risk_action("BUTTON Delete Project", None).as_deref(),
+            Some("delete")
+        );
+        assert_eq!(
+            detect_high_risk_action("button Confirm Payment now", Some("#checkout-btn")).as_deref(),
+            Some("confirm payment")
+        );
+        // Non-risk words containing substring fragments like "display" / "replay" / "layout" must NOT trigger
+        assert_eq!(
+            detect_high_risk_action("Display Chart Layout Replay", Some("#chart-btn")),
+            None
+        );
+        assert_eq!(
+            detect_high_risk_action("查看详情 保存草稿", Some("#save-draft")),
+            None
+        );
+    }
+
+    #[test]
+    fn url_query_redaction_masks_sensitive_params_and_preserves_safe_params() {
+        assert_eq!(
+            redact_url_query_secrets("https://example.com/api?page=2&token=secret123&tab=logs"),
+            "https://example.com/api?page=2&token=%5BREDACTED%5D&tab=logs"
+        );
+        assert_eq!(
+            redact_url_query_secrets("https://example.com/api?page=2&q=hello"),
+            "https://example.com/api?page=2&q=hello"
+        );
+    }
+
+    #[test]
+    fn browser_tab_lease_lifecycle_grants_lists_and_revokes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = BrowserManager::new(tmp.path().to_path_buf());
+        let lease = mgr
+            .grant_tab_lease(
+                "proj-dev",
+                Some("apps"),
+                Some("tab-123".to_owned()),
+                BrowserLeaseMode::Interactive,
+                600,
+                true,
+                "禅道看板".to_owned(),
+                "http://zentao.local/my/".to_owned(),
+            )
+            .unwrap();
+
+        assert_eq!(lease.grantee_agent_id, "proj-dev");
+        assert_eq!(lease.source_profile, "apps");
+        assert_eq!(lease.target_tab_id.as_deref(), Some("tab-123"));
+        assert_eq!(lease.mode, BrowserLeaseMode::Interactive);
+        assert!(lease.require_high_risk_approval);
+
+        let fetched = mgr.get_active_lease_for_agent("proj-dev").unwrap();
+        assert_eq!(fetched.lease_id, lease.lease_id);
+        assert_eq!(mgr.list_leases(Some("apps"), None).len(), 1);
+        assert_eq!(mgr.list_leases(Some("hub"), None).len(), 0);
+
+        let revoked = mgr.revoke_lease(&lease.lease_id).unwrap();
+        assert_eq!(revoked.lease_id, lease.lease_id);
+        assert!(mgr.get_active_lease_for_agent("proj-dev").is_none());
+        assert!(mgr.list_leases(None, None).is_empty());
+    }
+
+    #[test]
+    fn high_risk_approval_resolves_approve_reject_and_lease_revoke_cleanup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = BrowserManager::new(tmp.path().to_path_buf());
+        let apps_mgr = mgr.for_agent(Some("apps"));
+        let mut rx = apps_mgr.subscribe_stream();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        // 1. Approve flow
+        rt.block_on(async {
+            let mgr_wait = apps_mgr.clone();
+            let handle = tokio::spawn(async move {
+                mgr_wait
+                    .await_high_risk_approval(
+                        "proj-dev",
+                        "click",
+                        120.0,
+                        240.0,
+                        Some(ActionRect {
+                            x: 100.0,
+                            y: 220.0,
+                            width: 80.0,
+                            height: 36.0,
+                        }),
+                        "点击「删除项目」".to_owned(),
+                        "删除项目".to_owned(),
+                        "删除",
+                    )
+                    .await
+            });
+
+            // Wait briefly for PendingApprovalEntry to register
+            let mut approval_id = String::new();
+            for _ in 0..30 {
+                let pending = apps_mgr.pending_approvals_for_profile();
+                if let Some(first) = pending.first() {
+                    approval_id = first.approval_id.clone().unwrap_or_default();
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(!approval_id.is_empty());
+            let resolved = apps_mgr.resolve_approval(&approval_id, true).unwrap();
+            assert_eq!(resolved.status, "approved");
+            assert!(handle.await.unwrap().is_ok());
+
+            // 2. Lease revoke auto-rejects any pending approval for that grantee
+            mgr.grant_tab_lease(
+                "proj-dev",
+                Some("apps"),
+                Some("tab-1".to_owned()),
+                BrowserLeaseMode::Interactive,
+                600,
+                true,
+                "Test".to_owned(),
+                "https://example.com".to_owned(),
+            )
+            .unwrap();
+            let mgr_wait2 = apps_mgr.clone();
+            let handle2 = tokio::spawn(async move {
+                mgr_wait2
+                    .await_high_risk_approval(
+                        "proj-dev",
+                        "click",
+                        50.0,
+                        60.0,
+                        None,
+                        "点击「确认发布」".to_owned(),
+                        "确认发布".to_owned(),
+                        "发布",
+                    )
+                    .await
+            });
+            let mut found = false;
+            for _ in 0..30 {
+                if !apps_mgr.pending_approvals_for_profile().is_empty() {
+                    found = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(found);
+            assert!(mgr.revoke_lease("proj-dev").is_some());
+            assert!(handle2.await.unwrap().is_err());
+
+            // Verify AgentAction events reached stream subscriber
+            let mut saw_awaiting = false;
+            while let Ok(ev) = rx.try_recv() {
+                if let StreamEvent::AgentAction(act) = ev {
+                    if act.status == "awaiting_approval" {
+                        saw_awaiting = true;
+                    }
+                }
+            }
+            assert!(saw_awaiting);
+        });
     }
 }

@@ -324,12 +324,104 @@ impl CdpClient {
     }
 }
 
+/// Rendering backend selection for managed headless Chromium.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrowserGpuMode {
+    Vulkan,
+    GlEgl,
+    Cpu,
+}
+
+impl BrowserGpuMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Vulkan => "vulkan",
+            Self::GlEgl => "gl_egl",
+            Self::Cpu => "cpu",
+        }
+    }
+
+    pub fn chromium_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Vulkan => &[
+                "--use-gl=angle",
+                "--use-angle=vulkan",
+                "--enable-features=Vulkan",
+                "--ignore-gpu-blocklist",
+                "--enable-gpu-rasterization",
+            ],
+            Self::GlEgl => &[
+                "--use-gl=angle",
+                "--use-angle=gl-egl",
+                "--ozone-platform=headless",
+                "--ignore-gpu-blocklist",
+                "--enable-gpu-rasterization",
+            ],
+            Self::Cpu => &["--disable-gpu"],
+        }
+    }
+}
+
+/// Resolves headless Chromium GPU mode from optional env value and DRM render-node availability.
+pub fn resolve_browser_gpu_mode(raw: Option<&str>, has_drm_render_node: bool) -> BrowserGpuMode {
+    match raw.map(str::trim).unwrap_or("").to_ascii_lowercase().as_str() {
+        "0" | "false" | "off" | "no" | "cpu" | "none" | "disable" | "disabled" => {
+            BrowserGpuMode::Cpu
+        }
+        "egl" | "gl" | "gl-egl" | "gl_egl" | "opengl" => BrowserGpuMode::GlEgl,
+        "1" | "true" | "on" | "yes" | "gpu" | "vulkan" | "vk" => BrowserGpuMode::Vulkan,
+        _ => {
+            if has_drm_render_node {
+                BrowserGpuMode::Vulkan
+            } else {
+                BrowserGpuMode::Cpu
+            }
+        }
+    }
+}
+
+fn has_accessible_drm_render_node() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(entries) = std::fs::read_dir("/dev/dri") else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if !name.to_string_lossy().starts_with("renderD") {
+                continue;
+            }
+            if std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(entry.path())
+                .is_ok()
+            {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+fn resolve_browser_gpu_mode_from_env() -> BrowserGpuMode {
+    resolve_browser_gpu_mode(
+        std::env::var("ASTMORA_BROWSER_GPU").ok().as_deref(),
+        has_accessible_drm_render_node(),
+    )
+}
+
 /// Server-managed headless Chromium child process.
 pub struct ManagedChrome {
     pub child: Child,
     pub port: u16,
     pub cdp_http_url: String,
     pub ws_url: String,
+    pub gpu_mode: BrowserGpuMode,
 }
 
 impl ManagedChrome {
@@ -363,6 +455,26 @@ impl ManagedChrome {
             "未检测到本机 Chromium/Chrome（可安装 chromium 或设置 ASTMORA_BROWSER_BIN）".to_owned()
         })?;
 
+        let preferred = resolve_browser_gpu_mode_from_env();
+        match Self::launch_with_mode(&bin, profile_dir, preferred).await {
+            Ok(chrome) => Ok(chrome),
+            Err(err) if preferred != BrowserGpuMode::Cpu => {
+                tracing::warn!(
+                    gpu_mode = preferred.as_str(),
+                    error = %err,
+                    "managed Chromium GPU launch failed; falling back to CPU (--disable-gpu)"
+                );
+                Self::launch_with_mode(&bin, profile_dir, BrowserGpuMode::Cpu).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn launch_with_mode(
+        bin: &Path,
+        profile_dir: &Path,
+        gpu_mode: BrowserGpuMode,
+    ) -> Result<Self, String> {
         std::fs::create_dir_all(profile_dir)
             .map_err(|e| format!("failed to create browser profile dir: {e}"))?;
 
@@ -373,22 +485,23 @@ impl ManagedChrome {
         }
 
         let port = pick_free_local_port()?;
-        let mut cmd = Command::new(&bin);
+        let mut cmd = Command::new(bin);
         cmd.arg("--headless=new")
             .arg("--remote-debugging-address=127.0.0.1")
             .arg(format!("--remote-debugging-port={port}"))
             .arg(format!("--user-data-dir={}", profile_dir.display()))
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
-            .arg("--disable-gpu")
+            .args(gpu_mode.chromium_args())
             .arg("--disable-dev-shm-usage")
             .arg("--disable-background-networking")
             .arg("--disable-sync")
             .arg("--metrics-recording-only")
             .arg("--mute-audio")
             .arg("--disable-blink-features=AutomationControlled")
-            // Enables crisp native HiDPI (1.25x/1.5x/2x) output in Page.startScreencast on Linux headless.
-            .arg("--force-device-scale-factor=2")
+            // Enables crisp native HiDPI (up to 4x) output in Page.startScreencast on Linux headless
+            // for desktop Retina and high-density mobile displays.
+            .arg("--force-device-scale-factor=4")
             .arg("--window-size=1280,800")
             .arg("--lang=zh-CN")
             .arg("--accept-lang=zh-CN,zh;q=0.9,en;q=0.8")
@@ -417,6 +530,7 @@ impl ManagedChrome {
         tracing::info!(
             bin = %bin.display(),
             port,
+            gpu_mode = gpu_mode.as_str(),
             ws_url = %ws_url,
             "managed headless Chromium started"
         );
@@ -426,6 +540,7 @@ impl ManagedChrome {
             port,
             cdp_http_url,
             ws_url,
+            gpu_mode,
         })
     }
 
@@ -1689,5 +1804,55 @@ mod tests {
         assert_eq!(enter.windows_vk, 13);
         assert_eq!(enter.text.as_deref(), Some("\r"));
         assert!(enter.commands.is_empty());
+    }
+
+    #[test]
+    fn resolve_browser_gpu_mode_handles_auto_explicit_and_fallback() {
+        assert_eq!(resolve_browser_gpu_mode(None, true), BrowserGpuMode::Vulkan);
+        assert_eq!(resolve_browser_gpu_mode(None, false), BrowserGpuMode::Cpu);
+        assert_eq!(
+            resolve_browser_gpu_mode(Some("auto"), true),
+            BrowserGpuMode::Vulkan
+        );
+        assert_eq!(
+            resolve_browser_gpu_mode(Some("  "), false),
+            BrowserGpuMode::Cpu
+        );
+        assert_eq!(
+            resolve_browser_gpu_mode(Some("VuLkAn"), false),
+            BrowserGpuMode::Vulkan
+        );
+        assert_eq!(
+            resolve_browser_gpu_mode(Some("gpu"), false),
+            BrowserGpuMode::Vulkan
+        );
+        assert_eq!(
+            resolve_browser_gpu_mode(Some("1"), false),
+            BrowserGpuMode::Vulkan
+        );
+        assert_eq!(
+            resolve_browser_gpu_mode(Some("egl"), false),
+            BrowserGpuMode::GlEgl
+        );
+        assert_eq!(
+            resolve_browser_gpu_mode(Some("gl-egl"), true),
+            BrowserGpuMode::GlEgl
+        );
+        assert_eq!(
+            resolve_browser_gpu_mode(Some("cpu"), true),
+            BrowserGpuMode::Cpu
+        );
+        assert_eq!(
+            resolve_browser_gpu_mode(Some("off"), true),
+            BrowserGpuMode::Cpu
+        );
+        assert_eq!(
+            resolve_browser_gpu_mode(Some("0"), true),
+            BrowserGpuMode::Cpu
+        );
+
+        assert!(BrowserGpuMode::Vulkan.chromium_args().contains(&"--use-angle=vulkan"));
+        assert!(BrowserGpuMode::GlEgl.chromium_args().contains(&"--use-angle=gl-egl"));
+        assert_eq!(BrowserGpuMode::Cpu.chromium_args(), &["--disable-gpu"]);
     }
 }

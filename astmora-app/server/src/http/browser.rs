@@ -1,7 +1,10 @@
-use std::path::{Component, Path, PathBuf};
+use std::{
+    path::{Component, Path, PathBuf},
+    sync::{Arc, Mutex},
+};
 
 use axum::{
-    body::Body,
+    body::{Body, Bytes},
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         Extension, Path as AxumPath, Query, Request, State,
@@ -13,9 +16,11 @@ use axum::{
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
-use crate::browser::{BackendMode, BrowserManager, ControlMode, PolicyMode, StreamEvent};
+use crate::browser::{
+    BackendMode, BrowserLeaseMode, BrowserManager, ControlMode, PolicyMode, StreamEvent,
+};
 
 use super::{ApiError, AppState};
 
@@ -117,6 +122,48 @@ pub struct PolicyBody {
     #[serde(default)]
     pub agent_id: Option<String>,
     pub mode: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct CaptureContextBody {
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub tab_id: Option<String>,
+    #[serde(default)]
+    pub include_screenshot: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct LeaseListQuery {
+    #[serde(default)]
+    pub source_profile: Option<String>,
+    #[serde(default)]
+    pub grantee_agent_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GrantLeaseBody {
+    pub grantee_agent_id: String,
+    #[serde(default)]
+    pub source_profile: Option<String>,
+    #[serde(default)]
+    pub target_tab_id: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
+    #[serde(default)]
+    pub require_high_risk_approval: Option<bool>,
+    #[serde(default)]
+    pub tab_title: Option<String>,
+    #[serde(default)]
+    pub tab_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ResolveApprovalBody {
+    pub approved: bool,
 }
 
 /// `GET /api/browser/profiles`
@@ -370,8 +417,120 @@ pub async fn set_browser_policy(
     ))
 }
 
+/// `POST /api/browser/context`
+pub async fn capture_browser_context(
+    Extension(browser): Extension<BrowserManager>,
+    Query(query): Query<AgentBrowserQuery>,
+    Json(body): Json<CaptureContextBody>,
+) -> Result<Json<Value>, ApiError> {
+    let browser = browser.for_agent(query.agent_id.as_deref().or(body.agent_id.as_deref()));
+    let tab_id = body
+        .tab_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let include_screenshot = body.include_screenshot.unwrap_or(true);
+    let ctx = browser
+        .capture_page_context(tab_id, include_screenshot)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(ctx))
+}
+
+/// `GET /api/browser/leases`
+pub async fn list_browser_leases(
+    Extension(browser): Extension<BrowserManager>,
+    Query(query): Query<LeaseListQuery>,
+) -> Json<Value> {
+    let leases = browser.list_leases(
+        query.source_profile.as_deref(),
+        query.grantee_agent_id.as_deref(),
+    );
+    Json(json!({ "ok": true, "leases": leases }))
+}
+
+/// `POST /api/browser/leases`
+pub async fn grant_browser_lease(
+    Extension(browser): Extension<BrowserManager>,
+    Query(query): Query<AgentBrowserQuery>,
+    Json(body): Json<GrantLeaseBody>,
+) -> Result<Json<Value>, ApiError> {
+    let raw_mode = body.mode.as_deref().unwrap_or("read_only");
+    let Some(mode) = BrowserLeaseMode::parse(raw_mode) else {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("invalid lease mode: {raw_mode}"),
+        ));
+    };
+    let source_profile = body.source_profile.as_deref().or(query.agent_id.as_deref());
+    let lease = browser
+        .grant_tab_lease(
+            &body.grantee_agent_id,
+            source_profile,
+            body.target_tab_id,
+            mode,
+            body.ttl_secs.unwrap_or(600),
+            body.require_high_risk_approval.unwrap_or(true),
+            body.tab_title.unwrap_or_default(),
+            body.tab_url.unwrap_or_default(),
+        )
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({ "ok": true, "lease": lease })))
+}
+
+/// `DELETE /api/browser/leases/{id}`
+pub async fn revoke_browser_lease(
+    Extension(browser): Extension<BrowserManager>,
+    AxumPath(id): AxumPath<String>,
+) -> Json<Value> {
+    let revoked = browser.revoke_lease(&id);
+    Json(json!({
+        "ok": true,
+        "revoked": revoked.is_some(),
+        "lease": revoked,
+    }))
+}
+
+/// `POST /api/browser/approvals/{id}`
+pub async fn resolve_browser_approval(
+    Extension(browser): Extension<BrowserManager>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<ResolveApprovalBody>,
+) -> Result<Json<Value>, ApiError> {
+    let event = browser
+        .resolve_approval(&id, body.approved)
+        .map_err(|e| ApiError::new(StatusCode::NOT_FOUND, e))?;
+    Ok(Json(json!({ "ok": true, "action": event })))
+}
+
+/// 1-slot latest-frame-wins mailbox for WS binary screencast frames.
+/// Slow/lagging network clients drop intermediate stale frames and always receive the newest frame.
+#[derive(Clone, Default)]
+struct LatestFrameMailbox {
+    latest: Arc<Mutex<Option<Bytes>>>,
+    notify: Arc<Notify>,
+}
+
+impl LatestFrameMailbox {
+    fn store(&self, bytes: Bytes) {
+        {
+            let mut slot = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = Some(bytes);
+        }
+        self.notify.notify_one();
+    }
+
+    fn take(&self) -> Option<Bytes> {
+        self.latest.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    async fn notified(&self) {
+        self.notify.notified().await;
+    }
+}
+
 /// `GET /api/browser/stream` (WebSocket)
-/// Streams live JPEG screencast frames (binary) + viewport/control/telemetry/resync metadata (JSON),
+/// Streams live JPEG/PNG screencast frames (binary, latest-frame-wins) + viewport/control/telemetry/resync metadata (JSON),
 /// and forwards pointer/wheel/keyboard/resize input directly to Chromium CDP.
 pub async fn browser_stream_ws(
     ws: WebSocketUpgrade,
@@ -384,12 +543,30 @@ pub async fn browser_stream_ws(
 
 async fn handle_browser_stream(socket: WebSocket, browser: BrowserManager) {
     let (mut ws_tx, mut ws_rx) = socket.split();
-    // Bounded channel: a slow/stalled WS client must never let screencast frames pile up in RAM.
-    let (out_tx, mut out_rx) = mpsc::channel::<Message>(32);
+    // Control/metadata messages stay on an ordered bounded channel; binary video frames use a
+    // zero-backlog 1-slot latest-frame mailbox so Wi-Fi backpressure never builds multi-frame lag.
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Message>(64);
+    let mailbox = LatestFrameMailbox::default();
 
+    let writer_mailbox = mailbox.clone();
     let writer = tokio::spawn(async move {
-        while let Some(msg) = out_rx.recv().await {
-            if ws_tx.send(msg).await.is_err() {
+        loop {
+            let next_msg = tokio::select! {
+                biased;
+                ctrl = ctrl_rx.recv() => {
+                    match ctrl {
+                        Some(m) => m,
+                        None => break,
+                    }
+                }
+                _ = writer_mailbox.notified() => {
+                    match writer_mailbox.take() {
+                        Some(bytes) => Message::Binary(bytes),
+                        None => continue,
+                    }
+                }
+            };
+            if ws_tx.send(next_msg).await.is_err() {
                 break;
             }
         }
@@ -399,20 +576,21 @@ async fn handle_browser_stream(socket: WebSocket, browser: BrowserManager) {
 
     // Send initial snapshots immediately so canvas + badges hydrate in 0ms.
     let vp = browser.current_viewport();
-    let _ = out_tx
+    let _ = ctrl_tx
         .send(Message::Text(
             json!({
                 "type": "viewport",
                 "width": vp.width,
                 "height": vp.height,
                 "dpr": vp.dpr,
+                "max_dpr": browser.max_screencast_dpr(),
                 "target": vp.target,
             })
             .to_string()
             .into(),
         ))
         .await;
-    let _ = out_tx
+    let _ = ctrl_tx
         .send(Message::Text(
             json!({
                 "type": "control",
@@ -422,7 +600,7 @@ async fn handle_browser_stream(socket: WebSocket, browser: BrowserManager) {
             .into(),
         ))
         .await;
-    let _ = out_tx
+    let _ = ctrl_tx
         .send(Message::Text(
             json!({
                 "type": "telemetry",
@@ -432,14 +610,22 @@ async fn handle_browser_stream(socket: WebSocket, browser: BrowserManager) {
             .into(),
         ))
         .await;
+    for ev in browser.pending_approvals_for_profile() {
+        let _ = ctrl_tx
+            .send(Message::Text(
+                json!({ "type": "agent_action", "action": ev })
+                    .to_string()
+                    .into(),
+            ))
+            .await;
+    }
     if let Some(frame) = browser.last_frame() {
-        // Latest-frame snapshot: droppable under backpressure, never blocks the handshake.
-        let _ = out_tx.try_send(Message::Binary(frame));
+        mailbox.store(frame);
     }
 
     let mut sub_rx = browser.subscribe_stream();
     if let Err(err) = browser.start_screencast_on_active().await {
-        let _ = out_tx
+        let _ = ctrl_tx
             .send(Message::Text(
                 json!({ "type": "error", "message": err })
                     .to_string()
@@ -448,16 +634,14 @@ async fn handle_browser_stream(socket: WebSocket, browser: BrowserManager) {
             .await;
     }
 
-    let fwd_tx = out_tx.clone();
+    let fwd_ctrl = ctrl_tx.clone();
+    let fwd_mailbox = mailbox.clone();
+    let browser_for_fwd = browser.clone();
     let forwarder = tokio::spawn(async move {
         loop {
             match sub_rx.recv().await {
                 Ok(StreamEvent::Frame(bytes)) => {
-                    // Drop stale video frames under backpressure instead of growing memory.
-                    match fwd_tx.try_send(Message::Binary(bytes)) {
-                        Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
-                        Err(mpsc::error::TrySendError::Closed(_)) => break,
-                    }
+                    fwd_mailbox.store(bytes);
                 }
                 Ok(StreamEvent::Viewport(v)) => {
                     let txt = json!({
@@ -465,27 +649,34 @@ async fn handle_browser_stream(socket: WebSocket, browser: BrowserManager) {
                         "width": v.width,
                         "height": v.height,
                         "dpr": v.dpr,
+                        "max_dpr": browser_for_fwd.max_screencast_dpr(),
                         "target": v.target,
                     })
                     .to_string();
-                    if fwd_tx.send(Message::Text(txt.into())).await.is_err() {
+                    if fwd_ctrl.send(Message::Text(txt.into())).await.is_err() {
                         break;
                     }
                 }
                 Ok(StreamEvent::Control(c)) => {
                     let txt = json!({ "type": "control", "control": c }).to_string();
-                    if fwd_tx.send(Message::Text(txt.into())).await.is_err() {
+                    if fwd_ctrl.send(Message::Text(txt.into())).await.is_err() {
                         break;
                     }
                 }
                 Ok(StreamEvent::Telemetry(t)) => {
                     let txt = json!({ "type": "telemetry", "telemetry": t }).to_string();
-                    if fwd_tx.send(Message::Text(txt.into())).await.is_err() {
+                    if fwd_ctrl.send(Message::Text(txt.into())).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(StreamEvent::AgentAction(ev)) => {
+                    let txt = json!({ "type": "agent_action", "action": ev }).to_string();
+                    if fwd_ctrl.send(Message::Text(txt.into())).await.is_err() {
                         break;
                     }
                 }
                 Ok(StreamEvent::Resync) => {
-                    if fwd_tx
+                    if fwd_ctrl
                         .send(Message::Text(
                             json!({ "type": "resync" }).to_string().into(),
                         ))
@@ -496,7 +687,7 @@ async fn handle_browser_stream(socket: WebSocket, browser: BrowserManager) {
                     }
                 }
                 Ok(StreamEvent::AgentOpened { .. }) => {
-                    if fwd_tx
+                    if fwd_ctrl
                         .send(Message::Text(
                             json!({ "type": "resync" }).to_string().into(),
                         ))
@@ -508,7 +699,7 @@ async fn handle_browser_stream(socket: WebSocket, browser: BrowserManager) {
                 }
                 Ok(StreamEvent::Error(message)) => {
                     let txt = json!({ "type": "error", "message": message }).to_string();
-                    if fwd_tx.send(Message::Text(txt.into())).await.is_err() {
+                    if fwd_ctrl.send(Message::Text(txt.into())).await.is_err() {
                         break;
                     }
                 }
@@ -528,7 +719,7 @@ async fn handle_browser_stream(socket: WebSocket, browser: BrowserManager) {
             Message::Text(text) => {
                 if let Ok(val) = serde_json::from_str::<Value>(text.as_str()) {
                     if let Err(err) = browser.dispatch_input(&val).await {
-                        let _ = out_tx
+                        let _ = ctrl_tx
                             .send(Message::Text(
                                 json!({ "type": "input_error", "message": err })
                                     .to_string()
@@ -544,7 +735,7 @@ async fn handle_browser_stream(socket: WebSocket, browser: BrowserManager) {
     }
 
     forwarder.abort();
-    drop(out_tx);
+    drop(ctrl_tx);
     let _ = writer.await;
 
     let remaining = browser.unregister_stream_subscriber();
@@ -1434,5 +1625,17 @@ mod tests {
             Err(e) => panic!("bounded read failed: {} {}", e.status, e.message),
         };
         assert_eq!(bytes.len(), 512);
+    }
+
+    #[tokio::test]
+    async fn latest_frame_mailbox_overwrites_stale_frames() {
+        let mailbox = LatestFrameMailbox::default();
+        mailbox.store(Bytes::from_static(b"frame-1"));
+        mailbox.store(Bytes::from_static(b"frame-2"));
+        mailbox.store(Bytes::from_static(b"frame-3"));
+
+        mailbox.notified().await;
+        assert_eq!(mailbox.take(), Some(Bytes::from_static(b"frame-3")));
+        assert_eq!(mailbox.take(), None);
     }
 }
