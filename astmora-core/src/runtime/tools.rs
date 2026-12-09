@@ -1131,6 +1131,24 @@ pub async fn execute_bash_streaming(
     if command.trim().is_empty() {
         return ToolExecutionOutput::err("command cannot be empty");
     }
+    // Defense-in-depth read-only git worktree mutation guard: even direct `execute_bash*` callers
+    // outside `Runtime::enforce_security_policy` cannot mutate the main git working tree when a
+    // read-only sandbox, tool `read_only: true` flag, or `ASTMORA_READ_ONLY_GIT_GUARD=1` is active.
+    let git_guard_active =
+        sandbox.is_some_and(|sb| sb.level == super::sandbox::SandboxLevel::ReadOnly)
+            || args
+                .get("read_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            || extra_env
+                .get(super::security::READ_ONLY_GIT_GUARD_ENV)
+                .is_some_and(|v| super::security::parse_env_bool(Some(v)))
+            || super::security::is_read_only_git_guard_env_enabled();
+    if git_guard_active {
+        if let Some(violation) = super::security::detect_mutating_git_command(command) {
+            return ToolExecutionOutput::err(violation.reason);
+        }
+    }
     let cwd = args
         .get("cwd")
         .and_then(Value::as_str)
@@ -3730,6 +3748,78 @@ mod tests {
                 .unwrap_or_default()
                 .contains("历史镜像"),
             "0-hit grep on mirror must still warn: {parsed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_bash_enforces_read_only_git_guard_via_flag_sandbox_and_extra_env() {
+        let dir = tempdir().unwrap();
+
+        // 1. `read_only: true` tool flag blocks mutating git before spawning bash.
+        let blocked_flag = execute_bash(
+            &json!({ "command": "git stash", "read_only": true }),
+            dir.path(),
+            None,
+        )
+        .await;
+        assert!(!blocked_flag.ok, "git stash with read_only=true must fail");
+        assert!(
+            blocked_flag.content.contains("stash")
+                && blocked_flag
+                    .content
+                    .contains("git worktree add /tmp/retest-<id> <commit>"),
+            "unexpected denial output: {}",
+            blocked_flag.content
+        );
+
+        // 2. `ASTMORA_READ_ONLY_GIT_GUARD=1` via extra_env blocks mutating git.
+        let mut env = BTreeMap::new();
+        env.insert(
+            super::super::security::READ_ONLY_GIT_GUARD_ENV.to_owned(),
+            "1".to_owned(),
+        );
+        let blocked_env = execute_bash_with_env_and_redaction(
+            &json!({ "command": "git -C /repo reset --hard" }),
+            dir.path(),
+            None,
+            None,
+            &env,
+            &[],
+        )
+        .await;
+        assert!(!blocked_env.ok, "git reset with guard env must fail");
+        assert!(blocked_env.content.contains("reset"), "{}", blocked_env.content);
+
+        // 3. `SandboxLevel::ReadOnly` blocks mutating git.
+        let ro_sandbox = super::super::sandbox::SandboxConfig {
+            level: super::super::sandbox::SandboxLevel::ReadOnly,
+            writable_dirs: Vec::new(),
+            disable_network: false,
+        };
+        let blocked_sb = execute_bash_with_sandbox(
+            &json!({ "command": "cd /repo && git checkout -- ." }),
+            dir.path(),
+            None,
+            Some(&ro_sandbox),
+        )
+        .await;
+        assert!(!blocked_sb.ok, "git checkout under ReadOnly sandbox must fail");
+        assert!(blocked_sb.content.contains("checkout"), "{}", blocked_sb.content);
+
+        // 4. Quoted strings like `echo "git stash"` are NOT falsely blocked even with guard active.
+        let allowed_echo = execute_bash_with_env_and_redaction(
+            &json!({ "command": "echo \"git stash\"", "read_only": true }),
+            dir.path(),
+            None,
+            None,
+            &env,
+            &[],
+        )
+        .await;
+        assert!(
+            allowed_echo.ok,
+            "quoted string echo must pass even with read-only git guard: {}",
+            allowed_echo.content
         );
     }
 }

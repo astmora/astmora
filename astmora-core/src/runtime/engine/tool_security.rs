@@ -1,5 +1,53 @@
 use super::*;
 
+fn effective_security_policy_for_turn(
+    mut policy: SecurityPolicy,
+    agent: &AgentConfig,
+    session: &HotSession,
+) -> SecurityPolicy {
+    // Enforce optional per-agent / blueprint permission ceiling (strictly downward-only:
+    // an agent may restrict itself to `read_only` or `workspace_write`, NEVER escalate above host policy!).
+    if let Some(raw_mode) = agent
+        .permission_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok(agent_cap) = raw_mode.parse::<PermissionMode>() {
+            match (policy.mode, agent_cap) {
+                (_, PermissionMode::ReadOnly) => {
+                    policy.mode = PermissionMode::ReadOnly;
+                    policy.protect_runtime_data = true;
+                    policy.protect_sensitive_paths = true;
+                    policy.read_only_git_guard = true;
+                }
+                (PermissionMode::DangerFullAccess, PermissionMode::WorkspaceWrite) => {
+                    policy.mode = PermissionMode::WorkspaceWrite;
+                    policy.protect_runtime_data = true;
+                    policy.protect_sensitive_paths = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    // Enforce per-session read-only ceiling (e.g. `session_open(read_only: true)` persists
+    // `session.acp_mode = Some("read-only")` or `"plan"`). Strictly downward-only so read-only
+    // retest windows can NEVER mutate the main working tree even under a writable host policy.
+    let session_read_only = session.acp_mode.as_deref().is_some_and(|m| {
+        matches!(
+            m.trim().to_ascii_lowercase().as_str(),
+            "read-only" | "read_only" | "readonly" | "plan"
+        )
+    });
+    if session_read_only {
+        policy.mode = PermissionMode::ReadOnly;
+        policy.protect_runtime_data = true;
+        policy.protect_sensitive_paths = true;
+        policy.read_only_git_guard = true;
+    }
+    policy
+}
+
 impl Runtime {
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn enforce_security_policy(
@@ -12,31 +60,7 @@ impl Runtime {
         events: &Option<mpsc::UnboundedSender<RuntimeEvent>>,
         cancel_rx: &mut watch::Receiver<bool>,
     ) -> Result<Option<SandboxConfig>, String> {
-        let mut policy = self.security_policy();
-        // Enforce optional per-agent / blueprint permission ceiling (strictly downward-only:
-        // an agent may restrict itself to `read_only` or `workspace_write`, NEVER escalate above host policy!).
-        if let Some(raw_mode) = agent
-            .permission_mode
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if let Ok(agent_cap) = raw_mode.parse::<PermissionMode>() {
-                match (policy.mode, agent_cap) {
-                    (_, PermissionMode::ReadOnly) => {
-                        policy.mode = PermissionMode::ReadOnly;
-                        policy.protect_runtime_data = true;
-                        policy.protect_sensitive_paths = true;
-                    }
-                    (PermissionMode::DangerFullAccess, PermissionMode::WorkspaceWrite) => {
-                        policy.mode = PermissionMode::WorkspaceWrite;
-                        policy.protect_runtime_data = true;
-                        policy.protect_sensitive_paths = true;
-                    }
-                    _ => {}
-                }
-            }
-        }
+        let policy = effective_security_policy_for_turn(self.security_policy(), agent, session);
         // If this session runs inside an isolated Fork Git worktree, lock security & OS sandbox
         // write boundaries strictly to that worktree root so parallel forks cannot touch main checkout!
         let effective_ws = self
@@ -1033,4 +1057,83 @@ impl Runtime {
 pub(in crate::runtime) struct ReviewOutcome {
     pub decision_label: String,
     pub effective_args: Value,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn session_read_only_acp_mode_enforces_readonly_and_git_mutation_guard() {
+        let tmp = tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let data = ws.join(".data");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+
+        let agent = AgentConfig::default_hub();
+        let mut ro_session = HotSession::new_main(&agent.id);
+        ro_session.acp_mode = Some("read-only".into());
+
+        // Even under a writable or DangerFullAccess host policy, a `read-only` session is capped
+        // downward to ReadOnly + `read_only_git_guard = true`.
+        for host in [
+            SecurityPolicy::workspace_write(),
+            SecurityPolicy::danger_full_access(),
+        ] {
+            let eff = effective_security_policy_for_turn(host, &agent, &ro_session);
+            assert_eq!(eff.mode, PermissionMode::ReadOnly);
+            assert!(eff.read_only_git_guard);
+            match evaluate_tool_security(
+                &eff,
+                "bash",
+                &json!({"command": "git stash"}),
+                &ws,
+                &ws,
+                &data,
+            ) {
+                GuardVerdict::Deny { reason, .. } => {
+                    assert!(reason.contains("stash"), "{reason}");
+                    assert!(
+                        reason.contains("只读/复测窗口严禁变更主仓工作树"),
+                        "{reason}"
+                    );
+                }
+                other => panic!("expected Deny for read-only session git stash, got {other:?}"),
+            }
+            assert!(matches!(
+                evaluate_tool_security(
+                    &eff,
+                    "bash",
+                    &json!({"command": "git status && git diff"}),
+                    &ws,
+                    &ws,
+                    &data,
+                ),
+                GuardVerdict::Allow { .. }
+            ));
+        }
+
+        // Normal dev session (`acp_mode = None`) retains host `WorkspaceWrite` without git guard.
+        let normal_session = HotSession::new_main(&agent.id);
+        let eff_normal = effective_security_policy_for_turn(
+            SecurityPolicy::workspace_write(),
+            &agent,
+            &normal_session,
+        );
+        assert_eq!(eff_normal.mode, PermissionMode::WorkspaceWrite);
+        assert!(!eff_normal.read_only_git_guard);
+        assert!(matches!(
+            evaluate_tool_security(
+                &eff_normal,
+                "bash",
+                &json!({"command": "git stash"}),
+                &ws,
+                &ws,
+                &data,
+            ),
+            GuardVerdict::Allow { .. }
+        ));
+    }
 }

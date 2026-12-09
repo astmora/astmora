@@ -106,8 +106,9 @@ pub use related_tests::find_related_tests_hint;
 pub use sandbox::{probe_sandbox_status, SandboxConfig, SandboxLevel, SandboxStatus};
 pub use scheduler::SchedulerConfig;
 pub use security::{
-    ApprovalBroker, ApprovalDecision, ApprovalRequest, GuardVerdict, PermissionMode,
-    ReviewStageSpec, RiskLevel, SecurityPolicy,
+    detect_mutating_git_command, is_read_only_git_guard_env_enabled, ApprovalBroker,
+    ApprovalDecision, ApprovalRequest, GuardVerdict, MutatingGitViolation, PermissionMode,
+    ReviewStageSpec, RiskLevel, SecurityPolicy, READ_ONLY_GIT_GUARD_ENV,
 };
 pub use steering::{
     classify_turn_intent, evaluate_focus_nudge, is_discovery_bash_command,

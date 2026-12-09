@@ -118,6 +118,53 @@ pub struct SecurityPolicy {
     /// Disable all outbound network access (blocks `web_*`/`browser*` tools and isolates child `bash`/`pty` processes).
     #[serde(default)]
     pub disable_network: bool,
+    /// Block mutating `git` commands targeting the main repository working tree (e.g. `git stash`,
+    /// `git reset`, `git checkout`, `git clean`). Enabled automatically in `ReadOnly` mode,
+    /// read-only sessions (`acp_mode = "read-only" | "plan"`), or via `ASTMORA_READ_ONLY_GIT_GUARD=1`.
+    #[serde(default)]
+    pub read_only_git_guard: bool,
+}
+
+/// Environment variable that enables the read-only git worktree mutation guard even under
+/// `WorkspaceWrite` or `DangerFullAccess` policies (useful for delegated read-only retest windows).
+pub const READ_ONLY_GIT_GUARD_ENV: &str = "ASTMORA_READ_ONLY_GIT_GUARD";
+
+/// Parse a truthy boolean environment flag (`1`, `true`, `yes`, `on`).
+pub fn parse_env_bool(raw: Option<&str>) -> bool {
+    raw.map(|v| v.trim().to_ascii_lowercase())
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// Returns `true` when `ASTMORA_READ_ONLY_GIT_GUARD` is set to a truthy value in the current process.
+pub fn is_read_only_git_guard_env_enabled() -> bool {
+    parse_env_bool(std::env::var(READ_ONLY_GIT_GUARD_ENV).ok().as_deref())
+}
+
+/// Violation reported when a read-only / retest window attempts a `git` command that could mutate
+/// the main repository working tree or shared repository state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MutatingGitViolation {
+    /// Blocked git verb / subcommand (e.g. `"stash"`, `"reset"`, `"checkout"`, `"worktree add"`).
+    pub verb: String,
+    /// Compact preview of the offending command segment.
+    pub segment: String,
+    /// Actionable Chinese denial message naming the blocked verb and advising isolated worktree usage.
+    pub reason: String,
+}
+
+impl MutatingGitViolation {
+    fn new(verb: impl Into<String>, segment: impl Into<String>) -> Self {
+        let verb = verb.into();
+        let segment = segment.into();
+        let reason = format!(
+            "已拦截主仓变异 git 命令（动词：`{verb}`）：只读/复测窗口严禁变更主仓工作树，如需对比历史状态请改用 `git worktree add /tmp/retest-<id> <commit>` 隔离目录。"
+        );
+        Self {
+            verb,
+            segment,
+            reason,
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -147,6 +194,7 @@ impl SecurityPolicy {
             allow_approval_keys: Vec::new(),
             deny_rules: Vec::new(),
             disable_network: false,
+            read_only_git_guard: true,
         }
     }
 
@@ -162,6 +210,7 @@ impl SecurityPolicy {
             allow_approval_keys: Vec::new(),
             deny_rules: Vec::new(),
             disable_network: false,
+            read_only_git_guard: false,
         }
     }
 
@@ -177,11 +226,13 @@ impl SecurityPolicy {
             allow_approval_keys: Vec::new(),
             deny_rules: Vec::new(),
             disable_network: false,
+            read_only_git_guard: false,
         }
     }
 
     /// Load policy from environment variables (`ASTMORA_PERMISSION_MODE`, `ASTMORA_EXTRA_WRITABLE_DIRS`,
-    /// `ASTMORA_SANDBOX_ENABLED`, `ASTMORA_APPROVAL_TIMEOUT_SECS`, `ASTMORA_DISABLE_NETWORK`).
+    /// `ASTMORA_SANDBOX_ENABLED`, `ASTMORA_APPROVAL_TIMEOUT_SECS`, `ASTMORA_DISABLE_NETWORK`,
+    /// `ASTMORA_READ_ONLY_GIT_GUARD`).
     /// Defaults safely to `WorkspaceWrite`.
     pub fn from_env() -> Self {
         let mut policy = Self::workspace_write();
@@ -204,15 +255,22 @@ impl SecurityPolicy {
             }
         }
         if let Ok(raw_net) = std::env::var("ASTMORA_DISABLE_NETWORK") {
-            let lowered = raw_net.trim().to_ascii_lowercase();
-            if matches!(lowered.as_str(), "1" | "true" | "yes" | "on") {
+            if parse_env_bool(Some(&raw_net)) {
                 policy.disable_network = true;
+            }
+        }
+        if let Ok(raw_git_guard) = std::env::var(READ_ONLY_GIT_GUARD_ENV) {
+            if parse_env_bool(Some(&raw_git_guard)) {
+                policy.read_only_git_guard = true;
             }
         }
         if let Ok(raw_to) = std::env::var("ASTMORA_APPROVAL_TIMEOUT_SECS") {
             if let Ok(secs) = raw_to.trim().parse::<u64>() {
                 policy.approval_timeout_secs = secs.clamp(5, 3600);
             }
+        }
+        if policy.mode == PermissionMode::ReadOnly {
+            policy.read_only_git_guard = true;
         }
         if policy.mode == PermissionMode::DangerFullAccess {
             policy.protect_runtime_data = false;
@@ -229,6 +287,11 @@ impl SecurityPolicy {
 
     pub fn with_disable_network(mut self, disabled: bool) -> Self {
         self.disable_network = disabled;
+        self
+    }
+
+    pub fn with_read_only_git_guard(mut self, enabled: bool) -> Self {
+        self.read_only_git_guard = enabled;
         self
     }
 
@@ -573,6 +636,17 @@ pub fn evaluate_tool_security(
     }
 
     if policy.mode == PermissionMode::DangerFullAccess {
+        if is_git_mutation_guard_active(policy, args) {
+            if let Some(cmd) = extract_shell_command_for_git_guard(tool_name, args) {
+                if let Some(violation) = detect_mutating_git_command(cmd) {
+                    return GuardVerdict::Deny {
+                        risk: RiskLevel::High,
+                        reason: violation.reason,
+                        summary: format!("git {} :: {}", violation.verb, preview_cmd(cmd)),
+                    };
+                }
+            }
+        }
         let sandbox = if policy.disable_network && matches!(tool_name, "bash" | "pty") {
             Some(SandboxConfig {
                 level: SandboxLevel::None,
@@ -1052,12 +1126,28 @@ fn evaluate_bash_security(
         };
     }
 
-    // 2. ReadOnly mode: strictly allow verified read-only commands (with ReadOnly Landlock sandbox!).
+    // 1b. Read-only / retest window git worktree mutation gate (dual-triggered by `ReadOnly` mode,
+    // `policy.read_only_git_guard`, `ASTMORA_READ_ONLY_GIT_GUARD=1`, or `args.read_only: true`).
+    if is_git_mutation_guard_active(policy, args) {
+        if let Some(violation) = detect_mutating_git_command(trimmed) {
+            return GuardVerdict::Deny {
+                risk: RiskLevel::High,
+                reason: violation.reason,
+                summary: format!("git {} :: {}", violation.verb, preview_cmd(trimmed)),
+            };
+        }
+    }
+
+    // 2. ReadOnly mode: strictly allow verified read-only commands (with ReadOnly Landlock sandbox!),
+    // plus isolated `/tmp/...` `git worktree add` for safe historical retest comparisons.
     if policy.mode == PermissionMode::ReadOnly {
         if assessment.risk == RiskLevel::Low && assessment.strictly_readonly {
             return GuardVerdict::Allow {
                 sandbox: default_sandbox,
             };
+        }
+        if assessment.risk == RiskLevel::Low && assessment.readonly_or_isolated_worktree_add {
+            return GuardVerdict::Allow { sandbox: None };
         }
         return GuardVerdict::Deny {
             risk: assessment.risk.max(RiskLevel::Medium),
@@ -1214,6 +1304,15 @@ fn evaluate_pty_security(
                     summary: format!("pty write: {}", preview_cmd(trimmed)),
                 };
             }
+            if is_git_mutation_guard_active(policy, args) {
+                if let Some(violation) = detect_mutating_git_command(trimmed) {
+                    return GuardVerdict::Deny {
+                        risk: RiskLevel::High,
+                        reason: violation.reason,
+                        summary: format!("pty write git {} :: {}", violation.verb, preview_cmd(trimmed)),
+                    };
+                }
+            }
             if assessment.risk >= RiskLevel::Medium {
                 return GuardVerdict::AskApproval {
                     risk: assessment.risk,
@@ -1368,6 +1467,7 @@ pub struct ShellRiskAssessment {
     pub reason: String,
     pub approval_key: String,
     pub strictly_readonly: bool,
+    pub readonly_or_isolated_worktree_add: bool,
     pub needs_outside_write: bool,
 }
 
@@ -1382,6 +1482,49 @@ impl ShellRiskAssessment {
             self.needs_outside_write = true;
         }
         self.strictly_readonly = false;
+        self.readonly_or_isolated_worktree_add = false;
+    }
+}
+
+fn is_git_mutation_guard_active(policy: &SecurityPolicy, args: &Value) -> bool {
+    policy.mode == PermissionMode::ReadOnly
+        || policy.read_only_git_guard
+        || is_read_only_git_guard_env_enabled()
+        || args
+            .get("read_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+}
+
+fn extract_shell_command_for_git_guard<'a>(tool_name: &str, args: &'a Value) -> Option<&'a str> {
+    match tool_name {
+        "bash" => args
+            .get("command")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        "pty" => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            match action.as_str() {
+                "start" | "open" => args
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                "write" | "send" => args
+                    .get("input")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 
@@ -1538,7 +1681,7 @@ fn parse_shell_segments(input: &str) -> Vec<ShellSegment> {
             continue;
         }
 
-        // Segment delimiters: `;`, `\n`, `&&`, `||`, `|`
+        // Segment delimiters: `;`, `\n`, `&&`, `||`, `|`, and subshell/group delimiters `(` `)` `{` `}`
         if ch == ';' || ch == '\n' {
             flush_tok(
                 &mut cur_tok,
@@ -1546,6 +1689,37 @@ fn parse_shell_segments(input: &str) -> Vec<ShellSegment> {
                 &mut cur_redirs,
                 &mut expect_redir_target,
             );
+            flush_seg(&mut cur_tokens, &mut cur_redirs, &mut segments, false);
+            i += 1;
+            continue;
+        }
+        if ch == '(' && cur_tok.is_empty() {
+            flush_seg(&mut cur_tokens, &mut cur_redirs, &mut segments, false);
+            i += 1;
+            continue;
+        }
+        if ch == ')' && !cur_tok.contains('=') {
+            flush_tok(
+                &mut cur_tok,
+                &mut cur_tokens,
+                &mut cur_redirs,
+                &mut expect_redir_target,
+            );
+            flush_seg(&mut cur_tokens, &mut cur_redirs, &mut segments, false);
+            i += 1;
+            continue;
+        }
+        if ch == '{'
+            && cur_tok.is_empty()
+            && chars
+                .get(i + 1)
+                .is_some_and(|c| matches!(c, ' ' | '\t' | '\n' | '\r'))
+        {
+            flush_seg(&mut cur_tokens, &mut cur_redirs, &mut segments, false);
+            i += 1;
+            continue;
+        }
+        if ch == '}' && cur_tok.is_empty() {
             flush_seg(&mut cur_tokens, &mut cur_redirs, &mut segments, false);
             i += 1;
             continue;
@@ -1654,6 +1828,7 @@ pub fn classify_shell_command(
             reason: "blocked shell fork-bomb pattern".to_owned(),
             approval_key: "critical:fork_bomb".to_owned(),
             strictly_readonly: false,
+            readonly_or_isolated_worktree_add: false,
             needs_outside_write: false,
         };
     }
@@ -1665,6 +1840,7 @@ pub fn classify_shell_command(
             reason: String::new(),
             approval_key: String::new(),
             strictly_readonly: true,
+            readonly_or_isolated_worktree_add: true,
             needs_outside_write: false,
         };
     }
@@ -1674,6 +1850,7 @@ pub fn classify_shell_command(
         reason: String::new(),
         approval_key: String::new(),
         strictly_readonly: true,
+        readonly_or_isolated_worktree_add: true,
         needs_outside_write: false,
     };
 
@@ -1695,6 +1872,7 @@ pub fn classify_shell_command(
                     ),
                     approval_key: "critical:pipe_to_shell".to_owned(),
                     strictly_readonly: false,
+                    readonly_or_isolated_worktree_add: false,
                     needs_outside_write: false,
                 };
             }
@@ -1708,6 +1886,7 @@ pub fn classify_shell_command(
                 continue;
             }
             highest.strictly_readonly = false;
+            highest.readonly_or_isolated_worktree_add = false;
             let resolved = resolve_shell_path(target, cwd_canon);
             let canon = canonicalize_for_guard(&resolved);
             if protect_runtime_data
@@ -1722,6 +1901,7 @@ pub fn classify_shell_command(
                     ),
                     approval_key: "critical:runtime_data".to_owned(),
                     strictly_readonly: false,
+                    readonly_or_isolated_worktree_add: false,
                     needs_outside_write: true,
                 };
             }
@@ -1734,6 +1914,7 @@ pub fn classify_shell_command(
                     ),
                     approval_key: "critical:sensitive_path".to_owned(),
                     strictly_readonly: false,
+                    readonly_or_isolated_worktree_add: false,
                     needs_outside_write: true,
                 };
             }
@@ -1770,6 +1951,7 @@ pub fn classify_shell_command(
                         reason: format!("blocked access to sensitive credential path `{arg}`"),
                         approval_key: "critical:sensitive_path".to_owned(),
                         strictly_readonly: false,
+                        readonly_or_isolated_worktree_add: false,
                         needs_outside_write: false,
                     };
                 }
@@ -1783,6 +1965,7 @@ pub fn classify_shell_command(
                 reason: format!("blocked privilege escalation command `{bin}`"),
                 approval_key: format!("critical:{bin}"),
                 strictly_readonly: false,
+                readonly_or_isolated_worktree_add: false,
                 needs_outside_write: true,
             };
         }
@@ -1806,6 +1989,7 @@ pub fn classify_shell_command(
                 reason: format!("blocked destructive system command `{bin}`"),
                 approval_key: format!("critical:{bin}"),
                 strictly_readonly: false,
+                readonly_or_isolated_worktree_add: false,
                 needs_outside_write: true,
             };
         }
@@ -1819,6 +2003,7 @@ pub fn classify_shell_command(
                 reason: "blocked Windows registry deletion (`reg delete`)".to_owned(),
                 approval_key: "critical:reg_delete".to_owned(),
                 strictly_readonly: false,
+                readonly_or_isolated_worktree_add: false,
                 needs_outside_write: true,
             };
         }
@@ -1828,6 +2013,7 @@ pub fn classify_shell_command(
                 reason: "blocked raw block-device write via `dd of=/dev/...`".to_owned(),
                 approval_key: "critical:dd_dev".to_owned(),
                 strictly_readonly: false,
+                readonly_or_isolated_worktree_add: false,
                 needs_outside_write: true,
             };
         }
@@ -1845,6 +2031,7 @@ pub fn classify_shell_command(
                         reason: format!("blocked catastrophic removal target `rm ... {target}`"),
                         approval_key: "critical:rm_root".to_owned(),
                         strictly_readonly: false,
+                        readonly_or_isolated_worktree_add: false,
                         needs_outside_write: true,
                     };
                 }
@@ -1862,6 +2049,7 @@ pub fn classify_shell_command(
                         ),
                         approval_key: "critical:rm_runtime_data".to_owned(),
                         strictly_readonly: false,
+                        readonly_or_isolated_worktree_add: false,
                         needs_outside_write: true,
                     };
                 }
@@ -1885,6 +2073,7 @@ pub fn classify_shell_command(
                 }
             }
             highest.strictly_readonly = false;
+            highest.readonly_or_isolated_worktree_add = false;
             continue;
         }
         if matches!(bin, "chmod" | "chown") {
@@ -1899,6 +2088,7 @@ pub fn classify_shell_command(
                     reason: format!("blocked recursive `{bin}` on system root"),
                     approval_key: format!("critical:{bin}_root"),
                     strictly_readonly: false,
+                    readonly_or_isolated_worktree_add: false,
                     needs_outside_write: true,
                 };
             }
@@ -1911,74 +2101,81 @@ pub fn classify_shell_command(
                 );
             }
             highest.strictly_readonly = false;
+            highest.readonly_or_isolated_worktree_add = false;
             continue;
         }
 
         // Git risk classification
-        if bin == "git" {
-            let sub = first_git_subcommand(args);
-            match sub {
-                Some(
-                    "status" | "log" | "diff" | "show" | "rev-parse" | "describe" | "ls-files"
-                    | "blame" | "grep",
-                ) => {
+        if is_git_binary(bin) {
+            match classify_git_invocation(args) {
+                GitInvocationClass::ReadOnly => {
                     // Pure read-only git inspection
                 }
-                Some("branch")
-                    if !args
-                        .iter()
-                        .any(|a| matches!(a.as_str(), "-d" | "-D" | "-m" | "-M")) =>
-                {
-                    // Listing branches is read-only
-                }
-                Some("push") => {
-                    let is_force = args.iter().any(|a| {
-                        a == "-f" || a == "--force" || a.starts_with("--force-with-lease")
-                    });
-                    highest.raise(
-                        if is_force {
-                            RiskLevel::High
-                        } else {
-                            RiskLevel::Medium
-                        },
-                        if is_force {
-                            "`git push --force` rewrites remote history and requires approval"
-                                .to_owned()
-                        } else {
-                            "`git push` publishes changes to a remote repository and requires approval".to_owned()
-                        },
-                        "bash:git_push".to_owned(),
-                        false,
-                    );
-                }
-                Some("reset") if args.iter().any(|a| a == "--hard") => {
-                    highest.raise(
-                        RiskLevel::High,
-                        "`git reset --hard` discards uncommitted local changes and requires approval"
-                            .to_owned(),
-                        "bash:git_reset_hard".to_owned(),
-                        false,
-                    );
-                }
-                Some("clean") if args.iter().any(|a| a.starts_with('-') && a.contains('f')) => {
-                    highest.raise(
-                        RiskLevel::High,
-                        "`git clean -f` permanently deletes untracked files and requires approval"
-                            .to_owned(),
-                        "bash:git_clean".to_owned(),
-                        false,
-                    );
-                }
-                Some("branch") if args.iter().any(|a| a == "-D") => {
-                    highest.raise(
-                        RiskLevel::Medium,
-                        "`git branch -D` force-deletes a branch and requires approval".to_owned(),
-                        "bash:git_branch_delete".to_owned(),
-                        false,
-                    );
-                }
-                _ => {
+                GitInvocationClass::IsolatedTmpWorktreeAdd => {
+                    // Safe isolated `/tmp/...` worktree creation: never speculatively parallelized,
+                    // but permitted in read-only retest windows without touching the main working tree.
                     highest.strictly_readonly = false;
+                }
+                GitInvocationClass::Mutating(verb) => {
+                    let sub = first_git_subcommand(args);
+                    match sub {
+                        Some("push") => {
+                            let is_force = args.iter().any(|a| {
+                                a == "-f"
+                                    || a == "--force"
+                                    || a.starts_with("--force-with-lease")
+                            });
+                            highest.raise(
+                                if is_force {
+                                    RiskLevel::High
+                                } else {
+                                    RiskLevel::Medium
+                                },
+                                if is_force {
+                                    "`git push --force` rewrites remote history and requires approval"
+                                        .to_owned()
+                                } else {
+                                    "`git push` publishes changes to a remote repository and requires approval".to_owned()
+                                },
+                                "bash:git_push".to_owned(),
+                                false,
+                            );
+                        }
+                        Some("reset") if args.iter().any(|a| a == "--hard") => {
+                            highest.raise(
+                                RiskLevel::High,
+                                "`git reset --hard` discards uncommitted local changes and requires approval"
+                                    .to_owned(),
+                                "bash:git_reset_hard".to_owned(),
+                                false,
+                            );
+                        }
+                        Some("clean")
+                            if args.iter().any(|a| a.starts_with('-') && a.contains('f')) =>
+                        {
+                            highest.raise(
+                                RiskLevel::High,
+                                "`git clean -f` permanently deletes untracked files and requires approval"
+                                    .to_owned(),
+                                "bash:git_clean".to_owned(),
+                                false,
+                            );
+                        }
+                        Some("branch") if args.iter().any(|a| a == "-D") => {
+                            highest.raise(
+                                RiskLevel::Medium,
+                                "`git branch -D` force-deletes a branch and requires approval"
+                                    .to_owned(),
+                                "bash:git_branch_delete".to_owned(),
+                                false,
+                            );
+                        }
+                        _ => {
+                            let _ = verb;
+                            highest.strictly_readonly = false;
+                            highest.readonly_or_isolated_worktree_add = false;
+                        }
+                    }
                 }
             }
             continue;
@@ -2096,6 +2293,7 @@ pub fn classify_shell_command(
         // Strict read-only allowlist check (matters for `ReadOnly` mode)
         if !is_strictly_readonly_command(bin, args) {
             highest.strictly_readonly = false;
+            highest.readonly_or_isolated_worktree_add = false;
         }
     }
 
@@ -2104,19 +2302,61 @@ pub fn classify_shell_command(
 
 fn split_command_head(tokens: &[String]) -> (&str, &[String]) {
     let mut idx = 0usize;
-    // Skip leading env assignments (`FOO=bar cmd ...`) and wrappers (`env`, `timeout 10`, `nice`)
+    // Skip leading env assignments (`FOO=bar cmd ...`) and wrappers (`env`, `timeout`, `command`, `nohup`, `nice`, `time`, `exec`)
     while idx < tokens.len() {
         let t = tokens[idx].as_str();
         if t.contains('=') && !t.starts_with('-') && !t.starts_with('/') {
             idx += 1;
             continue;
         }
-        if t == "env" {
+        if matches!(t, "command" | "nohup" | "time" | "exec") {
             idx += 1;
+            while idx < tokens.len() && tokens[idx].starts_with('-') {
+                idx += 1;
+            }
             continue;
         }
-        if t == "timeout" && idx + 1 < tokens.len() {
-            idx += 2;
+        if t == "env" {
+            idx += 1;
+            while idx < tokens.len() {
+                let opt = tokens[idx].as_str();
+                if matches!(
+                    opt,
+                    "-u" | "--unset" | "-C" | "--chdir" | "-S" | "--split-string"
+                ) {
+                    idx += 2;
+                    continue;
+                }
+                if opt.starts_with('-') {
+                    idx += 1;
+                    continue;
+                }
+                break;
+            }
+            continue;
+        }
+        if t == "nice" {
+            idx += 1;
+            if idx < tokens.len() && matches!(tokens[idx].as_str(), "-n" | "--adjustment") {
+                idx += 2;
+            } else if idx < tokens.len() && tokens[idx].starts_with('-') {
+                idx += 1;
+            }
+            continue;
+        }
+        if t == "timeout" {
+            idx += 1;
+            while idx < tokens.len() && tokens[idx].starts_with('-') {
+                let opt = tokens[idx].as_str();
+                if matches!(opt, "-s" | "--signal" | "-k" | "--kill-after") {
+                    idx += 2;
+                } else {
+                    idx += 1;
+                }
+            }
+            if idx < tokens.len() {
+                idx += 1;
+            }
             continue;
         }
         break;
@@ -2135,11 +2375,44 @@ fn command_basename(tokens: &[String]) -> &str {
     split_command_head(tokens).0
 }
 
-fn first_git_subcommand(args: &[String]) -> Option<&str> {
+fn is_git_binary(bin: &str) -> bool {
+    bin.eq_ignore_ascii_case("git") || bin.eq_ignore_ascii_case("git.exe")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum GitInvocationClass {
+    ReadOnly,
+    IsolatedTmpWorktreeAdd,
+    Mutating(String),
+}
+
+struct ParsedGitArgs<'a> {
+    subcommand: Option<&'a str>,
+    sub_args: &'a [String],
+    work_tree_override: Option<&'a str>,
+}
+
+fn parse_git_args(args: &[String]) -> ParsedGitArgs<'_> {
     let mut i = 0usize;
+    let mut work_tree_override: Option<&str> = None;
     while i < args.len() {
         let a = args[i].as_str();
-        if matches!(a, "-C" | "-c" | "--git-dir" | "--work-tree") {
+        if a == "--work-tree" {
+            if let Some(val) = args.get(i + 1) {
+                work_tree_override = Some(val.as_str());
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = a.strip_prefix("--work-tree=") {
+            work_tree_override = Some(val);
+            i += 1;
+            continue;
+        }
+        if matches!(
+            a,
+            "-C" | "-c" | "--git-dir" | "--namespace" | "--super-prefix" | "--attr-source"
+        ) {
             i += 2;
             continue;
         }
@@ -2147,17 +2420,477 @@ fn first_git_subcommand(args: &[String]) -> Option<&str> {
             i += 1;
             continue;
         }
-        return Some(a);
+        return ParsedGitArgs {
+            subcommand: Some(a),
+            sub_args: &args[i + 1..],
+            work_tree_override,
+        };
+    }
+    ParsedGitArgs {
+        subcommand: None,
+        sub_args: &[],
+        work_tree_override,
+    }
+}
+
+fn first_git_subcommand(args: &[String]) -> Option<&str> {
+    parse_git_args(args).subcommand
+}
+
+/// Returns `true` ONLY when `raw` is a clean path strictly inside `/tmp/`, `/var/tmp/`, or
+/// `/private/tmp/` with at least one subdirectory component and zero `..` traversal components.
+fn is_isolated_tmp_worktree_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed
+        .strip_prefix("/tmp/")
+        .or_else(|| trimmed.strip_prefix("/var/tmp/"))
+        .or_else(|| trimmed.strip_prefix("/private/tmp/"))
+    else {
+        return false;
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    let mut has_normal_component = false;
+    for comp in Path::new(rest).components() {
+        match comp {
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
+            Component::CurDir => {}
+            Component::Normal(_) => has_normal_component = true,
+        }
+    }
+    has_normal_component
+}
+
+fn is_readonly_git_config(sub_args: &[String]) -> bool {
+    let mut has_explicit_read = false;
+    let mut i = 0usize;
+    while i < sub_args.len() {
+        let a = sub_args[i].as_str();
+        if matches!(
+            a,
+            "--unset"
+                | "--unset-all"
+                | "--add"
+                | "--replace-all"
+                | "--remove-section"
+                | "--rename-section"
+                | "-e"
+                | "--edit"
+                | "set"
+                | "unset"
+                | "remove-section"
+                | "rename-section"
+                | "edit"
+        ) {
+            return false;
+        }
+        if matches!(
+            a,
+            "--get"
+                | "--get-all"
+                | "--get-regexp"
+                | "--get-urlmatch"
+                | "--get-color"
+                | "--get-colorbool"
+                | "--list"
+                | "-l"
+                | "list"
+                | "get"
+        ) {
+            has_explicit_read = true;
+        }
+        i += 1;
+    }
+    has_explicit_read
+}
+
+fn is_readonly_git_branch(sub_args: &[String]) -> bool {
+    let mut has_explicit_list = false;
+    let mut positional_count = 0usize;
+    let mut i = 0usize;
+    while i < sub_args.len() {
+        let a = sub_args[i].as_str();
+        if a == "--" {
+            positional_count += sub_args.len().saturating_sub(i + 1);
+            break;
+        }
+        if matches!(
+            a,
+            "-d" | "-D"
+                | "--delete"
+                | "-m"
+                | "-M"
+                | "--move"
+                | "-c"
+                | "-C"
+                | "--copy"
+                | "-f"
+                | "--force"
+                | "-u"
+                | "--set-upstream-to"
+                | "--unset-upstream"
+                | "--edit-description"
+                | "--create-reflog"
+        ) || a.starts_with("--set-upstream-to=")
+        {
+            return false;
+        }
+        if a.starts_with('-') && !a.starts_with("--") {
+            if a.chars()
+                .skip(1)
+                .any(|c| matches!(c, 'd' | 'D' | 'm' | 'M' | 'c' | 'C' | 'f' | 'u'))
+            {
+                return false;
+            }
+            if a.chars().skip(1).any(|c| c == 'l') {
+                has_explicit_list = true;
+            }
+            i += 1;
+            continue;
+        }
+        if a == "--list" {
+            has_explicit_list = true;
+            i += 1;
+            continue;
+        }
+        if matches!(
+            a,
+            "--contains"
+                | "--no-contains"
+                | "--merged"
+                | "--no-merged"
+                | "--points-at"
+                | "--sort"
+                | "--format"
+                | "--color"
+                | "--column"
+                | "--abbrev"
+        ) {
+            i += 2;
+            continue;
+        }
+        if a.starts_with("--") {
+            i += 1;
+            continue;
+        }
+        positional_count += 1;
+        i += 1;
+    }
+    has_explicit_list || positional_count == 0
+}
+
+fn is_readonly_git_tag(sub_args: &[String]) -> bool {
+    let mut has_explicit_list_or_verify = false;
+    let mut positional_count = 0usize;
+    let mut i = 0usize;
+    while i < sub_args.len() {
+        let a = sub_args[i].as_str();
+        if a == "--" {
+            positional_count += sub_args.len().saturating_sub(i + 1);
+            break;
+        }
+        if matches!(
+            a,
+            "-d" | "--delete"
+                | "-a"
+                | "--annotate"
+                | "-s"
+                | "--sign"
+                | "-u"
+                | "--local-user"
+                | "-f"
+                | "--force"
+                | "-m"
+                | "--message"
+                | "-F"
+                | "--file"
+        ) || a.starts_with("--local-user=")
+            || a.starts_with("--message=")
+            || a.starts_with("--file=")
+        {
+            return false;
+        }
+        if a.starts_with('-') && !a.starts_with("--") {
+            if a.chars()
+                .skip(1)
+                .any(|c| matches!(c, 'd' | 'a' | 's' | 'u' | 'f' | 'm' | 'F'))
+            {
+                return false;
+            }
+            if a.chars().skip(1).any(|c| matches!(c, 'l' | 'v')) {
+                has_explicit_list_or_verify = true;
+            }
+            if a == "-n"
+                && sub_args
+                    .get(i + 1)
+                    .is_some_and(|next| next.chars().all(|c| c.is_ascii_digit()))
+            {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(a, "--list" | "--verify") {
+            has_explicit_list_or_verify = true;
+            i += 1;
+            continue;
+        }
+        if matches!(
+            a,
+            "--contains"
+                | "--no-contains"
+                | "--merged"
+                | "--no-merged"
+                | "--points-at"
+                | "--sort"
+                | "--format"
+                | "--color"
+                | "--column"
+        ) {
+            i += 2;
+            continue;
+        }
+        if a.starts_with("--") {
+            i += 1;
+            continue;
+        }
+        positional_count += 1;
+        i += 1;
+    }
+    has_explicit_list_or_verify || positional_count == 0
+}
+
+fn classify_git_worktree(sub_args: &[String], work_tree_override: Option<&str>) -> GitInvocationClass {
+    let mut i = 0usize;
+    while i < sub_args.len() && sub_args[i].starts_with('-') {
+        i += 1;
+    }
+    let Some(wt_sub) = sub_args.get(i).map(String::as_str) else {
+        return GitInvocationClass::Mutating("worktree".to_owned());
+    };
+    let rest = &sub_args[i + 1..];
+    match wt_sub {
+        "list" => GitInvocationClass::ReadOnly,
+        "add" => {
+            if let Some(wt_override) = work_tree_override {
+                if !is_isolated_tmp_worktree_path(wt_override) {
+                    return GitInvocationClass::Mutating("worktree add".to_owned());
+                }
+            }
+            let mut j = 0usize;
+            let mut target_path: Option<&str> = None;
+            while j < rest.len() {
+                let a = rest[j].as_str();
+                if a == "--" {
+                    target_path = rest.get(j + 1).map(String::as_str);
+                    break;
+                }
+                // `-B` force-resets an existing branch ref in the main repo -> disallow.
+                if a == "-B" {
+                    return GitInvocationClass::Mutating("worktree add".to_owned());
+                }
+                if matches!(a, "-b" | "--reason") {
+                    j += 2;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    j += 1;
+                    continue;
+                }
+                target_path = Some(a);
+                break;
+            }
+            if target_path.is_some_and(is_isolated_tmp_worktree_path) {
+                GitInvocationClass::IsolatedTmpWorktreeAdd
+            } else {
+                GitInvocationClass::Mutating("worktree add".to_owned())
+            }
+        }
+        other => GitInvocationClass::Mutating(format!("worktree {other}")),
+    }
+}
+
+fn classify_git_invocation(args: &[String]) -> GitInvocationClass {
+    let parsed = parse_git_args(args);
+    let Some(sub) = parsed.subcommand else {
+        // Bare `git --version`, `git --help`, `git -v`, etc.
+        return GitInvocationClass::ReadOnly;
+    };
+    let sub_args = parsed.sub_args;
+    match sub {
+        "status" | "log" | "show" | "merge-base" | "grep" | "rev-parse" | "rev-list"
+        | "describe" | "shortlog" | "blame" | "ls-files" | "ls-tree" | "cat-file"
+        | "diff-tree" | "diff-files" | "diff-index" | "show-ref" | "for-each-ref"
+        | "name-rev" | "ls-remote" | "whatchanged" | "help" | "version" => {
+            GitInvocationClass::ReadOnly
+        }
+        "diff" => {
+            let mut i = 0usize;
+            while i < sub_args.len() {
+                let a = sub_args[i].as_str();
+                if a == "--output" {
+                    let target = sub_args.get(i + 1).map(String::as_str).unwrap_or("");
+                    if !is_isolated_tmp_worktree_path(target) {
+                        return GitInvocationClass::Mutating("diff --output".to_owned());
+                    }
+                    i += 2;
+                    continue;
+                }
+                if let Some(target) = a.strip_prefix("--output=") {
+                    if !is_isolated_tmp_worktree_path(target) {
+                        return GitInvocationClass::Mutating("diff --output".to_owned());
+                    }
+                }
+                i += 1;
+            }
+            GitInvocationClass::ReadOnly
+        }
+        "config" => {
+            if is_readonly_git_config(sub_args) {
+                GitInvocationClass::ReadOnly
+            } else {
+                GitInvocationClass::Mutating("config".to_owned())
+            }
+        }
+        "branch" => {
+            if is_readonly_git_branch(sub_args) {
+                GitInvocationClass::ReadOnly
+            } else {
+                GitInvocationClass::Mutating("branch".to_owned())
+            }
+        }
+        "tag" => {
+            if is_readonly_git_tag(sub_args) {
+                GitInvocationClass::ReadOnly
+            } else {
+                GitInvocationClass::Mutating("tag".to_owned())
+            }
+        }
+        "worktree" => classify_git_worktree(sub_args, parsed.work_tree_override),
+        "remote" => {
+            let first_pos = sub_args.iter().find(|a| !a.starts_with('-')).map(String::as_str);
+            if matches!(first_pos, None | Some("show" | "get-url")) {
+                GitInvocationClass::ReadOnly
+            } else {
+                GitInvocationClass::Mutating("remote".to_owned())
+            }
+        }
+        "submodule" => {
+            let first_pos = sub_args.iter().find(|a| !a.starts_with('-')).map(String::as_str);
+            if matches!(first_pos, None | Some("status")) {
+                GitInvocationClass::ReadOnly
+            } else {
+                GitInvocationClass::Mutating("submodule".to_owned())
+            }
+        }
+        "reflog" => {
+            let first_pos = sub_args.iter().find(|a| !a.starts_with('-')).map(String::as_str);
+            if matches!(first_pos, None | Some("show" | "exists")) {
+                GitInvocationClass::ReadOnly
+            } else {
+                GitInvocationClass::Mutating("reflog".to_owned())
+            }
+        }
+        other => GitInvocationClass::Mutating(other.to_owned()),
+    }
+}
+
+/// Detect whether a shell command invokes any mutating `git` subcommand that could modify the
+/// main repository working tree or shared repository state.
+///
+/// Parses compound commands (`;`, `&&`, `||`, `|`, `\n`, subshells `(...)`, `$(...)`, backticks,
+/// and `sh -c`/`bash -c`), ignores pure string arguments (e.g. `echo "git stash"`), handles git
+/// binary paths (`/usr/bin/git`) and global options (`-C`, `-c`, `--git-dir`, `--work-tree`,
+/// `--no-pager`), allows the read-only git inspection whitelist plus `git worktree add /tmp/...`,
+/// and returns a clear Chinese [`MutatingGitViolation`] when a mutating git verb is detected.
+pub fn detect_mutating_git_command(cmd: &str) -> Option<MutatingGitViolation> {
+    detect_mutating_git_command_inner(cmd, 0)
+}
+
+fn detect_mutating_git_command_inner(cmd: &str, depth: usize) -> Option<MutatingGitViolation> {
+    const MAX_NESTED_SHELL_DEPTH: usize = 4;
+    if depth > MAX_NESTED_SHELL_DEPTH {
+        return None;
+    }
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let segments = parse_shell_segments(trimmed);
+    for seg in &segments {
+        let (bin, args) = split_command_head(&seg.tokens);
+        if bin.is_empty() {
+            continue;
+        }
+        if is_git_binary(bin) {
+            if let GitInvocationClass::Mutating(verb) = classify_git_invocation(args) {
+                return Some(MutatingGitViolation::new(verb, seg.tokens.join(" ")));
+            }
+            continue;
+        }
+        // Inspect nested shell wrappers such as `bash -c "git stash"` or `sh -lc "git reset --hard"`.
+        if matches!(bin, "bash" | "sh" | "zsh" | "dash" | "ksh") {
+            let mut i = 0usize;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if a == "--" {
+                    break;
+                }
+                let is_c_flag = a == "-c"
+                    || (a.starts_with('-')
+                        && !a.starts_with("--")
+                        && a.chars().skip(1).any(|c| c == 'c'));
+                if is_c_flag {
+                    if let Some(script) = args.get(i + 1) {
+                        if let Some(v) = detect_mutating_git_command_inner(script, depth + 1) {
+                            return Some(v);
+                        }
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Inspect `xargs ... git ...` invocations.
+        if bin == "xargs" {
+            let mut i = 0usize;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if matches!(a, "-I" | "-L" | "-n" | "-P" | "-d" | "-E" | "-s") {
+                    i += 2;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+                let nested_bin = Path::new(a)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(a);
+                if is_git_binary(nested_bin) {
+                    if let GitInvocationClass::Mutating(verb) =
+                        classify_git_invocation(&args[i + 1..])
+                    {
+                        return Some(MutatingGitViolation::new(verb, seg.tokens.join(" ")));
+                    }
+                }
+                break;
+            }
+        }
     }
     None
 }
 
 fn is_strictly_readonly_command(bin: &str, args: &[String]) -> bool {
     match bin {
-        "ls" | "ll" | "la" | "pwd" | "cat" | "head" | "tail" | "wc" | "stat" | "file" | "tree"
-        | "echo" | "printf" | "which" | "type" | "uname" | "whoami" | "id" | "date" | "df"
-        | "du" | "free" | "uptime" | "ps" | "rg" | "grep" | "egrep" | "fgrep" | "ag" | "fd"
-        | "diff" | "cmp" | "sha256sum" | "md5sum" | "realpath" | "readlink" | "dirname"
+        "cd" | "ls" | "ll" | "la" | "pwd" | "cat" | "head" | "tail" | "wc" | "stat" | "file"
+        | "tree" | "echo" | "printf" | "which" | "type" | "uname" | "whoami" | "id" | "date"
+        | "df" | "du" | "free" | "uptime" | "ps" | "rg" | "grep" | "egrep" | "fgrep" | "ag"
+        | "fd" | "diff" | "cmp" | "sha256sum" | "md5sum" | "realpath" | "readlink" | "dirname"
         | "basename" | "sort" | "uniq" | "cut" | "tr" | "jq" | "true" | "false" | "test" | "[" => {
             true
         }
@@ -2659,5 +3392,366 @@ mod tests {
             }
         );
         assert!(broker.list_pending().is_empty());
+    }
+
+    #[test]
+    fn detect_mutating_git_command_blocks_all_main_worktree_mutating_verbs() {
+        let mutating_cases = [
+            ("git stash", "stash"),
+            ("git stash push -u -m wip", "stash"),
+            ("git -C /repo reset --hard", "reset"),
+            ("cd /repo && git checkout -- .", "checkout"),
+            ("git clean -fd", "clean"),
+            ("git restore src/main.rs", "restore"),
+            ("git commit -m \"test\"", "commit"),
+            ("git push origin main", "push"),
+            ("git pull --rebase", "pull"),
+            ("git rebase main", "rebase"),
+            ("git merge feature", "merge"),
+            ("git cherry-pick deadbeef", "cherry-pick"),
+            ("git revert HEAD", "revert"),
+            ("git am 0001.patch", "am"),
+            ("git apply fix.patch", "apply"),
+            ("git rm Cargo.lock", "rm"),
+            ("git mv a.rs b.rs", "mv"),
+            ("git add .", "add"),
+            ("git switch main", "switch"),
+            ("git bisect start", "bisect"),
+            ("git gc --aggressive", "gc"),
+            ("git prune", "prune"),
+            ("git branch new-feature", "branch"),
+            ("git branch -D old-feature", "branch"),
+            ("git tag v1.0.0", "tag"),
+            ("git tag -d v1.0.0", "tag"),
+            ("git config user.name hacker", "config"),
+            ("git config --unset user.name", "config"),
+        ];
+
+        for (cmd, expected_verb) in mutating_cases {
+            let v = detect_mutating_git_command(cmd)
+                .unwrap_or_else(|| panic!("expected `{cmd}` to be blocked"));
+            assert_eq!(
+                v.verb, expected_verb,
+                "unexpected verb for `{cmd}`: {v:?}"
+            );
+            assert!(
+                v.reason.contains(expected_verb),
+                "denial message must name verb `{expected_verb}`: {}",
+                v.reason
+            );
+            assert!(
+                v.reason.contains("只读/复测窗口严禁变更主仓工作树")
+                    && v.reason
+                        .contains("git worktree add /tmp/retest-<id> <commit>"),
+                "denial message must guide operator to isolated /tmp worktree: {}",
+                v.reason
+            );
+        }
+    }
+
+    #[test]
+    fn detect_mutating_git_command_handles_compound_subshells_paths_and_global_flags() {
+        let cases = [
+            ("/usr/bin/git --no-pager -c core.autocrlf=false -C /repo stash", "stash"),
+            ("git --git-dir=/repo/.git --work-tree=/repo reset HEAD~1", "reset"),
+            ("git status; git checkout -- .", "checkout"),
+            ("git status || git clean -fd", "clean"),
+            ("git status | head -n 5 && echo \"$(git stash)\"", "stash"),
+            ("git log -n 1\ngit restore .", "restore"),
+            ("(cd /repo && git checkout -- .)", "checkout"),
+            ("bash -c \"git reset --hard\"", "reset"),
+            ("env -u GIT_DIR timeout -s KILL 10 /usr/bin/git commit -m wip", "commit"),
+            ("printf 'a.rs\\n' | xargs git add", "add"),
+        ];
+        for (cmd, expected_verb) in cases {
+            let v = detect_mutating_git_command(cmd)
+                .unwrap_or_else(|| panic!("expected compound command `{cmd}` to be blocked"));
+            assert_eq!(v.verb, expected_verb, "cmd=`{cmd}` violation={v:?}");
+        }
+    }
+
+    #[test]
+    fn detect_mutating_git_command_allows_readonly_whitelist_and_quoted_strings() {
+        let allowed_cases = [
+            "git status && git diff",
+            "git -C /repo show --stat abc",
+            "echo \"git stash\"",
+            "echo 'git reset --hard'",
+            "echo '$(git checkout -- .)'",
+            "rg -n \"git clean -fd\" src/",
+            "git --no-pager log -n 10 --oneline",
+            "git merge-base main HEAD",
+            "git grep -n evaluate_tool_security",
+            "git rev-parse --short HEAD",
+            "git rev-list --count HEAD",
+            "git describe --tags --always",
+            "git shortlog -sn",
+            "git blame src/lib.rs",
+            "git ls-files",
+            "git ls-tree -r HEAD",
+            "git cat-file -p HEAD",
+            "git config --get user.name",
+            "git config --list",
+            "git config -l",
+            "git branch --list",
+            "git branch -l 'feat*'",
+            "git branch -a",
+            "git branch -v",
+            "git branch --show-current",
+            "git branch",
+            "git tag --list",
+            "git tag -l 'v*'",
+            "git tag",
+            "git worktree list",
+            "git --version",
+        ];
+
+        for cmd in allowed_cases {
+            assert_eq!(
+                detect_mutating_git_command(cmd),
+                None,
+                "read-only or quoted command `{cmd}` must NOT be blocked"
+            );
+        }
+    }
+
+    #[test]
+    fn detect_mutating_git_command_enforces_isolated_tmp_worktree_add_semantics() {
+        // Isolated `/tmp/...` worktree creation is explicitly allowed for historical comparison.
+        for allowed in [
+            "git worktree add /tmp/retest-94 HEAD",
+            "git worktree add --detach /tmp/retest-94 abc1234",
+            "git -C /repo worktree add -d /var/tmp/retest-94 HEAD~2",
+            "git worktree add /private/tmp/retest-94 main",
+        ] {
+            assert_eq!(
+                detect_mutating_git_command(allowed),
+                None,
+                "isolated tmp worktree add `{allowed}` must be allowed"
+            );
+        }
+
+        // Non-tmp, relative, traversal, force-branch-reset, or other worktree mutations are blocked.
+        for (blocked, expected_verb) in [
+            ("git worktree add ./retest-local HEAD", "worktree add"),
+            ("git worktree add ../retest-parent HEAD", "worktree add"),
+            ("git worktree add /home/maxen/retest HEAD", "worktree add"),
+            ("git worktree add /tmp/../home/maxen/retest HEAD", "worktree add"),
+            ("git worktree add /tmp HEAD", "worktree add"),
+            ("git worktree add -B main /tmp/retest-94 HEAD", "worktree add"),
+            ("git worktree remove /tmp/retest-94", "worktree remove"),
+            ("git worktree prune", "worktree prune"),
+        ] {
+            let v = detect_mutating_git_command(blocked)
+                .unwrap_or_else(|| panic!("expected `{blocked}` to be blocked"));
+            assert_eq!(v.verb, expected_verb, "cmd=`{blocked}`");
+        }
+    }
+
+    #[test]
+    fn read_only_git_guard_switch_semantics_across_policies_and_flags() {
+        let tmp = tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let data = ws.join(".data");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+
+        // 1. Normal WorkspaceWrite (guard disabled) must NOT disrupt regular dev git workflows.
+        let normal_ws = SecurityPolicy::workspace_write();
+        assert!(matches!(
+            evaluate_tool_security(
+                &normal_ws,
+                "bash",
+                &json!({"command": "git stash"}),
+                &ws,
+                &ws,
+                &data
+            ),
+            GuardVerdict::Allow { .. }
+        ));
+        assert!(matches!(
+            evaluate_tool_security(
+                &normal_ws,
+                "bash",
+                &json!({"command": "git checkout -- README.md"}),
+                &ws,
+                &ws,
+                &data
+            ),
+            GuardVerdict::Allow { .. }
+        ));
+
+        // 2. WorkspaceWrite with `read_only_git_guard = true` blocks mutating git while allowing
+        // read-only git, isolated `/tmp` worktree add, and normal test commands.
+        let guarded_ws = SecurityPolicy::workspace_write().with_read_only_git_guard(true);
+        match evaluate_tool_security(
+            &guarded_ws,
+            "bash",
+            &json!({"command": "cd /repo && git checkout -- ."}),
+            &ws,
+            &ws,
+            &data,
+        ) {
+            GuardVerdict::Deny { reason, .. } => {
+                assert!(reason.contains("checkout"), "{reason}");
+                assert!(reason.contains("git worktree add /tmp/retest-<id> <commit>"), "{reason}");
+            }
+            other => panic!("expected Deny for guarded workspace git checkout, got {other:?}"),
+        }
+        assert!(matches!(
+            evaluate_tool_security(
+                &guarded_ws,
+                "bash",
+                &json!({"command": "git status && git diff"}),
+                &ws,
+                &ws,
+                &data
+            ),
+            GuardVerdict::Allow { .. }
+        ));
+        assert!(matches!(
+            evaluate_tool_security(
+                &guarded_ws,
+                "bash",
+                &json!({"command": "git worktree add /tmp/retest-94 HEAD"}),
+                &ws,
+                &ws,
+                &data
+            ),
+            GuardVerdict::Allow { .. }
+        ));
+        assert!(matches!(
+            evaluate_tool_security(
+                &guarded_ws,
+                "bash",
+                &json!({"command": "git worktree add ./local-wt HEAD"}),
+                &ws,
+                &ws,
+                &data
+            ),
+            GuardVerdict::Deny { .. }
+        ));
+        assert!(matches!(
+            evaluate_tool_security(
+                &guarded_ws,
+                "bash",
+                &json!({"command": "cargo test --lib"}),
+                &ws,
+                &ws,
+                &data
+            ),
+            GuardVerdict::Allow { .. }
+        ));
+
+        // 3. DangerFullAccess with `read_only_git_guard = true` still enforces the git guard.
+        let guarded_yolo = SecurityPolicy::danger_full_access().with_read_only_git_guard(true);
+        assert!(matches!(
+            evaluate_tool_security(
+                &guarded_yolo,
+                "bash",
+                &json!({"command": "git -C /repo reset --hard"}),
+                &ws,
+                &ws,
+                &data
+            ),
+            GuardVerdict::Deny { .. }
+        ));
+        assert!(matches!(
+            evaluate_tool_security(
+                &guarded_yolo,
+                "bash",
+                &json!({"command": "git -C /repo show --stat abc"}),
+                &ws,
+                &ws,
+                &data
+            ),
+            GuardVerdict::Allow { .. }
+        ));
+
+        // 4. Per-call `read_only: true` tool flag triggers the git guard even under WorkspaceWrite.
+        assert!(matches!(
+            evaluate_tool_security(
+                &normal_ws,
+                "bash",
+                &json!({"command": "git clean -fd", "read_only": true}),
+                &ws,
+                &ws,
+                &data
+            ),
+            GuardVerdict::Deny { .. }
+        ));
+
+        // 5. ReadOnly mode emits the specific Chinese git denial and permits read-only git + isolated /tmp worktree add.
+        let ro = SecurityPolicy::read_only();
+        match evaluate_tool_security(
+            &ro,
+            "bash",
+            &json!({"command": "git stash"}),
+            &ws,
+            &ws,
+            &data,
+        ) {
+            GuardVerdict::Deny { reason, .. } => {
+                assert!(reason.contains("stash"), "{reason}");
+                assert!(reason.contains("只读/复测窗口严禁变更主仓工作树"), "{reason}");
+            }
+            other => panic!("expected Deny for read_only git stash, got {other:?}"),
+        }
+        assert!(matches!(
+            evaluate_tool_security(
+                &ro,
+                "bash",
+                &json!({"command": "cd /repo && git status && git diff"}),
+                &ws,
+                &ws,
+                &data
+            ),
+            GuardVerdict::Allow { sandbox: Some(sb) } if sb.level == SandboxLevel::ReadOnly
+        ));
+        assert!(matches!(
+            evaluate_tool_security(
+                &ro,
+                "bash",
+                &json!({"command": "git worktree add /tmp/retest-94 HEAD"}),
+                &ws,
+                &ws,
+                &data
+            ),
+            GuardVerdict::Allow { .. }
+        ));
+        assert!(matches!(
+            evaluate_tool_security(
+                &ro,
+                "bash",
+                &json!({"command": "git worktree add ./bad-wt HEAD"}),
+                &ws,
+                &ws,
+                &data
+            ),
+            GuardVerdict::Deny { .. }
+        ));
+
+        // 6. PTY tool also enforces the read-only git guard when active.
+        assert!(matches!(
+            evaluate_tool_security(
+                &guarded_ws,
+                "pty",
+                &json!({"action": "write", "input": "git stash\n"}),
+                &ws,
+                &ws,
+                &data
+            ),
+            GuardVerdict::Deny { .. }
+        ));
+
+        // 7. Env flag parser semantics.
+        assert!(parse_env_bool(Some("1")));
+        assert!(parse_env_bool(Some("TRUE")));
+        assert!(parse_env_bool(Some(" yes ")));
+        assert!(parse_env_bool(Some("on")));
+        assert!(!parse_env_bool(Some("0")));
+        assert!(!parse_env_bool(Some("false")));
+        assert!(!parse_env_bool(Some("")));
+        assert!(!parse_env_bool(None));
     }
 }
