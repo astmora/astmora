@@ -292,6 +292,8 @@ pub struct HubAutonomyPersistedState {
     pub budget_day: String,
     #[serde(default)]
     pub cycles_today: usize,
+    #[serde(default)]
+    pub error_cycles_today: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_self_heal_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

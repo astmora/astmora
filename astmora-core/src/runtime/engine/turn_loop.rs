@@ -288,6 +288,7 @@ impl Runtime {
             let mut last_assistant_seq = None;
             let mut empty_thinking_retries: u8 = 0;
             let mut premature_stop_nudges: u8 = 0;
+            let mut round_budget_warned = false;
             let mut attention_nudges: u8 = 0;
             let mut overflow_retries: u8 = 0;
             let mut force_trim_ratio: Option<f32> = None;
@@ -914,6 +915,7 @@ impl Runtime {
                         max_tool_rounds,
                         empty_thinking_retries: &mut empty_thinking_retries,
                         premature_stop_nudges: &mut premature_stop_nudges,
+                        round_budget_warned: &mut round_budget_warned,
                         attention_nudges: &mut attention_nudges,
                         turn_retries: &mut turn_retries,
                         turn_tool_calls: &mut turn_tool_calls,
@@ -954,6 +956,7 @@ impl Runtime {
                         max_tool_rounds,
                         empty_thinking_retries: &mut empty_thinking_retries,
                         premature_stop_nudges: &mut premature_stop_nudges,
+                        round_budget_warned: &mut round_budget_warned,
                         attention_nudges: &mut attention_nudges,
                         turn_retries: &mut turn_retries,
                         turn_tool_calls: &mut turn_tool_calls,

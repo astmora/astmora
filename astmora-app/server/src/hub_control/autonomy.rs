@@ -14,7 +14,7 @@ use astmora_core::domain::{
     HUB_MIND_SESSION_IDS, MAIN_SESSION_ID, MIND_OPS_SESSION_ID, MIND_STRATEGY_SESSION_ID,
     MIND_TACTICAL_SESSION_ID,
 };
-use astmora_core::llm::transport::probe_gateway_reachable_sync;
+use astmora_core::llm::{transport::probe_gateway_reachable_sync, LlmStore, ModelGroupConfig};
 
 use crate::{
     bus::notices::{AttentionLevel, NewNotice, ServiceNoticeLevel},
@@ -26,6 +26,12 @@ use crate::{
 use super::{
     gatekeeper::HubControlService,
     mind,
+    router_quota::{
+        collect_router_status_origins, evaluate_router_quota_throttling, extract_router_origin,
+        is_low_priority_autonomy_mode, probe_router_quota_async, probe_router_quota_sync,
+        select_low_priority_model, RouterQuotaSnapshot, RouterQuotaThrottlingDecision,
+        ROUTER_QUOTA_CACHE_TTL, ROUTER_QUOTA_PROBE_TIMEOUT,
+    },
     store::{
         HubAutonomyPersistedState, HubAutonomyPolicy, HubDecisionKind, HubDecisionRecord,
         HubDecisionStatus, HubDecisionStore,
@@ -167,6 +173,11 @@ pub struct HubSensorReport {
     /// `UNATTENDED_REVIEWING_THRESHOLD_SECS`（10 分钟）未被照看的任务。
     /// 断链时聚合进 `actionable_self_heal_alerts`，驱动自愈脑/统筹脑续派复测。
     pub unattended_reviewing_tasks: Vec<LaneIssueView>,
+    /// #97：Router `/api/status` 额度汇总快照（未对接或不可达时为 `None`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router_quota: Option<RouterQuotaSnapshot>,
+    /// #97：基于 Router 额度摘要的节流决策（normal / warn / restricted）。
+    pub router_quota_throttling: RouterQuotaThrottlingDecision,
 }
 
 struct ActiveRunDropGuard {
@@ -193,6 +204,159 @@ fn elapsed_at_least(last_iso: Option<&str>, interval_secs: u64, now: DateTime<Ut
 
 pub fn compute_error_backoff_secs(consecutive_errors: u32) -> u64 {
     (60u64 << consecutive_errors.saturating_sub(1).min(5)).min(1_800)
+}
+
+fn contains_http_status_code(lower: &str, code: &str) -> bool {
+    let has_http_context = lower.contains("http")
+        || lower.contains("upstream")
+        || lower.contains("status")
+        || lower.contains("gateway")
+        || lower.contains("server")
+        || lower.contains("provider")
+        || lower.contains("error")
+        || lower.contains("rate");
+    for (idx, _) in lower.match_indices(code) {
+        let prev_is_digit = idx > 0
+            && lower
+                .as_bytes()
+                .get(idx - 1)
+                .is_some_and(|b| b.is_ascii_digit());
+        let next_is_digit = lower
+            .as_bytes()
+            .get(idx + code.len())
+            .is_some_and(|b| b.is_ascii_digit());
+        if prev_is_digit || next_is_digit {
+            continue;
+        }
+        let prefix = &lower[..idx];
+        let direct_prefix = prefix.ends_with("http ")
+            || prefix.ends_with("http/")
+            || prefix.ends_with("status ")
+            || prefix.ends_with("status=")
+            || prefix.ends_with("status: ")
+            || prefix.ends_with("code ")
+            || prefix.ends_with("code=")
+            || prefix.ends_with("code: ")
+            || prefix.ends_with("error ")
+            || prefix.ends_with("upstream ");
+        if direct_prefix || has_http_context {
+            return true;
+        }
+    }
+    false
+}
+
+/// Pure classifier identifying transient upstream / infrastructure LLM cycle errors
+/// (HTTP 500/502/503/504/429, provider quota/plan caps such as MiniMax 2056, timeouts,
+/// and network/gateway reachability failures). These must NOT consume `cycles_today`
+/// effective daily budget while still incrementing error/backoff counters.
+pub fn is_transient_upstream_cycle_error(err_msg: &str) -> bool {
+    let trimmed = err_msg.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if astmora_core::llm::is_quota_billing_text(trimmed)
+        || astmora_core::llm::is_router_error_text(trimmed)
+        || astmora_core::llm::is_network_connect_text(trimmed)
+    {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if ["500", "502", "503", "504", "429"]
+        .iter()
+        .any(|code| contains_http_status_code(&lower, code))
+    {
+        return true;
+    }
+    [
+        "2056",
+        "token plan",
+        "用量上限",
+        "insufficient_quota",
+        "quota_exhausted",
+        "rate limit",
+        "rate_limit",
+        "too many requests",
+        "internal server error",
+        "bad gateway",
+        "service unavailable",
+        "gateway timeout",
+        "server_error",
+        "timed_out",
+        "timed out",
+        "timeout",
+        "deadline elapsed",
+        "connection refused",
+        "connection reset",
+        "connection closed",
+        "broken pipe",
+        "unexpected eof",
+        "network unreachable",
+        "host unreachable",
+        "no route to host",
+        "dns error",
+        "failed to lookup address",
+        "tls handshake",
+        "gateway unreachable",
+        "stream stalled",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+/// Applies the outcome of a single autonomous cycle to persisted daily budget and
+/// error-backoff state. Returns `true` when the failure was classified as a transient
+/// upstream/infrastructure error (which preserves `cycles_today` effective budget).
+pub fn apply_autonomy_cycle_outcome(
+    state: &mut HubAutonomyPersistedState,
+    mode: HubAutonomyMode,
+    outcome: Result<(), &str>,
+    status_str: &str,
+    summary: &str,
+    finished_at: DateTime<Utc>,
+) -> bool {
+    let finished_iso = finished_at.to_rfc3339();
+    let finished_day = finished_at.format("%Y-%m-%d").to_string();
+    if state.budget_day != finished_day {
+        state.budget_day = finished_day;
+        state.cycles_today = 0;
+        state.error_cycles_today = 0;
+    }
+    let transient_upstream_error = match outcome {
+        Ok(()) => {
+            state.cycles_today += 1;
+            state.consecutive_error_cycles = 0;
+            state.backoff_until = None;
+            match mode {
+                HubAutonomyMode::SelfHeal => state.last_self_heal_at = Some(finished_iso.clone()),
+                HubAutonomyMode::TacticalPlan => {
+                    state.last_tactical_at = Some(finished_iso.clone())
+                }
+                HubAutonomyMode::SelfReflect => state.last_reflect_at = Some(finished_iso.clone()),
+                HubAutonomyMode::StrategicExplore => {
+                    state.last_explore_at = Some(finished_iso.clone())
+                }
+            }
+            false
+        }
+        Err(err_msg) => {
+            let is_transient = is_transient_upstream_cycle_error(err_msg);
+            if !is_transient {
+                state.cycles_today += 1;
+            }
+            state.error_cycles_today = state.error_cycles_today.saturating_add(1);
+            state.consecutive_error_cycles = state.consecutive_error_cycles.saturating_add(1);
+            let backoff_secs = compute_error_backoff_secs(state.consecutive_error_cycles);
+            state.backoff_until =
+                Some((finished_at + chrono::Duration::seconds(backoff_secs as i64)).to_rfc3339());
+            is_transient
+        }
+    };
+    state.last_cycle_mode = Some(mode.as_str().to_owned());
+    state.last_cycle_status = Some(status_str.to_owned());
+    state.last_cycle_summary = Some(summary.to_owned());
+    state.last_cycle_at = Some(finished_iso);
+    transient_upstream_error
 }
 
 fn is_timestamp_newer_than(candidate: Option<&str>, reference: Option<&str>) -> bool {
@@ -306,6 +470,7 @@ pub fn select_due_mode(
         return Some(HubAutonomyMode::SelfReflect);
     }
     if !sensor.feature_freeze_active
+        && !sensor.router_quota_throttling.defer_strategic_explore
         && elapsed_at_least(
             state.last_explore_at.as_deref(),
             policy.explore_interval_secs,
@@ -553,8 +718,8 @@ impl HubControlService {
         // Proactive gateway reachability probe: surface LAN gateway outages
         // as L2 alerts BEFORE they cascade into 240s Triad step timeouts and
         // multi-agent circuit breakers (2026-12-08 incident root cause).
-        let unreachable_gateways =
-            detect_unreachable_gateways(self.0.runtime.llm_client().routable_gateway_urls());
+        let routable_gateways = self.0.runtime.llm_client().routable_gateway_urls();
+        let unreachable_gateways = detect_unreachable_gateways(routable_gateways);
         if !unreachable_gateways.is_empty() {
             // L2 user-facing notification (deduplicated): gateway outage must
             // be visible immediately, not discovered via cascading circuit
@@ -576,6 +741,16 @@ impl HubControlService {
             }
             health_alerts.push(format!("LLM 网关不可达（TCP 探测失败）：{}", detail));
         }
+        // #97: 轻量探测 Router `/api/status` 额度摘要（2s 超时 + 20s 缓存 + 优雅降级），
+        // 并将分级预警写入 `health_alerts`（不写入 `actionable_self_heal_alerts` 避免误唤自愈）。
+        let unreachable_origins: HashSet<String> = unreachable_gateways
+            .iter()
+            .filter_map(|entry| entry.split_once(": ").map(|(url, _)| url))
+            .filter_map(extract_router_origin)
+            .collect();
+        let router_quota = self.probe_router_quota_cached(&unreachable_origins);
+        let router_quota_throttling = evaluate_router_quota_throttling(router_quota.as_ref());
+        health_alerts.extend(router_quota_throttling.health_alerts.iter().cloned());
         // Task #62: quota/billing-exhausted models must produce a health_alert
         // and an L2 notice with actionable guidance even while the gateway is
         // healthy — the 2026-12-08 MiniMax 2056 incident failed silently for
@@ -672,7 +847,95 @@ impl HubControlService {
             feature_freeze_reasons,
             actionable_self_heal_alerts,
             unattended_reviewing_tasks,
+            router_quota,
+            router_quota_throttling,
         }
+    }
+
+    fn read_config_or_env(&self, keys: &[&str]) -> Vec<String> {
+        let mut out = Vec::new();
+        for key in keys {
+            if let Some(val) = self
+                .0
+                .config
+                .get_enabled_value(key)
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+            {
+                out.push(val);
+            } else if let Ok(val) = std::env::var(key) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_owned());
+                }
+            }
+        }
+        out
+    }
+
+    fn candidate_router_origins(&self, skip_origins: &HashSet<String>) -> Vec<String> {
+        let explicit = self.read_config_or_env(&["ASTMORA_ROUTER_URL", "ROUTER_URL"]);
+        let mut gateways = self.read_config_or_env(&[
+            "ASTMORA_LLM_BASE_URL",
+            "ASTMORA_NEXT_LLM_BASE_URL",
+            "OPENAI_BASE_URL",
+        ]);
+        gateways.extend(self.0.runtime.llm_client().routable_gateway_urls());
+        collect_router_status_origins(&explicit, &gateways)
+            .into_iter()
+            .filter(|origin| !skip_origins.contains(origin))
+            .collect()
+    }
+
+    fn probe_router_quota_cached(
+        &self,
+        skip_origins: &HashSet<String>,
+    ) -> Option<RouterQuotaSnapshot> {
+        let cached = self.0.router_quota_cache.lock().ok().and_then(|guard| {
+            guard.as_ref().and_then(|(ts, snap)| {
+                (ts.elapsed() < ROUTER_QUOTA_CACHE_TTL).then(|| snap.clone())
+            })
+        });
+        if let Some(snap) = cached {
+            return snap;
+        }
+        let origins = self.candidate_router_origins(skip_origins);
+        let probed = probe_router_quota_sync(&origins, ROUTER_QUOTA_PROBE_TIMEOUT);
+        if let Ok(mut guard) = self.0.router_quota_cache.lock() {
+            *guard = Some((Instant::now(), probed.clone()));
+        }
+        probed
+    }
+
+    async fn refresh_router_quota_async_if_stale(&self) {
+        let is_fresh = self.0.router_quota_cache.lock().ok().is_some_and(|guard| {
+            guard
+                .as_ref()
+                .is_some_and(|(ts, _)| ts.elapsed() < ROUTER_QUOTA_CACHE_TTL)
+        });
+        if is_fresh {
+            return;
+        }
+        let origins = self.candidate_router_origins(&HashSet::new());
+        let probed = probe_router_quota_async(&origins, ROUTER_QUOTA_PROBE_TIMEOUT).await;
+        if let Ok(mut guard) = self.0.router_quota_cache.lock() {
+            *guard = Some((Instant::now(), probed));
+        }
+    }
+
+    fn load_model_groups_best_effort(&self) -> Vec<ModelGroupConfig> {
+        LlmStore::from_shared(self.0.decisions.shared_db().clone())
+            .and_then(|store| store.list_model_groups())
+            .unwrap_or_default()
+    }
+
+    fn configured_lightweight_autonomy_model(&self) -> Option<String> {
+        self.read_config_or_env(&[
+            "ASTMORA_HUB_AUTONOMY_LIGHTWEIGHT_MODEL",
+            "ASTMORA_LIGHTWEIGHT_MODEL",
+        ])
+        .into_iter()
+        .next()
     }
 
     pub(super) fn resolve_effective_brain_model(
@@ -793,6 +1056,7 @@ impl HubControlService {
         };
 
         let _ = mind::ensure_mind_bootstrapped(self.workspace_root());
+        self.refresh_router_quota_async_if_stale().await;
         let sensor = self.sense_system();
         if !force && sensor.llm_all_degraded {
             return Ok(json!({ "ok": true, "skipped": "llm_degraded", "sensor": sensor }));
@@ -809,6 +1073,7 @@ impl HubControlService {
             if guard.budget_day != today {
                 guard.budget_day = today.clone();
                 guard.cycles_today = 0;
+                guard.error_cycles_today = 0;
             }
             if !force
                 && guard
@@ -851,6 +1116,23 @@ impl HubControlService {
                 "reasons": sensor.feature_freeze_reasons,
             }));
         }
+        if !force
+            && mode == HubAutonomyMode::StrategicExplore
+            && sensor.router_quota_throttling.defer_strategic_explore
+        {
+            return Ok(json!({
+                "ok": true,
+                "skipped": "router_quota_throttled",
+                "mode": mode.as_str(),
+                "reason": sensor
+                    .router_quota_throttling
+                    .throttle_reason
+                    .clone()
+                    .unwrap_or_else(|| "Router 额度吃紧，已自动暂缓非紧急探索脉冲".to_owned()),
+                "router_quota": sensor.router_quota,
+                "router_quota_throttling": sensor.router_quota_throttling,
+            }));
+        }
 
         let sid = if policy.fixed_brain_windows {
             mode.brain_session_id().to_owned()
@@ -861,8 +1143,47 @@ impl HubControlService {
                 &Uuid::new_v4().simple().to_string()[..8]
             )
         };
-        let brain_model_override = policy.model_for_brain(&sid).map(ToOwned::to_owned);
-        let effective_model = self.resolve_effective_brain_model(&policy, &sid);
+        let mut brain_model_override = policy.model_for_brain(&sid).map(ToOwned::to_owned);
+        let original_effective_model = self.resolve_effective_brain_model(&policy, &sid);
+        let mut effective_model = original_effective_model.clone();
+        let mut model_downgrade_reason: Option<String> = None;
+        if !force
+            && is_low_priority_autonomy_mode(mode)
+            && sensor.router_quota_throttling.downgrade_low_priority_model
+        {
+            let degraded_models: Vec<String> = sensor.llm_health["models"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|m| m["degraded"].as_bool().unwrap_or(false))
+                        .filter_map(|m| m["model_id"].as_str().map(ToOwned::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let model_groups = self.load_model_groups_best_effort();
+            let configured_light = self.configured_lightweight_autonomy_model();
+            if let Some(selected) = select_low_priority_model(
+                &effective_model,
+                &sensor.router_quota_throttling,
+                sensor.router_quota.as_ref(),
+                &model_groups,
+                &sensor.llm_healthy_models,
+                &degraded_models,
+                &sensor.quota_exhausted_models,
+                configured_light.as_deref(),
+            ) {
+                tracing::info!(
+                    mode = mode.as_str(),
+                    from_model = %effective_model,
+                    to_model = %selected.model_id,
+                    reason = %selected.reason,
+                    "hub autonomy downgraded low-priority pulse model due to Router quota throttling"
+                );
+                effective_model = selected.model_id.clone();
+                brain_model_override = Some(selected.model_id);
+                model_downgrade_reason = Some(selected.reason);
+            }
+        }
         if !force
             && !effective_model.is_empty()
             && sensor
@@ -926,8 +1247,6 @@ impl HubControlService {
         };
 
         let finished_at = Utc::now();
-        let finished_iso = finished_at.to_rfc3339();
-        let finished_day = finished_at.format("%Y-%m-%d").to_string();
         let (decision_status, status_str, summary) = match &outcome {
             Ok(out) => {
                 let text = out.content.trim();
@@ -955,49 +1274,25 @@ impl HubControlService {
             ),
         };
 
-        let next_state = {
+        let (next_state, transient_upstream_error) = {
             let mut guard = self
                 .0
                 .autonomy_state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if guard.budget_day != finished_day {
-                guard.budget_day = finished_day;
-                guard.cycles_today = 0;
-            }
-            if outcome.is_ok() {
-                guard.cycles_today += 1;
-                guard.consecutive_error_cycles = 0;
-                guard.backoff_until = None;
-                match mode {
-                    HubAutonomyMode::SelfHeal => {
-                        guard.last_self_heal_at = Some(finished_iso.clone())
-                    }
-                    HubAutonomyMode::TacticalPlan => {
-                        guard.last_tactical_at = Some(finished_iso.clone())
-                    }
-                    HubAutonomyMode::SelfReflect => {
-                        guard.last_reflect_at = Some(finished_iso.clone())
-                    }
-                    HubAutonomyMode::StrategicExplore => {
-                        guard.last_explore_at = Some(finished_iso.clone())
-                    }
-                }
-            } else {
-                // Upstream errors / timeouts must not consume daily effective budget or
-                // advance normal mode timestamps; instead apply exponential error backoff.
-                guard.consecutive_error_cycles =
-                    guard.consecutive_error_cycles.saturating_add(1);
-                let backoff_secs = compute_error_backoff_secs(guard.consecutive_error_cycles);
-                guard.backoff_until = Some(
-                    (finished_at + chrono::Duration::seconds(backoff_secs as i64)).to_rfc3339(),
-                );
-            }
-            guard.last_cycle_mode = Some(mode.as_str().to_owned());
-            guard.last_cycle_status = Some(status_str.to_owned());
-            guard.last_cycle_summary = Some(summary.clone());
-            guard.last_cycle_at = Some(finished_iso);
-            guard.clone()
+            let outcome_ref = match &outcome {
+                Ok(_) => Ok(()),
+                Err(err) => Err(err.as_str()),
+            };
+            let is_transient = apply_autonomy_cycle_outcome(
+                &mut guard,
+                mode,
+                outcome_ref,
+                status_str,
+                &summary,
+                finished_at,
+            );
+            (guard.clone(), is_transient)
         };
 
         if let Err(err) = HubDecisionStore::save_autonomy_state(&self.0.config, &next_state) {
@@ -1015,6 +1310,12 @@ impl HubControlService {
                 "trigger_reason": trigger_reason,
                 "force": force,
                 "health_alerts": sensor.health_alerts,
+                "transient_upstream_error": transient_upstream_error,
+                "router_quota_severity": sensor.router_quota_throttling.severity,
+                "model_downgraded": model_downgrade_reason.is_some(),
+                "downgraded_from_model": model_downgrade_reason.as_ref().map(|_| &original_effective_model),
+                "downgraded_to_model": model_downgrade_reason.as_ref().map(|_| &effective_model),
+                "model_downgrade_reason": model_downgrade_reason,
             }),
             summary.clone(),
             false,
@@ -1029,6 +1330,10 @@ impl HubControlService {
             "session_id": sid,
             "fixed_brain": policy.fixed_brain_windows,
             "status": status_str,
+            "transient_upstream_error": transient_upstream_error,
+            "model_downgraded": model_downgrade_reason.is_some(),
+            "effective_model": effective_model,
+            "model_downgrade_reason": model_downgrade_reason,
             "summary": summary,
             "state": next_state,
         }))
@@ -1158,6 +1463,23 @@ fn build_autonomy_cycle_prompt(
         String::new()
     };
 
+    let quota_throttle_note = if sensor.router_quota_throttling.defer_strategic_explore
+        || sensor.router_quota_throttling.downgrade_low_priority_model
+    {
+        format!(
+            "\n\n### [Router 额度节流已激活]\n\
+             - {}\n\
+             - 约束：请保持本轮执行简洁，不发起非紧急探索型长链任务，优先保留高阶额度给主人对话与高优研发。",
+            sensor
+                .router_quota_throttling
+                .throttle_reason
+                .as_deref()
+                .unwrap_or("Router 额度吃紧，已启用低优后台任务降档节流")
+        )
+    } else {
+        String::new()
+    };
+
     format!(
         "[智能中枢自主大脑 · {}]\n\
          - 模式：`{}`\n\
@@ -1167,7 +1489,7 @@ fn build_autonomy_cycle_prompt(
          {mind_files}\n\n\
          ### 当前 0-Token 实时传感器快照\n\
          ```json\n{sensor_json}\n```\n\n\
-         {mode_instructions}{central_note}{freeze_note}\n\n\
+         {mode_instructions}{central_note}{freeze_note}{quota_throttle_note}\n\n\
          ### 铁律与安全红线\n\
          - 绝不执行 `git push`、绝不直接修改 Prod（`promote-prod` 需人类拍板）、绝不越过安全审批红线；\n\
          - 不直接替项目研发专家长期写业务代码，重工程交付一律经 `hub_manage_tasks` 或 `hub_orchestrate` 委派；\n\
@@ -1182,8 +1504,9 @@ fn build_autonomy_cycle_prompt(
 #[cfg(test)]
 mod tests {
     use super::{
-        compute_error_backoff_secs, probe_git_dirty_repos, select_due_mode, HubAutonomyMode,
-        HubSensorReport,
+        apply_autonomy_cycle_outcome, compute_error_backoff_secs,
+        is_transient_upstream_cycle_error, probe_git_dirty_repos, select_due_mode,
+        HubAutonomyMode, HubSensorReport,
     };
     use crate::hub_control::store::{HubAutonomyPersistedState, HubAutonomyPolicy};
     use chrono::{DateTime, Duration, Utc};
@@ -1280,6 +1603,94 @@ mod tests {
     }
 
     #[test]
+    fn select_due_mode_defers_strategic_explore_on_router_quota_throttle_and_unfreezes_on_recovery()
+    {
+        use crate::hub_control::router_quota::{
+            evaluate_router_quota_throttling, parse_router_status_json,
+        };
+        use serde_json::json;
+
+        let now = Utc::now();
+        let policy = HubAutonomyPolicy::autonomous_default();
+        let mut explore_due_state = fresh_recent_state(now);
+        explore_due_state.last_explore_at = Some((now - Duration::days(3)).to_rfc3339());
+
+        // 1. Warn 态：写入 health_alerts，但不阻塞 StrategicExplore
+        let warn_snap = parse_router_status_json(
+            "http://127.0.0.1:20168",
+            &json!({
+                "alerts": [{ "upstream": "minimax-main", "level": "warn" }],
+                "depleted_upstreams": [],
+                "recommended_tier": "normal"
+            }),
+        )
+        .unwrap();
+        let warn_decision = evaluate_router_quota_throttling(Some(&warn_snap));
+        let warn_sensor = HubSensorReport {
+            health_alerts: warn_decision.health_alerts.clone(),
+            router_quota: Some(warn_snap),
+            router_quota_throttling: warn_decision,
+            ..Default::default()
+        };
+        assert_eq!(
+            select_due_mode(&policy, &explore_due_state, &warn_sensor, now),
+            Some(HubAutonomyMode::StrategicExplore)
+        );
+
+        // 2. Restricted 态：自动暂缓 StrategicExplore，且不误触发 SelfHeal
+        let restricted_snap = parse_router_status_json(
+            "http://127.0.0.1:20168",
+            &json!({
+                "alerts": [{ "upstream": "minimax-main", "level": "exhausted" }],
+                "depleted_upstreams": [{ "upstream": "minimax-main" }],
+                "recommended_tier": "restricted"
+            }),
+        )
+        .unwrap();
+        let restricted_decision = evaluate_router_quota_throttling(Some(&restricted_snap));
+        let restricted_sensor = HubSensorReport {
+            health_alerts: restricted_decision.health_alerts.clone(),
+            router_quota: Some(restricted_snap),
+            router_quota_throttling: restricted_decision,
+            ..Default::default()
+        };
+        assert_eq!(
+            select_due_mode(&policy, &explore_due_state, &restricted_sensor, now),
+            None
+        );
+
+        // 同时：当 SelfReflect 到期时仍允许执行（后续在 run_autonomy_cycle 中降档选型）
+        let mut reflect_due_state = explore_due_state.clone();
+        reflect_due_state.last_reflect_at = Some((now - Duration::hours(8)).to_rfc3339());
+        assert_eq!(
+            select_due_mode(&policy, &reflect_due_state, &restricted_sensor, now),
+            Some(HubAutonomyMode::SelfReflect)
+        );
+
+        // 3. 额度恢复 normal 后自动解冻，StrategicExplore 恢复可调度
+        let recovered_snap = parse_router_status_json(
+            "http://127.0.0.1:20168",
+            &json!({
+                "alerts": [],
+                "depleted_upstreams": [],
+                "recommended_tier": "normal"
+            }),
+        )
+        .unwrap();
+        let recovered_decision = evaluate_router_quota_throttling(Some(&recovered_snap));
+        let recovered_sensor = HubSensorReport {
+            health_alerts: recovered_decision.health_alerts.clone(),
+            router_quota: Some(recovered_snap),
+            router_quota_throttling: recovered_decision,
+            ..Default::default()
+        };
+        assert_eq!(
+            select_due_mode(&policy, &explore_due_state, &recovered_sensor, now),
+            Some(HubAutonomyMode::StrategicExplore)
+        );
+    }
+
+    #[test]
     fn error_backoff_scales_exponentially_with_cap() {
         assert_eq!(compute_error_backoff_secs(1), 60);
         assert_eq!(compute_error_backoff_secs(2), 120);
@@ -1324,5 +1735,122 @@ mod tests {
         assert_eq!(debts.len(), 1);
         assert_eq!(debts[0].repo, "repo-a");
         assert_eq!(debts[0].dirty_files, 2);
+    }
+
+    #[test]
+    fn transient_upstream_cycle_error_classifier_covers_infra_and_quota_only() {
+        // Positive cases: HTTP 5xx/429, MiniMax 2056 quota, timeout, network failures
+        assert!(is_transient_upstream_cycle_error(
+            r#"storage error: upstream http 500: {"error":{"message":"已达到 Token Plan 用量上限 (2056)","code":"server_error"}}"#
+        ));
+        assert!(is_transient_upstream_cycle_error("upstream http 502: Bad Gateway"));
+        assert!(is_transient_upstream_cycle_error("HTTP 503 Service Unavailable"));
+        assert!(is_transient_upstream_cycle_error("status 504 gateway timeout"));
+        assert!(is_transient_upstream_cycle_error("upstream http 429: rate_limit_exceeded"));
+        assert!(is_transient_upstream_cycle_error("2056 token plan limit reached"));
+        assert!(is_transient_upstream_cycle_error("timed_out"));
+        assert!(is_transient_upstream_cycle_error("tcp connect error: connection refused"));
+        assert!(is_transient_upstream_cycle_error("network unreachable"));
+        assert!(is_transient_upstream_cycle_error("No route to host"));
+
+        // Negative cases: local/business errors must not be misclassified as transient upstream
+        assert!(!is_transient_upstream_cycle_error(""));
+        assert!(!is_transient_upstream_cycle_error("invalid mode: unknown"));
+        assert!(!is_transient_upstream_cycle_error("permission denied writing EXECUTION_PLAN.md"));
+        assert!(!is_transient_upstream_cycle_error("json parse failure on task_5001"));
+        assert!(!is_transient_upstream_cycle_error("record id 42900 missing"));
+    }
+
+    #[test]
+    fn upstream_500_and_2056_failures_preserve_daily_budget_while_applying_backoff() {
+        let now = Utc::now();
+        let mut state = HubAutonomyPersistedState {
+            budget_day: now.format("%Y-%m-%d").to_string(),
+            cycles_today: 2,
+            ..Default::default()
+        };
+
+        // Simulate 24 consecutive MiniMax 2056 / HTTP 500 upstream errors
+        for i in 1..=24u32 {
+            let t = now + Duration::minutes(i as i64);
+            let is_transient = apply_autonomy_cycle_outcome(
+                &mut state,
+                HubAutonomyMode::TacticalPlan,
+                Err(r#"upstream http 500: {"error":{"message":"已达到 Token Plan 用量上限 (2056)","code":"server_error"}}"#),
+                "error",
+                "自主循环执行异常",
+                t,
+            );
+            assert!(is_transient);
+            assert_eq!(
+                state.cycles_today, 2,
+                "transient upstream failure #{i} must not consume cycles_today"
+            );
+            assert_eq!(state.error_cycles_today, i as usize);
+            assert_eq!(state.consecutive_error_cycles, i);
+            assert!(state.backoff_until.is_some());
+            assert!(
+                state.last_tactical_at.is_none(),
+                "failed cycle must not advance normal mode timestamp"
+            );
+        }
+
+        // Backoff blocks immediate re-entry before backoff_until
+        let policy = HubAutonomyPolicy::autonomous_default();
+        assert_eq!(
+            select_due_mode(
+                &policy,
+                &state,
+                &HubSensorReport::default(),
+                now + Duration::minutes(25),
+            ),
+            None
+        );
+
+        // Once upstream recovers, effective daily budget is still available and resets backoff
+        let recovery_time = now + Duration::hours(2);
+        let is_transient = apply_autonomy_cycle_outcome(
+            &mut state,
+            HubAutonomyMode::TacticalPlan,
+            Ok(()),
+            "auto_resolved",
+            "完成自主循环",
+            recovery_time,
+        );
+        assert!(!is_transient);
+        assert_eq!(state.cycles_today, 3);
+        assert_eq!(state.error_cycles_today, 24);
+        assert_eq!(state.consecutive_error_cycles, 0);
+        assert!(state.backoff_until.is_none());
+        assert_eq!(state.last_tactical_at.as_deref(), Some(recovery_time.to_rfc3339().as_str()));
+
+        // Non-upstream local failure still counts against daily cycles and triggers backoff
+        let local_err_time = recovery_time + Duration::minutes(5);
+        let is_transient = apply_autonomy_cycle_outcome(
+            &mut state,
+            HubAutonomyMode::SelfHeal,
+            Err("permission denied writing EXECUTION_PLAN.md"),
+            "error",
+            "本地配置异常",
+            local_err_time,
+        );
+        assert!(!is_transient);
+        assert_eq!(state.cycles_today, 4);
+        assert_eq!(state.error_cycles_today, 25);
+        assert_eq!(state.consecutive_error_cycles, 1);
+        assert!(state.backoff_until.is_some());
+
+        // Day rollover resets both cycles_today and error_cycles_today
+        let next_day = local_err_time + Duration::days(1);
+        apply_autonomy_cycle_outcome(
+            &mut state,
+            HubAutonomyMode::TacticalPlan,
+            Ok(()),
+            "auto_resolved",
+            "次日首轮",
+            next_day,
+        );
+        assert_eq!(state.cycles_today, 1);
+        assert_eq!(state.error_cycles_today, 0);
     }
 }

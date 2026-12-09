@@ -178,6 +178,8 @@ pub(super) struct HubControlInner {
     approval_reviewing: Mutex<HashSet<String>>,
     approval_escalated_meta: Mutex<HashMap<String, (Option<String>, Option<String>)>>,
     pub(super) dirty_repo_cache: Mutex<Option<(Instant, Vec<super::autonomy::DirtyRepoDebt>)>>,
+    pub(super) router_quota_cache:
+        Mutex<Option<(Instant, Option<super::router_quota::RouterQuotaSnapshot>)>>,
 }
 
 impl HubControlService {
@@ -219,6 +221,7 @@ impl HubControlService {
             approval_reviewing: Mutex::new(HashSet::new()),
             approval_escalated_meta: Mutex::new(HashMap::new()),
             dirty_repo_cache: Mutex::new(None),
+            router_quota_cache: Mutex::new(None),
         })))
     }
 

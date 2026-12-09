@@ -18106,3 +18106,291 @@ async fn hub_delegate_dedupe_gate_rejects_active_and_allows_completed_same_card(
         "allowed re-dispatch must actually run the specialist"
     );
 }
+
+#[tokio::test]
+async fn premature_transition_fragment_nudges_once_and_does_not_affect_normal_short_replies() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct ScriptedRepliesLlm {
+        replies: Mutex<std::collections::VecDeque<String>>,
+        calls: AtomicUsize,
+        saw_continuation_nudge: AtomicBool,
+    }
+    #[async_trait]
+    impl LlmClient for ScriptedRepliesLlm {
+        async fn complete(
+            &self,
+            req: CompletionRequest,
+            _events: Option<EventSink>,
+            _cancel: Option<&mut watch::Receiver<bool>>,
+        ) -> Result<CompletionResponse, LlmError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if req
+                .messages
+                .iter()
+                .any(|m| m.content.contains("[System continuation]"))
+            {
+                self.saw_continuation_nudge.store(true, Ordering::SeqCst);
+            }
+            let content = self
+                .replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| "fallback".to_owned());
+            Ok(CompletionResponse {
+                id: "scripted-reply".into(),
+                model: req.model,
+                provider_id: "mock".into(),
+                content,
+                ..Default::default()
+            })
+        }
+    }
+
+    // Case A: #74 transitional fragment triggers 1 continuation nudge and completes with final answer.
+    let tmp_a = tempdir().unwrap();
+    let llm_a = Arc::new(ScriptedRepliesLlm {
+        replies: Mutex::new(std::collections::VecDeque::from([
+            "现在读 ChatScrollPolicy.kt：".to_owned(),
+            "已完成检查，确认滚动策略无回归。".to_owned(),
+        ])),
+        calls: AtomicUsize::new(0),
+        saw_continuation_nudge: AtomicBool::new(false),
+    });
+    let (rt_a, _ws_a) =
+        build_custom_runtime_for_test(&tmp_a, llm_a.clone(), CompactPolicy::default());
+    let out_a = rt_a
+        .run_turn(
+            TurnRequest {
+                agent_id: HUB_AGENT_ID.into(),
+                session_id: MAIN_SESSION_ID.into(),
+                message: "检查 ChatScrollPolicy.kt 滚动策略".into(),
+                images: vec![],
+                model_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(llm_a.calls.load(Ordering::SeqCst), 2);
+    assert!(llm_a.saw_continuation_nudge.load(Ordering::SeqCst));
+    assert_eq!(out_a.content, "已完成检查，确认滚动策略无回归。");
+
+    // Case B: Hard cap of 1 continuation nudge per turn — consecutive fragments must not loop.
+    let tmp_b = tempdir().unwrap();
+    let llm_b = Arc::new(ScriptedRepliesLlm {
+        replies: Mutex::new(std::collections::VecDeque::from([
+            "现在读 ChatScrollPolicy.kt：".to_owned(),
+            "接下来我来看 MainActivity.kt：".to_owned(),
+            "should never be reached".to_owned(),
+        ])),
+        calls: AtomicUsize::new(0),
+        saw_continuation_nudge: AtomicBool::new(false),
+    });
+    let (rt_b, _ws_b) =
+        build_custom_runtime_for_test(&tmp_b, llm_b.clone(), CompactPolicy::default());
+    let out_b = rt_b
+        .run_turn(
+            TurnRequest {
+                agent_id: HUB_AGENT_ID.into(),
+                session_id: MAIN_SESSION_ID.into(),
+                message: "继续检查".into(),
+                images: vec![],
+                model_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        llm_b.calls.load(Ordering::SeqCst),
+        2,
+        "continuation nudge must be capped strictly at 1 per turn"
+    );
+    assert_eq!(out_b.content, "接下来我来看 MainActivity.kt：");
+
+    // Case C: Normal short replies ("5", "好的", "已完成") must never trigger a continuation nudge.
+    for short_reply in ["5", "好的", "已完成"] {
+        let tmp_c = tempdir().unwrap();
+        let llm_c = Arc::new(ScriptedRepliesLlm {
+            replies: Mutex::new(std::collections::VecDeque::from([short_reply.to_owned()])),
+            calls: AtomicUsize::new(0),
+            saw_continuation_nudge: AtomicBool::new(false),
+        });
+        let (rt_c, _ws_c) =
+            build_custom_runtime_for_test(&tmp_c, llm_c.clone(), CompactPolicy::default());
+        let out_c = rt_c
+            .run_turn(
+                TurnRequest {
+                    agent_id: HUB_AGENT_ID.into(),
+                    session_id: MAIN_SESSION_ID.into(),
+                    message: "直接回复结果".into(),
+                    images: vec![],
+                    model_override: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            llm_c.calls.load(Ordering::SeqCst),
+            1,
+            "normal short reply `{short_reply}` must finish in 1 call"
+        );
+        assert!(
+            !llm_c.saw_continuation_nudge.load(Ordering::SeqCst),
+            "normal short reply `{short_reply}` must not trigger continuation nudge"
+        );
+        assert_eq!(out_c.content, short_reply);
+    }
+}
+
+#[tokio::test]
+async fn round_budget_85_percent_warning_injected_once_in_tool_loop() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct MockStepToolProvider;
+    #[async_trait]
+    impl crate::runtime::ToolProvider for MockStepToolProvider {
+        fn id(&self) -> &str {
+            "mock-step-probe"
+        }
+
+        fn tools_for_session(
+            &self,
+            _agent: &crate::domain::AgentConfig,
+            _kind: SessionKind,
+        ) -> Vec<crate::llm::ToolDefinition> {
+            vec![crate::llm::ToolDefinition {
+                name: "step_probe".to_owned(),
+                description: "No-op probe for round budget test".to_owned(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": { "step": { "type": "integer" } },
+                    "required": ["step"]
+                }),
+            }]
+        }
+
+        async fn execute(
+            &self,
+            _ctx: &crate::runtime::ToolContext,
+            name: &str,
+            arguments: &Value,
+        ) -> Option<crate::runtime::ToolExecutionOutput> {
+            if name == "step_probe" {
+                Some(crate::runtime::ToolExecutionOutput::ok_json(json!({
+                    "ok": true,
+                    "args": arguments
+                })))
+            } else {
+                None
+            }
+        }
+    }
+
+    struct BudgetProbeLlm {
+        step: AtomicUsize,
+        soft_warning_counts_per_round: Mutex<Vec<(usize, usize)>>,
+    }
+    #[async_trait]
+    impl LlmClient for BudgetProbeLlm {
+        async fn complete(
+            &self,
+            req: CompletionRequest,
+            _events: Option<EventSink>,
+            _cancel: Option<&mut watch::Receiver<bool>>,
+        ) -> Result<CompletionResponse, LlmError> {
+            let cur = self.step.fetch_add(1, Ordering::SeqCst);
+            let soft_warn_count = req
+                .messages
+                .iter()
+                .filter(|m| m.content.contains("[System wrap-up]") && m.content.contains("~85%"))
+                .count();
+            self.soft_warning_counts_per_round
+                .lock()
+                .unwrap()
+                .push((cur, soft_warn_count));
+            // Hub Main max_tool_rounds = 32 -> 85% threshold = (32 * 85) / 100 = 27.
+            // Execute 28 tool rounds (0..=27) so round 27 sees the warning and round 28
+            // proves it is not injected a second time, then finish cleanly on round 28.
+            if cur <= 27 {
+                Ok(CompletionResponse {
+                    id: format!("step-{cur}"),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    content: String::new(),
+                    tool_calls: vec![crate::llm::ToolCall {
+                        id: format!("call_step_{cur}"),
+                        name: "step_probe".to_owned(),
+                        arguments: json!({ "step": cur }),
+                    }],
+                    ..Default::default()
+                })
+            } else {
+                Ok(CompletionResponse {
+                    id: "step-done".into(),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    content: "已按 85% 轮次预警收敛并输出最终交付报告。".to_owned(),
+                    ..Default::default()
+                })
+            }
+        }
+    }
+
+    let tmp = tempdir().unwrap();
+    let llm = Arc::new(BudgetProbeLlm {
+        step: AtomicUsize::new(0),
+        soft_warning_counts_per_round: Mutex::new(Vec::new()),
+    });
+    let (rt, _ws) = build_custom_runtime_for_test(&tmp, llm.clone(), CompactPolicy::default());
+    rt.extensions()
+        .register_tool_provider(Arc::new(MockStepToolProvider));
+
+    let out = rt
+        .run_turn(
+            TurnRequest {
+                agent_id: HUB_AGENT_ID.into(),
+                session_id: MAIN_SESSION_ID.into(),
+                message: "执行多轮检查并在预警后收敛".into(),
+                images: vec![],
+                model_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.content, "已按 85% 轮次预警收敛并输出最终交付报告。");
+
+    let counts = llm.soft_warning_counts_per_round.lock().unwrap().clone();
+    assert_eq!(counts.len(), 29);
+    // Rounds 0..=26: not yet at 85% -> 0 warnings
+    for (r, c) in &counts[..=26] {
+        assert_eq!(*c, 0, "round {r} must not have 85% warning yet");
+    }
+    // Round 27 (after 27 completed rounds = 85% of 32): warning injected once
+    assert_eq!(counts[27], (27, 1), "round 27 must see 85% warning once");
+    // Round 28: ephemeral wrap-up from round 27 is pruned by context assembly,
+    // and no duplicate 85% warning is injected on round 27's tail.
+    assert_eq!(
+        counts[28],
+        (28, 0),
+        "round 28 must not receive a duplicate 85% warning"
+    );
+    let session = rt
+        .sessions()
+        .get(HUB_AGENT_ID, MAIN_SESSION_ID)
+        .await
+        .unwrap();
+    let persisted_soft_warnings = session
+        .entries
+        .iter()
+        .filter(|e| e.content.contains("[System wrap-up]") && e.content.contains("~85%"))
+        .count();
+    assert_eq!(
+        persisted_soft_warnings, 1,
+        "session history must record exactly one 85% round budget warning per turn"
+    );
+}

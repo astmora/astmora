@@ -21,6 +21,7 @@ pub(super) struct RoundLoopState<'a> {
     pub(super) max_tool_rounds: usize,
     pub(super) empty_thinking_retries: &'a mut u8,
     pub(super) premature_stop_nudges: &'a mut u8,
+    pub(super) round_budget_warned: &'a mut bool,
     pub(super) attention_nudges: &'a mut u8,
     pub(super) turn_retries: &'a mut usize,
     pub(super) turn_tool_calls: &'a mut usize,
@@ -42,37 +43,88 @@ pub(super) enum WrapUpLevel {
     FinalCritical,
 }
 
+/// Pure predicate for the 85% soft round budget convergence warning.
+/// Returns true at most once per turn when `max_rounds >= 8` and `round`
+/// has reached the 85% threshold (`round >= (max_rounds * 85) / 100`).
+pub(super) fn should_inject_round_budget_warning(
+    round: usize,
+    max_rounds: usize,
+    already_warned: bool,
+) -> bool {
+    !already_warned && max_rounds >= 8 && round >= (max_rounds * 85) / 100
+}
+
 /// Decides whether to inject a general wrap-up nudge for non-Triad, non-compact sessions
 /// approaching `max_tool_rounds`. Gives two escalating checkpoints: an early ~85% soft
-/// convergence warning and a final warning with 2 tool rounds remaining.
+/// convergence warning (guarded by `already_warned` so skipped boundary rounds still catch
+/// up and the warning fires at most once per turn) and a final warning with 2 tool rounds
+/// remaining.
 pub(super) fn should_inject_general_wrap_up_nudge(
     kind: SessionKind,
     round: usize,
     max_tool_rounds: usize,
+    already_warned: bool,
 ) -> Option<WrapUpLevel> {
     if matches!(kind, SessionKind::Review | SessionKind::Compact) || max_tool_rounds < 8 {
         return None;
     }
     let final_round = max_tool_rounds.saturating_sub(3);
-    let soft_round = ((max_tool_rounds * 85) / 100).saturating_sub(1);
     if round == final_round {
         Some(WrapUpLevel::FinalCritical)
-    } else if round == soft_round && soft_round < final_round {
+    } else if round < final_round
+        && should_inject_round_budget_warning(
+            round.saturating_add(1),
+            max_tool_rounds,
+            already_warned,
+        )
+    {
         Some(WrapUpLevel::Soft85Percent)
     } else {
         None
     }
 }
 
-/// Detects short transitional prose where an agent announces a next step without
-/// emitting a tool call or delivering a verified final result. Conservative by design
-/// so finished summaries, clarifying questions, code blocks, and direct answers never retry.
-pub(super) fn looks_like_premature_transitional_stop(content: &str) -> bool {
-    let trimmed = content.trim();
-    if trimmed.is_empty() || trimmed.chars().count() > 280 {
+fn has_delivery_list_or_heading_structure(trimmed: &str) -> bool {
+    trimmed.lines().any(|line| {
+        let s = line.trim_start();
+        if s.starts_with("- ")
+            || s.starts_with("* ")
+            || s.starts_with("• ")
+            || s.starts_with("# ")
+            || s.starts_with("## ")
+            || s.starts_with("### ")
+            || s.starts_with("| ")
+        {
+            return true;
+        }
+        let bytes = s.as_bytes();
+        let digit_count = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+        digit_count > 0
+            && digit_count <= 3
+            && bytes
+                .get(digit_count)
+                .is_some_and(|&b| b == b'.' || b == b')')
+            && bytes.get(digit_count + 1) == Some(&b' ')
+    })
+}
+
+/// Pure predicate detecting short unfinished transitional fragments where the model
+/// announces a next inspection/read/check step without emitting `tool_calls` or
+/// delivering a final result (e.g. `现在读 ChatScrollPolicy.kt：`, `现在我来检查...`,
+/// `Let me check:`). Conservative by design so short answers (`5`, `好的`, `已完成`),
+/// clarifying questions, code blocks, and list deliverables never trigger a nudge.
+pub(super) fn is_premature_transition_fragment(text: &str) -> bool {
+    let trimmed = text.trim();
+    let char_len = trimmed.chars().count();
+    if trimmed.is_empty() || char_len > 160 {
         return false;
     }
-    if trimmed.contains("```") || trimmed.contains('?') || trimmed.contains('？') {
+    if trimmed.contains("```")
+        || trimmed.contains('?')
+        || trimmed.contains('？')
+        || trimmed.contains("\n\n")
+        || has_delivery_list_or_heading_structure(trimmed)
+    {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
@@ -80,6 +132,8 @@ pub(super) fn looks_like_premature_transitional_stop(content: &str) -> bool {
         "已完成",
         "已修复",
         "已解决",
+        "已处理",
+        "已验证",
         "总结",
         "结论",
         "汇总",
@@ -105,23 +159,33 @@ pub(super) fn looks_like_premature_transitional_stop(content: &str) -> bool {
         return false;
     }
 
-    let ends_with_continuation_punct = trimmed.ends_with(':')
-        || trimmed.ends_with('：')
-        || trimmed.ends_with("...")
-        || trimmed.ends_with('…');
-    if ends_with_continuation_punct {
+    let ends_with_colon = trimmed.ends_with(':') || trimmed.ends_with('：');
+    if ends_with_colon
+        && char_len >= 4
+        && !matches!(lower.as_str(), "http:" | "https:" | "file:" | "ftp:")
+    {
+        return true;
+    }
+
+    let ends_with_ellipsis = trimmed.ends_with("...") || trimmed.ends_with('…');
+    if ends_with_ellipsis {
         const ACTION_WORDS: &[&str] = &[
             "我先",
             "我去",
+            "我来",
             "接下来",
             "下面我",
             "现在我",
+            "现在读",
+            "现在看",
+            "现在查",
             "让我",
             "准备",
             "开始",
             "继续",
             "先看",
             "先查",
+            "先读",
             "检查",
             "查看",
             "修改",
@@ -130,6 +194,7 @@ pub(super) fn looks_like_premature_transitional_stop(content: &str) -> bool {
             "执行",
             "测试",
             "读取",
+            "读一下",
             "排查",
             "let me",
             "i will",
@@ -148,29 +213,64 @@ pub(super) fn looks_like_premature_transitional_stop(content: &str) -> bool {
         }
     }
 
-    if !trimmed.contains("\n\n") && trimmed.chars().count() <= 120 {
-        const ACTION_PREFIXES: &[&str] = &[
+    if char_len <= 120 {
+        const TRANSITION_PREFIXES: &[&str] = &[
+            "现在我来检查",
+            "现在我来看",
+            "现在我来",
+            "现在我先",
+            "现在开始",
+            "现在读",
+            "现在去读",
+            "现在查看",
+            "现在检查",
+            "接下来我来看",
+            "接下来我来",
+            "接下来我",
+            "接下来读",
+            "接下来检查",
+            "接下来查看",
             "我先去",
             "我先看",
             "我先查",
-            "接下来我",
+            "我先读",
+            "我来检查",
+            "我来看一下",
+            "我来读",
             "下面我先",
             "下面我将",
-            "现在我先",
-            "现在开始",
+            "下面我来",
             "让我先",
+            "让我检查",
+            "让我查看",
+            "让我读",
+            "让我看",
             "好的，我先",
             "好的, 我先",
             "好，我先",
             "收到，我先",
-            "let me ",
+            "let me check",
+            "let me inspect",
+            "let me read",
+            "let me look",
+            "let me run",
+            "let me open",
+            "let me search",
+            "let me grep",
+            "let me verify",
+            "let me test",
+            "let me edit",
+            "let me fix",
+            "let me trace",
+            "let me examine",
             "i'll now ",
             "i will now ",
             "now let me ",
             "next, i will ",
             "next i'll ",
+            "next i will ",
         ];
-        if ACTION_PREFIXES.iter().any(|p| lower.starts_with(p)) {
+        if TRANSITION_PREFIXES.iter().any(|p| lower.starts_with(p)) {
             return true;
         }
     }
@@ -258,12 +358,11 @@ impl Runtime {
         let eligible_for_premature_guard = !matches!(
             state.session.kind,
             SessionKind::Compact | SessionKind::Review
-        ) && (matches!(state.session.kind, SessionKind::Fork | SessionKind::Background)
-            || (!state.agent.is_hub && *state.turn_tool_calls > 0));
+        );
         if eligible_for_premature_guard
             && *state.premature_stop_nudges < 1
-            && state.round + 2 < state.max_tool_rounds
-            && looks_like_premature_transitional_stop(&resp.content)
+            && state.round + 1 < state.max_tool_rounds
+            && is_premature_transition_fragment(&resp.content)
         {
             *state.premature_stop_nudges += 1;
             *state.turn_retries += 1;
@@ -974,11 +1073,13 @@ impl Runtime {
             state.session.kind,
             state.round,
             state.max_tool_rounds,
+            *state.round_budget_warned,
         ) {
+            *state.round_budget_warned = true;
             let remaining = state.max_tool_rounds.saturating_sub(state.round + 1);
             let wrap_nudge = match level {
                 WrapUpLevel::Soft85Percent => format!(
-                    "[System wrap-up] You have used ~85% of your tool round budget ({remaining} tool round(s) remaining out of {}). Begin converging immediately: finish essential edits/verifications and prepare your concise, evidence-backed final summary.",
+                    "[System wrap-up] You have used ~85% of your tool round budget ({remaining} tool round(s) remaining out of {}). Stop new exploratory reads immediately, complete essential edits/verifications, and output your concise, evidence-backed final conclusion / delivery report.",
                     state.max_tool_rounds
                 ),
                 WrapUpLevel::FinalCritical => format!(
@@ -1100,93 +1201,162 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::{
-        looks_like_premature_transitional_stop, should_inject_general_wrap_up_nudge, WrapUpLevel,
+        is_premature_transition_fragment, should_inject_general_wrap_up_nudge,
+        should_inject_round_budget_warning, WrapUpLevel,
     };
     use crate::domain::SessionKind;
 
     #[test]
-    fn general_wrap_up_nudge_fires_at_85_percent_and_final_for_general_sessions() {
+    fn round_budget_warning_threshold_and_single_fire_guard() {
+        // Below minimum threshold (< 8) -> never fires
+        assert!(!should_inject_round_budget_warning(6, 7, false));
+        assert!(!should_inject_round_budget_warning(7, 7, false));
+
+        // max_rounds = 128 -> threshold = (128 * 85) / 100 = 108
+        assert!(!should_inject_round_budget_warning(107, 128, false));
+        assert!(should_inject_round_budget_warning(108, 128, false));
+        assert!(should_inject_round_budget_warning(115, 128, false));
+        // Already warned -> strictly suppressed
+        assert!(!should_inject_round_budget_warning(108, 128, true));
+        assert!(!should_inject_round_budget_warning(120, 128, true));
+
+        // max_rounds = 8 -> threshold = (8 * 85) / 100 = 6
+        assert!(!should_inject_round_budget_warning(5, 8, false));
+        assert!(should_inject_round_budget_warning(6, 8, false));
+        assert!(!should_inject_round_budget_warning(6, 8, true));
+    }
+
+    #[test]
+    fn general_wrap_up_nudge_fires_at_85_percent_once_and_catches_up_skipped_boundary() {
         for kind in [SessionKind::Fork, SessionKind::Background, SessionKind::Main] {
-            // max_tool_rounds = 128 -> soft_round = (128*85/100)-1 = 107, final_round = 125
-            assert_eq!(should_inject_general_wrap_up_nudge(kind, 106, 128), None);
+            // max_tool_rounds = 128 -> soft threshold at round 107 (round+1 = 108), final_round = 125
             assert_eq!(
-                should_inject_general_wrap_up_nudge(kind, 107, 128),
+                should_inject_general_wrap_up_nudge(kind, 106, 128, false),
+                None
+            );
+            assert_eq!(
+                should_inject_general_wrap_up_nudge(kind, 107, 128, false),
                 Some(WrapUpLevel::Soft85Percent)
             );
-            assert_eq!(should_inject_general_wrap_up_nudge(kind, 124, 128), None);
+            // Once warned, subsequent pre-final rounds do not re-fire soft warning
             assert_eq!(
-                should_inject_general_wrap_up_nudge(kind, 125, 128),
+                should_inject_general_wrap_up_nudge(kind, 108, 128, true),
+                None
+            );
+            // If exact boundary round 107 was skipped (e.g. continuation round), round 108 catches up
+            assert_eq!(
+                should_inject_general_wrap_up_nudge(kind, 108, 128, false),
+                Some(WrapUpLevel::Soft85Percent)
+            );
+            assert_eq!(
+                should_inject_general_wrap_up_nudge(kind, 124, 128, true),
+                None
+            );
+            assert_eq!(
+                should_inject_general_wrap_up_nudge(kind, 125, 128, true),
                 Some(WrapUpLevel::FinalCritical)
             );
 
-            // max_tool_rounds = 24 -> soft_round = (24*85/100)-1 = 19, final_round = 21
+            // max_tool_rounds = 24 -> soft at round 19 (round+1 = 20), final_round = 21
             assert_eq!(
-                should_inject_general_wrap_up_nudge(kind, 19, 24),
+                should_inject_general_wrap_up_nudge(kind, 19, 24, false),
                 Some(WrapUpLevel::Soft85Percent)
             );
             assert_eq!(
-                should_inject_general_wrap_up_nudge(kind, 21, 24),
+                should_inject_general_wrap_up_nudge(kind, 21, 24, true),
                 Some(WrapUpLevel::FinalCritical)
             );
 
-            // max_tool_rounds = 10 -> soft_round = (10*85/100)-1 = 7, final_round = 7 -> FinalCritical
+            // max_tool_rounds = 10 -> round 7 == final_round -> FinalCritical wins
             assert_eq!(
-                should_inject_general_wrap_up_nudge(kind, 7, 10),
+                should_inject_general_wrap_up_nudge(kind, 7, 10, false),
                 Some(WrapUpLevel::FinalCritical)
             );
 
             // Below minimum threshold (< 8) -> suppressed
-            assert_eq!(should_inject_general_wrap_up_nudge(kind, 3, 6), None);
+            assert_eq!(
+                should_inject_general_wrap_up_nudge(kind, 3, 6, false),
+                None
+            );
         }
 
         // Review (uses dedicated [Triad wrap-up]) & Compact -> excluded
         assert_eq!(
-            should_inject_general_wrap_up_nudge(SessionKind::Review, 21, 24),
+            should_inject_general_wrap_up_nudge(SessionKind::Review, 21, 24, false),
             None
         );
         assert_eq!(
-            should_inject_general_wrap_up_nudge(SessionKind::Compact, 10, 12),
+            should_inject_general_wrap_up_nudge(SessionKind::Compact, 10, 12, false),
             None
         );
     }
 
     #[test]
-    fn premature_transitional_stop_catches_stubs_without_blocking_real_answers() {
-        // Positive cases: Chinese and English transitional announcements
-        assert!(looks_like_premature_transitional_stop(
+    fn premature_transition_fragment_catches_stubs_without_blocking_real_answers() {
+        // Positive cases: exact #74 incident + Chinese/English transitional fragments
+        assert!(is_premature_transition_fragment(
+            "现在读 ChatScrollPolicy.kt："
+        ));
+        assert!(is_premature_transition_fragment(
+            "现在我来检查一下服务端配置"
+        ));
+        assert!(is_premature_transition_fragment(
+            "接下来我来看 autonomy.rs"
+        ));
+        assert!(is_premature_transition_fragment(
+            "Let me check the runtime loop"
+        ));
+        assert!(is_premature_transition_fragment(
             "我先去查看相关配置文件并运行测试："
         ));
-        assert!(looks_like_premature_transitional_stop(
+        assert!(is_premature_transition_fragment(
             "好的，我先检查一下服务端日志..."
         ));
-        assert!(looks_like_premature_transitional_stop(
+        assert!(is_premature_transition_fragment(
             "接下来我将修改这个接口并补充单测"
         ));
-        assert!(looks_like_premature_transitional_stop(
+        assert!(is_premature_transition_fragment(
             "Let me inspect the runtime loop and run cargo test:"
         ));
-        assert!(looks_like_premature_transitional_stop(
+        assert!(is_premature_transition_fragment(
             "I'll now check the database schema and fix the migration."
         ));
 
-        // Negative cases: completed summaries, questions, code blocks, direct short answers
-        assert!(!looks_like_premature_transitional_stop(""));
-        assert!(!looks_like_premature_transitional_stop(
+        // Negative cases: normal short answers, completed summaries, questions, code/lists
+        assert!(!is_premature_transition_fragment(""));
+        assert!(!is_premature_transition_fragment("5"));
+        assert!(!is_premature_transition_fragment("好的"));
+        assert!(!is_premature_transition_fragment("已完成"));
+        assert!(!is_premature_transition_fragment("收到。"));
+        assert!(!is_premature_transition_fragment("OK, all tests pass."));
+        assert!(!is_premature_transition_fragment(
             "已完成修复，单测全部通过。"
         ));
-        assert!(!looks_like_premature_transitional_stop(
+        assert!(!is_premature_transition_fragment(
             "Summary: updated doc_vault.rs and verified tests pass."
         ));
-        assert!(!looks_like_premature_transitional_stop(
+        assert!(!is_premature_transition_fragment(
+            "Let me know if you need anything else."
+        ));
+        assert!(!is_premature_transition_fragment(
             "我先确认一下，是否需要重启线上服务？"
         ));
-        assert!(!looks_like_premature_transitional_stop(
+        assert!(!is_premature_transition_fragment(
             "Let me know if you want to deploy now?"
         ));
-        assert!(!looks_like_premature_transitional_stop(
+        assert!(!is_premature_transition_fragment(
             "我先贴出片段：\n```rust\nfn main() {}\n```"
         ));
-        assert!(!looks_like_premature_transitional_stop("收到。"));
-        assert!(!looks_like_premature_transitional_stop("OK, all tests pass."));
+        assert!(!is_premature_transition_fragment(
+            "本次修改清单：\n- round_batch.rs\n- autonomy.rs"
+        ));
+        assert!(!is_premature_transition_fragment(
+            "检查结果：\n1. 配置正常\n2. 服务健康"
+        ));
+        assert!(!is_premature_transition_fragment("嗯..."));
+        assert!(!is_premature_transition_fragment("http:"));
+        // Over 160 chars -> not treated as short transitional fragment
+        let long_text = format!("现在我来检查{}：", "a".repeat(165));
+        assert!(!is_premature_transition_fragment(&long_text));
     }
 }
