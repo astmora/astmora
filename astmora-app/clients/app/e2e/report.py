@@ -56,4 +56,10 @@ def write_report(results: list[CaseResult], run_id: str, duration_s: float) -> P
                 lines.append(f"- {r.name}：{ev}")
         lines.append("")
     config.REPORT_PATH.write_text("\n".join(lines), encoding="utf-8")
+    # 报告已成功写出 ⇒ 上一次运行遗留的环境故障标记随之失效（#92）：
+    # 保持不变式「last-run.txt 存在 ⇔ 最近一次运行死于环境阶段」。
+    try:
+        (config.REPORTS_DIR / "last-run.txt").unlink(missing_ok=True)
+    except OSError:
+        pass
     return config.REPORT_PATH

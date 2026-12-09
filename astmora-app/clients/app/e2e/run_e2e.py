@@ -6,8 +6,9 @@
 
 退出码契约（夜间 systemd service 依赖）：
 - 0：全部绿；
-- 3：存在失败用例（ExecStartPost 的提单脚本据此自动建 [e2e 回归] 工单）；
-- 其他：环境级故障（起服失败/端口占用等，同样非 0）。
+- 3：存在失败用例（报告已写，OnFailure 的提单脚本据此自动建 [e2e 回归] 工单）；
+- 2：环境级故障（起服失败/端口占用等，发生在写报告之前，报告未更新）；
+  此码与「用例红」显式区分，提单脚本据此不把陈旧旧报告当成本次失败依据。
 """
 
 from __future__ import annotations
@@ -20,8 +21,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+ENV_FAULT_EXIT = 2
+CASE_FAIL_EXIT = 3
+
 from cases import ALL_CASES, CaseResult  # noqa: E402
 from cases_api import ApiClient  # noqa: E402
+import config  # noqa: E402
 from config import api_base, web_base  # noqa: E402
 from report import write_report  # noqa: E402
 from server_proc import (  # noqa: E402
@@ -35,6 +40,45 @@ from server_proc import (  # noqa: E402
 )
 
 
+def _env_fault(message: str, run_id: str) -> int:
+    """环境级故障收口：写生命周期文件（供 filer 溯源）→ exit 2。
+
+    环境阶段（端口/构建/起服/健康探测）失败发生在 write_report 之前，
+    e2e-report.md 仍是上一次运行的内容。不落生命周期标记的话，下游
+    e2e-filer 会把旧报告（可能全绿）误当本次失败依据（#92 假红根因）。
+    """
+    try:
+        config.REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+        (config.REPORTS_DIR / "last-run.txt").write_text(
+            f"env_fault exit=2\nrun={run_id}\n{message}\n",
+            encoding="utf-8",
+        )
+    except Exception:  # noqa: BLE001
+        pass
+    print(f"[e2e][env-fault] {message}", file=sys.stderr, flush=True)
+    return ENV_FAULT_EXIT
+
+
+def _report_fault(message: str, run_id: str) -> int:
+    """报告阶段故障收口：落 last-run.txt（exit=2 标记）→ exit 2（#100）。
+
+    用例已跑完（results 已定）但 write_report 抛异常（磁盘满/权限/编码）：
+    旧版裸抛 ⇒ exit 1 + 无标记 + 旧报告残留，filer 判环境故障静默吞掉真红。
+    现统一走 last-run.txt 标记 + exit 2，把「三无状态」收敛为「有标记的环境
+    类故障」；用例级成败可从本单元 journal 的逐条 PASS/FAIL 行人工回溯。
+    """
+    try:
+        config.REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+        (config.REPORTS_DIR / "last-run.txt").write_text(
+            f"report_fault exit=2\nrun={run_id}\n{message}\n",
+            encoding="utf-8",
+        )
+    except Exception:  # noqa: BLE001
+        pass
+    print(f"[e2e][report-fault] {message}", file=sys.stderr, flush=True)
+    return ENV_FAULT_EXIT
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Astmora Web e2e 回归套件")
     parser.add_argument("--keep", action="store_true", help="保留 fixture 目录与日志")
@@ -44,16 +88,31 @@ def main() -> int:
     run_id = f"{int(time.time())}-{uuid.uuid4().hex[:6]}"
     started = time.time()
 
-    from playwright.sync_api import sync_playwright
+    try:
+        from playwright.sync_api import sync_playwright
+    except Exception as exc:  # noqa: BLE001
+        return _env_fault(f"playwright 导入失败：{exc}", run_id)
 
-    ensure_ports_free()
-    binary = ensure_server_binary()
-    prepare_fixture()
-    proc = start_server(binary)
+    try:
+        ensure_ports_free()
+    except SystemExit as exc:
+        return _env_fault(str(exc), run_id)
+    try:
+        binary = ensure_server_binary()
+    except SystemExit as exc:
+        return _env_fault(str(exc), run_id)
+    try:
+        prepare_fixture()
+        proc = start_server(binary)
+    except SystemExit as exc:
+        return _env_fault(str(exc), run_id)
     results: list[CaseResult] = []
 
     try:
-        wait_healthy(proc)
+        try:
+            wait_healthy(proc)
+        except SystemExit as exc:
+            return _env_fault(str(exc), run_id)
         print(f"[e2e] server 就绪：API {api_base()} / Web {web_base()}", flush=True)
         api = ApiClient()
 
@@ -94,16 +153,25 @@ def main() -> int:
         cleanup_fixture(keep=args.keep)
 
     duration = time.time() - started
-    report = write_report(results, run_id, duration)
     passed = sum(1 for r in results if r.ok)
     total = len(results)
+    # 报告写入失败必须收口为有标记的 exit 2（#100），不得裸抛 exit 1：
+    # 否则 filer 无从区分「真红 + 报告写失败」与「环境故障」。
+    try:
+        report = write_report(results, run_id, duration)
+    except Exception as exc:  # noqa: BLE001
+        return _report_fault(
+            f"write_report 失败：{type(exc).__name__}: {exc}（用例结果 {passed}/{total} 绿，"
+            f"报告未写，e2e-report.md 为上次运行产物）",
+            run_id,
+        )
     print(f"[e2e] 结果 {passed}/{total} 绿，报告：{report}")
 
     if total == 0:
         print("[e2e] 没有可跑的用例（--only 过滤为空？）")
-        return 2
+        return ENV_FAULT_EXIT
     if passed < total:
-        return 3
+        return CASE_FAIL_EXIT
     return 0
 
 

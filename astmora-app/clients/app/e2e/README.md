@@ -52,10 +52,23 @@ systemctl --user start astmora-e2e.service   # 手动模拟夜间触发
 ```
 
 - `OnCalendar=*-*-* 03:00:30` 每夜一次（随机延迟 10 分钟防整点拥挤）；
-- 失败时 runner 以退出码 3 结束，主服务 `OnFailure=astmora-e2e-file.service` 触发
-  `e2e/systemd/file_failure_issue.py` 读报告自动提单（kind=bug、source=e2e-nightly、
-  标题 `[e2e 回归] <N/M 绿> <日期>`，正文含逐条失败明细）；成功零副作用
-  （已实测：成功运行 file 单元零触发，失败运行自动提单 + 同日去重追加评论）。
+- 退出码分级（#92 假红修复后）：0=全绿（OnFailure 零触发）；3=用例红
+  （报告已写）→ `OnFailure=astmora-e2e-file.service` 触发
+  `e2e/systemd/file_failure_issue.py` 自动提单（kind=bug、source=e2e-nightly、
+  标题 `[e2e 回归] <N/M 绿> <日期>`，正文含逐条失败明细）；2=环境级故障
+  （端口占用/构建失败/起服失败——发生在写报告之前）→ filer 读 systemd 注入的
+  `$EXIT_STATUS` 判明非用例红，**只留痕不提单**（旧版把 16h 前的旧绿报告 +
+  硬编码退出码 3 拼成「结果：**6/6 绿**」的假红提单，即 #92）；
+- filer 另有报告新鲜度兜底：报告 mtime 落后触发时刻 >30 分钟即判陈旧
+  （运行没跑到写报告 ⇒ 必非用例红）；env-fault 时 runner 落
+  `.reports/last-run.txt` 生命周期标记供溯源（成功写报告后自动清除）；
+- #100 假阴性防线（三判据）：exit≠3 且 last-run.txt **缺失** ⇒ 未知故障
+  （如真红后 write_report 抛异常裸退出），filer **必须提单兜底**，标题降级
+  「[e2e 回归] 未知故障（exit=<码>，报告不可用）」且绝不引用历史报告内容；
+  runner 侧 write_report 已包 try/except，失败落 `report_fault` 标记后
+  exit 2，源头消灭「无单/无报告/无标记」三无状态；
+- 成功零副作用（已实测：成功运行 file 单元零触发，失败运行自动提单 + 同日
+  去重追加评论，环境故障不提单只留 journal 痕迹）。
 - 提单复用既有安全派发（服务端终态守卫 + 样本识别，#69 防线），只对
   `open/handling/review` 候选生效，不会复活已归档单。
 
@@ -69,6 +82,7 @@ e2e/
   server_proc.py        # astmora serve 子进程管理（起/健康探测/日志/停止）
   report.py             # e2e-report.md 生成
   test_server_proc_staleness.py  # staleness 守卫单测（pytest -q）
+  test_filer_false_alarm.py      # e2e-filer 假红/假阴性防线单测（#92/#100，pytest -q）
 
   systemd/
     install.sh          # 安装 user timer
