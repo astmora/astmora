@@ -343,6 +343,9 @@ pub fn ensure_project_scaffold(vault_root: &Path, project_slug: &str) -> Result<
         return Err(format!("invalid project slug: '{project_slug}'"));
     }
     let root = vault_root.join("projects").join(clean);
+    if root.join(".git").exists() {
+        return Ok(root);
+    }
     for sub in [
         "docs/prd",
         "docs/design",
@@ -657,5 +660,26 @@ mod tests {
             !root.join("sessions").exists(),
             "legacy top-level sessions/ must not be created"
         );
+    }
+
+    #[test]
+    fn ensure_project_scaffold_skips_existing_git_repos() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        // Existing git repo must stay completely untouched
+        let git_proj = root.join("projects/myo");
+        std::fs::create_dir_all(git_proj.join(".git")).unwrap();
+        let res = ensure_project_scaffold(root, "myo").unwrap();
+        assert_eq!(res, git_proj);
+        assert!(!git_proj.join("README.md").exists());
+        assert!(!git_proj.join("docs").exists());
+        assert!(!git_proj.join("ui").exists());
+
+        // Brand-new non-git Vault project gets scaffolded cleanly
+        let fresh = ensure_project_scaffold(root, "fresh-vault-proj").unwrap();
+        assert!(fresh.join("README.md").is_file());
+        assert!(fresh.join("docs/prd").is_dir());
+        assert!(fresh.join("ui/mockups").is_dir());
     }
 }

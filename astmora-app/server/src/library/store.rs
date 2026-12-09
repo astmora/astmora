@@ -2126,15 +2126,64 @@ impl MindStore {
                 .unwrap_or(&file)
                 .to_string_lossy()
                 .replace('\\', "/");
-            let title = file
+            let fallback_title = file
                 .file_stem()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| rel.clone());
+            let is_md = matches!(
+                file.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .as_deref(),
+                Some("md" | "markdown")
+            );
+            // Strictly read-only in-memory parsing: extract optional YAML frontmatter metadata
+            // without ever modifying or injecting frontmatter into source files on disk.
+            let (title, body, authority, parsed_tags, parsed_starred, parsed_pinned) = if is_md {
+                let parsed = super::doc_vault::parse_doc_markdown(&raw, collection_id, &fallback_title);
+                if parsed.body.trim().is_empty() {
+                    continue;
+                }
+                (
+                    parsed.title,
+                    parsed.body,
+                    parsed.authority,
+                    parsed.tags,
+                    parsed.starred,
+                    parsed.pinned,
+                )
+            } else {
+                (
+                    fallback_title,
+                    raw,
+                    "imported".to_owned(),
+                    Vec::new(),
+                    false,
+                    false,
+                )
+            };
             match self
-                .ingest_document(collection_id, &title, &raw, &rel, "imported", &[])
+                .ingest_document(collection_id, &title, &body, &rel, &authority, &[])
                 .await
             {
                 Ok(out) => {
+                    let needs_meta = (!parsed_tags.is_empty() && out.document.tags != parsed_tags)
+                        || (parsed_starred && !out.document.starred)
+                        || (parsed_pinned && !out.document.pinned);
+                    if needs_meta {
+                        let _ = self.update_document_meta(
+                            &out.document.id,
+                            None,
+                            None,
+                            if parsed_tags.is_empty() {
+                                None
+                            } else {
+                                Some(parsed_tags)
+                            },
+                            if parsed_starred { Some(true) } else { None },
+                            if parsed_pinned { Some(true) } else { None },
+                        );
+                    }
                     if out.unchanged {
                         unchanged += 1;
                     } else {

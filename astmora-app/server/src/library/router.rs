@@ -3632,6 +3632,7 @@ async fn create_vault_project_handler(
     }
 
     let vault_root = vault_layout::resolve_vault_root(&state.data_dir);
+    let readme_existed = vault_root.join("projects").join(&slug).join("README.md").exists();
     let project_dir = vault_layout::ensure_project_scaffold(&vault_root, &slug)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
 
@@ -3648,17 +3649,25 @@ async fn create_vault_project_handler(
         .filter(|s| !s.is_empty())
         .unwrap_or("项目文档、架构、UI 素材与实战经验");
 
-    // Optionally enrich newly created README.md with user's description.
+    // Optionally enrich a freshly scaffolded README.md (never touch pre-existing project READMEs).
     let readme_path = project_dir.join("README.md");
-    if let Ok(mut content) = std::fs::read_to_string(&readme_path) {
-        if let Some(desc) = req
-            .description
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            content = content.replace("## 项目目标\n\n-", &format!("## 项目目标\n\n- {desc}"));
-            let _ = astmora_core::domain::atomic_write_bytes(&readme_path, content.as_bytes());
+    if !readme_existed {
+        if let Ok(content) = std::fs::read_to_string(&readme_path) {
+            if let Some(desc) = req
+                .description
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let enriched =
+                    content.replace("## 项目目标\n\n-", &format!("## 项目目标\n\n- {desc}"));
+                if enriched != content {
+                    let _ = astmora_core::domain::atomic_write_bytes(
+                        &readme_path,
+                        enriched.as_bytes(),
+                    );
+                }
+            }
         }
     }
 

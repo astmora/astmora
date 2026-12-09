@@ -1268,7 +1268,9 @@ impl MindStore {
         let mut count = 0usize;
         for slug in slugs {
             let ui_dir = projects_root.join(&slug).join("ui");
-            let _ = std::fs::create_dir_all(&ui_dir);
+            if !ui_dir.is_dir() {
+                continue;
+            }
             let lib_id = format!("project-ui:{slug}");
             let lib_name = format!("项目 UI · {slug}");
             let root_str = ui_dir.to_string_lossy().to_string();
