@@ -365,16 +365,21 @@ pub(super) fn resolve_max_turn_tokens(kind: SessionKind) -> Option<u64> {
 /// Rules:
 /// - `acp:<id>` / `acp:<id>/<model>` explicitly selects `SessionEngine::Acp`.
 /// - `api:` / `api:<model>` explicitly selects `SessionEngine::Api`.
-/// - `auto` / `default` / `None` uses `agent.engine` on `Main` sessions (so a one-off ACP
-///   override on an API agent never traps the main session in ACP) and keeps `session.engine`
-///   on non-main (`Fork`) sessions.
+/// - `auto` / `default` / `None` uses `agent.engine` on the primary `MAIN_SESSION_ID`
+///   session (so a one-off ACP override on an API agent never traps `main` in ACP, while
+///   explicit switches via `set_session_acp_config` also update `agent.engine`) and uses
+///   `session.effective_engine(&agent.engine)` on per-session `chat-*` / `Fork` sessions.
 /// - Plain `<model>` without prefix runs on that same default engine with `Some(<model>)`.
 pub(in crate::runtime) fn resolve_turn_engine<'a>(
     agent: &AgentConfig,
     session: &HotSession,
     model_override: Option<&'a str>,
 ) -> (crate::domain::SessionEngine, Option<&'a str>) {
-    let default_engine = session.effective_engine(&agent.engine);
+    let default_engine = if session.kind == SessionKind::Main && session.id == MAIN_SESSION_ID {
+        agent.engine.clone()
+    } else {
+        session.effective_engine(&agent.engine)
+    };
 
     match model_override.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) if raw.len() > 4 && raw[..4].eq_ignore_ascii_case("acp:") => {
@@ -597,5 +602,43 @@ mod tests {
         assert!(!is_truncated_tool_call_error("tool call failed: exit 1"));
         assert!(!is_truncated_tool_call_error("context_length_exceeded"));
         assert!(!is_truncated_tool_call_error(""));
+    }
+
+    #[test]
+    fn resolve_turn_engine_main_session_recovers_to_agent_engine_after_oneoff_acp_override() {
+        use crate::domain::SessionEngine;
+
+        let mut api_agent = AgentConfig::default_hub();
+        api_agent.engine = SessionEngine::Api;
+
+        // Simulate `main` after a one-off `model_override: Some("acp:acp-beta")` persisted
+        // `session.engine = Acp { acp-beta }` while `agent.engine` stayed `Api`.
+        let mut main_after_acp = HotSession::new_main_with_engine(
+            &api_agent.id,
+            SessionEngine::Acp {
+                agent_id: "acp-beta".into(),
+            },
+        );
+        main_after_acp.id = MAIN_SESSION_ID.into();
+
+        // Plain API model override or None must return to `agent.engine` (`Api`), not stay trapped in ACP.
+        assert_eq!(
+            resolve_turn_engine(&api_agent, &main_after_acp, Some("glm-5.3")),
+            (SessionEngine::Api, Some("glm-5.3"))
+        );
+        assert_eq!(
+            resolve_turn_engine(&api_agent, &main_after_acp, None),
+            (SessionEngine::Api, None)
+        );
+        // Explicit `acp:` override still selects ACP.
+        assert_eq!(
+            resolve_turn_engine(&api_agent, &main_after_acp, Some("acp:acp-alpha/o3-pro")),
+            (
+                SessionEngine::Acp {
+                    agent_id: "acp-alpha".into(),
+                },
+                Some("o3-pro")
+            )
+        );
     }
 }
