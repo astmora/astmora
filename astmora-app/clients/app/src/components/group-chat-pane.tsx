@@ -111,6 +111,11 @@ import {
 import { copyTextToClipboard } from '@/components/markdown-code'
 import { PhoneBar } from '@/components/phone-bar'
 import { AiLoadingState } from '@/components/ui/ai-primitives'
+import {
+  collectGroupSearchSenders,
+  mergeGroupEventsBySeq,
+  searchGroupMessagesLocally,
+} from '@/lib/group-chat-search'
 import { formatLiveToolHeadline } from '@/lib/live-activity'
 import {
   Dialog,
@@ -1074,6 +1079,11 @@ export function GroupChatPane({
   const [spaceUploadErr, setSpaceUploadErr] = useState('')
   const [configAgent, setConfigAgent] = useState<GroupAgentView | null>(null)
   const [loadingOlder, setLoadingOlder] = useState(false)
+  const [searchOpen, setSearchOpen] = useState(false)
+  const [searchKeyword, setSearchKeyword] = useState('')
+  const [searchSender, setSearchSender] = useState('')
+  const [jumpingSeq, setJumpingSeq] = useState<number | null>(null)
+  const [jumpErr, setJumpErr] = useState('')
 
   const latestGroupIdRef = useRef(groupId)
   latestGroupIdRef.current = groupId
@@ -1082,9 +1092,12 @@ export function GroupChatPane({
   const scrollBoxRef = useRef<HTMLDivElement | null>(null)
   const scrollEndRef = useRef<HTMLDivElement | null>(null)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
+  const searchInputRef = useRef<HTMLInputElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const spaceUploadInputRef = useRef<HTMLInputElement | null>(null)
   const msgNodeMapRef = useRef<Map<number, HTMLDivElement>>(new Map())
+  const highlightTimerRef = useRef<number | null>(null)
+  const pendingJumpSeqRef = useRef<number | null>(null)
   const lastMarkedSeqRef = useRef<number>(0)
   const prevLatestSeqRef = useRef<number>(0)
   const forceScrollNextRef = useRef<boolean>(true)
@@ -1291,6 +1304,31 @@ export function GroupChatPane({
     return map
   }, [events])
 
+  const searchSenderOptions = useMemo(
+    () => (searchOpen ? collectGroupSearchSenders(events, agentDisplayMap) : []),
+    [searchOpen, events, agentDisplayMap],
+  )
+  const hasActiveSearchQuery = Boolean(searchKeyword.trim() || searchSender.trim())
+  const searchResult = useMemo(
+    () =>
+      searchOpen
+        ? searchGroupMessagesLocally(events, {
+            keyword: searchKeyword,
+            sender: searchSender,
+            agentDisplayMap,
+            limit: 100,
+          })
+        : {
+            hits: [],
+            totalMatched: 0,
+            scannedCount: 0,
+            skippedEncryptedCount: 0,
+            oldestLoadedSeq: 0,
+            newestLoadedSeq: 0,
+          },
+    [searchOpen, events, searchKeyword, searchSender, agentDisplayMap],
+  )
+
   const activeTypingEntries = useMemo<ActiveTypingEntry[]>(() => {
     const map = new Map<string, ActiveTypingEntry>()
     const resolveHostName = (nodeId?: string, agentId?: string) => {
@@ -1448,6 +1486,17 @@ export function GroupChatPane({
     setSpaceUploadErr('')
     setConfigAgent(null)
     setLoadingOlder(false)
+    setSearchOpen(false)
+    setSearchKeyword('')
+    setSearchSender('')
+    setJumpingSeq(null)
+    setJumpErr('')
+    setHighlightedSeq(null)
+    pendingJumpSeqRef.current = null
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current)
+      highlightTimerRef.current = null
+    }
     syncInFlightRef.current = false
     syncPendingRef.current = false
     setSmTargetAgentId(group?.target_agent_id || '')
@@ -1733,14 +1782,97 @@ export function GroupChatPane({
     if (near) setUnseenCount(0)
   }, [])
 
-  const jumpToSeq = useCallback((seq: number) => {
+  const focusAndHighlightSeq = useCallback((seq: number): boolean => {
     const el = msgNodeMapRef.current.get(seq)
-    if (!el) return
+    if (!el) return false
     el.scrollIntoView({ behavior: 'smooth', block: 'center' })
     setHighlightedSeq(seq)
-    window.setTimeout(() => {
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current)
+    }
+    highlightTimerRef.current = window.setTimeout(() => {
+      highlightTimerRef.current = null
       setHighlightedSeq((curr) => (curr === seq ? null : curr))
-    }, 1600)
+    }, 2200)
+    return true
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current)
+        highlightTimerRef.current = null
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    const targetSeq = pendingJumpSeqRef.current
+    if (targetSeq === null) return
+    const raf = requestAnimationFrame(() => {
+      if (pendingJumpSeqRef.current !== targetSeq) return
+      if (focusAndHighlightSeq(targetSeq) || eventsBySeq.has(targetSeq)) {
+        pendingJumpSeqRef.current = null
+      }
+    })
+    return () => cancelAnimationFrame(raf)
+  }, [events, eventsBySeq, focusAndHighlightSeq])
+
+  const jumpToSeq = useCallback(
+    async (seq: number) => {
+      if (!Number.isFinite(seq) || seq <= 0) return
+      setJumpErr('')
+      if (focusAndHighlightSeq(seq)) return
+
+      const targetGroupId = latestGroupIdRef.current
+      if (!targetGroupId) return
+
+      pendingJumpSeqRef.current = seq
+      setJumpingSeq(seq)
+      try {
+        const anchorPage = await getGroupEvents(targetGroupId, 0, 80, undefined, seq)
+        if (latestGroupIdRef.current !== targetGroupId) return
+        const foundInPage = anchorPage.events.some((ev) => ev.seq === seq)
+        if (anchorPage.events.length > 0) {
+          queryClient.setQueryData<GroupEventsPage>(['group-events', targetGroupId], (prev) => {
+            if (!prev) return anchorPage
+            const merged = mergeGroupEventsBySeq(prev.events, anchorPage.events)
+            const earliestSeq = merged.length > 0 ? merged[0].seq : 0
+            return {
+              ...prev,
+              latestSeq: Math.max(prev.latestSeq, anchorPage.latestSeq),
+              hasMore: earliestSeq <= 1 ? false : anchorPage.hasMore || prev.hasMore,
+              events: merged,
+            }
+          })
+        }
+        if (!foundInPage) {
+          pendingJumpSeqRef.current = null
+          setJumpErr(`未找到消息 #${seq}，可能尚未同步或超出可见范围`)
+        }
+      } catch (err) {
+        if (latestGroupIdRef.current === targetGroupId) {
+          pendingJumpSeqRef.current = null
+          setJumpErr(err instanceof Error ? err.message : '拉取锚点消息失败')
+        }
+      } finally {
+        if (latestGroupIdRef.current === targetGroupId) {
+          setJumpingSeq((curr) => (curr === seq ? null : curr))
+        }
+      }
+    },
+    [focusAndHighlightSeq, queryClient],
+  )
+
+  const toggleMessageSearch = useCallback(() => {
+    setSearchOpen((prev) => {
+      const next = !prev
+      if (next) {
+        setJumpErr('')
+        requestAnimationFrame(() => searchInputRef.current?.focus())
+      }
+      return next
+    })
   }, [])
 
   const addLocalFilesToComposer = useCallback((fileList: FileList | File[]) => {
@@ -2279,6 +2411,18 @@ export function GroupChatPane({
               {!isStateMachine && (
                 <button
                   type="button"
+                  aria-label="搜索消息"
+                  className={`relative inline-flex size-8 items-center justify-center rounded-md hover:bg-accent ${
+                    searchOpen ? 'bg-accent text-foreground' : ''
+                  }`}
+                  onClick={toggleMessageSearch}
+                >
+                  <Search size={17} strokeWidth={1.5} />
+                </button>
+              )}
+              {!isStateMachine && (
+                <button
+                  type="button"
                   aria-label="群空间文件"
                   className="relative inline-flex size-8 items-center justify-center rounded-md hover:bg-accent"
                   onClick={() => openInspectorTab('files')}
@@ -2461,6 +2605,21 @@ export function GroupChatPane({
                   )}
                 </button>
               </>
+            )}
+            {!isStateMachine && (
+              <button
+                type="button"
+                onClick={toggleMessageSearch}
+                title="本地搜索已解密群消息"
+                className={`inline-flex h-7 items-center gap-1 rounded-md px-1.5 text-[12px] font-normal transition-colors ${
+                  searchOpen
+                    ? 'bg-muted text-foreground'
+                    : 'text-muted-foreground hover:bg-muted hover:text-foreground'
+                }`}
+              >
+                <Search size={14} strokeWidth={1.5} />
+                {!embeddedInDock && <span>搜索</span>}
+              </button>
             )}
             {!isStateMachine && (
               <button
@@ -2658,6 +2817,224 @@ export function GroupChatPane({
               </div>
             )}
             <div className="relative flex min-h-0 flex-1 flex-col">
+              {/* Local E2EE Message Search Floating Panel */}
+              {!isStateMachine && searchOpen && (
+                <div
+                  data-testid="group-message-search-panel"
+                  className="shrink-0 border-b border-border bg-card/95 px-3.5 py-2.5 shadow-xs backdrop-blur-xs sm:px-5"
+                >
+                  <div className="mx-auto max-w-3xl space-y-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <div className="relative min-w-[180px] flex-1">
+                        <Search
+                          size={13}
+                          className="pointer-events-none absolute start-2.5 top-1/2 -translate-y-1/2 text-muted-foreground"
+                        />
+                        <input
+                          ref={searchInputRef}
+                          value={searchKeyword}
+                          onChange={(e) => setSearchKeyword(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape') {
+                              e.preventDefault()
+                              setSearchOpen(false)
+                            } else if (e.key === 'Enter' && searchResult.hits.length > 0) {
+                              e.preventDefault()
+                              const firstHit = searchResult.hits[0]
+                              setSearchOpen(false)
+                              void jumpToSeq(firstHit.seq)
+                            }
+                          }}
+                          placeholder="搜索本地已解密消息关键词…"
+                          className="h-8 w-full rounded-lg border border-border bg-background pe-7 ps-8 text-xs text-foreground outline-none focus:border-ring"
+                        />
+                        {searchKeyword && (
+                          <button
+                            type="button"
+                            aria-label="清空关键词"
+                            onClick={() => {
+                              setSearchKeyword('')
+                              searchInputRef.current?.focus()
+                            }}
+                            className="absolute end-1.5 top-1/2 inline-flex size-5 -translate-y-1/2 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+                          >
+                            <X size={12} />
+                          </button>
+                        )}
+                      </div>
+                      <select
+                        aria-label="按发送人筛选"
+                        value={searchSender}
+                        onChange={(e) => setSearchSender(e.target.value)}
+                        className="h-8 max-w-[180px] shrink-0 rounded-lg border border-border bg-background px-2 text-xs text-foreground outline-none focus:border-ring"
+                      >
+                        <option value="">全部发送人</option>
+                        {searchSenderOptions.map((opt) => (
+                          <option key={opt.key} value={opt.key}>
+                            {opt.label}
+                            {opt.isAgent ? ' (智能体)' : ''} · {opt.messageCount}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        aria-label="关闭消息搜索"
+                        onClick={() => setSearchOpen(false)}
+                        className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                      >
+                        <X size={14} />
+                      </button>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                        <span className="inline-flex items-center gap-1 text-foreground/80">
+                          {!isLocalOnly && <Lock size={10.5} className="text-emerald-500" />}
+                          <span>{isLocalOnly ? '本地消息搜索' : '仅本地已解密搜索'}</span>
+                        </span>
+                        <span className="tabular-nums">已扫描 {searchResult.scannedCount} 条</span>
+                        {searchResult.skippedEncryptedCount > 0 && (
+                          <span className="tabular-nums text-amber-600 dark:text-amber-400">
+                            跳过 {searchResult.skippedEncryptedCount} 条未解密
+                          </span>
+                        )}
+                        {hasActiveSearchQuery && (
+                          <span className="font-medium tabular-nums text-foreground">
+                            命中 {searchResult.totalMatched} 条
+                            {searchResult.totalMatched > searchResult.hits.length
+                              ? `（展示前 ${searchResult.hits.length} 条）`
+                              : ''}
+                          </span>
+                        )}
+                      </div>
+                      {eventsQuery.data?.hasMore ? (
+                        <div className="flex items-center gap-2">
+                          <span className="hidden tabular-nums sm:inline">
+                            当前范围 #{searchResult.oldestLoadedSeq}–#{searchResult.newestLoadedSeq}
+                            ，仍有更早历史
+                          </span>
+                          <button
+                            type="button"
+                            disabled={loadingOlder}
+                            onClick={() => void handleLoadOlder()}
+                            className="inline-flex h-6 items-center gap-1 rounded-md border border-border bg-background px-2 text-[11px] font-medium text-foreground transition-colors hover:bg-muted disabled:opacity-50"
+                          >
+                            {loadingOlder ? (
+                              <Loader2 size={11} className="animate-spin" />
+                            ) : (
+                              <ArrowUp size={11} />
+                            )}
+                            <span>{loadingOlder ? '加载中…' : '加载更早历史再搜'}</span>
+                          </button>
+                        </div>
+                      ) : (
+                        events.length > 0 && (
+                          <span className="tabular-nums">已覆盖当前全部已加载历史</span>
+                        )
+                      )}
+                    </div>
+
+                    {hasActiveSearchQuery && (
+                      <div className="max-h-64 overflow-y-auto rounded-lg border border-border/70 bg-background/85">
+                        {searchResult.hits.length === 0 ? (
+                          <div className="flex flex-col items-center justify-center gap-2 px-3 py-5 text-center text-xs text-muted-foreground">
+                            <p>
+                              在当前已加载的 {searchResult.scannedCount} 条可读消息中未找到匹配项
+                            </p>
+                            {eventsQuery.data?.hasMore && (
+                              <button
+                                type="button"
+                                disabled={loadingOlder}
+                                onClick={() => void handleLoadOlder()}
+                                className="inline-flex h-7 items-center gap-1.5 rounded-md border border-border bg-card px-2.5 text-[11.5px] font-medium text-foreground transition-colors hover:bg-muted disabled:opacity-50"
+                              >
+                                {loadingOlder ? (
+                                  <Loader2 size={11.5} className="animate-spin" />
+                                ) : (
+                                  <ArrowUp size={11.5} />
+                                )}
+                                <span>{loadingOlder ? '正在加载更早历史…' : '加载更早消息继续搜索'}</span>
+                              </button>
+                            )}
+                          </div>
+                        ) : (
+                          <div className="divide-y divide-border/50">
+                            {searchResult.hits.map((hit) => (
+                              <button
+                                key={hit.seq}
+                                type="button"
+                                onClick={() => {
+                                  setSearchOpen(false)
+                                  void jumpToSeq(hit.seq)
+                                }}
+                                className="flex w-full flex-col gap-1 px-3 py-2 text-left transition-colors hover:bg-muted/60"
+                              >
+                                <div className="flex items-center justify-between gap-2 text-[11px]">
+                                  <div className="flex min-w-0 items-center gap-1.5">
+                                    <span className="truncate font-medium text-foreground">
+                                      {hit.senderLabel}
+                                    </span>
+                                    {hit.isAgent && (
+                                      <span className="shrink-0 rounded bg-muted px-1 py-0.5 text-[9.5px] text-muted-foreground">
+                                        智能体
+                                      </span>
+                                    )}
+                                    <span className="shrink-0 font-mono text-[10px] text-muted-foreground/80">
+                                      #{hit.seq}
+                                    </span>
+                                  </div>
+                                  <span className="shrink-0 tabular-nums text-[10.5px] text-muted-foreground">
+                                    {formatDividerTime(hit.createdAt)}
+                                  </span>
+                                </div>
+                                <p className="line-clamp-2 break-words text-xs leading-relaxed text-muted-foreground">
+                                  {hit.parts.map((part, idx) =>
+                                    part.matched ? (
+                                      <mark
+                                        key={idx}
+                                        className="rounded-xs bg-amber-400/35 px-0.5 font-medium text-foreground dark:bg-amber-400/25"
+                                      >
+                                        {part.text}
+                                      </mark>
+                                    ) : (
+                                      <span key={idx}>{part.text}</span>
+                                    ),
+                                  )}
+                                </p>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {(jumpingSeq !== null || jumpErr) && (
+                <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/70 bg-muted/45 px-4 py-1.5 text-[11.5px]">
+                  <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+                    {jumpingSeq !== null ? (
+                      <>
+                        <Loader2 size={12} className="animate-spin text-foreground" />
+                        <span>正在加载消息 #{jumpingSeq} 附近上下文并定位…</span>
+                      </>
+                    ) : (
+                      <span className="text-amber-700 dark:text-amber-300">{jumpErr}</span>
+                    )}
+                  </span>
+                  {jumpErr && (
+                    <button
+                      type="button"
+                      onClick={() => setJumpErr('')}
+                      className="inline-flex size-5 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+                    >
+                      <X size={11.5} />
+                    </button>
+                  )}
+                </div>
+              )}
+
               <div
                 ref={scrollBoxRef}
                 onScroll={handleScroll}
@@ -2837,6 +3214,7 @@ export function GroupChatPane({
                     return (
                       <div
                         key={ev.seq}
+                        data-seq={ev.seq}
                         ref={(node) => {
                           if (node) msgNodeMapRef.current.set(ev.seq, node)
                           else msgNodeMapRef.current.delete(ev.seq)

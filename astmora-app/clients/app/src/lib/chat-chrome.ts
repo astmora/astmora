@@ -217,6 +217,8 @@ export type SystemInjectedMessageMeta = {
 const SYSTEM_INJECTED_RULES: ReadonlyArray<{ prefixes: readonly string[]; badge: string }> = [
   { prefixes: ['[Delegation Completed]'], badge: '后台委派回调' },
   { prefixes: ['[Background Fork Completed]'], badge: '后台子任务回调' },
+  { prefixes: ['[Escalation from '], badge: '专家上报协商' },
+  { prefixes: ['[Collab message from '], badge: '协作消息' },
   {
     prefixes: ['[Scheduled Task]', '[Scheduled Reminder]', '[定时任务]', '[Schedule Triggered]'],
     badge: '定时任务触发',
@@ -235,7 +237,12 @@ const SYSTEM_INJECTED_RULES: ReadonlyArray<{ prefixes: readonly string[]; badge:
 ]
 
 function extractSystemMessagePreview(trimmed: string, matchedPrefix: string): string {
-  const body = trimmed.slice(matchedPrefix.length).trim()
+  const rawRest = trimmed.slice(matchedPrefix.length)
+  const closeBracket = rawRest.indexOf(']')
+  const body =
+    !matchedPrefix.endsWith(']') && closeBracket !== -1
+      ? rawRest.slice(closeBracket + 1).trim()
+      : rawRest.trim()
   if (!body) return matchedPrefix
   const lines = body
     .split(/\r?\n/)

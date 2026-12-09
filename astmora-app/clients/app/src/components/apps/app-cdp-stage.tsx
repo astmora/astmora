@@ -14,6 +14,7 @@ import {
   type WheelEvent as ReactWheelEvent,
 } from 'react'
 
+import { BrowserGhostHud } from '@/components/browser-ghost-hud'
 import {
   appendBrowserAgentQuery,
   computeCdpViewportSize,
@@ -24,6 +25,11 @@ import {
   shouldAcceptCdpFrameSize,
 } from '@/lib/apps-cdp-browser'
 import type { OpenWebAppTab } from '@/lib/apps-tabs-store'
+import {
+  mergeActionTrail,
+  type BrowserAgentActionEvent,
+  type BrowserTabLease,
+} from '@/lib/browser-collab'
 import { apiUrl, websocketUrl } from '@/server-base'
 
 export type AppCdpStageStatus = 'connecting' | 'live' | 'error'
@@ -53,6 +59,8 @@ export const AppCdpStage = forwardRef<
     tab: OpenWebAppTab
     hidden: boolean
     navSeq: number
+    leaseBanner?: BrowserTabLease | null
+    onRevokeLease?: (leaseId: string) => void
     onSyncTabMeta: (patch: { url?: string; title?: string; cdpTabId?: string }) => void
     onUnavailable503: (message: string) => void
     onSwitchToIframe: () => void
@@ -64,6 +72,8 @@ export const AppCdpStage = forwardRef<
     tab,
     hidden,
     navSeq,
+    leaseBanner,
+    onRevokeLease,
     onSyncTabMeta,
     onUnavailable503,
     onSwitchToIframe,
@@ -102,6 +112,10 @@ export const AppCdpStage = forwardRef<
   const [retrySeq, setRetrySeq] = useState(0)
   const [streamReconnectSeq, setStreamReconnectSeq] = useState(0)
   const [hasFirstFrame, setHasFirstFrame] = useState(false)
+  const [latestAction, setLatestAction] = useState<BrowserAgentActionEvent | null>(null)
+  const [actionTrail, setActionTrail] = useState<BrowserAgentActionEvent[]>([])
+  const [pendingApproval, setPendingApproval] = useState<BrowserAgentActionEvent | null>(null)
+  const [resolvingApprovalId, setResolvingApprovalId] = useState<string | null>(null)
 
   const latestTabRef = useRef(tab)
   latestTabRef.current = tab
@@ -421,6 +435,7 @@ export const AppCdpStage = forwardRef<
           height?: number
           dpr?: number
           message?: string
+          action?: BrowserAgentActionEvent
         }
         if (msg.type === 'viewport' && msg.width && msg.height) {
           setViewport({
@@ -428,6 +443,23 @@ export const AppCdpStage = forwardRef<
             height: msg.height,
             dpr: msg.dpr || 1,
           })
+        } else if (msg.type === 'agent_action' && msg.action) {
+          const ev = msg.action
+          setLatestAction(ev)
+          setActionTrail((prev) => mergeActionTrail(prev, ev, 5))
+          if (ev.status === 'awaiting_approval' && ev.approval_id) {
+            setPendingApproval(ev)
+          } else if (
+            ev.status === 'approved' ||
+            ev.status === 'rejected' ||
+            ev.status === 'done'
+          ) {
+            setPendingApproval((cur) => {
+              if (!cur) return null
+              if (ev.approval_id && cur.approval_id !== ev.approval_id) return cur
+              return null
+            })
+          }
         } else if (msg.type === 'resync') {
           if (resyncTimerRef.current !== null) window.clearTimeout(resyncTimerRef.current)
           resyncTimerRef.current = window.setTimeout(() => {
@@ -666,6 +698,24 @@ export const AppCdpStage = forwardRef<
     }
   }
 
+  const handleResolveApproval = useCallback((approvalId: string, approved: boolean) => {
+    setResolvingApprovalId(approvalId)
+    void fetch(apiUrl(`/api/browser/approvals/${encodeURIComponent(approvalId)}`), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ approved }),
+    })
+      .then((res) => {
+        if (res.ok) {
+          setPendingApproval((cur) => (cur?.approval_id === approvalId ? null : cur))
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        setResolvingApprovalId((cur) => (cur === approvalId ? null : cur))
+      })
+  }, [])
+
   return (
     <div ref={stageRef} className="relative h-full w-full overflow-hidden bg-background">
       {/* Hidden 1x1 IME proxy so Chinese/CJK composition works cleanly over the CDP canvas */}
@@ -697,6 +747,18 @@ export const AppCdpStage = forwardRef<
         onKeyDown={handleKeyDownShared}
         onPaste={handlePasteShared}
         className="block h-full w-full bg-white outline-none"
+      />
+
+      <BrowserGhostHud
+        viewport={viewport}
+        latestAction={latestAction}
+        actionTrail={actionTrail}
+        pendingApproval={pendingApproval}
+        leaseBanner={leaseBanner}
+        resolvingApprovalId={resolvingApprovalId}
+        onApprove={(id) => handleResolveApproval(id, true)}
+        onReject={(id) => handleResolveApproval(id, false)}
+        onRevokeLease={onRevokeLease}
       />
 
       {status === 'connecting' && !hasFirstFrame && !cdpError && (

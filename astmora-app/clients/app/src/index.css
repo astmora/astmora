@@ -1455,119 +1455,331 @@ button.native-ripple-button {
 }
 
 .cyber-stage {
+  position: relative;
   background-color: var(--background);
   background-image:
-    radial-gradient(640px 420px at 50% 48%, color-mix(in srgb, var(--brand) 10%, transparent), transparent 68%),
-    radial-gradient(520px 360px at 18% 20%, color-mix(in srgb, var(--status-online) 7%, transparent), transparent 62%),
-    radial-gradient(560px 380px at 84% 24%, color-mix(in srgb, var(--status-running) 8%, transparent), transparent 64%),
-    radial-gradient(circle, color-mix(in srgb, var(--border-accent) 55%, transparent) 1px, transparent 1px);
-  background-size: 100% 100%, 100% 100%, 100% 100%, 24px 24px;
+    radial-gradient(680px 440px at 50% 46%, color-mix(in srgb, var(--brand) 12%, transparent), transparent 68%),
+    radial-gradient(520px 360px at 14% 18%, color-mix(in srgb, var(--status-online) 8%, transparent), transparent 62%),
+    radial-gradient(560px 380px at 86% 22%, color-mix(in srgb, var(--status-running) 9%, transparent), transparent 64%),
+    linear-gradient(to right, color-mix(in srgb, var(--border-accent) 26%, transparent) 1px, transparent 1px),
+    linear-gradient(to bottom, color-mix(in srgb, var(--border-accent) 26%, transparent) 1px, transparent 1px),
+    radial-gradient(circle, color-mix(in srgb, var(--border-accent) 52%, transparent) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 100% 100%, 44px 44px, 44px 44px, 22px 22px;
+}
+
+.cyber-stage::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  opacity: 0;
+  background-image: repeating-linear-gradient(
+    0deg,
+    transparent,
+    transparent 3px,
+    rgba(56, 189, 248, 0.22) 3px,
+    rgba(56, 189, 248, 0.22) 4px
+  );
+}
+
+.dark .cyber-stage {
+  background-color: color-mix(in srgb, #050a14 82%, var(--background));
+  background-image:
+    radial-gradient(660px 440px at 50% 45%, color-mix(in srgb, var(--brand-bright) 17%, rgba(34, 211, 238, 0.14)), transparent 68%),
+    radial-gradient(540px 380px at 15% 22%, rgba(45, 212, 191, 0.11), transparent 64%),
+    radial-gradient(560px 400px at 85% 24%, rgba(168, 85, 247, 0.13), transparent 64%),
+    linear-gradient(to right, rgba(56, 189, 248, 0.055) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(56, 189, 248, 0.055) 1px, transparent 1px),
+    radial-gradient(circle, rgba(56, 189, 248, 0.2) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 100% 100%, 48px 48px, 48px 48px, 24px 24px;
+}
+
+.dark .cyber-stage::before {
+  opacity: 0.04;
+}
+
+/* Default dark themes use a deep green --brand; lift brand text to the bright
+   variant inside the topology stage so labels stay readable. */
+.dark .cyber-stage .text-brand {
+  color: var(--brand-bright);
 }
 
 .dark[data-theme='cyber'] .cyber-stage {
+  background-color: #040814;
   background-image:
-    radial-gradient(640px 420px at 50% 48%, rgba(34, 211, 238, 0.14), transparent 68%),
-    radial-gradient(520px 360px at 18% 20%, rgba(45, 212, 191, 0.09), transparent 62%),
-    radial-gradient(560px 380px at 84% 24%, rgba(168, 85, 247, 0.11), transparent 64%),
-    radial-gradient(circle, rgba(56, 189, 248, 0.18) 1px, transparent 1px);
+    radial-gradient(700px 460px at 50% 45%, rgba(34, 211, 238, 0.22), transparent 68%),
+    radial-gradient(560px 380px at 16% 20%, rgba(45, 212, 191, 0.14), transparent 62%),
+    radial-gradient(580px 400px at 84% 24%, rgba(168, 85, 247, 0.17), transparent 64%),
+    radial-gradient(420px 300px at 52% 92%, rgba(244, 114, 182, 0.1), transparent 68%),
+    linear-gradient(to right, rgba(56, 189, 248, 0.085) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(56, 189, 248, 0.085) 1px, transparent 1px),
+    radial-gradient(circle, rgba(56, 189, 248, 0.24) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 100% 100%, 100% 100%, 48px 48px, 48px 48px, 24px 24px;
+}
+
+.dark[data-theme='cyber'] .cyber-stage::before {
+  opacity: 0.06;
 }
 
 .cyber-card {
+  position: relative;
+  overflow: hidden;
   background: color-mix(in srgb, var(--card) 92%, transparent);
-  backdrop-filter: blur(12px);
+  backdrop-filter: blur(14px);
   box-shadow:
     0 1px 2px rgba(0, 0, 0, 0.05),
-    0 8px 24px color-mix(in srgb, var(--foreground) 5%, transparent),
-    inset 0 1px 0 color-mix(in srgb, var(--background) 60%, transparent);
+    0 10px 26px color-mix(in srgb, var(--foreground) 5%, transparent),
+    inset 0 1px 0 color-mix(in srgb, var(--background) 65%, transparent);
   transition: box-shadow 180ms ease, border-color 180ms ease, transform 180ms ease;
+}
+
+.cyber-card::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  pointer-events: none;
+  z-index: 2;
+  opacity: 0.65;
+  background: linear-gradient(
+    90deg,
+    transparent 4%,
+    var(--node-accent, var(--brand)) 50%,
+    transparent 96%
+  );
+  transition: opacity 180ms ease;
+}
+
+.cyber-card::after {
+  --bracket-color: color-mix(in srgb, var(--node-accent, var(--brand)) 34%, transparent);
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  border-radius: inherit;
+  z-index: 2;
+  opacity: 0.5;
+  background-image:
+    linear-gradient(to right, var(--bracket-color), var(--bracket-color)),
+    linear-gradient(to bottom, var(--bracket-color), var(--bracket-color)),
+    linear-gradient(to left, var(--bracket-color), var(--bracket-color)),
+    linear-gradient(to bottom, var(--bracket-color), var(--bracket-color)),
+    linear-gradient(to right, var(--bracket-color), var(--bracket-color)),
+    linear-gradient(to top, var(--bracket-color), var(--bracket-color)),
+    linear-gradient(to left, var(--bracket-color), var(--bracket-color)),
+    linear-gradient(to top, var(--bracket-color), var(--bracket-color));
+  background-position:
+    top 5px left 5px,
+    top 5px left 5px,
+    top 5px right 5px,
+    top 5px right 5px,
+    bottom 5px left 5px,
+    bottom 5px left 5px,
+    bottom 5px right 5px,
+    bottom 5px right 5px;
+  background-size: 11px 1.5px, 1.5px 11px;
+  background-repeat: no-repeat;
+  transition: opacity 180ms ease;
 }
 
 .cyber-card:hover {
   box-shadow:
-    0 0 0 1px color-mix(in srgb, var(--brand) 32%, var(--border)),
-    0 10px 28px color-mix(in srgb, var(--brand) 12%, transparent);
+    0 0 0 1px color-mix(in srgb, var(--node-accent, var(--brand)) 38%, var(--border)),
+    0 12px 30px color-mix(in srgb, var(--node-accent, var(--brand)) 14%, transparent);
+}
+
+.cyber-card:hover::before,
+.cyber-card:hover::after {
+  opacity: 0.95;
 }
 
 .dark .cyber-card {
   background: linear-gradient(
     180deg,
-    color-mix(in srgb, var(--card) 92%, var(--background)) 0%,
-    color-mix(in srgb, var(--panel) 94%, transparent) 100%
+    color-mix(in srgb, rgba(13, 21, 38, 0.86) 72%, var(--card)) 0%,
+    color-mix(in srgb, rgba(7, 12, 24, 0.92) 76%, var(--panel)) 100%
   );
+  border-color: color-mix(in srgb, var(--node-accent, var(--brand-bright)) 26%, var(--border));
   box-shadow:
-    0 0 0 1px color-mix(in srgb, var(--brand) 16%, var(--border)),
-    inset 0 1px 0 color-mix(in srgb, var(--foreground) 7%, transparent),
-    0 12px 28px rgba(0, 0, 0, 0.42);
+    0 0 0 1px color-mix(in srgb, var(--node-accent, var(--brand-bright)) 20%, transparent),
+    inset 0 1px 0 rgba(186, 230, 253, 0.1),
+    0 14px 32px rgba(0, 0, 0, 0.52);
+}
+
+.dark .cyber-card::after {
+  --bracket-color: color-mix(in srgb, var(--node-accent, var(--brand-bright)) 68%, transparent);
+  opacity: 0.55;
 }
 
 .dark .cyber-card:hover {
   box-shadow:
-    0 0 0 1px color-mix(in srgb, var(--brand-bright) 38%, var(--border)),
-    0 0 22px color-mix(in srgb, var(--brand) 16%, transparent),
-    0 14px 32px rgba(0, 0, 0, 0.52);
+    0 0 0 1px color-mix(in srgb, var(--node-accent, var(--brand-bright)) 52%, transparent),
+    0 0 26px color-mix(in srgb, var(--node-accent, var(--brand-bright)) 22%, transparent),
+    0 16px 36px rgba(0, 0, 0, 0.62);
 }
 
 .dark[data-theme='cyber'] .cyber-card {
-  background: linear-gradient(180deg, rgba(14, 24, 51, 0.88) 0%, rgba(8, 14, 31, 0.92) 100%);
+  background: linear-gradient(180deg, rgba(13, 24, 52, 0.88) 0%, rgba(6, 11, 26, 0.93) 100%);
   box-shadow:
-    0 0 0 1px rgba(56, 189, 248, 0.2),
-    inset 0 1px 0 rgba(186, 230, 253, 0.12),
-    0 14px 32px rgba(2, 6, 23, 0.65);
+    0 0 0 1px color-mix(in srgb, var(--node-accent, #38bdf8) 26%, transparent),
+    inset 0 1px 0 rgba(186, 230, 253, 0.14),
+    0 16px 36px rgba(2, 6, 23, 0.72);
 }
 
 .dark[data-theme='cyber'] .cyber-card:hover {
   box-shadow:
-    0 0 0 1px rgba(34, 211, 238, 0.45),
-    0 0 28px rgba(34, 211, 238, 0.18),
-    inset 0 1px 0 rgba(186, 230, 253, 0.2),
-    0 16px 36px rgba(2, 6, 23, 0.78);
+    0 0 0 1px color-mix(in srgb, var(--node-accent, #22d3ee) 60%, transparent),
+    0 0 32px color-mix(in srgb, var(--node-accent, #22d3ee) 26%, transparent),
+    inset 0 1px 0 rgba(186, 230, 253, 0.22),
+    0 18px 40px rgba(2, 6, 23, 0.82);
 }
 
 .cyber-core-sphere {
-  background: radial-gradient(circle at 50% 25%, var(--card), var(--panel));
-  box-shadow:
-    0 0 0 1px color-mix(in srgb, var(--brand) 38%, var(--border)),
-    0 12px 32px color-mix(in srgb, var(--brand) 16%, transparent);
-}
-
-.dark .cyber-core-sphere {
   background: radial-gradient(
-    circle at 50% 22%,
-    color-mix(in srgb, var(--brand) 16%, var(--card)) 0%,
-    var(--card) 58%,
+    circle at 50% 24%,
+    color-mix(in srgb, var(--brand) 12%, var(--card)) 0%,
+    var(--card) 60%,
     var(--panel) 100%
   );
   box-shadow:
-    0 0 0 1px color-mix(in srgb, var(--brand-bright) 42%, var(--border)),
-    0 0 28px color-mix(in srgb, var(--brand) 22%, transparent),
-    inset 0 0 20px color-mix(in srgb, var(--status-running) 14%, transparent);
+    0 0 0 1.5px color-mix(in srgb, var(--brand) 48%, var(--border)),
+    0 14px 36px color-mix(in srgb, var(--brand) 20%, transparent),
+    inset 0 0 18px color-mix(in srgb, var(--status-running) 12%, transparent);
+  transition: box-shadow 220ms ease, transform 220ms ease, border-color 220ms ease;
+}
+
+.cyber-core-sphere[data-awake='true'],
+.cyber-core-sphere[data-streaming='true'] {
+  box-shadow:
+    0 0 0 2px color-mix(in srgb, var(--brand) 75%, transparent),
+    0 0 38px color-mix(in srgb, var(--brand) 34%, transparent),
+    inset 0 0 24px color-mix(in srgb, var(--status-running) 22%, transparent);
+}
+
+.dark .cyber-core-sphere {
+  background: radial-gradient(circle at 50% 20%, #102a4a 0%, #09152b 58%, #040915 100%);
+  box-shadow:
+    0 0 0 1.5px color-mix(in srgb, var(--brand-bright) 55%, rgba(34, 211, 238, 0.45)),
+    0 0 38px rgba(34, 211, 238, 0.34),
+    inset 0 0 26px rgba(56, 189, 248, 0.24);
+}
+
+.dark .cyber-core-sphere[data-awake='true'],
+.dark .cyber-core-sphere[data-streaming='true'] {
+  box-shadow:
+    0 0 0 2px rgba(34, 211, 238, 0.85),
+    0 0 54px rgba(34, 211, 238, 0.55),
+    0 0 22px rgba(168, 85, 247, 0.34),
+    inset 0 0 32px rgba(56, 189, 248, 0.38);
 }
 
 .dark[data-theme='cyber'] .cyber-core-sphere {
-  background: radial-gradient(circle at 50% 20%, #0f2347 0%, #071128 58%, #040917 100%);
+  background: radial-gradient(circle at 50% 18%, #133163 0%, #08142e 56%, #040918 100%);
   box-shadow:
-    0 0 36px rgba(34, 211, 238, 0.36),
-    inset 0 0 24px rgba(56, 189, 248, 0.22);
+    0 0 0 1.5px rgba(34, 211, 238, 0.65),
+    0 0 46px rgba(34, 211, 238, 0.44),
+    inset 0 0 30px rgba(56, 189, 248, 0.3);
+}
+
+.dark[data-theme='cyber'] .cyber-core-sphere[data-awake='true'],
+.dark[data-theme='cyber'] .cyber-core-sphere[data-streaming='true'] {
+  box-shadow:
+    0 0 0 2px rgba(103, 232, 249, 0.92),
+    0 0 64px rgba(34, 211, 238, 0.62),
+    0 0 28px rgba(168, 85, 247, 0.42),
+    inset 0 0 36px rgba(103, 232, 249, 0.42);
 }
 
 .cyber-trunk-bloom {
-  opacity: 0.12;
+  opacity: 0.14;
+  transition: opacity 220ms ease;
 }
 .dark .cyber-trunk-bloom {
-  opacity: 0.2;
+  opacity: 0.34;
 }
 .dark[data-theme='cyber'] .cyber-trunk-bloom {
-  opacity: 0.25;
+  opacity: 0.44;
+}
+.cyber-trunk-energized .cyber-trunk-bloom {
+  opacity: 0.68 !important;
 }
 
 .cyber-trunk-line {
-  opacity: 0.45;
+  opacity: 0.55;
+  transition: opacity 220ms ease;
 }
 .dark .cyber-trunk-line {
-  opacity: 0.62;
+  opacity: 0.78;
 }
 .dark[data-theme='cyber'] .cyber-trunk-line {
-  opacity: 0.72;
+  opacity: 0.88;
+}
+.cyber-trunk-energized .cyber-trunk-line {
+  opacity: 1 !important;
+}
+
+.cyber-wake-pill {
+  background: color-mix(in srgb, var(--card) 86%, transparent);
+  backdrop-filter: blur(14px);
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--brand) 36%, var(--border)),
+    0 10px 26px color-mix(in srgb, var(--brand) 14%, transparent);
+}
+.dark .cyber-wake-pill {
+  background: linear-gradient(90deg, rgba(12, 22, 42, 0.88), rgba(16, 30, 56, 0.88));
+  box-shadow:
+    0 0 0 1px rgba(34, 211, 238, 0.38),
+    0 0 24px rgba(34, 211, 238, 0.18),
+    inset 0 1px 0 rgba(186, 230, 253, 0.16);
+}
+.cyber-wake-pill:hover {
+  transform: translateY(-1px);
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--brand) 65%, transparent),
+    0 0 28px color-mix(in srgb, var(--brand) 28%, transparent);
+}
+
+.cyber-float-chat {
+  background: color-mix(in srgb, var(--background) 92%, transparent);
+  backdrop-filter: blur(22px) saturate(135%);
+  box-shadow:
+    0 20px 55px rgba(15, 23, 42, 0.18),
+    0 0 0 1px color-mix(in srgb, var(--brand) 30%, var(--border)),
+    inset 0 1px 0 rgba(255, 255, 255, 0.65);
+}
+.dark .cyber-float-chat {
+  background: linear-gradient(180deg, rgba(10, 18, 36, 0.92) 0%, rgba(5, 9, 20, 0.96) 100%);
+  box-shadow:
+    0 24px 64px rgba(0, 0, 0, 0.72),
+    0 0 0 1px rgba(34, 211, 238, 0.36),
+    0 0 36px rgba(34, 211, 238, 0.16),
+    inset 0 1px 0 rgba(186, 230, 253, 0.16);
+}
+.dark[data-theme='cyber'] .cyber-float-chat {
+  background: linear-gradient(180deg, rgba(12, 22, 48, 0.92) 0%, rgba(5, 10, 24, 0.97) 100%);
+  box-shadow:
+    0 26px 72px rgba(2, 6, 23, 0.85),
+    0 0 0 1px rgba(34, 211, 238, 0.48),
+    0 0 42px rgba(34, 211, 238, 0.22),
+    inset 0 1px 0 rgba(165, 243, 252, 0.2);
+}
+
+.cyber-fab-orb {
+  background: color-mix(in srgb, var(--card) 92%, transparent);
+  backdrop-filter: blur(16px);
+  box-shadow:
+    0 12px 32px rgba(0, 0, 0, 0.16),
+    0 0 0 1px color-mix(in srgb, var(--brand) 42%, var(--border));
+}
+.dark .cyber-fab-orb {
+  background: linear-gradient(135deg, rgba(13, 28, 56, 0.94), rgba(8, 16, 34, 0.96));
+  box-shadow:
+    0 14px 36px rgba(0, 0, 0, 0.65),
+    0 0 0 1px rgba(34, 211, 238, 0.52),
+    0 0 26px rgba(34, 211, 238, 0.28);
 }
 
 @keyframes cyber-beam-flow {
@@ -1586,7 +1798,7 @@ button.native-ripple-button {
     opacity: 0.72;
   }
   50% {
-    transform: scale(1.06);
+    transform: scale(1.07);
     opacity: 1;
   }
 }
@@ -1609,8 +1821,35 @@ button.native-ripple-button {
   }
 }
 
+@keyframes cyber-eq-bar {
+  0%,
+  100% {
+    transform: scaleY(0.38);
+    opacity: 0.65;
+  }
+  50% {
+    transform: scaleY(1);
+    opacity: 1;
+  }
+}
+
+@keyframes cyber-sonar-ring {
+  0% {
+    transform: scale(0.84);
+    opacity: 0.55;
+  }
+  100% {
+    transform: scale(1.26);
+    opacity: 0;
+  }
+}
+
 .cyber-beam-animate {
   animation: cyber-beam-flow 2.8s linear infinite;
+}
+
+.cyber-beam-fast {
+  animation: cyber-beam-flow 1.4s linear infinite;
 }
 
 .cyber-core-pulse {
@@ -1625,6 +1864,15 @@ button.native-ripple-button {
   animation: cyber-orbit-spin-rev 16s linear infinite;
 }
 
+.cyber-eq-bar {
+  transform-origin: bottom center;
+  animation: cyber-eq-bar 1.3s ease-in-out infinite;
+}
+
+.cyber-sonar-ring {
+  animation: cyber-sonar-ring 2.6s ease-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .astmora-shimmer-text {
     animation: none;
@@ -1636,9 +1884,12 @@ button.native-ripple-button {
   .astmora-fade-up,
   .astmora-face *,
   .cyber-beam-animate,
+  .cyber-beam-fast,
   .cyber-core-pulse,
   .cyber-orbit-spin,
-  .cyber-orbit-spin-rev {
+  .cyber-orbit-spin-rev,
+  .cyber-eq-bar,
+  .cyber-sonar-ring {
     animation: none !important;
   }
 }

@@ -40,7 +40,12 @@ import {
 } from 'react'
 
 import { BrowserAnnotator } from '@/components/browser-annotator'
+import { BrowserGhostHud } from '@/components/browser-ghost-hud'
 import { BrowserPasswordPopover } from '@/components/browser-password-popover'
+import {
+  mergeActionTrail,
+  type BrowserAgentActionEvent,
+} from '@/lib/browser-collab'
 import {
   getWorkbenchNativeWorkspace,
   saveWorkbenchNativeWorkspace,
@@ -787,6 +792,10 @@ export function WorkbenchBrowserPane({
   const [pickMode, setPickMode] = useState(false)
   const [hoveredElement, setHoveredElement] = useState<InspectedElement | null>(null)
   const [pickedElement, setPickedElement] = useState<InspectedElement | null>(null)
+  const [latestAgentAction, setLatestAgentAction] = useState<BrowserAgentActionEvent | null>(null)
+  const [agentActionTrail, setAgentActionTrail] = useState<BrowserAgentActionEvent[]>([])
+  const [pendingApproval, setPendingApproval] = useState<BrowserAgentActionEvent | null>(null)
+  const [resolvingApprovalId, setResolvingApprovalId] = useState<string | null>(null)
   const [recentUrls, setRecentUrls] = useState<RecentUrlEntry[]>(readRecentUrls)
   const [streamReconnectSeq, setStreamReconnectSeq] = useState(0)
   const [annotatingFrame, setAnnotatingFrame] = useState<{
@@ -2578,6 +2587,7 @@ export function WorkbenchBrowserPane({
           message?: string
           control?: ControlState
           telemetry?: TelemetrySummary
+          action?: BrowserAgentActionEvent
         }
         if (msg.type === 'viewport' && msg.width && msg.height) {
           const nextViewport = {
@@ -2591,6 +2601,23 @@ export function WorkbenchBrowserPane({
             canvasRef.current.dataset.astmoraViewport = JSON.stringify({
               width: nextViewport.width,
               height: nextViewport.height,
+            })
+          }
+        } else if (msg.type === 'agent_action' && msg.action) {
+          const ev = msg.action
+          setLatestAgentAction(ev)
+          setAgentActionTrail((prev) => mergeActionTrail(prev, ev, 5))
+          if (ev.status === 'awaiting_approval' && ev.approval_id) {
+            setPendingApproval(ev)
+          } else if (
+            ev.status === 'approved' ||
+            ev.status === 'rejected' ||
+            ev.status === 'done'
+          ) {
+            setPendingApproval((cur) => {
+              if (!cur) return null
+              if (ev.approval_id && cur.approval_id !== ev.approval_id) return cur
+              return null
             })
           }
         } else if (msg.type === 'control' && msg.control) {
@@ -4571,6 +4598,39 @@ export function WorkbenchBrowserPane({
                   }`}
                 />
                 {renderCdpBoxOverlay()}
+                <BrowserGhostHud
+                  viewport={viewport}
+                  latestAction={latestAgentAction}
+                  actionTrail={agentActionTrail}
+                  pendingApproval={pendingApproval}
+                  resolvingApprovalId={resolvingApprovalId}
+                  onApprove={(id) => {
+                    setResolvingApprovalId(id)
+                    void fetch(apiUrl(`/api/browser/approvals/${encodeURIComponent(id)}`), {
+                      method: 'POST',
+                      headers: { 'content-type': 'application/json' },
+                      body: JSON.stringify({ approved: true }),
+                    })
+                      .then((r) => {
+                        if (r.ok) setPendingApproval((cur) => (cur?.approval_id === id ? null : cur))
+                      })
+                      .catch(() => {})
+                      .finally(() => setResolvingApprovalId((c) => (c === id ? null : c)))
+                  }}
+                  onReject={(id) => {
+                    setResolvingApprovalId(id)
+                    void fetch(apiUrl(`/api/browser/approvals/${encodeURIComponent(id)}`), {
+                      method: 'POST',
+                      headers: { 'content-type': 'application/json' },
+                      body: JSON.stringify({ approved: false }),
+                    })
+                      .then((r) => {
+                        if (r.ok) setPendingApproval((cur) => (cur?.approval_id === id ? null : cur))
+                      })
+                      .catch(() => {})
+                      .finally(() => setResolvingApprovalId((c) => (c === id ? null : c)))
+                  }}
+                />
               </div>
             ) : (
               <>
@@ -4595,6 +4655,39 @@ export function WorkbenchBrowserPane({
                     }`}
                   />
                   {renderCdpBoxOverlay()}
+                  <BrowserGhostHud
+                    viewport={viewport}
+                    latestAction={latestAgentAction}
+                    actionTrail={agentActionTrail}
+                    pendingApproval={pendingApproval}
+                    resolvingApprovalId={resolvingApprovalId}
+                    onApprove={(id) => {
+                      setResolvingApprovalId(id)
+                      void fetch(apiUrl(`/api/browser/approvals/${encodeURIComponent(id)}`), {
+                        method: 'POST',
+                        headers: { 'content-type': 'application/json' },
+                        body: JSON.stringify({ approved: true }),
+                      })
+                        .then((r) => {
+                          if (r.ok) setPendingApproval((cur) => (cur?.approval_id === id ? null : cur))
+                        })
+                        .catch(() => {})
+                        .finally(() => setResolvingApprovalId((c) => (c === id ? null : c)))
+                    }}
+                    onReject={(id) => {
+                      setResolvingApprovalId(id)
+                      void fetch(apiUrl(`/api/browser/approvals/${encodeURIComponent(id)}`), {
+                        method: 'POST',
+                        headers: { 'content-type': 'application/json' },
+                        body: JSON.stringify({ approved: false }),
+                      })
+                        .then((r) => {
+                          if (r.ok) setPendingApproval((cur) => (cur?.approval_id === id ? null : cur))
+                        })
+                        .catch(() => {})
+                        .finally(() => setResolvingApprovalId((c) => (c === id ? null : c)))
+                    }}
+                  />
                 </div>
                 <button
                   type="button"

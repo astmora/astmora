@@ -7,11 +7,13 @@ import {
   Minimize2,
   RotateCw,
   ShieldAlert,
+  Sparkles,
   Wifi,
   X,
 } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 
+import { AppAgentDrawer } from '@/components/apps/app-agent-drawer'
 import {
   AppCdpStage,
   type AppCdpStageHandle,
@@ -29,8 +31,15 @@ import {
   writeAppsWebRenderMode,
   type AppsWebRenderMode,
 } from '@/lib/apps-cdp-browser'
+import {
+  readAppsDesktopRenderMode,
+  writeAppsDesktopRenderMode,
+  type AppsDesktopRenderMode,
+  type BrowserTabLease,
+} from '@/lib/browser-collab'
 import { isPanelActionFailure, panelFailureHint } from '@/lib/panel-action'
 import type { OpenWebAppTab } from '@/lib/apps-tabs-store'
+import { apiUrl } from '@/server-base'
 
 export type { OpenWebAppTab }
 
@@ -117,11 +126,16 @@ export function AppWebviewPane({
   const [webRenderMode, setWebRenderMode] = useState<AppsWebRenderMode>(() =>
     readAppsWebRenderMode(),
   )
+  const [desktopRenderMode, setDesktopRenderMode] = useState<AppsDesktopRenderMode>(() =>
+    readAppsDesktopRenderMode(),
+  )
+  const [agentDrawerOpen, setAgentDrawerOpen] = useState(false)
+  const [activeLease, setActiveLease] = useState<BrowserTabLease | null>(null)
   const [cdpNavSeq, setCdpNavSeq] = useState(0)
   const [cdpStatus, setCdpStatus] = useState<AppCdpStageStatus>('connecting')
   const [cdpFallbackHint, setCdpFallbackHint] = useState('')
   const cdpStageRef = useRef<AppCdpStageHandle | null>(null)
-  const inCdpMode = !isNative && webRenderMode === 'cdp'
+  const inCdpMode = isNative ? desktopRenderMode === 'cdp' : webRenderMode === 'cdp'
 
   useEffect(() => {
     setAddressDraft(tab.url)
@@ -149,7 +163,54 @@ export function AppWebviewPane({
     }
   }, [hidden, isNative])
 
-  const shouldShowNative = isNative && !hidden && !overlayBlocked && /^https?:\/\//i.test(tab.url)
+  const shouldShowNative =
+    isNative &&
+    desktopRenderMode === 'native' &&
+    !hidden &&
+    !overlayBlocked &&
+    /^https?:\/\//i.test(tab.url)
+
+  useEffect(() => {
+    if (hidden) return
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'a') {
+        e.preventDefault()
+        setAgentDrawerOpen((v) => !v)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [hidden])
+
+  useEffect(() => {
+    if (!inCdpMode || hidden) {
+      setActiveLease(null)
+      return
+    }
+    let cancelled = false
+    const syncLease = () => {
+      void fetch(
+        apiUrl(`/api/browser/leases?source_profile=${encodeURIComponent(APPS_BROWSER_AGENT_ID)}`),
+      )
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data: { ok?: boolean; leases?: BrowserTabLease[] } | null) => {
+          if (cancelled || !data?.ok || !Array.isArray(data.leases)) return
+          const matched =
+            data.leases.find(
+              (l) =>
+                !l.target_tab_id || (tab.cdpTabId && l.target_tab_id === tab.cdpTabId),
+            ) ?? null
+          setActiveLease(matched)
+        })
+        .catch(() => {})
+    }
+    syncLease()
+    const id = window.setInterval(syncLease, 8000)
+    return () => {
+      cancelled = true
+      window.clearInterval(id)
+    }
+  }, [hidden, inCdpMode, tab.cdpTabId])
 
   const measureBounds = useCallback(() => {
     const node = hostRef.current
@@ -483,6 +544,47 @@ export function AppWebviewPane({
     setWebRenderMode('cdp')
   }
 
+  const handleToggleDesktopRenderMode = () => {
+    if (desktopRenderMode === 'cdp') {
+      writeAppsDesktopRenderMode('native')
+      setDesktopRenderMode('native')
+      return
+    }
+    setCdpFallbackHint('')
+    writeAppsDesktopRenderMode('cdp')
+    setDesktopRenderMode('cdp')
+  }
+
+  const handleRevokeLease = (leaseId: string) => {
+    void fetch(apiUrl(`/api/browser/leases/${encodeURIComponent(leaseId)}`), {
+      method: 'DELETE',
+    })
+      .then(() => {
+        setActiveLease((cur) => (cur?.lease_id === leaseId ? null : cur))
+      })
+      .catch(() => {})
+  }
+
+  const handleSwitchToCdp = () => {
+    if (isNative) {
+      writeAppsDesktopRenderMode('cdp')
+      setDesktopRenderMode('cdp')
+    } else {
+      setCdpFallbackHint('')
+      writeAppsWebRenderMode('cdp')
+      setWebRenderMode('cdp')
+    }
+  }
+
+  const handleCloseCurrentTab = () => {
+    if (activeLease && (!activeLease.target_tab_id || activeLease.target_tab_id === tab.cdpTabId)) {
+      void fetch(apiUrl(`/api/browser/leases/${encodeURIComponent(activeLease.lease_id)}`), {
+        method: 'DELETE',
+      }).catch(() => {})
+    }
+    onCloseTab(tab.tabId)
+  }
+
   const handleToggleFullscreen = () => {
     const node = paneRef.current
     if (isFullscreen) {
@@ -580,6 +682,25 @@ export function AppWebviewPane({
 
         <button
           type="button"
+          onClick={() => setAgentDrawerOpen((v) => !v)}
+          aria-label="问 Agent 协作"
+          title="呼出侧边 Agent 协作抽屉（Ctrl+Shift+A）"
+          className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border px-2 text-[11.5px] font-medium transition-colors ${
+            agentDrawerOpen || activeLease
+              ? 'border-violet-500/45 bg-violet-500/12 text-violet-500 hover:bg-violet-500/20'
+              : 'border-border/80 bg-background/70 text-muted-foreground hover:bg-accent hover:text-foreground'
+          }`}
+        >
+          {activeLease ? (
+            <span className="size-1.5 rounded-full bg-violet-500 animate-pulse" />
+          ) : (
+            <Sparkles size={13} />
+          )}
+          <span className="hidden sm:inline">问 Agent</span>
+        </button>
+
+        <button
+          type="button"
           onClick={handleToggleFullscreen}
           aria-label={isFullscreen ? '退出全屏' : '全屏显示'}
           title={isFullscreen ? '退出全屏' : '全屏显示当前页面'}
@@ -594,9 +715,33 @@ export function AppWebviewPane({
         </button>
 
         {isNative ? (
-          <span className="hidden shrink-0 items-center rounded-md border border-border/70 bg-background/60 px-2 py-0.5 text-[11px] text-muted-foreground sm:inline-flex">
-            原生内嵌
-          </span>
+          <button
+            type="button"
+            onClick={handleToggleDesktopRenderMode}
+            title={
+              desktopRenderMode === 'cdp'
+                ? '当前由服务端 Chromium 内核托管渲染（支持密码管理器与 Agent 协作），点击切回原生内嵌 WebView'
+                : '当前为桌面端原生内嵌 WebView（本地硬件渲染），点击切到服务端托管 Chromium 内核以使用密码填充与 Agent 读屏/操作'
+            }
+            className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border px-2 text-[11px] font-medium transition-colors ${
+              desktopRenderMode === 'cdp'
+                ? 'border-primary/40 bg-primary/10 text-primary hover:bg-primary/15'
+                : 'border-border/70 bg-background/60 text-muted-foreground hover:bg-accent hover:text-foreground'
+            }`}
+          >
+            {desktopRenderMode === 'cdp' && (
+              <span
+                className={`size-1.5 rounded-full ${
+                  cdpStatus === 'live'
+                    ? 'bg-emerald-500'
+                    : cdpStatus === 'error'
+                      ? 'bg-destructive'
+                      : 'bg-amber-400 animate-pulse'
+                }`}
+              />
+            )}
+            <span>{desktopRenderMode === 'cdp' ? '托管内核' : '原生内嵌'}</span>
+          </button>
         ) : (
           <button
             type="button"
@@ -639,14 +784,14 @@ export function AppWebviewPane({
 
         <button
           type="button"
-          onClick={() => onCloseTab(tab.tabId)}
+          onClick={handleCloseCurrentTab}
           title="关闭应用标签"
           className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
         >
           <X size={14} />
         </button>
 
-        {isNative && nativeLoading && (
+        {isNative && desktopRenderMode === 'native' && nativeLoading && (
           <div className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] overflow-hidden bg-transparent">
             <div
               className="h-full bg-primary transition-[width] duration-150 ease-out"
@@ -656,8 +801,9 @@ export function AppWebviewPane({
         )}
       </div>
 
-      {/* Browser mode subtle hint for X-Frame-Options sites */}
-      {!isNative && webRenderMode === 'iframe' && showIframeHint && (
+      {/* Browser mode subtle hint for X-Frame-Options sites or CDP unavailable fallback */}
+      {((!isNative && webRenderMode === 'iframe' && showIframeHint) ||
+        (isNative && desktopRenderMode === 'native' && cdpFallbackHint)) && (
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/70 bg-muted/40 px-3 py-1.5 text-[11.5px] text-muted-foreground">
           <div className="flex min-w-0 items-center gap-1.5">
             <ShieldAlert size={13} className="shrink-0 text-amber-500/80" />
@@ -672,8 +818,13 @@ export function AppWebviewPane({
                 type="button"
                 onClick={() => {
                   setCdpFallbackHint('')
-                  writeAppsWebRenderMode('cdp')
-                  setWebRenderMode('cdp')
+                  if (isNative) {
+                    writeAppsDesktopRenderMode('cdp')
+                    setDesktopRenderMode('cdp')
+                  } else {
+                    writeAppsWebRenderMode('cdp')
+                    setWebRenderMode('cdp')
+                  }
                 }}
                 className="shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium text-primary hover:bg-accent"
               >
@@ -682,7 +833,10 @@ export function AppWebviewPane({
             )}
             <button
               type="button"
-              onClick={() => setShowIframeHint(false)}
+              onClick={() => {
+                if (isNative) setCdpFallbackHint('')
+                else setShowIframeHint(false)
+              }}
               className="shrink-0 rounded px-1.5 py-0.5 text-[11px] hover:bg-accent hover:text-foreground"
             >
               知道了
@@ -691,59 +845,84 @@ export function AppWebviewPane({
         </div>
       )}
 
-      {/* Viewport host */}
-      <div ref={hostRef} className="relative min-h-0 flex-1 overflow-hidden bg-background">
-        {isNative ? (
-          <div className="flex h-full w-full flex-col items-center justify-center gap-2 p-6 text-center text-muted-foreground">
-            {nativeError ? (
-              <>
-                <p className="text-[13px] text-destructive">{nativeError}</p>
-                <button
-                  type="button"
-                  onClick={() => void openExternalUrl(tab.url).catch(() => {})}
-                  className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border bg-card px-3 text-[12.5px] text-foreground hover:bg-accent"
-                >
-                  <ExternalLink size={13} />
-                  使用系统浏览器打开
-                </button>
-              </>
-            ) : overlayBlocked ? (
-              <p className="text-[12.5px]">已暂时收起原生视图以显示弹窗…</p>
-            ) : (
-              <p className="text-[12.5px]">正在加载 {tab.title}…</p>
-            )}
-          </div>
-        ) : inCdpMode ? (
-          <AppCdpStage
-            ref={cdpStageRef}
+      {/* Viewport + side Agent drawer container */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        <div ref={hostRef} className="relative min-h-0 min-w-0 flex-1 overflow-hidden bg-background">
+          {isNative && desktopRenderMode === 'native' ? (
+            <div className="flex h-full w-full flex-col items-center justify-center gap-2 p-6 text-center text-muted-foreground">
+              {nativeError ? (
+                <>
+                  <p className="text-[13px] text-destructive">{nativeError}</p>
+                  <button
+                    type="button"
+                    onClick={() => void openExternalUrl(tab.url).catch(() => {})}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border bg-card px-3 text-[12.5px] text-foreground hover:bg-accent"
+                  >
+                    <ExternalLink size={13} />
+                    使用系统浏览器打开
+                  </button>
+                </>
+              ) : overlayBlocked ? (
+                <p className="text-[12.5px]">已暂时收起原生视图以显示弹窗…</p>
+              ) : (
+                <p className="text-[12.5px]">正在加载 {tab.title}…</p>
+              )}
+            </div>
+          ) : inCdpMode ? (
+            <AppCdpStage
+              ref={cdpStageRef}
+              tab={tab}
+              hidden={hidden}
+              navSeq={cdpNavSeq}
+              leaseBanner={activeLease}
+              onRevokeLease={handleRevokeLease}
+              onSyncTabMeta={(patch) => onUpdateTab(tab.tabId, patch)}
+              onUnavailable503={(msg) => {
+                if (isNative) {
+                  setCdpFallbackHint(`${msg}，已自动回退为桌面原生内嵌 WebView。`)
+                  setDesktopRenderMode('native')
+                  return
+                }
+                setCdpFallbackHint(
+                  `${msg}，已自动回退为直连 iframe（部分站点可能限制嵌入）。`,
+                )
+                setWebRenderMode('iframe')
+                setShowIframeHint(true)
+              }}
+              onSwitchToIframe={() => {
+                if (isNative) {
+                  writeAppsDesktopRenderMode('native')
+                  setDesktopRenderMode('native')
+                  return
+                }
+                writeAppsWebRenderMode('iframe')
+                setWebRenderMode('iframe')
+                setShowIframeHint(true)
+              }}
+              onOpenExternal={() => void openExternalUrl(tab.url).catch(() => {})}
+              onStatusChange={setCdpStatus}
+            />
+          ) : (
+            <iframe
+              key={`${tab.tabId}:${iframeReloadSeq}:${tab.url}`}
+              src={tab.url}
+              title={tab.title}
+              className="h-full w-full border-0 bg-white"
+              allow="clipboard-read; clipboard-write; fullscreen"
+              allowFullScreen
+              referrerPolicy="no-referrer-when-downgrade"
+            />
+          )}
+        </div>
+
+        {agentDrawerOpen && (
+          <AppAgentDrawer
             tab={tab}
-            hidden={hidden}
-            navSeq={cdpNavSeq}
-            onSyncTabMeta={(patch) => onUpdateTab(tab.tabId, patch)}
-            onUnavailable503={(msg) => {
-              setCdpFallbackHint(
-                `${msg}，已自动回退为直连 iframe（部分站点可能限制嵌入）。`,
-              )
-              setWebRenderMode('iframe')
-              setShowIframeHint(true)
-            }}
-            onSwitchToIframe={() => {
-              writeAppsWebRenderMode('iframe')
-              setWebRenderMode('iframe')
-              setShowIframeHint(true)
-            }}
-            onOpenExternal={() => void openExternalUrl(tab.url).catch(() => {})}
-            onStatusChange={setCdpStatus}
-          />
-        ) : (
-          <iframe
-            key={`${tab.tabId}:${iframeReloadSeq}:${tab.url}`}
-            src={tab.url}
-            title={tab.title}
-            className="h-full w-full border-0 bg-white"
-            allow="clipboard-read; clipboard-write; fullscreen"
-            allowFullScreen
-            referrerPolicy="no-referrer-when-downgrade"
+            inCdpMode={inCdpMode}
+            activeLease={activeLease}
+            onLeaseChange={setActiveLease}
+            onSwitchToCdp={handleSwitchToCdp}
+            onClose={() => setAgentDrawerOpen(false)}
           />
         )}
       </div>

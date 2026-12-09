@@ -335,6 +335,13 @@ export function AppsScreen() {
         dropAppsWebTab(tabId)
       }
       if (invoke) {
+        const closing = getAppsTabsState().openTabs.find((t) => t.tabId === tabId)
+        if (closing?.cdpTabId) {
+          void fetch(
+            apiUrl(appendBrowserAgentQuery(`/api/browser/tabs/${encodeURIComponent(closing.cdpTabId)}`)),
+            { method: 'DELETE' },
+          ).catch(() => {})
+        }
         // Only drop the UI tab once the backend confirms the native view is really closed
         // (or already gone); a failed close would otherwise diverge from the live WebView.
         void invoke('desktop_panel_browser', { action: 'close', tabId })

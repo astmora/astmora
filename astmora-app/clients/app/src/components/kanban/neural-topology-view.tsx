@@ -12,9 +12,13 @@ import {
   Sparkles,
   Zap,
 } from 'lucide-react'
-import { useMemo } from 'react'
+import { useEffect, useMemo, useState, type CSSProperties } from 'react'
 
 import type { HubAutonomyStatusResponse, RuntimeOverview, WorkIssue } from '@/api'
+import {
+  TopologyChatPane,
+  type TopologyChatTargetOption,
+} from '@/components/kanban/topology-chat-pane'
 import { Face } from '@/face'
 import type { KanbanMode } from '@/lib/route-search'
 import {
@@ -30,6 +34,8 @@ import {
 type TrunkSpec = {
   id: string
   d: string
+  companionD: string
+  vias: ReadonlyArray<readonly [number, number]>
   gradId: string
   endX: number
   endY: number
@@ -41,62 +47,96 @@ type TrunkSpec = {
 const CIRCUIT_TRUNKS: TrunkSpec[] = [
   {
     id: 'minds',
-    d: 'M 600 330 C 510 330, 490 120, 355 120',
+    d: 'M 600 315 L 510 225 L 470 225 L 363 118 L 340 118',
+    companionD: 'M 600 307 L 514 218 L 473 218 L 366 111 L 340 111',
+    vias: [
+      [510, 225],
+      [470, 225],
+      [363, 118],
+    ],
     gradId: 'cyber-grad-cyan',
-    endX: 355,
-    endY: 120,
-    dotColor: 'var(--brand)',
-    durationSec: '2.6s',
+    endX: 340,
+    endY: 118,
+    dotColor: '#22d3ee',
+    durationSec: '2.5s',
     delaySec: '0s',
   },
   {
     id: 'projects',
-    d: 'M 600 330 L 505 330 L 485 314 L 420 314 L 400 330 L 355 330',
+    d: 'M 600 315 L 518 315 L 498 295 L 424 295 L 404 315 L 340 315',
+    companionD: 'M 600 323 L 515 323 L 495 303 L 427 303 L 407 323 L 340 323',
+    vias: [
+      [498, 295],
+      [424, 295],
+    ],
     gradId: 'cyber-grad-emerald',
-    endX: 355,
-    endY: 330,
-    dotColor: 'var(--status-online)',
-    durationSec: '3.1s',
+    endX: 340,
+    endY: 315,
+    dotColor: '#2dd4bf',
+    durationSec: '2.9s',
     delaySec: '-0.8s',
   },
   {
     id: 'agents',
-    d: 'M 600 330 C 510 330, 490 540, 355 540',
+    d: 'M 600 315 L 508 407 L 468 407 L 357 518 L 340 518',
+    companionD: 'M 600 323 L 504 414 L 465 414 L 354 525 L 340 525',
+    vias: [
+      [508, 407],
+      [468, 407],
+      [357, 518],
+    ],
     gradId: 'cyber-grad-sky',
-    endX: 355,
-    endY: 540,
-    dotColor: 'var(--status-running)',
-    durationSec: '2.9s',
+    endX: 340,
+    endY: 518,
+    dotColor: '#38bdf8',
+    durationSec: '2.7s',
     delaySec: '-1.4s',
   },
   {
     id: 'guardrail',
-    d: 'M 600 330 C 690 330, 710 120, 845 120',
+    d: 'M 600 315 L 690 225 L 730 225 L 837 118 L 860 118',
+    companionD: 'M 600 307 L 686 218 L 727 218 L 834 111 L 860 111',
+    vias: [
+      [690, 225],
+      [730, 225],
+      [837, 118],
+    ],
     gradId: 'cyber-grad-amber',
-    endX: 845,
-    endY: 120,
+    endX: 860,
+    endY: 118,
     dotColor: 'var(--status-warning)',
-    durationSec: '2.7s',
+    durationSec: '2.6s',
     delaySec: '-0.4s',
   },
   {
     id: 'pipeline',
-    d: 'M 600 330 L 695 330 L 715 314 L 780 314 L 800 330 L 845 330',
+    d: 'M 600 315 L 682 315 L 702 295 L 776 295 L 796 315 L 860 315',
+    companionD: 'M 600 323 L 685 323 L 705 303 L 773 303 L 793 323 L 860 323',
+    vias: [
+      [702, 295],
+      [776, 295],
+    ],
     gradId: 'cyber-grad-violet',
-    endX: 845,
-    endY: 330,
-    dotColor: '#8b5cf6',
-    durationSec: '2.5s',
+    endX: 860,
+    endY: 315,
+    dotColor: '#a855f7',
+    durationSec: '2.4s',
     delaySec: '-1.1s',
   },
   {
     id: 'llm',
-    d: 'M 600 330 C 690 330, 710 540, 845 540',
+    d: 'M 600 315 L 692 407 L 732 407 L 843 518 L 860 518',
+    companionD: 'M 600 323 L 696 414 L 735 414 L 846 525 L 860 525',
+    vias: [
+      [692, 407],
+      [732, 407],
+      [843, 518],
+    ],
     gradId: 'cyber-grad-rose',
-    endX: 845,
-    endY: 540,
-    dotColor: 'var(--brand-bright)',
-    durationSec: '3.3s',
+    endX: 860,
+    endY: 518,
+    dotColor: '#f472b6',
+    durationSec: '3.1s',
     delaySec: '-1.8s',
   },
 ]
@@ -214,6 +254,115 @@ export function NeuralTopologyView({
   const totalAgents = overview?.agents.length ?? 0
   const runningAgentsCount = (overview?.agents ?? []).filter((a) => a.running || a.triad_active).length
   const hubAgent = (overview?.agents ?? []).find((a) => a.id === 'intelligence-hub')
+  const [chatTarget, setChatTarget] = useState<{ agentId: string; sessionId: string }>({
+    agentId: 'intelligence-hub',
+    sessionId: 'main',
+  })
+  const [chatOpen, setChatOpen] = useState(false)
+  const [hasOpenedChat, setHasOpenedChat] = useState(false)
+  const [chatExpanded, setChatExpanded] = useState(false)
+  const [chatStreaming, setChatStreaming] = useState(false)
+  const [autoFocusTick, setAutoFocusTick] = useState(0)
+  const [prefillRequest, setPrefillRequest] = useState<{ text: string; nonce: number } | null>(null)
+
+  // Docked = chat occupies the center column in-flow (never overlays side modules).
+  const chatDocked = hasOpenedChat && chatOpen && !chatExpanded
+
+  useEffect(() => {
+    if (!chatOpen) return
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      if (chatExpanded) setChatExpanded(false)
+      else setChatOpen(false)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [chatOpen, chatExpanded])
+
+  const wakeChat = (
+    nextTarget?: { agentId: string; sessionId: string },
+    prefillText?: string,
+  ) => {
+    if (nextTarget) {
+      setChatTarget(nextTarget)
+    }
+    setHasOpenedChat(true)
+    setChatOpen(true)
+    if (prefillText && prefillText.trim()) {
+      setPrefillRequest({ text: prefillText, nonce: Date.now() })
+    } else {
+      setAutoFocusTick((n) => n + 1)
+    }
+  }
+
+  const energizedTrunkId = useMemo(() => {
+    if (!chatOpen) return ''
+    if (chatTarget.agentId === 'intelligence-hub') {
+      return chatTarget.sessionId.startsWith('mind-') ? 'minds' : ''
+    }
+    return 'agents'
+  }, [chatOpen, chatTarget.agentId, chatTarget.sessionId])
+
+  const hudDegreeTicks = useMemo(
+    () => Array.from({ length: 36 }, (_, idx) => idx * 10),
+    [],
+  )
+
+  const chatTargetOptions = useMemo<TopologyChatTargetOption[]>(() => {
+    const opts: TopologyChatTargetOption[] = [
+      {
+        key: 'intelligence-hub::main',
+        agentId: 'intelligence-hub',
+        sessionId: 'main',
+        label: '智能中枢 · 主对话',
+        badge: hubAgent?.model,
+      },
+      {
+        key: 'intelligence-hub::mind-tactical',
+        agentId: 'intelligence-hub',
+        sessionId: 'mind-tactical',
+        label: '统筹调度脑',
+        badge: '计划/派发',
+      },
+      {
+        key: 'intelligence-hub::mind-ops',
+        agentId: 'intelligence-hub',
+        sessionId: 'mind-ops',
+        label: '守门自愈脑',
+        badge: '审批/自愈',
+      },
+      {
+        key: 'intelligence-hub::mind-strategy',
+        agentId: 'intelligence-hub',
+        sessionId: 'mind-strategy',
+        label: '战略反思脑',
+        badge: '架构反思',
+      },
+    ]
+    for (const ag of overview?.agents ?? []) {
+      if (ag.id === 'intelligence-hub') continue
+      opts.push({
+        key: `${ag.id}::main`,
+        agentId: ag.id,
+        sessionId: 'main',
+        label: ag.nickname?.trim() || ag.name,
+        badge: ag.model,
+      })
+    }
+    return opts
+  }, [hubAgent?.model, overview?.agents])
+
+  const activeAgentObj = (overview?.agents ?? []).find((a) => a.id === chatTarget.agentId)
+  const activeAgentLabel =
+    chatTarget.agentId === 'intelligence-hub'
+      ? BRAIN_WINDOWS.find((b) => b.id === chatTarget.sessionId)?.label ?? '智能中枢'
+      : activeAgentObj?.nickname?.trim() || activeAgentObj?.name || chatTarget.agentId
+  const activeSessionLabel =
+    chatTarget.sessionId === 'main'
+      ? '主对话'
+      : BRAIN_WINDOWS.find((b) => b.id === chatTarget.sessionId)?.label ?? chatTarget.sessionId
+  const activeModelLabel = activeAgentObj?.model || hubAgent?.model || overview?.default_model
+
   const ringCircumference = 2 * Math.PI * 22
   const ringOffset = ringCircumference * (1 - Math.max(0, Math.min(100, modelStats.successPct)) / 100)
 
@@ -226,108 +375,203 @@ export function NeuralTopologyView({
         {/* Background Live SVG PCB Circuit Layer (Desktop 3-col layout) */}
         <svg
           aria-hidden="true"
-          viewBox="0 0 1200 660"
+          viewBox="0 0 1200 680"
           preserveAspectRatio="none"
           className="pointer-events-none absolute inset-0 hidden h-full w-full lg:block"
         >
           <defs>
-            <filter id="cyber-glow" x="-25%" y="-25%" width="150%" height="150%">
-              <feGaussianBlur stdDeviation="4.5" result="blur" />
+            <filter id="cyber-glow" x="-30%" y="-30%" width="160%" height="160%">
+              <feGaussianBlur stdDeviation="5" result="blur" />
               <feMerge>
                 <feMergeNode in="blur" />
                 <feMergeNode in="SourceGraphic" />
               </feMerge>
             </filter>
             <linearGradient id="cyber-grad-cyan" x1="100%" y1="50%" x2="0%" y2="0%">
-              <stop offset="0%" stopColor="var(--status-running)" />
-              <stop offset="100%" stopColor="var(--brand)" />
+              <stop offset="0%" stopColor="#38bdf8" />
+              <stop offset="100%" stopColor="#22d3ee" />
             </linearGradient>
             <linearGradient id="cyber-grad-emerald" x1="100%" y1="50%" x2="0%" y2="50%">
-              <stop offset="0%" stopColor="var(--brand)" />
-              <stop offset="100%" stopColor="var(--status-online)" />
+              <stop offset="0%" stopColor="#22d3ee" />
+              <stop offset="100%" stopColor="#2dd4bf" />
             </linearGradient>
             <linearGradient id="cyber-grad-sky" x1="100%" y1="0%" x2="0%" y2="100%">
-              <stop offset="0%" stopColor="var(--brand-bright)" />
-              <stop offset="100%" stopColor="var(--status-running)" />
+              <stop offset="0%" stopColor="#a855f7" />
+              <stop offset="100%" stopColor="#38bdf8" />
             </linearGradient>
             <linearGradient id="cyber-grad-amber" x1="0%" y1="50%" x2="100%" y2="0%">
-              <stop offset="0%" stopColor="var(--brand)" />
-              <stop offset="100%" stopColor="var(--status-warning)" />
+              <stop offset="0%" stopColor="#22d3ee" />
+              <stop offset="100%" stopColor={freezeActive ? '#fbbf24' : '#2dd4bf'} />
             </linearGradient>
             <linearGradient id="cyber-grad-violet" x1="0%" y1="50%" x2="100%" y2="50%">
-              <stop offset="0%" stopColor="var(--status-running)" />
-              <stop offset="100%" stopColor="#8b5cf6" />
+              <stop offset="0%" stopColor="#38bdf8" />
+              <stop offset="100%" stopColor="#a855f7" />
             </linearGradient>
             <linearGradient id="cyber-grad-rose" x1="0%" y1="0%" x2="100%" y2="100%">
-              <stop offset="0%" stopColor="#8b5cf6" />
-              <stop offset="100%" stopColor="var(--brand)" />
+              <stop offset="0%" stopColor="#a855f7" />
+              <stop offset="100%" stopColor="#f472b6" />
             </linearGradient>
           </defs>
 
+          {/* Concentric HUD Radar Reticle Rings around Central Reactor */}
+          <g opacity="0.28">
+            <circle
+              cx={600}
+              cy={315}
+              r={150}
+              fill="none"
+              stroke="var(--brand)"
+              strokeWidth={1}
+              strokeDasharray="6 6"
+            />
+            <circle
+              cx={600}
+              cy={315}
+              r={210}
+              fill="none"
+              stroke="#38bdf8"
+              strokeWidth={1}
+              strokeDasharray="2 8"
+            />
+            <circle
+              cx={600}
+              cy={315}
+              r={275}
+              fill="none"
+              stroke="#a855f7"
+              strokeOpacity={0.65}
+              strokeWidth={1}
+              strokeDasharray="10 12"
+            />
+            <line x1={600} y1={165} x2={600} y2={176} stroke="var(--brand)" strokeWidth={1.5} />
+            <line x1={600} y1={454} x2={600} y2={465} stroke="#a855f7" strokeWidth={1.5} />
+            <line x1={390} y1={315} x2={402} y2={315} stroke="#2dd4bf" strokeWidth={1.5} />
+            <line x1={798} y1={315} x2={810} y2={315} stroke="#a855f7" strokeWidth={1.5} />
+          </g>
+
           {/* Vertical Center Spines */}
           <path
-            d="M 600 330 L 600 84"
+            d="M 600 315 L 600 38"
             fill="none"
-            stroke="var(--brand)"
-            strokeOpacity={0.35}
-            strokeWidth={1.5}
-            strokeDasharray="4 6"
+            stroke="#22d3ee"
+            strokeOpacity={chatStreaming ? 0.65 : 0.4}
+            strokeWidth={1.6}
+            strokeDasharray="5 6"
           />
           <path
-            d="M 600 330 L 600 578"
+            d="M 600 315 L 600 615"
             fill="none"
-            stroke="#8b5cf6"
-            strokeOpacity={0.35}
-            strokeWidth={1.5}
-            strokeDasharray="4 6"
+            stroke="#a855f7"
+            strokeOpacity={chatStreaming ? 0.65 : 0.4}
+            strokeWidth={1.6}
+            strokeDasharray="5 6"
           />
-          <circle cx={600} cy={84} r={4.5} fill="var(--brand)" filter="url(#cyber-glow)" />
-          <circle cx={600} cy={578} r={4.5} fill="#8b5cf6" filter="url(#cyber-glow)" />
+          <circle cx={600} cy={38} r={5} fill="#22d3ee" filter="url(#cyber-glow)" />
+          <circle cx={600} cy={615} r={5} fill="#a855f7" filter="url(#cyber-glow)" />
 
-          {CIRCUIT_TRUNKS.map((trunk) => (
-            <g key={trunk.id}>
-              <path
-                d={trunk.d}
-                fill="none"
-                stroke={`url(#${trunk.gradId})`}
-                strokeWidth={9}
-                strokeLinecap="round"
-                className="cyber-trunk-bloom"
-                filter="url(#cyber-glow)"
-              />
-              <path
-                d={trunk.d}
-                fill="none"
-                stroke={`url(#${trunk.gradId})`}
-                strokeWidth={2}
-                strokeLinecap="round"
-                className="cyber-trunk-line"
-              />
-              <path
-                d={trunk.d}
-                fill="none"
-                stroke={trunk.dotColor}
-                strokeWidth={2.8}
-                strokeLinecap="round"
-                strokeDasharray="16 164"
-                className="cyber-beam-animate"
-                style={{
-                  animationDuration: trunk.durationSec,
-                  animationDelay: trunk.delaySec,
-                }}
-              />
-              <circle cx={trunk.endX} cy={trunk.endY} r={4.5} fill={trunk.dotColor} filter="url(#cyber-glow)" />
-            </g>
-          ))}
+          {CIRCUIT_TRUNKS.map((trunk) => {
+            const isEnergized = chatStreaming || energizedTrunkId === trunk.id
+            const resolvedColor =
+              trunk.id === 'guardrail' && !freezeActive ? '#2dd4bf' : trunk.dotColor
+            return (
+              <g key={trunk.id} className={isEnergized ? 'cyber-trunk-energized' : ''}>
+                <path
+                  d={trunk.d}
+                  fill="none"
+                  stroke={`url(#${trunk.gradId})`}
+                  strokeWidth={12}
+                  strokeLinecap="round"
+                  className="cyber-trunk-bloom"
+                  filter="url(#cyber-glow)"
+                />
+                <path
+                  d={trunk.d}
+                  fill="none"
+                  stroke={`url(#${trunk.gradId})`}
+                  strokeWidth={2.4}
+                  strokeLinecap="round"
+                  className="cyber-trunk-line"
+                />
+                <path
+                  d={trunk.companionD}
+                  fill="none"
+                  stroke={resolvedColor}
+                  strokeWidth={1}
+                  strokeOpacity={isEnergized ? 0.62 : 0.36}
+                  strokeLinecap="round"
+                />
+                {trunk.vias.map(([vx, vy]) => (
+                  <circle
+                    key={`${trunk.id}-${vx}-${vy}`}
+                    cx={vx}
+                    cy={vy}
+                    r={2.5}
+                    fill={resolvedColor}
+                    opacity={0.75}
+                  />
+                ))}
+                <path
+                  d={trunk.d}
+                  fill="none"
+                  stroke={resolvedColor}
+                  strokeWidth={3}
+                  strokeLinecap="round"
+                  strokeDasharray="18 162"
+                  className={isEnergized ? 'cyber-beam-fast' : 'cyber-beam-animate'}
+                  style={{
+                    animationDuration: isEnergized ? '1.4s' : trunk.durationSec,
+                    animationDelay: trunk.delaySec,
+                  }}
+                />
+                <path
+                  d={trunk.d}
+                  fill="none"
+                  stroke="#eef6ff"
+                  strokeOpacity={0.7}
+                  strokeWidth={1.8}
+                  strokeLinecap="round"
+                  strokeDasharray="8 172"
+                  className={isEnergized ? 'cyber-beam-fast' : 'cyber-beam-animate'}
+                  style={{
+                    animationDuration: isEnergized ? '1.4s' : trunk.durationSec,
+                    animationDelay: `calc(${trunk.delaySec} - 1.1s)`,
+                  }}
+                />
+                <circle
+                  cx={trunk.endX}
+                  cy={trunk.endY}
+                  r={8}
+                  fill="none"
+                  stroke={resolvedColor}
+                  strokeOpacity={0.55}
+                  strokeWidth={1.2}
+                />
+                <circle
+                  cx={trunk.endX}
+                  cy={trunk.endY}
+                  r={4.2}
+                  fill={resolvedColor}
+                  filter="url(#cyber-glow)"
+                />
+              </g>
+            )
+          })}
         </svg>
 
         {/* 3-Column Balanced Topology Grid */}
-        <div className="relative z-10 grid items-center gap-4 lg:grid-cols-[minmax(0,1fr)_300px_minmax(0,1fr)] lg:gap-6">
+        <div
+          className={`relative grid items-center gap-5 transition-[grid-template-columns] duration-300 ${
+            chatDocked
+              ? 'lg:grid-cols-[minmax(250px,0.88fr)_minmax(400px,1.3fr)_minmax(250px,0.88fr)] lg:gap-6'
+              : 'lg:grid-cols-[minmax(280px,1fr)_minmax(310px,1.06fr)_minmax(280px,1fr)] lg:gap-7'
+          }`}
+        >
           {/* LEFT DOMAIN CLUSTERS */}
           <div className="space-y-4">
             {/* 1. Three Mind Cores */}
             <section
               aria-label="三常驻脑节点"
+              style={{ '--node-accent': '#22d3ee' } as CSSProperties}
               className="cyber-card rounded-2xl border border-brand/25 p-3.5"
             >
               <div className="flex items-center justify-between gap-2">
@@ -349,15 +593,21 @@ export function NeuralTopologyView({
               <div className="mt-2.5 grid gap-1.5 sm:grid-cols-3 lg:grid-cols-1 xl:grid-cols-3">
                 {BRAIN_WINDOWS.map((brain) => {
                   const isActiveBrain = hubAutonomy?.active_run?.session_id === brain.id
+                  const isSelectedChat =
+                    chatOpen &&
+                    chatTarget.agentId === 'intelligence-hub' &&
+                    chatTarget.sessionId === brain.id
                   return (
                     <button
                       key={brain.id}
                       type="button"
-                      onClick={() => onJumpSession('intelligence-hub', brain.id)}
+                      onClick={() => wakeChat({ agentId: 'intelligence-hub', sessionId: brain.id })}
                       className={`group flex flex-col items-start rounded-xl border px-2.5 py-2 text-left transition-all ${
-                        isActiveBrain
-                          ? 'border-brand/60 bg-brand/12 shadow-xs'
-                          : 'border-border bg-background/75 hover:border-brand/45 hover:bg-accent/70'
+                        isSelectedChat
+                          ? 'border-brand/75 bg-brand/16 ring-1 ring-brand/40 shadow-xs'
+                          : isActiveBrain
+                            ? 'border-brand/55 bg-brand/10'
+                            : 'border-border bg-background/75 hover:border-brand/45 hover:bg-accent/70'
                       }`}
                     >
                       <div className="flex w-full items-center justify-between gap-1">
@@ -378,6 +628,7 @@ export function NeuralTopologyView({
             {/* 2. Active Project Matrix */}
             <section
               aria-label="活跃项目矩阵"
+              style={{ '--node-accent': '#2dd4bf' } as CSSProperties}
               className="cyber-card rounded-2xl border border-status-online/25 p-3.5"
             >
               <div className="flex items-center justify-between gap-2">
@@ -442,6 +693,7 @@ export function NeuralTopologyView({
             {/* 3. Agent Fleet */}
             <section
               aria-label="智能体舰队"
+              style={{ '--node-accent': '#38bdf8' } as CSSProperties}
               className="cyber-card rounded-2xl border border-status-running/25 p-3.5"
             >
               <div className="flex items-center justify-between gap-2">
@@ -462,16 +714,20 @@ export function NeuralTopologyView({
                 {orderedAgents.map((ag) => {
                   const label = ag.nickname?.trim() || ag.name
                   const isLive = ag.running || ag.triad_active
+                  const isSelectedChat =
+                    chatOpen && chatTarget.agentId === ag.id && chatTarget.sessionId === 'main'
                   return (
                     <button
                       key={ag.id}
                       type="button"
-                      onClick={() => onJumpSession(ag.id, 'main')}
-                      title={`${label} · ${ag.model}`}
+                      onClick={() => wakeChat({ agentId: ag.id, sessionId: 'main' })}
+                      title={`${label} · ${ag.model}（点击在中央栏唤醒对话）`}
                       className={`inline-flex max-w-full items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] transition-all ${
-                        isLive
-                          ? 'border-status-running/60 bg-status-running/12 text-foreground shadow-xs'
-                          : 'border-border bg-background/75 text-foreground/90 hover:border-status-running/45 hover:bg-accent/70'
+                        isSelectedChat
+                          ? 'border-brand/75 bg-brand/16 text-foreground ring-1 ring-brand/40 shadow-xs'
+                          : isLive
+                            ? 'border-status-running/60 bg-status-running/12 text-foreground shadow-xs'
+                            : 'border-border bg-background/75 text-foreground/90 hover:border-status-running/45 hover:bg-accent/70'
                       }`}
                     >
                       <Face name={label} seed={ag.id} className="size-4 text-[8px]" />
@@ -486,134 +742,292 @@ export function NeuralTopologyView({
             </section>
           </div>
 
-          {/* CENTER: CENTRAL AI ENGINE CORE */}
-          <div className="flex flex-col items-center justify-center py-3">
-            <div className="relative flex size-56 items-center justify-center">
-              <div
-                className="cyber-core-pulse pointer-events-none absolute inset-2 rounded-full blur-xl"
-                style={{
-                  background:
-                    'radial-gradient(circle, color-mix(in srgb, var(--brand) 28%, transparent) 0%, color-mix(in srgb, var(--status-running) 14%, transparent) 60%, transparent 100%)',
-                }}
-              />
-
-              <svg
-                aria-hidden="true"
-                viewBox="0 0 220 220"
-                className="cyber-orbit-spin pointer-events-none absolute inset-0 size-full"
+          {/* CENTER: DRAMATIC CYBERPUNK NEURAL REACTOR CORE + HOLOGRAPHIC WAKE DOCK */}
+          <div className="flex min-w-0 flex-col items-center justify-center gap-4 py-2">
+            {/* Top Telemetry Strip */}
+            <div className="flex flex-wrap items-center justify-center gap-2 text-[10.5px]">
+              <span
+                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-medium backdrop-blur-md ${
+                  health.level === 'running'
+                    ? 'border-status-online/45 bg-status-online/15 text-status-online'
+                    : health.level === 'degraded' || health.level === 'stalled'
+                      ? 'border-status-warning/45 bg-status-warning/15 text-status-warning'
+                      : 'border-brand/40 bg-brand/12 text-brand'
+                }`}
               >
-                <defs>
-                  <linearGradient id="cyber-ring-grad" x1="0%" y1="0%" x2="100%" y2="100%">
-                    <stop offset="0%" stopColor="var(--brand)" />
-                    <stop offset="50%" stopColor="var(--status-running)" />
-                    <stop offset="100%" stopColor="#8b5cf6" />
-                  </linearGradient>
-                </defs>
-                <circle
-                  cx="110"
-                  cy="110"
-                  r="102"
-                  fill="none"
-                  stroke="url(#cyber-ring-grad)"
-                  strokeWidth="1.5"
-                  strokeDasharray="12 8 3 8"
-                  opacity="0.72"
-                />
-              </svg>
-
-              <svg
-                aria-hidden="true"
-                viewBox="0 0 220 220"
-                className="cyber-orbit-spin-rev pointer-events-none absolute inset-0 size-full"
-              >
-                <circle
-                  cx="110"
-                  cy="110"
-                  r="86"
-                  fill="none"
-                  stroke="var(--status-running)"
-                  strokeWidth="2"
-                  strokeDasharray="38 22 10 22"
-                  opacity="0.52"
-                />
-              </svg>
-
-              <button
-                type="button"
-                onClick={() => onJumpSession('intelligence-hub', 'main')}
-                title="点击打开智能中枢主对话"
-                className="cyber-core-sphere group relative flex size-36 flex-col items-center justify-center rounded-full border border-brand/45 p-3 text-center transition-transform hover:scale-[1.03]"
-              >
-                <span className="text-[9.5px] font-semibold tracking-[0.2em] text-brand">
-                  CENTRAL ENGINE
-                </span>
-                <span className="mt-0.5 text-sm font-bold tracking-wide text-foreground">
-                  智能中枢
-                </span>
                 <span
-                  className={`mt-1.5 inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+                  className={`size-1.5 rounded-full ${
                     health.level === 'running'
-                      ? 'border-status-online/40 bg-status-online/15 text-status-online'
+                      ? 'animate-pulse bg-status-online'
                       : health.level === 'degraded' || health.level === 'stalled'
-                        ? 'border-status-warning/40 bg-status-warning/15 text-status-warning'
-                        : 'border-brand/35 bg-brand/10 text-brand'
+                        ? 'animate-pulse bg-status-warning'
+                        : 'bg-brand'
                   }`}
-                >
-                  <span
-                    className={`size-1.5 rounded-full ${
-                      health.level === 'running'
-                        ? 'animate-pulse bg-status-online'
-                        : health.level === 'degraded' || health.level === 'stalled'
-                          ? 'animate-pulse bg-status-warning'
-                          : 'bg-brand'
-                    }`}
-                  />
-                  {health.label}
-                </span>
-                <span className="mt-1 font-mono text-[9.5px] text-muted-foreground">
-                  {hubAgent?.model ?? overview?.default_model ?? 'astmora-hub'}
-                </span>
-              </button>
-            </div>
-
-            <div className="mt-1 flex flex-wrap items-center justify-center gap-2 text-[11px]">
-              <span className="rounded-full border border-border bg-card/85 px-2.5 py-0.5 font-mono tabular-nums text-foreground">
+                />
+                {health.label}
+              </span>
+              <span className="rounded-full border border-border/80 bg-panel/75 px-2.5 py-0.5 font-mono tabular-nums text-foreground backdrop-blur-md">
                 泳道 {overview?.autonomy.active_lanes.length ?? 0}/
                 {overview?.autonomy.max_parallel_engineering ?? 3}
               </span>
-              <span className="rounded-full border border-border bg-card/85 px-2.5 py-0.5 font-mono tabular-nums text-muted-foreground">
+              <span className="rounded-full border border-border/80 bg-panel/75 px-2.5 py-0.5 font-mono tabular-nums text-muted-foreground backdrop-blur-md">
                 回合 {overview?.runtime.active_turns ?? 0}
               </span>
             </div>
 
-            <div className="mt-3 flex flex-wrap items-center justify-center gap-1.5">
+            {!chatDocked ? (
+            <>
+            {/* Massive Interactive Reactor Core Orb */}
+            <div className="group relative flex size-56 shrink-0 items-center justify-center">
+              {/* Multi-color Radial Plasma Aura */}
+              <div
+                className="cyber-core-pulse pointer-events-none absolute -inset-4 rounded-full blur-2xl"
+                style={{
+                  background:
+                    chatOpen || chatStreaming
+                      ? 'radial-gradient(circle, rgba(34,211,238,0.42) 0%, rgba(168,85,247,0.22) 48%, transparent 74%)'
+                      : 'radial-gradient(circle, color-mix(in srgb, var(--brand) 36%, transparent) 0%, rgba(168,85,247,0.14) 50%, transparent 74%)',
+                }}
+              />
+
+              {/* Expanding Sonar Halo Ring */}
+              <div
+                className={`cyber-sonar-ring pointer-events-none absolute inset-4 rounded-full border border-brand/50 transition-opacity duration-300 ${
+                  chatOpen || chatStreaming ? 'opacity-90' : 'opacity-0 group-hover:opacity-80'
+                }`}
+              />
+
+              {/* Outer Rotating HUD Calibration Ring */}
+              <svg
+                aria-hidden="true"
+                viewBox="0 0 240 240"
+                className="cyber-orbit-spin pointer-events-none absolute inset-0 size-full"
+              >
+                <defs>
+                  <linearGradient id="cyber-hero-outer-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+                    <stop offset="0%" stopColor="#22d3ee" />
+                    <stop offset="50%" stopColor="#38bdf8" />
+                    <stop offset="100%" stopColor="#a855f7" />
+                  </linearGradient>
+                </defs>
+                {hudDegreeTicks.map((deg) => {
+                  const rad = (deg * Math.PI) / 180
+                  const r1 = deg % 30 === 0 ? 110 : 113
+                  const r2 = 117
+                  return (
+                    <line
+                      key={deg}
+                      x1={120 + r1 * Math.cos(rad)}
+                      y1={120 + r1 * Math.sin(rad)}
+                      x2={120 + r2 * Math.cos(rad)}
+                      y2={120 + r2 * Math.sin(rad)}
+                      stroke={deg % 90 === 0 ? '#22d3ee' : 'var(--brand)'}
+                      strokeOpacity={deg % 30 === 0 ? 0.72 : 0.28}
+                      strokeWidth={deg % 30 === 0 ? 1.8 : 1}
+                    />
+                  )
+                })}
+                <circle
+                  cx="120"
+                  cy="120"
+                  r="104"
+                  fill="none"
+                  stroke="url(#cyber-hero-outer-grad)"
+                  strokeWidth="2"
+                  strokeDasharray="36 14 10 18 52 16"
+                  opacity="0.88"
+                />
+              </svg>
+
+              {/* Middle Counter-Rotating Plasma Arc Ring */}
+              <svg
+                aria-hidden="true"
+                viewBox="0 0 200 200"
+                className="cyber-orbit-spin-rev pointer-events-none absolute inset-5 size-[calc(100%-2.5rem)]"
+              >
+                <circle
+                  cx="100"
+                  cy="100"
+                  r="86"
+                  fill="none"
+                  stroke="#a855f7"
+                  strokeOpacity="0.6"
+                  strokeWidth="1.5"
+                  strokeDasharray="24 14 6 12"
+                />
+                <circle cx="100" cy="14" r="3.2" fill="#22d3ee" />
+                <circle cx="186" cy="100" r="2.6" fill="#2dd4bf" />
+                <circle cx="100" cy="186" r="3" fill="#a855f7" />
+              </svg>
+
+              {/* Clickable Inner Neural Core Sphere */}
               <button
                 type="button"
-                disabled={pulsePending || overview?.runtime.draining}
-                onClick={() => onPulseAutonomy(false)}
-                className="inline-flex h-7 items-center gap-1 rounded-full border border-brand/40 bg-brand/12 px-3 text-[11px] font-medium text-brand transition-colors hover:bg-brand/20 disabled:opacity-45"
+                data-testid="cyber-core-wake-btn"
+                aria-label="唤醒中枢对话"
+                onClick={() => wakeChat({ agentId: 'intelligence-hub', sessionId: 'main' })}
+                data-awake={chatOpen ? 'true' : 'false'}
+                data-streaming={chatStreaming ? 'true' : 'false'}
+                title="点击唤醒智能中枢对话（停靠在中央栏，不遮挡两侧模块）"
+                className="cyber-core-sphere relative flex size-36 flex-col items-center justify-center rounded-full border border-brand/60 px-2 text-center transition-transform duration-200 hover:scale-[1.04] active:scale-[0.98]"
               >
-                <Zap size={11} />
-                <span>{pulsePending ? '调度中…' : '唤醒调度'}</span>
-              </button>
-              <button
-                type="button"
-                disabled={pulsePending || overview?.runtime.draining}
-                onClick={() => onPulseAutonomy(true)}
-                className="inline-flex h-7 items-center gap-1 rounded-full border border-violet-500/35 bg-violet-500/12 px-3 text-[11px] font-medium text-violet-600 transition-colors hover:bg-violet-500/20 disabled:opacity-45 dark:text-violet-300"
-              >
-                <Sparkles size={11} />
-                <span>推演计划</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => onOpenMode('board')}
-                className="inline-flex h-7 items-center gap-1 rounded-full border border-border bg-card px-2.5 text-[11px] text-foreground transition-colors hover:border-brand/45 hover:bg-accent"
-              >
-                <Kanban size={11} />
-                <span>看板</span>
+                <span className="text-[8.5px] font-bold tracking-[0.18em] text-brand uppercase">
+                  CENTRAL AI ENGINE
+                </span>
+                <span className="mt-0.5 text-[15px] font-bold tracking-wide text-foreground">
+                  智能中枢
+                </span>
+
+                {/* 5-Bar Animated Neural Equalizer Waveform */}
+                <div aria-hidden="true" className="mt-1.5 flex h-3.5 items-end justify-center gap-1">
+                  {[
+                    { h: 'h-2', delay: '0s' },
+                    { h: 'h-3.5', delay: '0.18s' },
+                    { h: 'h-3', delay: '0.36s' },
+                    { h: 'h-3.5', delay: '0.52s' },
+                    { h: 'h-2', delay: '0.7s' },
+                  ].map((bar, i) => (
+                    <span
+                      key={i}
+                      style={{
+                        animationDelay: bar.delay,
+                        animationDuration: chatStreaming ? '0.65s' : chatOpen ? '1s' : '1.4s',
+                      }}
+                      className={`cyber-eq-bar w-1 rounded-full bg-gradient-to-t from-brand to-status-running ${bar.h}`}
+                    />
+                  ))}
+                </div>
+
+                {/* Glowing Interactive Callout Pill */}
+                <span
+                  className={`mt-2 inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[9.5px] font-medium ${
+                    chatStreaming
+                      ? 'border-brand/65 bg-brand/20 text-brand-bright'
+                      : chatOpen
+                        ? 'border-status-online/55 bg-status-online/18 text-status-online'
+                        : 'border-brand/45 bg-brand/14 text-brand'
+                  }`}
+                >
+                  {chatStreaming
+                    ? '⚡ 思考输出中…'
+                    : chatOpen
+                      ? '● 对话已唤醒'
+                      : '✦ 点击唤醒对话'}
+                </span>
               </button>
             </div>
+
+            {/* Compact Holographic Command Wake Dock */}
+            <div className="flex w-full max-w-[330px] flex-col items-center gap-2.5">
+              <button
+                type="button"
+                aria-label="打开中枢对话"
+                onClick={() => wakeChat()}
+                className="cyber-wake-pill flex h-10 w-full items-center gap-2 rounded-full border border-brand/40 px-3.5 text-left text-xs transition-all"
+              >
+                <Sparkles size={13} className="shrink-0 text-brand" />
+                <span className="min-w-0 flex-1 truncate text-foreground/90">
+                  {chatOpen ? '中枢对话已唤醒 · 点击聚焦' : `向 ${activeAgentLabel} 下达指令…`}
+                </span>
+                <span className="shrink-0 rounded-full border border-brand/45 bg-brand/16 px-2 py-0.5 text-[10px] font-semibold text-brand">
+                  {chatOpen ? '聚焦' : '唤醒'}
+                </span>
+              </button>
+
+              {/* 1-Row Quick Control Pills */}
+              <div className="flex flex-wrap items-center justify-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={pulsePending || overview?.runtime.draining}
+                  onClick={() => onPulseAutonomy(false)}
+                  className="inline-flex h-6 items-center gap-1 rounded-full border border-brand/40 bg-brand/12 px-2.5 text-[10.5px] font-medium text-brand backdrop-blur-md transition-colors hover:bg-brand/22 disabled:opacity-45"
+                >
+                  <Zap size={10} />
+                  <span>{pulsePending ? '调度中…' : '唤醒调度'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={pulsePending || overview?.runtime.draining}
+                  onClick={() => onPulseAutonomy(true)}
+                  className="inline-flex h-6 items-center gap-1 rounded-full border border-violet-500/35 bg-violet-500/12 px-2.5 text-[10.5px] font-medium text-violet-600 backdrop-blur-md transition-colors hover:bg-violet-500/22 disabled:opacity-45 dark:text-violet-300"
+                >
+                  <Sparkles size={10} />
+                  <span>推演计划</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onOpenMode('board')}
+                  className="inline-flex h-6 items-center gap-1 rounded-full border border-border bg-panel/80 px-2.5 text-[10.5px] text-foreground backdrop-blur-md transition-colors hover:border-brand/45 hover:bg-accent"
+                >
+                  <Kanban size={10} />
+                  <span>流转看板</span>
+                </button>
+              </div>
+
+              {/* 2 Compact Quick-Wake Starter Chips */}
+              <div className="flex flex-wrap items-center justify-center gap-1.5">
+                {['盘点当前阻塞', '检查门禁与脏树'].map((starter) => (
+                  <button
+                    key={starter}
+                    type="button"
+                    onClick={() => wakeChat(undefined, starter)}
+                    className="inline-flex h-5 items-center rounded-full border border-border/80 bg-panel/70 px-2.5 text-[10px] text-muted-foreground backdrop-blur-sm transition-colors hover:border-brand/50 hover:text-foreground"
+                  >
+                    {starter}
+                  </button>
+                ))}
+              </div>
+            </div>
+            </>
+            ) : null}
+
+            {/* Spotlight backdrop (only when expanded) */}
+            {hasOpenedChat && chatOpen && chatExpanded ? (
+              <div
+                aria-hidden="true"
+                onClick={() => setChatExpanded(false)}
+                className="fixed inset-0 z-40 bg-black/45 backdrop-blur-[3px]"
+              />
+            ) : null}
+
+            {/* Persistent chat: docked in center column / expanded spotlight / hidden (stays mounted) */}
+            {hasOpenedChat ? (
+              <div
+                aria-hidden={!chatOpen}
+                className={
+                  !chatOpen
+                    ? 'hidden'
+                    : chatExpanded
+                      ? 'fixed top-1/2 left-1/2 z-50 h-[min(680px,82vh)] w-[min(760px,calc(100vw-2rem))] -translate-x-1/2 -translate-y-1/2'
+                      : 'relative h-[min(600px,calc(100vh-240px))] min-h-[400px] w-full'
+                }
+              >
+                <TopologyChatPane
+                  agentId={chatTarget.agentId}
+                  sessionId={chatTarget.sessionId}
+                  agentLabel={activeAgentLabel}
+                  sessionLabel={activeSessionLabel}
+                  modelLabel={activeModelLabel}
+                  targetOptions={chatTargetOptions}
+                  selectedProject={selectedProject}
+                  selectedIssueId={selectedIssueId}
+                  enabled={chatOpen}
+                  autoFocusTick={autoFocusTick}
+                  prefillRequest={prefillRequest}
+                  isExpanded={chatExpanded}
+                  onSelectTarget={(nextAgent, nextSession) =>
+                    setChatTarget({ agentId: nextAgent, sessionId: nextSession })
+                  }
+                  onOpenFullChat={onJumpSession}
+                  onToggleExpand={() => setChatExpanded((prev) => !prev)}
+                  onClose={() => {
+                    setChatExpanded(false)
+                    setChatOpen(false)
+                  }}
+                  onStreamingChange={setChatStreaming}
+                />
+              </div>
+            ) : null}
           </div>
 
           {/* RIGHT DOMAIN CLUSTERS */}
@@ -621,6 +1035,7 @@ export function NeuralTopologyView({
             {/* 4. Guardrail & Feature Freeze */}
             <section
               aria-label="架构防弯路门禁"
+              style={{ '--node-accent': freezeActive ? '#fbbf24' : '#2dd4bf' } as CSSProperties}
               className={`cyber-card rounded-2xl border p-3.5 ${
                 freezeActive ? 'border-status-warning/40' : 'border-status-online/25'
               }`}
@@ -686,6 +1101,7 @@ export function NeuralTopologyView({
             {/* 5. Live Issue Pipeline */}
             <section
               aria-label="任务流转漏斗"
+              style={{ '--node-accent': '#a855f7' } as CSSProperties}
               className="cyber-card rounded-2xl border border-violet-500/25 p-3.5"
             >
               <div className="flex items-center justify-between gap-2">
@@ -765,6 +1181,7 @@ export function NeuralTopologyView({
             {/* 6. Model Health & Triad Evolution */}
             <section
               aria-label="模型健康与 Triad 进化"
+              style={{ '--node-accent': '#38bdf8' } as CSSProperties}
               className="cyber-card rounded-2xl border border-brand-bright/25 p-3.5"
             >
               <div className="flex items-center justify-between gap-2">

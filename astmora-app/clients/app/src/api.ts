@@ -1,5 +1,6 @@
 import { deviceId, suggestedDeviceName } from './device'
 import type { GitDiffFile, GitDiffHunk, GitDiffLine } from './lib/git-diff'
+import { buildAroundSeqWindow } from './lib/group-chat-search'
 import { randomUuid } from './lib/random-id'
 import {
   mapSseRunEvent,
@@ -454,12 +455,22 @@ function asSessionWindow(value: unknown): AgentWindow | null {
   const engine = row.engine && typeof row.engine === 'object' ? (row.engine as Row) : null
   const acpAgent =
     engine && engine.type === 'acp' && typeof engine.agent_id === 'string' ? engine.agent_id : ''
+  const explicitTitle = typeof row.title === 'string' ? row.title.trim() : ''
   const goalText = typeof row.goal === 'string' ? row.goal.trim() : ''
   const mindDefaultTitle = HUB_MIND_DEFAULT_TITLES[id] ?? ''
+  const fallbackSessionTitle = id.startsWith('chat-')
+    ? `会话 ${id.slice(5, 11)}`
+    : id.startsWith('fork-')
+      ? `分叉 ${id.slice(5, 11)}`
+      : id
   const title =
     id === 'main'
       ? '主会话'
-      : goalText || mindDefaultTitle || (typeof row.capability === 'string' && row.capability ? `[${row.capability}] ${id}` : id)
+      : explicitTitle ||
+        goalText ||
+        mindDefaultTitle ||
+        (typeof row.capability === 'string' && row.capability ? `[${row.capability}] ${id}` : '') ||
+        fallbackSessionTitle
   const windowType = mindDefaultTitle
     ? '常驻脑'
     : kind === 'fork'
@@ -470,7 +481,12 @@ function asSessionWindow(value: unknown): AgentWindow | null {
   return {
     id,
     title,
-    closedAt: status === 'closed' ? (typeof row.updated_at === 'string' ? row.updated_at : 'closed') : '',
+    closedAt:
+      status === 'closed' || status === 'retired'
+        ? typeof row.updated_at === 'string'
+          ? row.updated_at
+          : status
+        : '',
     updatedAt: typeof row.updated_at === 'string' ? row.updated_at : '',
     status,
     workClient: typeof row.target_device === 'string' ? row.target_device : '',
@@ -1803,11 +1819,12 @@ export async function openWindow(
   title: string,
   opts?: { worktree?: boolean },
 ) {
+  const cleanTitle = title.trim()
   const response = await fetch(apiUrl(`/api/agent/${encodeURIComponent(agent)}/sessions`), {
     method: 'POST',
     headers: { accept: 'application/json', 'content-type': 'application/json' },
     body: JSON.stringify({
-      title,
+      ...(cleanTitle ? { title: cleanTitle } : {}),
       ...(opts?.worktree ? { worktree: true } : {}),
     }),
   })
@@ -1878,6 +1895,7 @@ export async function sendChat(
   signal?: AbortSignal,
   interrupt = false,
   steer = false,
+  images?: Array<{ mime_type: string; data_base64: string }>,
 ) {
   const sessionId = normalizeSessionForNext(agent, session)
   const attachmentPaths = extractUploadedImagePaths(message)
@@ -1894,6 +1912,7 @@ export async function sendChat(
       interrupt,
       ...(steer ? { steer: true } : {}),
       ...(attachmentPaths.length > 0 ? { attachment_paths: attachmentPaths } : {}),
+      ...(images && images.length > 0 ? { images } : {}),
     }),
     signal,
   })
@@ -5431,13 +5450,21 @@ export async function getGroupEvents(
   afterSeq = 0,
   limit = 200,
   beforeSeq?: number,
+  aroundSeq?: number,
 ): Promise<GroupEventsPage> {
   const params = new URLSearchParams({
-    after_seq: String(Math.max(0, afterSeq)),
     limit: String(limit),
   })
-  if (typeof beforeSeq === 'number' && beforeSeq > 0) {
-    params.set('before_seq', String(beforeSeq))
+  if (typeof aroundSeq === 'number' && Number.isFinite(aroundSeq) && aroundSeq > 0) {
+    const win = buildAroundSeqWindow(aroundSeq, limit)
+    params.set('after_seq', String(win.afterSeq))
+    params.set('before_seq', String(win.beforeSeq))
+    params.set('around_seq', String(Math.floor(aroundSeq)))
+  } else {
+    params.set('after_seq', String(Math.max(0, afterSeq)))
+    if (typeof beforeSeq === 'number' && beforeSeq > 0) {
+      params.set('before_seq', String(beforeSeq))
+    }
   }
   const response = await fetch(
     apiUrl(`/api/groups/${encodeURIComponent(groupId)}/events?${params.toString()}`),

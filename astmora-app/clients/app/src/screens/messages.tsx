@@ -9,6 +9,7 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  AudioLines,
   Bell,
   BellOff,
   Bot,
@@ -82,6 +83,7 @@ import {
   WorkspaceFileTabPane,
 } from '@/components/workspace-file-tab-pane'
 import { ChatMarkdownBody, type ChatFileLinkHandler } from '@/components/chat-markdown-body'
+import { VoiceCallDialog } from '@/components/voice-call-dialog'
 import { copyTextToClipboard, SubtleFileIcon } from '@/components/markdown-code'
 import { groupModelsByPrefix } from '@/lib/model-groups'
 import { randomUuid } from '@/lib/random-id'
@@ -264,7 +266,12 @@ import {
 import { SidebarTrigger } from '@/components/ui/sidebar'
 import { useIsMobile } from '@/hooks/use-mobile'
 import { ExecutionReceipt } from '@/components/diff-view'
-import { parseActivityCommand, type StepKind } from '@/lib/process-step'
+import {
+  buildProcessFeedLayout,
+  parseActivityCommand,
+  type LatestProcessSpotlight,
+  type StepKind,
+} from '@/lib/process-step'
 import type { WorkspacePathTarget } from '@/lib/inline-code-semantics'
 import { Face, inferAvatarActivity, type AgentAvatarActivity } from '../face'
 import { cleanAgentName, displayName, resolvedDeviceName, sortAgents, subtitle } from '../people'
@@ -571,6 +578,7 @@ export function Messages() {
   const desktopTabsMenuRef = useRef<HTMLDivElement | null>(null)
   const [createOpen, setCreateOpen] = useState(false)
   const [createTitle, setCreateTitle] = useState('')
+  const [createError, setCreateError] = useState('')
   const [createWorktree, setCreateWorktree] = useState(false)
   const [creating, setCreating] = useState(false)
   const [agentCreatorOpen, setAgentCreatorOpen] = useState(false)
@@ -826,6 +834,7 @@ export function Messages() {
   const [windowSession, setWindowSession] = useState('')
   const normalizedUrlRef = useRef('')
   const [outbox, setOutbox] = useState<Record<string, QueuedSend[]>>({})
+  const [voiceCallOpen, setVoiceCallOpen] = useState(false)
   const [pumpNonce, setPumpNonce] = useState(0)
   const [drainHeld, setDrainHeld] = useState<Record<string, 'ack' | 'running'>>({})
   const [probingAcpAgent, setProbingAcpAgent] = useState('')
@@ -2428,6 +2437,7 @@ export function Messages() {
   function openSwitcher() {
     composerRef.current?.blur()
     setSwitcherOpen(true)
+    void queryClient.invalidateQueries({ queryKey: ['agents'] })
   }
 
   const openAgent = useCallback((id: string, nextWindow = '') => {
@@ -2483,16 +2493,18 @@ export function Messages() {
   }, [agentId, sessionId, refreshAgent, openAgent])
 
   function openCreateDialog() {
-    if (!selected || (sending && !turnAnswerLanded(lines, turn, windowRunning))) return
+    if (!selected || creating) return
     setCreateTitle('')
+    setCreateError('')
     setCreateWorktree(false)
     setCreateOpen(true)
   }
 
   const createWindow = useCallback(async (title: string, worktree = false) => {
     const trimmedTitle = title.trim()
-    if (!agentId || !trimmedTitle || creating) return
+    if (!agentId || creating) return
     setCreating(true)
+    setCreateError('')
     try {
       const next = await openWindow(
         agentId,
@@ -2510,7 +2522,9 @@ export function Messages() {
       setSwitcherOpen(false)
       setCreateOpen(false)
     } catch (caught: unknown) {
-      setError(caught instanceof Error ? caught.message : '新建会话失败')
+      const msg = caught instanceof Error ? caught.message : '新建会话失败'
+      setCreateError(msg)
+      setError(msg)
     } finally {
       setCreating(false)
     }
@@ -3511,6 +3525,7 @@ export function Messages() {
                 toolName: agentMeta?.toolName,
                 actionText: agentMeta?.action,
               })
+              const isHub = item.id === 'intelligence-hub'
               return (
                 <div
                   key={`agent:${item.id}`}
@@ -3522,7 +3537,9 @@ export function Messages() {
                     className={`flex w-full items-center gap-3 rounded-xl px-2.5 py-2.5 text-left transition-all duration-150 ${
                       item.id === agentId
                         ? 'bg-[var(--list-selected)] shadow-[0_1px_3px_rgba(0,0,0,0.04)] ring-1 ring-[var(--list-selected-border)] dark:shadow-none'
-                        : 'hover:bg-sidebar-hover/85'
+                        : isHub
+                          ? 'bg-brand/[0.04] ring-1 ring-brand/15 hover:bg-sidebar-hover/85'
+                          : 'hover:bg-sidebar-hover/85'
                     }`}
                     onClick={() => openAgent(item.id)}
                   >
@@ -3540,19 +3557,28 @@ export function Messages() {
                       )}
                     </span>
                     <span className="min-w-0 flex-1">
-                      <span className="flex items-baseline gap-1.5">
-                        <span
-                          className={`min-w-0 flex-1 truncate text-[13.5px] text-foreground ${
-                            item.id === agentId ? 'font-medium' : 'font-normal'
-                          }`}
-                        >
-                          {baseTitle}
-                        </span>
-                        {item.id === 'intelligence-hub' ? (
-                          <span className="shrink-0 rounded bg-brand/15 px-1 py-0.5 text-[9.5px] font-medium leading-none text-brand-bright">
-                            中枢
+                      <span className="flex items-center justify-between gap-1.5">
+                        <span className="flex min-w-0 items-center gap-1">
+                          {isHub && (
+                            <Pin
+                              size={10.5}
+                              aria-label="已置顶"
+                              className="shrink-0 text-amber-500 dark:text-amber-400"
+                            />
+                          )}
+                          <span
+                            className={`truncate text-[13.5px] text-foreground ${
+                              item.id === agentId ? 'font-medium' : 'font-normal'
+                            }`}
+                          >
+                            {baseTitle}
                           </span>
-                        ) : null}
+                          {isHub ? (
+                            <span className="shrink-0 rounded bg-brand/15 px-1 py-0.5 text-[9.5px] font-medium leading-none text-brand-bright">
+                              中枢
+                            </span>
+                          ) : null}
+                        </span>
                         {preview?.at && (
                           <span className="shrink-0 text-[11px] tabular-nums text-[var(--extra-muted)]">
                             {listTime(preview.at)}
@@ -3762,11 +3788,13 @@ export function Messages() {
             subtitle={
               activeFileTab
                 ? activeFileTab.path
-                : selectedBoundDevice
-                  ? `${selectedBoundDevice} · ${((hands.data ?? []).find((c) => c.id === activeAgentDevice)?.online ?? false) ? '在线' : '离线'}`
-                  : selected
-                    ? subtitle(selected) || '主会话'
-                    : ''
+                : !isMainSession && activeWindow
+                  ? windowLabel(chatAgentId, activeWindow)
+                  : selectedBoundDevice
+                    ? `${selectedBoundDevice} · ${((hands.data ?? []).find((c) => c.id === activeAgentDevice)?.online ?? false) ? '在线' : '离线'}`
+                    : selected
+                      ? subtitle(selected) || '主会话'
+                      : ''
             }
             onTitle={activeFileTab ? undefined : openSwitcher}
             titleLabel="选择其他会话"
@@ -3782,6 +3810,16 @@ export function Messages() {
                   <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-sm border border-muted-foreground px-0.5 text-[10px] leading-none font-medium text-muted-foreground tabular-nums">
                     {Math.max(openWindows.length, 1)}
                   </span>
+                </button>
+                <button
+                  type="button"
+                  className="inline-flex size-8 items-center justify-center rounded-md text-brand-bright hover:bg-accent disabled:opacity-40"
+                  aria-label="新建会话"
+                  title="新建会话"
+                  disabled={creating || !selected}
+                  onClick={openCreateDialog}
+                >
+                  <Plus size={18} strokeWidth={1.75} />
                 </button>
                 <button
                   type="button"
@@ -4558,7 +4596,7 @@ export function Messages() {
                           <div className="mt-1 border-t border-border/60 pt-1">
                             <button
                               type="button"
-                              disabled={stillSending || !selected}
+                              disabled={creating || !selected}
                               onClick={() => {
                                 setDesktopTabsMenu(null)
                                 setDesktopTabsQuery('')
@@ -4804,7 +4842,7 @@ export function Messages() {
                     className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-40"
                     aria-label="新建会话"
                     title="新建会话"
-                    disabled={stillSending || !selected}
+                    disabled={creating || !selected}
                     onClick={openCreateDialog}
                   >
                     <Plus size={14} strokeWidth={1.5} />
@@ -4928,7 +4966,7 @@ export function Messages() {
             archivedWindows={archivedWindows}
             people={sortAgents(agents.data ?? [])}
             closing={closing}
-            creatingDisabled={stillSending || !selected}
+            creatingDisabled={creating || !selected}
             onOpenChange={setSwitcherOpen}
             onOpenSession={(id) => {
               openAgent(agentId, id === 'main' || id === `user:${agentId}` ? '' : id)
@@ -4962,16 +5000,22 @@ export function Messages() {
               >
                 <DialogHeader>
                   <DialogTitle>新建会话</DialogTitle>
-                  <DialogDescription>为这个会话填写标题。</DialogDescription>
+                  <DialogDescription>
+                    可填写标题，或留空直接新建（发首条消息时自动命名）。
+                  </DialogDescription>
                 </DialogHeader>
                 <Input
                   autoFocus
                   value={createTitle}
-                  maxLength={24}
-                  placeholder="会话标题"
+                  maxLength={48}
+                  placeholder="会话标题（选填）"
                   aria-label="会话标题"
-                  onChange={(event) => setCreateTitle(event.target.value)}
+                  onChange={(event) => {
+                    setCreateTitle(event.target.value)
+                    if (createError) setCreateError('')
+                  }}
                 />
+                {createError && <p className="text-xs text-destructive">{createError}</p>}
                 <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-border px-2.5 py-2 text-xs">
                   <input
                     type="checkbox"
@@ -5001,9 +5045,9 @@ export function Messages() {
                   <button
                     type="submit"
                     className="inline-flex h-8 min-w-18 items-center justify-center rounded-lg bg-foreground px-3 text-xs font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-40"
-                    disabled={creating || !createTitle.trim()}
+                    disabled={creating}
                   >
-                    创建
+                    {creating ? '创建中…' : createTitle.trim() ? '创建' : '直接新建'}
                   </button>
                 </DialogFooter>
               </form>
@@ -5378,7 +5422,21 @@ export function Messages() {
                   setError(caught instanceof Error ? caught.message : 'ACP 模型没有切换成功')
                 })
             }}
+            onOpenVoice={() => setVoiceCallOpen(true)}
             onError={setError}
+          />
+          <VoiceCallDialog
+            open={voiceCallOpen}
+            onOpenChange={setVoiceCallOpen}
+            agentId={selected?.id || 'intelligence-hub'}
+            agentName={name || '智能中枢'}
+            sessionId={sessionId || 'main'}
+            sessionTitle={activeWindow?.title}
+            onTurnCompleted={() => {
+              void queryClient.invalidateQueries({ queryKey: ['timeline'] })
+              void queryClient.invalidateQueries({ queryKey: ['agents'] })
+            }}
+            onOpenSettings={() => void navigate({ to: '/settings', search: { tab: 'advanced' } })}
           />
           </div>
           </ChatFileLinkContext.Provider>
@@ -5991,30 +6049,38 @@ const RunProcessBody = memo(function RunProcessBody({
   liveUsage?: TokenUsage
 }) {
   const [manualOpen, setManualOpen] = useState<ReadonlySet<string>>(() => new Set())
+  const [spotlightOpen, setSpotlightOpen] = useState(true)
   const [runWindow, setRunWindow] = useState(RUN_PAGE)
-  const runAnchor = useRef<{ height: number; top: number } | null>(null)
-  const last = runs[runs.length - 1]
-  const lastStep = last?.steps[last.steps.length - 1]
-  const newestStepId = lastStep?.id ?? ''
-  const openSignature = [...manualOpen].sort().join(',')
-  const watch = last ? `${last.id}:${last.steps.length}:${newestStepId}` : ''
-  const stick = useStickToBottom(watch || undefined)
+  const [historyScrolledDown, setHistoryScrolledDown] = useState(false)
+  const historyRef = useRef<HTMLDivElement>(null)
   const holdRow = useRef<{ top: number; row: HTMLElement } | null>(null)
+  const openSignature = [...manualOpen].sort().join(',')
 
-  // A new turn jumps to the end of the panel and holds the scroll there.
-  const lastRunId = last?.id ?? ''
-  const prevRunId = useRef(lastRunId)
+  const layout = useMemo(
+    () => buildProcessFeedLayout<Step, ProcessRun>(runs, runWindow),
+    [runWindow, runs],
+  )
+  const latestRunId = layout.latest?.run.id ?? ''
+  const latestStepKey = layout.latest ? `${layout.latest.run.id}:${layout.latest.step.id}` : ''
+  const latestIsLive = Boolean(layout.latest?.live)
+
+  // Open the pinned spotlight when a new turn or live step begins, without
+  // collapsing it at end-of-turn (so the card never flashes closed).
+  const prevLatestKey = useRef(latestStepKey)
+  const prevLatestRunId = useRef(latestRunId)
   useLayoutEffect(() => {
-    if (prevRunId.current === lastRunId) return
-    prevRunId.current = lastRunId
-    stick.toBottom()
-  }, [lastRunId, stick])
+    const stepChanged = prevLatestKey.current !== latestStepKey
+    const runChanged = prevLatestRunId.current !== latestRunId
+    prevLatestKey.current = latestStepKey
+    prevLatestRunId.current = latestRunId
+    if ((stepChanged && latestIsLive) || (runChanged && latestStepKey)) {
+      setSpotlightOpen(true)
+    }
+  }, [latestIsLive, latestRunId, latestStepKey])
 
   function toggle(step: Step, row: HTMLElement) {
-    // Opening a receipt grows the list. Let go of the tail and keep this row
-    // where the reader clicked it, instead of jumping the panel to the end.
+    // Keep clicked history rows anchored in view when opening or closing a receipt.
     holdRow.current = { top: row.getBoundingClientRect().top, row }
-    stick.pin(false)
     const id = step.id
     setManualOpen((current) => {
       const next = new Set(current)
@@ -6027,7 +6093,6 @@ const RunProcessBody = memo(function RunProcessBody({
   function toggleRunOpen(run: ProcessRun) {
     const ids = run.steps.filter(hasExpandableStepBody).map((step) => step.id)
     if (ids.length === 0) return
-    stick.pin(false)
     setManualOpen((current) => {
       const allOpen = ids.every((id) => current.has(id))
       const next = new Set(current)
@@ -6040,26 +6105,8 @@ const RunProcessBody = memo(function RunProcessBody({
     })
   }
 
-  const hiddenRuns = Math.max(0, runs.length - runWindow)
-  const shownRuns = hiddenRuns > 0 ? runs.slice(hiddenRuns) : runs
-
-  function revealRuns() {
-    const node = stick.ref.current
-    if (node) runAnchor.current = { height: node.scrollHeight, top: node.scrollTop }
-    stick.pin(false)
-    setRunWindow((count) => count + RUN_PAGE)
-  }
-
   useLayoutEffect(() => {
-    const anchor = runAnchor.current
-    const node = stick.ref.current
-    if (!anchor || !node) return
-    runAnchor.current = null
-    node.scrollTop = node.scrollHeight - anchor.height + anchor.top
-  }, [runWindow])
-
-  useLayoutEffect(() => {
-    const node = stick.ref.current
+    const node = historyRef.current
     const held = holdRow.current
     if (!node || !held) return
     holdRow.current = null
@@ -6067,33 +6114,48 @@ const RunProcessBody = memo(function RunProcessBody({
     if (Math.abs(delta) > 1) node.scrollTop += delta
   }, [openSignature])
 
+  useLayoutEffect(() => {
+    const node = historyRef.current
+    if (!node || layout.historyRuns.length === 0) {
+      setHistoryScrolledDown(false)
+      return
+    }
+    setHistoryScrolledDown(node.scrollTop > 48)
+  }, [layout.historyRuns.length])
+
+  if (runs.length === 0) {
+    return (
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-2.5 py-2">
+        <p className="px-2 py-4 text-xs leading-6 text-muted-foreground">
+          暂无执行记录。发送消息后，当前窗口每一轮的思考与工具调用都会展示在这里。
+        </p>
+      </div>
+    )
+  }
+
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
+      {layout.latest ? (
+        <LatestProcessSpotlightCard
+          spotlight={layout.latest}
+          usage={liveUsage}
+          open={spotlightOpen}
+          onToggleOpen={() => setSpotlightOpen((current) => !current)}
+        />
+      ) : null}
+
       <div
-        ref={stick.ref}
-        onScroll={stick.onScroll}
-        onPointerDown={stick.markGesture}
-        onWheel={stick.markGesture}
-        onTouchMove={stick.markGesture}
-        onKeyDown={stick.onKeyScroll}
-        className="min-h-0 flex-1 overflow-y-auto px-2.5 py-2"
+        ref={historyRef}
+        onScroll={(event) => setHistoryScrolledDown(event.currentTarget.scrollTop > 48)}
+        className="min-h-0 flex-1 overflow-y-auto px-2.5 pt-1 pb-2"
         style={{ overflowAnchor: 'none' }}
       >
-        {hiddenRuns > 0 && (
-          <button
-            type="button"
-            className="mx-1 mb-1 rounded-full px-2 py-1 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground"
-            onClick={revealRuns}
-          >
-            更早记录
-          </button>
-        )}
-        {runs.length === 0 ? (
-          <p className="px-2 py-4 text-xs leading-6 text-muted-foreground">
-            暂无执行记录。发送消息后，当前窗口每一轮的思考与工具调用都会展示在这里。
+        {layout.historyRuns.length === 0 ? (
+          <p className="px-2 py-3 text-[11.5px] leading-5 text-muted-foreground/75">
+            当前仅此一步，后续步骤会固定在上方，已完成的步骤按最新顺序沉入此处。
           </p>
         ) : (
-          shownRuns.map((run, runIndex) => {
+          layout.historyRuns.map(({ run, isCurrentTurnHistory }) => {
             const expandableSteps = run.steps.filter(hasExpandableStepBody)
             const allOpen =
               expandableSteps.length > 0 &&
@@ -6105,7 +6167,7 @@ const RunProcessBody = memo(function RunProcessBody({
               >
                 <RunProcessHeading
                   run={run}
-                  usage={runIndex === shownRuns.length - 1 ? liveUsage : undefined}
+                  isCurrentTurnHistory={isCurrentTurnHistory}
                   expandableCount={expandableSteps.length}
                   allOpen={allOpen}
                   onToggleAll={() => toggleRunOpen(run)}
@@ -6126,16 +6188,160 @@ const RunProcessBody = memo(function RunProcessBody({
             )
           })
         )}
+
+        {layout.hiddenHistoryRuns > 0 ? (
+          <div className="pt-1 pb-2">
+            <button
+              type="button"
+              className="mx-1 rounded-full border border-border/70 px-2.5 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              onClick={() => setRunWindow((count) => count + RUN_PAGE)}
+            >
+              更早记录 ({layout.hiddenHistoryRuns})
+            </button>
+          </div>
+        ) : null}
       </div>
-      {runs.length > 0 && !stick.atBottom ? (
+
+      {layout.historyRuns.length > 0 && historyScrolledDown ? (
         <button
           type="button"
-          onClick={() => stick.toBottom()}
+          onClick={() => historyRef.current?.scrollTo({ top: 0, behavior: 'smooth' })}
           className="absolute right-3 bottom-3 z-10 inline-flex items-center gap-1 rounded-full border border-border bg-card/95 px-2.5 py-1 text-[11px] font-medium text-foreground shadow-md backdrop-blur-sm transition-colors hover:bg-accent"
         >
-          <ArrowDown size={11.5} />
-          <span>回到底部</span>
+          <ArrowUp size={11.5} />
+          <span>回到顶部</span>
         </button>
+      ) : null}
+    </div>
+  )
+})
+
+const LatestProcessSpotlightCard = memo(function LatestProcessSpotlightCard({
+  spotlight,
+  usage,
+  open,
+  onToggleOpen,
+}: {
+  spotlight: LatestProcessSpotlight<Step, ProcessRun>
+  usage?: TokenUsage
+  open: boolean
+  onToggleOpen: () => void
+}) {
+  const { run, step, stepNumber, totalSteps, live } = spotlight
+  const thinking = isThinkingTitle(step.title)
+  const specialTone = step.tone === 'steer' || step.tone === 'warning'
+  const commands = useMemo(
+    () => (thinking ? [''] : specialTone ? [step.summary || step.title] : shellLines(step)),
+    [specialTone, step, thinking],
+  )
+  const displayBody = useMemo(
+    () => (step.liveOutput ? joinReceipt(step.body, step.liveOutput) : step.body),
+    [step.body, step.liveOutput],
+  )
+  const parsed = useMemo(
+    () =>
+      parseActivityCommand(commands[0] ?? '', {
+        thinking,
+        tone: step.tone,
+        failed: step.failed,
+        body: displayBody,
+      }),
+    [commands, displayBody, step.failed, step.tone, thinking],
+  )
+  const activeLive = live && step.tone !== 'warning'
+  const Icon = activeLive ? Loader2 : stepKindIcon(parsed.kind)
+  const isAmberWarning = step.tone === 'warning' && !step.failed
+  const isSteerTone = step.tone === 'steer' && !step.failed
+  const usageText = !activeLive ? formatUsageSummary(usage) : ''
+
+  return (
+    <div
+      className={`shrink-0 border-b border-border/70 border-l-2 bg-muted/[0.16] transition-colors ${
+        step.failed
+          ? 'border-l-destructive/75'
+          : activeLive
+            ? 'border-l-status-running/75'
+            : 'border-l-transparent'
+      }`}
+    >
+      <button
+        type="button"
+        onClick={onToggleOpen}
+        aria-expanded={open}
+        className="group flex w-full items-center gap-2 px-2.5 py-1.5 text-left transition-colors hover:bg-muted/35"
+      >
+        <span
+          className={`inline-flex size-5 shrink-0 items-center justify-center rounded-full border ${
+            step.failed
+              ? 'border-destructive/40 bg-destructive/10 text-destructive'
+              : isAmberWarning
+                ? 'border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-400'
+                : isSteerTone
+                  ? 'border-brand/40 bg-brand/10 text-brand-bright'
+                  : activeLive
+                    ? 'border-status-running/40 bg-background text-status-running'
+                    : 'border-border/80 bg-background text-foreground/85'
+          }`}
+        >
+          <Icon size={11.5} strokeWidth={1.65} className={activeLive ? 'animate-spin' : ''} />
+        </span>
+
+        <span className="flex min-w-0 flex-1 items-center gap-1.5">
+          <span className="shrink-0 text-[12px] font-medium text-foreground">{parsed.label}</span>
+          {parsed.badge ? (
+            <span className="shrink-0 rounded bg-muted/85 px-1.5 py-px font-mono text-[10px] text-muted-foreground">
+              {parsed.badge}
+            </span>
+          ) : null}
+          {commands.length > 1 ? (
+            <span className="shrink-0 rounded bg-muted/85 px-1.5 py-px font-mono text-[10px] text-muted-foreground">
+              +{commands.length - 1}
+            </span>
+          ) : null}
+          {parsed.detail ? (
+            <span
+              title={parsed.detail}
+              className={`min-w-0 flex-1 truncate ${
+                step.tone === 'warning' || step.tone === 'steer' || parsed.kind === 'think'
+                  ? 'text-[11.5px] text-foreground/85'
+                  : 'font-mono text-[11.5px] text-foreground/85'
+              }`}
+            >
+              {parsed.detail}
+            </span>
+          ) : null}
+        </span>
+
+        <span className="flex shrink-0 items-center gap-1.5 font-mono text-[10.5px] text-muted-foreground/75 tabular-nums">
+          {step.failed ? (
+            <span className="rounded bg-destructive/12 px-1.5 py-px font-sans text-[10px] font-medium text-destructive">
+              失败
+            </span>
+          ) : null}
+          <span>
+            {stepNumber}/{totalSteps}
+          </span>
+          {usageText ? <span className="truncate">· {usageText}</span> : null}
+          <ChevronRight
+            size={12}
+            strokeWidth={1.75}
+            className={`shrink-0 text-muted-foreground/65 transition-transform duration-150 ${
+              open ? 'rotate-90 text-foreground/80' : ''
+            }`}
+          />
+        </span>
+      </button>
+
+      {open ? (
+        <ExecutionReceipt
+          body={displayBody}
+          failed={step.failed}
+          fixedHeightClass="h-32"
+          frameless
+          stepKey={`${run.id}:${step.id}`}
+          emptyPlaceholder={activeLive ? '等待输出…' : '无详细输出'}
+          containerClassName="border-t border-border/45 bg-background/45 px-3 py-2"
+        />
       ) : null}
     </div>
   )
@@ -6144,12 +6350,14 @@ const RunProcessBody = memo(function RunProcessBody({
 function RunProcessHeading({
   run,
   usage,
+  isCurrentTurnHistory = false,
   expandableCount = 0,
   allOpen = false,
   onToggleAll,
 }: {
   run: ProcessRun
   usage?: TokenUsage
+  isCurrentTurnHistory?: boolean
   expandableCount?: number
   allOpen?: boolean
   onToggleAll?: () => void
@@ -6159,7 +6367,11 @@ function RunProcessHeading({
   return (
     <div className="flex items-center gap-2 px-1 pb-1 text-[11px] text-muted-foreground">
       <span className="shrink-0 font-mono font-medium text-foreground/75 tabular-nums">
-        {run.live ? '运行中' : executionStamp(run.at) || '回合'}
+        {isCurrentTurnHistory
+          ? '本轮已完成'
+          : run.live
+            ? '运行中'
+            : executionStamp(run.at) || '回合'}
       </span>
       {run.cue ? (
         <span className="min-w-0 flex-1 truncate text-muted-foreground/80">· {run.cue}</span>
@@ -6610,12 +6822,13 @@ const Composer = forwardRef<
     onSendQueued: (id: string) => void
     onRemoveQueued: (id: string) => void
     onStop: () => void
+    onOpenVoice?: () => void
     onModel: (value: string) => void
     onEffort: (value: string) => void
     onError?: (message: string) => void
   }
 >(function Composer(
-  { name, ready, busy, queue, pendingSteers = [], agents = [], onSlashCommand, model, defaultModel, models, apiModels, apiProviders, apiRefreshing, onRefreshApi, onOpenSettings, effort, securityMode, onSecurityMode, agentDevice, clients, onRefreshPeers, onOpenDevices, acpDevice, acpAgent, acpMode, acpModel, localAcpAgents, acpAgents, acpProbing, onRefreshAcp, lastAcpProvider, acpDisabled, onAcpAgent, onAcpMode, onAcpModel, onSend, onEnqueue, onSteer, onSendNow, onSendQueued, onRemoveQueued, onStop, onModel, onEffort, onError },
+  { name, ready, busy, queue, pendingSteers = [], agents = [], onSlashCommand, model, defaultModel, models, apiModels, apiProviders, apiRefreshing, onRefreshApi, onOpenSettings, effort, securityMode, onSecurityMode, agentDevice, clients, onRefreshPeers, onOpenDevices, acpDevice, acpAgent, acpMode, acpModel, localAcpAgents, acpAgents, acpProbing, onRefreshAcp, lastAcpProvider, acpDisabled, onAcpAgent, onAcpMode, onAcpModel, onSend, onEnqueue, onSteer, onSendNow, onSendQueued, onRemoveQueued, onStop, onOpenVoice, onModel, onEffort, onError },
   ref,
 ) {
   const queryClient = useQueryClient()
@@ -7490,7 +7703,19 @@ const Composer = forwardRef<
               />
             )
           })()}
-          <div className="ms-auto">
+          <div className="ms-auto flex items-center gap-1.5">
+            {onOpenVoice && (
+              <button
+                type="button"
+                aria-label="语音对话"
+                title={`与${name || '智能中枢'}语音对话`}
+                disabled={!ready}
+                onClick={onOpenVoice}
+                className="inline-flex size-7 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-emerald-600/12 hover:text-emerald-700 disabled:opacity-40 dark:hover:text-emerald-400"
+              >
+                <AudioLines size={15} strokeWidth={1.7} />
+              </button>
+            )}
             {busy && !hasDraft ? (
               <button
                 type="button"
@@ -8715,14 +8940,34 @@ function SwitcherSheet({
   const currentPerson = people.find((item) => item.id === agentId)
   const mainFallbackLabel = currentPerson ? cleanAgentName(currentPerson) : '主会话'
   const sessions = manualSessions.length > 0 ? manualSessions : baseSessions.slice(0, 1)
+  const inSystem = systemActiveSessions.some((w) => w.id === sessionId)
+  const inGroup = groupSessions.some((w) => w.id === sessionId)
+  const inArchived = archivedWindows.some((w) => w.id === sessionId)
+  useEffect(() => {
+    if (!open) return
+    setSystemActiveExpanded(inSystem)
+    setGroupExpanded(inGroup)
+    setArchivedExpanded(inArchived)
+  }, [open, sessionId, inSystem, inGroup, inArchived])
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent
         side="bottom"
         className="gap-0 rounded-t-3xl bg-background p-0 pb-[env(safe-area-inset-bottom)] [&>button]:hidden"
       >
-        <SheetHeader className="gap-0 px-6 pt-2 pb-2 text-left">
-          <SheetTitle className="text-base font-medium">切换</SheetTitle>
+        <SheetHeader className="gap-0 px-6 pt-3 pb-2 text-left">
+          <div className="flex items-center justify-between gap-2">
+            <SheetTitle className="text-base font-medium">会话列表</SheetTitle>
+            <button
+              type="button"
+              disabled={creatingDisabled}
+              onClick={onCreate}
+              className="inline-flex h-7 items-center gap-1 rounded-full bg-brand/14 px-2.5 text-xs font-medium text-brand-bright transition-colors hover:bg-brand/20 disabled:opacity-40"
+            >
+              <Plus size={13} strokeWidth={1.75} />
+              <span>新建</span>
+            </button>
+          </div>
           <SheetDescription className="sr-only">选择会话，或换一个人。</SheetDescription>
         </SheetHeader>
         <div className="max-h-[60vh] overflow-y-auto px-2 pb-2">
@@ -8736,14 +8981,14 @@ function SwitcherSheet({
               <div key={item.id} className="flex items-center gap-1">
                 <button
                   type="button"
-                  className={`flex min-h-11 min-w-0 flex-1 items-center gap-2 rounded-lg px-3 text-left text-sm ${active ? 'bg-accent font-medium' : 'hover:bg-accent'}`}
+                  className={`flex min-h-11 min-w-0 flex-1 items-center gap-2 rounded-lg px-3 py-1.5 text-left text-sm ${active ? 'bg-accent font-medium' : 'hover:bg-accent'}`}
                   onClick={() => onOpenSession(item.id)}
                 >
                   {item.status === 'running' && (
                     <Loader2 size={14} strokeWidth={1.5} className="size-3.5 shrink-0 animate-spin" aria-label="运行中" />
                   )}
                   <span className="min-w-0 flex-1">
-                    <span className="block truncate">{title}</span>
+                    <span className="block line-clamp-2 break-words leading-snug">{title}</span>
                     {(item.windowType || item.taskRef) && <span className="block truncate text-xs text-muted-foreground">{[item.windowType, item.taskRef && `${item.taskRef.ownerAgentId} / ${item.taskRef.taskId}`].filter(Boolean).join(' · ')}</span>}
                   </span>
                   {active && <Check size={16} strokeWidth={1.5} className="shrink-0 text-muted-foreground" />}
@@ -9536,128 +9781,6 @@ function ReplyingStatus({
   )
 }
 
-function useStickToBottom(watch: string | undefined) {
-  const ref = useRef<HTMLDivElement>(null)
-  const pinned = useRef(true)
-  const [atBottom, setAtBottom] = useState(true)
-  const gesture = useRef(false)
-  const gestureTimer = useRef(0)
-  const lastTop = useRef(0)
-  const frame = useRef(0)
-
-  // Only a reader gesture takes the panel off the tail. Content that grows
-  // under the reader, browser scroll restoration and scroll anchoring move
-  // the panel too, and they must not look like a reader who scrolled away.
-  function markGesture() {
-    gesture.current = true
-    window.clearTimeout(gestureTimer.current)
-    gestureTimer.current = window.setTimeout(() => {
-      gesture.current = false
-    }, 250)
-  }
-
-  function onKeyScroll(event: ReactKeyboardEvent<HTMLDivElement>) {
-    const key = event.key
-    if (
-      key === 'PageUp' ||
-      key === 'PageDown' ||
-      key === 'ArrowUp' ||
-      key === 'ArrowDown' ||
-      key === 'Home' ||
-      key === 'End'
-    ) {
-      markGesture()
-    }
-  }
-
-  function scrollToEnd(node: HTMLDivElement) {
-    node.scrollTop = node.scrollHeight
-    lastTop.current = node.scrollTop
-    setAtBottom(true)
-  }
-
-  function queueToEnd() {
-    cancelAnimationFrame(frame.current)
-    frame.current = requestAnimationFrame(() => {
-      const node = ref.current
-      if (!node || !pinned.current) return
-      scrollToEnd(node)
-    })
-  }
-
-  function onScroll() {
-    const node = ref.current
-    if (!node) return
-    const top = node.scrollTop
-    const moved = Math.abs(top - lastTop.current) > 1
-    lastTop.current = top
-    const nearBottom = node.scrollHeight - top - node.clientHeight < 32
-    if (moved && gesture.current) {
-      // The reader moved the panel on purpose, so the follow waits until the
-      // panel is back at the tail.
-      pinned.current = nearBottom
-      setAtBottom(nearBottom)
-    } else if (nearBottom) {
-      setAtBottom(true)
-    }
-  }
-
-  function toBottom() {
-    const node = ref.current
-    if (!node) return
-    pinned.current = true
-    scrollToEnd(node)
-  }
-
-  function pin(next: boolean) {
-    pinned.current = next
-    if (next) {
-      setAtBottom(true)
-    } else {
-      const node = ref.current
-      if (node) {
-        setAtBottom(node.scrollHeight - node.scrollTop - node.clientHeight < 32)
-      }
-    }
-  }
-
-  useLayoutEffect(() => {
-    const node = ref.current
-    if (!node || !watch || !pinned.current) return
-    scrollToEnd(node)
-  }, [watch])
-
-  // The panel follows the newest content while it grows, for example when a
-  // receipt opens or a live step streams more text.
-  useEffect(() => {
-    const node = ref.current
-    if (!node) return
-    let observer: ResizeObserver | null = null
-    let mutations: MutationObserver | null = null
-    if (typeof ResizeObserver !== 'undefined') {
-      observer = new ResizeObserver(() => {
-        if (pinned.current) queueToEnd()
-      })
-      const observeChildren = () => {
-        observer?.observe(node)
-        for (const child of Array.from(node.children)) observer?.observe(child)
-      }
-      observeChildren()
-      // A run that arrives later is a new child, and it grows the panel too.
-      mutations = new MutationObserver(() => observeChildren())
-      mutations.observe(node, { childList: true })
-    }
-    return () => {
-      cancelAnimationFrame(frame.current)
-      window.clearTimeout(gestureTimer.current)
-      mutations?.disconnect()
-      observer?.disconnect()
-    }
-  }, [])
-
-  return { ref, onScroll, onKeyScroll, markGesture, toBottom, pin, atBottom }
-}
-
 const USER_PREVIEW_THRESHOLD = 260
 
 function Bubble({
@@ -10093,6 +10216,9 @@ function prependJournalPage(current: JournalPage, older: JournalPage): JournalPa
 
 function sortByActivity(items: Agent[], previews: Record<string, RosterPreview>) {
   return [...items].sort((left, right) => {
+    const leftIsHub = left.id === 'intelligence-hub'
+    const rightIsHub = right.id === 'intelligence-hub'
+    if (leftIsHub !== rightIsHub) return leftIsHub ? -1 : 1
     const leftAt = previews[left.id]?.at || left.updatedAt
     const rightAt = previews[right.id]?.at || right.updatedAt
     const delta = rightAt.localeCompare(leftAt)

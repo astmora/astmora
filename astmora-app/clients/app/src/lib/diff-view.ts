@@ -566,14 +566,46 @@ function decorate(text: string): ReceiptPiece[] {
   return pieces
 }
 
+function firstStringProp(row: Record<string, unknown> | null, keys: readonly string[]): string {
+  if (!row) return ''
+  for (const key of keys) {
+    const val = row[key]
+    if (typeof val === 'string' && val.trim()) return val
+  }
+  return ''
+}
+
 function editPair(args: unknown): { path: string; oldText: string; newText: string } | null {
   const row = asRecord(args)
-  if (!row || typeof row.old_string !== 'string' || typeof row.new_string !== 'string') return null
-  return {
-    path: typeof row.path === 'string' ? row.path : '',
-    oldText: row.old_string,
-    newText: row.new_string,
+  if (!row) return null
+  const path = firstStringProp(row, ['path', 'Path', 'file_path', 'TargetFile', 'AbsolutePath'])
+  if (typeof row.old_string === 'string' && typeof row.new_string === 'string') {
+    return {
+      path,
+      oldText: row.old_string,
+      newText: row.new_string,
+    }
   }
+  if (typeof row.Target === 'string' && typeof row.Replacement === 'string') {
+    return {
+      path,
+      oldText: row.Target,
+      newText: row.Replacement,
+    }
+  }
+  if (Array.isArray(row.Edits)) {
+    for (const item of row.Edits) {
+      const editRow = asRecord(item)
+      if (editRow && typeof editRow.Target === 'string' && typeof editRow.Replacement === 'string') {
+        return {
+          path,
+          oldText: editRow.Target,
+          newText: editRow.Replacement,
+        }
+      }
+    }
+  }
+  return null
 }
 
 type ParsedShellResult = {
@@ -803,30 +835,49 @@ function formatPrettyJson(value: unknown, fallback: string): string {
 function piecesForCall(name: string, args: unknown, result: string, jsonText: string): ReceiptPiece[] {
   const lower = name.toLowerCase()
   const row = asRecord(args)
-  const path = typeof row?.path === 'string' ? row.path : ''
+  const path = firstStringProp(row, ['path', 'Path', 'file_path', 'TargetFile', 'AbsolutePath'])
   const edit =
     lower === 'edit' ||
     lower === 'edit_file' ||
     lower === 'system_edit_file' ||
+    lower === 'replace_file_content' ||
+    lower === 'multi_replace_file_content' ||
     (lower !== 'system_run' && editPair(args) !== null)
       ? editPair(args)
       : null
   if (edit) {
     return compact([diffPiece(edit.path, buildLineDiff(edit.oldText, edit.newText)), ...decorate(result)])
   }
-  if (
-    (lower === 'write' || lower === 'write_file' || lower === 'system_write_file') &&
+  const writeContent =
     typeof row?.content === 'string'
+      ? row.content
+      : typeof row?.Content === 'string'
+        ? row.Content
+        : typeof row?.CodeContent === 'string'
+          ? row.CodeContent
+          : undefined
+  if (
+    (lower === 'write' ||
+      lower === 'write_file' ||
+      lower === 'system_write_file' ||
+      lower === 'write_to_file') &&
+    writeContent !== undefined
   ) {
-    return compact([codePiece(path, row.content), ...decorate(result)])
+    return compact([codePiece(path, writeContent), ...decorate(result)])
   }
   if (
     lower === 'read' ||
     lower === 'read_file' ||
     lower === 'read_temp' ||
     lower === 'system_read_file' ||
-    lower === 'system_read_temp'
+    lower === 'system_read_temp' ||
+    lower === 'view_file' ||
+    lower === 'view_file_outline' ||
+    lower === 'view_code_item'
   ) {
+    if (!result.trim()) {
+      return compact([path ? textPiece(`读取 ${path}`) : null])
+    }
     const binary = result.trim()
     if (/ is binary, \d+ bytes$/.test(binary)) return compact([textPiece(binary)])
     const marked = result.match(/^\[truncated, file is \d+ bytes\]\n/)
@@ -834,6 +885,7 @@ function piecesForCall(name: string, args: unknown, result: string, jsonText: st
     const code = marked ? result.slice(marked[0].length) : result
     return compact([textPiece(note), codePiece(path, code)])
   }
+  const shellCmd = firstStringProp(row, ['command', 'CommandLine', 'cmd'])
   const isShellTool =
     lower === 'bash' ||
     lower === 'shell' ||
@@ -842,11 +894,12 @@ function piecesForCall(name: string, args: unknown, result: string, jsonText: st
     lower === 'system_terminal' ||
     lower === 'exec' ||
     lower === 'run_command' ||
-    (row !== null && typeof row.command === 'string' && Object.keys(row).length <= 4)
+    (row !== null && Boolean(shellCmd) && Object.keys(row).length <= 4)
 
   if (isShellTool) {
-    const command = typeof row?.command === 'string' ? row.command : ''
-    const argCwd = typeof row?.cwd === 'string' && row.cwd.trim() ? row.cwd.trim() : undefined
+    const command = shellCmd
+    const argCwdStr = firstStringProp(row, ['cwd', 'Cwd'])
+    const argCwd = argCwdStr || undefined
     const structured = parseShellResult(result)
     if (structured) {
       return [

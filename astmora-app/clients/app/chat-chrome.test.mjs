@@ -305,3 +305,36 @@ test('hub fixed brain windows get 常驻脑 badges, pin in canonical order, and 
   assert.equal(part.activeMainChild?.item.id, 'mind-ops')
   assert.match(messagesSource, /!isHubMindWindow\(item\) && closing !== item\.id/)
 })
+
+test('mobile chat header exposes direct new-session button, displays active session title, and allows optional-title creation while busy', () => {
+  const apiSource = readFileSync(new URL('./src/api.ts', import.meta.url), 'utf8')
+
+  const phoneBarStart = messagesSource.indexOf('<PhoneBar')
+  const phoneBarEnd = messagesSource.indexOf('<header className="hidden h-11', phoneBarStart)
+  assert.ok(phoneBarStart !== -1 && phoneBarEnd > phoneBarStart)
+  const phoneBarRegion = messagesSource.slice(phoneBarStart, phoneBarEnd)
+  assert.match(phoneBarRegion, /!isMainSession && activeWindow\s*\?\s*windowLabel\(chatAgentId, activeWindow\)/)
+  assert.match(phoneBarRegion, /aria-label="新建会话"/)
+  assert.match(phoneBarRegion, /disabled=\{creating \|\| !selected\}/)
+  assert.match(phoneBarRegion, /onClick=\{openCreateDialog\}/)
+
+  const createFnStart = messagesSource.indexOf('function openCreateDialog()')
+  const createFnEnd = messagesSource.indexOf('const confirmCloseWindow', createFnStart)
+  assert.ok(createFnStart !== -1 && createFnEnd > createFnStart)
+  const createFnRegion = messagesSource.slice(createFnStart, createFnEnd)
+  assert.match(createFnRegion, /if \(!selected \|\| creating\) return/)
+  assert.doesNotMatch(createFnRegion, /if \(!agentId \|\| !trimmedTitle \|\| creating\) return/)
+
+  const switcherStart = messagesSource.indexOf('function SwitcherSheet(')
+  const switcherRegion = messagesSource.slice(switcherStart)
+  assert.match(switcherRegion, /<SheetTitle className="text-base font-medium">会话列表<\/SheetTitle>/)
+  assert.match(switcherRegion, /<span>新建<\/span>/)
+  assert.match(switcherRegion, /line-clamp-2/)
+
+  assert.match(messagesSource, /placeholder="会话标题（选填）"/)
+  assert.match(messagesSource, /createTitle\.trim\(\) \? '创建' : '直接新建'/)
+
+  assert.match(apiSource, /explicitTitle \|\|\s*goalText \|\|/)
+  assert.match(apiSource, /fallbackSessionTitle/)
+  assert.match(apiSource, /\.\.\.\(cleanTitle \? \{ title: cleanTitle \} : \{\}\)/)
+})
