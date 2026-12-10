@@ -233,28 +233,117 @@ fn is_bare_probe_slug(title: &str) -> bool {
     true
 }
 
-pub fn should_wake_handler_for_task(
+/// #7：任务唤醒被跳过时的结构化原因。
+///
+/// 目的：把过去「返回 `None` + 一句笼统报错（甚至误导性的 invalid handler）」的黑盒，
+/// 变成可诊断、可执行的结构化原因，供中枢 / 看板 / 日志直接消费。
+///
+/// **重要：本枚举只增加可观测性，绝不放宽任何判定条件**
+/// （尤其 prod + engineering 必须存在 workspace/.git 的闸门；是否放宽属策略变更，需主人拍板）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WakeupSkipReason {
+    /// prod 主机上 engineering agent 的 workspace 缺少 `.git`。
+    ProdNoGitRepo,
+    /// 通用熔断（保留位，供上层策略扩展）。
+    CircuitBreaker,
+    /// 任务快照已过期（非 active 状态）。
+    StaleStatus,
+    /// 合成探针任务（probe-*），按设计不派发。
+    SyntheticProbe,
+    /// 运行时正在排空。
+    Draining,
+    /// 运行时处于影子模式。
+    ShadowMode,
+    /// 触发者本身就是 handler，避免自唤醒。
+    ActorIsHandler,
+    /// handler 为空或在 agent 注册表中不存在。
+    AgentMissing,
+    /// 1 小时内任务事件数超过上限（bounce 熔断）。
+    BounceBreaker,
+    /// 同一任务已有派发流程在进行（spawning guard 占用）。
+    AlreadySpawning,
+    /// 无法解析 / 创建 handler 会话。
+    SessionResolveFailed,
+    /// handler 会话当前活跃，本轮不重复派发。
+    SessionActive,
+}
+
+impl WakeupSkipReason {
+    /// 稳定的机器可读代码（写入 `outcome.skipped_lanes` 与日志）。
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::ProdNoGitRepo => "prod_no_git_repo",
+            Self::CircuitBreaker => "circuit_breaker",
+            Self::StaleStatus => "stale_status",
+            Self::SyntheticProbe => "synthetic_probe",
+            Self::Draining => "draining",
+            Self::ShadowMode => "shadow_mode",
+            Self::ActorIsHandler => "actor_is_handler",
+            Self::AgentMissing => "agent_missing",
+            Self::BounceBreaker => "bounce_breaker",
+            Self::AlreadySpawning => "already_spawning",
+            Self::SessionResolveFailed => "session_resolve_failed",
+            Self::SessionActive => "session_active",
+        }
+    }
+
+    /// 中文可执行建议：说明「为什么没派发」以及「下一步该做什么」。
+    pub fn advice(&self) -> &'static str {
+        match self {
+            Self::ProdNoGitRepo => "本机为 prod 且 handler 属 engineering，但其 workspace 目录缺少 .git；请在该主机为该 agent 克隆/挂载源码仓，或把任务交由 Dev/Center Host 承接（不要绕过闸门）",
+            Self::CircuitBreaker => "已触发通用熔断；请等待冷却窗口结束后由 reconcile 自动重试",
+            Self::StaleStatus => "任务快照已过期（非 active 状态或已关闭）；无需派发，刷新任务列表后重试",
+            Self::SyntheticProbe => "标题形如 probe-* 的合成探针任务，按设计不派发",
+            Self::Draining => "运行时正在排空（draining），本轮不派发；排空结束后由 reconcile 自动补派",
+            Self::ShadowMode => "运行时处于 shadow 影子模式（只观测不执行）；如需真实派发请先关闭 shadow 模式",
+            Self::ActorIsHandler => "触发者与 handler 是同一个 agent，避免自唤醒；请改由中枢或其他 agent 触发",
+            Self::AgentMissing => "handler 为空或在运行时 agent 注册表中不存在；请核对工单 handler 字段并确认该 agent 已注册启用",
+            Self::BounceBreaker => "1 小时内该任务事件数超过上限（bounce 熔断）；请停止来回流转/重复更新，冷却后自动恢复",
+            Self::AlreadySpawning => "该任务已有派发流程在进行（spawning guard 占用）；等待其结束后自动重试",
+            Self::SessionResolveFailed => "无法解析或创建 handler 会话；请检查会话存储/数据库状态后重试",
+            Self::SessionActive => "handler 会话当前活跃，本轮不重复派发；等待当前会话结束后自动恢复",
+        }
+    }
+}
+
+impl std::fmt::Display for WakeupSkipReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+/// 结构化判定：唤醒 handler 的全部前置条件。
+///
+/// 与旧 `should_wake_handler_for_task` **判定逻辑与顺序完全一致**，只是把每个
+/// `None` 换成对应的 [`WakeupSkipReason`]，用于可观测性。
+pub fn evaluate_wake_handler_for_task(
     runtime: &Runtime,
     workspace_root: &Path,
     store: &ProjectStore,
     task: &ProjectTask,
     actor: &str,
-) -> Option<AgentConfig> {
+) -> Result<AgentConfig, WakeupSkipReason> {
     if !is_active_status(&task.workflow_status) {
-        return None;
+        return Err(WakeupSkipReason::StaleStatus);
     }
     if is_synthetic_probe_title(&task.title) {
-        return None;
+        return Err(WakeupSkipReason::SyntheticProbe);
     }
-    if runtime.is_draining() || runtime.is_shadow_mode() {
-        return None;
+    if runtime.is_draining() {
+        return Err(WakeupSkipReason::Draining);
+    }
+    if runtime.is_shadow_mode() {
+        return Err(WakeupSkipReason::ShadowMode);
     }
     let handler = task.handler.trim();
-    if handler.is_empty() || actor.trim() == handler {
-        return None;
+    if handler.is_empty() {
+        return Err(WakeupSkipReason::AgentMissing);
+    }
+    if actor.trim() == handler {
+        return Err(WakeupSkipReason::ActorIsHandler);
     }
     let Ok(agent) = runtime.agents().get(handler) else {
-        return None;
+        return Err(WakeupSkipReason::AgentMissing);
     };
     if std::env::var("ASTMORA_ENV")
         .unwrap_or_default()
@@ -267,9 +356,10 @@ pub fn should_wake_handler_for_task(
                 task_seq = task.seq,
                 handler = %handler,
                 workspace = %ws_dir.display(),
+                reason = WakeupSkipReason::ProdNoGitRepo.code(),
                 "skipping engineering task wakeup on prod host without local git repo"
             );
-            return None;
+            return Err(WakeupSkipReason::ProdNoGitRepo);
         }
     }
     if store.count_recent_task_events(task.seq, 3600).unwrap_or(0)
@@ -278,11 +368,23 @@ pub fn should_wake_handler_for_task(
         tracing::warn!(
             task_seq = task.seq,
             handler = %handler,
+            reason = WakeupSkipReason::BounceBreaker.code(),
             "task handoff bounce circuit breaker tripped (>10 events/hour)"
         );
-        return None;
+        return Err(WakeupSkipReason::BounceBreaker);
     }
-    Some(agent)
+    Ok(agent)
+}
+
+/// 兼容旧签名：仅在需要「是否唤醒」布尔语义时使用。
+pub fn should_wake_handler_for_task(
+    runtime: &Runtime,
+    workspace_root: &Path,
+    store: &ProjectStore,
+    task: &ProjectTask,
+    actor: &str,
+) -> Option<AgentConfig> {
+    evaluate_wake_handler_for_task(runtime, workspace_root, store, task, actor).ok()
 }
 
 pub(crate) fn build_task_handoff_prompt(
@@ -826,5 +928,126 @@ mod tests {
             "P46 勾选转单在 390 视口存在布局回归，需要修复"
         ));
         assert!(!is_synthetic_probe_title("回归测试补充：转单幂等 409 分支"));
+    }
+
+    // ---------------- #7：结构化唤醒跳过原因（可观测性）单测 ----------------
+
+    fn wake_test_agent(rt: &Runtime, id: &str, category: &str, workspace: Option<&str>) {
+        let mut a = AgentConfig::default_hub();
+        a.id = id.to_owned();
+        a.name = id.to_owned();
+        a.is_hub = false;
+        a.category = category.to_owned();
+        a.workspace = workspace.map(|w| w.to_owned());
+        a.owned_projects = vec!["astmora".to_owned()];
+        rt.agents().create(a).unwrap();
+    }
+
+    #[test]
+    fn wakeup_skip_reason_codes_and_advice_are_stable() {
+        let all = [
+            WakeupSkipReason::ProdNoGitRepo,
+            WakeupSkipReason::CircuitBreaker,
+            WakeupSkipReason::StaleStatus,
+            WakeupSkipReason::SyntheticProbe,
+            WakeupSkipReason::Draining,
+            WakeupSkipReason::ShadowMode,
+            WakeupSkipReason::ActorIsHandler,
+            WakeupSkipReason::AgentMissing,
+            WakeupSkipReason::BounceBreaker,
+            WakeupSkipReason::AlreadySpawning,
+            WakeupSkipReason::SessionResolveFailed,
+            WakeupSkipReason::SessionActive,
+        ];
+        for r in all {
+            assert!(!r.code().is_empty());
+            assert!(!r.advice().is_empty());
+            assert_eq!(r.to_string(), r.code());
+        }
+        assert_eq!(WakeupSkipReason::ProdNoGitRepo.code(), "prod_no_git_repo");
+        assert_eq!(WakeupSkipReason::BounceBreaker.code(), "bounce_breaker");
+        assert_eq!(WakeupSkipReason::AlreadySpawning.code(), "already_spawning");
+        assert_eq!(
+            WakeupSkipReason::SessionResolveFailed.code(),
+            "session_resolve_failed"
+        );
+        assert_eq!(WakeupSkipReason::SessionActive.code(), "session_active");
+    }
+
+    #[tokio::test]
+    async fn evaluate_wake_reports_structured_reasons() {
+        let tmp = tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("ws/projects/astmora/.git")).unwrap();
+        let rt = test_runtime(tmp.path());
+        wake_test_agent(&rt, "proj-astmora", "engineering", Some("projects/astmora"));
+
+        let store = ProjectStore::in_memory().unwrap();
+        let created = store
+            .create_task_global(crate::projects::CreateGlobalTaskInput {
+                kind: "feature".to_owned(),
+                title: "结构化跳过原因样本".to_owned(),
+                description: "#7 可观测性".to_owned(),
+                project: "astmora".to_owned(),
+                source: "board:task_test".to_owned(),
+                handler: "proj-astmora".to_owned(),
+                ..Default::default()
+            })
+            .unwrap();
+        let ws = tmp.path().join("ws");
+
+        // 0) 正常路径仍返回 agent（判定逻辑未被放宽或改变）。
+        assert!(evaluate_wake_handler_for_task(
+            &rt,
+            &ws,
+            &store,
+            &created,
+            "product-experience-officer"
+        )
+        .is_ok());
+
+        // 1) actor == handler → actor_is_handler
+        assert_eq!(
+            evaluate_wake_handler_for_task(&rt, &ws, &store, &created, "proj-astmora").err(),
+            Some(WakeupSkipReason::ActorIsHandler)
+        );
+
+        // 2) handler 未注册 → agent_missing
+        let mut ghost = created.clone();
+        ghost.handler = "ghost-agent".to_owned();
+        assert_eq!(
+            evaluate_wake_handler_for_task(&rt, &ws, &store, &ghost, "intelligence-hub").err(),
+            Some(WakeupSkipReason::AgentMissing)
+        );
+
+        // 3) 合成探针标题 → synthetic_probe
+        let mut probe = created.clone();
+        probe.title = "probe-abc123".to_owned();
+        assert_eq!(
+            evaluate_wake_handler_for_task(&rt, &ws, &store, &probe, "intelligence-hub").err(),
+            Some(WakeupSkipReason::SyntheticProbe)
+        );
+
+        // 4) 非 active 状态 → stale_status
+        let closed = store
+            .relate_task(&created.id, "fixed", None, Some("复测通过"), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            evaluate_wake_handler_for_task(&rt, &ws, &store, &closed, "intelligence-hub").err(),
+            Some(WakeupSkipReason::StaleStatus)
+        );
+    }
+
+    #[test]
+    fn skipped_lane_is_serializable() {
+        let lane = crate::issues::autonomy::SkippedLane {
+            issue_id: 7,
+            handler: "proj-astmora".to_owned(),
+            reason: WakeupSkipReason::ProdNoGitRepo.code().to_owned(),
+            advice: WakeupSkipReason::ProdNoGitRepo.advice().to_owned(),
+        };
+        let v = serde_json::to_value(&lane).unwrap();
+        assert_eq!(v["reason"], "prod_no_git_repo");
+        assert_eq!(v["issue_id"], 7);
     }
 }

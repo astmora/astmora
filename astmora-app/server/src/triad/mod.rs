@@ -1491,7 +1491,32 @@ impl TriadService {
 
     /// Execute ONE strict single-baton `A → B → C → A` cycle with per-stage upstream backpropagation,
     /// then asynchronously drain any coalesced follow-up rechecks that arrived while the baton was held.
+    /// #8 Fix 3：整轮状态机放进独立 task 执行，屏蔽外层（hub 自主循环硬超时
+    /// `policy_cycle_timeout_secs.clamp(30,240|300)` / 工具调用取消）的取消传播。
+    ///
+    /// 语义：外层 future 被 drop 时，已进入 guardian / reviewer 的步骤继续跑完并
+    /// finalize 终态（dropped / degraded），**不产生 status 悬空的 zombie run**；
+    /// 步骤级预算（`effective_timeout_secs`）依旧生效，fail-closed 语义不变。
     pub async fn run_cycle(
+        &self,
+        agent_id: &str,
+        source_session_id: &str,
+        trigger_reasons: Vec<String>,
+        custom_prompt: Option<String>,
+        is_auto: bool,
+    ) -> Result<TriadRunRecord, String> {
+        let svc = self.clone();
+        let aid = agent_id.to_owned();
+        let sid = source_session_id.to_owned();
+        shield_from_outer_cancellation(async move {
+            svc.run_cycle_inner(&aid, &sid, trigger_reasons, custom_prompt, is_auto)
+                .await
+        })
+        .await
+        .and_then(|inner| inner)
+    }
+
+    async fn run_cycle_inner(
         &self,
         agent_id: &str,
         source_session_id: &str,
@@ -2025,6 +2050,20 @@ impl TriadService {
                         .await;
                     self.set_triad_typing(&agent.id, TriadRole::Guardian, false);
                     if let Err(err) = b_res {
+                        let reason = format!("guardian failed/timed out: {err}");
+                        if should_preserve_proposal_as_degraded("b_guarding", true) {
+                            // #7 Fix 2：已有 proposal 时降级保存，不再整轮 dropped。
+                            return self
+                                .finish_degraded_and_notify(
+                                    agent,
+                                    run_id,
+                                    "b_guarding",
+                                    TriadRole::Guardian,
+                                    &reason,
+                                    &prop,
+                                )
+                                .await;
+                        }
                         return self
                             .finish_dropped_and_notify(
                                 agent,
@@ -2579,6 +2618,20 @@ impl TriadService {
             self.set_triad_typing(&agent.id, TriadRole::Reviewer, false);
             if let Err(err) = v_res {
                 self.cleanup_active_worktree(&agent.id);
+                let reason = format!("reviewer verify failed/timed out: {err}");
+                if should_preserve_proposal_as_degraded("a_verifying", true) {
+                    // #7 Fix 2：已有 proposal 时降级保存，不再整轮 dropped。
+                    return self
+                        .finish_degraded_and_notify(
+                            agent,
+                            run_id,
+                            "a_verifying",
+                            TriadRole::Reviewer,
+                            &reason,
+                            &proposal,
+                        )
+                        .await;
+                }
                 return self
                     .finish_dropped_and_notify(
                         agent,
@@ -2944,6 +2997,167 @@ impl TriadService {
                     card.id,
                     serde_json::to_string(&snap).unwrap_or_default(),
                 ))
+            }
+        }
+    }
+
+    /// Direct unified proposal submission by Intelligence Hub (`intelligence-hub`).
+    /// Replaces decentralized per-agent Triad cycles with a single Hub-governed pipeline:
+    /// - `"issue"`: creates a standard Kanban engineering task & dispatches to the project owner;
+    /// - `"memory"`: promotes a curated rule into target agent/project hot memory;
+    /// - `"experience"` (default): publishes a reusable playbook card via `ExperienceService`.
+    pub async fn submit_hub_proposal(
+        &self,
+        kind: &str,
+        target_agent_id: Option<&str>,
+        project: Option<&str>,
+        title: &str,
+        content: &str,
+        trigger: Option<&str>,
+    ) -> Result<Value, String> {
+        let clean_title = title.trim();
+        let clean_content = content.trim();
+        if clean_title.is_empty() {
+            return Err("missing proposal title".to_owned());
+        }
+        if clean_content.is_empty() {
+            return Err("missing proposal content".to_owned());
+        }
+        let target_agent = target_agent_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(astmora_core::domain::HUB_AGENT_ID);
+        let project_slug = project
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let norm_kind = kind.trim().to_ascii_lowercase();
+
+        match norm_kind.as_str() {
+            "issue" | "platform_issue" | "task" => {
+                let slug = project_slug.unwrap_or_else(|| "astmora".to_owned());
+                let full_title = if clean_title.starts_with('[') {
+                    clean_title.to_owned()
+                } else {
+                    format!("[中枢提案] {clean_title}")
+                };
+                let description = format!(
+                    "来源：智能中枢统一复盘与提案（目标角色：`{target_agent}`）\n\n{clean_content}"
+                );
+                let handler = if target_agent != astmora_core::domain::HUB_AGENT_ID
+                    && self.runtime.agents().get(target_agent).is_ok()
+                {
+                    target_agent.to_owned()
+                } else {
+                    crate::http::issues::resolve_project_owner_agent(&self.runtime, &slug)
+                };
+                let task = self
+                    .projects
+                    .create_task_global(CreateGlobalTaskInput {
+                        kind: "problem".to_owned(),
+                        title: full_title,
+                        description,
+                        project: slug.clone(),
+                        source: "hub_review".to_owned(),
+                        window_id: "intelligence-hub:mind-strategy".to_owned(),
+                        handler: handler.clone(),
+                        ..Default::default()
+                    })
+                    .map_err(|e| format!("create hub proposal task: {e}"))?;
+                crate::http::issues::spawn_task_handoff_if_needed(
+                    &self.runtime,
+                    &self.workspace_root,
+                    &self.projects,
+                    &task,
+                    "hub_review",
+                );
+                Ok(json!({
+                    "kind": "issue",
+                    "issue_seq": task.seq,
+                    "task_id": task.id,
+                    "project": slug,
+                    "handler": handler,
+                    "title": task.title,
+                }))
+            }
+            "memory" | "rule" => {
+                let scope = match project_slug {
+                    Some(ref slug) => MemoryScope::Domain(slug.clone()),
+                    None => MemoryScope::Agent(target_agent.to_owned()),
+                };
+                let mem: &MemoryStore = self.runtime.memory();
+                let full = format!("{clean_title}: {clean_content}");
+                let (rec, _, _) = mem
+                    .write_memory_with_options(
+                        &scope,
+                        MemoryKind::Rule,
+                        &full,
+                        MemoryTier::Hot,
+                        MemoryWriteOptions {
+                            origin: Some("hub_review_proposal".to_owned()),
+                            confidence: Some(0.95),
+                            pinned: Some(false),
+                            ..Default::default()
+                        },
+                    )
+                    .map_err(|e| format!("memory proposal write failed: {e}"))?;
+                Ok(json!({
+                    "kind": "memory",
+                    "memory_id": rec.id,
+                    "target_agent_id": target_agent,
+                    "project": project_slug,
+                    "title": clean_title,
+                }))
+            }
+            _ => {
+                let clean_trigger = trigger.map(str::trim).unwrap_or("");
+                let body_markdown = if clean_trigger.is_empty() {
+                    format!("# {clean_title}\n\n{clean_content}\n")
+                } else {
+                    format!(
+                        "# {clean_title}\n\n## 触发场景\n{clean_trigger}\n\n## 标准做法 / 避坑要点\n{clean_content}\n"
+                    )
+                };
+                let projects = project_slug.clone().into_iter().collect::<Vec<_>>();
+                let agents = if target_agent != astmora_core::domain::HUB_AGENT_ID {
+                    vec![target_agent.to_owned()]
+                } else {
+                    Vec::new()
+                };
+                let (status, load) = if !projects.is_empty() || !agents.is_empty() {
+                    ("verified", "always")
+                } else {
+                    ("verified", "auto")
+                };
+                let (card, deduped) = self
+                    .experiences
+                    .upsert_dedup(UpsertExperienceReq {
+                        id: None,
+                        title: clean_title.to_owned(),
+                        kind: Some("playbook".to_owned()),
+                        status: Some(status.to_owned()),
+                        load: Some(load.to_owned()),
+                        projects,
+                        skills: Vec::new(),
+                        agents,
+                        devices: Vec::new(),
+                        tags: vec!["hub-review".to_owned(), "triad".to_owned()],
+                        priority: Some(80),
+                        source_session: Some("intelligence-hub/mind-strategy".to_owned()),
+                        body_markdown,
+                    })
+                    .await?;
+                if let Some(ref slug) = project_slug {
+                    let _ = self.experiences.enforce_project_always_cap(slug, 3);
+                }
+                Ok(json!({
+                    "kind": "experience",
+                    "experience_id": card.id,
+                    "deduped": deduped,
+                    "target_agent_id": target_agent,
+                    "project": project_slug,
+                    "title": card.title,
+                }))
             }
         }
     }
@@ -3345,6 +3559,66 @@ impl TriadService {
         }
     }
 
+    /// #7 Fix 2：guardian / reviewer-verify 步骤失败（超时等）但本轮已存在 proposal 时，
+    /// 不再整轮 fail-closed `dropped`，改为 `degraded`（awaiting_guard）终态：
+    /// 保留 proposal、已落库的 step 记录与本轮已产出的 role lesson，等待守门复核。
+    ///
+    /// **不放宽任何安全语义**：不 promote、不执行任何副作用、不写回滚快照；
+    /// 运行健康仍按失败计入（熔断/升级语义不变），仅避免「成果被整轮丢弃」。
+    async fn finish_degraded_and_notify(
+        &self,
+        agent: &AgentConfig,
+        run_id: &str,
+        phase: &str,
+        role: TriadRole,
+        reason: &str,
+        proposal: &ProposalDraft,
+    ) -> Result<TriadRunRecord, String> {
+        let marked = mark_failure_reason(reason);
+        self.record_run_health(&agent.id, true, &marked);
+        // #7 Fix 2b：degraded run 必须进入既有统计 / L2 升级窗口（否则中枢看不到
+        // 「失败但已保住 proposal」的轮次）。窗口计数查询已纳入 status='degraded'。
+        let kind = classify_triad_failure(reason);
+        if !matches!(
+            kind,
+            TriadFailureKind::Timeout
+                | TriadFailureKind::Network
+                | TriadFailureKind::PreconditionUnmet
+                | TriadFailureKind::QuotaBilling
+        ) {
+            if let Err(err) = self.escalate_non_timeout_drop(&agent.id, run_id, kind, reason) {
+                tracing::warn!(agent_id = %agent.id, run_id, err, "triad degraded escalation notice failed");
+            }
+        }
+        if kind == TriadFailureKind::QuotaBilling {
+            if let Err(err) = self.escalate_quota_billing_drop(&agent.id, run_id, reason) {
+                tracing::warn!(agent_id = %agent.id, run_id, err, "triad degraded quota notice failed");
+            }
+        }
+        self.clear_all_triad_typing(&agent.id);
+        self.update_run_terminal(run_id, phase, "degraded", &marked, "", "", "");
+        self.publish_triad_step_message(
+            agent,
+            run_id,
+            phase,
+            role,
+            "degraded",
+            format!(
+                "本轮降级保存（awaiting_guard）「**{}**」：{reason}；提案与本轮已产出经验已保留，等待守门复核（未 promote、未执行任何副作用）",
+                proposal.title
+            ),
+            json!({
+                "proposal_kind": proposal.kind,
+                "proposal_title": proposal.title,
+                "awaiting_guard": true,
+                "preserved": true,
+            }),
+            false,
+        )
+        .await;
+        self.get_run(run_id)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn finish_dropped_and_notify(
         &self,
@@ -3464,7 +3738,7 @@ impl TriadService {
             conn.query_row(
                 "SELECT COUNT(*) FROM triad_runs
                  WHERE agent_id = ?1
-                   AND status = 'dropped'
+                   AND status IN ('dropped', 'degraded')
                    AND updated_at >= ?2
                   AND (outcome_reason LIKE '%[failure:protocol]%'
                        OR outcome_reason LIKE '%[failure:storage]%'
@@ -3526,7 +3800,7 @@ impl TriadService {
             conn.query_row(
                 "SELECT COUNT(*) FROM triad_runs
                  WHERE agent_id = ?1
-                   AND status = 'dropped'
+                   AND status IN ('dropped', 'degraded')
                    AND updated_at >= ?2
                    AND outcome_reason LIKE '%[failure:quota_billing]%'",
                 params![agent_id, cutoff],
@@ -3770,6 +4044,29 @@ impl RuntimeHook for TriadRuntimeHook {
             self.service
                 .evaluate_wake_gate(agent, &outcome.session_id, &outcome.content);
         if !decision.should_wake {
+            return;
+        }
+        // Unified Hub-Centric Review: specialist agents no longer spawn autonomous per-agent
+        // Triad LLM cycles (preventing split-brain with `mind-strategy` and rogue worktree edits).
+        // Instead, record a lightweight signal event for Intelligence Hub to review & propose.
+        if agent.id != astmora_core::domain::HUB_AGENT_ID {
+            let _ = self.service.runtime.archive().record_event(
+                &agent.id,
+                &outcome.session_id,
+                "triad_signal_queued",
+                &json!({
+                    "reasons": decision.reasons,
+                    "from_seq": decision.from_seq,
+                    "to_seq": decision.to_seq,
+                    "owner": astmora_core::domain::HUB_AGENT_ID,
+                }),
+            );
+            tracing::info!(
+                agent_id = %agent.id,
+                session_id = %outcome.session_id,
+                reasons = ?decision.reasons,
+                "queued specialist review signal for Intelligence Hub unified review"
+            );
             return;
         }
         self.service.schedule_auto_cycle(
@@ -4422,7 +4719,7 @@ mod failure_kind_tests {
             .query_row(
                 "SELECT COUNT(*) FROM triad_runs
                  WHERE agent_id = 'agent-esc'
-                   AND status = 'dropped'
+                   AND status IN ('dropped', 'degraded')
                    AND updated_at >= ?1
                    AND (outcome_reason LIKE '%[failure:protocol]%'
                         OR outcome_reason LIKE '%[failure:storage]%'
@@ -4666,7 +4963,7 @@ mod project_patch_precheck_tests {
             .query_row(
                 "SELECT COUNT(*) FROM triad_runs
                  WHERE agent_id = 'agent-pc'
-                   AND status = 'dropped'
+                   AND status IN ('dropped', 'degraded')
                    AND updated_at >= ?1
                    AND (outcome_reason LIKE '%[failure:protocol]%'
                         OR outcome_reason LIKE '%[failure:storage]%'
@@ -4792,5 +5089,158 @@ mod project_patch_precheck_tests {
             !suppressed_decision.should_wake,
             "hub_only_orchestration must globally suppress automatic Triad wakeups"
         );
+    }
+}
+
+/// #7 Fix 2：判断「步骤失败但本轮已产出 proposal」是否应降级保存而非整轮 fail-closed drop。
+///
+/// 仅覆盖 **守门（B）与复测核验（A verify）** 两个阶段：这两步失败/超时属于「已有成果、
+/// 只差裁决」，继续整轮 `dropped` 会把 A 阶段产出的 proposal 与 role lesson 一并丢弃。
+/// 其余阶段（提案、实作、缺票等协议违规）保持原有 fail-closed 语义不变。
+pub(crate) fn should_preserve_proposal_as_degraded(phase: &str, has_proposal: bool) -> bool {
+    has_proposal && matches!(phase, "b_guarding" | "a_verifying")
+}
+
+#[cfg(test)]
+mod fix2_degraded_preserve_tests {
+    use super::should_preserve_proposal_as_degraded as keep;
+
+    #[test]
+    fn guardian_and_verify_failures_preserve_existing_proposal() {
+        // 已有 proposal 的守门/复测超时必须降级保存（awaiting_guard），不再整轮 dropped。
+        assert!(keep("b_guarding", true));
+        assert!(keep("a_verifying", true));
+    }
+
+    #[test]
+    fn other_phases_and_missing_proposal_stay_fail_closed() {
+        // 无 proposal、或提案/实作阶段失败：保持原有 fail-closed drop 语义。
+        assert!(!keep("b_guarding", false));
+        assert!(!keep("a_verifying", false));
+        assert!(!keep("a_proposing", true));
+        assert!(!keep("c_building", true));
+        assert!(!keep("a_reflect_revise", true));
+        assert!(!keep("", true));
+    }
+}
+
+#[cfg(test)]
+mod fix2b_degraded_visibility_tests {
+    use super::*;
+
+    /// #7 Fix 2b：degraded 必须计入统计 / L2 升级窗口，但绝不能进入回滚候选
+    /// （degraded 未 promote、无副作用、未写回滚快照）。
+    #[test]
+    fn degraded_counts_in_escalation_window_but_never_in_rollback_candidates() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(TRIAD_SCHEMA_SQL).unwrap();
+        let now = Utc::now().to_rfc3339();
+        let insert = |id: &str, status: &str, reason: &str, snapshot: &str| {
+            conn.execute(
+                "INSERT INTO triad_runs
+                 (id, agent_id, source_session_id, from_seq, to_seq, trigger_reasons_json, phase, status, base_head_sha, rollback_snapshot_json, created_at, updated_at, outcome_reason)
+                 VALUES (?1, 'agent-2b', 's', 0, 1, '[]', 'b_guarding', ?2, '', ?3, ?4, ?4, ?5)",
+                params![id, status, snapshot, now, reason],
+            )
+            .unwrap();
+        };
+        insert("d1", "dropped", "[failure:protocol] guardian exited without vote", "");
+        insert("g1", "degraded", "[failure:protocol] guardian failed/timed out: step timed out after 480s", "");
+        insert("p1", "promoted", "", "{\"kind\":\"sop\"}");
+
+        let cutoff = (Utc::now() - chrono::Duration::hours(24)).to_rfc3339();
+        let window_sql = "SELECT COUNT(*) FROM triad_runs
+                 WHERE agent_id = 'agent-2b'
+                   AND status IN ('dropped', 'degraded')
+                   AND updated_at >= ?1
+                   AND (outcome_reason LIKE '%[failure:protocol]%'
+                        OR outcome_reason LIKE '%[failure:storage]%'
+                        OR outcome_reason LIKE '%[failure:recoverable]%'
+                        OR outcome_reason LIKE '%[failure:other]%')";
+        let counted: i64 = conn
+            .query_row(window_sql, params![cutoff], |r| r.get(0))
+            .unwrap();
+        assert_eq!(counted, 2, "degraded run must be visible in the L2 escalation window");
+
+        // 分列计数：degraded 单独可见，不与 dropped 混淆。
+        let degraded_only: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM triad_runs WHERE agent_id = 'agent-2b' AND status = 'degraded'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(degraded_only, 1);
+
+        // 回滚候选必须继续排除 degraded（仅 promoted + 未回滚 + 有快照）。
+        let rollback_candidates: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM triad_runs
+                 WHERE agent_id = 'agent-2b'
+                   AND status = 'promoted'
+                   AND rolled_back = 0
+                   AND TRIM(rollback_snapshot_json) != ''",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rollback_candidates, 1, "only the promoted run may be rolled back");
+    }
+}
+
+/// #8 Fix 3：屏蔽外层取消传播的执行器。
+///
+/// triad 整轮（含 guardian / reviewer 步骤）一旦启动，就必须跑到 finalize；
+/// 外层 cycle 硬超时（300s）短于步骤预算（480s）时，外层 future 被 drop 不应
+/// 把已进入的步骤连同 run 终态一起取消。
+pub(crate) async fn shield_from_outer_cancellation<F, T>(fut: F) -> Result<T, String>
+where
+    F: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    match tokio::spawn(fut).await {
+        Ok(value) => Ok(value),
+        Err(err) => Err(format!("triad cycle task aborted: {err}")),
+    }
+}
+
+#[cfg(test)]
+mod fix3_cycle_shield_tests {
+    use super::shield_from_outer_cancellation;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// cycle 硬超时（模拟 300s）短于步骤预算（模拟 480s）时，外层超时触发后
+    /// triad 轮次必须继续跑完并 finalize（此处以「写出终态」标记断言），不得被取消。
+    #[tokio::test]
+    async fn outer_cycle_timeout_does_not_abort_triad_cycle_finalize() {
+        let finalized = Arc::new(AtomicBool::new(false));
+        let flag = finalized.clone();
+        // 内层 = triad 轮次：步骤仍在预算内，末尾 finalize 终态。
+        let inner = async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            flag.store(true, Ordering::SeqCst);
+            "degraded"
+        };
+        // 外层 = hub 自主循环硬超时，先于步骤预算触发并 drop 等待。
+        let outer = tokio::time::timeout(
+            Duration::from_millis(20),
+            shield_from_outer_cancellation(inner),
+        )
+        .await;
+        assert!(outer.is_err(), "outer cycle hard timeout must fire first");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(
+            finalized.load(Ordering::SeqCst),
+            "triad cycle must still finalize (dropped/degraded) after outer cancellation — no zombie run"
+        );
+    }
+
+    /// 未被外层取消时，屏蔽层必须原样透传轮次结果（不改变既有语义）。
+    #[tokio::test]
+    async fn shielded_cycle_returns_inner_result_when_not_cancelled() {
+        let out = shield_from_outer_cancellation(async { 7u32 }).await;
+        assert_eq!(out.unwrap(), 7);
     }
 }

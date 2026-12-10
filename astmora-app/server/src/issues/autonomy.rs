@@ -23,8 +23,8 @@ use astmora_core::{
 
 use crate::{
     http::issues::{
-        build_task_handoff_prompt, is_synthetic_probe_title, resolve_project_owner_agent,
-        resolve_project_reviewer_agent, should_wake_handler_for_task,
+        build_task_handoff_prompt, evaluate_wake_handler_for_task, is_synthetic_probe_title,
+        resolve_project_owner_agent, resolve_project_reviewer_agent, WakeupSkipReason,
     },
     projects::{PlanDeductionTask, ProjectStore, ProjectTask},
 };
@@ -144,6 +144,17 @@ pub struct ReconcileOutcome {
     pub zombie_lanes: Vec<ZombieLaneAlert>,
     /// 看板优先级排序后的待派发队列（P0 优先 + 等待时长），仅诊断展示，不参与容量判定。
     pub queued_by_priority: Vec<i64>,
+    /// #7：本轮因唤醒闸门被跳过派发的泳道及结构化原因 + 中文可执行建议。
+    pub skipped_lanes: Vec<SkippedLane>,
+}
+
+/// #7：单条被跳过的泳道（结构化原因 + 可执行建议），让「为什么没派发」不再静默。
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct SkippedLane {
+    pub issue_id: i64,
+    pub handler: String,
+    pub reason: String,
+    pub advice: String,
 }
 
 /// 单条僵尸泳道告警：任务停留在 `handling/review` 但其会话既不活跃也无处可 resume。
@@ -701,22 +712,24 @@ impl IssueAutonomyCoordinator {
         }
         let is_resume = task.workflow_status == "handling";
         let dispatched = self
-            .try_dispatch_issue(&task, HUB_AGENT_ID, is_resume, &active_issues)
+            .dispatch_issue_detailed(&task, HUB_AGENT_ID, is_resume, &active_issues)
             .await;
-        if let Some(reused_window) = dispatched {
-            Ok(json!({
+        match dispatched {
+            Ok(reused_window) => Ok(json!({
                 "ok": true,
                 "dispatched": true,
                 "resumed": is_resume,
                 "reused_window": reused_window,
                 "task_seq": task.seq,
                 "handler": task.handler,
-            }))
-        } else {
-            Err(format!(
-                "dispatch skipped for task #{} (draining/shadow mode, invalid handler '{}', or already spawning)",
-                task.seq, task.handler
-            ))
+            })),
+            // #7：不再输出误导性的 "invalid handler"，改为结构化 reason + 中文可执行建议。
+            Err(reason) => Err(format!(
+                "dispatch skipped for task #{}: reason={} \u{2014} {}",
+                task.seq,
+                reason.code(),
+                reason.advice()
+            )),
         }
     }
 
@@ -889,10 +902,10 @@ impl IssueAutonomyCoordinator {
                 });
                 continue;
             }
-            if let Some(reused) = self
-                .try_dispatch_issue(issue, "autonomy-coordinator", is_resume, &active_issues)
-                .await
-            {
+            let dispatch_result = self
+                .dispatch_issue_detailed(issue, "autonomy-coordinator", is_resume, &active_issues)
+                .await;
+            if let Ok(reused) = &dispatch_result {
                 if is_stalled_handling {
                     self.record_continuation_nudge(issue.seq);
                 }
@@ -905,7 +918,7 @@ impl IssueAutonomyCoordinator {
                         .or_default()
                         .insert(lane);
                 }
-                if reused {
+                if *reused {
                     outcome.reused_window_issue_ids.push(issue.seq);
                 }
                 if is_resume {
@@ -913,21 +926,30 @@ impl IssueAutonomyCoordinator {
                 } else {
                     outcome.dispatched_issue_ids.push(issue.seq);
                 }
-            } else if is_stalled_handling {
-                // 僵尸泳道外显：`handling` 且无活跃会话，但本轮因熔断/退避/会话解析失败而未能
-                // resume —— 绝不允许静默饿死，必须进入报告让看板与中枢看到。
-                let reason = if self.is_in_failure_backoff(issue.seq) {
-                    "failure_backoff".to_owned()
-                } else {
-                    "session_resolution_failed".to_owned()
-                };
-                outcome.zombie_lanes.push(ZombieLaneAlert {
+            } else if let Err(reason) = &dispatch_result {
+                // #7：闸门跳过必须外显，绝不静默饥饿（结构化 reason + 中文可执行建议）。
+                outcome.skipped_lanes.push(SkippedLane {
                     issue_id: issue.seq,
-                    status: issue.workflow_status.clone(),
-                    lane: classify_issue_lane(issue).to_owned(),
-                    handler: issue.handler.trim().to_owned(),
-                    reason,
+                    handler: handler.to_owned(),
+                    reason: reason.code().to_owned(),
+                    advice: reason.advice().to_owned(),
                 });
+                if is_stalled_handling {
+                    // 保留原有僵尸泳道外显语义（`handling` 且无活跃会话却未能 resume）。
+                    outcome.zombie_lanes.push(ZombieLaneAlert {
+                        issue_id: issue.seq,
+                        status: issue.workflow_status.clone(),
+                        lane: classify_issue_lane(issue).to_owned(),
+                        handler: issue.handler.trim().to_owned(),
+                        reason: reason.code().to_owned(),
+                    });
+                }
+                tracing::info!(
+                    task_seq = issue.seq,
+                    handler = %handler,
+                    reason = reason.code(),
+                    "reconcile skipped lane dispatch"
+                );
             }
         }
 
@@ -1175,6 +1197,7 @@ impl IssueAutonomyCoordinator {
     }
 
     /// Returns `Some(reused_related_window)` when dispatched, or `None` when skipped/failed.
+    /// 兼容旧签名：仅在需要「是否成功派发」布尔语义时使用。
     async fn try_dispatch_issue(
         &self,
         issue: &ProjectTask,
@@ -1182,6 +1205,19 @@ impl IssueAutonomyCoordinator {
         is_continuation_resume: bool,
         active_real_issues: &[ProjectTask],
     ) -> Option<bool> {
+        self.dispatch_issue_detailed(issue, actor, is_continuation_resume, active_real_issues)
+            .await
+            .ok()
+    }
+
+    /// #7：结构化派发入口。失败时返回 [`WakeupSkipReason`]，用于外显「为什么没派发」。
+    async fn dispatch_issue_detailed(
+        &self,
+        issue: &ProjectTask,
+        actor: &str,
+        is_continuation_resume: bool,
+        active_real_issues: &[ProjectTask],
+    ) -> Result<bool, WakeupSkipReason> {
         if issue.seq > 0 {
             match self.store.get_task_with_events(&issue.id) {
                 Ok(Some((fresh, _events))) => {
@@ -1192,7 +1228,7 @@ impl IssueAutonomyCoordinator {
                             fresh_status = %fresh.workflow_status,
                             "dispatch_skipped_stale: task closed after snapshot, skip wake-up"
                         );
-                        return None;
+                        return Err(WakeupSkipReason::StaleStatus);
                     }
                 }
                 Ok(None) => {
@@ -1200,7 +1236,7 @@ impl IssueAutonomyCoordinator {
                         task_seq = issue.seq,
                         "dispatch_skipped_stale: task missing from store, skip wake-up"
                     );
-                    return None;
+                    return Err(WakeupSkipReason::StaleStatus);
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -1208,24 +1244,34 @@ impl IssueAutonomyCoordinator {
                         error = %err,
                         "dispatch precheck failed, skip wake-up for safety"
                     );
-                    return None;
+                    return Err(WakeupSkipReason::StaleStatus);
                 }
             }
         }
-        let Some(agent) = should_wake_handler_for_task(
+        let agent = match evaluate_wake_handler_for_task(
             &self.runtime,
             &self.workspace_root,
             &self.store,
             issue,
             actor,
-        ) else {
-            return None;
+        ) {
+            Ok(agent) => agent,
+            Err(reason) => {
+                tracing::info!(
+                    task_seq = issue.seq,
+                    handler = %issue.handler.trim(),
+                    reason = reason.code(),
+                    advice = reason.advice(),
+                    "dispatch skipped by wake-up gate"
+                );
+                return Err(reason);
+            }
         };
 
         {
             let mut guard = self.guards.lock().expect("autonomy guards poisoned");
             if !guard.spawning_issues.insert(issue.seq) {
-                return None;
+                return Err(WakeupSkipReason::AlreadySpawning);
             }
         }
 
@@ -1250,7 +1296,7 @@ impl IssueAutonomyCoordinator {
                     .expect("autonomy guards poisoned")
                     .spawning_issues
                     .remove(&issue_id);
-                return None;
+                return Err(WakeupSkipReason::SessionResolveFailed);
             }
         };
 
@@ -1260,7 +1306,7 @@ impl IssueAutonomyCoordinator {
                 .expect("autonomy guards poisoned")
                 .spawning_issues
                 .remove(&issue_id);
-            return None;
+            return Err(WakeupSkipReason::SessionActive);
         }
 
         let reused_related = reused_from_goal.is_some();
@@ -1372,7 +1418,7 @@ impl IssueAutonomyCoordinator {
                 );
             }
         });
-        Some(reused_related)
+        Ok(reused_related)
     }
 
     async fn try_trigger_plan_deduction(
