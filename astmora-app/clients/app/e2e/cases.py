@@ -269,6 +269,13 @@ def case_issue_search_haystack(api: ApiClient, new_page: PageFactory, run_id: st
 from case79_chat_dock_residue import (  # noqa: E402
     case_project_chat_dock_no_cross_project_residue,
 )
+from cases_voice_collab import (  # noqa: E402
+    case_asr_tts_endpoint_contract,
+    case_browser_lease_lifecycle,
+    case_e2ee_group_search_web,
+    case_voice_collab_web_ui,
+    case_voice_hub_session_contract,
+)
 
 
 ALL_CASES: list[tuple[str, Callable[[ApiClient, PageFactory, str], CaseResult]]] = [
@@ -281,6 +288,11 @@ ALL_CASES: list[tuple[str, Callable[[ApiClient, PageFactory, str], CaseResult]]]
         "project-chat-dock-no-cross-project-residue",
         case_project_chat_dock_no_cross_project_residue,
     ),
+    ("asr-tts-endpoint-contract", case_asr_tts_endpoint_contract),
+    ("browser-lease-lifecycle", case_browser_lease_lifecycle),
+    ("voice-hub-session-contract", case_voice_hub_session_contract),
+    ("e2ee-group-search-web", case_e2ee_group_search_web),
+    ("voice-collab-web-ui", case_voice_collab_web_ui),
 ]
 
 
