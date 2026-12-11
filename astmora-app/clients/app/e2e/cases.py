@@ -266,9 +266,73 @@ def case_issue_search_haystack(api: ApiClient, new_page: PageFactory, run_id: st
         page.close()
 
 
-from case79_chat_dock_residue import (  # noqa: E402
-    case_project_chat_dock_no_cross_project_residue,
-)
+# ---------------------------------------------------------------------------
+# Case Q: 统一 3-lane 队列契约（/api/queues 替代已迁出的 /api/projects/tasks）
+# ---------------------------------------------------------------------------
+
+def case_queue_lifecycle_contract(api: ApiClient, new_page: PageFactory, run_id: str) -> CaseResult:  # noqa: ARG001
+    res = CaseResult("queue-lifecycle-contract", "统一 3-lane 队列契约（enqueue/dedup/stats/cancel）")
+    dedup_key = f"e2e-queue-probe:{run_id}"
+    title = f"e2e-queue-probe-{run_id}"
+    job_id = ""
+    try:
+        # 1) stats 端点健康可读
+        st, stats = api.request("GET", "/api/queues/stats")
+        assert st == 200 and isinstance(stats, dict), f"GET /api/queues/stats 失败：HTTP {st} {stats}"
+
+        # 2) enqueue 到 long_term 泳道（不触发后台模型运行）+ dedup_key 24h 原生去重
+        body = {
+            "agent_id": "intelligence-hub",
+            "lane": "long_term",
+            "title": title,
+            "prompt": f"e2e queue contract probe {run_id}",
+            "priority": 40,
+            "source": "e2e-probe",
+            "dedup_key": dedup_key,
+        }
+        st, out1 = api.request("POST", "/api/queues", body)
+        assert st in (200, 201) and isinstance(out1, dict), f"POST /api/queues 失败：HTTP {st} {out1}"
+        job1 = out1.get("job") or {}
+        job_id = str(job1.get("id") or "")
+        assert job_id.startswith("job_"), f"返回 job.id 异常：{out1}"
+        assert out1.get("deduplicated") is False, f"首次入队不应标记 deduplicated：{out1}"
+        assert job1.get("lane") == "long_term" and job1.get("status") == "queued"
+
+        st, out2 = api.request("POST", "/api/queues", body)
+        assert st in (200, 201) and isinstance(out2, dict), f"去重 POST 失败：HTTP {st} {out2}"
+        assert out2.get("deduplicated") is True, f"同 dedup_key 二次入队未去重：{out2}"
+        assert (out2.get("job") or {}).get("id") == job_id, f"去重返回不同 job_id：{out2}"
+
+        # 3) 单条读取与列表筛选
+        st, got = api.request("GET", f"/api/queues/{job_id}")
+        assert st == 200 and (got.get("job") or {}).get("title") == title, f"GET /api/queues/{job_id} 异常：{st} {got}"
+
+        st, listed = api.request("GET", "/api/queues?lane=long_term&limit=50")
+        assert st == 200 and isinstance(listed, dict), f"GET /api/queues 列表失败：HTTP {st}"
+        jobs = listed.get("jobs") or []
+        assert any(j.get("id") == job_id for j in jobs), f"列表中未找到新入队任务 {job_id}"
+
+        # 4) cancel 回收，确保零残留
+        st, cancelled = api.request("POST", f"/api/queues/{job_id}/cancel", {"reason": "e2e cleanup"})
+        assert st == 200 and (cancelled.get("job") or {}).get("status") == "cancelled", (
+            f"cancel 失败：HTTP {st} {cancelled}"
+        )
+        return res.done(
+            [
+                f"enqueue long_term 成功：{job_id}（HTTP 201）",
+                "同 dedup_key 二次入队命中 24h 幂等去重（deduplicated=true）",
+                "GET 单条 / 列表筛选 / POST cancel→cancelled 全链路通过",
+            ]
+        )
+    except Exception as exc:  # noqa: BLE001
+        if job_id:
+            try:
+                api.request("POST", f"/api/queues/{job_id}/cancel", {"reason": "e2e error cleanup"})
+            except Exception:  # noqa: BLE001
+                pass
+        return res.fail(f"{type(exc).__name__}: {exc}")
+
+
 from cases_voice_collab import (  # noqa: E402
     case_asr_tts_endpoint_contract,
     case_browser_lease_lifecycle,
@@ -278,16 +342,13 @@ from cases_voice_collab import (  # noqa: E402
 )
 
 
+# 注：旧内置 `/api/projects`（看板/路线图/项目群 Dock）已从 Astmora 内核剥离外迁至
+# `astmora-studio`，对应的 5 条历史用例（issue-board-bidirectional / task-promote-to-issue /
+# project-roadmap / issue-search-haystack / project-chat-dock-no-cross-project-residue）已退役，
+# 由 `queue-lifecycle-contract` 承接统一队列内核回归，`e2ee-group-search-web` 改走直连群聊路由。
 ALL_CASES: list[tuple[str, Callable[[ApiClient, PageFactory, str], CaseResult]]] = [
-    ("issue-board-bidirectional", case_issue_board_bidirectional),
-    ("task-promote-to-issue", case_task_promote_to_issue),
     ("fresh-env-onboarding", case_fresh_env_onboarding),
-    ("project-roadmap", case_project_roadmap),
-    ("issue-search-haystack", case_issue_search_haystack),
-    (
-        "project-chat-dock-no-cross-project-residue",
-        case_project_chat_dock_no_cross_project_residue,
-    ),
+    ("queue-lifecycle-contract", case_queue_lifecycle_contract),
     ("asr-tts-endpoint-contract", case_asr_tts_endpoint_contract),
     ("browser-lease-lifecycle", case_browser_lease_lifecycle),
     ("voice-hub-session-contract", case_voice_hub_session_contract),

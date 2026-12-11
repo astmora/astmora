@@ -146,14 +146,14 @@ def test_case_fail_with_fresh_report_still_files(tmp_path: Path, monkeypatch: py
 
     def fake_http_json(method: str, path: str, body: dict | None = None):
         created.append({"method": method, "path": path, "body": body})
-        return 200, {"ok": True, "tasks": []}
+        return 201, {"job": {"id": "job_e2e_test_1"}, "deduplicated": False}
 
     monkeypatch.setattr(mod, "http_json", fake_http_json)
 
     rc = mod.main_with_args([])
 
     assert rc == 0
-    assert any(c["path"] == "/api/projects/tasks" for c in created)
+    assert any(c["path"] == "/api/queues" for c in created)
 
 
 def test_exit_3_with_stale_report_not_filed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -195,6 +195,7 @@ def test_missing_exit_status_defaults_to_env_fault(
         last_run="env_fault exit=2\nrun=0000-test\n（无码重放场景）\n",
     )
     monkeypatch.setattr(mod, "dev_server_online", lambda: True)
+    monkeypatch.setattr(mod, "read_systemd_exit_status", lambda *a, **k: None)
     monkeypatch.delenv("EXIT_STATUS", raising=False)
     filed: list[dict] = []
 
@@ -273,7 +274,7 @@ def test_exit1_without_last_run_files_unknown_fault(
 
     def fake_http_json(method: str, path: str, body: dict | None = None):
         created.append({"method": method, "path": path, "body": body})
-        return 200, {"ok": True, "tasks": []}
+        return 201, {"job": {"id": "job_unknown_1"}, "deduplicated": False}
 
     monkeypatch.setattr(mod, "http_json", fake_http_json)
     monkeypatch.setenv("EXIT_STATUS", "1")
@@ -281,12 +282,12 @@ def test_exit1_without_last_run_files_unknown_fault(
     rc = mod.main_with_args([])
 
     assert rc == 0
-    posts = [c for c in created if c["path"] == "/api/projects/tasks"]
+    posts = [c for c in created if c["path"] == "/api/queues"]
     assert posts, "#100 核心：未知故障必须提单（不允许静默吞掉）"
     title = posts[0]["body"]["title"]
     assert "未知故障" in title and "exit=1" in title
     assert "6/6 绿" not in title and "结果" not in title  # 绝不引用历史报告内容
-    detail = posts[0]["body"]["description"]
+    detail = posts[0]["body"]["prompt"]
     assert "勿据此判断本次用例状态" in detail
     assert "last-run.txt：缺失" in detail
     assert "（journal 桩）" in detail
@@ -334,7 +335,7 @@ def test_exit3_stale_without_last_run_files_unknown_fault(
 
     def fake_http_json(method: str, path: str, body: dict | None = None):
         created.append({"method": method, "path": path, "body": body})
-        return 200, {"ok": True, "tasks": []}
+        return 201, {"job": {"id": "job_unknown_3"}, "deduplicated": False}
 
     monkeypatch.setattr(mod, "http_json", fake_http_json)
     monkeypatch.setenv("EXIT_STATUS", "3")
@@ -342,7 +343,7 @@ def test_exit3_stale_without_last_run_files_unknown_fault(
     rc = mod.main_with_args([])
 
     assert rc == 0
-    posts = [c for c in created if c["path"] == "/api/projects/tasks"]
+    posts = [c for c in created if c["path"] == "/api/queues"]
     assert posts
     assert "未知故障" in posts[0]["body"]["title"]
     assert "6/6 绿" not in posts[0]["body"]["title"]
@@ -351,18 +352,18 @@ def test_exit3_stale_without_last_run_files_unknown_fault(
 def test_unknown_fault_dedupes_into_comment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """未知故障单同走同日前缀去重：已有未归档回归单 ⇒ 追加评论不新提。"""
+    """未知故障单同走活跃队列去重：已有未归档回归任务 ⇒ 跳过不重复入队。"""
     mod = _load_filer_with_last_run(tmp_path, report_age_s=16 * 3600, exit_code=1, last_run=None)
     monkeypatch.setattr(mod, "dev_server_online", lambda: True)
     monkeypatch.setattr(mod, "journal_tail", lambda *a, **k: "（journal 桩）")
     monkeypatch.setattr(
-        mod, "find_open_regression_issues", lambda: [(92, "[e2e 回归] 结果：**6/6 绿**（2026-12-08）")]
+        mod, "find_open_regression_issues", lambda: [("job_existing_92", "[e2e 回归] 结果：**6/6 绿**（2026-12-08）")]
     )
     calls: list[dict] = []
 
     def fake_http_json(method: str, path: str, body: dict | None = None):
         calls.append({"method": method, "path": path, "body": body})
-        return 200, {"ok": True}
+        return 201, {"job": {"id": "job_should_not_create"}}
 
     monkeypatch.setattr(mod, "http_json", fake_http_json)
     monkeypatch.setenv("EXIT_STATUS", "1")
@@ -370,15 +371,13 @@ def test_unknown_fault_dedupes_into_comment(
     rc = mod.main_with_args([])
 
     assert rc == 0
-    assert not any(c["path"] == "/api/projects/tasks" for c in calls)  # 不新提
-    comments = [c for c in calls if c["path"] == "/api/projects/tasks/92/relate"]
-    assert comments and comments[0]["body"]["action"] == "comment"
+    assert calls == []  # 命中活跃队列任务，零重复入队
 
 
 def test_report_freshness_keeps_case_red_filing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """exit=3 + 报告新鲜（真用例红正路）⇒ 照常提单（防 #100 改动误伤主职责）。"""
+    """exit=3 + 报告新鲜（真用例红正路）⇒ 照常入队（防 #100 改动误伤主职责）。"""
     mod = _load_filer_with_last_run(
         tmp_path, report_age_s=10, exit_code=3, last_run=None
     )
@@ -388,7 +387,7 @@ def test_report_freshness_keeps_case_red_filing(
 
     def fake_http_json(method: str, path: str, body: dict | None = None):
         created.append({"method": method, "path": path, "body": body})
-        return 200, {"ok": True, "tasks": []}
+        return 201, {"job": {"id": "job_red_1"}, "deduplicated": False}
 
     monkeypatch.setattr(mod, "http_json", fake_http_json)
     monkeypatch.setenv("EXIT_STATUS", "3")
@@ -396,9 +395,11 @@ def test_report_freshness_keeps_case_red_filing(
     rc = mod.main_with_args([])
 
     assert rc == 0
-    posts = [c for c in created if c["path"] == "/api/projects/tasks"]
+    posts = [c for c in created if c["path"] == "/api/queues"]
     assert posts
     assert "6/6 绿" in posts[0]["body"]["title"]  # 正路标题仍含汇总
+    assert posts[0]["body"]["lane"] == "long_term"
+    assert posts[0]["body"]["dedup_key"].startswith("e2e-nightly:")
 
 
 # ---------- #102 残留 1：--only 空过滤不触发 C 分支假阳性 ----------
@@ -596,7 +597,8 @@ def test_filer_error_marker_does_not_mask_subsequent_unknown_fault(
         mod,
         "http_json",
         lambda m, p, b=None: (
-            created.append({"method": m, "path": p, "body": b}) or (200, {"ok": True})
+            created.append({"method": m, "path": p, "body": b})
+            or (201, {"job": {"id": "job_after_filer_err"}, "deduplicated": False})
         ),
     )
     monkeypatch.setenv("EXIT_STATUS", "1")
@@ -604,7 +606,7 @@ def test_filer_error_marker_does_not_mask_subsequent_unknown_fault(
     rc = mod.main_with_args([])
 
     assert rc == 0
-    posts = [c for c in created if c["path"] == "/api/projects/tasks"]
+    posts = [c for c in created if c["path"] == "/api/queues"]
     assert posts and "未知故障" in posts[0]["body"]["title"]
 
 
@@ -647,3 +649,54 @@ def test_install_sh_consistency_check_ok_and_drift(tmp_path: Path) -> None:
     assert drift_proc.returncode != 0
     assert "[WARN] 单元漂移" in drift_proc.stderr
     assert "--exit-code 3" in drift_proc.stderr
+
+    # 3. 确认 #107 PATH 固化已写入生成的 astmora-e2e.service
+    main_unit_text = (unit_dir / "astmora-e2e.service").read_text(encoding="utf-8")
+    assert ".cargo/bin" in main_unit_text and 'Environment="PATH=' in main_unit_text
+
+
+def test_systemd_exec_main_status_fallback_when_env_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """systemd OnFailure 不注入 EXIT_STATUS：缺失时回退读 ExecMainStatus=3 走 A 分支入队。"""
+    mod = _load_filer_with_last_run(tmp_path, report_age_s=10, exit_code=3, last_run=None)
+    monkeypatch.delenv("EXIT_STATUS", raising=False)
+    monkeypatch.setattr(mod, "dev_server_online", lambda: True)
+    monkeypatch.setattr(mod, "read_systemd_exit_status", lambda *a, **k: 3)
+    monkeypatch.setattr(mod, "find_open_regression_issues", lambda: [])
+    created: list[dict] = []
+
+    def fake_http_json(method: str, path: str, body: dict | None = None):
+        created.append({"method": method, "path": path, "body": body})
+        return 201, {"job": {"id": "job_systemd_3"}, "deduplicated": False}
+
+    monkeypatch.setattr(mod, "http_json", fake_http_json)
+
+    rc = mod.main_with_args([])
+
+    assert rc == 0
+    posts = [c for c in created if c["path"] == "/api/queues"]
+    assert posts and "未知故障" not in posts[0]["body"]["title"]
+    assert "6/6 绿" in posts[0]["body"]["title"]
+
+
+def test_find_open_regression_issues_filters_active_queue_jobs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """find_open_regression_issues 从 GET /api/queues 仅匹配活跃态回归任务，忽略 done/cancelled。"""
+    mod = _load_filer_with_report(tmp_path, report_age_s=10, exit_code=3)
+
+    def fake_http_json(method: str, path: str, body: dict | None = None):
+        assert method == "GET" and path.startswith("/api/queues")
+        return 200, {
+            "jobs": [
+                {"id": "job_done", "status": "done", "title": "[e2e 回归] 旧单"},
+                {"id": "job_cancel", "status": "cancelled", "title": "[e2e 回归] 已取消"},
+                {"id": "job_other", "status": "queued", "title": "普通任务"},
+                {"id": "job_live", "status": "queued", "title": "[e2e 回归] 结果：5/7 绿（2026-12-11）"},
+            ]
+        }
+
+    monkeypatch.setattr(mod, "http_json", fake_http_json)
+    hits = mod.find_open_regression_issues()
+    assert hits == [("job_live", "[e2e 回归] 结果：5/7 绿（2026-12-11）")]

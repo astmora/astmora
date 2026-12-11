@@ -46,6 +46,9 @@ OnFailure=astmora-e2e-file.service
 [Service]
 Type=oneshot
 WorkingDirectory=$APP_DIR
+# #107 修复固化：非交互 systemd user 单元默认 PATH 不含 ~/.cargo/bin，
+# 导致源码晚于二进制时 cargo build --bin astmora 报 FileNotFoundError。
+Environment="PATH=$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
 ExecStart=/usr/bin/env python3 $RUNNER
 TimeoutStartSec=1200
 EOF
@@ -57,10 +60,9 @@ Description=File e2e regression issue for failed Astmora e2e run
 [Service]
 Type=oneshot
 Environment=E2E_REPORT=$E2E_DIR/.reports/e2e-report.md
-# 退出码传递（#92 修复）：不传 CLI 码——systemd 会给 OnFailure 单元注入
-# \$EXIT_STATUS（主命令数字退出码）环境变量，filer 自行读取；信号击杀等
-# 无数字码场景按环境故障（exit 2）处理。旧版硬编码 --exit-code 3 曾把
-# 环境故障伪装成「用例红」触发假提单。
+# 退出码传递：不传 CLI 码——filer 优先读显式 \$EXIT_STATUS，缺失时通过
+# systemctl --user show -p ExecMainStatus --value astmora-e2e.service 读取
+# 主单元真实退出码，避免 OnFailure 单元拿不到 \$EXIT_STATUS 误判为 exit=2。
 ExecStart=/usr/bin/env python3 $FILER
 EOF
 

@@ -389,23 +389,12 @@ def case_voice_hub_session_contract(api: ApiClient, new_page: PageFactory, run_i
 # Case 10（#104 · Web）：E2EE 群聊本地解密搜索与高亮（3ca9e63 · #25）
 # ---------------------------------------------------------------------------
 
-def _ensure_demo_project(api: ApiClient) -> str:
-    st, payload = api.request("GET", "/api/projects")
-    items = (payload or {}).get("active") or []
-    for proj in items:
-        if proj.get("name") == "e2e-demo":
-            return str(proj["id"])
-    st, created = api.request("POST", "/api/projects", {"name": "e2e-demo", "workspace_dir": "projects/e2e-demo"})
-    assert st == 200, f"建 e2e-demo 失败：{st}"
-    return str(created["id"])
-
-
 def case_e2ee_group_search_web(api: ApiClient, new_page: PageFactory, run_id: str) -> CaseResult:
     res = CaseResult("e2ee-group-search-web", "E2EE 群聊本地解密搜索与高亮（3ca9e63 · #25）")
     keyword = f"密钥轮换{run_id[-6:]}"
     page = None
     try:
-        # fixture：本地群（lgrp_*，零 Hub 依赖）+ 消息 + 绑定 e2e-demo
+        # fixture：本地群（lgrp_*，零 Hub / /api/projects 依赖）+ 消息，直接从 Messages 路由进入群聊面板
         st, created = api.request(
             "POST", "/api/groups", {"name": f"e2e104-群-{run_id[:8]}", "group_kind": "local_chat"}
         )
@@ -423,16 +412,10 @@ def case_e2ee_group_search_web(api: ApiClient, new_page: PageFactory, run_id: st
                 "POST", f"/api/groups/{gid}/events", {"kind": "message", "body": body}
             )
             assert st == 200, f"发群消息失败：HTTP {st}"
-        project_id = _ensure_demo_project(api)
-        st, _ = api.request("PUT", f"/api/projects/{project_id}", {"chat_group_id": gid})
-        assert st == 200, f"绑定项目群失败：HTTP {st}"
 
         page = new_page()
-        page.goto(f"{config.web_base()}/projects", wait_until="commit", timeout=8000)
-        page.wait_for_timeout(800)
-        page.evaluate("() => localStorage.setItem('astmora_project_chat_open','1')")
         page.goto(
-            f"{config.web_base()}/projects?project={project_id}&view=board",
+            f"{config.web_base()}/?agent=group:{gid}",
             wait_until="commit",
             timeout=8000,
         )
@@ -454,7 +437,7 @@ def case_e2ee_group_search_web(api: ApiClient, new_page: PageFactory, run_id: st
         assert ("仅本地已解密搜索" in text) or ("本地消息搜索" in text), "本地解密搜索标识缺失"
         return res.done(
             [
-                f"本地群 {gid} 发 3 条消息（含关键词 ×2）",
+                f"本地群 {gid} 发 3 条消息（含关键词 ×2），直达 /?agent=group:{gid}",
                 f"搜索 {keyword!r} 命中并渲染 <mark>×{marks} 高亮",
                 "面板统计口径（已扫描/命中）+ 本地解密搜索标识在位",
             ]

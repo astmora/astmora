@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""e2e 夜间回归失败自动提单（统一项目任务接口）。
+"""e2e 夜间回归失败自动入队告警（统一 3-lane 队列 `/api/queues`）。
 
 由 systemd `astmora-e2e.service` 的 `OnFailure` 在主命令非 0 退出时调用：
 - 读 `e2e/.reports/e2e-report.md`（最近一次运行报告）；
-- 调用 `POST /api/projects/tasks` 向 dev server（:8000）提 kind=bug、source=e2e-nightly、
-  标题 `[e2e 回归] <N/M 红> <UTC 日期>` 的任务，正文含逐条失败明细；
-- 去重：先查询 `/api/projects/tasks`，命中未归档（open/handling/reviewing）的同日
-  单则改为追加 comment，不重复提单（防噪音）；已收口单不复活。
+- 退出码解析顺序：CLI `--exit-code` → 环境变量 `$EXIT_STATUS` →
+  `systemctl --user show -p ExecMainStatus --value astmora-e2e.service`
+  （修复 systemd `OnFailure=` 独立单元不注入 `$EXIT_STATUS` 导致 exit=3 误判为 2 的漂移）；
+- 调用 `POST /api/queues` 向 dev server（:8000）入队（默认 `long_term` 泳道，避免夜间
+  施工期强拉并发写，带 `dedup_key = e2e-nightly:<UTC 日期>` 24h 服务端原生去重），
+  标题 `[e2e 回归] <N/M 绿>（<UTC 日期>）`，正文含逐条失败明细；
+- 客户端亦先查 `GET /api/queues?limit=100`，命中活跃（queued/running/verifying/suspended/blocked）
+  同前缀任务则只留痕不重复刷单；
 - dev server 不在线（HTTP 连接失败）时静默退出 0（不阻塞 timer，等下次夜间重试）。
 
 退出码分级（#92 假红修复 + #100 假阴性修复，三判据）：
@@ -51,9 +55,12 @@ EXIT_ENV_FAULT = 2
 EXIT_CASE_FAIL = 3
 EXIT_FILER_ERROR = 2
 
-# systemd OnFailure 单元注入的环境变量（man systemd.service）：主命令
-# 的数字退出码在 EXIT_STATUS；EXIT_CODE 是 "exited"/"signal" 类描述符。
+# 退出码传递说明：systemd 的 $EXIT_STATUS 仅注入 ExecStopPost=，不注入 OnFailure= 独立单元。
+# 因此优先读显式环境变量 EXIT_STATUS（供测试/手动注入），缺失时回退查
+# `systemctl --user show -p ExecMainStatus --value astmora-e2e.service`。
 ENV_EXIT_STATUS = "EXIT_STATUS"
+FILER_QUEUE_LANE = os.environ.get("E2E_FILER_LANE", "long_term").strip() or "long_term"
+ACTIVE_QUEUE_STATUSES = ("queued", "running", "verifying", "suspended", "blocked")
 
 # 报告新鲜度：报告 mtime 落后于本次触发的时间戳超过该阈值（秒）即判陈旧。
 # 正常一轮全量 6 条约 40s+构建，报告写完与 OnFailure 间隔秒级；跨夜慢任务
@@ -215,65 +222,99 @@ def summary_line(report: str) -> str:
     return "结果未知（报告缺失）"
 
 
+def read_systemd_exit_status(unit: str = JOURNAL_UNIT) -> int | None:
+    """从 systemd 查询主单元最近一次 ExecMainStatus（修复 OnFailure 不注入 EXIT_STATUS）。"""
+    try:
+        proc = subprocess.run(
+            ["systemctl", "--user", "show", "-p", "ExecMainStatus", "--value", unit],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if proc.returncode == 0:
+            raw = proc.stdout.strip()
+            if raw.isdigit():
+                return int(raw)
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def resolve_exit_code(cli_exit_code: int | None) -> int:
+    """按优先级解析主命令退出码：CLI 参数 → 环境变量 EXIT_STATUS → systemd ExecMainStatus → 2。"""
+    if cli_exit_code is not None:
+        return cli_exit_code
+    if ENV_EXIT_STATUS in os.environ:
+        raw = os.environ.get(ENV_EXIT_STATUS, "").strip()
+        # 显式传入了 EXIT_STATUS 但为空/非数字（如信号击杀）⇒ 直接按环境故障处理。
+        return int(raw) if raw.isdigit() else EXIT_ENV_FAULT
+    systemd_code = read_systemd_exit_status()
+    if systemd_code is not None:
+        return systemd_code
+    return EXIT_ENV_FAULT
+
+
 def file_regression(
     exit_code: int,
     today: str,
     title: str,
     detail: str,
 ) -> int:
-    """正路提单（含同日前缀去重），供用例红与未知故障两条路径复用（#100 重构）。"""
-    # 去重：同日前缀已有未归档回归单 → 追加评论而非新提。
-    for issue_seq, existing in find_open_regression_issues():
-        code, payload = http_json(
-            "POST",
-            f"/api/projects/tasks/{issue_seq}/relate",
-            {"action": "comment", "note": f"夜间 e2e 再触发（{title}）。", "actor": "e2e-nightly"},
+    """正路入队告警（/api/queues + dedup_key 去重），供用例红与未知故障两条路径复用。"""
+    # 去重：已有活跃中的回归队列任务 → 只留痕不重复刷单。
+    for existing_id, existing_title in find_open_regression_issues():
+        print(
+            f"[e2e-filer] 已有活跃回归任务 {existing_id}（{existing_title}），去重跳过重复入队（本次：{title}）。"
         )
-        print(f"[e2e-filer] 已追加评论到 #{issue_seq}（{existing}）：HTTP {code} {payload.get('ok')}")
         return 0
 
+    lane = os.environ.get("E2E_FILER_LANE", FILER_QUEUE_LANE).strip() or "long_term"
     code, payload = http_json(
         "POST",
-        "/api/projects/tasks",
+        "/api/queues",
         {
+            "agent_id": "proj-astmora",
+            "lane": lane,
             "title": title,
-            "description": detail,
-            "kind": "bug",
-            "project": "astmora",
+            "prompt": detail,
+            "priority": 70,
             "source": "e2e-nightly",
-            "handler": "proj-astmora",
+            "dedup_key": f"e2e-nightly:{today}",
         },
     )
-    if code != 200 or not payload.get("ok"):
+    job = payload.get("job") if isinstance(payload, dict) else None
+    job_id = str(job.get("id") or "") if isinstance(job, dict) else ""
+    ok = code in (200, 201) and (bool(job_id) or payload.get("ok") is True)
+    if not ok:
         print(f"[e2e-filer] 提单失败（HTTP {code}）：{str(payload)[:500]}", file=sys.stderr)
         return 0  # 提单失败不阻塞 timer；下次夜间重试
-    print(f"[e2e-filer] 已提单：{title}")
+    if isinstance(payload, dict) and payload.get("deduplicated") is True:
+        print(f"[e2e-filer] 已命中服务端 24h 去重（{job_id}）：{title}")
+    else:
+        print(f"[e2e-filer] 已入队（{job_id or 'ok'} · lane={lane}）：{title}")
     return 0
 
 
-def find_open_regression_issues() -> list[tuple[int, str]]:
+def find_open_regression_issues() -> list[tuple[str, str]]:
     try:
-        code, payload = http_json("GET", "/api/projects/tasks?kind=bug&limit=100")
+        code, payload = http_json("GET", "/api/queues?limit=100")
     except Exception:  # noqa: BLE001
         return []
-    if code != 200:
+    if code != 200 or not isinstance(payload, dict):
         return []
-    items = payload.get("tasks") or []
-    hits = []
+    items = payload.get("jobs") or []
+    hits: list[tuple[str, str]] = []
     for it in items:
         title = str(it.get("title") or "")
-        status = str(it.get("workflow_status") or "")
-        seq = int(it.get("seq") or 0)
-        if seq > 0 and status in ("open", "handling", "reviewing", "review") and TITLE_PREFIX in title:
-            hits.append((seq, title))
+        status = str(it.get("status") or "")
+        job_id = str(it.get("id") or "")
+        if job_id and status in ACTIVE_QUEUE_STATUSES and TITLE_PREFIX in title:
+            hits.append((job_id, title))
     return hits
 
 
 def _run_filer(exit_code: int | None) -> int:
-    if exit_code is None:
-        raw = os.environ.get(ENV_EXIT_STATUS, "").strip()
-        # 无数字码（信号击杀/未知）⇒ 按环境故障处理（不提单只留痕）。
-        exit_code = int(raw) if raw.isdigit() else EXIT_ENV_FAULT
+    exit_code = resolve_exit_code(exit_code)
     now_dt = _dt.datetime.now(_dt.timezone.utc)
     now = now_dt.timestamp()
     today = now_dt.strftime("%Y-%m-%d")
