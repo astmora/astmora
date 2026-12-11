@@ -1,0 +1,1079 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Astmora 项目管理系统</title>
+<style>
+  :root {
+    --bg: #f6f8fa;
+    --surface: #ffffff;
+    --surface-2: #f0f3f7;
+    --border: #dfe4ec;
+    --text: #161c24;
+    --muted: #5f6c7b;
+    --accent: #20744a;
+    --accent-soft: rgba(32, 116, 74, 0.12);
+    --danger: #d93025;
+    --warn: #d97706;
+    --info: #2563eb;
+    --shadow: 0 4px 18px rgba(16, 24, 40, 0.08);
+    --radius: 10px;
+  }
+  [data-theme="dark"] {
+    --bg: #0f1419;
+    --surface: #171e26;
+    --surface-2: #1f2833;
+    --border: #2a3441;
+    --text: #e6edf3;
+    --muted: #8b98a8;
+    --accent: #34a86e;
+    --accent-soft: rgba(52, 168, 110, 0.18);
+    --danger: #f87171;
+    --warn: #fbbf24;
+    --info: #60a5fa;
+    --shadow: 0 8px 26px rgba(0, 0, 0, 0.45);
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: var(--bg); color: var(--text); font-size: 13px; line-height: 1.45;
+  }
+  button, input, select, textarea { font: inherit; color: inherit; }
+  button { cursor: pointer; border: 1px solid var(--border); background: var(--surface); border-radius: 7px; padding: 6px 11px; transition: .12s ease; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 500; }
+  button.primary:hover { filter: brightness(1.07); }
+  button.danger { color: var(--danger); border-color: rgba(217,48,37,.35); }
+  button.ghost { border-color: transparent; background: transparent; }
+  button.ghost:hover { background: var(--surface-2); }
+  input, select, textarea {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 7px;
+    padding: 6px 9px; outline: none;
+  }
+  input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+
+  .app { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+  .topbar {
+    display: flex; align-items: center; gap: 10px; padding: 10px 16px;
+    background: var(--surface); border-bottom: 1px solid var(--border); flex-wrap: wrap;
+  }
+  .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 14px; }
+  .brand-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+  .spacer { flex: 1; }
+  .nav-tabs {
+    display: flex; align-items: center; gap: 4px; padding: 6px 16px;
+    background: var(--surface); border-bottom: 1px solid var(--border); overflow-x: auto;
+  }
+  .tab {
+    border: none; background: transparent; color: var(--muted); padding: 6px 12px;
+    border-radius: 7px; font-weight: 500; white-space: nowrap;
+  }
+  .tab:hover { background: var(--surface-2); color: var(--text); }
+  .tab.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+
+  .filters {
+    display: flex; align-items: center; gap: 8px; padding: 8px 16px;
+    background: var(--bg); border-bottom: 1px solid var(--border); flex-wrap: wrap;
+  }
+  .main { flex: 1; overflow: auto; padding: 16px; position: relative; }
+
+  /* Kanban */
+  .kanban-wrap { display: grid; grid-template-columns: repeat(5, minmax(245px, 1fr)); gap: 12px; min-height: calc(100% - 8px); align-items: start; }
+  .col {
+    background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 10px; display: flex; flex-direction: column; gap: 8px; min-height: 280px;
+  }
+  .col.drag-over { outline: 2px dashed var(--accent); background: var(--accent-soft); }
+  .col-head { display: flex; align-items: center; justify-content: space-between; font-weight: 600; padding: 2px 4px; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 99px;
+    font-size: 11px; font-weight: 600; background: var(--surface); border: 1px solid var(--border); color: var(--muted);
+  }
+  .card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px; cursor: pointer; display: flex; flex-direction: column; gap: 6px;
+    box-shadow: 0 1px 2px rgba(0,0,0,.04); transition: transform .1s, border-color .1s;
+  }
+  .card:hover { border-color: var(--accent); transform: translateY(-1px); }
+  .card-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11px; color: var(--muted); }
+  .card-title { font-weight: 600; font-size: 13px; color: var(--text); word-break: break-word; }
+  .card-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; font-size: 11px; color: var(--muted); }
+
+  .pill-p0 { color: #fff; background: #dc2626; border-color: #dc2626; }
+  .pill-p1 { color: #b45309; background: rgba(245,158,11,.15); border-color: rgba(245,158,11,.4); }
+  .pill-p2 { color: var(--info); background: rgba(37,99,235,.12); border-color: rgba(37,99,235,.35); }
+  .pill-p3 { color: var(--muted); }
+  .pill-bug { color: #dc2626; border-color: rgba(220,38,38,.35); background: rgba(220,38,38,.09); }
+  .pill-epic { color: #7c3aed; border-color: rgba(124,58,237,.35); background: rgba(124,58,237,.1); }
+  .pill-story { color: var(--accent); border-color: var(--accent-soft); background: var(--accent-soft); }
+  .pill-task { color: var(--info); border-color: rgba(37,99,235,.35); background: rgba(37,99,235,.09); }
+  .pill-passed { color: #15803d; background: rgba(34,197,94,.14); border-color: rgba(34,197,94,.35); }
+  .pill-failed { color: #dc2626; background: rgba(239,68,68,.14); border-color: rgba(239,68,68,.35); }
+  .pill-blocked { color: #d97706; background: rgba(245,158,11,.15); border-color: rgba(245,158,11,.35); }
+
+  /* Table */
+  .panel { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+  th { background: var(--surface-2); font-size: 12px; color: var(--muted); font-weight: 600; }
+  tr.click-row:hover { background: var(--surface-2); cursor: pointer; }
+
+  /* Gantt */
+  .gantt-wrap { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); overflow: auto; }
+  .gantt-row { display: grid; grid-template-columns: 270px 1fr; border-bottom: 1px solid var(--border); align-items: center; min-height: 38px; }
+  .gantt-label { padding: 7px 12px; border-right: 1px solid var(--border); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
+  .gantt-label:hover { background: var(--surface-2); }
+  .gantt-track { position: relative; height: 34px; background: repeating-linear-gradient(90deg, transparent, transparent 48px, rgba(128,128,128,.06) 49px); }
+  .gantt-bar {
+    position: absolute; top: 7px; height: 20px; border-radius: 5px; background: var(--accent);
+    color: #fff; font-size: 11px; padding: 0 7px; display: flex; align-items: center; white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis; cursor: pointer; min-width: 12px;
+  }
+  .gantt-bar.done { background: #16a34a; opacity: .85; }
+  .gantt-bar.in_progress { background: var(--info); }
+  .gantt-bar.in_review { background: #8b5cf6; }
+  .gantt-today { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--danger); opacity: .7; pointer-events: none; }
+
+  /* Milestones & Analytics */
+  .grid-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 12px; }
+  .stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 14px; }
+  .stat-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px; }
+  .stat-num { font-size: 26px; font-weight: 700; margin-top: 4px; }
+  .progress { height: 7px; border-radius: 99px; background: var(--surface-2); overflow: hidden; }
+  .progress > div { height: 100%; background: var(--accent); transition: width .2s; }
+  .bar-row { display: grid; grid-template-columns: 95px 1fr 40px; align-items: center; gap: 8px; margin-bottom: 8px; }
+
+  /* Drawer & Modal */
+  .backdrop { position: fixed; inset: 0; background: rgba(0,0,0,.42); z-index: 40; display: none; justify-content: flex-end; }
+  .backdrop.open { display: flex; }
+  .drawer {
+    width: min(560px, 100vw); height: 100%; background: var(--surface); border-left: 1px solid var(--border);
+    box-shadow: var(--shadow); display: flex; flex-direction: column; overflow: hidden;
+  }
+  .drawer-head { padding: 14px 16px; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 8px; }
+  .drawer-body { flex: 1; overflow: auto; padding: 16px; display: flex; flex-direction: column; gap: 14px; }
+  .modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,.45); z-index: 60; display: none; align-items: center; justify-content: center; padding: 16px; }
+  .modal-backdrop.open { display: flex; }
+  .modal { width: min(480px, 100%); background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+  .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .field { display: flex; flex-direction: column; gap: 4px; }
+  .field label { font-size: 11px; color: var(--muted); font-weight: 600; }
+  .toast {
+    position: fixed; right: 16px; bottom: 16px; z-index: 90; background: var(--text); color: var(--bg);
+    padding: 9px 14px; border-radius: 8px; box-shadow: var(--shadow); display: none; max-width: 360px;
+  }
+  .empty-state {
+    max-width: 520px; margin: 48px auto; text-align: center; background: var(--surface);
+    border: 1px solid var(--border); border-radius: var(--radius); padding: 28px;
+  }
+  .section-box { border: 1px solid var(--border); border-radius: 8px; padding: 12px; background: var(--surface-2); display: flex; flex-direction: column; gap: 8px; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <span>Astmora 项目管理</span>
+    </div>
+    <select id="projectSelect" title="切换项目" style="min-width:190px;"></select>
+    <button onclick="openProjectModal()">+ 新建项目</button>
+    <div class="spacer"></div>
+    <button class="primary" onclick="openNewItemModal()">+ 新建工作项</button>
+    <button onclick="loadAll()" title="刷新数据">刷新</button>
+    <button onclick="toggleTheme()" id="themeBtn" title="切换浅色/深色主题">主题</button>
+  </header>
+
+  <nav class="nav-tabs">
+    <button class="tab active" data-view="kanban" onclick="switchView('kanban')">看板视图</button>
+    <button class="tab" data-view="list" onclick="switchView('list')">列表视图</button>
+    <button class="tab" data-view="gantt" onclick="switchView('gantt')">时间线 / 甘特</button>
+    <button class="tab" data-view="milestones" onclick="switchView('milestones')">里程碑</button>
+    <button class="tab" data-view="testcases" onclick="switchView('testcases')">测试用例</button>
+    <button class="tab" data-view="analytics" onclick="switchView('analytics')">统计分析</button>
+  </nav>
+
+  <div class="filters">
+    <input id="searchInput" placeholder="搜索编号、标题或描述..." oninput="renderActiveView()" style="min-width:210px;" />
+    <select id="filterPriority" onchange="renderActiveView()">
+      <option value="">全部优先级</option>
+      <option value="p0">P0 紧急</option>
+      <option value="p1">P1 高</option>
+      <option value="p2">P2 中</option>
+      <option value="p3">P3 低</option>
+    </select>
+    <select id="filterKind" onchange="renderActiveView()">
+      <option value="">全部类型</option>
+      <option value="epic">Epic</option>
+      <option value="story">Story</option>
+      <option value="task">Task</option>
+      <option value="bug">Bug</option>
+    </select>
+    <select id="filterMilestone" onchange="renderActiveView()">
+      <option value="">全部里程碑</option>
+    </select>
+    <input id="filterAssignee" placeholder="按负责人筛选..." oninput="renderActiveView()" style="width:140px;" />
+    <div class="spacer"></div>
+    <span id="statusSummary" style="color:var(--muted);font-size:12px;"></span>
+  </div>
+
+  <main class="main" id="mainArea"></main>
+</div>
+
+<!-- Item Detail Drawer -->
+<div class="backdrop" id="drawerBackdrop" onclick="if(event.target===this)closeDrawer()">
+  <aside class="drawer">
+    <div class="drawer-head">
+      <span class="badge" id="dSeq"></span>
+      <strong id="dHeaderTitle" style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></strong>
+      <button class="danger" onclick="deleteDrawerItem()">删除</button>
+      <button class="ghost" onclick="closeDrawer()">✕</button>
+    </div>
+    <div class="drawer-body" id="drawerBody"></div>
+  </aside>
+</div>
+
+<!-- Generic Modal (Create Project / Item / Milestone / TestCase / Auth) -->
+<div class="modal-backdrop" id="modalBackdrop" onclick="if(event.target===this)closeModal()">
+  <div class="modal" id="modalBox"></div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const STATUS_LABELS = {
+  backlog: '待规划',
+  todo: '待处理',
+  in_progress: '进行中',
+  in_review: '待评审',
+  done: '已完成',
+  cancelled: '已取消'
+};
+const BOARD_STATUSES = ['backlog', 'todo', 'in_progress', 'in_review', 'done'];
+const KIND_LABELS = { task: '任务', bug: '缺陷', story: '需求', epic: '史诗' };
+const TC_STATUS_LABELS = { draft: '草稿', passed: '通过', failed: '失败', blocked: '阻塞' };
+
+let state = {
+  projects: [],
+  activeProjectId: localStorage.getItem('astmora_pm_project') || '',
+  items: [],
+  milestones: [],
+  testCases: [],
+  summary: null,
+  view: 'kanban',
+  drawerItemId: null,
+  token: sessionStorage.getItem('astmora_pm_token') || ''
+};
+
+function initTheme() {
+  const qs = new URLSearchParams(location.search);
+  const paramTheme = qs.get('theme');
+  const saved = paramTheme || localStorage.getItem('astmora_pm_theme') ||
+    (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+  applyTheme(saved);
+  window.addEventListener('message', (ev) => {
+    if (ev.data && ev.data.type === 'astmora-theme' && (ev.data.theme === 'dark' || ev.data.theme === 'light')) {
+      applyTheme(ev.data.theme);
+    }
+  });
+}
+
+function applyTheme(t) {
+  document.documentElement.setAttribute('data-theme', t);
+  localStorage.setItem('astmora_pm_theme', t);
+  const btn = document.getElementById('themeBtn');
+  if (btn) btn.textContent = t === 'dark' ? '浅色主题' : '深色主题';
+}
+
+function toggleTheme() {
+  const cur = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+  applyTheme(cur);
+}
+
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.style.display = 'block';
+  clearTimeout(window.__toastTimer);
+  window.__toastTimer = setTimeout(() => { el.style.display = 'none'; }, 2800);
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+async function api(path, opts = {}) {
+  const headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
+  if (state.token) headers['Authorization'] = `Bearer ${state.token}`;
+  const resp = await fetch(path, Object.assign({}, opts, { headers }));
+  if (resp.status === 401) {
+    openAuthModal();
+    throw new Error('需要输入访问令牌 (Bearer Token)');
+  }
+  const text = await resp.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+  if (!resp.ok) {
+    throw new Error((data && data.error) || `请求失败 (${resp.status})`);
+  }
+  return data;
+}
+
+function openAuthModal() {
+  openModal(`
+    <h3 style="margin:0;">身份验证</h3>
+    <p style="margin:0;color:var(--muted);">当前服务启用了 Bearer Token 鉴权，请输入访问令牌。</p>
+    <div class="field"><label>Bearer Token</label><input id="authTokInput" type="password" value="${esc(state.token)}" /></div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;">
+      <button onclick="closeModal()">取消</button>
+      <button class="primary" onclick="saveAuthToken()">验证并加载</button>
+    </div>
+  `);
+}
+
+function saveAuthToken() {
+  state.token = document.getElementById('authTokInput').value.trim();
+  sessionStorage.setItem('astmora_pm_token', state.token);
+  closeModal();
+  loadAll();
+}
+
+async function loadAll() {
+  try {
+    const pData = await api('/api/projects');
+    state.projects = pData.projects || [];
+    if (!state.projects.some(p => p.id === state.activeProjectId)) {
+      state.activeProjectId = state.projects[0]?.id || '';
+    }
+    if (state.activeProjectId) {
+      localStorage.setItem('astmora_pm_project', state.activeProjectId);
+    }
+    renderProjectSelector();
+
+    if (!state.activeProjectId) {
+      state.items = [];
+      state.milestones = [];
+      state.testCases = [];
+      state.summary = null;
+      renderActiveView();
+      return;
+    }
+
+    const pid = encodeURIComponent(state.activeProjectId);
+    const [itemsRes, msRes, tcRes, sumRes] = await Promise.all([
+      api(`/api/items?project_id=${pid}`),
+      api(`/api/milestones?project_id=${pid}`),
+      api(`/api/testcases?project_id=${pid}`),
+      api(`/api/projects/${pid}/summary`)
+    ]);
+    state.items = itemsRes.items || [];
+    state.milestones = msRes.milestones || [];
+    state.testCases = tcRes.test_cases || [];
+    state.summary = sumRes;
+    renderMilestoneFilter();
+    renderActiveView();
+    if (state.drawerItemId) {
+      await openDrawer(state.drawerItemId, true);
+    }
+  } catch (e) {
+    toast(e.message);
+  }
+}
+
+function renderProjectSelector() {
+  const sel = document.getElementById('projectSelect');
+  if (!state.projects.length) {
+    sel.innerHTML = '<option value="">暂无项目</option>';
+    return;
+  }
+  sel.innerHTML = state.projects.map(p =>
+    `<option value="${esc(p.id)}" ${p.id === state.activeProjectId ? 'selected' : ''}>[${esc(p.key)}] ${esc(p.name)}</option>`
+  ).join('');
+  sel.onchange = () => {
+    state.activeProjectId = sel.value;
+    closeDrawer();
+    loadAll();
+  };
+}
+
+function renderMilestoneFilter() {
+  const sel = document.getElementById('filterMilestone');
+  const cur = sel.value;
+  sel.innerHTML = '<option value="">全部里程碑</option>' + state.milestones.map(m =>
+    `<option value="${esc(m.id)}">${esc(m.title)}</option>`
+  ).join('');
+  sel.value = state.milestones.some(m => m.id === cur) ? cur : '';
+}
+
+function filteredItems() {
+  const q = (document.getElementById('searchInput').value || '').trim().toLowerCase();
+  const pr = document.getElementById('filterPriority').value;
+  const kd = document.getElementById('filterKind').value;
+  const ms = document.getElementById('filterMilestone').value;
+  const asg = (document.getElementById('filterAssignee').value || '').trim().toLowerCase();
+  return state.items.filter(it => {
+    if (pr && it.priority !== pr) return false;
+    if (kd && it.kind !== kd) return false;
+    if (ms && it.milestone_id !== ms) return false;
+    if (asg && !(it.assignee || '').toLowerCase().includes(asg)) return false;
+    if (q) {
+      const hay = `${it.seq_key} ${it.title} ${it.description} ${(it.labels || []).join(' ')}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+}
+
+function switchView(v) {
+  state.view = v;
+  document.querySelectorAll('.tab').forEach(el => {
+    el.classList.toggle('active', el.dataset.view === v);
+  });
+  renderActiveView();
+}
+
+function renderActiveView() {
+  const main = document.getElementById('mainArea');
+  if (!state.activeProjectId) {
+    document.getElementById('statusSummary').textContent = '';
+    main.innerHTML = `
+      <div class="empty-state">
+        <h2 style="margin-top:0;">欢迎使用 Astmora 项目管理系统</h2>
+        <p style="color:var(--muted);">当前数据库尚无项目。您可以立即创建一个新项目，或一键载入包含里程碑、甘特任务与测试用例的示例项目。</p>
+        <div style="display:flex;justify-content:center;gap:10px;margin-top:16px;">
+          <button class="primary" onclick="openProjectModal()">+ 创建第一个项目</button>
+          <button onclick="seedDemo()">导入示例项目</button>
+        </div>
+      </div>`;
+    return;
+  }
+
+  const items = filteredItems();
+  const doneCnt = items.filter(i => i.status === 'done').length;
+  document.getElementById('statusSummary').textContent = `显示 ${items.length} / ${state.items.length} 项 · 已完成 ${doneCnt}`;
+
+  if (state.view === 'kanban') renderKanban(main, items);
+  else if (state.view === 'list') renderList(main, items);
+  else if (state.view === 'gantt') renderGantt(main, items);
+  else if (state.view === 'milestones') renderMilestones(main);
+  else if (state.view === 'testcases') renderTestCases(main);
+  else renderAnalytics(main);
+}
+
+function milestoneName(id) {
+  if (!id) return '';
+  const m = state.milestones.find(x => x.id === id);
+  return m ? m.title : '';
+}
+
+function renderKanban(main, items) {
+  const html = BOARD_STATUSES.map(st => {
+    const colItems = items.filter(i => i.status === st);
+    return `
+      <div class="col" data-status="${st}"
+           ondragover="event.preventDefault();this.classList.add('drag-over')"
+           ondragleave="this.classList.remove('drag-over')"
+           ondrop="onDropColumn(event,'${st}',this)">
+        <div class="col-head">
+          <span>${STATUS_LABELS[st]}</span>
+          <span class="badge">${colItems.length}</span>
+        </div>
+        ${colItems.map(it => `
+          <div class="card" draggable="true" ondragstart="event.dataTransfer.setData('text/plain','${esc(it.id)}')" onclick="openDrawer('${esc(it.id)}')">
+            <div class="card-top">
+              <strong>${esc(it.seq_key)}</strong>
+              <span class="badge pill-${esc(it.priority)}">${esc(it.priority.toUpperCase())}</span>
+            </div>
+            <div class="card-title">${esc(it.title)}</div>
+            <div class="card-meta">
+              <span class="badge pill-${esc(it.kind)}">${KIND_LABELS[it.kind] || esc(it.kind)}</span>
+              ${it.assignee ? `<span class="badge">@${esc(it.assignee)}</span>` : ''}
+              ${it.due_date ? `<span class="badge">📅 ${esc(it.due_date)}</span>` : ''}
+              ${it.linked_job_id ? `<span class="badge" style="color:var(--accent);">🤖 Job</span>` : ''}
+            </div>
+          </div>
+        `).join('')}
+        <button class="ghost" style="text-align:left;color:var(--muted);" onclick="openNewItemModal('${st}')">+ 添加到${STATUS_LABELS[st]}</button>
+      </div>`;
+  }).join('');
+  main.innerHTML = `<div class="kanban-wrap">${html}</div>`;
+}
+
+async function onDropColumn(ev, newStatus, colEl) {
+  ev.preventDefault();
+  colEl.classList.remove('drag-over');
+  const itemId = ev.dataTransfer.getData('text/plain');
+  if (!itemId) return;
+  const item = state.items.find(i => i.id === itemId);
+  if (!item || item.status === newStatus) return;
+  try {
+    await api(`/api/items/${encodeURIComponent(itemId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status: newStatus, actor: 'kanban-ui' })
+    });
+    await loadAll();
+  } catch (e) { toast(e.message); }
+}
+
+function renderList(main, items) {
+  if (!items.length) {
+    main.innerHTML = '<div class="empty-state">当前筛选条件下没有工作项。</div>';
+    return;
+  }
+  main.innerHTML = `
+    <div class="panel">
+      <table>
+        <thead>
+          <tr>
+            <th>编号</th><th>类型</th><th>标题</th><th>状态</th><th>优先级</th>
+            <th>负责人</th><th>里程碑</th><th>排期</th><th>工时</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${items.map(it => `
+            <tr class="click-row" onclick="openDrawer('${esc(it.id)}')">
+              <td><strong>${esc(it.seq_key)}</strong></td>
+              <td><span class="badge pill-${esc(it.kind)}">${KIND_LABELS[it.kind] || esc(it.kind)}</span></td>
+              <td>${esc(it.title)} ${it.linked_job_id ? '<span class="badge" style="color:var(--accent);">AI</span>' : ''}</td>
+              <td onclick="event.stopPropagation()">
+                <select onchange="quickUpdateStatus('${esc(it.id)}', this.value)" style="padding:3px 6px;">
+                  ${Object.keys(STATUS_LABELS).map(s => `<option value="${s}" ${s === it.status ? 'selected' : ''}>${STATUS_LABELS[s]}</option>`).join('')}
+                </select>
+              </td>
+              <td><span class="badge pill-${esc(it.priority)}">${esc(it.priority.toUpperCase())}</span></td>
+              <td>${it.assignee ? '@' + esc(it.assignee) : '<span style="color:var(--muted)">未指派</span>'}</td>
+              <td>${esc(milestoneName(it.milestone_id) || '-')}</td>
+              <td>${esc(it.start_date || '?')} → ${esc(it.due_date || '?')}</td>
+              <td>${it.estimate_hours != null ? it.estimate_hours + 'h' : '-'}</td>
+            </tr>
+          `).join('')}
+        </tbody>
+      </table>
+    </div>`;
+}
+
+async function quickUpdateStatus(id, status) {
+  try {
+    await api(`/api/items/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status, actor: 'list-ui' })
+    });
+    await loadAll();
+  } catch (e) { toast(e.message); }
+}
+
+function renderGantt(main, items) {
+  const dated = items.filter(i => i.start_date || i.due_date);
+  if (!dated.length) {
+    main.innerHTML = '<div class="empty-state">暂无带开始日期或截止日期的工作项。点击工作项卡片填写排期后即可在此生成甘特时间线。</div>';
+    return;
+  }
+  const parseDay = s => new Date(s + 'T00:00:00Z').getTime();
+  const points = [];
+  dated.forEach(i => {
+    if (i.start_date) points.push(parseDay(i.start_date));
+    if (i.due_date) points.push(parseDay(i.due_date));
+  });
+  const dayMs = 86400000;
+  let minT = Math.min(...points) - 2 * dayMs;
+  let maxT = Math.max(...points) + 3 * dayMs;
+  if (maxT <= minT) maxT = minT + 14 * dayMs;
+  const span = maxT - minT;
+  const pct = t => Math.max(0, Math.min(100, ((t - minT) / span) * 100));
+  const todayStr = new Date().toISOString().slice(0, 10);
+  const todayPct = pct(parseDay(todayStr));
+
+  const fmtD = t => new Date(t).toISOString().slice(5, 10);
+  const ticks = [0, 0.25, 0.5, 0.75, 1].map(r => fmtD(minT + span * r));
+
+  main.innerHTML = `
+    <div class="gantt-wrap">
+      <div class="gantt-row" style="background:var(--surface-2);font-weight:600;color:var(--muted);">
+        <div class="gantt-label">工作项 (${dated.length})</div>
+        <div style="display:flex;justify-content:space-between;padding:0 12px;font-size:11px;">
+          ${ticks.map(t => `<span>${t}</span>`).join('')}
+        </div>
+      </div>
+      ${dated.map(it => {
+        const s = parseDay(it.start_date || it.due_date);
+        const e = parseDay(it.due_date || it.start_date) + dayMs;
+        const left = pct(s);
+        const width = Math.max(2, pct(e) - left);
+        return `
+          <div class="gantt-row">
+            <div class="gantt-label" onclick="openDrawer('${esc(it.id)}')">
+              <strong>${esc(it.seq_key)}</strong> · ${esc(it.title)}
+            </div>
+            <div class="gantt-track">
+              <div class="gantt-today" style="left:${todayPct.toFixed(2)}%" title="今天 ${todayStr}"></div>
+              <div class="gantt-bar ${esc(it.status)}" onclick="openDrawer('${esc(it.id)}')"
+                   style="left:${left.toFixed(2)}%;width:${width.toFixed(2)}%"
+                   title="${esc(it.title)} (${esc(it.start_date || '')} ~ ${esc(it.due_date || '')})">
+                ${esc(it.assignee ? '@' + it.assignee : STATUS_LABELS[it.status])}
+              </div>
+            </div>
+          </div>`;
+      }).join('')}
+    </div>`;
+}
+
+function renderMilestones(main) {
+  main.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+      <strong>项目里程碑 (${state.milestones.length})</strong>
+      <button class="primary" onclick="openMilestoneModal()">+ 新建里程碑</button>
+    </div>
+    <div class="grid-cards">
+      ${state.milestones.length ? state.milestones.map(m => `
+        <div class="panel" style="padding:14px;display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <strong>${esc(m.title)}</strong>
+            <span class="badge ${m.status === 'closed' ? 'pill-passed' : ''}">${m.status === 'closed' ? '已关闭' : '进行中'}</span>
+          </div>
+          <div style="color:var(--muted);font-size:12px;min-height:18px;">${esc(m.description || '暂无说明')}</div>
+          <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--muted);">
+            <span>进度 ${m.done_items}/${m.total_items} (${m.progress_pct}%)</span>
+            <span>截止: ${esc(m.due_date || '未设置')}</span>
+          </div>
+          <div class="progress"><div style="width:${m.progress_pct}%"></div></div>
+          <div style="display:flex;gap:8px;margin-top:4px;">
+            <button onclick="filterByMilestone('${esc(m.id)}')">查看任务</button>
+            <button onclick="toggleMilestoneStatus('${esc(m.id)}','${m.status === 'open' ? 'closed' : 'open'}')">
+              ${m.status === 'open' ? '关闭里程碑' : '重新打开'}
+            </button>
+            <button class="danger" onclick="deleteMilestone('${esc(m.id)}')">删除</button>
+          </div>
+        </div>
+      `).join('') : '<div class="panel" style="padding:20px;color:var(--muted);">暂无里程碑，点击右上角创建一个迭代/发布目标。</div>'}
+    </div>`;
+}
+
+function filterByMilestone(mid) {
+  document.getElementById('filterMilestone').value = mid;
+  switchView('kanban');
+}
+
+async function toggleMilestoneStatus(mid, nextStatus) {
+  try {
+    await api(`/api/milestones/${encodeURIComponent(mid)}`, {
+      method: 'PATCH', body: JSON.stringify({ status: nextStatus })
+    });
+    await loadAll();
+  } catch (e) { toast(e.message); }
+}
+
+async function deleteMilestone(mid) {
+  if (!confirm('确定删除该里程碑？关联工作项不会被删除。')) return;
+  try {
+    await api(`/api/milestones/${encodeURIComponent(mid)}`, { method: 'DELETE' });
+    await loadAll();
+  } catch (e) { toast(e.message); }
+}
+
+function renderTestCases(main) {
+  main.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+      <strong>QA 测试用例 (${state.testCases.length})</strong>
+      <button class="primary" onclick="openTestCaseModal()">+ 新建测试用例</button>
+    </div>
+    <div class="panel">
+      <table>
+        <thead>
+          <tr><th>编号</th><th>标题</th><th>关联项</th><th>预期结果</th><th>状态</th><th>快速执行</th><th>操作</th></tr>
+        </thead>
+        <tbody>
+          ${state.testCases.length ? state.testCases.map(tc => {
+            const linked = tc.item_id ? state.items.find(i => i.id === tc.item_id) : null;
+            return `
+              <tr>
+                <td><strong>${esc(tc.case_key)}</strong></td>
+                <td><div>${esc(tc.title)}</div><div style="font-size:11px;color:var(--muted);">${esc(tc.steps)}</div></td>
+                <td>${linked ? `<a href="javascript:openDrawer('${esc(linked.id)}')">${esc(linked.seq_key)}</a>` : '-'}</td>
+                <td style="font-size:12px;color:var(--muted);">${esc(tc.expected || '-')}</td>
+                <td><span class="badge pill-${esc(tc.status)}">${TC_STATUS_LABELS[tc.status] || tc.status}</span></td>
+                <td>
+                  <button onclick="setTcStatus('${esc(tc.id)}','passed')">通过</button>
+                  <button onclick="setTcStatus('${esc(tc.id)}','failed')">失败</button>
+                  <button onclick="setTcStatus('${esc(tc.id)}','blocked')">阻塞</button>
+                </td>
+                <td><button class="danger" onclick="deleteTc('${esc(tc.id)}')">删除</button></td>
+              </tr>`;
+          }).join('') : '<tr><td colspan="7" style="color:var(--muted);text-align:center;padding:24px;">暂无测试用例</td></tr>'}
+        </tbody>
+      </table>
+    </div>`;
+}
+
+async function setTcStatus(id, status) {
+  try {
+    await api(`/api/testcases/${encodeURIComponent(id)}`, {
+      method: 'PATCH', body: JSON.stringify({ status, last_run_by: 'qa-ui' })
+    });
+    await loadAll();
+  } catch (e) { toast(e.message); }
+}
+
+async function deleteTc(id) {
+  if (!confirm('确认删除该测试用例？')) return;
+  try {
+    await api(`/api/testcases/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    await loadAll();
+  } catch (e) { toast(e.message); }
+}
+
+function renderAnalytics(main) {
+  const s = state.summary;
+  if (!s) return;
+  const total = s.total_items || 0;
+  const done = s.by_status?.done || 0;
+  const compPct = total ? Math.round((done * 100) / total) : 0;
+  const tcTotal = Object.values(s.test_cases_by_status || {}).reduce((a, b) => a + b, 0);
+  const tcPass = s.test_cases_by_status?.passed || 0;
+  const tcPct = tcTotal ? Math.round((tcPass * 100) / tcTotal) : 0;
+
+  const renderBars = (map, labelMap) => {
+    const entries = Object.entries(map || {});
+    const maxV = Math.max(1, ...entries.map(e => e[1]));
+    return entries.map(([k, v]) => `
+      <div class="bar-row">
+        <span style="color:var(--muted);font-size:12px;">${esc((labelMap && labelMap[k]) || k)}</span>
+        <div class="progress"><div style="width:${Math.round((v * 100) / maxV)}%"></div></div>
+        <strong style="text-align:right;">${v}</strong>
+      </div>`).join('');
+  };
+
+  main.innerHTML = `
+    <div class="stat-grid">
+      <div class="stat-card"><div style="color:var(--muted)">总工作项</div><div class="stat-num">${total}</div></div>
+      <div class="stat-card"><div style="color:var(--muted)">项目完成率</div><div class="stat-num">${compPct}%</div></div>
+      <div class="stat-card"><div style="color:var(--muted)">逾期工作项</div><div class="stat-num" style="color:${s.overdue_items ? 'var(--danger)' : 'var(--accent)'}">${s.overdue_items}</div></div>
+      <div class="stat-card"><div style="color:var(--muted)">测试通过率</div><div class="stat-num">${tcPct}% <span style="font-size:12px;color:var(--muted)">(${tcPass}/${tcTotal})</span></div></div>
+    </div>
+    <div class="grid-cards">
+      <div class="panel" style="padding:14px;"><h4 style="margin-top:0;">按状态分布</h4>${renderBars(s.by_status, STATUS_LABELS)}</div>
+      <div class="panel" style="padding:14px;"><h4 style="margin-top:0;">按优先级分布</h4>${renderBars(s.by_priority)}</div>
+      <div class="panel" style="padding:14px;"><h4 style="margin-top:0;">按负责人工作量</h4>${renderBars(s.by_assignee)}</div>
+    </div>
+    <div class="panel" style="padding:14px;margin-top:12px;">
+      <h4 style="margin-top:0;">最近活动记录</h4>
+      ${(s.recent_activities || []).length ? s.recent_activities.map(a => `
+        <div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border);gap:12px;">
+          <span><strong>${esc(a.actor)}</strong> · ${esc(a.detail)}</span>
+          <span style="color:var(--muted);font-size:11px;white-space:nowrap;">${esc(a.created_at.slice(0, 19).replace('T', ' '))}</span>
+        </div>`).join('') : '<div style="color:var(--muted)">暂无活动</div>'}
+    </div>`;
+}
+
+async function openDrawer(itemId, keepScroll = false) {
+  state.drawerItemId = itemId;
+  document.getElementById('drawerBackdrop').classList.add('open');
+  try {
+    const detail = await api(`/api/items/${encodeURIComponent(itemId)}`);
+    const it = detail.item;
+    document.getElementById('dSeq').textContent = it.seq_key;
+    document.getElementById('dHeaderTitle').textContent = it.title;
+    const msOpts = '<option value="">无里程碑</option>' + state.milestones.map(m =>
+      `<option value="${esc(m.id)}" ${it.milestone_id === m.id ? 'selected' : ''}>${esc(m.title)}</option>`
+    ).join('');
+    document.getElementById('drawerBody').innerHTML = `
+      <div class="field"><label>标题</label><input id="eTitle" value="${esc(it.title)}" /></div>
+      <div class="form-grid">
+        <div class="field"><label>状态</label>
+          <select id="eStatus">${Object.keys(STATUS_LABELS).map(s => `<option value="${s}" ${s === it.status ? 'selected' : ''}>${STATUS_LABELS[s]}</option>`).join('')}</select>
+        </div>
+        <div class="field"><label>优先级</label>
+          <select id="ePriority">${['p0','p1','p2','p3'].map(p => `<option value="${p}" ${p === it.priority ? 'selected' : ''}>${p.toUpperCase()}</option>`).join('')}</select>
+        </div>
+        <div class="field"><label>类型</label>
+          <select id="eKind">${Object.keys(KIND_LABELS).map(k => `<option value="${k}" ${k === it.kind ? 'selected' : ''}>${KIND_LABELS[k]}</option>`).join('')}</select>
+        </div>
+        <div class="field"><label>负责人</label><input id="eAssignee" value="${esc(it.assignee)}" placeholder="如 agent-backend" /></div>
+        <div class="field"><label>里程碑</label><select id="eMilestone">${msOpts}</select></div>
+        <div class="field"><label>预估工时 (h)</label><input id="eHours" type="number" step="0.5" value="${it.estimate_hours ?? ''}" /></div>
+        <div class="field"><label>开始日期</label><input id="eStart" type="date" value="${esc(it.start_date || '')}" /></div>
+        <div class="field"><label>截止日期</label><input id="eDue" type="date" value="${esc(it.due_date || '')}" /></div>
+      </div>
+      <div class="field"><label>标签 (逗号分隔)</label><input id="eLabels" value="${esc((it.labels || []).join(', '))}" /></div>
+      <div class="field"><label>详细描述</label><textarea id="eDesc" rows="4">${esc(it.description)}</textarea></div>
+      <div style="display:flex;justify-content:flex-end;">
+        <button class="primary" onclick="saveDrawerItem()">保存修改</button>
+      </div>
+
+      <div class="section-box">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <strong>🤖 派发给 Astmora AI Agent</strong>
+          ${it.linked_job_id ? `<span class="badge pill-passed">已关联 Job: ${esc(it.linked_job_id)}</span>` : ''}
+        </div>
+        <div class="form-grid">
+          <div class="field"><label>目标 Agent ID</label><input id="dAgentId" value="${esc(it.assignee || 'agent-lead')}" /></div>
+          <div class="field"><label>额外指令 (可选)</label><input id="dAgentPrompt" placeholder="补充执行上下文..." /></div>
+        </div>
+        <button class="primary" onclick="dispatchItem('${esc(it.id)}')">发送任务到 Astmora 队列</button>
+      </div>
+
+      <div class="section-box">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <strong>关联测试用例 (${(detail.test_cases || []).length})</strong>
+          <button onclick="openTestCaseModal('${esc(it.id)}')">+ 添加测试</button>
+        </div>
+        ${(detail.test_cases || []).map(tc => `
+          <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;">
+            <span><strong>${esc(tc.case_key)}</strong> ${esc(tc.title)}</span>
+            <span class="badge pill-${esc(tc.status)}">${TC_STATUS_LABELS[tc.status] || tc.status}</span>
+          </div>`).join('') || '<span style="color:var(--muted);font-size:12px;">暂无关联用例</span>'}
+      </div>
+
+      <div class="section-box">
+        <strong>评论讨论 (${(detail.comments || []).length})</strong>
+        <div style="display:flex;flex-direction:column;gap:6px;">
+          ${(detail.comments || []).map(c => `
+            <div style="background:var(--surface);border:1px solid var(--border);border-radius:6px;padding:8px;">
+              <div style="font-size:11px;color:var(--muted);display:flex;justify-content:space-between;">
+                <strong>${esc(c.author)}</strong>
+                <span>${esc(c.created_at.slice(0, 19).replace('T', ' '))}</span>
+              </div>
+              <div style="margin-top:4px;white-space:pre-wrap;">${esc(c.body)}</div>
+            </div>`).join('') || '<span style="color:var(--muted);font-size:12px;">暂无评论</span>'}
+        </div>
+        <div style="display:flex;gap:8px;margin-top:4px;">
+          <input id="cBody" placeholder="输入评论或评审意见..." style="flex:1;" />
+          <button class="primary" onclick="submitComment('${esc(it.id)}')">发送</button>
+        </div>
+      </div>
+    `;
+  } catch (e) { toast(e.message); }
+}
+
+function closeDrawer() {
+  state.drawerItemId = null;
+  document.getElementById('drawerBackdrop').classList.remove('open');
+}
+
+async function saveDrawerItem() {
+  if (!state.drawerItemId) return;
+  const hrsRaw = document.getElementById('eHours').value.trim();
+  const labels = document.getElementById('eLabels').value.split(',').map(s => s.trim()).filter(Boolean);
+  try {
+    await api(`/api/items/${encodeURIComponent(state.drawerItemId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        title: document.getElementById('eTitle').value.trim(),
+        status: document.getElementById('eStatus').value,
+        priority: document.getElementById('ePriority').value,
+        kind: document.getElementById('eKind').value,
+        assignee: document.getElementById('eAssignee').value.trim(),
+        milestone_id: document.getElementById('eMilestone').value || null,
+        estimate_hours: hrsRaw ? parseFloat(hrsRaw) : null,
+        start_date: document.getElementById('eStart').value || null,
+        due_date: document.getElementById('eDue').value || null,
+        labels,
+        description: document.getElementById('eDesc').value,
+        actor: 'drawer-ui'
+      })
+    });
+    toast('已保存工作项修改');
+    await loadAll();
+  } catch (e) { toast(e.message); }
+}
+
+async function deleteDrawerItem() {
+  if (!state.drawerItemId || !confirm('确认永久删除该工作项？')) return;
+  try {
+    await api(`/api/items/${encodeURIComponent(state.drawerItemId)}`, { method: 'DELETE' });
+    closeDrawer();
+    toast('已删除工作项');
+    await loadAll();
+  } catch (e) { toast(e.message); }
+}
+
+async function submitComment(itemId) {
+  const inp = document.getElementById('cBody');
+  const body = inp.value.trim();
+  if (!body) return;
+  try {
+    await api(`/api/items/${encodeURIComponent(itemId)}/comments`, {
+      method: 'POST', body: JSON.stringify({ author: 'user', body })
+    });
+    inp.value = '';
+    await openDrawer(itemId);
+  } catch (e) { toast(e.message); }
+}
+
+async function dispatchItem(itemId) {
+  const agent_id = document.getElementById('dAgentId').value.trim();
+  const instructions = document.getElementById('dAgentPrompt').value.trim();
+  try {
+    const res = await api(`/api/items/${encodeURIComponent(itemId)}/dispatch`, {
+      method: 'POST', body: JSON.stringify({ agent_id: agent_id || undefined, instructions })
+    });
+    toast(`已派发到 Astmora (${res.job_id || 'ok'})`);
+    await loadAll();
+  } catch (e) { toast(e.message); }
+}
+
+function openModal(html) {
+  document.getElementById('modalBox').innerHTML = html;
+  document.getElementById('modalBackdrop').classList.add('open');
+}
+function closeModal() {
+  document.getElementById('modalBackdrop').classList.remove('open');
+}
+
+function openProjectModal() {
+  openModal(`
+    <h3 style="margin:0;">新建项目</h3>
+    <div class="form-grid">
+      <div class="field"><label>项目代号 (KEY)</label><input id="npKey" placeholder="如 AST" /></div>
+      <div class="field"><label>项目名称</label><input id="npName" placeholder="例如 核心研发项目" /></div>
+    </div>
+    <div class="field"><label>项目负责人</label><input id="npLead" placeholder="如 agent-lead" /></div>
+    <div class="field"><label>项目简介</label><textarea id="npDesc" rows="3"></textarea></div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;">
+      <button onclick="closeModal()">取消</button>
+      <button class="primary" onclick="submitNewProject()">创建项目</button>
+    </div>
+  `);
+}
+
+async function submitNewProject() {
+  try {
+    const res = await api('/api/projects', {
+      method: 'POST',
+      body: JSON.stringify({
+        key: document.getElementById('npKey').value.trim(),
+        name: document.getElementById('npName').value.trim(),
+        lead: document.getElementById('npLead').value.trim(),
+        description: document.getElementById('npDesc').value.trim()
+      })
+    });
+    state.activeProjectId = res.project.id;
+    closeModal();
+    toast('项目创建成功');
+    await loadAll();
+  } catch (e) { toast(e.message); }
+}
+
+function openNewItemModal(defaultStatus = 'todo') {
+  if (!state.activeProjectId) return openProjectModal();
+  const msOpts = '<option value="">无里程碑</option>' + state.milestones.map(m => `<option value="${esc(m.id)}">${esc(m.title)}</option>`).join('');
+  openModal(`
+    <h3 style="margin:0;">新建工作项</h3>
+    <div class="field"><label>标题</label><input id="niTitle" placeholder="简明描述要完成的任务或修复的缺陷" /></div>
+    <div class="form-grid">
+      <div class="field"><label>类型</label><select id="niKind"><option value="task">任务</option><option value="story">需求</option><option value="bug">缺陷</option><option value="epic">史诗</option></select></div>
+      <div class="field"><label>状态</label><select id="niStatus">${BOARD_STATUSES.map(s => `<option value="${s}" ${s === defaultStatus ? 'selected' : ''}>${STATUS_LABELS[s]}</option>`).join('')}</select></div>
+      <div class="field"><label>优先级</label><select id="niPriority"><option value="p0">P0</option><option value="p1">P1</option><option value="p2" selected>P2</option><option value="p3">P3</option></select></div>
+      <div class="field"><label>负责人</label><input id="niAssignee" placeholder="如 agent-dev" /></div>
+      <div class="field"><label>里程碑</label><select id="niMilestone">${msOpts}</select></div>
+      <div class="field"><label>截止日期</label><input id="niDue" type="date" /></div>
+    </div>
+    <div class="field"><label>描述</label><textarea id="niDesc" rows="3"></textarea></div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;">
+      <button onclick="closeModal()">取消</button>
+      <button class="primary" onclick="submitNewItem()">创建工作项</button>
+    </div>
+  `);
+}
+
+async function submitNewItem() {
+  try {
+    await api('/api/items', {
+      method: 'POST',
+      body: JSON.stringify({
+        project_id: state.activeProjectId,
+        title: document.getElementById('niTitle').value.trim(),
+        kind: document.getElementById('niKind').value,
+        status: document.getElementById('niStatus').value,
+        priority: document.getElementById('niPriority').value,
+        assignee: document.getElementById('niAssignee').value.trim(),
+        milestone_id: document.getElementById('niMilestone').value || null,
+        due_date: document.getElementById('niDue').value || null,
+        description: document.getElementById('niDesc').value
+      })
+    });
+    closeModal();
+    toast('工作项已创建');
+    await loadAll();
+  } catch (e) { toast(e.message); }
+}
+
+function openMilestoneModal() {
+  openModal(`
+    <h3 style="margin:0;">新建里程碑</h3>
+    <div class="field"><label>里程碑名称</label><input id="nmTitle" placeholder="例如 v1.0 正式发布" /></div>
+    <div class="field"><label>截止日期</label><input id="nmDue" type="date" /></div>
+    <div class="field"><label>说明</label><textarea id="nmDesc" rows="3"></textarea></div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;">
+      <button onclick="closeModal()">取消</button>
+      <button class="primary" onclick="submitNewMilestone()">创建</button>
+    </div>
+  `);
+}
+
+async function submitNewMilestone() {
+  try {
+    await api('/api/milestones', {
+      method: 'POST',
+      body: JSON.stringify({
+        project_id: state.activeProjectId,
+        title: document.getElementById('nmTitle').value.trim(),
+        due_date: document.getElementById('nmDue').value || null,
+        description: document.getElementById('nmDesc').value
+      })
+    });
+    closeModal();
+    toast('里程碑已创建');
+    await loadAll();
+  } catch (e) { toast(e.message); }
+}
+
+function openTestCaseModal(defaultItemId = '') {
+  const itemOpts = '<option value="">不关联具体工作项</option>' + state.items.map(i =>
+    `<option value="${esc(i.id)}" ${i.id === defaultItemId ? 'selected' : ''}>${esc(i.seq_key)} · ${esc(i.title)}</option>`
+  ).join('');
+  openModal(`
+    <h3 style="margin:0;">新建测试用例</h3>
+    <div class="field"><label>用例标题</label><input id="ntTitle" placeholder="验证某某功能正常通过" /></div>
+    <div class="field"><label>关联工作项</label><select id="ntItem">${itemOpts}</select></div>
+    <div class="field"><label>测试步骤</label><textarea id="ntSteps" rows="3"></textarea></div>
+    <div class="field"><label>预期结果</label><input id="ntExpected" /></div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;">
+      <button onclick="closeModal()">取消</button>
+      <button class="primary" onclick="submitNewTestCase()">保存用例</button>
+    </div>
+  `);
+}
+
+async function submitNewTestCase() {
+  try {
+    await api('/api/testcases', {
+      method: 'POST',
+      body: JSON.stringify({
+        project_id: state.activeProjectId,
+        item_id: document.getElementById('ntItem').value || null,
+        title: document.getElementById('ntTitle').value.trim(),
+        steps: document.getElementById('ntSteps').value,
+        expected: document.getElementById('ntExpected').value
+      })
+    });
+    closeModal();
+    toast('测试用例已保存');
+    await loadAll();
+  } catch (e) { toast(e.message); }
+}
+
+async function seedDemo() {
+  try {
+    await api('/api/demo/seed', { method: 'POST' });
+    toast('示例项目已导入');
+    await loadAll();
+  } catch (e) { toast(e.message); }
+}
+
+initTheme();
+loadAll();
+</script>
+</body>
+</html>
