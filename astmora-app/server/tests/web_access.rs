@@ -13,7 +13,6 @@ use astmora_server::{
     http::{router_with_browser_and_web_access, AppState},
     llm::{LlmHub, LlmStore},
     memory::MemoryStore,
-    projects::ProjectStore,
     runtime::{CompactPolicy, Runtime, RuntimeMode},
     web_access::ServerWebAccess,
 };
@@ -38,7 +37,7 @@ async fn spawn_test_server() -> (SocketAddr, ServerWebAccess, tempfile::TempDir)
     let collab = CollabStore::from_shared(shared_db.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared_db.clone()).unwrap();
-    let projects = ProjectStore::from_shared(shared_db.clone(), None).unwrap();
+    let shared_db_state = shared_db.clone();
     let credentials = CredentialStore::from_shared(paths.data_dir(), shared_db).unwrap();
     let capabilities = CapabilityRegistry::discover(dir.path());
 
@@ -78,7 +77,7 @@ async fn spawn_test_server() -> (SocketAddr, ServerWebAccess, tempfile::TempDir)
             workspace_root: dir.path().to_path_buf(),
             bus,
             devices,
-            projects,
+            shared_db: shared_db_state,
             config,
         },
         browser,

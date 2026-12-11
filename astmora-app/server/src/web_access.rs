@@ -664,6 +664,16 @@ fn is_forbidden_web_control_route(raw_path: &str, method: &Method) -> bool {
     if norm == "/api/compute-share" || norm.starts_with("/api/compute-share/") {
         return true;
     }
+    if norm == "/api/control/invites"
+        || norm.starts_with("/api/control/invites/")
+        || norm == "/api/control/connect-code"
+        || norm.starts_with("/api/control/connect-code/")
+        || norm == "/api/control/sessions"
+        || norm.starts_with("/api/control/sessions/")
+        || norm == "/api/control/events"
+    {
+        return true;
+    }
     (norm == "/api/mesh" || norm.starts_with("/api/mesh/")) && norm != "/api/mesh/status"
 }
 
@@ -1327,30 +1337,7 @@ mod tests {
         }
     }
 
-    /// Env-var tests mutate process-global state; serialize them to avoid racing
-    /// with other tests that read `ASTMORA_WEB_ACCESS` / `ASTMORA_WEB_PORT`.
-    /// NOTE: `with_env_vars` is intentionally NOT reentrant (single lock scope,
-    /// no nesting) — nest by collecting all cases in one flat call instead.
     static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn with_env_vars(pairs: &[(&str, Option<&str>)], body: impl FnOnce()) {
-        let _guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut saved: Vec<(String, Option<String>)> = Vec::new();
-        for (key, value) in pairs {
-            saved.push(((*key).to_owned(), std::env::var(key).ok()));
-            match value {
-                Some(v) => std::env::set_var(key, v),
-                None => std::env::remove_var(key),
-            }
-        }
-        body();
-        for (key, value) in saved {
-            match value {
-                Some(v) => std::env::set_var(&key, v),
-                None => std::env::remove_var(&key),
-            }
-        }
-    }
 
     #[test]
     fn web_access_env_disabled_matches_kill_switch_values() {

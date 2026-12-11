@@ -30,6 +30,7 @@ pub(crate) fn default_workspace(home: &Path) -> Option<PathBuf> {
     canonicalize_workspace(home).ok()
 }
 
+#[cfg(test)]
 pub(crate) fn hello_body(client_id: &str, name: &str, workspace: Option<&Path>) -> Value {
     let mut hello = json!({
         "type": "hello",

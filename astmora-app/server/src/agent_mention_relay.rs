@@ -169,7 +169,8 @@ fn mention_positions(text: &str) -> Vec<usize> {
 ///   `Astmora 项目负责人`, `测试商城项目负责人`) longest-prefix-match directly,
 ///   so `@Astmora 项目负责人 请推进` and `@测试商城项目负责人请收口` both hit.
 pub fn resolve_mentions(text: &str, agents: &[GroupAgentView]) -> Vec<(String, String)> {
-    let cleaned = strip_code_blocks(text);
+    let visible = crate::group_logic::strip_invisible_controls(text);
+    let cleaned = strip_code_blocks(&visible);
     let lower = cleaned.to_lowercase();
     let aliases = build_roster_aliases(agents);
     let mut out: Vec<(String, String)> = Vec::new();
@@ -577,5 +578,17 @@ mod tests {
         );
         assert!(!back_eval.should_trigger);
         assert_eq!(back_eval.block_reason.as_deref(), Some("chain_actor_loop"));
+    }
+
+    #[test]
+    fn resolve_mentions_ignores_zero_width_and_bidi_controls() {
+        let r = roster();
+        let text = "请 @\u{200b}proj-astmora 和 @proj-\u{200b}astmora 还有 @\u{202e}产品体验官 看下";
+        let resolved = resolve_mentions(text, &r);
+        assert_eq!(resolved.len(), 2);
+        assert!(resolved.iter().any(|(_, id)| id == "proj-astmora"));
+        assert!(resolved
+            .iter()
+            .any(|(_, id)| id == "product-experience-officer"));
     }
 }

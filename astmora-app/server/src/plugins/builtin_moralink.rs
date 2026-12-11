@@ -592,6 +592,7 @@ impl BuiltinMoraLinkPluginManager {
             scripts: Vec::new(),
             has_skill_doc: true,
             has_remote_service: false,
+            has_bundled_ui: false,
         };
 
         let mut config_values = BTreeMap::new();
@@ -643,10 +644,12 @@ impl BuiltinMoraLinkPluginManager {
                     attention_count: 1,
                     quick_enable_supported: false,
                     external_links,
+                    nav_entry: None,
                     config_values,
                     error: Some(err_msg),
                 },
                 skill_body: include_body.then(|| spec.skill_md.to_owned()),
+                html_body: None,
             };
         }
 
@@ -703,10 +706,12 @@ impl BuiltinMoraLinkPluginManager {
                     attention_count: 0,
                     quick_enable_supported: true,
                     external_links,
+                    nav_entry: None,
                     config_values,
                     error: None,
                 },
                 skill_body: include_body.then(|| spec.skill_md.to_owned()),
+                html_body: None,
             };
         }
 
@@ -793,10 +798,12 @@ impl BuiltinMoraLinkPluginManager {
                 attention_count,
                 quick_enable_supported: true,
                 external_links,
+                nav_entry: None,
                 config_values,
                 error: st.error.clone(),
             },
             skill_body: include_body.then(|| spec.skill_md.to_owned()),
+            html_body: None,
         }
     }
 }

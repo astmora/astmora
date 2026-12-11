@@ -1,4 +1,10 @@
-use astmora_mesh::PairInviteMode;
+use astmora_mesh::{
+    proto::{
+        CreateMeshGroupInviteRequest, CreateMeshGroupRequest, MeshGroupRole,
+        UpdateMeshGroupRequest,
+    },
+    PairInviteMode,
+};
 use axum::{
     body::Bytes,
     extract::{
@@ -28,7 +34,11 @@ use uuid::Uuid;
 
 use crate::{
     llm::{AcpEvent, AcpMcpServer, AcpTurnRequest},
-    mesh::{is_authorized_mesh_rpc_peer, is_true_local_request, MeshManager, MeshPeerContext},
+    mesh::{
+        build_mesh_group_invite_qr, is_authorized_mesh_rpc_peer, is_true_local_request,
+        parse_mesh_group_join_input, MeshManager, MeshPeerContext,
+    },
+    mesh_network::{CreateJumpRuleRequest, ExitNetworkPatch, UpdateJumpRuleRequest},
     runtime::{
         patch::{commit_apply_patch, prepare_apply_patch},
         tools::{
@@ -87,6 +97,13 @@ pub struct MeshRedeemInviteBody {
 #[derive(Debug, Deserialize)]
 pub struct MeshOpenTunnelBody {
     pub node_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MeshTunUpdateBody {
+    pub enabled: bool,
+    #[serde(default)]
+    pub interface_name: Option<String>,
 }
 
 // ============================================================================
@@ -384,6 +401,25 @@ pub async fn hub_logout(
     ))
 }
 
+pub async fn hub_unbind(
+    Extension(mesh): Extension<MeshManager>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !is_true_local_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机原生客户端解绑 Astmora Hub 账号",
+        ));
+    }
+    let view = mesh
+        .hub_unbind_account()
+        .await
+        .map_err(|msg| ApiError::new(StatusCode::BAD_GATEWAY, msg))?;
+    Ok(Json(
+        serde_json::to_value(view).unwrap_or_else(|_| json!({})),
+    ))
+}
+
 pub async fn list_mesh_nodes(
     Extension(mesh): Extension<MeshManager>,
     req: Request,
@@ -563,6 +599,461 @@ pub async fn close_mesh_tunnel(
 }
 
 // ============================================================================
+// Multi-Group Device Mesh Management Endpoints (`/api/mesh/groups*`)
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+pub struct JoinMeshGroupBody {
+    pub code: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateMeshGroupMemberBody {
+    pub role: MeshGroupRole,
+}
+
+fn enrich_mesh_group_invite_value(val: &mut Value, hub_url: &str) {
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    let Some(code) = obj
+        .get("code")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    if let Some((invite_uri, qr_svg)) = build_mesh_group_invite_qr(hub_url, &code) {
+        obj.insert("invite_uri".to_owned(), Value::String(invite_uri));
+        obj.insert("qr_svg".to_owned(), Value::String(qr_svg));
+    }
+}
+
+fn enrich_mesh_group_value(val: &mut Value, hub_url: &str) {
+    if let Some(inv) = val.get_mut("active_invite") {
+        enrich_mesh_group_invite_value(inv, hub_url);
+    }
+}
+
+pub async fn list_mesh_groups(
+    Extension(mesh): Extension<MeshManager>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !is_true_local_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机原生客户端管理 Mesh 分组",
+        ));
+    }
+    let groups = mesh
+        .list_mesh_groups()
+        .await
+        .map_err(|msg| ApiError::new(StatusCode::BAD_GATEWAY, msg))?;
+    let hub_url = mesh.active_hub_url().await;
+    let group_vals: Vec<Value> = groups
+        .into_iter()
+        .map(|g| {
+            let mut v = serde_json::to_value(g).unwrap_or_else(|_| json!({}));
+            enrich_mesh_group_value(&mut v, &hub_url);
+            v
+        })
+        .collect();
+    Ok(Json(json!({ "groups": group_vals })))
+}
+
+pub async fn create_mesh_group(
+    Extension(mesh): Extension<MeshManager>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !is_true_local_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机原生客户端创建 Mesh 分组",
+        ));
+    }
+    let bytes = axum::body::to_bytes(req.into_body(), 32 * 1024)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid body: {e}")))?;
+    let body: CreateMeshGroupRequest = serde_json::from_slice(&bytes)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid json: {e}")))?;
+    let group = mesh.create_mesh_group(body).await.map_err(|msg| {
+        let code = if msg.contains("403") || msg.contains("不支持手动创建分组") {
+            StatusCode::FORBIDDEN
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        ApiError::new(code, msg)
+    })?;
+    Ok(Json(
+        serde_json::to_value(group).unwrap_or_else(|_| json!({})),
+    ))
+}
+
+pub async fn get_mesh_group(
+    Extension(mesh): Extension<MeshManager>,
+    Path(group_id): Path<String>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !is_true_local_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机原生客户端查看 Mesh 分组详情",
+        ));
+    }
+    let group_id = validate_mesh_id(&group_id, "group_id", 128)?;
+    let group = mesh
+        .get_mesh_group(&group_id)
+        .await
+        .map_err(|msg| ApiError::new(StatusCode::BAD_GATEWAY, msg))?;
+    let hub_url = mesh.active_hub_url().await;
+    let mut val = serde_json::to_value(group).unwrap_or_else(|_| json!({}));
+    enrich_mesh_group_value(&mut val, &hub_url);
+    Ok(Json(val))
+}
+
+pub async fn update_mesh_group(
+    Extension(mesh): Extension<MeshManager>,
+    Path(group_id): Path<String>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !is_true_local_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机原生客户端修改 Mesh 分组",
+        ));
+    }
+    let group_id = validate_mesh_id(&group_id, "group_id", 128)?;
+    let bytes = axum::body::to_bytes(req.into_body(), 32 * 1024)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid body: {e}")))?;
+    let body: UpdateMeshGroupRequest = serde_json::from_slice(&bytes)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid json: {e}")))?;
+    let group = mesh
+        .update_mesh_group(&group_id, body)
+        .await
+        .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?;
+    let hub_url = mesh.active_hub_url().await;
+    let mut val = serde_json::to_value(group).unwrap_or_else(|_| json!({}));
+    enrich_mesh_group_value(&mut val, &hub_url);
+    Ok(Json(val))
+}
+
+pub async fn delete_mesh_group(
+    Extension(mesh): Extension<MeshManager>,
+    Path(group_id): Path<String>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !is_true_local_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机原生客户端解散 Mesh 分组",
+        ));
+    }
+    let group_id = validate_mesh_id(&group_id, "group_id", 128)?;
+    mesh.delete_mesh_group(&group_id)
+        .await
+        .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?;
+    Ok(Json(json!({ "ok": true, "group_id": group_id })))
+}
+
+pub async fn create_mesh_group_invite(
+    Extension(mesh): Extension<MeshManager>,
+    Path(group_id): Path<String>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !is_true_local_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机原生客户端生成 Mesh 分组邀请码",
+        ));
+    }
+    let group_id = validate_mesh_id(&group_id, "group_id", 128)?;
+    let bytes = axum::body::to_bytes(req.into_body(), 16 * 1024)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid body: {e}")))?;
+    let body: CreateMeshGroupInviteRequest = if bytes.is_empty() {
+        CreateMeshGroupInviteRequest::default()
+    } else {
+        serde_json::from_slice(&bytes)
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid json: {e}")))?
+    };
+    let invite = mesh
+        .create_mesh_group_invite(&group_id, body)
+        .await
+        .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?;
+    let hub_url = mesh.active_hub_url().await;
+    let mut val = serde_json::to_value(invite).unwrap_or_else(|_| json!({}));
+    enrich_mesh_group_invite_value(&mut val, &hub_url);
+    Ok(Json(val))
+}
+
+pub async fn revoke_mesh_group_invite(
+    Extension(mesh): Extension<MeshManager>,
+    Path((group_id, invite_id)): Path<(String, String)>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !is_true_local_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机原生客户端撤销 Mesh 分组邀请码",
+        ));
+    }
+    let group_id = validate_mesh_id(&group_id, "group_id", 128)?;
+    let invite_id = validate_mesh_id(&invite_id, "invite_id", 128)?;
+    mesh.revoke_mesh_group_invite(&group_id, &invite_id)
+        .await
+        .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?;
+    Ok(Json(json!({ "ok": true, "invite_id": invite_id })))
+}
+
+pub async fn join_mesh_group(
+    Extension(mesh): Extension<MeshManager>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !is_true_local_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机原生客户端加入 Mesh 分组",
+        ));
+    }
+    let bytes = axum::body::to_bytes(req.into_body(), 16 * 1024)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid body: {e}")))?;
+    let body: JoinMeshGroupBody = serde_json::from_slice(&bytes)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid json: {e}")))?;
+    let code = validate_redeem_code(&body.code)?;
+    let (_, hub_opt) = parse_mesh_group_join_input(&code).map_err(bad_request)?;
+    if let Some(ref hub_url) = hub_opt {
+        validate_hub_url(hub_url)?;
+    }
+    let group = mesh
+        .join_mesh_group(&code)
+        .await
+        .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?;
+    let hub_url = mesh.active_hub_url().await;
+    let mut val = serde_json::to_value(group).unwrap_or_else(|_| json!({}));
+    enrich_mesh_group_value(&mut val, &hub_url);
+    Ok(Json(val))
+}
+
+pub async fn update_mesh_group_member(
+    Extension(mesh): Extension<MeshManager>,
+    Path((group_id, node_id)): Path<(String, String)>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !is_true_local_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机原生客户端管理 Mesh 分组成员角色",
+        ));
+    }
+    let group_id = validate_mesh_id(&group_id, "group_id", 128)?;
+    let node_id = validate_mesh_id(&node_id, "node_id", 128)?;
+    let bytes = axum::body::to_bytes(req.into_body(), 16 * 1024)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid body: {e}")))?;
+    let body: UpdateMeshGroupMemberBody = serde_json::from_slice(&bytes)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid json: {e}")))?;
+    let member = mesh
+        .update_mesh_group_member(&group_id, &node_id, body.role)
+        .await
+        .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?;
+    Ok(Json(
+        serde_json::to_value(member).unwrap_or_else(|_| json!({})),
+    ))
+}
+
+pub async fn remove_mesh_group_member(
+    Extension(mesh): Extension<MeshManager>,
+    Path((group_id, node_id)): Path<(String, String)>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !is_true_local_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机原生客户端移除或退出 Mesh 分组",
+        ));
+    }
+    let group_id = validate_mesh_id(&group_id, "group_id", 128)?;
+    let node_id = validate_mesh_id(&node_id, "node_id", 128)?;
+    mesh.remove_mesh_group_member(&group_id, &node_id)
+        .await
+        .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?;
+    Ok(Json(
+        json!({ "ok": true, "group_id": group_id, "node_id": node_id }),
+    ))
+}
+
+// ============================================================================
+// Mesh Network Management (Exit Node, Subnet Router & Jump Port Forwards)
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+pub struct MeshNetworkProbeBody {
+    pub jump_node_id: String,
+    pub host: String,
+    pub port: u16,
+    #[serde(default)]
+    pub purpose: astmora_mesh::ForwardPurpose,
+}
+
+fn ensure_local_network_admin(req: &Request) -> Result<(), ApiError> {
+    if req.extensions().get::<MeshPeerContext>().is_some() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "禁止通过远程 Mesh 隧道修改本机网络管理配置",
+        ));
+    }
+    Ok(())
+}
+
+pub async fn get_mesh_tun_status(
+    Extension(mesh): Extension<MeshManager>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !is_true_local_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机客户端查看虚拟网卡状态",
+        ));
+    }
+    let snap = mesh.tun_status().await;
+    Ok(Json(
+        serde_json::to_value(snap).unwrap_or_else(|_| json!({ "running": false })),
+    ))
+}
+
+pub async fn update_mesh_tun(
+    Extension(mesh): Extension<MeshManager>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !is_true_local_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机客户端开关虚拟网卡 (TUN)",
+        ));
+    }
+    let bytes = axum::body::to_bytes(req.into_body(), 16 * 1024)
+        .await
+        .map_err(|e| bad_request(format!("invalid body: {e}")))?;
+    let body: MeshTunUpdateBody = serde_json::from_slice(&bytes)
+        .map_err(|e| bad_request(format!("invalid tun config json: {e}")))?;
+    let snap = mesh
+        .set_tun_enabled(body.enabled, body.interface_name)
+        .await
+        .map_err(bad_request)?;
+    Ok(Json(
+        serde_json::to_value(snap).unwrap_or_else(|_| json!({ "running": false })),
+    ))
+}
+
+pub async fn get_mesh_network_status(
+    Extension(mesh): Extension<MeshManager>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    ensure_local_network_admin(&req)?;
+    let view = mesh.network_status().await;
+    Ok(Json(
+        serde_json::to_value(view).unwrap_or_else(|_| json!({ "ok": false })),
+    ))
+}
+
+pub async fn update_mesh_exit_network(
+    Extension(mesh): Extension<MeshManager>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    ensure_local_network_admin(&req)?;
+    let bytes = axum::body::to_bytes(req.into_body(), 64 * 1024)
+        .await
+        .map_err(|e| bad_request(format!("invalid body: {e}")))?;
+    let patch: ExitNetworkPatch = serde_json::from_slice(&bytes)
+        .map_err(|e| bad_request(format!("invalid exit config json: {e}")))?;
+    let view = mesh
+        .update_exit_network(patch)
+        .await
+        .map_err(bad_request)?;
+    Ok(Json(
+        serde_json::to_value(view).unwrap_or_else(|_| json!({ "ok": false })),
+    ))
+}
+
+pub async fn create_mesh_jump_rule(
+    Extension(mesh): Extension<MeshManager>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    ensure_local_network_admin(&req)?;
+    let bytes = axum::body::to_bytes(req.into_body(), 32 * 1024)
+        .await
+        .map_err(|e| bad_request(format!("invalid body: {e}")))?;
+    let body: CreateJumpRuleRequest = serde_json::from_slice(&bytes)
+        .map_err(|e| bad_request(format!("invalid jump rule json: {e}")))?;
+    let view = mesh.create_jump_rule(body).await.map_err(bad_request)?;
+    Ok(Json(
+        serde_json::to_value(view).unwrap_or_else(|_| json!({ "ok": false })),
+    ))
+}
+
+pub async fn update_mesh_jump_rule(
+    Extension(mesh): Extension<MeshManager>,
+    Path(rule_id): Path<String>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    ensure_local_network_admin(&req)?;
+    let rule_id = validate_mesh_id(&rule_id, "id", 128)?;
+    let bytes = axum::body::to_bytes(req.into_body(), 32 * 1024)
+        .await
+        .map_err(|e| bad_request(format!("invalid body: {e}")))?;
+    let body: UpdateJumpRuleRequest = serde_json::from_slice(&bytes)
+        .map_err(|e| bad_request(format!("invalid jump rule update json: {e}")))?;
+    let view = mesh
+        .update_jump_rule(&rule_id, body)
+        .await
+        .map_err(bad_request)?;
+    Ok(Json(
+        serde_json::to_value(view).unwrap_or_else(|_| json!({ "ok": false })),
+    ))
+}
+
+pub async fn delete_mesh_jump_rule(
+    Extension(mesh): Extension<MeshManager>,
+    Path(rule_id): Path<String>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    ensure_local_network_admin(&req)?;
+    let rule_id = validate_mesh_id(&rule_id, "id", 128)?;
+    let view = mesh
+        .delete_jump_rule(&rule_id)
+        .await
+        .map_err(bad_request)?;
+    Ok(Json(
+        serde_json::to_value(view).unwrap_or_else(|_| json!({ "ok": false })),
+    ))
+}
+
+pub async fn probe_mesh_network_target(
+    Extension(mesh): Extension<MeshManager>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    ensure_local_network_admin(&req)?;
+    let bytes = axum::body::to_bytes(req.into_body(), 16 * 1024)
+        .await
+        .map_err(|e| bad_request(format!("invalid body: {e}")))?;
+    let body: MeshNetworkProbeBody = serde_json::from_slice(&bytes)
+        .map_err(|e| bad_request(format!("invalid probe json: {e}")))?;
+    let jump_node_id = validate_mesh_id(&body.jump_node_id, "jump_node_id", 128)?;
+    if body.port == 0 {
+        return Err(bad_request("目标端口必须为 1~65535"));
+    }
+    let res = mesh
+        .probe_network_target(&jump_node_id, &body.host, body.port, body.purpose)
+        .await
+        .map_err(|msg| ApiError::new(StatusCode::BAD_GATEWAY, msg))?;
+    Ok(Json(res))
+}
+
+// ============================================================================
 // Authenticated Mesh-Peer-Only Remote Execution RPCs (Hands + Remote ACP)
 // ============================================================================
 
@@ -599,7 +1090,7 @@ pub async fn rpc_info(
     Ok(Json(json!({
         "ok": true,
         "workspace": state.workspace_root.display().to_string(),
-        "os": std::env::consts::OS,
+        "os": astmora_control::host_platform(),
         "arch": std::env::consts::ARCH,
         "hands": true,
         "full_disk": true,

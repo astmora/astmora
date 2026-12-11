@@ -45,6 +45,14 @@ pub struct StartupReconcileReport {
     pub media: MediaRebuildReport,
 }
 
+/// Stale offline pure-web device GC policy: a browser-tab device with no live
+/// connection whose `last_seen` is older than this many days is GC-eligible.
+pub const STALE_WEB_DEVICE_GC_AFTER_DAYS: i64 = 14;
+/// Hard per-cycle cap for the stale web-device GC so one maintenance run can
+/// never turn into a long transaction (381 offline devices converge over ~2
+/// cycles at 200/round, still bounded by SQLite transaction size).
+pub const STALE_WEB_DEVICE_GC_MAX_PER_CYCLE: usize = 200;
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct MarkdownWatcherStatus {
     pub active: bool,
@@ -81,6 +89,9 @@ pub struct EnduranceMaintenanceReport {
     pub experiences_graduated: usize,
     pub experience_hits_flushed: usize,
     pub vectors: VectorHealReport,
+    /// Stale offline pure-web devices removed this cycle (idempotent, capped).
+    #[serde(default)]
+    pub stale_web_devices_removed: usize,
     pub notes: Vec<String>,
 }
 
@@ -105,6 +116,9 @@ pub struct EnduranceService {
     session_sync: Option<SessionSyncService>,
     archive: Option<ArchiveStore>,
     llm_store: Option<LlmStore>,
+    /// Optional device hub for periodic stale offline web-device GC
+    /// (idempotent, capped per cycle; attached by the HTTP layer at boot).
+    devices: Option<crate::devices::DeviceHub>,
     data_dir: PathBuf,
     watcher_status: Arc<Mutex<MarkdownWatcherStatus>>,
     startup_reconcile: Arc<Mutex<Option<StartupReconcileReport>>>,
@@ -132,12 +146,20 @@ impl EnduranceService {
             session_sync,
             archive,
             llm_store,
+            devices: None,
             data_dir,
             watcher_status: Arc::new(Mutex::new(MarkdownWatcherStatus::default())),
             startup_reconcile: Arc::new(Mutex::new(None)),
             last_maintenance: Arc::new(RwLock::new(None)),
             run_lock: Arc::new(AsyncMutex::new(())),
         }
+    }
+
+    /// Attach the device hub so the periodic maintenance daemon can run the
+    /// idempotent stale offline web-device GC (`gc_stale_web_devices`).
+    /// Soft-optional: cycles proceed without it when not attached.
+    pub fn attach_devices(&mut self, devices: crate::devices::DeviceHub) {
+        self.devices = Some(devices);
     }
 
     pub async fn status(&self) -> EnduranceStatus {
@@ -469,6 +491,30 @@ impl EnduranceService {
         // 7. Silent vector self-healing when high-dimensional remote embedder is reachable
         let vectors = self.heal_vectors(&mut notes).await;
 
+        // 8. Idempotent stale offline pure-web device GC (14d+ last_seen, no
+        //    live connections, never hands/control/full-disk/mesh-bound; at
+        //    most STALE_WEB_DEVICE_GC_MAX_PER_CYCLE per run so the 6h daemon
+        //    incrementally converges `devices_offline_count` without long
+        //    transactions). No-op when no device hub is attached.
+        let stale_web_devices_removed = match self.devices.as_ref() {
+            Some(devices) => match devices.gc_stale_web_devices(
+                STALE_WEB_DEVICE_GC_AFTER_DAYS,
+                STALE_WEB_DEVICE_GC_MAX_PER_CYCLE,
+            ) {
+                Ok(removed) => removed,
+                Err(err) => {
+                    notes.push(format!("stale web device gc failed: {err}"));
+                    0
+                }
+            },
+            None => 0,
+        };
+        if stale_web_devices_removed > 0 {
+            notes.push(format!(
+                "stale web devices removed: {stale_web_devices_removed}"
+            ));
+        }
+
         let report = EnduranceMaintenanceReport {
             ran_at: Utc::now().to_rfc3339(),
             duration_ms: started.elapsed().as_millis() as u64,
@@ -480,6 +526,7 @@ impl EnduranceService {
             experiences_graduated,
             experience_hits_flushed,
             vectors,
+            stale_web_devices_removed,
             notes,
         };
         *self.last_maintenance.write().await = Some(report.clone());

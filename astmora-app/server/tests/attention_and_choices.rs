@@ -31,7 +31,6 @@ use astmora_server::{
         LlmError, LlmHub, LlmStore, MessageRole, ToolCall,
     },
     memory::MemoryStore,
-    projects::ProjectStore,
     runtime::{CompactPolicy, Runtime, TurnRequest},
 };
 
@@ -217,7 +216,7 @@ fn build_test_harness(
         workspace_root: dir.path().to_path_buf(),
         bus: bus.clone(),
         devices: DeviceHub::in_memory().unwrap(),
-        projects: ProjectStore::in_memory().unwrap(),
+        shared_db: std::sync::Arc::new(std::sync::Mutex::new(rusqlite::Connection::open_in_memory().unwrap())),
         config: astmora_server::config::ConfigStore::in_memory().unwrap(),
     });
     (dir, runtime, bus, app)

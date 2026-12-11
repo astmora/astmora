@@ -76,6 +76,7 @@ fn row_to_group(row: &Row<'_>) -> rusqlite::Result<AppGroup> {
 
 fn row_to_item(row: &Row<'_>) -> rusqlite::Result<AppItem> {
     let pinned_i64: i64 = row.get(12)?;
+    let sidebar_i64: i64 = row.get(18)?;
     Ok(AppItem {
         id: row.get(0)?,
         group_id: row.get(1)?,
@@ -90,6 +91,7 @@ fn row_to_item(row: &Row<'_>) -> rusqlite::Result<AppItem> {
         accent_color: row.get(10)?,
         os_hint: row.get(11)?,
         pinned: pinned_i64 != 0,
+        pin_to_sidebar: sidebar_i64 != 0,
         sort_order: row.get(13)?,
         launch_count: row.get(14)?,
         last_launched_at: row.get(15)?,
@@ -151,6 +153,7 @@ impl AppsStore {
                 accent_color TEXT NOT NULL DEFAULT '',
                 os_hint TEXT NOT NULL DEFAULT 'all',
                 pinned INTEGER NOT NULL DEFAULT 0,
+                pin_to_sidebar INTEGER NOT NULL DEFAULT 0,
                 sort_order INTEGER NOT NULL DEFAULT 0,
                 launch_count INTEGER NOT NULL DEFAULT 0,
                 last_launched_at TEXT NOT NULL DEFAULT '',
@@ -167,6 +170,26 @@ impl AppsStore {
             "#,
         )
         .map_err(|e| format!("init apps schema: {e}"))?;
+
+        // Idempotent schema migration for existing apps.db files
+        let has_pin_to_sidebar = {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(app_items)")
+                .map_err(|e| format!("inspect app_items schema: {e}"))?;
+            let cols = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|e| format!("read app_items columns: {e}"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("collect app_items columns: {e}"))?;
+            cols.iter().any(|c| c == "pin_to_sidebar")
+        };
+        if !has_pin_to_sidebar {
+            conn.execute(
+                "ALTER TABLE app_items ADD COLUMN pin_to_sidebar INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .map_err(|e| format!("migrate app_items.pin_to_sidebar: {e}"))?;
+        }
         Ok(())
     }
 
@@ -383,7 +406,7 @@ impl AppsStore {
                     r#"
                     SELECT id, group_id, title, subtitle, kind, target, lan_url, open_mode,
                            icon_kind, icon_value, accent_color, os_hint, pinned, sort_order,
-                           launch_count, last_launched_at, created_at, updated_at
+                           launch_count, last_launched_at, created_at, updated_at, pin_to_sidebar
                     FROM app_items
                     ORDER BY sort_order ASC, created_at ASC
                     "#,
@@ -639,6 +662,7 @@ impl AppsStore {
         let accent_color = input.accent_color.unwrap_or_default().trim().to_owned();
         let os_hint = normalize_os_hint(input.os_hint.as_deref().unwrap_or("all"));
         let pinned = input.pinned.unwrap_or(false);
+        let pin_to_sidebar = input.pin_to_sidebar.unwrap_or(false);
         let sort_order = input.sort_order.unwrap_or_else(|| {
             conn.query_row(
                 "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM app_items WHERE group_id = ?1",
@@ -654,12 +678,12 @@ impl AppsStore {
             r#"
             INSERT INTO app_items (
                 id, group_id, title, subtitle, kind, target, lan_url, open_mode,
-                icon_kind, icon_value, accent_color, os_hint, pinned, sort_order,
+                icon_kind, icon_value, accent_color, os_hint, pinned, pin_to_sidebar, sort_order,
                 launch_count, last_launched_at, created_at, updated_at
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
-                ?9, ?10, ?11, ?12, ?13, ?14,
-                0, '', ?15, ?16
+                ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+                0, '', ?16, ?17
             )
             "#,
             params![
@@ -676,6 +700,7 @@ impl AppsStore {
                 accent_color,
                 os_hint,
                 if pinned { 1_i64 } else { 0_i64 },
+                if pin_to_sidebar { 1_i64 } else { 0_i64 },
                 sort_order,
                 now,
                 now
@@ -697,6 +722,7 @@ impl AppsStore {
             accent_color,
             os_hint,
             pinned,
+            pin_to_sidebar,
             sort_order,
             launch_count: 0,
             last_launched_at: String::new(),
@@ -712,7 +738,7 @@ impl AppsStore {
                 r#"
                 SELECT id, group_id, title, subtitle, kind, target, lan_url, open_mode,
                        icon_kind, icon_value, accent_color, os_hint, pinned, sort_order,
-                       launch_count, last_launched_at, created_at, updated_at
+                       launch_count, last_launched_at, created_at, updated_at, pin_to_sidebar
                 FROM app_items WHERE id = ?1
                 "#,
                 params![id],
@@ -770,6 +796,9 @@ impl AppsStore {
         if let Some(pinned) = input.pinned {
             existing.pinned = pinned;
         }
+        if let Some(pin_to_sidebar) = input.pin_to_sidebar {
+            existing.pin_to_sidebar = pin_to_sidebar;
+        }
         if let Some(order) = input.sort_order {
             existing.sort_order = order;
         }
@@ -780,9 +809,9 @@ impl AppsStore {
             UPDATE app_items SET
                 group_id = ?1, title = ?2, subtitle = ?3, kind = ?4, target = ?5,
                 lan_url = ?6, open_mode = ?7, icon_kind = ?8, icon_value = ?9,
-                accent_color = ?10, os_hint = ?11, pinned = ?12, sort_order = ?13,
-                updated_at = ?14
-            WHERE id = ?15
+                accent_color = ?10, os_hint = ?11, pinned = ?12, pin_to_sidebar = ?13,
+                sort_order = ?14, updated_at = ?15
+            WHERE id = ?16
             "#,
             params![
                 existing.group_id,
@@ -797,6 +826,7 @@ impl AppsStore {
                 existing.accent_color,
                 existing.os_hint,
                 if existing.pinned { 1_i64 } else { 0_i64 },
+                if existing.pin_to_sidebar { 1_i64 } else { 0_i64 },
                 existing.sort_order,
                 existing.updated_at,
                 id
@@ -833,7 +863,7 @@ impl AppsStore {
             r#"
             SELECT id, group_id, title, subtitle, kind, target, lan_url, open_mode,
                    icon_kind, icon_value, accent_color, os_hint, pinned, sort_order,
-                   launch_count, last_launched_at, created_at, updated_at
+                   launch_count, last_launched_at, created_at, updated_at, pin_to_sidebar
             FROM app_items WHERE id = ?1
             "#,
             params![id],
@@ -1230,5 +1260,42 @@ mod tests {
             .find(|i| i.title == "MDN")
             .expect("MDN imported");
         assert_eq!(mdn.group_id, first_group_id);
+    }
+
+    #[test]
+    fn pin_to_sidebar_persists_on_create_and_update() {
+        let store = AppsStore::open_in_memory().expect("open memory apps store");
+        let initial = store.snapshot().expect("initial");
+        let group_id = initial.groups[0].id.clone();
+
+        let created = store
+            .create_item(UpsertAppItemInput {
+                group_id,
+                title: "Grafana".into(),
+                target: "https://grafana.example.com".into(),
+                pin_to_sidebar: Some(true),
+                ..Default::default()
+            })
+            .expect("create sidebar-pinned item");
+        assert!(created.pin_to_sidebar);
+
+        let updated = store
+            .update_item(
+                &created.id,
+                UpsertAppItemInput {
+                    pin_to_sidebar: Some(false),
+                    ..Default::default()
+                },
+            )
+            .expect("unpin from sidebar");
+        assert!(!updated.pin_to_sidebar);
+
+        let snap = store.snapshot().expect("snapshot");
+        let found = snap
+            .items
+            .iter()
+            .find(|i| i.id == created.id)
+            .expect("item exists");
+        assert!(!found.pin_to_sidebar);
     }
 }

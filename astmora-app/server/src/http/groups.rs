@@ -225,18 +225,18 @@ fn percent_encode_filename(name: &str) -> String {
 
 /// Allows:
 /// 1. Physical local loopback clients (本地主机模式)
-/// 2. Same-owner Astmora Mesh clients (`MeshPeerContext { is_same_account: true }`, 接入主机模式 · 同主人多设备)
+/// 2. Same-owner / same-mesh-group Astmora Mesh clients (`peer.is_trusted_mesh()`, 接入主机模式 · 同组网设备)
 /// 3. Authenticated paired remote clients (LAN/Public `device_token` validated by `remote_auth_middleware`)
 ///
 /// Strictly rejects cross-account Mesh peers (including `group_peer` and cross-account `workbench` guests).
 fn require_group_client(req: &Request) -> Result<(), ApiError> {
     if let Some(peer) = req.extensions().get::<MeshPeerContext>() {
-        if peer.is_same_account {
+        if peer.is_trusted_mesh() {
             return Ok(());
         }
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "仅允许本机或同主人多设备访问群聊接口",
+            "仅允许本机或同组网设备访问群聊接口",
         ));
     }
     Ok(())

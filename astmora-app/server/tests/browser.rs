@@ -21,7 +21,6 @@ use astmora_server::{
     http::{router_with_browser, AppState},
     llm::{AcpRuntime, ApiLlmClient, LlmHub, LlmStore},
     memory::MemoryStore,
-    projects::ProjectStore,
     runtime::{CompactPolicy, Runtime, ToolContext},
 };
 
@@ -43,7 +42,7 @@ async fn browser_native_bridge_policy_takeover_and_security_matrix() {
     let tasks = HubTaskStore::from_shared(paths.clone(), shared.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared.clone()).unwrap();
-    let projects = ProjectStore::from_shared(shared, None).unwrap();
+    let shared_db_state = shared;
 
     let core_caps =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../astmora-core/capabilities");
@@ -75,7 +74,7 @@ async fn browser_native_bridge_policy_takeover_and_security_matrix() {
             workspace_root: ws.clone(),
             bus,
             devices,
-            projects,
+            shared_db: shared_db_state,
             config: astmora_server::config::ConfigStore::in_memory().unwrap(),
         },
         browser.clone(),
@@ -363,7 +362,7 @@ async fn browser_per_agent_http_and_tool_isolation() {
     let tasks = HubTaskStore::from_shared(paths.clone(), shared.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared.clone()).unwrap();
-    let projects = ProjectStore::from_shared(shared, None).unwrap();
+    let shared_db_state = shared;
 
     let core_caps =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../astmora-core/capabilities");
@@ -395,7 +394,7 @@ async fn browser_per_agent_http_and_tool_isolation() {
             workspace_root: ws.clone(),
             bus,
             devices,
-            projects,
+            shared_db: shared_db_state,
             config: astmora_server::config::ConfigStore::in_memory().unwrap(),
         },
         browser.clone(),

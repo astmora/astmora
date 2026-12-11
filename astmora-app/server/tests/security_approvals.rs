@@ -33,7 +33,6 @@ use astmora_server::{
         LlmError, LlmHub, LlmStore, ToolCall,
     },
     memory::MemoryStore,
-    projects::ProjectStore,
     runtime::{CompactPolicy, Runtime, SecurityPolicy, TurnRequest},
 };
 
@@ -97,7 +96,7 @@ async fn security_policy_and_interactive_approval_http_endpoints_roundtrip() {
     let tasks = HubTaskStore::from_shared(paths.clone(), shared.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared.clone()).unwrap();
-    let projects = ProjectStore::from_shared(shared, None).unwrap();
+    let shared_db_state = shared;
 
     let cap_root: PathBuf = tmp.path().join("caps");
     std::fs::create_dir_all(cap_root.join("plugins/coding")).unwrap();
@@ -154,7 +153,7 @@ async fn security_policy_and_interactive_approval_http_endpoints_roundtrip() {
         workspace_root: ws.clone(),
         bus,
         devices,
-        projects,
+        shared_db: shared_db_state,
         config: astmora_server::config::ConfigStore::in_memory().unwrap(),
     });
 
@@ -343,7 +342,7 @@ async fn plugin_review_http_endpoints_support_downgrade_allowed_decisions_and_ti
     let tasks = HubTaskStore::from_shared(paths.clone(), shared.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared.clone()).unwrap();
-    let projects = ProjectStore::from_shared(shared, None).unwrap();
+    let shared_db_state = shared;
 
     let cap_root = tmp.path().join("caps");
     let plugin_dir = cap_root.join("plugins/http-guard");
@@ -432,7 +431,7 @@ print(json.dumps({
         workspace_root: ws,
         bus,
         devices,
-        projects,
+        shared_db: shared_db_state,
         config: astmora_server::config::ConfigStore::in_memory().unwrap(),
     });
 
@@ -600,7 +599,7 @@ async fn focus_aware_decision_routing_over_websocket_and_notice_auto_clear() {
     let tasks = HubTaskStore::from_shared(paths.clone(), shared.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared.clone()).unwrap();
-    let projects = ProjectStore::from_shared(shared, None).unwrap();
+    let shared_db_state = shared;
 
     let cap_root = tmp.path().join("caps");
     std::fs::create_dir_all(cap_root.join("plugins/coding")).unwrap();
@@ -650,7 +649,7 @@ async fn focus_aware_decision_routing_over_websocket_and_notice_auto_clear() {
         workspace_root: ws_root,
         bus: bus.clone(),
         devices,
-        projects,
+        shared_db: shared_db_state,
         config: astmora_server::config::ConfigStore::in_memory().unwrap(),
     });
 

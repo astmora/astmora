@@ -3364,7 +3364,6 @@ pub async fn get_file_meta(
 ) -> Result<Json<Value>, ApiError> {
     let workspace_root = state.workspace_root.clone();
     let store = wb.store.clone();
-    let projects_store = state.projects.clone();
     let lib_store = lib.store.clone();
     let payload = run_blocking_io(move || {
         let (abs, rel) = resolve_jailed_path(&workspace_root, &query.path)?;
@@ -3393,43 +3392,14 @@ pub async fn get_file_meta(
             .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339())
             .unwrap_or_default();
 
-        // Collect lightweight cross-references from Issues & Knowledge Base
+        // Collect lightweight cross-references from Knowledge Base
         let needle = rel.to_lowercase();
         let base_name = Path::new(&rel)
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or(&rel)
             .to_lowercase();
-        let related_issues: Vec<Value> = projects_store
-            .list_tasks_global(crate::projects::GlobalTaskFilter {
-                limit: Some(200),
-                ..Default::default()
-            })
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|t| {
-                let hay = format!(
-                    "{} {} {} {}",
-                    t.title, t.description, t.project_slug, t.project_name
-                )
-                .to_lowercase();
-                hay.contains(&needle)
-                    || (!base_name.is_empty() && base_name.len() > 3 && hay.contains(&base_name))
-            })
-            .take(10)
-            .map(|t| {
-                json!({
-                    "id": t.seq,
-                    "task_id": t.id,
-                    "seq": t.seq,
-                    "project_id": t.project_id,
-                    "project_slug": t.project_slug,
-                    "title": t.title,
-                    "status": t.workflow_status,
-                    "kind": t.kind,
-                })
-            })
-            .collect();
+        let related_issues: Vec<Value> = Vec::new();
 
         let related_kb_docs: Vec<Value> = lib_store
             .list_documents(None, false)

@@ -1,5 +1,6 @@
 pub mod builtin_moralink;
 pub mod builtin_wecom;
+pub mod data_store;
 pub mod external;
 pub mod market;
 pub mod protocol;
@@ -12,6 +13,7 @@ pub use builtin_moralink::{
     PLUGIN_ID_MORALINK_OPS,
 };
 pub use builtin_wecom::{BuiltinWeComPluginManager, PLUGIN_ID_WECOM_AIBOT};
+pub use data_store::{PluginDataError, PluginDataStore, PluginKvEntry};
 pub use external::{
     ExternalPluginManager, StoredExternalPlugin, CONFIG_KEY_EXTERNAL_PLUGINS_JSON,
     EXTERNAL_PLUGINS_PROMPT_HOOK_ID,
@@ -27,6 +29,6 @@ pub use protocol::{
 };
 pub use registry::PluginRegistry;
 pub use skill_plugins::{
-    MarketInstalledMeta, SkillPluginManager, CONFIG_KEY_DISABLED_PLUGINS_JSON,
+    BundledPluginUi, MarketInstalledMeta, SkillPluginManager, CONFIG_KEY_DISABLED_PLUGINS_JSON,
     CONFIG_KEY_SKILL_PLUGIN_VALUES_JSON,
 };

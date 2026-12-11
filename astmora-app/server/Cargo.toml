@@ -19,9 +19,15 @@ path = "src/main.rs"
 name = "wechat-openilink-admin"
 path = "src/bin/wechat_openilink_admin.rs"
 
+[features]
+default = ["desktop-control", "embed-web"]
+desktop-control = ["astmora-control/desktop-host"]
+embed-web = []
+
 [dependencies]
 aes = "0.8"
 aes-gcm = "0.10"
+astmora-control = { path = "../../astmora-control", default-features = false }
 astmora-core = { path = "../../astmora-core", default-features = false }
 astmora-mesh = { path = "../../astmora-mesh" }
 async-trait = "0.1"

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Query, State},
     http::StatusCode,
     Extension, Json,
 };
@@ -14,47 +14,10 @@ use astmora_core::domain::{SessionStatus, MAIN_SESSION_ID};
 
 use crate::{
     browser::BrowserManager,
-    issues::autonomy::{
-        classify_issue_lane, parse_issue_id_from_goal, IssueAutonomyCoordinator,
-        PLAN_DEDUCTION_GOAL_PREFIX,
-    },
-    projects::{GlobalTaskFilter, ProjectTask},
     triad::TriadService,
 };
 
 use super::{ApiError, AppState};
-
-#[derive(Clone, Debug, Default)]
-struct DbProjectRow {
-    id: String,
-    slug: String,
-    name: String,
-    workspace_dir: String,
-    owner_agent_id: String,
-    reviewer_agent_id: String,
-    starred: bool,
-    open_task_count: i64,
-    total_task_count: i64,
-}
-
-#[derive(Clone, Debug, Default)]
-struct ProjectAggregate {
-    slug: String,
-    project_id: Option<String>,
-    name: String,
-    workspace_dir: String,
-    owner_agent_id: String,
-    reviewer_agent_id: String,
-    starred: bool,
-    open_task_count: i64,
-    total_task_count: i64,
-    open_issue_count: usize,
-    backlog_issue_count: usize,
-    done_issue_count: usize,
-    total_issue_count: usize,
-    active_issue_count: usize,
-    active_live_run_count: usize,
-}
 
 fn canonical_project_slug(raw: &str) -> String {
     let trimmed = raw
@@ -86,84 +49,11 @@ fn canonical_project_slug(raw: &str) -> String {
     }
 }
 
-fn parse_plan_deduction_project_slug(goal: &str) -> Option<String> {
-    let trimmed = goal.trim();
-    if !trimmed.starts_with(PLAN_DEDUCTION_GOAL_PREFIX) {
-        return None;
-    }
-    let open = trimmed.rfind('(')?;
-    let close = trimmed[open + 1..].find(')')?;
-    let inside = trimmed[open + 1..open + 1 + close].trim();
-    let slug = canonical_project_slug(inside);
-    if slug.is_empty() {
-        None
-    } else {
-        Some(slug)
-    }
-}
-
-fn query_projects_directory(conn: &Connection) -> Vec<DbProjectRow> {
-    let mut out = Vec::new();
-    let stmt_res = conn.prepare(
-        "SELECT p.id, COALESCE(p.slug, ''), p.name, p.workspace_dir,
-                COALESCE(p.owner_agent_id, ''), COALESCE(p.reviewer_agent_id, ''),
-                p.starred,
-                (SELECT COUNT(*) FROM project_tasks t WHERE t.project_id = p.id AND t.status <> 'deleted' AND t.completed = 0) AS open_tasks,
-                (SELECT COUNT(*) FROM project_tasks t WHERE t.project_id = p.id AND t.status <> 'deleted') AS total_tasks
-         FROM projects p
-         WHERE p.is_template = 0 AND p.is_todo = 0 AND p.status <> 'deleted'
-         ORDER BY p.starred DESC, p.updated_at DESC",
-    );
-    let Ok(mut stmt) = stmt_res else {
-        return out;
-    };
-    let Ok(rows) = stmt.query_map([], |row| {
-        let id: String = row.get(0)?;
-        let raw_slug: String = row.get(1).unwrap_or_default();
-        let name: String = row.get(2).unwrap_or_default();
-        let workspace_dir: String = row.get(3).unwrap_or_default();
-        let slug = if !raw_slug.trim().is_empty() {
-            canonical_project_slug(&raw_slug)
-        } else if !workspace_dir.trim().is_empty() {
-            canonical_project_slug(&workspace_dir)
-        } else {
-            let from_name = canonical_project_slug(&name);
-            if from_name.is_empty() {
-                id.clone()
-            } else {
-                from_name
-            }
-        };
-        Ok(DbProjectRow {
-            id,
-            slug,
-            name,
-            workspace_dir,
-            owner_agent_id: row.get(4).unwrap_or_default(),
-            reviewer_agent_id: row.get(5).unwrap_or_default(),
-            starred: row.get::<_, i64>(6).unwrap_or(0) != 0,
-            open_task_count: row.get(7).unwrap_or(0),
-            total_task_count: row.get(8).unwrap_or(0),
-        })
-    }) else {
-        return out;
-    };
-    out.extend(rows.flatten());
-    out
-}
-
 #[derive(Clone, Debug, Default)]
 struct SessionLatestTrace {
     tool_name: String,
     status: String,
     created_at: String,
-}
-
-#[derive(Clone, Debug, Default)]
-struct IssueEventStats {
-    event_count: usize,
-    reject_count: usize,
-    last_event_at: String,
 }
 
 fn query_latest_session_traces(conn: &Connection) -> HashMap<(String, String), SessionLatestTrace> {
@@ -195,35 +85,6 @@ fn query_latest_session_traces(conn: &Connection) -> HashMap<(String, String), S
             status: row.3,
             created_at: row.4,
         });
-    }
-    map
-}
-
-fn query_issue_event_stats(conn: &Connection) -> HashMap<i64, IssueEventStats> {
-    let mut map: HashMap<i64, IssueEventStats> = HashMap::new();
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT task_seq, note, created_at
-         FROM project_task_events
-         ORDER BY id ASC",
-    ) else {
-        return map;
-    };
-    let Ok(rows) = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, String>(1).unwrap_or_default(),
-            row.get::<_, String>(2).unwrap_or_default(),
-        ))
-    }) else {
-        return map;
-    };
-    for (issue_id, note, created_at) in rows.flatten() {
-        let entry = map.entry(issue_id).or_default();
-        entry.event_count += 1;
-        if note.contains("复测打回") || note.contains("打回") {
-            entry.reject_count += 1;
-        }
-        entry.last_event_at = created_at;
     }
     map
 }
@@ -374,7 +235,25 @@ pub(crate) fn query_llm_health(conn: &Connection) -> Value {
                 .is_some_and(astmora_core::llm::is_quota_billing_text);
             let quota_exhausted_1h =
                 last_error_is_quota && agg.error_1h > 0 && agg.ok_1h == 0;
-            let degraded = !quota_exhausted_1h && agg.error_1h > 0 && agg.ok_1h == 0;
+            // 24h full-failure guard (hub_overview 2026-12-11 false-recovery gap):
+            // a model with zero OK calls in the last 24h, at least 5 errors, and
+            // no success after its most recent error (last_ok_at absent or older
+            // than last_error_at) must NOT be judged healthy merely because the
+            // rolling 1h window has gone quiet. It stays degraded until a fresh
+            // successful probe flips ok_24h > 0. Quota/billing exhaustion is an
+            // account-level condition (Task #62) and is excluded so gateway
+            // health stays clean.
+            let full_24h_failure = !last_error_is_quota
+                && agg.error_24h >= 5
+                && match agg.last_ok_at.as_deref() {
+                    None => true,
+                    Some(ok_at) => match agg.last_error_at.as_deref() {
+                        Some(err_at) => ok_at < err_at,
+                        None => true,
+                    },
+                };
+            let degraded = !quota_exhausted_1h
+                && ((agg.error_1h > 0 && agg.ok_1h == 0) || full_24h_failure);
             json!({
                 "model_id": model_id,
                 "total_1h": agg.total_1h,
@@ -386,6 +265,7 @@ pub(crate) fn query_llm_health(conn: &Connection) -> Value {
                 "avg_latency_ms_1h": avg_latency_ms_1h,
                 "degraded": degraded,
                 "quota_exhausted_1h": quota_exhausted_1h,
+                "full_24h_failure": full_24h_failure,
                 "last_error": agg.last_error,
                 "last_error_at": agg.last_error_at,
                 "last_ok_at": agg.last_ok_at,
@@ -613,57 +493,6 @@ fn query_background_tasks(conn: &Connection) -> (Value, Value) {
     )
 }
 
-fn query_recent_issue_feed(conn: &Connection) -> Vec<Value> {
-    let mut feed = Vec::new();
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT e.id, e.task_seq, e.task_id, e.actor, e.verb, e.from_status, e.to_status,
-                e.note, e.related_seq, e.created_at, t.title, COALESCE(p.slug, p.name, '')
-         FROM project_task_events e
-         LEFT JOIN project_tasks t ON t.id = e.task_id
-         LEFT JOIN projects p ON p.id = t.project_id
-         ORDER BY e.id DESC
-         LIMIT 24",
-    ) else {
-        return feed;
-    };
-    let Ok(rows) = stmt.query_map([], |row| {
-        let task_seq: i64 = row.get(1)?;
-        let task_id: String = row.get(2)?;
-        let verb: String = row.get(4)?;
-        let note: String = row.get::<_, String>(7).unwrap_or_default();
-        let raw_proj: String = row.get::<_, Option<String>>(11)?.unwrap_or_default();
-        let project_slug = canonical_project_slug(&raw_proj);
-        let tone = if note.contains("打回") || verb == "blocked" {
-            "warn"
-        } else if verb == "done" || note.contains("复测通过") {
-            "ok"
-        } else {
-            "info"
-        };
-        Ok(json!({
-            "id": format!("task-ev-{}", row.get::<_, i64>(0)?),
-            "kind": "issue_event",
-            "issue_id": task_seq,
-            "seq": task_seq,
-            "task_id": task_id,
-            "project_slug": if project_slug.is_empty() { Value::Null } else { json!(project_slug) },
-            "actor": row.get::<_, String>(3)?,
-            "verb": verb,
-            "from_status": row.get::<_, String>(5).unwrap_or_default(),
-            "to_status": row.get::<_, String>(6).unwrap_or_default(),
-            "note": note.chars().take(200).collect::<String>(),
-            "related_id": row.get::<_, Option<i64>>(8).unwrap_or(None),
-            "ts": row.get::<_, String>(9)?,
-            "title": row.get::<_, Option<String>>(10)?.unwrap_or_default(),
-            "tone": tone,
-        }))
-    }) else {
-        return feed;
-    };
-    feed.extend(rows.flatten());
-    feed
-}
-
 /// `GET /api/runtime/overview`
 ///
 /// Unified real-time operations snapshot combining runtime health, autonomy swimlanes,
@@ -671,105 +500,27 @@ fn query_recent_issue_feed(conn: &Connection) -> Vec<Value> {
 /// self-evolution status, background tasks, and chronological activity feed.
 pub async fn get_runtime_overview(
     State(state): State<AppState>,
-    Extension(autonomy): Extension<IssueAutonomyCoordinator>,
     Extension(triad): Extension<TriadService>,
     Extension(browser): Extension<BrowserManager>,
 ) -> Json<Value> {
     let runtime_status = state.runtime.runtime_status();
-    let autonomy_snap = autonomy.snapshot();
     let default_model = state.llm.api().default_model().to_owned();
-    let all_issues: Vec<ProjectTask> = state
-        .projects
-        .list_tasks_global(GlobalTaskFilter {
-            limit: Some(200),
-            ..Default::default()
-        })
-        .unwrap_or_default();
 
-    let (
-        db_projects,
-        latest_traces,
-        event_stats,
-        llm_health,
-        triad_db,
-        compacts,
-        schedules,
-        issue_feed,
-    ) = {
-        let db = state.projects.shared_db();
-        let conn = db.lock().unwrap_or_else(|e| e.into_inner());
-        let db_projects = query_projects_directory(&conn);
+    let (latest_traces, llm_health, triad_db, compacts, schedules) = {
+        let conn = state.shared_db.lock().unwrap_or_else(|e| e.into_inner());
         let latest_traces = query_latest_session_traces(&conn);
-        let event_stats = query_issue_event_stats(&conn);
         let llm_health = query_llm_health(&conn);
         let triad_db = query_triad_overview(&conn);
         let (compacts, schedules) = query_background_tasks(&conn);
-        let issue_feed = query_recent_issue_feed(&conn);
-        (
-            db_projects,
-            latest_traces,
-            event_stats,
-            llm_health,
-            triad_db,
-            compacts,
-            schedules,
-            issue_feed,
-        )
+        (latest_traces, llm_health, triad_db, compacts, schedules)
     };
 
-    // Build unified project registry from unified astmora.db `projects` table + agent ownership + issues.
-    let mut projects_map: BTreeMap<String, ProjectAggregate> = BTreeMap::new();
-    for p in db_projects {
-        if p.slug.is_empty() {
-            continue;
-        }
-        projects_map
-            .entry(p.slug.clone())
-            .and_modify(|agg| {
-                if agg.project_id.is_none() {
-                    agg.project_id = Some(p.id.clone());
-                }
-                if agg.name.is_empty() {
-                    agg.name = p.name.clone();
-                }
-                if agg.workspace_dir.is_empty() {
-                    agg.workspace_dir = p.workspace_dir.clone();
-                }
-                if agg.owner_agent_id.is_empty() && !p.owner_agent_id.is_empty() {
-                    agg.owner_agent_id = p.owner_agent_id.clone();
-                }
-                if agg.reviewer_agent_id.is_empty() && !p.reviewer_agent_id.is_empty() {
-                    agg.reviewer_agent_id = p.reviewer_agent_id.clone();
-                }
-                agg.starred = agg.starred || p.starred;
-                agg.open_task_count += p.open_task_count;
-                agg.total_task_count += p.total_task_count;
-            })
-            .or_insert_with(|| ProjectAggregate {
-                slug: p.slug,
-                project_id: Some(p.id),
-                name: p.name,
-                workspace_dir: p.workspace_dir,
-                owner_agent_id: p.owner_agent_id,
-                reviewer_agent_id: p.reviewer_agent_id,
-                starred: p.starred,
-                open_task_count: p.open_task_count,
-                total_task_count: p.total_task_count,
-                ..ProjectAggregate::default()
-            });
-    }
-
-    // Index all agents + active sessions + bound issue sessions + non-issue live runs across all projects.
     let agent_list = state.runtime.agents().list().unwrap_or_default();
-    let mut agent_meta: HashMap<String, (String, String, String)> = HashMap::new();
     let mut agent_primary_project: HashMap<String, String> = HashMap::new();
-    let mut active_issue_map: HashMap<i64, (String, String, String)> = HashMap::new();
-    let mut latest_issue_session: HashMap<i64, (String, String, String)> = HashMap::new();
     let mut agents_json = Vec::with_capacity(agent_list.len());
     let mut live_runs: Vec<Value> = Vec::new();
 
     for agent in &agent_list {
-        let category = agent.effective_category().to_owned();
         let owned_slugs: Vec<String> = agent
             .owned_projects
             .iter()
@@ -778,20 +529,6 @@ pub async fn get_runtime_overview(
             .collect();
         if let Some(first) = owned_slugs.first() {
             agent_primary_project.insert(agent.id.clone(), first.clone());
-        }
-        for slug in &owned_slugs {
-            let entry = projects_map
-                .entry(slug.clone())
-                .or_insert_with(|| ProjectAggregate {
-                    slug: slug.clone(),
-                    name: slug.clone(),
-                    ..ProjectAggregate::default()
-                });
-            if category == "engineering" && entry.owner_agent_id.is_empty() {
-                entry.owner_agent_id = agent.id.clone();
-            } else if category == "product" && entry.reviewer_agent_id.is_empty() {
-                entry.reviewer_agent_id = agent.id.clone();
-            }
         }
     }
 
@@ -807,10 +544,6 @@ pub async fn get_runtime_overview(
             .get(&agent.id)
             .cloned()
             .unwrap_or_default();
-        agent_meta.insert(
-            agent.id.clone(),
-            (agent.name.clone(), category.clone(), model.clone()),
-        );
 
         let sessions = state.runtime.sessions().list(&agent.id).unwrap_or_default();
         let mut active_sessions = Vec::new();
@@ -820,23 +553,6 @@ pub async fn get_runtime_overview(
             }
             let is_active = state.runtime.is_session_active(&agent.id, &sess.id);
             let updated_iso = sess.updated_at.to_rfc3339();
-            let parsed_issue_id = sess.goal.as_deref().and_then(parse_issue_id_from_goal);
-            if let Some(issue_id) = parsed_issue_id {
-                if is_active {
-                    active_issue_map.insert(
-                        issue_id,
-                        (agent.id.clone(), sess.id.clone(), updated_iso.clone()),
-                    );
-                }
-                latest_issue_session
-                    .entry(issue_id)
-                    .and_modify(|cur| {
-                        if updated_iso > cur.2 {
-                            *cur = (agent.id.clone(), sess.id.clone(), updated_iso.clone());
-                        }
-                    })
-                    .or_insert((agent.id.clone(), sess.id.clone(), updated_iso.clone()));
-            }
             if is_active {
                 let tr = latest_traces.get(&(agent.id.clone(), sess.id.clone()));
                 active_sessions.push(json!({
@@ -848,39 +564,23 @@ pub async fn get_runtime_overview(
                     "last_trace_at": tr.map(|t| t.created_at.as_str()),
                 }));
 
-                // Project non-issue live executions (chat/main/group/plan deduction) directly onto Kanban!
-                if parsed_issue_id.is_none() && !sess.id.starts_with("compact-") {
+                if !sess.id.starts_with("compact-") {
                     let goal_str = sess.goal.as_deref().unwrap_or("").trim();
-                    let plan_slug = parse_plan_deduction_project_slug(goal_str);
-                    let run_kind = if goal_str.starts_with(PLAN_DEDUCTION_GOAL_PREFIX) {
-                        "plan"
-                    } else if sess.id.starts_with("group-") {
+                    let run_kind = if sess.id.starts_with("group-") {
                         "group"
                     } else {
                         "session"
                     };
-                    let run_project_slug = plan_slug
-                        .or_else(|| {
-                            if primary_proj.is_empty() {
-                                None
-                            } else {
-                                Some(primary_proj.clone())
-                            }
-                        })
-                        .unwrap_or_else(|| "system".to_owned());
-                    let run_project_name = projects_map
-                        .get(&run_project_slug)
-                        .map(|p| p.name.clone())
-                        .unwrap_or_else(|| {
-                            if run_project_slug == "system" {
-                                "系统 / 通用".to_owned()
-                            } else {
-                                run_project_slug.clone()
-                            }
-                        });
-                    if let Some(p) = projects_map.get_mut(&run_project_slug) {
-                        p.active_live_run_count += 1;
-                    }
+                    let run_project_slug = if primary_proj.is_empty() {
+                        "system".to_owned()
+                    } else {
+                        primary_proj.clone()
+                    };
+                    let run_project_name = if run_project_slug == "system" {
+                        "系统 / 通用".to_owned()
+                    } else {
+                        run_project_slug.clone()
+                    };
                     let title = if !goal_str.is_empty() {
                         goal_str.to_owned()
                     } else if sess.id == MAIN_SESSION_ID {
@@ -917,19 +617,11 @@ pub async fn get_runtime_overview(
             } else {
                 primary_proj.clone()
             };
-            let triad_proj_name = projects_map
-                .get(&triad_slug)
-                .map(|p| p.name.clone())
-                .unwrap_or_else(|| {
-                    if triad_slug == "system" {
-                        "系统 / 通用".to_owned()
-                    } else {
-                        triad_slug.clone()
-                    }
-                });
-            if let Some(p) = projects_map.get_mut(&triad_slug) {
-                p.active_live_run_count += 1;
-            }
+            let triad_proj_name = if triad_slug == "system" {
+                "系统 / 通用".to_owned()
+            } else {
+                triad_slug.clone()
+            };
             let phase_label = baton.active_phase.as_deref().unwrap_or("running");
             live_runs.push(json!({
                 "id": format!("triad:{}", agent.id),
@@ -966,163 +658,6 @@ pub async fn get_runtime_overview(
         }));
     }
 
-    // Build per-issue runtime metadata map keyed by issue ID string.
-    let mut failure_lookup: HashMap<i64, (u32, Option<String>)> = HashMap::new();
-    for v in autonomy_snap
-        .active_lanes
-        .iter()
-        .chain(autonomy_snap.queued_issues.iter())
-    {
-        failure_lookup.insert(v.id, (v.consecutive_failures, v.last_error.clone()));
-    }
-
-    let mut issue_runtime = serde_json::Map::new();
-    for it in &all_issues {
-        let lane = classify_issue_lane(it);
-        let active_entry = active_issue_map.get(&it.seq);
-        let fallback_entry = latest_issue_session.get(&it.seq);
-        let bound = active_entry.or(fallback_entry);
-        let handler_key = it.handler.trim();
-        let (agent_name, handler_category, model) = agent_meta
-            .get(handler_key)
-            .cloned()
-            .unwrap_or_else(|| (handler_key.to_owned(), String::new(), default_model.clone()));
-        let bound_agent = bound.map(|(aid, _, _)| aid.as_str()).unwrap_or(handler_key);
-        let bound_sid = bound
-            .map(|(_, sid, _)| sid.as_str())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                let s = it.linked_session_id.trim();
-                if s.is_empty() {
-                    None
-                } else {
-                    Some(s)
-                }
-            });
-        let trace_agent = if bound.is_some() {
-            bound_agent
-        } else if !it.linked_agent_id.trim().is_empty() {
-            it.linked_agent_id.trim()
-        } else {
-            bound_agent
-        };
-        let tr =
-            bound_sid.and_then(|sid| latest_traces.get(&(trace_agent.to_owned(), sid.to_owned())));
-        let ev = event_stats.get(&it.seq);
-        let (consecutive_failures, last_error) =
-            failure_lookup.get(&it.seq).cloned().unwrap_or((0, None));
-
-        let proj_ref = if !it.project_slug.trim().is_empty() {
-            it.project_slug.as_str()
-        } else {
-            it.project_name.as_str()
-        };
-        let issue_proj_slug = canonical_project_slug(proj_ref);
-        if !issue_proj_slug.is_empty() {
-            let entry = projects_map
-                .entry(issue_proj_slug.clone())
-                .or_insert_with(|| ProjectAggregate {
-                    slug: issue_proj_slug.clone(),
-                    project_id: if it.project_id.trim().is_empty() {
-                        None
-                    } else {
-                        Some(it.project_id.clone())
-                    },
-                    name: if !it.project_name.trim().is_empty() {
-                        it.project_name.trim().to_owned()
-                    } else {
-                        proj_ref.trim().to_owned()
-                    },
-                    ..ProjectAggregate::default()
-                });
-            entry.total_issue_count += 1;
-            if it.completed
-                || matches!(
-                    it.workflow_status.as_str(),
-                    "done" | "fixed" | "dismissed" | "closed" | "duplicate"
-                )
-            {
-                entry.done_issue_count += 1;
-            } else if it.workflow_status == "backlog" {
-                entry.backlog_issue_count += 1;
-            } else {
-                entry.open_issue_count += 1;
-            }
-            if active_entry.is_some() {
-                entry.active_issue_count += 1;
-            }
-        }
-
-        issue_runtime.insert(
-            it.seq.to_string(),
-            json!({
-                "task_id": it.id,
-                "seq": it.seq,
-                "lane": lane,
-                "project_slug": if issue_proj_slug.is_empty() { Value::Null } else { json!(issue_proj_slug) },
-                "handler_category": handler_category,
-                "agent_name": agent_name,
-                "model": model,
-                "active": active_entry.is_some(),
-                "session_id": bound_sid,
-                "session_agent_id": bound.map(|(aid, _, _)| aid.as_str()).or_else(|| {
-                    let s = it.linked_agent_id.trim();
-                    if s.is_empty() { None } else { Some(s) }
-                }),
-                "last_activity_at": tr
-                    .map(|t| t.created_at.as_str())
-                    .or_else(|| bound.map(|(_, _, ts)| ts.as_str()))
-                    .or_else(|| ev.map(|e| e.last_event_at.as_str()))
-                    .unwrap_or(it.updated_at.as_str()),
-                "last_tool": tr.map(|t| t.tool_name.as_str()),
-                "last_tool_status": tr.map(|t| t.status.as_str()),
-                "event_count": ev.map(|e| e.event_count).unwrap_or(0),
-                "reject_count": ev.map(|e| e.reject_count).unwrap_or(0),
-                "consecutive_failures": consecutive_failures,
-                "last_error": last_error,
-            }),
-        );
-    }
-
-    let mut projects_list: Vec<ProjectAggregate> = projects_map.into_values().collect();
-    projects_list.sort_by(|a, b| {
-        let a_active = a.active_issue_count + a.active_live_run_count;
-        let b_active = b.active_issue_count + b.active_live_run_count;
-        b_active
-            .cmp(&a_active)
-            .then_with(|| b.open_issue_count.cmp(&a.open_issue_count))
-            .then_with(|| b.starred.cmp(&a.starred))
-            .then_with(|| {
-                (b.total_task_count as usize + b.total_issue_count)
-                    .cmp(&(a.total_task_count as usize + a.total_issue_count))
-            })
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
-    let projects_json: Vec<Value> = projects_list
-        .into_iter()
-        .map(|p| {
-            let active_run_count = p.active_issue_count + p.active_live_run_count;
-            json!({
-                "slug": p.slug,
-                "project_id": p.project_id,
-                "name": p.name,
-                "workspace_dir": p.workspace_dir,
-                "owner_agent_id": if p.owner_agent_id.is_empty() { Value::Null } else { json!(p.owner_agent_id) },
-                "reviewer_agent_id": if p.reviewer_agent_id.is_empty() { Value::Null } else { json!(p.reviewer_agent_id) },
-                "starred": p.starred,
-                "open_issue_count": p.open_issue_count,
-                "backlog_issue_count": p.backlog_issue_count,
-                "done_issue_count": p.done_issue_count,
-                "total_issue_count": p.total_issue_count,
-                "active_issue_count": p.active_issue_count,
-                "active_live_run_count": p.active_live_run_count,
-                "active_run_count": active_run_count,
-                "open_task_count": p.open_task_count,
-                "total_task_count": p.total_task_count,
-            })
-        })
-        .collect();
-
     live_runs.sort_by(|a, b| {
         b["updated_at"]
             .as_str()
@@ -1139,8 +674,7 @@ pub async fn get_runtime_overview(
         None => json!({ "unread_count": 0, "items": [] }),
     };
 
-    // Merge unified chronological activity feed (issue events + recent triad runs).
-    let mut activity_feed = issue_feed;
+    let mut activity_feed: Vec<Value> = Vec::new();
     if let Some(runs) = triad_db["recent_runs"].as_array() {
         for run in runs.iter().take(10) {
             let status = run["status"].as_str().unwrap_or("");
@@ -1180,11 +714,11 @@ pub async fn get_runtime_overview(
         "generated_at": Utc::now().to_rfc3339(),
         "default_model": default_model,
         "runtime": runtime_status,
-        "autonomy": autonomy_snap,
-        "projects": projects_json,
+        "autonomy": Value::Null,
+        "projects": [],
         "live_runs": live_runs,
         "agents": agents_json,
-        "issue_runtime": issue_runtime,
+        "issue_runtime": {},
         "llm_health": llm_health,
         "triad": triad_db,
         "background": {
@@ -1195,143 +729,6 @@ pub async fn get_runtime_overview(
         },
         "activity_feed": activity_feed,
     }))
-}
-
-/// `GET /api/runtime/tasks/{task_id}`
-///
-/// Detailed execution telemetry for a single unified project task (`task_xxx` or `#seq`/`seq`):
-/// bound agent sessions (active or idle) and recent trace spans (LLM turns & tool calls).
-pub async fn get_task_runtime(
-    State(state): State<AppState>,
-    Path(task_ref): Path<String>,
-) -> Result<Json<Value>, ApiError> {
-    let Some((task, events)) = state
-        .projects
-        .get_task_with_events(&task_ref)
-        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?
-    else {
-        return Err(ApiError::new(
-            StatusCode::NOT_FOUND,
-            format!("task '{task_ref}' not found"),
-        ));
-    };
-
-    let id = task.seq;
-    let lane = classify_issue_lane(&task);
-    let default_model = state.llm.api().default_model().to_owned();
-    let reject_count = events
-        .iter()
-        .filter(|e| e.note.contains("复测打回") || e.note.contains("打回"))
-        .count();
-
-    let agents = state.runtime.agents().list().unwrap_or_default();
-    let mut handler_category = String::new();
-    let mut sessions = Vec::new();
-    let mut session_keys: Vec<(String, String)> = Vec::new();
-
-    for agent in agents {
-        let model = agent
-            .model
-            .as_deref()
-            .filter(|m| !m.trim().is_empty())
-            .unwrap_or(&default_model)
-            .to_owned();
-        if agent.id == task.handler.trim() {
-            handler_category = agent.effective_category().to_owned();
-        }
-        let Ok(list) = state.runtime.sessions().list(&agent.id) else {
-            continue;
-        };
-        for sess in list {
-            if sess.status == SessionStatus::Closed || sess.status == SessionStatus::Retired {
-                continue;
-            }
-            let matches_goal = sess.goal.as_deref().and_then(parse_issue_id_from_goal) == Some(id);
-            let matches_linked = !task.linked_session_id.trim().is_empty()
-                && sess.id == task.linked_session_id.trim()
-                && (task.linked_agent_id.trim().is_empty()
-                    || agent.id == task.linked_agent_id.trim());
-            if matches_goal || matches_linked {
-                let active = state.runtime.is_session_active(&agent.id, &sess.id);
-                session_keys.push((agent.id.clone(), sess.id.clone()));
-                sessions.push(json!({
-                    "agent_id": agent.id,
-                    "agent_name": agent.name,
-                    "category": agent.effective_category(),
-                    "model": model,
-                    "session_id": sess.id,
-                    "goal": sess.goal,
-                    "active": active,
-                    "updated_at": sess.updated_at.to_rfc3339(),
-                }));
-            }
-        }
-    }
-    sessions.sort_by(|a, b| {
-        b["active"]
-            .as_bool()
-            .unwrap_or(false)
-            .cmp(&a["active"].as_bool().unwrap_or(false))
-            .then_with(|| {
-                b["updated_at"]
-                    .as_str()
-                    .unwrap_or("")
-                    .cmp(a["updated_at"].as_str().unwrap_or(""))
-            })
-    });
-
-    let mut traces = Vec::new();
-    if !session_keys.is_empty() {
-        let db = state.projects.shared_db();
-        let conn = db.lock().unwrap_or_else(|e| e.into_inner());
-        let stmt_res = conn.prepare(
-            "SELECT span_id, agent_id, session_id, round, kind, name, status,
-                    duration_ms, error_code, created_at
-             FROM trace_spans
-             WHERE agent_id = ?1 AND session_id = ?2
-             ORDER BY id DESC
-             LIMIT 30",
-        );
-        if let Ok(mut stmt) = stmt_res {
-            for (aid, sid) in &session_keys {
-                if let Ok(rows) = stmt.query_map(params![aid, sid], |row| {
-                    Ok(json!({
-                        "span_id": row.get::<_, String>(0)?,
-                        "agent_id": row.get::<_, String>(1)?,
-                        "session_id": row.get::<_, String>(2)?,
-                        "round": row.get::<_, i64>(3).unwrap_or(0),
-                        "kind": row.get::<_, String>(4)?,
-                        "name": row.get::<_, String>(5)?,
-                        "status": row.get::<_, String>(6)?,
-                        "duration_ms": row.get::<_, Option<i64>>(7).unwrap_or(None),
-                        "error_code": row.get::<_, Option<String>>(8).unwrap_or(None),
-                        "created_at": row.get::<_, String>(9)?,
-                    }))
-                }) {
-                    traces.extend(rows.flatten());
-                }
-            }
-        }
-    }
-    traces.sort_by(|a, b| {
-        b["created_at"]
-            .as_str()
-            .unwrap_or("")
-            .cmp(a["created_at"].as_str().unwrap_or(""))
-    });
-    traces.truncate(30);
-
-    Ok(Json(json!({
-        "ok": true,
-        "task_id": task.id,
-        "seq": id,
-        "issue_id": id,
-        "lane": lane,
-        "handler_category": handler_category,
-        "reject_count": reject_count,
-        "sessions": sessions,
-        "traces": traces,
-    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1386,8 +783,7 @@ pub async fn get_session_traces(
 
     let mut traces = Vec::new();
     {
-        let db = state.projects.shared_db();
-        let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = state.shared_db.lock().unwrap_or_else(|e| e.into_inner());
         let stmt_res = conn.prepare(
             "SELECT span_id, agent_id, session_id, round, kind, name, status,
                     duration_ms, error_code, created_at
@@ -1505,5 +901,153 @@ mod llm_health_quota_tests {
             "non-quota error-only model must still be degraded"
         );
         assert_eq!(broken["quota_exhausted_1h"].as_bool(), Some(false));
+    }
+
+    #[test]
+    fn full_24h_failure_model_stays_degraded_after_quiet_1h_window() {
+        // 24h full-failure guard (hub_overview 2026-12-11 false-recovery gap):
+        // `qwen4-35b-heretic`-shaped model — 15 calls in 24h, ALL errors,
+        // last_ok_at older than last_error_at, and the rolling 1h window is
+        // quiet (0 calls) — must stay `degraded` + `full_24h_failure` so
+        // llm_healthy_models keeps excluding it. Recovery requires a fresh
+        // successful call (ok_24h > 0).
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute(
+            "CREATE TABLE llm_call_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                agent_id TEXT, window_id TEXT,
+                model_id TEXT NOT NULL, provider_id TEXT NOT NULL,
+                prompt_tokens INTEGER, completion_tokens INTEGER, cached_tokens INTEGER,
+                latency_ms INTEGER NOT NULL, status TEXT NOT NULL,
+                error_message TEXT, request_body TEXT, response_body TEXT,
+                created_at TEXT NOT NULL)",
+            [],
+        )
+        .unwrap();
+
+        // Seed 15 errors spread over the 24h window (oldest first so MAX()
+        // semantics match production), and one success 20h ago (BEFORE the
+        // last error) so last_ok_at < last_error_at.
+        for hours_ago in [20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2] {
+            let offset = format!("-{hours_ago} hours");
+            conn.execute(
+                "INSERT INTO llm_call_logs (model_id, provider_id, latency_ms, status, error_message, created_at)
+                 VALUES ('qwen4-35b-heretic', 'p', 10, 'error', 'HTTP 502: Bad Gateway', strftime('%Y-%m-%dT%H:%M:%SZ','now', ?1))",
+                rusqlite::params![offset],
+            )
+            .unwrap();
+        }
+        // A success 22h ago (older than every error above): ok_24h = 1 but
+        // last_ok_at < last_error_at → still full_24h_failure.
+        conn.execute(
+            "INSERT INTO llm_call_logs (model_id, provider_id, latency_ms, status, error_message, created_at)
+             VALUES ('qwen4-35b-heretic', 'p', 10, 'ok', NULL, strftime('%Y-%m-%dT%H:%M:%SZ','now','-22 hours'))",
+            [],
+        )
+        .unwrap();
+
+        let health = query_llm_health(&conn);
+        let model = find_model(&health, "qwen4-35b-heretic");
+
+        assert_eq!(model["error_24h"].as_i64(), Some(19));
+        assert_eq!(model["ok_24h"].as_i64(), Some(1));
+        assert_eq!(model["total_1h"].as_i64(), Some(0), "1h window is quiet");
+        assert_eq!(model["error_1h"].as_i64(), Some(0));
+        assert_eq!(
+            model["full_24h_failure"].as_bool(),
+            Some(true),
+            "ok_24h>0 but last_ok_at predates last_error_at → still full failure"
+        );
+        assert_eq!(
+            model["degraded"].as_bool(),
+            Some(true),
+            "model must NOT be judged healthy merely because the 1h window went quiet"
+        );
+
+        // Recovery path: a fresh successful call AFTER the last error flips the
+        // guard off (last_ok_at > last_error_at && ok_24h > 0).
+        conn.execute(
+            "INSERT INTO llm_call_logs (model_id, provider_id, latency_ms, status, error_message, created_at)
+             VALUES ('qwen4-35b-heretic', 'p', 10, 'ok', NULL, strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+            [],
+        )
+        .unwrap();
+        let health2 = query_llm_health(&conn);
+        let model2 = find_model(&health2, "qwen4-35b-heretic");
+        assert_eq!(model2["full_24h_failure"].as_bool(), Some(false));
+        assert_eq!(
+            model2["degraded"].as_bool(),
+            Some(false),
+            "fresh successful probe restores the model"
+        );
+
+        // Healthy-model non-regression: steady ok traffic stays non-degraded
+        // and never trips the 24h guard.
+        seed_call_log(&conn, "glm-5.3", "ok", None);
+        let health3 = query_llm_health(&conn);
+        let glm = find_model(&health3, "glm-5.3");
+        assert_eq!(glm["degraded"].as_bool(), Some(false));
+        assert_eq!(glm["full_24h_failure"].as_bool(), Some(false));
+    }
+
+    #[test]
+    fn full_24h_failure_threshold_requires_five_errors_and_excludes_quota() {
+        // Boundary protection: fewer than 5 errors in the window must NOT trip
+        // the guard (transient blips stay governed by the 1h window only), and
+        // quota-class failures are excluded (account-level, Task #62).
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute(
+            "CREATE TABLE llm_call_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                agent_id TEXT, window_id TEXT,
+                model_id TEXT NOT NULL, provider_id TEXT NOT NULL,
+                prompt_tokens INTEGER, completion_tokens INTEGER, cached_tokens INTEGER,
+                latency_ms INTEGER NOT NULL, status TEXT NOT NULL,
+                error_message TEXT, request_body TEXT, response_body TEXT,
+                created_at TEXT NOT NULL)",
+            [],
+        )
+        .unwrap();
+
+        // Blip: only 4 errors (threshold is >= 5), all 24h, quiet 1h.
+        for hours_ago in [6, 5, 4, 3] {
+            let offset = format!("-{hours_ago} hours");
+            conn.execute(
+                "INSERT INTO llm_call_logs (model_id, provider_id, latency_ms, status, error_message, created_at)
+                 VALUES ('blip-model', 'p', 10, 'error', 'HTTP 502: Bad Gateway', strftime('%Y-%m-%dT%H:%M:%SZ','now', ?1))",
+                rusqlite::params![offset],
+            )
+            .unwrap();
+        }
+        // Quota wall: 10 quota-class errors, quiet 1h → quota_exhausted_1h path,
+        // NOT gateway degraded, and full_24h_failure must stay false.
+        for _ in 0..10 {
+            seed_call_log(
+                &conn,
+                "quota-wall",
+                "error",
+                Some("HTTP 500: {\"error\":{\"message\":\"已达到 Token Plan 用量上限 (2056)\"}}"),
+            );
+        }
+
+        let health = query_llm_health(&conn);
+
+        let blip = find_model(&health, "blip-model");
+        assert_eq!(blip["error_24h"].as_i64(), Some(4));
+        assert_eq!(
+            blip["full_24h_failure"].as_bool(),
+            Some(false),
+            "4 errors is below the >=5 threshold; the quiet 1h window alone must not trip the guard"
+        );
+        assert_eq!(blip["degraded"].as_bool(), Some(false));
+
+        let quota = find_model(&health, "quota-wall");
+        assert_eq!(
+            quota["full_24h_failure"].as_bool(),
+            Some(false),
+            "quota-class failures are account-level and excluded from the 24h gateway guard"
+        );
+        assert_eq!(quota["degraded"].as_bool(), Some(false));
+        assert_eq!(quota["quota_exhausted_1h"].as_bool(), Some(true));
     }
 }

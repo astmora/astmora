@@ -31,7 +31,6 @@ use astmora_server::{
         LlmError, LlmHub, LlmStore, ToolCall,
     },
     memory::MemoryStore,
-    projects::ProjectStore,
     runtime::{CompactPolicy, Runtime, RuntimeEvent, SecurityPolicy, TurnRequest},
 };
 
@@ -99,7 +98,7 @@ async fn credentials_http_crud_reveal_connectivity_test_and_audit() {
     let tasks = HubTaskStore::from_shared(paths.clone(), shared.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared.clone()).unwrap();
-    let projects = ProjectStore::from_shared(shared.clone(), None).unwrap();
+    let shared_db_state = shared.clone();
     let config = ConfigStore::from_shared(shared.clone()).unwrap();
     let creds = CredentialStore::from_shared(paths.data_dir(), shared).unwrap();
 
@@ -132,7 +131,7 @@ async fn credentials_http_crud_reveal_connectivity_test_and_audit() {
         workspace_root: dir.path().to_path_buf(),
         bus,
         devices,
-        projects,
+        shared_db: shared_db_state,
         config,
     });
 
@@ -359,7 +358,7 @@ async fn credential_requests_http_list_submit_existing_and_cancel() {
     let tasks = HubTaskStore::from_shared(paths.clone(), shared.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared.clone()).unwrap();
-    let projects = ProjectStore::from_shared(shared.clone(), None).unwrap();
+    let shared_db_state = shared.clone();
     let config = ConfigStore::from_shared(shared.clone()).unwrap();
     let creds = CredentialStore::from_shared(paths.data_dir(), shared).unwrap();
 
@@ -458,7 +457,7 @@ async fn credential_requests_http_list_submit_existing_and_cancel() {
         workspace_root: dir.path().to_path_buf(),
         bus,
         devices,
-        projects,
+        shared_db: shared_db_state,
         config,
     });
 

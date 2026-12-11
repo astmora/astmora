@@ -34,7 +34,6 @@ use astmora_server::{
     memory::MemoryStore,
     mesh::MeshManager,
     moralink::MoraLinkBridge,
-    projects::ProjectStore,
     runtime::{CompactPolicy, Runtime, RuntimeMode},
     web_access::ServerWebAccess,
     wecom::WeComBridge,
@@ -166,7 +165,7 @@ async fn wecom_aibot_long_connection_e2e() {
     let collab = CollabStore::from_shared(shared_db.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared_db.clone()).unwrap();
-    let projects = ProjectStore::from_shared(shared_db, None).unwrap();
+    let shared_db_state = shared_db;
     let capabilities = CapabilityRegistry::discover(&workspace_root);
 
     let runtime = Runtime::from_llm_hub(
@@ -206,7 +205,7 @@ async fn wecom_aibot_long_connection_e2e() {
             workspace_root,
             bus,
             devices,
-            projects,
+            shared_db: shared_db_state,
             config,
         },
         browser_mgr,

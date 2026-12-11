@@ -1010,9 +1010,14 @@ async fn wait_until_generation_changes(gen_rx: &mut watch::Receiver<u64>, expect
 pub(crate) fn friendly_tool_label(tool_name: &str) -> &'static str {
     match tool_name {
         "hub_overview" => "正在盘点全局态势",
+        "hub_briefing" => "正在获取全局简报",
+        "brain_dispatch" => "正在调度执行脑处理",
+        "decision_resolve" => "正在提交决策处理",
+        "directive_report" => "正在向主脑汇报结果",
         "hub_orchestrate" => "正在委派专家处理",
-        "hub_manage_tasks" | "project_tasks" => "正在查看任务看板",
-        "hub_manage_projects" => "正在查看项目状态",
+        "hub_queue" => "正在调度任务队列",
+        "hub_companion" => "正在查阅陪伴记忆与天气",
+        "hub_evolve" => "正在检视系统自进化",
         "hub_manage_experts" | "agent_foundry" => "正在调度专家团队",
         "hub_manage_plugins" | "capability_registry" => "正在检索插件与能力",
         "hub_strategic_mind" => "正在查阅战略规划",
@@ -1369,7 +1374,6 @@ mod tests {
                 LlmClient, LlmError, LlmHub, LlmStore, LlmStreamEvent,
             },
             memory::MemoryStore,
-            projects::ProjectStore,
             runtime::{CompactPolicy, Runtime},
         };
 
@@ -1486,7 +1490,7 @@ mod tests {
             workspace_root: dir.path().to_path_buf(),
             bus: AttentionBus::in_memory().unwrap(),
             devices: DeviceHub::in_memory().unwrap(),
-            projects: ProjectStore::in_memory().unwrap(),
+            shared_db: std::sync::Arc::new(std::sync::Mutex::new(rusqlite::Connection::open_in_memory().unwrap())),
             config: ConfigStore::in_memory().unwrap(),
         };
         for (key, value) in [

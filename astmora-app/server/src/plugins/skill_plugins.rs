@@ -7,6 +7,7 @@ use std::{
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::{
     capability::{infer_capability_category, SkillDoc},
@@ -19,7 +20,9 @@ use crate::{
 };
 
 use super::protocol::{
-    PluginBadge, PluginBadgeTone, PluginCapability, PluginConfigField, PluginManifest,
+    normalize_nav_open_mode, sanitize_bridge_scopes, validate_html_entry_path,
+    validate_nav_http_url, PluginBadge, PluginBadgeTone, PluginCapability, PluginConfigField,
+    PluginExternalLink, PluginFieldOption, PluginFieldType, PluginManifest, PluginNavEntry,
     PluginRecord, PluginStatusSnapshot, PluginTone, UpdatePluginConfigRequest,
     UpsertSkillPluginRequest, PLUGIN_PROTOCOL_SCHEMA_VERSION,
 };
@@ -37,11 +40,23 @@ const RESERVED_SKILL_PLUGIN_IDS: &[&str] = &[
     "moralink",
 ];
 const MAX_SKILL_BODY_BYTES: usize = 256 * 1024;
+const MAX_HTML_BODY_BYTES: usize = 1024 * 1024;
+const MAX_UI_ASSET_BYTES: usize = 2 * 1024 * 1024;
+const MAX_BUNDLED_HTML_BYTES: usize = 4 * 1024 * 1024;
 const MAX_METADATA_FILE_BYTES: usize = 256 * 1024;
 const MAX_TOOLS: usize = 64;
 const MAX_CONFIG_FIELDS: usize = 32;
 const MAX_FREEFORM_VALUES: usize = 64;
 const MAX_VALUE_JSON_BYTES: usize = 16 * 1024;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct BundledPluginUi {
+    pub plugin_id: String,
+    pub entry: String,
+    pub html: String,
+    pub sha256: String,
+    pub bridge_scopes: Vec<String>,
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct MarketInstalledMeta {
@@ -81,6 +96,8 @@ struct SkillPluginYaml {
     required_tools: Vec<String>,
     #[serde(default)]
     config_schema: Vec<PluginConfigField>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    nav_entry: Option<PluginNavEntry>,
 }
 
 fn default_plugin_yaml_schema() -> u32 {
@@ -102,8 +119,12 @@ struct DiscoveredSkillPlugin {
     tools: Vec<String>,
     scripts: Vec<String>,
     body: String,
+    has_skill_doc: bool,
+    nav_entry: Option<PluginNavEntry>,
+    has_bundled_ui: bool,
     market_meta: Option<MarketInstalledMeta>,
     dir_path: Option<PathBuf>,
+    plugin_root_dir: Option<PathBuf>,
 }
 
 fn skill_credential_id(plugin_id: &str) -> String {
@@ -157,6 +178,336 @@ fn is_non_empty_json_value(v: &Value) -> bool {
         Value::Object(map) => !map.is_empty(),
         Value::Bool(_) | Value::Number(_) => true,
     }
+}
+
+fn sanitize_nav_entry(raw: PluginNavEntry) -> Result<PluginNavEntry, String> {
+    let raw_html_entry = raw
+        .html_entry
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (url, lan_url, html_entry, bridge_scopes, open_mode) = if let Some(entry) = raw_html_entry
+    {
+        let clean_entry = validate_html_entry_path(entry)?;
+        let mut scopes = sanitize_bridge_scopes(&raw.bridge_scopes)?;
+        if scopes.is_empty() {
+            scopes.push("storage".to_owned());
+        }
+        let clean_url = if raw.url.trim().is_empty() {
+            String::new()
+        } else {
+            validate_nav_http_url(&raw.url)?
+        };
+        (clean_url, None, Some(clean_entry), scopes, "embed".to_owned())
+    } else {
+        let url = validate_nav_http_url(&raw.url)?;
+        let lan_url = match raw.lan_url.as_deref().map(str::trim) {
+            Some(s) if !s.is_empty() => Some(validate_nav_http_url(s)?),
+            _ => None,
+        };
+        let scopes = sanitize_bridge_scopes(&raw.bridge_scopes)?;
+        (
+            url,
+            lan_url,
+            None,
+            scopes,
+            normalize_nav_open_mode(&raw.open_mode),
+        )
+    };
+
+    let title = raw
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(120).collect::<String>());
+    let icon = raw
+        .icon
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(512).collect::<String>());
+    let accent_color = raw
+        .accent_color
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(32).collect::<String>());
+    Ok(PluginNavEntry {
+        url,
+        html_entry,
+        bridge_scopes,
+        lan_url,
+        title,
+        icon,
+        open_mode,
+        show_in_sidebar: raw.show_in_sidebar,
+        app_chrome: raw.app_chrome,
+        accent_color,
+    })
+}
+
+fn build_default_nav_config_schema(nav: &PluginNavEntry) -> Vec<PluginConfigField> {
+    let mut fields = Vec::new();
+    if nav.html_entry.is_none() {
+        fields.push(PluginConfigField {
+            key: "nav_url".to_owned(),
+            label: "外部链接地址".to_owned(),
+            field_type: PluginFieldType::Url,
+            required: true,
+            secret: false,
+            placeholder: Some("https://example.com".to_owned()),
+            help: Some("点击左侧导航栏图标时加载的目标网址".to_owned()),
+            default_value: Some(json!(nav.url)),
+            options: Vec::new(),
+        });
+        fields.push(PluginConfigField {
+            key: "nav_lan_url".to_owned(),
+            label: "内网直连地址（可选）".to_owned(),
+            field_type: PluginFieldType::Url,
+            required: false,
+            secret: false,
+            placeholder: Some("http://192.168.1.10:8080".to_owned()),
+            help: Some("局域网环境下可自动优先使用内网地址".to_owned()),
+            default_value: nav.lan_url.as_ref().map(|s| json!(s)),
+            options: Vec::new(),
+        });
+    }
+    fields.push(PluginConfigField {
+        key: "nav_title".to_owned(),
+        label: "导航显示名称".to_owned(),
+        field_type: PluginFieldType::Text,
+        required: false,
+        secret: false,
+        placeholder: Some("留空默认使用插件名称".to_owned()),
+        help: None,
+        default_value: nav.title.as_ref().map(|s| json!(s)),
+        options: Vec::new(),
+    });
+    fields.push(PluginConfigField {
+        key: "nav_icon".to_owned(),
+        label: "导航图标（图标名 / Emoji / 图片 URL）".to_owned(),
+        field_type: PluginFieldType::Text,
+        required: false,
+        secret: false,
+        placeholder: Some("例如 globe、code、🚀 或 https://.../icon.png".to_owned()),
+        help: None,
+        default_value: nav.icon.as_ref().map(|s| json!(s)),
+        options: Vec::new(),
+    });
+    fields.push(PluginConfigField {
+        key: "nav_show_in_sidebar".to_owned(),
+        label: "显示在左侧导航栏".to_owned(),
+        field_type: PluginFieldType::Boolean,
+        required: false,
+        secret: false,
+        placeholder: None,
+        help: None,
+        default_value: Some(json!(nav.show_in_sidebar)),
+        options: Vec::new(),
+    });
+    if nav.html_entry.is_none() {
+        fields.push(PluginConfigField {
+            key: "nav_open_mode".to_owned(),
+            label: "打开方式".to_owned(),
+            field_type: PluginFieldType::Select,
+            required: false,
+            secret: false,
+            placeholder: None,
+            help: None,
+            default_value: Some(json!(normalize_nav_open_mode(&nav.open_mode))),
+            options: vec![
+                PluginFieldOption {
+                    value: "embed".to_owned(),
+                    label: "工作台内嵌应用".to_owned(),
+                },
+                PluginFieldOption {
+                    value: "external".to_owned(),
+                    label: "外部浏览器打开".to_owned(),
+                },
+            ],
+        });
+    }
+    fields.push(PluginConfigField {
+        key: "nav_app_chrome".to_owned(),
+        label: "纯净应用模式（默认隐藏地址栏）".to_owned(),
+        field_type: PluginFieldType::Boolean,
+        required: false,
+        secret: false,
+        placeholder: None,
+        help: None,
+        default_value: Some(json!(nav.app_chrome)),
+        options: Vec::new(),
+    });
+    fields
+}
+
+fn merge_nav_config_schema(
+    mut existing: Vec<PluginConfigField>,
+    nav: &PluginNavEntry,
+) -> Vec<PluginConfigField> {
+    let mut keys: HashSet<String> = existing.iter().map(|f| f.key.clone()).collect();
+    for field in build_default_nav_config_schema(nav) {
+        if keys.insert(field.key.clone()) {
+            existing.push(field);
+        }
+    }
+    existing
+}
+
+fn resolve_nav_entry(
+    base: Option<&PluginNavEntry>,
+    has_ui_cap: bool,
+    config_values: &BTreeMap<String, Value>,
+    fallback_name: &str,
+    fallback_icon: &str,
+) -> Option<PluginNavEntry> {
+    let cfg_str = |key: &str| -> Option<String> {
+        config_values
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let cfg_bool = |key: &str| -> Option<bool> { config_values.get(key).and_then(Value::as_bool) };
+
+    if let Some(html_entry) = base
+        .and_then(|b| b.html_entry.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| validate_html_entry_path(s).ok())
+    {
+        let title = cfg_str("nav_title")
+            .or_else(|| {
+                base.and_then(|b| b.title.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .or_else(|| Some(fallback_name.to_owned()));
+        let icon = cfg_str("nav_icon")
+            .or_else(|| {
+                base.and_then(|b| b.icon.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .or_else(|| {
+                let trimmed = fallback_icon.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            });
+        let show_in_sidebar = cfg_bool("nav_show_in_sidebar")
+            .unwrap_or_else(|| base.map(|b| b.show_in_sidebar).unwrap_or(true));
+        let app_chrome = cfg_bool("nav_app_chrome")
+            .unwrap_or_else(|| base.map(|b| b.app_chrome).unwrap_or(true));
+        let accent_color = base
+            .and_then(|b| b.accent_color.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let bridge_scopes = base
+            .map(|b| {
+                let cleaned = sanitize_bridge_scopes(&b.bridge_scopes).unwrap_or_default();
+                if cleaned.is_empty() {
+                    vec!["storage".to_owned()]
+                } else {
+                    cleaned
+                }
+            })
+            .unwrap_or_else(|| vec!["storage".to_owned()]);
+        return Some(PluginNavEntry {
+            url: String::new(),
+            html_entry: Some(html_entry),
+            bridge_scopes,
+            lan_url: None,
+            title,
+            icon,
+            open_mode: "embed".to_owned(),
+            show_in_sidebar,
+            app_chrome,
+            accent_color,
+        });
+    }
+
+    if base.is_none() && !has_ui_cap && cfg_str("nav_url").is_none() {
+        return None;
+    }
+
+    let raw_url = cfg_str("nav_url")
+        .or_else(|| {
+            base.map(|b| b.url.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| if has_ui_cap { cfg_str("url") } else { None })?;
+
+    let url = validate_nav_http_url(&raw_url).ok()?;
+    let lan_url = cfg_str("nav_lan_url")
+        .or_else(|| {
+            base.and_then(|b| b.lan_url.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .and_then(|u| validate_nav_http_url(&u).ok());
+
+    let title = cfg_str("nav_title")
+        .or_else(|| {
+            base.and_then(|b| b.title.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| Some(fallback_name.to_owned()));
+
+    let icon = cfg_str("nav_icon")
+        .or_else(|| {
+            base.and_then(|b| b.icon.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            if base.is_some() {
+                None
+            } else {
+                let trimmed = fallback_icon.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            }
+        });
+
+    let open_mode = cfg_str("nav_open_mode")
+        .map(|s| normalize_nav_open_mode(&s))
+        .unwrap_or_else(|| {
+            base.map(|b| normalize_nav_open_mode(&b.open_mode))
+                .unwrap_or_else(|| "embed".to_owned())
+        });
+
+    let show_in_sidebar = cfg_bool("nav_show_in_sidebar")
+        .unwrap_or_else(|| base.map(|b| b.show_in_sidebar).unwrap_or(true));
+
+    let app_chrome = cfg_bool("nav_app_chrome")
+        .unwrap_or_else(|| base.map(|b| b.app_chrome).unwrap_or(true));
+
+    let accent_color = base
+        .and_then(|b| b.accent_color.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    Some(PluginNavEntry {
+        url,
+        html_entry: None,
+        bridge_scopes: Vec::new(),
+        lan_url,
+        title,
+        icon,
+        open_mode,
+        show_in_sidebar,
+        app_chrome,
+        accent_color,
+    })
 }
 
 fn validate_text_field(
@@ -221,6 +572,406 @@ fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Option<String> {
         return None;
     }
     String::from_utf8(buf).ok()
+}
+
+fn read_bounded_regular_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("无法读取文件 `{}`: {e}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err("插件 UI 资源不能为符号链接或目录".to_owned());
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(format!("插件 UI 资源体积超过 {max_bytes} 字节上限"));
+    }
+    let file = std::fs::File::open(path).map_err(|e| format!("打开插件 UI 资源失败: {e}"))?;
+    let mut buf = Vec::new();
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("读取插件 UI 资源失败: {e}"))?;
+    if buf.len() > max_bytes {
+        return Err(format!("插件 UI 资源体积超过 {max_bytes} 字节上限"));
+    }
+    Ok(buf)
+}
+
+fn is_regular_non_symlink_ui_file(plugin_dir: &Path, rel_entry: &str) -> bool {
+    let Ok(clean) = validate_html_entry_path(rel_entry) else {
+        return false;
+    };
+    let ui_dir = plugin_dir.join("ui");
+    let Ok(ui_meta) = std::fs::symlink_metadata(&ui_dir) else {
+        return false;
+    };
+    if ui_meta.file_type().is_symlink() || !ui_meta.is_dir() {
+        return false;
+    }
+    let Ok(canon_ui) = std::fs::canonicalize(&ui_dir) else {
+        return false;
+    };
+    let stripped = clean.strip_prefix("ui/").unwrap_or(&clean);
+    let mut cur = plugin_dir.join("ui");
+    let parts: Vec<&str> = stripped.split('/').collect();
+    for seg in &parts[..parts.len() - 1] {
+        cur = cur.join(seg);
+        let Ok(m) = std::fs::symlink_metadata(&cur) else {
+            return false;
+        };
+        if m.file_type().is_symlink() || !m.is_dir() {
+            return false;
+        }
+    }
+    let target = cur.join(parts[parts.len() - 1]);
+    let Ok(meta) = std::fs::symlink_metadata(&target) else {
+        return false;
+    };
+    if meta.file_type().is_symlink()
+        || !meta.is_file()
+        || meta.len() > MAX_HTML_BODY_BYTES as u64
+    {
+        return false;
+    }
+    std::fs::canonicalize(&target).is_ok_and(|c| c.starts_with(&canon_ui))
+}
+
+fn detect_bundled_ui_entry(
+    plugin_dir: &Path,
+    declared_nav: Option<&PluginNavEntry>,
+) -> Option<String> {
+    if let Some(raw) = declared_nav
+        .and_then(|n| n.html_entry.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok(norm) = validate_html_entry_path(raw) {
+            if is_regular_non_symlink_ui_file(plugin_dir, &norm) {
+                return Some(norm);
+            }
+        }
+    }
+    if is_regular_non_symlink_ui_file(plugin_dir, "ui/index.html") {
+        return Some("ui/index.html".to_owned());
+    }
+    None
+}
+
+fn merge_bundled_nav_entry(
+    existing: Option<PluginNavEntry>,
+    entry: &str,
+    fallback_name: &str,
+    fallback_icon: &str,
+) -> PluginNavEntry {
+    let mut base = existing.unwrap_or(PluginNavEntry {
+        url: String::new(),
+        html_entry: Some(entry.to_owned()),
+        bridge_scopes: vec!["storage".to_owned()],
+        lan_url: None,
+        title: Some(fallback_name.to_owned()),
+        icon: (!fallback_icon.trim().is_empty()).then(|| fallback_icon.trim().to_owned()),
+        open_mode: "embed".to_owned(),
+        show_in_sidebar: true,
+        app_chrome: true,
+        accent_color: None,
+    });
+    base.html_entry = Some(entry.to_owned());
+    base.open_mode = "embed".to_owned();
+    let scopes = sanitize_bridge_scopes(&base.bridge_scopes).unwrap_or_default();
+    base.bridge_scopes = if scopes.is_empty() {
+        vec!["storage".to_owned()]
+    } else {
+        scopes
+    };
+    if base.title.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        base.title = Some(fallback_name.to_owned());
+    }
+    base
+}
+
+fn normalize_ui_asset_rel_path(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return Err("UI 资源路径为空或超过长度上限".to_owned());
+    }
+    if trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("UI 资源路径包含非法字符".to_owned());
+    }
+    let stripped = trimmed.strip_prefix("ui/").unwrap_or(trimmed);
+    if stripped.is_empty() {
+        return Err("UI 资源路径不能为空".to_owned());
+    }
+    let mut parts = Vec::new();
+    for seg in stripped.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err("UI 资源路径包含非法段".to_owned());
+        }
+        if !seg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        {
+            return Err(format!("UI 资源路径片段 `{seg}` 含非法字符"));
+        }
+        parts.push(seg);
+    }
+    let ext = parts
+        .last()
+        .and_then(|n| n.rsplit_once('.'))
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(
+        ext.as_str(),
+        "html"
+            | "htm"
+            | "css"
+            | "js"
+            | "mjs"
+            | "json"
+            | "svg"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "gif"
+            | "woff2"
+            | "txt"
+    ) {
+        return Err(format!("不支持的 UI 资源扩展名 `.{ext}`"));
+    }
+    Ok(parts.join("/"))
+}
+
+fn guess_ui_mime(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("js" | "mjs") => "application/javascript; charset=utf-8",
+        Some("json") => "application/json; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("woff2") => "font/woff2",
+        _ => "text/plain; charset=utf-8",
+    }
+}
+
+fn resolve_local_ui_ref(entry_rel: &str, raw_ref: &str) -> Option<String> {
+    let trimmed = raw_ref.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let no_frag = trimmed.split(['?', '#']).next().unwrap_or("").trim();
+    if no_frag.is_empty() {
+        return None;
+    }
+    let lower = no_frag.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("//")
+        || lower.starts_with("data:")
+        || lower.starts_with("blob:")
+        || lower.starts_with("mailto:")
+        || no_frag.starts_with('/')
+        || no_frag.contains('\\')
+    {
+        return None;
+    }
+    let entry_under_ui = entry_rel.strip_prefix("ui/").unwrap_or(entry_rel);
+    let mut stack: Vec<&str> = match entry_under_ui.rsplit_once('/') {
+        Some((dir, _)) if !dir.is_empty() => dir.split('/').collect(),
+        _ => Vec::new(),
+    };
+    for seg in no_frag.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            stack.pop()?;
+            continue;
+        }
+        stack.push(seg);
+    }
+    if stack.is_empty() {
+        return None;
+    }
+    Some(stack.join("/"))
+}
+
+fn extract_html_attr(attrs: &str, attr_name: &str) -> Option<String> {
+    let lower = attrs.to_ascii_lowercase();
+    let mut search_from = 0;
+    while let Some(idx) = lower[search_from..].find(attr_name) {
+        let abs = search_from + idx;
+        let prev_ok = abs == 0 || attrs.as_bytes()[abs - 1].is_ascii_whitespace();
+        let after_name = abs + attr_name.len();
+        if prev_ok && after_name < attrs.len() {
+            let rest = attrs[after_name..].trim_start();
+            if let Some(after_eq) = rest.strip_prefix('=') {
+                let val_part = after_eq.trim_start();
+                if let Some(q) = val_part.chars().next().filter(|c| *c == '"' || *c == '\'') {
+                    if let Some(end_q) = val_part[1..].find(q) {
+                        return Some(val_part[1..1 + end_q].to_owned());
+                    }
+                } else {
+                    let end = val_part
+                        .find(|c: char| c.is_ascii_whitespace() || c == '>')
+                        .unwrap_or(val_part.len());
+                    if end > 0 {
+                        return Some(val_part[..end].to_owned());
+                    }
+                }
+            }
+        }
+        search_from = abs + attr_name.len();
+    }
+    None
+}
+
+fn escape_closing_tag_ci(input: &str, closing_prefix: &str, replacement: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let needle = closing_prefix.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+    while let Some(pos) = lower[cursor..].find(&needle) {
+        let abs = cursor + pos;
+        out.push_str(&input[cursor..abs]);
+        out.push_str(replacement);
+        cursor = abs + needle.len();
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn inline_local_ui_assets<F>(html: &str, entry_rel: &str, read_asset: F) -> Result<String, String>
+where
+    F: Fn(&str) -> Result<Vec<u8>, String>,
+{
+    let mut pass1 = String::with_capacity(html.len());
+    let lower1 = html.to_ascii_lowercase();
+    let mut pos = 0;
+    while let Some(start_rel) = lower1[pos..].find("<link") {
+        let start = pos + start_rel;
+        let next_ch = html.as_bytes().get(start + 5).copied();
+        if next_ch.is_some_and(|b| !b.is_ascii_whitespace() && b != b'>') {
+            pass1.push_str(&html[pos..start + 5]);
+            pos = start + 5;
+            continue;
+        }
+        let Some(end_rel) = html[start..].find('>') else {
+            break;
+        };
+        let end = start + end_rel + 1;
+        let tag = &html[start..end];
+        let attrs = &tag[5..tag.len() - 1];
+        let is_stylesheet = extract_html_attr(attrs, "rel")
+            .is_some_and(|r| r.split_whitespace().any(|t| t.eq_ignore_ascii_case("stylesheet")));
+        let local_css = if is_stylesheet {
+            extract_html_attr(attrs, "href")
+                .and_then(|h| resolve_local_ui_ref(entry_rel, &h))
+                .filter(|rel| rel.to_ascii_lowercase().ends_with(".css"))
+        } else {
+            None
+        };
+        if let Some(rel_path) = local_css {
+            pass1.push_str(&html[pos..start]);
+            if let Ok(bytes) = read_asset(&rel_path) {
+                if let Ok(css_text) = String::from_utf8(bytes) {
+                    let safe_css = escape_closing_tag_ci(&css_text, "</style", "<\\/style");
+                    pass1.push_str("<style>\n");
+                    pass1.push_str(&safe_css);
+                    pass1.push_str("\n</style>");
+                } else {
+                    pass1.push_str(tag);
+                }
+            } else {
+                pass1.push_str(tag);
+            }
+        } else {
+            pass1.push_str(&html[pos..end]);
+        }
+        pos = end;
+        if pass1.len() > MAX_BUNDLED_HTML_BYTES {
+            return Err("内联打包后插件 HTML 体积超过 4 MB 上限".to_owned());
+        }
+    }
+    pass1.push_str(&html[pos..]);
+
+    let mut pass2 = String::with_capacity(pass1.len());
+    let lower2 = pass1.to_ascii_lowercase();
+    let mut cursor = 0;
+    while let Some(start_rel) = lower2[cursor..].find("<script") {
+        let start = cursor + start_rel;
+        let next_ch = pass1.as_bytes().get(start + 7).copied();
+        if next_ch.is_some_and(|b| !b.is_ascii_whitespace() && b != b'>') {
+            pass2.push_str(&pass1[cursor..start + 7]);
+            cursor = start + 7;
+            continue;
+        }
+        let Some(open_end_rel) = pass1[start..].find('>') else {
+            break;
+        };
+        let open_end = start + open_end_rel + 1;
+        let attrs = &pass1[start + 7..open_end - 1];
+        let Some(close_rel) = lower2[open_end..].find("</script>") else {
+            pass2.push_str(&pass1[cursor..open_end]);
+            cursor = open_end;
+            continue;
+        };
+        let body_slice = &pass1[open_end..open_end + close_rel];
+        let close_end = open_end + close_rel + "</script>".len();
+
+        let local_js = if body_slice.trim().is_empty() {
+            extract_html_attr(attrs, "src")
+                .and_then(|s| resolve_local_ui_ref(entry_rel, &s))
+                .filter(|rel| {
+                    let low = rel.to_ascii_lowercase();
+                    low.ends_with(".js") || low.ends_with(".mjs")
+                })
+        } else {
+            None
+        };
+
+        if let Some(rel_path) = local_js {
+            pass2.push_str(&pass1[cursor..start]);
+            if let Ok(bytes) = read_asset(&rel_path) {
+                if let Ok(js_text) = String::from_utf8(bytes) {
+                    let safe_js = escape_closing_tag_ci(&js_text, "</script", "<\\/script");
+                    let is_module = extract_html_attr(attrs, "type")
+                        .is_some_and(|t| t.eq_ignore_ascii_case("module"));
+                    if is_module {
+                        pass2.push_str("<script type=\"module\">\n");
+                    } else {
+                        pass2.push_str("<script>\n");
+                    }
+                    pass2.push_str(&safe_js);
+                    pass2.push_str("\n</script>");
+                } else {
+                    pass2.push_str(&pass1[start..close_end]);
+                }
+            } else {
+                pass2.push_str(&pass1[start..close_end]);
+            }
+        } else {
+            pass2.push_str(&pass1[cursor..close_end]);
+        }
+        cursor = close_end;
+        if pass2.len() > MAX_BUNDLED_HTML_BYTES {
+            return Err("内联打包后插件 HTML 体积超过 4 MB 上限".to_owned());
+        }
+    }
+    pass2.push_str(&pass1[cursor..]);
+    if pass2.len() > MAX_BUNDLED_HTML_BYTES {
+        return Err("内联打包后插件 HTML 体积超过 4 MB 上限".to_owned());
+    }
+    Ok(pass2)
 }
 
 /// 校验待删除目录必须是 `plugins_dir` 的直接子目录，且自身不是符号链接。
@@ -511,7 +1262,27 @@ impl SkillPluginManager {
             capabilities.push(PluginCapability::Prompt);
         }
 
-        let config_schema = plugin_yaml.map(|y| y.config_schema).unwrap_or_default();
+        let mut nav_entry = plugin_yaml.as_ref().and_then(|y| y.nav_entry.clone());
+        let bundled_entry = dir_path
+            .as_deref()
+            .and_then(|dir| detect_bundled_ui_entry(dir, nav_entry.as_ref()));
+        let has_bundled_ui = bundled_entry.is_some();
+        if let Some(ref entry) = bundled_entry {
+            nav_entry = Some(merge_bundled_nav_entry(nav_entry, entry, &name, &icon));
+        }
+        let mut config_schema = plugin_yaml
+            .map(|y| y.config_schema)
+            .unwrap_or_default();
+        if let Some(ref nav) = nav_entry {
+            config_schema = merge_nav_config_schema(config_schema, nav);
+        }
+
+        let has_nav_schema = config_schema.iter().any(|f| f.key == "nav_url");
+        if (nav_entry.is_some() || has_nav_schema || has_bundled_ui)
+            && !capabilities.contains(&PluginCapability::Ui)
+        {
+            capabilities.push(PluginCapability::Ui);
+        }
 
         DiscoveredSkillPlugin {
             id: doc.id,
@@ -527,9 +1298,113 @@ impl SkillPluginManager {
             tools,
             scripts: doc.scripts,
             body: doc.body,
+            has_skill_doc: true,
+            nav_entry,
+            has_bundled_ui,
             market_meta,
-            dir_path: if removable { dir_path } else { None },
+            dir_path: if removable { dir_path.clone() } else { None },
+            plugin_root_dir: dir_path,
         }
+    }
+
+    fn discover_from_plugin_yaml_only(
+        &self,
+        id: &str,
+        dir: &Path,
+        in_primary_root: bool,
+    ) -> Option<DiscoveredSkillPlugin> {
+        let yaml_path = dir.join("PLUGIN.yaml");
+        let raw = read_bounded_regular_file(&yaml_path, MAX_METADATA_FILE_BYTES)?;
+        let plugin_yaml: SkillPluginYaml = serde_yaml_ng::from_str(&raw).ok()?;
+
+        let bundled_entry = detect_bundled_ui_entry(dir, plugin_yaml.nav_entry.as_ref());
+        let has_bundled_ui = bundled_entry.is_some();
+        let has_ui_decl = has_bundled_ui
+            || plugin_yaml.nav_entry.is_some()
+            || plugin_yaml.capabilities.contains(&PluginCapability::Ui)
+            || plugin_yaml
+                .config_schema
+                .iter()
+                .any(|f| f.key == "nav_url");
+        if !has_ui_decl {
+            return None;
+        }
+
+        let market_meta: Option<MarketInstalledMeta> = {
+            let p = dir.join(".market-meta.json");
+            read_bounded_regular_file(&p, MAX_METADATA_FILE_BYTES)
+                .and_then(|s| serde_json::from_str(&s).ok())
+        };
+        let origin = if market_meta.is_some() {
+            "market".to_owned()
+        } else if in_primary_root {
+            "custom".to_owned()
+        } else {
+            "builtin".to_owned()
+        };
+        let removable = origin == "market" || origin == "custom";
+
+        let name = if plugin_yaml.name.trim().is_empty() {
+            id.to_owned()
+        } else {
+            plugin_yaml.name.trim().to_owned()
+        };
+        let description = plugin_yaml.description.trim().to_owned();
+        let category = if plugin_yaml.category.trim().is_empty() {
+            infer_capability_category(id, &name, &description)
+        } else {
+            plugin_yaml.category.trim().to_ascii_lowercase()
+        };
+        let version = if plugin_yaml.version.trim().is_empty() {
+            "1.0.0".to_owned()
+        } else {
+            plugin_yaml.version.trim().to_owned()
+        };
+        let icon = plugin_yaml
+            .icon
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| category_icon(&category).to_owned());
+
+        let mut capabilities = plugin_yaml.capabilities;
+        if !capabilities.contains(&PluginCapability::Ui) {
+            capabilities.push(PluginCapability::Ui);
+        }
+
+        let mut nav_entry = plugin_yaml.nav_entry;
+        if let Some(ref entry) = bundled_entry {
+            nav_entry = Some(merge_bundled_nav_entry(nav_entry, entry, &name, &icon));
+        }
+        let mut config_schema = plugin_yaml.config_schema;
+        if let Some(ref nav) = nav_entry {
+            config_schema = merge_nav_config_schema(config_schema, nav);
+        }
+
+        Some(DiscoveredSkillPlugin {
+            id: id.to_owned(),
+            name,
+            version,
+            category,
+            icon,
+            description,
+            capabilities,
+            config_schema,
+            origin,
+            removable,
+            tools: plugin_yaml.required_tools,
+            scripts: Vec::new(),
+            body: String::new(),
+            has_skill_doc: false,
+            nav_entry,
+            has_bundled_ui,
+            market_meta,
+            dir_path: if removable {
+                Some(dir.to_path_buf())
+            } else {
+                None
+            },
+            plugin_root_dir: Some(dir.to_path_buf()),
+        })
     }
 
     fn discover_all(&self) -> Vec<DiscoveredSkillPlugin> {
@@ -537,13 +1412,43 @@ impl SkillPluginManager {
         let mut seen = HashSet::new();
         let mut items = Vec::new();
 
-        // Standalone plugins under <root>/plugins/<id>/
+        // 1. Standalone plugins with SKILL.md under <root>/plugins/<id>/
         if let Ok(plugin_docs) = caps.list_plugin_skills() {
             for doc in plugin_docs {
                 if !seen.insert(doc.id.clone()) {
                     continue;
                 }
                 items.push(self.discover_from_skill_doc(doc, true, None, None));
+            }
+        }
+
+        // 2. Pure UI / navigation plugins with PLUGIN.yaml only (no SKILL.md, does not pollute agent skill pool)
+        for root in caps.all_roots() {
+            let plugins_dir = root.join("plugins");
+            let Ok(entries) = std::fs::read_dir(&plugins_dir) else {
+                continue;
+            };
+            let in_primary_root = root == caps.root();
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    continue;
+                }
+                let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if validate_id(&id).is_err() || seen.contains(&id) {
+                    continue;
+                }
+                if let Some(discovered) =
+                    self.discover_from_plugin_yaml_only(&id, &path, in_primary_root)
+                {
+                    seen.insert(id);
+                    items.push(discovered);
+                }
             }
         }
 
@@ -622,18 +1527,68 @@ impl SkillPluginManager {
             }
         });
 
+        let has_ui_cap = item.capabilities.contains(&PluginCapability::Ui);
+        let nav_entry = resolve_nav_entry(
+            item.nav_entry.as_ref(),
+            has_ui_cap,
+            &config_values,
+            &item.name,
+            &item.icon,
+        );
+        let is_ui_only = !item.has_skill_doc && (has_ui_cap || nav_entry.is_some());
+
         let (tone, summary) = if !enabled {
             (
                 PluginTone::Idle,
-                "已停用（不会注入智能体上下文）".to_owned(),
+                if is_ui_only {
+                    "已停用（不会显示在左侧导航栏）".to_owned()
+                } else {
+                    "已停用（不会注入智能体上下文）".to_owned()
+                },
             )
         } else if !configured {
             (PluginTone::Warning, "待补充必要参数".to_owned())
+        } else if let Some(ref nav) = nav_entry {
+            if nav.show_in_sidebar {
+                (
+                    PluginTone::Online,
+                    if is_ui_only {
+                        "就绪 · 已挂载至左侧导航栏".to_owned()
+                    } else {
+                        "就绪 · 导航应用与 Skill 能力已启用".to_owned()
+                    },
+                )
+            } else {
+                (
+                    PluginTone::Online,
+                    if is_ui_only {
+                        "就绪 · 内嵌应用（侧边栏入口已隐藏）".to_owned()
+                    } else {
+                        "就绪 · 独立 Skill 插件".to_owned()
+                    },
+                )
+            }
         } else {
             (PluginTone::Online, "就绪 · 独立 Skill 插件".to_owned())
         };
 
         let mut badges = Vec::new();
+        if let Some(ref nav) = nav_entry {
+            badges.push(PluginBadge {
+                label: if nav.show_in_sidebar {
+                    "侧栏导航".to_owned()
+                } else {
+                    "内嵌应用".to_owned()
+                },
+                tone: PluginBadgeTone::Info,
+            });
+        }
+        if item.has_bundled_ui {
+            badges.push(PluginBadge {
+                label: "HTML 沙箱应用".to_owned(),
+                tone: PluginBadgeTone::Info,
+            });
+        }
         if let Some(meta) = &item.market_meta {
             let label = if meta.source_name.trim().is_empty() {
                 "市场安装".to_owned()
@@ -666,6 +1621,28 @@ impl SkillPluginManager {
             });
         }
 
+        let mut external_links = Vec::new();
+        if let Some(ref nav) = nav_entry {
+            if !nav.url.trim().is_empty() {
+                external_links.push(PluginExternalLink {
+                    label: "应用地址".to_owned(),
+                    url: nav.url.clone(),
+                });
+            }
+        }
+
+        let html_body = if include_body && item.has_bundled_ui {
+            let entry_rel = nav_entry
+                .as_ref()
+                .and_then(|n| n.html_entry.as_deref())
+                .unwrap_or("ui/index.html");
+            item.plugin_root_dir
+                .as_deref()
+                .and_then(|root| read_bounded_regular_file(&root.join(entry_rel), MAX_HTML_BODY_BYTES))
+        } else {
+            None
+        };
+
         PluginRecord {
             manifest: PluginManifest {
                 schema_version: PLUGIN_PROTOCOL_SCHEMA_VERSION,
@@ -682,8 +1659,9 @@ impl SkillPluginManager {
                 origin: item.origin.clone(),
                 tools: item.tools.clone(),
                 scripts: item.scripts.clone(),
-                has_skill_doc: true,
+                has_skill_doc: item.has_skill_doc,
                 has_remote_service: false,
+                has_bundled_ui: item.has_bundled_ui,
             },
             status: PluginStatusSnapshot {
                 enabled,
@@ -693,19 +1671,27 @@ impl SkillPluginManager {
                 detected: true,
                 tone,
                 summary,
-                subtitle: Some("原子 Skill 插件".to_owned()),
+                subtitle: Some(if item.has_bundled_ui {
+                    "HTML 交互插件".to_owned()
+                } else if is_ui_only {
+                    "导航应用插件".to_owned()
+                } else {
+                    "原子 Skill 插件".to_owned()
+                }),
                 badges,
                 attention_count: if enabled && !configured { 1 } else { 0 },
                 quick_enable_supported: true,
-                external_links: Vec::new(),
+                external_links,
+                nav_entry,
                 config_values,
                 error: None,
             },
-            skill_body: if include_body {
+            skill_body: if include_body && item.has_skill_doc {
                 Some(item.body.clone())
             } else {
                 None
             },
+            html_body,
         }
     }
 
@@ -774,7 +1760,7 @@ impl SkillPluginManager {
             let mut entry = values_map.get(id).cloned().unwrap_or_default();
             let mut secret_updates = BTreeMap::new();
 
-            for (key, val) in req.values {
+            for (key, mut val) in req.values {
                 if secret_keys.contains(key.as_str()) {
                     if let Some(raw) = val.as_str() {
                         let trimmed = raw.trim();
@@ -783,6 +1769,21 @@ impl SkillPluginManager {
                         }
                     }
                 } else {
+                    if key == "nav_url" || key == "nav_lan_url" {
+                        if let Some(raw) = val.as_str() {
+                            let trimmed = raw.trim();
+                            if !trimmed.is_empty() {
+                                let valid = validate_nav_http_url(trimmed)?;
+                                val = json!(valid);
+                            } else {
+                                val = json!("");
+                            }
+                        }
+                    } else if key == "nav_open_mode" {
+                        if let Some(raw) = val.as_str() {
+                            val = json!(normalize_nav_open_mode(raw));
+                        }
+                    }
                     let serialized = serde_json::to_string(&val)
                         .map_err(|e| format!("序列化配置项 `{key}` 失败: {e}"))?;
                     if serialized.len() > MAX_VALUE_JSON_BYTES {
@@ -920,7 +1921,52 @@ impl SkillPluginManager {
         if req.body.contains('\0') {
             return Err("插件正文包含非法 NUL 字节".to_owned());
         }
-        validate_config_schema(&req.config_schema)?;
+        if let Some(ref html) = req.html_body {
+            if html.trim().is_empty() {
+                return Err("HTML 应用页面内容不能为空".to_owned());
+            }
+            if html.len() > MAX_HTML_BODY_BYTES {
+                return Err(format!("HTML 应用页面超过 {MAX_HTML_BODY_BYTES} 字节上限"));
+            }
+            if html.contains('\0') {
+                return Err("HTML 应用页面包含非法 NUL 字节".to_owned());
+            }
+        }
+        let mut clean_nav_entry = match req.nav_entry {
+            Some(raw) => Some(sanitize_nav_entry(raw)?),
+            None => None,
+        };
+        if req.html_body.is_some() {
+            clean_nav_entry = match clean_nav_entry {
+                Some(mut nav) => {
+                    if nav.html_entry.is_none() {
+                        nav.html_entry = Some("ui/index.html".to_owned());
+                    }
+                    if nav.bridge_scopes.is_empty() {
+                        nav.bridge_scopes = vec!["storage".to_owned()];
+                    }
+                    nav.open_mode = "embed".to_owned();
+                    Some(nav)
+                }
+                None => Some(PluginNavEntry {
+                    url: String::new(),
+                    html_entry: Some("ui/index.html".to_owned()),
+                    bridge_scopes: vec!["storage".to_owned()],
+                    lan_url: None,
+                    title: Some(name.clone()),
+                    icon: Some(icon.clone()),
+                    open_mode: "embed".to_owned(),
+                    show_in_sidebar: true,
+                    app_chrome: true,
+                    accent_color: None,
+                }),
+            };
+        }
+        let config_schema = match clean_nav_entry.as_ref() {
+            Some(nav) => merge_nav_config_schema(req.config_schema, nav),
+            None => req.config_schema,
+        };
+        validate_config_schema(&config_schema)?;
 
         let plugins_dir = self.runtime.capabilities().plugins_dir();
         std::fs::create_dir_all(&plugins_dir).map_err(|e| format!("创建插件根目录失败: {e}"))?;
@@ -955,12 +2001,60 @@ impl SkillPluginManager {
             ));
         }
 
-        let mut capabilities = vec![PluginCapability::Prompt];
-        if !tools.is_empty() {
-            capabilities.push(PluginCapability::Tools);
+        if let Some(ref nav) = clean_nav_entry {
+            if let Some(ref entry_rel) = nav.html_entry {
+                if let Some(ref html) = req.html_body {
+                    let ui_dir = canon_dir.join("ui");
+                    if let Ok(m) = std::fs::symlink_metadata(&ui_dir) {
+                        if m.file_type().is_symlink() || !m.is_dir() {
+                            return Err("插件 ui 目录是符号链接或非目录，拒绝写入".to_owned());
+                        }
+                    }
+                    std::fs::create_dir_all(&ui_dir)
+                        .map_err(|e| format!("创建插件 ui 目录失败: {e}"))?;
+                    let canon_ui = std::fs::canonicalize(&ui_dir)
+                        .map_err(|e| format!("规范化插件 ui 目录失败: {e}"))?;
+                    let stripped = entry_rel.strip_prefix("ui/").unwrap_or(entry_rel);
+                    let mut cur = canon_ui.clone();
+                    let parts: Vec<&str> = stripped.split('/').collect();
+                    for seg in &parts[..parts.len() - 1] {
+                        cur = cur.join(seg);
+                        if let Ok(m) = std::fs::symlink_metadata(&cur) {
+                            if m.file_type().is_symlink() || !m.is_dir() {
+                                return Err("插件 ui 子目录是符号链接或非目录，拒绝写入".to_owned());
+                            }
+                        }
+                        std::fs::create_dir_all(&cur)
+                            .map_err(|e| format!("创建插件 ui 子目录失败: {e}"))?;
+                    }
+                    let target = cur.join(parts[parts.len() - 1]);
+                    if let Ok(m) = std::fs::symlink_metadata(&target) {
+                        if m.file_type().is_symlink() || !m.is_file() {
+                            return Err("插件 HTML 入口目标为符号链接或目录，拒绝写入".to_owned());
+                        }
+                    }
+                    atomic_write_bytes(&target, html.as_bytes())
+                        .map_err(|e| format!("写入 HTML 应用文件失败: {e}"))?;
+                } else if !is_regular_non_symlink_ui_file(&canon_dir, entry_rel) {
+                    return Err(format!("插件缺少本地 HTML 文件 `{entry_rel}`"));
+                }
+            }
         }
 
-        let yaml_doc = json!({
+        let is_ui_only =
+            clean_nav_entry.is_some() && req.body.trim().is_empty() && tools.is_empty();
+        let mut capabilities = Vec::new();
+        if !is_ui_only {
+            capabilities.push(PluginCapability::Prompt);
+            if !tools.is_empty() {
+                capabilities.push(PluginCapability::Tools);
+            }
+        }
+        if clean_nav_entry.is_some() || config_schema.iter().any(|f| f.key == "nav_url") {
+            capabilities.push(PluginCapability::Ui);
+        }
+
+        let mut yaml_doc = json!({
             "schema_version": 2,
             "id": id,
             "name": name,
@@ -971,16 +2065,46 @@ impl SkillPluginManager {
             "description": description,
             "capabilities": capabilities,
             "required_tools": tools,
-            "config_schema": req.config_schema,
+            "config_schema": config_schema,
         });
+        if let Some(ref nav) = clean_nav_entry {
+            if let Some(obj) = yaml_doc.as_object_mut() {
+                obj.insert("nav_entry".to_owned(), json!(nav));
+            }
+        }
         let yaml_str = serde_yaml_ng::to_string(&yaml_doc)
             .map_err(|e| format!("序列化 PLUGIN.yaml 失败: {e}"))?;
         atomic_write_bytes(&plugin_dir.join("PLUGIN.yaml"), yaml_str.as_bytes())
             .map_err(|e| format!("写入 PLUGIN.yaml 失败: {e}"))?;
 
-        let skill_md = render_skill_md(&name, &description, &tools, &req.body);
-        atomic_write_bytes(&plugin_dir.join("SKILL.md"), skill_md.as_bytes())
-            .map_err(|e| format!("写入 SKILL.md 失败: {e}"))?;
+        let skill_md_path = plugin_dir.join("SKILL.md");
+        if !is_ui_only {
+            let skill_md = render_skill_md(&name, &description, &tools, &req.body);
+            atomic_write_bytes(&skill_md_path, skill_md.as_bytes())
+                .map_err(|e| format!("写入 SKILL.md 失败: {e}"))?;
+        } else if let Ok(meta) = std::fs::symlink_metadata(&skill_md_path) {
+            if meta.is_file() {
+                let _ = std::fs::remove_file(&skill_md_path);
+            }
+        }
+
+        if clean_nav_entry.is_some() {
+            let mut values_map = self.load_values_map();
+            if let Some(entry) = values_map.get_mut(&id) {
+                for key in [
+                    "nav_url",
+                    "nav_lan_url",
+                    "nav_title",
+                    "nav_icon",
+                    "nav_show_in_sidebar",
+                    "nav_open_mode",
+                    "nav_app_chrome",
+                ] {
+                    entry.remove(key);
+                }
+                let _ = self.save_values_map(&values_map);
+            }
+        }
 
         self.get_record(&id, true)
     }
@@ -1069,6 +2193,85 @@ impl SkillPluginManager {
             }
         }
     }
+
+    pub fn read_ui_asset(&self, id: &str, rel_path: &str) -> Result<(Vec<u8>, &'static str), String> {
+        validate_id(id).map_err(|e| format!("无效插件 ID: {e}"))?;
+        let clean_rel = normalize_ui_asset_rel_path(rel_path)?;
+        let item = self
+            .discover_all()
+            .into_iter()
+            .find(|p| p.id == id)
+            .ok_or_else(|| format!("未找到插件 `{id}`"))?;
+        let plugin_root = item
+            .plugin_root_dir
+            .ok_or_else(|| format!("插件 `{id}` 缺少目录路径"))?;
+        let ui_dir = plugin_root.join("ui");
+        let ui_meta = std::fs::symlink_metadata(&ui_dir)
+            .map_err(|_| format!("插件 `{id}` 未包含 ui 资源目录"))?;
+        if ui_meta.file_type().is_symlink() || !ui_meta.is_dir() {
+            return Err("插件 ui 目录不能为符号链接".to_owned());
+        }
+        let canon_ui = std::fs::canonicalize(&ui_dir)
+            .map_err(|e| format!("规范化插件 ui 目录失败: {e}"))?;
+
+        let mut cur = ui_dir.clone();
+        let parts: Vec<&str> = clean_rel.split('/').collect();
+        for seg in &parts[..parts.len() - 1] {
+            cur = cur.join(seg);
+            let m = std::fs::symlink_metadata(&cur)
+                .map_err(|_| format!("未找到 UI 资源 `{clean_rel}`"))?;
+            if m.file_type().is_symlink() || !m.is_dir() {
+                return Err("插件 UI 子目录不能为符号链接".to_owned());
+            }
+        }
+        let target = cur.join(parts[parts.len() - 1]);
+        let canon_target = std::fs::canonicalize(&target)
+            .map_err(|_| format!("未找到 UI 资源 `{clean_rel}`"))?;
+        if !canon_target.starts_with(&canon_ui) {
+            return Err("插件 UI 资源路径越界".to_owned());
+        }
+        let bytes = read_bounded_regular_bytes(&target, MAX_UI_ASSET_BYTES)?;
+        let mime = guess_ui_mime(&canon_target);
+        Ok((bytes, mime))
+    }
+
+    pub fn bundle_ui_html(&self, id: &str) -> Result<BundledPluginUi, String> {
+        validate_id(id).map_err(|e| format!("无效插件 ID: {e}"))?;
+        let item = self
+            .discover_all()
+            .into_iter()
+            .find(|p| p.id == id)
+            .ok_or_else(|| format!("未找到插件 `{id}`"))?;
+        if !item.has_bundled_ui {
+            return Err(format!("插件 `{id}` 未提供本地 HTML 界面"));
+        }
+        let disabled = self.load_disabled_set();
+        let values_map = self.load_values_map();
+        let rec = self.build_record(&item, &disabled, &values_map, false);
+        let nav = rec
+            .status
+            .nav_entry
+            .ok_or_else(|| format!("插件 `{id}` 缺少有效的 HTML 导航入口"))?;
+        let entry = nav
+            .html_entry
+            .ok_or_else(|| format!("插件 `{id}` 缺少 `html_entry`"))?;
+        let (entry_bytes, _) = self.read_ui_asset(id, &entry)?;
+        let entry_html = String::from_utf8(entry_bytes)
+            .map_err(|_| format!("插件 `{id}` 的 HTML 入口不是有效的 UTF-8 文本"))?;
+        let html = inline_local_ui_assets(&entry_html, &entry, |rel| {
+            self.read_ui_asset(id, rel).map(|(bytes, _)| bytes)
+        })?;
+        let mut hasher = Sha256::new();
+        hasher.update(html.as_bytes());
+        let sha256 = format!("{:x}", hasher.finalize());
+        Ok(BundledPluginUi {
+            plugin_id: id.to_owned(),
+            entry,
+            html,
+            sha256,
+            bridge_scopes: nav.bridge_scopes,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1134,6 +2337,8 @@ mod tests {
             tools: vec!["read".to_owned()],
             body: "body".to_owned(),
             config_schema: Vec::new(),
+            nav_entry: None,
+            html_body: None,
         }
     }
 
@@ -1451,6 +2656,183 @@ mod tests {
                 .is_err(),
                 "id: {bad:?}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn ui_nav_plugin_lifecycle_and_config_override() {
+        let tmp = tempdir().unwrap();
+        let mgr = test_manager(&tmp);
+
+        let created = mgr
+            .upsert_skill_plugin(UpsertSkillPluginRequest {
+                id: "grafana-panel".to_owned(),
+                name: Some("Grafana 监控".to_owned()),
+                version: Some("1.0.0".to_owned()),
+                category: Some("operations".to_owned()),
+                icon: Some("server".to_owned()),
+                description: "嵌入式 Grafana 监控面板".to_owned(),
+                tools: Vec::new(),
+                body: String::new(),
+                config_schema: Vec::new(),
+                nav_entry: Some(PluginNavEntry {
+                    url: "https://grafana.example.com".to_owned(),
+                    html_entry: None,
+                    bridge_scopes: Vec::new(),
+                    lan_url: Some("http://192.168.1.50:3000".to_owned()),
+                    title: Some("Grafana".to_owned()),
+                    icon: Some("server".to_owned()),
+                    open_mode: "embed".to_owned(),
+                    show_in_sidebar: true,
+                    app_chrome: true,
+                    accent_color: Some("#f59e0b".to_owned()),
+                }),
+                html_body: None,
+            })
+            .expect("create pure UI nav plugin");
+
+        assert!(created.manifest.capabilities.contains(&PluginCapability::Ui));
+        assert!(!created.manifest.has_skill_doc);
+        assert!(
+            mgr.runtime
+                .capabilities()
+                .list_plugin_skills()
+                .unwrap()
+                .iter()
+                .all(|s| s.id != "grafana-panel"),
+            "pure UI nav plugin must not pollute agent skill pool"
+        );
+        let nav = created.status.nav_entry.expect("resolved nav_entry");
+        assert_eq!(nav.url, "https://grafana.example.com");
+        assert_eq!(nav.lan_url.as_deref(), Some("http://192.168.1.50:3000"));
+        assert!(nav.show_in_sidebar);
+        assert!(nav.app_chrome);
+
+        // Dangerous URL scheme must be rejected when updating config
+        let mut bad_values = BTreeMap::new();
+        bad_values.insert("nav_url".to_owned(), json!("javascript:alert(1)"));
+        assert!(mgr
+            .update_config(
+                "grafana-panel",
+                UpdatePluginConfigRequest {
+                    enabled: None,
+                    values: bad_values,
+                },
+            )
+            .is_err());
+
+        // Valid config overrides take effect on subsequent reads
+        let mut good_values = BTreeMap::new();
+        good_values.insert("nav_url".to_owned(), json!("https://metrics.example.com"));
+        good_values.insert("nav_show_in_sidebar".to_owned(), json!(false));
+        good_values.insert("nav_app_chrome".to_owned(), json!(false));
+        let updated = mgr
+            .update_config(
+                "grafana-panel",
+                UpdatePluginConfigRequest {
+                    enabled: Some(true),
+                    values: good_values,
+                },
+            )
+            .expect("update nav config");
+        let nav2 = updated.status.nav_entry.expect("updated nav_entry");
+        assert_eq!(nav2.url, "https://metrics.example.com");
+        assert!(!nav2.show_in_sidebar);
+        assert!(!nav2.app_chrome);
+
+        mgr.remove("grafana-panel").expect("remove UI nav plugin");
+        assert!(mgr.get_record("grafana-panel", false).is_err());
+    }
+
+    #[tokio::test]
+    async fn bundled_html_ui_plugin_lifecycle_inlining_and_security() {
+        let tmp = tempdir().unwrap();
+        let mgr = test_manager(&tmp);
+
+        let created = mgr
+            .upsert_skill_plugin(UpsertSkillPluginRequest {
+                id: "mini-kanban".to_owned(),
+                name: Some("轻量看板".to_owned()),
+                version: Some("1.0.0".to_owned()),
+                category: Some("engineering".to_owned()),
+                icon: Some("folder-kanban".to_owned()),
+                description: "嵌入式 HTML 插件".to_owned(),
+                tools: Vec::new(),
+                body: String::new(),
+                config_schema: Vec::new(),
+                nav_entry: Some(PluginNavEntry {
+                    url: String::new(),
+                    html_entry: Some("ui/index.html".to_owned()),
+                    bridge_scopes: vec!["storage".to_owned(), "queues:read".to_owned()],
+                    lan_url: None,
+                    title: Some("轻量看板".to_owned()),
+                    icon: Some("folder-kanban".to_owned()),
+                    open_mode: "embed".to_owned(),
+                    show_in_sidebar: true,
+                    app_chrome: true,
+                    accent_color: Some("#20744a".to_owned()),
+                }),
+                html_body: Some(
+                    "<!doctype html><html><head><link rel=\"stylesheet\" href=\"./style.css\"></head><body><h1>OK</h1><script src=\"./app.js\"></script></body></html>"
+                        .to_owned(),
+                ),
+            })
+            .expect("create bundled HTML plugin");
+
+        assert!(created.manifest.has_bundled_ui);
+        assert!(created.status.configured);
+        assert!(created.html_body.as_deref().is_some_and(|s| s.contains("<h1>OK</h1>")));
+        let nav = created.status.nav_entry.expect("nav entry");
+        assert_eq!(nav.html_entry.as_deref(), Some("ui/index.html"));
+        assert_eq!(nav.bridge_scopes, vec!["storage", "queues:read"]);
+
+        let ui_dir = mgr.runtime.capabilities().plugins_dir().join("mini-kanban/ui");
+        std::fs::write(ui_dir.join("style.css"), "h1 { color: red; }\n</style>").unwrap();
+        std::fs::write(ui_dir.join("app.js"), "console.log('</script>');").unwrap();
+
+        let bundled = mgr.bundle_ui_html("mini-kanban").expect("bundle HTML");
+        assert!(bundled.html.contains("h1 { color: red; }"));
+        assert!(bundled.html.contains("<\\/style>"));
+        assert!(bundled.html.contains("<\\/script>"));
+        assert!(!bundled.sha256.is_empty());
+
+        let edited = mgr
+            .upsert_skill_plugin(UpsertSkillPluginRequest {
+                id: "mini-kanban".to_owned(),
+                name: Some("轻量看板 v2".to_owned()),
+                version: Some("1.0.1".to_owned()),
+                category: Some("engineering".to_owned()),
+                icon: Some("folder-kanban".to_owned()),
+                description: "更新标题".to_owned(),
+                tools: Vec::new(),
+                body: String::new(),
+                config_schema: Vec::new(),
+                nav_entry: Some(PluginNavEntry {
+                    url: String::new(),
+                    html_entry: Some("ui/index.html".to_owned()),
+                    bridge_scopes: vec!["storage".to_owned()],
+                    lan_url: None,
+                    title: Some("轻量看板 v2".to_owned()),
+                    icon: Some("folder-kanban".to_owned()),
+                    open_mode: "embed".to_owned(),
+                    show_in_sidebar: true,
+                    app_chrome: true,
+                    accent_color: Some("#20744a".to_owned()),
+                }),
+                html_body: None,
+            })
+            .expect("edit metadata without clobbering html");
+        assert!(edited.html_body.as_deref().is_some_and(|s| s.contains("<h1>OK</h1>")));
+
+        assert!(mgr.read_ui_asset("mini-kanban", "../PLUGIN.yaml").is_err());
+        assert!(mgr.read_ui_asset("mini-kanban", "run.sh").is_err());
+
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("secret.txt");
+            std::fs::write(&outside, "top-secret").unwrap();
+            std::os::unix::fs::symlink(&outside, ui_dir.join("leak.txt")).unwrap();
+            assert!(mgr.read_ui_asset("mini-kanban", "leak.txt").is_err());
         }
     }
 }

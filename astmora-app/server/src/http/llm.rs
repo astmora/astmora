@@ -1072,6 +1072,7 @@ pub async fn acp_turn(
                 images: Vec::new(),
                 existing_session_id: body.session_id,
                 read_only: body.read_only,
+                workspace_read_only: false,
                 remote_hands_only: false,
                 acp_mode: body.mode,
                 acp_model: body.model,
@@ -1120,7 +1121,6 @@ mod tests {
             LlmError, LlmHub, LlmStore,
         },
         memory::MemoryStore,
-        projects::ProjectStore,
         runtime::{CompactPolicy, Runtime},
     };
 
@@ -1193,7 +1193,7 @@ mod tests {
             workspace_root: dir.path().to_path_buf(),
             bus: AttentionBus::in_memory().unwrap(),
             devices: DeviceHub::in_memory().unwrap(),
-            projects: ProjectStore::in_memory().unwrap(),
+            shared_db: std::sync::Arc::new(std::sync::Mutex::new(rusqlite::Connection::open_in_memory().unwrap())),
             config: ConfigStore::in_memory().unwrap(),
         }
     }
@@ -1711,7 +1711,7 @@ mod tests {
     /// Seed a provider + model so group members resolve in the known-model
     /// universe (validate_model_group checks DB models + discovered routes).
     async fn seed_member_model(state: &AppState) {
-        upsert_provider(
+        let _ = upsert_provider(
             State(state.clone()),
             Json(provider(
                 "p1",
@@ -1784,7 +1784,7 @@ mod tests {
         assert_eq!(saved.fallback_policy, FallbackPolicy::SameGroupOnly);
 
         // Probe C: self-reference under default policy must also be sanitized.
-        upsert_model_group(
+        let _ = upsert_model_group(
             State(state.clone()),
             Json(group("e2e-pxo-c", FallbackPolicy::SameGroupOnly, "e2e-pxo-c")),
         )
@@ -1826,7 +1826,7 @@ mod tests {
         // Control 3: a real two-node cycle must stay rejected. First create a
         // valid chain e2e-pxo-a -> coding-strong, then point coding-strong
         // back at e2e-pxo-a.
-        upsert_model_group(
+        let _ = upsert_model_group(
             State(state.clone()),
             Json(group("coding-strong", FallbackPolicy::FallbackGroup, "e2e-pxo-a")),
         )
@@ -1854,14 +1854,14 @@ mod tests {
         // default-policy group at a live group with a stale fallback field —
         // the stale field must be sanitized, so the persisted row cannot
         // participate in any cycle.
-        upsert_model_group(
+        let _ = upsert_model_group(
             State(state.clone()),
             Json(group("e2e-pxo-b", FallbackPolicy::SameGroupOnly, "e2e-pxo-a")),
         )
         .await
         .unwrap_ok();
         // coding-strong -> e2e-pxo-b is a valid one-hop chain.
-        upsert_model_group(
+        let _ = upsert_model_group(
             State(state.clone()),
             Json(group("coding-strong", FallbackPolicy::FallbackGroup, "e2e-pxo-b")),
         )
@@ -1893,7 +1893,7 @@ mod tests {
         seed_member_model(&state).await;
 
         // Create the "victim" group first (deletion needs an existing row).
-        upsert_model_group(
+        let _ = upsert_model_group(
             State(state.clone()),
             Json(group("victim", FallbackPolicy::SameGroupOnly, "")),
         )

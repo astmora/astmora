@@ -48,6 +48,8 @@ pub struct AppItem {
     /// "all" | "linux" | "windows" | "macos"
     pub os_hint: String,
     pub pinned: bool,
+    #[serde(default)]
+    pub pin_to_sidebar: bool,
     pub sort_order: i64,
     pub launch_count: i64,
     pub last_launched_at: String,
@@ -127,6 +129,8 @@ pub struct UpsertAppItemInput {
     pub os_hint: Option<String>,
     #[serde(default)]
     pub pinned: Option<bool>,
+    #[serde(default)]
+    pub pin_to_sidebar: Option<bool>,
     #[serde(default)]
     pub sort_order: Option<i64>,
 }

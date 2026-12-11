@@ -24,7 +24,6 @@ use astmora_server::{
         LlmError, LlmHub, LlmStore, LlmStreamEvent,
     },
     memory::MemoryStore,
-    projects::ProjectStore,
     runtime::{CompactPolicy, Runtime, RuntimeMode},
     web_access::ServerWebAccess,
 };
@@ -74,7 +73,7 @@ async fn attach_and_resume_discover_daemon_runtime_stream_chat_and_trace() {
     let tasks = HubTaskStore::from_shared(paths.clone(), shared_db.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared_db.clone()).unwrap();
-    let projects = ProjectStore::from_shared(shared_db.clone(), None).unwrap();
+    let shared_db_state = shared_db.clone();
     let credentials = CredentialStore::from_shared(paths.data_dir(), shared_db).unwrap();
     let capabilities = CapabilityRegistry::discover(dir.path());
 
@@ -115,7 +114,7 @@ async fn attach_and_resume_discover_daemon_runtime_stream_chat_and_trace() {
             workspace_root: dir.path().to_path_buf(),
             bus,
             devices,
-            projects,
+            shared_db: shared_db_state,
             config,
         },
         browser,

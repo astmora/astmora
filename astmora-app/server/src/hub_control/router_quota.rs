@@ -22,8 +22,6 @@ use astmora_core::llm::{FallbackPolicy, ModelGroupConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::autonomy::HubAutonomyMode;
-
 /// 默认 Router `/api/status` 探测超时（2s，与 TCP 网关探针预算一致）。
 pub const ROUTER_QUOTA_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -581,14 +579,6 @@ pub fn evaluate_router_quota_throttling(
         depleted_upstreams,
         strained_upstreams,
     }
-}
-
-/// 判定某自主大脑脉冲模式是否属于可降档节流的低优后台脉冲。
-pub fn is_low_priority_autonomy_mode(mode: HubAutonomyMode) -> bool {
-    matches!(
-        mode,
-        HubAutonomyMode::SelfReflect | HubAutonomyMode::StrategicExplore
-    )
 }
 
 fn contains_ci(list: &[String], candidate: &str) -> bool {

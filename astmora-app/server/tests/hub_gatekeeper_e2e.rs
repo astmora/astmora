@@ -23,9 +23,8 @@ use astmora_server::{
     devices::DeviceHub,
     domain::{
         open_shared_sqlite, AgentConfig, AgentStore, ArchiveStore, DataPaths, HubTaskStore,
-        SessionEngine, SessionStore, TriggerMode, AUDIT_OFFICER_ID, BUILD_OFFICER_ID,
-        GATE_OFFICER_ID, HUB_AGENT_ID, HUB_MIND_SESSION_IDS, MAIN_SESSION_ID,
-        MIND_OPS_SESSION_ID, MIND_STRATEGY_SESSION_ID, MIND_TACTICAL_SESSION_ID,
+        SessionEngine, SessionStore, TriggerMode, AUDIT_OFFICER_ID, BRAIN_OPS_SESSION_ID,
+        BUILD_OFFICER_ID, GATE_OFFICER_ID, HUB_AGENT_ID, HUB_MIND_SESSION_IDS, MAIN_SESSION_ID,
     },
     http::{router, AppState},
     llm::{
@@ -34,7 +33,6 @@ use astmora_server::{
     },
     local_groups::{LocalGroupStore, BUILTIN_TRIAD_GROUP_ID},
     memory::MemoryStore,
-    projects::ProjectStore,
     runtime::{CompactPolicy, RiskLevel, Runtime, TurnRequest},
 };
 
@@ -265,7 +263,7 @@ fn setup_app(
         workspace_root: dir.path().to_path_buf(),
         bus: bus.clone(),
         devices: DeviceHub::in_memory().unwrap(),
-        projects: ProjectStore::in_memory().unwrap(),
+        shared_db: std::sync::Arc::new(std::sync::Mutex::new(rusqlite::Connection::open_in_memory().unwrap())),
         config: ConfigStore::in_memory().unwrap(),
     });
     (dir, runtime, bus, app)
@@ -633,7 +631,6 @@ async fn hub_gatekeeper_respects_security_red_lines_and_mesh_bypass() {
 }
 
 struct HubAutonomyScriptLlm {
-    steps: AtomicUsize,
     observed_tools: Arc<Mutex<Vec<Value>>>,
 }
 
@@ -645,8 +642,37 @@ impl LlmClient for HubAutonomyScriptLlm {
         _events: Option<EventSink>,
         _cancel: Option<&mut watch::Receiver<bool>>,
     ) -> Result<CompletionResponse, LlmError> {
-        let step = self.steps.fetch_add(1, Ordering::SeqCst);
-        if step == 0 {
+        let last_user_idx = req
+            .messages
+            .iter()
+            .rposition(|m| m.role == MessageRole::User);
+        let last_user = last_user_idx
+            .map(|idx| req.messages[idx].content.clone())
+            .unwrap_or_default();
+
+        // Only run the scripted brain-ops flow for the pulse directive; any main digest turn
+        // simply returns concise prose without mutating `observed_tools`.
+        if !last_user.contains("运维巡检与自愈脉冲") {
+            return Ok(CompletionResponse {
+                id: "hub-main-digest-ok".into(),
+                model: req.model,
+                provider_id: "mock".into(),
+                content: "主脑已收到汇报。".into(),
+                ..Default::default()
+            });
+        }
+
+        let start = last_user_idx.map(|i| i + 1).unwrap_or(0);
+        let mut tool_msgs = Vec::new();
+        for msg in &req.messages[start..] {
+            if msg.role == MessageRole::Tool {
+                if let Ok(parsed) = serde_json::from_str::<Value>(&msg.content) {
+                    tool_msgs.push(parsed);
+                }
+            }
+        }
+
+        if tool_msgs.is_empty() {
             return Ok(CompletionResponse {
                 id: "hub-auto-step-0".into(),
                 model: req.model,
@@ -670,34 +696,40 @@ impl LlmClient for HubAutonomyScriptLlm {
                             "reason": "llm healthy"
                         }),
                     },
-                    ToolCall {
-                        id: "call_create_bug".into(),
-                        name: "hub_manage_tasks".into(),
-                        arguments: json!({
-                            "action": "create",
-                            "project": "astmora",
-                            "title": "Self-heal verified bug task",
-                            "kind": "bug",
-                            "description": "filed autonomously during self_heal cycle"
-                        }),
-                    },
                 ],
                 ..Default::default()
             });
         }
-        let mut guard = self.observed_tools.lock().unwrap();
-        for msg in &req.messages {
-            if msg.role == MessageRole::Tool {
-                if let Ok(parsed) = serde_json::from_str::<Value>(&msg.content) {
-                    guard.push(parsed);
-                }
-            }
+
+        let already_reported = tool_msgs.iter().any(|v| v.get("directive").is_some());
+        if !already_reported {
+            self.observed_tools.lock().unwrap().extend(tool_msgs);
+            let directive_id =
+                extract_backtick_id(&last_user, "[主脑调度指令 · ").unwrap_or_default();
+            return Ok(CompletionResponse {
+                id: "hub-auto-step-1".into(),
+                model: req.model,
+                provider_id: "mock".into(),
+                tool_calls: vec![ToolCall {
+                    id: "call_directive_report".into(),
+                    name: "directive_report".into(),
+                    arguments: json!({
+                        "directive_id": directive_id,
+                        "status": "done",
+                        "summary": "自愈闭环完成：已更新作战板并复位熔断。",
+                        "artifacts": ["EXECUTION_PLAN.md"],
+                        "urgent": false
+                    }),
+                }],
+                ..Default::default()
+            });
         }
+
         Ok(CompletionResponse {
-            id: "hub-auto-step-1".into(),
+            id: "hub-auto-step-2".into(),
             model: req.model,
             provider_id: "mock".into(),
-            content: "自愈闭环完成：已更新作战板、复位熔断并提报缺陷单。".into(),
+            content: "自愈闭环完成：已更新作战板并复位熔断。".into(),
             ..Default::default()
         })
     }
@@ -707,7 +739,6 @@ impl LlmClient for HubAutonomyScriptLlm {
 async fn hub_autonomy_http_policy_and_pulse_executes_mind_evolution_and_records_decision() {
     let observed = Arc::new(Mutex::new(Vec::new()));
     let mock_llm = Arc::new(HubAutonomyScriptLlm {
-        steps: AtomicUsize::new(0),
         observed_tools: observed.clone(),
     });
     let (dir, _runtime, _bus, app) = setup_app(mock_llm);
@@ -726,7 +757,8 @@ async fn hub_autonomy_http_policy_and_pulse_executes_mind_evolution_and_records_
     )
     .await;
     assert_eq!(initial["policy"]["enabled"], false);
-    assert!(initial["active_run"].is_null());
+    assert_eq!(initial["brains"].as_array().unwrap().len(), 1);
+    assert!(initial["active_directives"].as_array().unwrap().is_empty());
 
     // 2. PUT /api/hub/autonomy enables autonomy and clamps out-of-range fields.
     let updated = read_json(
@@ -754,7 +786,7 @@ async fn hub_autonomy_http_policy_and_pulse_executes_mind_evolution_and_records_
     assert_eq!(updated["policy"]["sensor_interval_secs"], 15);
     assert_eq!(updated["policy"]["max_daily_cycles"], 120);
 
-    // 3. POST /api/hub/autonomy/pulse (wait=true) runs scripted Hub turn end-to-end.
+    // 3. POST /api/hub/autonomy/pulse enqueues a brain-ops directive via the 5-brain Directive Bus.
     let pulse_resp = app
         .clone()
         .oneshot(
@@ -764,9 +796,7 @@ async fn hub_autonomy_http_policy_and_pulse_executes_mind_evolution_and_records_
                 .header("content-type", "application/json")
                 .body(Body::from(
                     json!({
-                        "mode": "self_heal",
-                        "force": true,
-                        "wait": true
+                        "mode": "self_heal"
                     })
                     .to_string(),
                 ))
@@ -777,14 +807,50 @@ async fn hub_autonomy_http_policy_and_pulse_executes_mind_evolution_and_records_
     assert_eq!(pulse_resp.status(), StatusCode::OK);
     let pulse_json = read_json(pulse_resp).await;
     assert_eq!(pulse_json["ok"], true);
+    assert_eq!(pulse_json["accepted"], true);
     assert_eq!(pulse_json["mode"], "self_heal");
-    assert_eq!(pulse_json["status"], "auto_resolved");
+    assert_eq!(
+        pulse_json["directive"]["target_brain"],
+        BRAIN_OPS_SESSION_ID
+    );
+    let directive_id = pulse_json["directive"]["id"]
+        .as_str()
+        .expect("pulse must return directive id")
+        .to_owned();
+
+    // Poll until brain-ops executes tools and reports completion via directive_report.
+    let mut completed = None;
+    for _ in 0..170 {
+        let list_json = read_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/hub/directives")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        if let Some(found) = list_json["items"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|d| d["id"] == directive_id))
+        {
+            if found["status"] == "done" {
+                completed = Some(found.clone());
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    }
+    let completed = completed.expect("pulse directive must complete within 5s");
+    assert_eq!(completed["status"], "done");
 
     let tools_seen = observed.lock().unwrap();
-    assert_eq!(
-        tools_seen.len(),
-        3,
-        "expected 3 tool calls in self_heal turn"
+    assert!(
+        tools_seen.len() >= 2,
+        "expected >= 2 tool calls in self_heal turn, got {tools_seen:?}"
     );
     assert!(tools_seen.iter().all(|v| v["ok"] == true), "{tools_seen:?}");
 
@@ -797,41 +863,7 @@ async fn hub_autonomy_http_policy_and_pulse_executes_mind_evolution_and_records_
     let plan_text = std::fs::read_to_string(&plan_path).expect("EXECUTION_PLAN.md must exist");
     assert!(plan_text.contains("fixed circuit for specialist-alpha"));
 
-    // 5. Post-cycle status shows active_run is cleared and cycles_today incremented.
-    let after = read_json(
-        app.clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/hub/autonomy")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert!(after["active_run"].is_null());
-    assert_eq!(after["state"]["cycles_today"], 1);
-    assert_eq!(after["state"]["last_cycle_mode"], "self_heal");
-
-    // 6. Decisions ledger recorded autonomy cycle + evolution circuit reset.
-    let autonomy_decisions = read_json(
-        app.clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/hub/decisions?kind=autonomy")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap(),
-    )
-    .await;
-    let items = autonomy_decisions["items"].as_array().unwrap();
-    assert!(!items.is_empty());
-    assert_eq!(items[0]["kind"], "autonomy");
-    assert_eq!(items[0]["status"], "auto_resolved");
-
+    // 5. Decisions ledger recorded evolution circuit reset.
     let evo_decisions = read_json(
         app.clone()
             .oneshot(
@@ -846,12 +878,12 @@ async fn hub_autonomy_http_policy_and_pulse_executes_mind_evolution_and_records_
     .await;
     assert!(!evo_decisions["items"].as_array().unwrap().is_empty());
 
-    // 7. Bug task was created in projects store.
-    let tasks = read_json(
+    // 6. MainEventInbox received the structured report event from brain-ops.
+    let inbox = read_json(
         app.clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/projects/tasks?kind=bug")
+                    .uri("/api/hub/inbox")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -859,12 +891,12 @@ async fn hub_autonomy_http_policy_and_pulse_executes_mind_evolution_and_records_
             .unwrap(),
     )
     .await;
-    let task_list = tasks["tasks"].as_array().unwrap();
+    let inbox_items = inbox["items"].as_array().unwrap();
     assert!(
-        task_list
-            .iter()
-            .any(|t| t["title"] == "Self-heal verified bug task"),
-        "created bug task missing: {tasks}"
+        inbox_items.iter().any(|ev| {
+            ev["directive_id"] == directive_id && ev["source_brain"] == BRAIN_OPS_SESSION_ID
+        }),
+        "expected inbox report for directive `{directive_id}` from `{BRAIN_OPS_SESSION_ID}`, got {inbox}"
     );
 }
 
@@ -1110,23 +1142,9 @@ async fn hub_only_orchestration_policy_persists_and_syncs_autonomy_snapshot() {
     assert_eq!(upd_json["policy"]["hub_only_orchestration"], true);
 
     let hub_resp = read_json(
-        app.clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/hub/autonomy")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(hub_resp["policy"]["hub_only_orchestration"], true);
-
-    let rt_resp = read_json(
         app.oneshot(
             Request::builder()
-                .uri("/api/runtime/autonomy")
+                .uri("/api/hub/autonomy")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1134,7 +1152,7 @@ async fn hub_only_orchestration_policy_persists_and_syncs_autonomy_snapshot() {
         .unwrap(),
     )
     .await;
-    assert_eq!(rt_resp["autonomy"]["hub_only_orchestration"], true);
+    assert_eq!(hub_resp["policy"]["hub_only_orchestration"], true);
 }
 
 #[tokio::test]
@@ -1152,15 +1170,24 @@ async fn hub_autonomy_fixed_brain_windows_reuse_sessions_bind_per_brain_models_a
             _events: Option<EventSink>,
             _cancel: Option<&mut watch::Receiver<bool>>,
         ) -> Result<CompletionResponse, LlmError> {
+            let last_user = req
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == MessageRole::User)
+                .map(|m| m.content.as_str())
+                .unwrap_or("");
             let user_msg_count = req
                 .messages
                 .iter()
                 .filter(|m| m.role == MessageRole::User)
                 .count();
-            self.observed_calls
-                .lock()
-                .unwrap()
-                .push((req.model.clone(), user_msg_count));
+            if last_user.contains("[主脑调度指令") {
+                self.observed_calls
+                    .lock()
+                    .unwrap()
+                    .push((req.model.clone(), user_msg_count));
+            }
             Ok(CompletionResponse {
                 id: format!("mb-{}", user_msg_count),
                 model: req.model,
@@ -1171,12 +1198,87 @@ async fn hub_autonomy_fixed_brain_windows_reuse_sessions_bind_per_brain_models_a
         }
     }
 
+    async fn dispatch_and_wait(app: &axum::Router, brain: &str, title: &str, goal: &str) {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/hub/directives")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "target_brain": brain,
+                            "title": title,
+                            "goal": goal,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let body = read_json(resp).await;
+        let directive_id = body["directive"]["id"]
+            .as_str()
+            .expect("directive id missing")
+            .to_owned();
+
+        let mut finished = false;
+        for _ in 0..170 {
+            let list = read_json(
+                app.clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri("/api/hub/directives")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            let done = list["items"].as_array().is_some_and(|arr| {
+                arr.iter()
+                    .any(|d| d["id"] == directive_id && d["status"] == "done")
+            });
+            if done {
+                let brains = read_json(
+                    app.clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri("/api/hub/brains")
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap(),
+                )
+                .await;
+                let still_running = brains["brains"].as_array().is_some_and(|arr| {
+                    arr.iter()
+                        .any(|b| b["session_id"] == brain && b["running"] == true)
+                });
+                if !still_running {
+                    finished = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+        assert!(
+            finished,
+            "directive `{directive_id}` for `{brain}` did not finish cleanly within 5s"
+        );
+    }
+
     let observed = Arc::new(Mutex::new(Vec::new()));
     let (dir, runtime, _bus, app) = setup_app(Arc::new(MultiBrainMockLlm {
         observed_calls: observed.clone(),
     }));
 
-    // Configure 3 fixed brain models and tight sliding-window limit = 8 entries.
+    // Configure all 5 fixed brain models and tight sliding-window limit = 8 entries.
     let upd = app
         .clone()
         .oneshot(
@@ -1188,9 +1290,11 @@ async fn hub_autonomy_fixed_brain_windows_reuse_sessions_bind_per_brain_models_a
                     json!({
                         "enabled": true,
                         "fixed_brain_windows": true,
-                        "tactical_model": "model-tactical-v1",
+                        "research_model": "model-research-v1",
+                        "dispatch_model": "model-dispatch-v1",
+                        "action_model": "model-action-v1",
+                        "forge_model": "model-forge-v1",
                         "ops_model": "model-ops-v1",
-                        "strategy_model": "model-strategy-v1",
                         "brain_max_hot_entries": 8
                     })
                     .to_string(),
@@ -1204,73 +1308,45 @@ async fn hub_autonomy_fixed_brain_windows_reuse_sessions_bind_per_brain_models_a
     assert_eq!(upd_json["policy"]["fixed_brain_windows"], true);
     assert_eq!(upd_json["policy"]["brain_max_hot_entries"], 8);
 
-    // Run 5 tactical pulses, 1 self_heal pulse, and 1 self_reflect pulse.
-    for mode in [
-        "tactical_plan",
-        "tactical_plan",
-        "tactical_plan",
-        "tactical_plan",
-        "tactical_plan",
-        "self_heal",
-        "self_reflect",
-    ] {
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/hub/autonomy/pulse")
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        json!({ "mode": mode, "force": true, "wait": true }).to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body = read_json(resp).await;
-        assert_eq!(body["ok"], true, "{body}");
-        assert_eq!(body["fixed_brain"], true);
-        let expected_sid = match mode {
-            "tactical_plan" => MIND_TACTICAL_SESSION_ID,
-            "self_heal" => MIND_OPS_SESSION_ID,
-            "self_reflect" => MIND_STRATEGY_SESSION_ID,
-            _ => unreachable!(),
-        };
-        assert_eq!(body["session_id"], expected_sid);
+    // Run 5 sequential directives on brain-ops to test model override, sliding-window trim, and SQLite archive.
+    for idx in 0..5 {
+        dispatch_and_wait(
+            &app,
+            BRAIN_OPS_SESSION_ID,
+            &format!("ops-{idx}"),
+            &format!("巡检系统健康 #{idx}"),
+        )
+        .await;
     }
 
     let calls = observed.lock().unwrap().clone();
-    assert_eq!(calls.len(), 7);
-    assert_eq!(calls[0].0, "model-tactical-v1");
-    assert_eq!(calls[1].0, "model-tactical-v1");
-    // Second tactical turn reuses persistent history from first turn!
+    assert_eq!(calls.len(), 5, "expected 5 directive calls, got {calls:?}");
+    for (i, call) in calls[0..5].iter().enumerate() {
+        assert_eq!(call.0, "model-ops-v1", "call {i}: {calls:?}");
+    }
+    // Second turn reuses persistent history from first turn; 5th sees 5 user turns before post-trim.
     assert_eq!(calls[0].1, 1);
     assert_eq!(calls[1].1, 2);
-    // Sliding window caps hot entries at 8 (4 User + 4 Assistant turns) even on 5th pulse!
     assert_eq!(calls[4].1, 5);
-    assert_eq!(calls[5].0, "model-ops-v1");
-    assert_eq!(calls[6].0, "model-strategy-v1");
 
-    let tactical_sess = runtime
+    let ops_sess = runtime
         .sessions()
-        .get(HUB_AGENT_ID, MIND_TACTICAL_SESSION_ID)
+        .get(HUB_AGENT_ID, BRAIN_OPS_SESSION_ID)
         .await
         .unwrap();
     assert!(
-        tactical_sess.entries.len() <= 8,
+        ops_sess.entries.len() <= 8,
         "expected sliding window trim <= 8, got {}",
-        tactical_sess.entries.len()
+        ops_sess.entries.len()
     );
     // All 5 turns (=10 rows) remain permanently archived in SQLite!
     let archive_rows = runtime
         .archive()
-        .list_session_history(HUB_AGENT_ID, Some(MIND_TACTICAL_SESSION_ID), 50, None)
+        .list_session_history(HUB_AGENT_ID, Some(BRAIN_OPS_SESSION_ID), 50, None)
         .unwrap();
     assert_eq!(archive_rows.len(), 10);
 
-    // No stray bg-hub-mind-*.json session files exist on disk.
+    // No stray bg-hub-mind-*.json or legacy mind-*.json session files exist on disk.
     let sessions_dir = dir
         .path()
         .join(".data/agents")
@@ -1282,8 +1358,10 @@ async fn hub_autonomy_fixed_brain_windows_reuse_sessions_bind_per_brain_models_a
         .filter_map(|e| e.file_name().into_string().ok())
         .collect();
     assert!(
-        !filenames.iter().any(|f| f.starts_with("bg-hub-mind-")),
-        "unexpected ephemeral bg-hub-mind files: {filenames:?}"
+        !filenames
+            .iter()
+            .any(|f| f.starts_with("bg-hub-mind-") || f.starts_with("mind-")),
+        "unexpected legacy or ephemeral brain files: {filenames:?}"
     );
     for sid in HUB_MIND_SESSION_IDS {
         assert!(
@@ -1307,13 +1385,15 @@ async fn hub_autonomy_fixed_brain_windows_reuse_sessions_bind_per_brain_models_a
     .await;
     let board_windows = board_json["windows"].as_array().unwrap();
     assert!(
-        !board_windows
-            .iter()
-            .any(|w| w["session_id"].as_str().is_some_and(|s| s.starts_with("mind-"))),
-        "idle mind-* sessions must not linger on /api/board: {board_json}"
+        !board_windows.iter().any(|w| {
+            w["session_id"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("brain-") || s.starts_with("mind-"))
+        }),
+        "idle brain-* / mind-* sessions must not linger on /api/board: {board_json}"
     );
 
-    // GET /api/hub/autonomy surfaces all 3 brains.
+    // GET /api/hub/autonomy surfaces `brain-ops` while preserving legacy policy model fields.
     let status = read_json(
         app.oneshot(
             Request::builder()
@@ -1325,27 +1405,27 @@ async fn hub_autonomy_fixed_brain_windows_reuse_sessions_bind_per_brain_models_a
         .unwrap(),
     )
     .await;
+    assert_eq!(status["policy"]["research_model"], "model-research-v1");
+    assert_eq!(status["policy"]["dispatch_model"], "model-dispatch-v1");
+    assert_eq!(status["policy"]["action_model"], "model-action-v1");
+    assert_eq!(status["policy"]["forge_model"], "model-forge-v1");
     let brains = status["brains"].as_array().unwrap();
-    assert_eq!(brains.len(), 3);
-    assert_eq!(brains[0]["session_id"], MIND_TACTICAL_SESSION_ID);
-    assert_eq!(brains[0]["policy_model"], "model-tactical-v1");
-    assert_eq!(brains[1]["session_id"], MIND_OPS_SESSION_ID);
-    assert_eq!(brains[1]["policy_model"], "model-ops-v1");
-    assert_eq!(brains[2]["session_id"], MIND_STRATEGY_SESSION_ID);
-    assert_eq!(brains[2]["policy_model"], "model-strategy-v1");
+    assert_eq!(brains.len(), 1);
+    assert_eq!(brains[0]["session_id"], BRAIN_OPS_SESSION_ID);
+    assert_eq!(brains[0]["policy_model"], "model-ops-v1");
 }
 
 #[tokio::test]
-async fn hub_gatekeeper_falls_back_to_ephemeral_window_when_mind_ops_is_busy() {
-    struct BusyMindOpsFallbackLlm {
-        mind_ops_entered: Arc<tokio::sync::Notify>,
-        mind_ops_release: Arc<tokio::sync::Notify>,
+async fn hub_gatekeeper_falls_back_to_ephemeral_window_when_brain_ops_is_busy() {
+    struct BusyBrainOpsFallbackLlm {
+        brain_ops_entered: Arc<tokio::sync::Notify>,
+        brain_ops_release: Arc<tokio::sync::Notify>,
         choice_models: Arc<Mutex<Vec<String>>>,
         step: AtomicUsize,
     }
 
     #[async_trait]
-    impl LlmClient for BusyMindOpsFallbackLlm {
+    impl LlmClient for BusyBrainOpsFallbackLlm {
         async fn complete(
             &self,
             req: CompletionRequest,
@@ -1360,9 +1440,9 @@ async fn hub_gatekeeper_falls_back_to_ephemeral_window_when_mind_ops_is_busy() {
                 .map(|m| m.content.clone())
                 .unwrap_or_default();
 
-            if last_user.contains("BLOCK_MIND_OPS") {
-                self.mind_ops_entered.notify_one();
-                self.mind_ops_release.notified().await;
+            if last_user.contains("BLOCK_BRAIN_OPS") {
+                self.brain_ops_entered.notify_one();
+                self.brain_ops_release.notified().await;
                 return Ok(CompletionResponse {
                     id: "ops-unblocked".into(),
                     model: req.model,
@@ -1387,7 +1467,7 @@ async fn hub_gatekeeper_falls_back_to_ephemeral_window_when_mind_ops_is_busy() {
                                 arguments: json!({
                                     "choice_id": cid,
                                     "selected_ids": ["json"],
-                                    "rationale": "fallback while mind-ops busy"
+                                    "rationale": "fallback while brain-ops busy"
                                 }),
                             }],
                             ..Default::default()
@@ -1406,12 +1486,12 @@ async fn hub_gatekeeper_falls_back_to_ephemeral_window_when_mind_ops_is_busy() {
         }
     }
 
-    let mind_ops_entered = Arc::new(tokio::sync::Notify::new());
-    let mind_ops_release = Arc::new(tokio::sync::Notify::new());
+    let brain_ops_entered = Arc::new(tokio::sync::Notify::new());
+    let brain_ops_release = Arc::new(tokio::sync::Notify::new());
     let choice_models = Arc::new(Mutex::new(Vec::new()));
-    let llm = Arc::new(BusyMindOpsFallbackLlm {
-        mind_ops_entered: mind_ops_entered.clone(),
-        mind_ops_release: mind_ops_release.clone(),
+    let llm = Arc::new(BusyBrainOpsFallbackLlm {
+        brain_ops_entered: brain_ops_entered.clone(),
+        brain_ops_release: brain_ops_release.clone(),
         choice_models: choice_models.clone(),
         step: AtomicUsize::new(0),
     });
@@ -1438,15 +1518,15 @@ async fn hub_gatekeeper_falls_back_to_ephemeral_window_when_mind_ops_is_busy() {
         .unwrap();
     assert_eq!(upd.status(), StatusCode::OK);
 
-    // Hold mind-ops busy.
+    // Hold brain-ops busy.
     let rt_hold = runtime.clone();
     let hold_task = tokio::spawn(async move {
         rt_hold
             .run_turn(
                 TurnRequest {
                     agent_id: HUB_AGENT_ID.into(),
-                    session_id: MIND_OPS_SESSION_ID.into(),
-                    message: "BLOCK_MIND_OPS".into(),
+                    session_id: BRAIN_OPS_SESSION_ID.into(),
+                    message: "BLOCK_BRAIN_OPS".into(),
                     images: Vec::new(),
                     model_override: None,
                 },
@@ -1454,10 +1534,10 @@ async fn hub_gatekeeper_falls_back_to_ephemeral_window_when_mind_ops_is_busy() {
             )
             .await
     });
-    mind_ops_entered.notified().await;
-    assert!(runtime.is_session_active(HUB_AGENT_ID, MIND_OPS_SESSION_ID));
+    brain_ops_entered.notified().await;
+    assert!(runtime.is_session_active(HUB_AGENT_ID, BRAIN_OPS_SESSION_ID));
 
-    // Trigger choice interception while mind-ops is busy; must complete cleanly via ephemeral fallback!
+    // Trigger choice interception while brain-ops is busy; must complete cleanly via ephemeral fallback!
     let (card, timed_out) = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         bus.ask_choice(
@@ -1490,7 +1570,7 @@ async fn hub_gatekeeper_falls_back_to_ephemeral_window_when_mind_ops_is_busy() {
         ),
     )
     .await
-    .expect("choice must not block behind busy mind-ops");
+    .expect("choice must not block behind busy brain-ops");
 
     assert!(!timed_out);
     assert_eq!(card.status, ChoiceStatus::Answered);
@@ -1502,6 +1582,6 @@ async fn hub_gatekeeper_falls_back_to_ephemeral_window_when_mind_ops_is_busy() {
         "expected all rounds to use ops_model, got {recorded_models:?}"
     );
 
-    mind_ops_release.notify_waiters();
+    brain_ops_release.notify_waiters();
     hold_task.await.unwrap().unwrap();
 }

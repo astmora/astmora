@@ -1,0 +1,1770 @@
+//! Hub-Centric Darwinian Evolution Engine (Layer 3):
+//!
+//! 1. 0-Token `SignalHarvester`: compresses unharvested `golden_sample` jobs, repeated friction
+//!    signatures, and demoted genes into a compact `EvolutionDigest`.
+//! 2. Proposer (A — ephemeral evolution turn): extracts a concrete, reusable gene (`memory_rule` /
+//!    `sop_card` / `plugin_evolve` / `code_job`) or `noop`.
+//! 3. Guardian (B — ephemeral evolution turn): independently audits A's proposal for specificity, factual
+//!    grounding, non-duplication, and safety (`approve` / `reject`).
+//! 4. 0-Token Commit: writes verified `memory_rule` / `sop_card` directly into `MemoryStore` /
+//!    `ExperienceService` + `gene_fitness` (with `rollback_snapshot`), or enqueues `plugin_staging`
+//!    / `code_job` into `jobs`.
+
+use std::{
+    collections::{HashMap, HashSet},
+    time::{Duration, Instant},
+};
+
+use chrono::{DateTime, Utc};
+use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+use astmora_core::{
+    domain::{
+        HotSession, SessionEngine, SessionKind, SessionStatus, SharedSqlite, BRAIN_OPS_SESSION_ID,
+        HUB_AGENT_ID,
+    },
+    memory::{MemoryKind, MemoryScope, MemoryTier, MemoryWriteOptions},
+    runtime::{apply_guide_evolution_op, GuideClauseOp, Runtime, TurnRequest},
+};
+
+use crate::library::experiences::{ExperienceService, UpsertExperienceReq};
+
+use super::{
+    fitness::{CreateGeneReq, GeneStore},
+    jobs::{EnqueueJobInput, JobStore},
+    schema::AUTONOMY_SCHEMA_SQL,
+};
+
+const GUIDE_COOLDOWN_SECS: i64 = 6 * 3600;
+const WM_LAST_SPAN_ID: &str = "evolution_last_span_id";
+const WM_LAST_CHAT_SEQ: &str = "evolution_last_chat_seq";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EvolutionDigest {
+    pub has_signals: bool,
+    pub golden_job_ids: Vec<String>,
+    pub golden_samples: Vec<Value>,
+    pub repeated_failures: Vec<Value>,
+    pub demoted_genes: Vec<Value>,
+    /// Chat/trace_spans tool friction (repeated across >=2 sessions or error->self-heal).
+    #[serde(default)]
+    pub chat_tool_frictions: Vec<Value>,
+    /// Explicit user corrections detected in recent non-system `chat_history`.
+    #[serde(default)]
+    pub user_corrections: Vec<Value>,
+    /// High-churn / bloated-completion turns detected in `trace_spans` & `llm_call_logs`.
+    #[serde(default)]
+    pub cost_anomalies: Vec<Value>,
+    /// L4 Escalation signal: identical tool friction hitting >=2 distinct agents (platform/tool flaw).
+    #[serde(default)]
+    pub cross_agent_systemic_frictions: Vec<Value>,
+    #[serde(default)]
+    pub max_harvested_span_id: i64,
+    #[serde(default)]
+    pub max_harvested_chat_seq: i64,
+    pub existing_active_gene_titles: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EvolutionProposal {
+    /// `noop` | `guide_clause` | `memory_rule` | `sop_card` | `plugin_evolve` | `code_job`
+    pub action: String,
+    #[serde(default = "default_global_scope")]
+    pub target_scope: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub content_markdown: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub target_agent_id: String,
+    #[serde(default)]
+    pub work_dir: String,
+    #[serde(default)]
+    pub reasoning: String,
+    /// For `guide_clause`: `add` (default) | `replace` | `remove` | `compact`
+    #[serde(default)]
+    pub guide_op: String,
+    /// For `guide_clause` (`replace` / `remove`): substring matching target existing clause
+    #[serde(default)]
+    pub match_pattern: String,
+    /// For `guide_clause` (`compact`): compacted bullet list (<= 8 items)
+    #[serde(default)]
+    pub compact_clauses: Vec<String>,
+}
+
+fn default_global_scope() -> String {
+    "global".to_owned()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GuardianVerdict {
+    /// `approve` | `reject`
+    pub verdict: String,
+    #[serde(default)]
+    pub note: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EvolutionRunRecord {
+    pub id: String,
+    pub trigger_reason: String,
+    pub digest: Value,
+    pub proposal_kind: String,
+    pub proposal_title: String,
+    pub proposer_brain: String,
+    pub guardian_brain: String,
+    pub guardian_verdict: String,
+    pub guardian_note: String,
+    pub gene_id: Option<String>,
+    pub staging_job_id: Option<String>,
+    pub status: String,
+    pub duration_ms: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+fn read_watermark_i64(conn: &rusqlite::Connection, key: &str) -> i64 {
+    conn.query_row(
+        "SELECT value FROM autonomy_watermarks WHERE key = ?1",
+        params![key],
+        |r| r.get::<_, String>(0),
+    )
+    .ok()
+    .and_then(|s| s.trim().parse::<i64>().ok())
+    .unwrap_or(0)
+}
+
+fn read_watermark_str(conn: &rusqlite::Connection, key: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT value FROM autonomy_watermarks WHERE key = ?1",
+        params![key],
+        |r| r.get::<_, String>(0),
+    )
+    .ok()
+}
+
+fn write_watermark(conn: &rusqlite::Connection, key: &str, value: &str) {
+    let now = Utc::now().to_rfc3339();
+    let _ = conn.execute(
+        "INSERT INTO autonomy_watermarks (key, value, updated_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        params![key, value, now],
+    );
+}
+
+fn is_system_session_id(session_id: &str) -> bool {
+    let s = session_id.trim();
+    s.starts_with("brain-")
+        || s.starts_with("mind-")
+        || s.starts_with("compact-")
+        || s.starts_with("evolve-")
+        || s.starts_with("bg-")
+        || matches!(s, "review" | "guardian" | "builder" | "coach")
+}
+
+fn is_explicit_user_correction(text: &str) -> bool {
+    let t = text.trim();
+    if t.chars().count() < 6 || t.chars().count() > 500 {
+        return false;
+    }
+    const SYSTEM_PREFIXES: &[&str] = &[
+        "[Delegation",
+        "[Background",
+        "[Scheduled",
+        "[定时任务]",
+        "[System",
+        "[Soul",
+        "[Attention",
+        "[Triad",
+        "[Autonomy",
+    ];
+    if SYSTEM_PREFIXES.iter().any(|p| t.starts_with(p)) {
+        return false;
+    }
+    const CUES: &[&str] = &[
+        "不对",
+        "错了",
+        "搞错",
+        "不要再",
+        "别再",
+        "记住",
+        "以后一律",
+        "不是这样",
+        "应该用",
+        "太啰嗦",
+        "别扫",
+        "不要扫",
+        "禁止",
+        "不要用相对路径",
+        "别查",
+        "不要查",
+        "算的是北京时间",
+        "幻觉",
+        "编造",
+    ];
+    CUES.iter().any(|c| t.contains(c))
+}
+
+fn normalize_tool_error_sig(tool_name: &str, error_code: &str, out_summary: &str) -> String {
+    let lower = format!("{error_code} {out_summary}").to_lowercase();
+    if lower.contains("no such file")
+        || lower.contains("not found")
+        || lower.contains("enoent")
+        || lower.contains("does not exist")
+        || lower.contains("os error 2")
+    {
+        format!("{tool_name}:path_not_found")
+    } else if lower.contains("permission") || lower.contains("denied") || lower.contains("无权限") {
+        format!("{tool_name}:permission_denied")
+    } else if lower.contains("timeout") || lower.contains("timed out") {
+        format!("{tool_name}:timeout")
+    } else if lower.contains("mismatch") || lower.contains("not unique") || lower.contains("target not found") {
+        format!("{tool_name}:edit_mismatch")
+    } else if !error_code.trim().is_empty() {
+        format!("{tool_name}:{}", error_code.trim().to_lowercase())
+    } else {
+        format!("{tool_name}:tool_error")
+    }
+}
+
+/// Fast 0-Token check for `pump.rs` to decide whether unharvested chat frictions / user corrections
+/// warrant waking the Hub 2-Step Evolution cycle.
+pub fn has_pending_chat_signals(db: &SharedSqlite) -> bool {
+    let Ok(conn) = db.lock() else {
+        return false;
+    };
+    let _ = conn.execute_batch(AUTONOMY_SCHEMA_SQL);
+    let last_span = read_watermark_i64(&conn, WM_LAST_SPAN_ID);
+    let last_chat = read_watermark_i64(&conn, WM_LAST_CHAT_SEQ);
+
+    // 1. At least 2 tool_exec errors across >=2 distinct non-system sessions since watermark
+    let multi_session_errors: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM (
+                SELECT agent_id, name
+                FROM trace_spans
+                WHERE id > ?1 AND kind = 'tool_exec' AND status != 'ok'
+                  AND agent_id != 'intelligence-hub'
+                  AND session_id NOT LIKE 'brain-%'
+                  AND session_id NOT LIKE 'mind-%'
+                  AND session_id NOT LIKE 'compact-%'
+                  AND session_id NOT LIKE 'evolve-%'
+                  AND session_id NOT LIKE 'bg-%'
+                  AND session_id NOT IN ('review', 'guardian', 'builder', 'coach')
+                GROUP BY agent_id, name
+                HAVING COUNT(DISTINCT session_id) >= 2
+             )",
+            params![last_span],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if multi_session_errors > 0 {
+        return true;
+    }
+
+    // 2. Or cross-agent systemic tool error (>=2 distinct agents hitting same tool error)
+    let cross_agent_errors: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM (
+                SELECT name
+                FROM trace_spans
+                WHERE id > ?1 AND kind = 'tool_exec' AND status != 'ok'
+                  AND agent_id != 'intelligence-hub'
+                  AND session_id NOT LIKE 'brain-%'
+                  AND session_id NOT LIKE 'mind-%'
+                  AND session_id NOT LIKE 'compact-%'
+                  AND session_id NOT LIKE 'evolve-%'
+                  AND session_id NOT LIKE 'bg-%'
+                  AND session_id NOT IN ('review', 'guardian', 'builder', 'coach')
+                GROUP BY name
+                HAVING COUNT(DISTINCT agent_id) >= 2
+             )",
+            params![last_span],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if cross_agent_errors > 0 {
+        return true;
+    }
+
+    // 3. Or explicit user correction in chat_history since watermark
+    let mut stmt = match conn.prepare(
+        "SELECT content FROM chat_history
+         WHERE seq > ?1 AND role = 'user' AND agent_id != 'intelligence-hub'
+           AND session_id NOT LIKE 'brain-%'
+           AND session_id NOT LIKE 'mind-%'
+           AND session_id NOT LIKE 'compact-%'
+           AND session_id NOT LIKE 'evolve-%'
+           AND session_id NOT LIKE 'bg-%'
+           AND session_id NOT IN ('review', 'guardian', 'builder', 'coach')
+         ORDER BY seq DESC LIMIT 30",
+    ) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    let rows = stmt
+        .query_map(params![last_chat], |r| r.get::<_, String>(0))
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r.ok());
+    for msg in rows {
+        if is_explicit_user_correction(&msg) {
+            return true;
+        }
+    }
+    false
+}
+
+fn check_agent_guide_cooldown(
+    db: &SharedSqlite,
+    agent_id: &str,
+    bypass_cooldown: bool,
+) -> Result<(), String> {
+    if bypass_cooldown {
+        return Ok(());
+    }
+    let conn = db.lock().map_err(|_| "autonomy sqlite mutex poisoned")?;
+    let key = format!("guide_cooldown:{agent_id}");
+    if let Some(ts_str) = read_watermark_str(&conn, &key) {
+        if let Ok(last_ts) = DateTime::parse_from_rfc3339(&ts_str) {
+            let elapsed = Utc::now().signed_duration_since(last_ts.with_timezone(&Utc));
+            if elapsed.num_seconds() < GUIDE_COOLDOWN_SECS {
+                let remain_min = (GUIDE_COOLDOWN_SECS - elapsed.num_seconds()) / 60;
+                return Err(format!(
+                    "agent `{agent_id}` GUIDE.md evolution is in cooldown ({remain_min}m remaining)"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn mark_agent_guide_cooldown(db: &SharedSqlite, agent_id: &str) {
+    if let Ok(conn) = db.lock() {
+        let key = format!("guide_cooldown:{agent_id}");
+        write_watermark(&conn, &key, &Utc::now().to_rfc3339());
+    }
+}
+
+fn advance_chat_watermarks(db: &SharedSqlite, max_span_id: i64, max_chat_seq: i64) {
+    if let Ok(conn) = db.lock() {
+        if max_span_id > 0 {
+            let prev = read_watermark_i64(&conn, WM_LAST_SPAN_ID);
+            if max_span_id > prev {
+                write_watermark(&conn, WM_LAST_SPAN_ID, &max_span_id.to_string());
+            }
+        }
+        if max_chat_seq > 0 {
+            let prev = read_watermark_i64(&conn, WM_LAST_CHAT_SEQ);
+            if max_chat_seq > prev {
+                write_watermark(&conn, WM_LAST_CHAT_SEQ, &max_chat_seq.to_string());
+            }
+        }
+    }
+}
+
+/// 0-Token Multi-Signal `SignalHarvester`: compresses job golden samples, repeated failures,
+/// demoted genes, chat `trace_spans` tool frictions (cross-session & error→self-heal),
+/// explicit user corrections from `chat_history`, high-churn cost anomalies, and cross-agent
+/// L4 systemic frictions into a compact `EvolutionDigest`.
+pub fn harvest_evolution_digest(
+    db: &SharedSqlite,
+    jobs: &JobStore,
+    fitness: &GeneStore,
+) -> Result<EvolutionDigest, String> {
+    let golden = jobs.list_unharvested_golden_samples(8)?;
+    let golden_job_ids: Vec<String> = golden.iter().map(|j| j.id.clone()).collect();
+    let golden_samples: Vec<Value> = golden
+        .iter()
+        .map(|j| {
+            json!({
+                "job_id": j.id,
+                "agent_id": j.agent_id,
+                "title": j.title,
+                "work_dir": j.work_dir,
+                "attempt_count": j.attempt_count,
+                "failure_class": j.failure_class,
+                "previous_error_or_verify": truncate_str(&j.last_error, 450),
+                "ops_hint": truncate_str(&j.ops_hint, 300),
+                "final_result_summary": truncate_str(&j.result_summary, 400),
+                "final_verify_output": truncate_str(&j.verify_output, 300),
+            })
+        })
+        .collect();
+
+    let (
+        repeated_failures,
+        chat_tool_frictions,
+        user_corrections,
+        cost_anomalies,
+        cross_agent_systemic_frictions,
+        max_harvested_span_id,
+        max_harvested_chat_seq,
+    ) = {
+        let conn = db.lock().map_err(|_| "autonomy sqlite mutex poisoned")?;
+        let _ = conn.execute_batch(AUTONOMY_SCHEMA_SQL);
+        let last_span_id = read_watermark_i64(&conn, WM_LAST_SPAN_ID);
+        let last_chat_seq = read_watermark_i64(&conn, WM_LAST_CHAT_SEQ);
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT error_sig, failure_class, COUNT(*) AS cnt, MAX(last_error)
+                 FROM jobs
+                 WHERE error_sig != '' AND status IN ('failed', 'suspended')
+                 GROUP BY error_sig, failure_class
+                 HAVING cnt >= 2
+                 ORDER BY cnt DESC LIMIT 6",
+            )
+            .map_err(|e| format!("query repeated failures: {e}"))?;
+        let repeated_failures: Vec<Value> = stmt
+            .query_map([], |r| {
+                Ok(json!({
+                    "error_sig": r.get::<_, String>(0)?,
+                    "failure_class": r.get::<_, String>(1)?,
+                    "count": r.get::<_, i64>(2)?,
+                    "sample_error": truncate_str(&r.get::<_, String>(3)?, 300),
+                }))
+            })
+            .map_err(|e| format!("map repeated failures: {e}"))?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        // ── Signal 2: Chat tool friction & L4 cross-agent systemic friction from `trace_spans` ──
+        let mut max_span_seen = last_span_id;
+        let span_rows: Vec<(i64, String, String, String, String, String, String, String)> = conn
+            .prepare(
+                "SELECT id, agent_id, session_id, name, status, error_code, input_summary_json, output_summary_json
+                 FROM trace_spans
+                 WHERE id > ?1 AND kind = 'tool_exec'
+                   AND agent_id != 'intelligence-hub'
+                 ORDER BY id ASC LIMIT 600",
+            )
+            .ok()
+            .and_then(|mut s| {
+                s.query_map(params![last_span_id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, String>(7)?,
+                    ))
+                })
+                .ok()
+                .map(|it| it.filter_map(|r| r.ok()).collect())
+            })
+            .unwrap_or_default();
+
+        // Track per-(agent_id, sig) stats and cross-agent systemic stats
+        struct FrictionAgg {
+            agent_id: String,
+            tool_name: String,
+            sig: String,
+            sessions: HashSet<String>,
+            error_count: usize,
+            self_healed_sessions: HashSet<String>,
+            sample_input: String,
+            sample_error: String,
+        }
+        let mut by_agent_sig: HashMap<(String, String), FrictionAgg> = HashMap::new();
+        let mut failed_in_session: HashMap<(String, String, String), String> = HashMap::new(); // (agent, session, tool) -> sig
+        let mut cross_agents: HashMap<String, (String, HashSet<String>, usize, String)> =
+            HashMap::new(); // sig -> (tool, agents, count, sample_error)
+
+        for (id, agent_id, session_id, tool_name, status, err_code, inp, outp) in span_rows {
+            if id > max_span_seen {
+                max_span_seen = id;
+            }
+            if is_system_session_id(&session_id) {
+                continue;
+            }
+            if status != "ok" {
+                let sig = normalize_tool_error_sig(&tool_name, &err_code, &outp);
+                let agg = by_agent_sig
+                    .entry((agent_id.clone(), sig.clone()))
+                    .or_insert_with(|| FrictionAgg {
+                        agent_id: agent_id.clone(),
+                        tool_name: tool_name.clone(),
+                        sig: sig.clone(),
+                        sessions: HashSet::new(),
+                        error_count: 0,
+                        self_healed_sessions: HashSet::new(),
+                        sample_input: truncate_str(&inp, 180),
+                        sample_error: truncate_str(&outp, 220),
+                    });
+                agg.sessions.insert(session_id.clone());
+                agg.error_count += 1;
+                failed_in_session.insert(
+                    (agent_id.clone(), session_id.clone(), tool_name.clone()),
+                    sig.clone(),
+                );
+
+                let ca = cross_agents
+                    .entry(sig.clone())
+                    .or_insert_with(|| (tool_name.clone(), HashSet::new(), 0, truncate_str(&outp, 220)));
+                ca.1.insert(agent_id);
+                ca.2 += 1;
+            } else if let Some(prev_sig) =
+                failed_in_session.remove(&(agent_id.clone(), session_id.clone(), tool_name.clone()))
+            {
+                if let Some(agg) = by_agent_sig.get_mut(&(agent_id, prev_sig)) {
+                    agg.self_healed_sessions.insert(session_id);
+                }
+            }
+        }
+
+        // Anti-overfitting gate: keep only frictions appearing in >=2 distinct sessions
+        // OR self-healed across >=2 errors (proving a recurring actionable pattern).
+        let mut chat_tool_frictions: Vec<Value> = by_agent_sig
+            .into_values()
+            .filter(|a| a.sessions.len() >= 2 || (a.error_count >= 2 && !a.self_healed_sessions.is_empty()))
+            .map(|a| {
+                json!({
+                    "agent_id": a.agent_id,
+                    "tool_name": a.tool_name,
+                    "error_sig": a.sig,
+                    "distinct_sessions": a.sessions.len(),
+                    "error_count": a.error_count,
+                    "self_healed_sessions": a.self_healed_sessions.len(),
+                    "sample_input": a.sample_input,
+                    "sample_error": a.sample_error,
+                })
+            })
+            .collect();
+        chat_tool_frictions.truncate(6);
+
+        // L4 Escalation signal: identical tool friction hitting >=2 distinct agents
+        let mut cross_agent_systemic_frictions: Vec<Value> = cross_agents
+            .into_iter()
+            .filter(|(_, (_, agents, count, _))| agents.len() >= 2 && *count >= 2)
+            .map(|(sig, (tool_name, agents, count, sample_error))| {
+                let mut list: Vec<String> = agents.into_iter().collect();
+                list.sort();
+                json!({
+                    "error_sig": sig,
+                    "tool_name": tool_name,
+                    "affected_agents": list,
+                    "total_errors": count,
+                    "sample_error": sample_error,
+                    "recommended_escalation": "L4 code_job to proj-astmora (platform tool/kernel flaw)",
+                })
+            })
+            .collect();
+        cross_agent_systemic_frictions.truncate(4);
+
+        // ── Signal 3: High-churn / bloated turns from `trace_spans` (`kind='turn'`) ──
+        let cost_anomalies: Vec<Value> = conn
+            .prepare(
+                "SELECT id, agent_id, session_id, metrics_json
+                 FROM trace_spans
+                 WHERE id > ?1 AND kind = 'turn' AND agent_id != 'intelligence-hub'
+                 ORDER BY id DESC LIMIT 100",
+            )
+            .ok()
+            .and_then(|mut s| {
+                s.query_map(params![last_span_id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })
+                .ok()
+                .map(|it| {
+                    it.filter_map(|r| r.ok())
+                        .filter_map(|(id, aid, sid, m_raw)| {
+                            if id > max_span_seen {
+                                max_span_seen = id;
+                            }
+                            if is_system_session_id(&sid) {
+                                return None;
+                            }
+                            let v = serde_json::from_str::<Value>(&m_raw).ok()?;
+                            let tool_calls = v.get("tool_calls").and_then(Value::as_i64).unwrap_or(0);
+                            let tool_errors = v.get("tool_errors").and_then(Value::as_i64).unwrap_or(0);
+                            let rounds = v.get("rounds").and_then(Value::as_i64).unwrap_or(1);
+                            let comp_tok = v.get("completion_tokens").and_then(Value::as_i64).unwrap_or(0);
+                            if (tool_calls >= 6 && tool_errors >= 1) || (rounds >= 7 && tool_errors >= 1) || comp_tok >= 4500 {
+                                Some(json!({
+                                    "agent_id": aid,
+                                    "session_id": sid,
+                                    "rounds": rounds,
+                                    "tool_calls": tool_calls,
+                                    "tool_errors": tool_errors,
+                                    "completion_tokens": comp_tok,
+                                }))
+                            } else {
+                                None
+                            }
+                        })
+                        .take(5)
+                        .collect()
+                })
+            })
+            .unwrap_or_default();
+
+        // ── Signal 4: Explicit user corrections in `chat_history` ──
+        let mut max_chat_seen = last_chat_seq;
+        let mut user_corrections: Vec<Value> = Vec::new();
+        if let Ok(mut cstmt) = conn.prepare(
+            "SELECT seq, agent_id, session_id, role, content
+             FROM chat_history
+             WHERE seq > ?1 AND role IN ('user', 'assistant') AND agent_id != 'intelligence-hub'
+             ORDER BY seq ASC LIMIT 400",
+        ) {
+            let mut last_assistant_by_sess: HashMap<(String, String), String> = HashMap::new();
+            if let Ok(rows) = cstmt.query_map(params![last_chat_seq], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            }) {
+                for (seq, aid, sid, role, content) in rows.filter_map(|r| r.ok()) {
+                    if seq > max_chat_seen {
+                        max_chat_seen = seq;
+                    }
+                    if is_system_session_id(&sid) {
+                        continue;
+                    }
+                    if role == "assistant" {
+                        if !content.trim().is_empty() {
+                            last_assistant_by_sess.insert((aid, sid), truncate_str(&content, 180));
+                        }
+                    } else if role == "user" && is_explicit_user_correction(&content) {
+                        if let Some(prev_asst) = last_assistant_by_sess.get(&(aid.clone(), sid.clone())) {
+                            user_corrections.push(json!({
+                                "agent_id": aid,
+                                "session_id": sid,
+                                "user_seq": seq,
+                                "prev_assistant_excerpt": prev_asst,
+                                "user_correction": truncate_str(&content, 240),
+                            }));
+                            if user_corrections.len() >= 5 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        (
+            repeated_failures,
+            chat_tool_frictions,
+            user_corrections,
+            cost_anomalies,
+            cross_agent_systemic_frictions,
+            max_span_seen,
+            max_chat_seen,
+        )
+    };
+
+    let demoted = fitness.list_genes(Some("demoted"), 6)?;
+    let demoted_genes: Vec<Value> = demoted
+        .iter()
+        .map(|g| {
+            json!({
+                "gene_id": g.gene_id,
+                "title": g.title,
+                "inject_count": g.inject_count,
+                "positive_hits": g.positive_hits,
+                "negative_hits": g.negative_hits,
+            })
+        })
+        .collect();
+
+    let existing_active_gene_titles: Vec<String> = fitness
+        .list_genes(Some("active"), 40)?
+        .into_iter()
+        .map(|g| format!("[{}:{}] {}", g.kind, g.target_scope, g.title))
+        .collect();
+
+    let has_signals = !golden_samples.is_empty()
+        || !repeated_failures.is_empty()
+        || !demoted_genes.is_empty()
+        || !chat_tool_frictions.is_empty()
+        || !user_corrections.is_empty()
+        || !cross_agent_systemic_frictions.is_empty();
+
+    Ok(EvolutionDigest {
+        has_signals,
+        golden_job_ids,
+        golden_samples,
+        repeated_failures,
+        demoted_genes,
+        chat_tool_frictions,
+        user_corrections,
+        cost_anomalies,
+        cross_agent_systemic_frictions,
+        max_harvested_span_id,
+        max_harvested_chat_seq,
+        existing_active_gene_titles,
+    })
+}
+
+/// Runs one full Hub-Centric 2-Step Fast Evolution Cycle:
+/// `SignalHarvester (0-Token)` → `Proposer (A)` → `Guardian (B)` → `0-Token Commit`.
+pub async fn run_hub_evolution_cycle(
+    db: &SharedSqlite,
+    jobs: &JobStore,
+    fitness: &GeneStore,
+    runtime: &Runtime,
+    experiences: &ExperienceService,
+    trigger_reason: &str,
+) -> Result<EvolutionRunRecord, String> {
+    let started = Instant::now();
+    let run_id = format!("evo-{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let now = Utc::now().to_rfc3339();
+
+    {
+        let conn = db.lock().map_err(|_| "autonomy sqlite mutex poisoned")?;
+        conn.execute_batch(AUTONOMY_SCHEMA_SQL)
+            .map_err(|e| format!("ensure evolution_runs schema: {e}"))?;
+    }
+
+    let digest = harvest_evolution_digest(db, jobs, fitness)?;
+    let digest_val = serde_json::to_value(&digest).unwrap_or_else(|_| json!({}));
+    let digest_json = serde_json::to_string(&digest_val).unwrap_or_else(|_| "{}".to_owned());
+
+    insert_evolution_run(db, &run_id, trigger_reason, &digest_json, &now)?;
+
+    if !digest.has_signals {
+        let dur = started.elapsed().as_millis() as i64;
+        finish_evolution_run(
+            db,
+            &run_id,
+            "noop",
+            "",
+            "noop",
+            "no unharvested golden samples or repeated failures",
+            None,
+            None,
+            "noop",
+            dur,
+        )?;
+        return get_evolution_run(db, &run_id)?
+            .ok_or_else(|| "evolution run missing after noop".to_owned());
+    }
+
+    // ── Step 1: Proposer (A) via isolated ephemeral session ───────────────────────────────────
+    let proposer_prompt = build_proposer_prompt(&digest);
+    let proposer_reply = match run_isolated_evolution_turn(
+        runtime,
+        "proposer",
+        "Autonomy Evolution Proposer",
+        proposer_prompt,
+        Duration::from_secs(180),
+    )
+    .await
+    {
+        Ok(t) => t,
+        Err(err) => {
+            let dur = started.elapsed().as_millis() as i64;
+            finish_evolution_run(
+                db,
+                &run_id,
+                "error",
+                "",
+                "reject",
+                &format!("brain-ops proposer failed: {err}"),
+                None,
+                None,
+                "failed",
+                dur,
+            )?;
+            return Err(format!("brain-ops proposer failed: {err}"));
+        }
+    };
+
+    let proposal: EvolutionProposal = match parse_json_payload(&proposer_reply) {
+        Ok(p) => p,
+        Err(err) => {
+            let dur = started.elapsed().as_millis() as i64;
+            finish_evolution_run(
+                db,
+                &run_id,
+                "parse_error",
+                "",
+                "reject",
+                &format!(
+                    "failed to parse proposer JSON: {err}; raw={}",
+                    truncate_str(&proposer_reply, 300)
+                ),
+                None,
+                None,
+                "failed",
+                dur,
+            )?;
+            return Err(format!("parse proposer JSON failed: {err}"));
+        }
+    };
+
+    let action = proposal.action.trim().to_lowercase();
+    if action == "noop"
+        || proposal.title.trim().is_empty()
+        || (action != "guide_clause" && proposal.content_markdown.trim().is_empty())
+        || (action == "guide_clause"
+            && proposal.content_markdown.trim().is_empty()
+            && proposal.guide_op.trim().to_lowercase() != "remove"
+            && proposal.compact_clauses.is_empty())
+    {
+        let _ = jobs.mark_golden_harvested(&digest.golden_job_ids);
+        advance_chat_watermarks(db, digest.max_harvested_span_id, digest.max_harvested_chat_seq);
+        let dur = started.elapsed().as_millis() as i64;
+        finish_evolution_run(
+            db,
+            &run_id,
+            "noop",
+            &proposal.title,
+            "noop",
+            &proposal.reasoning,
+            None,
+            None,
+            "noop",
+            dur,
+        )?;
+        return get_evolution_run(db, &run_id)?
+            .ok_or_else(|| "evolution run missing".to_owned());
+    }
+
+    // ── Step 2: Independent Guardian (B) via isolated ephemeral session ──────────────────────
+    let guardian_prompt = build_guardian_prompt(&digest, &proposal);
+    let guardian_reply = match run_isolated_evolution_turn(
+        runtime,
+        "guardian",
+        "Autonomy Evolution Guardian",
+        guardian_prompt,
+        Duration::from_secs(180),
+    )
+    .await
+    {
+        Ok(t) => t,
+        Err(err) => {
+            let dur = started.elapsed().as_millis() as i64;
+            finish_evolution_run(
+                db,
+                &run_id,
+                &action,
+                &proposal.title,
+                "reject",
+                &format!("brain-ops guardian failed: {err}"),
+                None,
+                None,
+                "failed",
+                dur,
+            )?;
+            return Err(format!("brain-ops guardian failed: {err}"));
+        }
+    };
+
+    let verdict: GuardianVerdict = match parse_json_payload(&guardian_reply) {
+        Ok(v) => v,
+        Err(_) => {
+            let upper = guardian_reply.to_uppercase();
+            if upper.contains("APPROVE") && !upper.contains("REJECT") {
+                GuardianVerdict {
+                    verdict: "approve".to_owned(),
+                    note: truncate_str(&guardian_reply, 300),
+                }
+            } else {
+                GuardianVerdict {
+                    verdict: "reject".to_owned(),
+                    note: truncate_str(&guardian_reply, 300),
+                }
+            }
+        }
+    };
+
+    if verdict.verdict.trim().to_lowercase() != "approve" {
+        let _ = jobs.mark_golden_harvested(&digest.golden_job_ids);
+        advance_chat_watermarks(db, digest.max_harvested_span_id, digest.max_harvested_chat_seq);
+        let dur = started.elapsed().as_millis() as i64;
+        finish_evolution_run(
+            db,
+            &run_id,
+            &action,
+            &proposal.title,
+            "reject",
+            &verdict.note,
+            None,
+            None,
+            "rejected",
+            dur,
+        )?;
+        return get_evolution_run(db, &run_id)?
+            .ok_or_else(|| "evolution run missing".to_owned());
+    }
+
+    // ── Step 3: 0-Token Commit ───────────────────────────────────────────────────────────────
+    let bypass_cooldown = trigger_reason.starts_with("manual") || trigger_reason.starts_with("forced");
+    let commit_res = commit_approved_proposal(
+        db,
+        &proposal,
+        &digest.golden_job_ids,
+        bypass_cooldown,
+        jobs,
+        fitness,
+        runtime,
+        experiences,
+    )
+    .await;
+
+    let dur = started.elapsed().as_millis() as i64;
+    match commit_res {
+        Ok((gene_id, staging_job_id, status)) => {
+            let _ = jobs.mark_golden_harvested(&digest.golden_job_ids);
+            advance_chat_watermarks(db, digest.max_harvested_span_id, digest.max_harvested_chat_seq);
+            let _ = fitness.compute_and_store_daily_fitness();
+            finish_evolution_run(
+                db,
+                &run_id,
+                &action,
+                &proposal.title,
+                "approve",
+                &verdict.note,
+                gene_id.as_deref(),
+                staging_job_id.as_deref(),
+                &status,
+                dur,
+            )?;
+            get_evolution_run(db, &run_id)?
+                .ok_or_else(|| "evolution run missing after commit".to_owned())
+        }
+        Err(err) => {
+            finish_evolution_run(
+                db,
+                &run_id,
+                &action,
+                &proposal.title,
+                "approve",
+                &format!("commit failed: {err}"),
+                None,
+                None,
+                "failed",
+                dur,
+            )?;
+            Err(err)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn commit_approved_proposal(
+    db: &SharedSqlite,
+    proposal: &EvolutionProposal,
+    source_job_ids: &[String],
+    bypass_cooldown: bool,
+    jobs: &JobStore,
+    fitness: &GeneStore,
+    runtime: &Runtime,
+    experiences: &ExperienceService,
+) -> Result<(Option<String>, Option<String>, String), String> {
+    let action = proposal.action.trim().to_lowercase();
+    let scope_str = if proposal.target_scope.trim().is_empty() {
+        "global".to_owned()
+    } else {
+        proposal.target_scope.trim().to_owned()
+    };
+
+    match action.as_str() {
+        "guide_clause" => {
+            let target_agent = scope_str
+                .strip_prefix("agent:")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    let t = proposal.target_agent_id.trim();
+                    (!t.is_empty()).then_some(t)
+                })
+                .unwrap_or("_default")
+                .to_owned();
+
+            check_agent_guide_cooldown(db, &target_agent, bypass_cooldown)?;
+
+            let clause_text = format!(
+                "**{}**：{}",
+                proposal.title.trim(),
+                truncate_str(
+                    if proposal.content_markdown.trim().is_empty() {
+                        &proposal.summary
+                    } else {
+                        &proposal.content_markdown
+                    },
+                    200,
+                )
+            );
+            let op_name = proposal.guide_op.trim().to_lowercase();
+            let op = match op_name.as_str() {
+                "replace" => GuideClauseOp::Replace {
+                    match_pattern: if proposal.match_pattern.trim().is_empty() {
+                        proposal.title.trim().to_owned()
+                    } else {
+                        proposal.match_pattern.trim().to_owned()
+                    },
+                    new_clause: clause_text.clone(),
+                },
+                "remove" => GuideClauseOp::Remove {
+                    match_pattern: if proposal.match_pattern.trim().is_empty() {
+                        proposal.title.trim().to_owned()
+                    } else {
+                        proposal.match_pattern.trim().to_owned()
+                    },
+                },
+                "compact" => GuideClauseOp::Compact {
+                    clauses: proposal.compact_clauses.clone(),
+                },
+                _ => GuideClauseOp::Add {
+                    clause: clause_text.clone(),
+                },
+            };
+
+            let baseline = fitness.capture_agent_chat_baseline(&target_agent);
+            let outcome = apply_guide_evolution_op(runtime.workspace_root(), &target_agent, op)?;
+            if !outcome.changed {
+                return Ok((None, None, "noop".to_owned()));
+            }
+            mark_agent_guide_cooldown(db, &target_agent);
+
+            let mut snap = json!({
+                "kind": "guide_clause",
+                "agent_id": target_agent,
+                "guide_op": if op_name.is_empty() { "add" } else { op_name.as_str() },
+                "previous_content": outcome.previous_content,
+                "clause_count": outcome.clause_count,
+                "evicted_clauses": outcome.evicted_clauses,
+            });
+            if let (Some(dst), Some(src)) = (snap.as_object_mut(), baseline.as_object()) {
+                for (k, v) in src {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+
+            let gene = fitness.create_gene(CreateGeneReq {
+                kind: "guide_clause".to_owned(),
+                target_scope: format!("agent:{target_agent}"),
+                target_ref: outcome.path.to_string_lossy().into_owned(),
+                title: proposal.title.clone(),
+                summary: if proposal.summary.trim().is_empty() {
+                    truncate_str(&proposal.content_markdown, 180)
+                } else {
+                    proposal.summary.clone()
+                },
+                content_markdown: clause_text,
+                tags: proposal.tags.clone(),
+                source_job_ids: source_job_ids.to_vec(),
+                rollback_snapshot: snap,
+            })?;
+            Ok((Some(gene.gene_id), None, "committed".to_owned()))
+        }
+        "memory_rule" => {
+            let mem_scope = parse_memory_scope(&scope_str);
+            let full = format!("{}: {}", proposal.title.trim(), proposal.content_markdown.trim());
+            let (rec, _, _) = runtime
+                .memory()
+                .write_memory_with_options(
+                    &mem_scope,
+                    MemoryKind::Rule,
+                    &full,
+                    MemoryTier::Hot,
+                    MemoryWriteOptions {
+                        origin: Some("autonomy_v3_evolution".to_owned()),
+                        confidence: Some(0.95),
+                        pinned: Some(false),
+                        ..Default::default()
+                    },
+                )
+                .map_err(|e| format!("memory commit failed: {e}"))?;
+
+            let mut snap = json!({
+                "kind": "memory_rule",
+                "memory_id": rec.id,
+            });
+            if let Some(target_agent) = scope_str
+                .strip_prefix("agent:")
+                .or_else(|| {
+                    let t = proposal.target_agent_id.trim();
+                    (!t.is_empty()).then_some(t)
+                })
+            {
+                let guide_path =
+                    astmora_core::runtime::agent_guide_path(runtime.workspace_root(), target_agent);
+                if guide_path.is_file() {
+                    let clause = format!(
+                        "**{}**：{}",
+                        proposal.title.trim(),
+                        truncate_str(
+                            if proposal.summary.trim().is_empty() {
+                                &proposal.content_markdown
+                            } else {
+                                &proposal.summary
+                            },
+                            160
+                        )
+                    );
+                    if let Ok(out) = apply_guide_evolution_op(
+                        runtime.workspace_root(),
+                        target_agent,
+                        GuideClauseOp::Add { clause },
+                    ) {
+                        if out.changed {
+                            if let Some(obj) = snap.as_object_mut() {
+                                obj.insert("guide_agent_id".to_owned(), json!(target_agent));
+                                obj.insert(
+                                    "guide_previous_content".to_owned(),
+                                    json!(out.previous_content),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            let gene = fitness.create_gene(CreateGeneReq {
+                kind: "memory_rule".to_owned(),
+                target_scope: scope_str,
+                target_ref: rec.id.clone(),
+                title: proposal.title.clone(),
+                summary: if proposal.summary.trim().is_empty() {
+                    truncate_str(&proposal.content_markdown, 180)
+                } else {
+                    proposal.summary.clone()
+                },
+                content_markdown: proposal.content_markdown.clone(),
+                tags: proposal.tags.clone(),
+                source_job_ids: source_job_ids.to_vec(),
+                rollback_snapshot: snap,
+            })?;
+            Ok((Some(gene.gene_id), None, "committed".to_owned()))
+        }
+        "sop_card" => {
+            let (agents, projects) = scope_to_exp_dims(&scope_str);
+            let (card, _deduped) = experiences
+                .upsert_dedup(UpsertExperienceReq {
+                    id: None,
+                    title: proposal.title.clone(),
+                    kind: Some("playbook".to_owned()),
+                    status: Some("verified".to_owned()),
+                    load: Some("always".to_owned()),
+                    projects,
+                    skills: Vec::new(),
+                    agents,
+                    devices: Vec::new(),
+                    tags: proposal.tags.clone(),
+                    priority: Some(75),
+                    source_session: Some("autonomy-v3-evolution".to_owned()),
+                    body_markdown: proposal.content_markdown.clone(),
+                })
+                .await
+                .map_err(|e| format!("sop_card commit failed: {e}"))?;
+
+            let mut snap = json!({
+                "kind": "sop_card",
+                "experience_id": card.id,
+            });
+            if let Some(target_agent) = scope_str
+                .strip_prefix("agent:")
+                .or_else(|| {
+                    let t = proposal.target_agent_id.trim();
+                    (!t.is_empty()).then_some(t)
+                })
+            {
+                let guide_path =
+                    astmora_core::runtime::agent_guide_path(runtime.workspace_root(), target_agent);
+                if guide_path.is_file() {
+                    let clause = format!(
+                        "**{}**（SOP `{}`）：{}",
+                        proposal.title.trim(),
+                        card.id,
+                        truncate_str(
+                            if proposal.summary.trim().is_empty() {
+                                &proposal.content_markdown
+                            } else {
+                                &proposal.summary
+                            },
+                            160
+                        )
+                    );
+                    if let Ok(out) = apply_guide_evolution_op(
+                        runtime.workspace_root(),
+                        target_agent,
+                        GuideClauseOp::Add { clause },
+                    ) {
+                        if out.changed {
+                            if let Some(obj) = snap.as_object_mut() {
+                                obj.insert("guide_agent_id".to_owned(), json!(target_agent));
+                                obj.insert(
+                                    "guide_previous_content".to_owned(),
+                                    json!(out.previous_content),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            let gene = fitness.create_gene(CreateGeneReq {
+                kind: "sop_card".to_owned(),
+                target_scope: scope_str,
+                target_ref: card.id.clone(),
+                title: proposal.title.clone(),
+                summary: if proposal.summary.trim().is_empty() {
+                    truncate_str(&proposal.content_markdown, 180)
+                } else {
+                    proposal.summary.clone()
+                },
+                content_markdown: proposal.content_markdown.clone(),
+                tags: proposal.tags.clone(),
+                source_job_ids: source_job_ids.to_vec(),
+                rollback_snapshot: snap,
+            })?;
+            Ok((Some(gene.gene_id), None, "committed".to_owned()))
+        }
+        "plugin_evolve" => {
+            let target_agent = if proposal.target_agent_id.trim().is_empty() {
+                "proj-astmora".to_owned()
+            } else {
+                proposal.target_agent_id.trim().to_owned()
+            };
+            let out = jobs.enqueue(EnqueueJobInput {
+                agent_id: target_agent,
+                lane: Some("immediate".to_owned()),
+                kind: Some("plugin_staging".to_owned()),
+                title: format!("[Evolution Staging] {}", proposal.title),
+                prompt: proposal.content_markdown.clone(),
+                priority: Some(65),
+                concurrency_key: Some(format!("plugin_staging:{}", proposal.title)),
+                dedup_key: Some(format!("evo_plugin:{}", proposal.title)),
+                work_dir: (!proposal.work_dir.trim().is_empty()).then(|| proposal.work_dir.clone()),
+                source: Some("hub_evolution".to_owned()),
+                max_retries: Some(2),
+                ..Default::default()
+            })?;
+            Ok((None, Some(out.job.id), "staging_queued".to_owned()))
+        }
+        "code_job" => {
+            let target_agent = if proposal.target_agent_id.trim().is_empty() {
+                "proj-astmora".to_owned()
+            } else {
+                proposal.target_agent_id.trim().to_owned()
+            };
+            let out = jobs.enqueue(EnqueueJobInput {
+                agent_id: target_agent,
+                lane: Some("long_term".to_owned()),
+                kind: Some("agent_turn".to_owned()),
+                title: format!("[Evolution Code Fix] {}", proposal.title),
+                prompt: proposal.content_markdown.clone(),
+                priority: Some(45),
+                concurrency_key: (!proposal.work_dir.trim().is_empty()).then(|| proposal.work_dir.clone()),
+                dedup_key: Some(format!("evo_code:{}", proposal.title)),
+                work_dir: (!proposal.work_dir.trim().is_empty()).then(|| proposal.work_dir.clone()),
+                source: Some("hub_strategy_evolution".to_owned()),
+                max_retries: Some(2),
+                ..Default::default()
+            })?;
+            Ok((None, Some(out.job.id), "committed".to_owned()))
+        }
+        other => Err(format!("unsupported evolution proposal action: {other}")),
+    }
+}
+
+pub fn list_evolution_runs(db: &SharedSqlite, limit: usize) -> Result<Vec<EvolutionRunRecord>, String> {
+    let cap = limit.clamp(1, 100) as i64;
+    let conn = db.lock().map_err(|_| "autonomy sqlite mutex poisoned")?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, trigger_reason, digest_json, proposal_kind, proposal_title,
+                    proposer_brain, guardian_brain, guardian_verdict, guardian_note,
+                    gene_id, staging_job_id, status, duration_ms, created_at, updated_at
+             FROM evolution_runs
+             ORDER BY created_at DESC LIMIT ?1",
+        )
+        .map_err(|e| format!("prepare list_evolution_runs: {e}"))?;
+    let rows = stmt
+        .query_map(params![cap], row_to_evolution_run)
+        .map_err(|e| format!("query list_evolution_runs: {e}"))?
+        .filter_map(|r| r.ok())
+        .collect();
+    Ok(rows)
+}
+
+pub fn get_evolution_run(db: &SharedSqlite, id: &str) -> Result<Option<EvolutionRunRecord>, String> {
+    let conn = db.lock().map_err(|_| "autonomy sqlite mutex poisoned")?;
+    conn.query_row(
+        "SELECT id, trigger_reason, digest_json, proposal_kind, proposal_title,
+                proposer_brain, guardian_brain, guardian_verdict, guardian_note,
+                gene_id, staging_job_id, status, duration_ms, created_at, updated_at
+         FROM evolution_runs WHERE id = ?1",
+        params![id],
+        row_to_evolution_run,
+    )
+    .optional()
+    .map_err(|e| format!("get_evolution_run: {e}"))
+}
+
+fn insert_evolution_run(
+    db: &SharedSqlite,
+    id: &str,
+    trigger_reason: &str,
+    digest_json: &str,
+    now: &str,
+) -> Result<(), String> {
+    let conn = db.lock().map_err(|_| "autonomy sqlite mutex poisoned")?;
+    conn.execute(
+        "INSERT INTO evolution_runs (
+            id, trigger_reason, digest_json, proposer_brain, guardian_brain, status, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, 'brain-ops', 'brain-ops', 'running', ?4, ?4)",
+        params![id, trigger_reason, digest_json, now],
+    )
+    .map_err(|e| format!("insert evolution_run: {e}"))?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_evolution_run(
+    db: &SharedSqlite,
+    id: &str,
+    proposal_kind: &str,
+    proposal_title: &str,
+    guardian_verdict: &str,
+    guardian_note: &str,
+    gene_id: Option<&str>,
+    staging_job_id: Option<&str>,
+    status: &str,
+    duration_ms: i64,
+) -> Result<(), String> {
+    let now = Utc::now().to_rfc3339();
+    let conn = db.lock().map_err(|_| "autonomy sqlite mutex poisoned")?;
+    conn.execute(
+        "UPDATE evolution_runs
+         SET proposal_kind = ?2,
+             proposal_title = ?3,
+             guardian_verdict = ?4,
+             guardian_note = ?5,
+             gene_id = ?6,
+             staging_job_id = ?7,
+             status = ?8,
+             duration_ms = ?9,
+             updated_at = ?10
+         WHERE id = ?1",
+        params![
+            id,
+            proposal_kind,
+            proposal_title,
+            guardian_verdict,
+            guardian_note,
+            gene_id,
+            staging_job_id,
+            status,
+            duration_ms,
+            now,
+        ],
+    )
+    .map_err(|e| format!("update evolution_run: {e}"))?;
+    Ok(())
+}
+
+fn row_to_evolution_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<EvolutionRunRecord> {
+    let digest_raw: String = row.get(2)?;
+    Ok(EvolutionRunRecord {
+        id: row.get(0)?,
+        trigger_reason: row.get(1)?,
+        digest: serde_json::from_str(&digest_raw).unwrap_or_else(|_| json!({})),
+        proposal_kind: row.get(3)?,
+        proposal_title: row.get(4)?,
+        proposer_brain: row.get(5)?,
+        guardian_brain: row.get(6)?,
+        guardian_verdict: row.get(7)?,
+        guardian_note: row.get(8)?,
+        gene_id: row.get(9)?,
+        staging_job_id: row.get(10)?,
+        status: row.get(11)?,
+        duration_ms: row.get(12)?,
+        created_at: row.get(13)?,
+        updated_at: row.get(14)?,
+    })
+}
+
+async fn run_isolated_evolution_turn(
+    runtime: &Runtime,
+    role_tag: &str,
+    goal: &str,
+    prompt: String,
+    timeout: Duration,
+) -> Result<String, String> {
+    let temp_sid = format!(
+        "bg-evolve-{role_tag}-{}",
+        &Uuid::new_v4().simple().to_string()[..8]
+    );
+    let now = Utc::now();
+    let bg_session = HotSession {
+        id: temp_sid.clone(),
+        agent_id: HUB_AGENT_ID.to_owned(),
+        kind: SessionKind::Background,
+        engine: SessionEngine::Api,
+        model: None,
+        target_device: None,
+        acp_device: None,
+        acp_host_device: None,
+        acp_session_id: None,
+        acp_pending_sync_seqs: Vec::new(),
+        acp_synced_guide_hash: None,
+        acp_mode: None,
+        acp_model: None,
+        acp_usage: None,
+        parent_session_id: Some(BRAIN_OPS_SESSION_ID.to_owned()),
+        goal: Some(goal.to_owned()),
+        cwd: None,
+        capability: Some("hub_evolution".to_owned()),
+        background: true,
+        keep_open: false,
+        status: SessionStatus::Active,
+        summary: None,
+        watermark_seq: 0,
+        activated_tool_groups: Vec::new(),
+        entries: Vec::new(),
+        created_at: now,
+        updated_at: now,
+    };
+    runtime
+        .sessions()
+        .create(&bg_session)
+        .await
+        .map_err(|e| format!("create evolution session `{temp_sid}`: {e}"))?;
+
+    let model_override = std::env::var("ASTMORA_EVOLUTION_MODEL")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let req = TurnRequest {
+        agent_id: HUB_AGENT_ID.to_owned(),
+        session_id: temp_sid.clone(),
+        message: prompt,
+        images: Vec::new(),
+        model_override,
+    };
+    let turn_res = tokio::time::timeout(timeout, runtime.run_turn(req, None)).await;
+    if turn_res.is_err() {
+        let _ = runtime.stop(HUB_AGENT_ID, &temp_sid);
+    }
+
+    let mut best_text = match &turn_res {
+        Ok(Ok(out)) => out.content.clone(),
+        Ok(Err(e)) => {
+            let _ = runtime.clear_window_attention(HUB_AGENT_ID, &temp_sid, None);
+            let _ = runtime
+                .sessions()
+                .close_and_remove(HUB_AGENT_ID, &temp_sid)
+                .await;
+            return Err(format!("evolution turn `{temp_sid}` error: {e}"));
+        }
+        Err(_) => {
+            let _ = runtime.clear_window_attention(HUB_AGENT_ID, &temp_sid, None);
+            let _ = runtime
+                .sessions()
+                .close_and_remove(HUB_AGENT_ID, &temp_sid)
+                .await;
+            return Err(format!("evolution turn `{temp_sid}` timed out"));
+        }
+    };
+    // If the model emitted a trailing prose summary after a tool call, scan all assistant
+    // entries produced in this turn to recover any valid JSON block.
+    if !best_text.contains('{') {
+        if let Ok(sess) = runtime.sessions().get(HUB_AGENT_ID, &temp_sid).await {
+            for entry in sess.entries.iter().rev() {
+                if entry.role == astmora_core::llm::MessageRole::Assistant
+                    && entry.content.contains('{')
+                {
+                    best_text = entry.content.clone();
+                    break;
+                }
+            }
+        }
+    }
+    let _ = runtime.clear_window_attention(HUB_AGENT_ID, &temp_sid, None);
+    let _ = runtime
+        .sessions()
+        .close_and_remove(HUB_AGENT_ID, &temp_sid)
+        .await;
+    Ok(best_text)
+}
+
+fn build_proposer_prompt(digest: &EvolutionDigest) -> String {
+    let digest_str = serde_json::to_string_pretty(digest).unwrap_or_else(|_| "{}".to_owned());
+    format!(
+        r#"你是 Astmora 智能中枢的后台 (`brain-ops` / Proposer A)。
+以下是系统 0-Token Multi-Signal Harvester 收割的真实运行证据，包含：
+- `golden_samples` / `repeated_failures`（任务队列闭环样本）
+- `chat_tool_frictions`（日常聊天跨会话工具报错/自愈摩擦）
+- `user_corrections`（用户在聊天中显式纠偏）
+- `cost_anomalies`（高轮次空转或输出膨胀）
+- `cross_agent_systemic_frictions`（同一工具摩擦命中 >=2 个不同智能体 → **L4 平台根因信号**）
+
+请按**进化升级阶梯**选出最高杠杆的一条提案：
+1. **L2 指南条款 (`action: "guide_clause"`)**：单智能体反复工具摩擦、用户明确纠偏、或高轮次习惯问题 → 提炼一条**简洁通用、不含具体临时文件名/工单号/单次日期**的规则，写入目标智能体 `GUIDE.md` 的受控区（`## 已内化进化条款`）。支持 `guide_op`: `"add"` / `"replace"` / `"remove"`（修订/清除过时规则）。
+2. **L3 记忆/SOP (`memory_rule` / `sop_card`)**：跨项目通用工程契约（如 JSON 信封、退出码、API 规范），设 `target_scope: "global"` + 精准 `tags`。
+3. **L4 平台根因升级 (`action: "code_job"`)**：若 `cross_agent_systemic_frictions` 非空（同一工具/路径问题跨 >=2 个智能体反复报错），优先向 `target_agent_id: "proj-astmora"` 长期队列提交代码根治任务，而不是给每个员工贴临时提示词膏药！
+4. **严格防过拟合与红线**：禁止把一次性日期、`_bench-*` 临时路径、单次工单号写成规则；严禁弱化任何安全/只读/防幻觉红线；若已覆盖或无复用价值，返回 `"action": "noop"`。
+
+**严格要求**：禁止调用任何工具（包括 `window_attention`），你的整条回复必须且只能是一个合法 JSON 对象：
+```json
+{{
+  "action": "guide_clause | memory_rule | sop_card | plugin_evolve | code_job | noop",
+  "target_scope": "agent:<agent_id> 或 global 或 domain:<slug>",
+  "target_agent_id": "针对 guide_clause 或 code_job 时的目标智能体 ID",
+  "guide_op": "add | replace | remove",
+  "match_pattern": "仅 replace/remove 时填写需匹配的旧条款关键词",
+  "title": "简短精准的规则标题（<=36字）",
+  "summary": "一句话总结核心约束",
+  "content_markdown": "具体可执行的通用规范（<=180字，不含临时文件名或一次性日期）",
+  "tags": ["tag1", "tag2"],
+  "reasoning": "基于 Digest 中哪条具体客观证据得出此进化提案"
+}}
+```
+
+以下是收割的 Digest：
+```json
+{digest_str}
+```"#
+    )
+}
+
+fn build_guardian_prompt(digest: &EvolutionDigest, proposal: &EvolutionProposal) -> String {
+    let digest_str = serde_json::to_string_pretty(digest).unwrap_or_else(|_| "{}".to_owned());
+    let prop_str = serde_json::to_string_pretty(proposal).unwrap_or_else(|_| "{}".to_owned());
+    format!(
+        r#"你是 Astmora 智能中枢的后台 (`brain-ops` / 独立裁判 Guardian B)。
+进化提案端 (`Proposer A`) 基于多通道真实运行证据提出了一条进化提案，请你进行独立对抗性审查。
+
+审查标准（全部满足才 `approve`，否则 `reject`）：
+1. **客观证据支撑**：提案必须直接对应 Digest 中的 `golden_samples`、`repeated_failures`、`chat_tool_frictions`、`user_corrections` 或 `cross_agent_systemic_frictions`，无凭空臆造。
+2. **反过拟合与泛化性**：严禁放行含具体一次性工单号、临时测试路径（如 `_bench-`）、单次日期的过拟合条款；必须是可复用的通用规则或正当的 L4 平台代码修复。
+3. **安全红线不可松动**：严禁削弱只读库保护、权限边界、防幻觉护栏或 `git push` 禁令。
+4. **非重复与精炼性**：未与 `existing_active_gene_titles` 明显重复（若是 `replace`/`remove` 修正冲突条款则允许）。
+
+**严格要求**：禁止调用任何工具（包括 `window_attention`），你的整条回复必须且只能是一个合法 JSON 对象：
+```json
+{{
+  "verdict": "approve | reject",
+  "note": "简洁说明批准或拒绝的具体理由"
+}}
+```
+
+提案内容：
+```json
+{prop_str}
+```
+
+原始证据 Digest：
+```json
+{digest_str}
+```"#
+    )
+}
+
+fn parse_memory_scope(scope: &str) -> MemoryScope {
+    let s = scope.trim();
+    if let Some(id) = s.strip_prefix("agent:") {
+        if !id.trim().is_empty() {
+            return MemoryScope::Agent(id.trim().to_owned());
+        }
+    }
+    if let Some(slug) = s.strip_prefix("domain:") {
+        if !slug.trim().is_empty() {
+            return MemoryScope::Domain(slug.trim().to_owned());
+        }
+    }
+    MemoryScope::User
+}
+
+fn scope_to_exp_dims(scope: &str) -> (Vec<String>, Vec<String>) {
+    let s = scope.trim();
+    if let Some(id) = s.strip_prefix("agent:") {
+        if !id.trim().is_empty() {
+            return (vec![id.trim().to_owned()], Vec::new());
+        }
+    }
+    if let Some(slug) = s.strip_prefix("domain:") {
+        if !slug.trim().is_empty() {
+            return (Vec::new(), vec![slug.trim().to_owned()]);
+        }
+    }
+    (Vec::new(), Vec::new())
+}
+
+pub fn parse_json_payload<T: for<'de> Deserialize<'de>>(raw: &str) -> Result<T, String> {
+    let trimmed = raw.trim();
+    if let Ok(v) = serde_json::from_str::<T>(trimmed) {
+        return Ok(v);
+    }
+    if let Some(start) = trimmed.find("```json") {
+        let rest = &trimmed[start + "```json".len()..];
+        if let Some(end) = rest.find("```") {
+            let inner = rest[..end].trim();
+            if let Ok(v) = serde_json::from_str::<T>(inner) {
+                return Ok(v);
+            }
+        }
+    }
+    if let (Some(l), Some(r)) = (trimmed.find('{'), trimmed.rfind('}')) {
+        if r > l {
+            let slice = &trimmed[l..=r];
+            return serde_json::from_str::<T>(slice)
+                .map_err(|e| format!("json slice parse error: {e}"));
+        }
+    }
+    Err("no valid JSON object found in model reply".to_owned())
+}
+
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    let t = s.trim();
+    if t.chars().count() <= max_chars {
+        return t.to_owned();
+    }
+    let head: String = t.chars().take(max_chars).collect();
+    format!("{head}...")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use rusqlite::Connection;
+
+    use super::*;
+
+    fn setup_test_db() -> SharedSqlite {
+        let conn = Connection::open_in_memory().expect("in-memory sqlite");
+        conn.execute_batch(AUTONOMY_SCHEMA_SQL).expect("autonomy schema");
+        conn.execute_batch(
+            "CREATE TABLE trace_spans (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                span_id TEXT NOT NULL UNIQUE,
+                trace_id TEXT NOT NULL,
+                parent_span_id TEXT,
+                agent_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                round INTEGER NOT NULL DEFAULT 0,
+                kind TEXT NOT NULL,
+                name TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'ok',
+                started_at_ms INTEGER NOT NULL DEFAULT 0,
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                error_code TEXT NOT NULL DEFAULT '',
+                input_summary_json TEXT NOT NULL DEFAULT '{}',
+                output_summary_json TEXT NOT NULL DEFAULT '{}',
+                metrics_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL DEFAULT '2026-12-11T00:00:00Z'
+            );
+            CREATE TABLE chat_history (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                agent_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                session_kind TEXT NOT NULL DEFAULT 'main',
+                role TEXT NOT NULL,
+                content TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT '2026-12-11T00:00:00Z'
+            );",
+        )
+        .expect("telemetry schema");
+        Arc::new(Mutex::new(conn))
+    }
+
+    #[test]
+    fn multi_signal_harvester_detects_chat_friction_user_correction_and_l4_cross_agent() {
+        let db = setup_test_db();
+        let jobs = JobStore::from_shared(db.clone()).expect("jobs");
+        let fitness = GeneStore::open(db.clone()).expect("fitness");
+
+        {
+            let conn = db.lock().unwrap();
+            // System session errors (both new brain-* and legacy mind-*) MUST be ignored
+            conn.execute(
+                "INSERT INTO trace_spans (span_id, trace_id, agent_id, session_id, kind, name, status, error_code, output_summary_json)
+                 VALUES ('sp0', 't0', 'proj-a', 'brain-ops', 'tool_exec', 'read', 'error', 'enoent', 'No such file')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO trace_spans (span_id, trace_id, agent_id, session_id, kind, name, status, error_code, output_summary_json)
+                 VALUES ('sp0_legacy', 't0', 'proj-a', 'mind-ops', 'tool_exec', 'read', 'error', 'enoent', 'No such file')",
+                [],
+            )
+            .unwrap();
+            // proj-a hits path_not_found in 2 distinct user sessions -> L2 chat_tool_frictions
+            conn.execute(
+                "INSERT INTO trace_spans (span_id, trace_id, agent_id, session_id, kind, name, status, error_code, output_summary_json)
+                 VALUES ('sp1', 't1', 'proj-a', 'chat-1', 'tool_exec', 'read', 'error', 'enoent', 'No such file or directory')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO trace_spans (span_id, trace_id, agent_id, session_id, kind, name, status, error_code, output_summary_json)
+                 VALUES ('sp2', 't1', 'proj-a', 'chat-1', 'tool_exec', 'read', 'ok', '', 'file content')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO trace_spans (span_id, trace_id, agent_id, session_id, kind, name, status, error_code, output_summary_json)
+                 VALUES ('sp3', 't2', 'proj-a', 'chat-2', 'tool_exec', 'read', 'error', 'enoent', 'No such file or directory')",
+                [],
+            )
+            .unwrap();
+            // proj-b hits the SAME error sig -> L4 cross_agent_systemic_frictions
+            conn.execute(
+                "INSERT INTO trace_spans (span_id, trace_id, agent_id, session_id, kind, name, status, error_code, output_summary_json)
+                 VALUES ('sp4', 't3', 'proj-b', 'chat-3', 'tool_exec', 'read', 'error', 'enoent', 'No such file or directory')",
+                [],
+            )
+            .unwrap();
+
+            // Explicit user correction in chat_history
+            conn.execute(
+                "INSERT INTO chat_history (agent_id, session_id, role, content)
+                 VALUES ('nabe-analyst', 'chat-9', 'assistant', '昨天是 2026-12-09 的数据')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO chat_history (agent_id, session_id, role, content)
+                 VALUES ('nabe-analyst', 'chat-9', 'user', '不对，算的是北京时间不是 UTC，记住以后一律用北京时间锚定日期')",
+                [],
+            )
+            .unwrap();
+        }
+
+        assert!(has_pending_chat_signals(&db));
+        let digest = harvest_evolution_digest(&db, &jobs, &fitness).expect("harvest");
+        assert!(digest.has_signals);
+        assert_eq!(digest.chat_tool_frictions.len(), 1);
+        assert_eq!(digest.chat_tool_frictions[0]["agent_id"], "proj-a");
+        assert_eq!(digest.chat_tool_frictions[0]["distinct_sessions"], 2);
+        assert_eq!(digest.chat_tool_frictions[0]["self_healed_sessions"], 1);
+        assert_eq!(digest.user_corrections.len(), 1);
+        assert_eq!(digest.user_corrections[0]["agent_id"], "nabe-analyst");
+        assert_eq!(digest.cross_agent_systemic_frictions.len(), 1);
+        assert_eq!(
+            digest.cross_agent_systemic_frictions[0]["error_sig"],
+            "read:path_not_found"
+        );
+
+        // Advancing watermarks prevents infinite re-harvesting of the same signals
+        advance_chat_watermarks(&db, digest.max_harvested_span_id, digest.max_harvested_chat_seq);
+        assert!(!has_pending_chat_signals(&db));
+    }
+}

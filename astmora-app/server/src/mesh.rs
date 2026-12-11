@@ -1,21 +1,31 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     convert::Infallible,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
-    sync::{Arc, RwLock},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex as StdMutex, RwLock,
+    },
     time::{Duration, Instant},
 };
 
 use astmora_mesh::{
+    alpn::PeerAuthInfo,
     identity::{load_or_create_at, DeviceKeypair},
     proto::{
-        CreatePairInviteRequest, DeviceCapabilitiesDto, NodeSummary, PairInviteMode, PeerGrantView,
-        PeerRelation, RegisterDeviceRequest,
+        unseal_for_node, verify_control_ticket, ControlInviteKind, ControlInviteView,
+        ControlInvitesResponse, ControlSessionView, CreateMeshGroupInviteRequest,
+        CreateMeshGroupRequest, CreatePairInviteRequest, DeviceCapabilitiesDto, HubBellEvent,
+        MeshGroupInviteView, MeshGroupMemberView, MeshGroupRole, MeshGroupView, NodeAddrResponse,
+        NodeSummary, PairInviteMode, PeerGrantView, PeerRelation, RegisterDeviceRequest,
+        SignedControlTicket, UpdateMeshGroupRequest,
     },
-    EndpointId, HubClient, LoopbackTunnel, MeshNode, MeshNodeConfig, MeshPairUri, PingReport,
-    QuicBiIo, Url, WorkbenchStreamHandler, DEFAULT_MAX_XFER_BYTES, SCOPE_COMPUTE, SCOPE_GROUP,
-    SCOPE_WORKBENCH, SCOPE_XFER,
+    ControlStreamHandler, EndpointId, HubClient, LoopbackTunnel, MeshNode, MeshNodeConfig,
+    MeshPairUri, MeshTunHandle, MeshTunRouter, PingReport, QuicBiIo, RecvStream, SendStream,
+    TunStatusSnapshot, Url, WorkbenchStreamHandler, ASTMORA_MESH_DEFAULT_TUN_NAME,
+    ASTMORA_MESH_TUN_MTU, ASTMORA_MESH_VIRTUAL_NET_CIDR, DEFAULT_MAX_XFER_BYTES, SCOPE_COMPUTE,
+    SCOPE_CONTROL, SCOPE_GROUP, SCOPE_WORKBENCH, SCOPE_XFER,
 };
 use axum::{extract::ConnectInfo, http::Extensions, response::IntoResponse, Router};
 use futures::{Sink, SinkExt, StreamExt};
@@ -26,19 +36,30 @@ use qrcode::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, watch, Mutex};
+use tokio::sync::{broadcast, mpsc, watch, Mutex};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tower::ServiceExt;
 
 use crate::{
     config::ConfigStore,
     llm::{AcpAgentInfo, AcpError, AcpEvent, AcpMcpServer, AcpTurnOutcome, AcpTurnRequest},
-    runtime::ToolExecutionOutput,
+    mesh_network::{
+        format_probe_summary, CreateJumpRuleRequest, ExitNetworkPatch, MeshNetworkManager,
+        MeshNetworkStatusView, UpdateJumpRuleRequest,
+    },
+    runtime::{ApprovalDecision, ApprovalRequest, RiskLevel, Runtime, ToolExecutionOutput},
 };
 
 pub const DEFAULT_HUB_URL: &str = "";
 pub const INTERNAL_MESH_STATE_KEY: &str = "__astmora.mesh_state";
+pub const INTERNAL_CONTROL_TRUSTED_PEERS_KEY: &str = "__astmora.control_trusted_peers";
 pub const MESH_DEVICE_PREFIX: &str = "mesh:";
+
+/// Interactive confirmation timeout when a cross-group peer requests remote control.
+const CONTROL_APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
+/// Brief reconnect grace window after an `allow_once` live stream ends (covers seamless
+/// monitor-switch reconnects without re-prompting, then expires cleanly).
+const CONTROL_ONCE_STREAM_GRACE: Duration = Duration::from_secs(10);
 
 /// Hard cap for any Mesh RPC HTTP response body buffered in memory.
 const MAX_MESH_RPC_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -197,23 +218,23 @@ pub fn parse_mesh_node_id(raw: &str) -> Option<&str> {
 }
 
 /// Checks that an incoming HTTP/WS request arrived over an authenticated `astmora-mesh`
-/// mutual-Ed25519 QUIC tunnel (`MeshPeerContext` present) from a same-owner device or a peer
-/// explicitly granted `workbench` scope. Never permits plain LAN/loopback callers or
-/// collaboration-only `group_peer` nodes.
+/// mutual-Ed25519 QUIC tunnel (`MeshPeerContext` present) from a same-owner/same-mesh-group
+/// device or a peer explicitly granted `workbench` scope. Never permits plain LAN/loopback
+/// callers or collaboration-only `group_peer` nodes.
 pub fn is_authorized_mesh_rpc_peer(extensions: &Extensions) -> Option<MeshPeerContext> {
     let ctx = extensions.get::<MeshPeerContext>()?;
-    if ctx.is_same_account || ctx.scopes.iter().any(|s| s == SCOPE_WORKBENCH) {
+    if ctx.is_trusted_mesh() || ctx.scopes.iter().any(|s| s == SCOPE_WORKBENCH) {
         Some(ctx.clone())
     } else {
         None
     }
 }
 
-/// Same-account devices, workbench peers, and compute-share peers.
+/// Same-account / same-mesh-group devices, workbench peers, and compute-share peers.
 /// Disk and shell routes must keep using [`is_authorized_mesh_rpc_peer`].
 pub fn is_authorized_compute_share_peer(extensions: &Extensions) -> Option<MeshPeerContext> {
     let ctx = extensions.get::<MeshPeerContext>()?;
-    if ctx.is_same_account
+    if ctx.is_trusted_mesh()
         || ctx
             .scopes
             .iter()
@@ -266,7 +287,16 @@ pub struct MeshPeerContext {
     pub remote_node_id: String,
     pub account_id: String,
     pub is_same_account: bool,
+    pub is_same_mesh_group: bool,
     pub scopes: Vec<String>,
+}
+
+impl MeshPeerContext {
+    /// True when the peer is under the same account OR shares a Device Mesh Group.
+    /// Grants zero-authorization remote control and workbench/host switching.
+    pub fn is_trusted_mesh(&self) -> bool {
+        self.is_same_account || self.is_same_mesh_group
+    }
 }
 
 /// Shared security check for loopback-only administrative actions (pairing, device revocation,
@@ -303,6 +333,10 @@ pub struct MeshPersistedState {
     pub enabled: bool,
     #[serde(default)]
     pub user_disabled: bool,
+    #[serde(default)]
+    pub tun_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tun_name: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -327,6 +361,10 @@ pub struct MeshStatusView {
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_ip: Option<String>,
+    #[serde(default)]
+    pub tun: TunStatusSnapshot,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     #[serde(default)]
@@ -364,6 +402,8 @@ struct MeshInner {
     persisted: MeshPersistedState,
     status: String,
     relay_url: Option<String>,
+    mesh_ip: Option<String>,
+    tun_last_error: Option<String>,
     last_error: Option<String>,
     tunnels: HashMap<String, OpenTunnelEntry>,
     capabilities: DeviceCapabilitiesDto,
@@ -379,16 +419,804 @@ struct MeshPeerCache {
     compute_catalogs_at: Option<Instant>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TrustedControlPeer {
+    pub node_id: String,
+    pub name: String,
+    pub account_id: String,
+    pub trusted_at: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ControlConsentError {
+    Denied(Option<String>),
+    TimedOut,
+    Unavailable(String),
+}
+
+impl ControlConsentError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Denied(_) => "approval_denied",
+            Self::TimedOut => "approval_timeout",
+            Self::Unavailable(_) => "approval_unavailable",
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            Self::Denied(Some(reason)) if !reason.trim().is_empty() => {
+                format!("对方已拒绝远程控制授权：{}", reason.trim())
+            }
+            Self::Denied(_) => "对方已拒绝远程控制授权".to_owned(),
+            Self::TimedOut => "等待对方点击确认远程控制授权超时（60秒）".to_owned(),
+            Self::Unavailable(msg) => msg.clone(),
+        }
+    }
+}
+
+/// RAII lease holding an active `allow_once` live stream slot for a cross-group peer.
+/// While alive, companion RPCs (e.g. clipboard / virtual app list) and monitor switches within
+/// [`CONTROL_ONCE_STREAM_GRACE`] after stream close remain authorized without a duplicate popup.
+pub struct ControlStreamLeaseGuard {
+    consent: Arc<ControlConsentManager>,
+    node_id: String,
+    revocation_gen: u64,
+}
+
+impl Drop for ControlStreamLeaseGuard {
+    fn drop(&mut self) {
+        let mut st = self
+            .consent
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // If this peer was explicitly revoked while the stream was still shutting down,
+        // never resurrect a grace window after revocation!
+        if st.revocation_gen.get(&self.node_id).copied().unwrap_or(0) != self.revocation_gen {
+            return;
+        }
+        let rem = st
+            .active_once_streams
+            .entry(self.node_id.clone())
+            .and_modify(|c| *c = c.saturating_sub(1))
+            .or_insert(0);
+        if *rem == 0 {
+            st.active_once_streams.remove(&self.node_id);
+            st.once_grace_until.insert(
+                self.node_id.clone(),
+                Instant::now() + CONTROL_ONCE_STREAM_GRACE,
+            );
+        }
+    }
+}
+
+pub enum ControlConsentCheck {
+    /// Immediately authorized (same mesh zero-auth, or already session/permanently trusted,
+    /// or covered by an active `allow_once` stream lease).
+    Immediate(Option<ControlStreamLeaseGuard>),
+    /// Cross-group peer requires interactive user confirmation on this host.
+    Pending(PendingControlApprovalWaiter),
+    /// Fail-closed rejection (e.g. headless runtime without interactive approval support).
+    Denied(ControlConsentError),
+}
+
+type InFlightConsentOutcome = Result<ApprovalDecision, ControlConsentError>;
+
+struct InFlightControlApproval {
+    approval_id: String,
+    result_rx: watch::Receiver<Option<InFlightConsentOutcome>>,
+    waiter_count: Arc<AtomicUsize>,
+    cancel_tx: watch::Sender<bool>,
+}
+
+pub struct PendingControlApprovalWaiter {
+    consent: Arc<ControlConsentManager>,
+    node_id: String,
+    approval_id: String,
+    is_stream: bool,
+    result_rx: watch::Receiver<Option<InFlightConsentOutcome>>,
+    waiter_count: Arc<AtomicUsize>,
+    cancel_tx: watch::Sender<bool>,
+    completed: bool,
+}
+
+impl PendingControlApprovalWaiter {
+    pub fn approval_id(&self) -> &str {
+        &self.approval_id
+    }
+
+    pub async fn wait(mut self) -> Result<Option<ControlStreamLeaseGuard>, ControlConsentError> {
+        let outcome = loop {
+            if let Some(res) = self.result_rx.borrow().clone() {
+                break res;
+            }
+            if self.result_rx.changed().await.is_err() {
+                break Err(ControlConsentError::Denied(None));
+            }
+        };
+        self.completed = true;
+        match outcome {
+            Ok(ApprovalDecision::AllowOnce) => {
+                if self.is_stream {
+                    Ok(Some(self.consent.acquire_once_stream_lease(&self.node_id)))
+                } else {
+                    Ok(None)
+                }
+            }
+            Ok(ApprovalDecision::AllowSession | ApprovalDecision::AllowProject) => Ok(None),
+            Ok(ApprovalDecision::Deny { reason }) | Ok(ApprovalDecision::Downgrade { reason }) => {
+                Err(ControlConsentError::Denied(reason))
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+impl Drop for PendingControlApprovalWaiter {
+    fn drop(&mut self) {
+        let prev = self.waiter_count.fetch_sub(1, Ordering::AcqRel);
+        if prev <= 1 && !self.completed {
+            // Every requesting stream/RPC disconnected before host clicked Confirm/Deny:
+            // cancel the pending approval immediately so the host popup auto-dismisses.
+            let _ = self.cancel_tx.send(true);
+        }
+    }
+}
+
+#[derive(Default)]
+struct ControlConsentState {
+    trusted_peers: HashMap<String, TrustedControlPeer>,
+    session_allowed: HashSet<String>,
+    active_once_streams: HashMap<String, usize>,
+    once_grace_until: HashMap<String, Instant>,
+    revocation_gen: HashMap<String, u64>,
+    in_flight: HashMap<String, InFlightControlApproval>,
+}
+
+/// Manages same-mesh zero-auth vs cross-group click-to-confirm authorization on the controlled host.
+pub struct ControlConsentManager {
+    store: ConfigStore,
+    runtime_slot: RwLock<Option<Runtime>>,
+    state: StdMutex<ControlConsentState>,
+}
+
+impl ControlConsentManager {
+    pub fn new(store: ConfigStore) -> Self {
+        let persisted = store
+            .load_internal_json::<Vec<TrustedControlPeer>>(INTERNAL_CONTROL_TRUSTED_PEERS_KEY)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let mut trusted_peers = HashMap::new();
+        for peer in persisted {
+            if !peer.node_id.trim().is_empty() {
+                trusted_peers.insert(peer.node_id.clone(), peer);
+            }
+        }
+        Self {
+            store,
+            runtime_slot: RwLock::new(None),
+            state: StdMutex::new(ControlConsentState {
+                trusted_peers,
+                ..Default::default()
+            }),
+        }
+    }
+
+    pub fn attach_runtime(&self, runtime: Runtime) {
+        *self.runtime_slot.write().unwrap_or_else(|e| e.into_inner()) = Some(runtime);
+    }
+
+    fn save_trusted_peers_list(&self, list: &[TrustedControlPeer]) {
+        let owned = list.to_vec();
+        let _ = self.store.save_internal_json(
+            INTERNAL_CONTROL_TRUSTED_PEERS_KEY,
+            "Trusted cross-group remote control peers",
+            &owned,
+        );
+    }
+
+    pub fn list_trusted_peers(&self) -> Vec<TrustedControlPeer> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<TrustedControlPeer> = st.trusted_peers.values().cloned().collect();
+        out.sort_by(|a, b| b.trusted_at.cmp(&a.trusted_at));
+        out
+    }
+
+    pub fn list_session_allowed_node_ids(&self) -> Vec<String> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<String> = st.session_allowed.iter().cloned().collect();
+        out.sort();
+        out
+    }
+
+    pub fn revoke_peer(&self, node_id: &str) -> bool {
+        let clean = node_id.trim();
+        let (removed, snapshot) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let gen_entry = st.revocation_gen.entry(clean.to_owned()).or_insert(0);
+            *gen_entry = gen_entry.wrapping_add(1);
+            let r1 = st.trusted_peers.remove(clean).is_some();
+            let r2 = st.session_allowed.remove(clean);
+            let r3 = st.once_grace_until.remove(clean).is_some();
+            let r4 = st.active_once_streams.remove(clean).is_some();
+            if let Some(inflight) = st.in_flight.remove(clean) {
+                let _ = inflight.cancel_tx.send(true);
+            }
+            let list: Vec<TrustedControlPeer> = st.trusted_peers.values().cloned().collect();
+            (r1 || r2 || r3 || r4, list)
+        };
+        if removed {
+            self.save_trusted_peers_list(&snapshot);
+        }
+        removed
+    }
+
+    fn acquire_once_stream_lease(self: &Arc<Self>, node_id: &str) -> ControlStreamLeaseGuard {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let revocation_gen = st.revocation_gen.get(node_id).copied().unwrap_or(0);
+        *st.active_once_streams
+            .entry(node_id.to_owned())
+            .or_insert(0) += 1;
+        st.once_grace_until.remove(node_id);
+        ControlStreamLeaseGuard {
+            consent: Arc::clone(self),
+            node_id: node_id.to_owned(),
+            revocation_gen,
+        }
+    }
+
+    /// Evaluates whether an incoming peer may immediately control this host (same-mesh zero-auth
+    /// or previously confirmed) or must pause for interactive click-to-confirm approval.
+    pub fn check_or_request(
+        self: &Arc<Self>,
+        peer_auth: &PeerAuthInfo,
+        peer_name: &str,
+        relation_label: &str,
+        request_desc: &str,
+        is_stream: bool,
+    ) -> ControlConsentCheck {
+        // Same-mesh (same owner account / SameOwner trust ring) -> ZERO authorization required!
+        if peer_auth.is_zero_auth_control() {
+            return ControlConsentCheck::Immediate(None);
+        }
+
+        let node_id = peer_auth.remote_node_id.trim().to_owned();
+        if node_id.is_empty() {
+            return ControlConsentCheck::Denied(ControlConsentError::Denied(Some(
+                "未知远端节点身份".to_owned(),
+            )));
+        }
+
+        let now = Instant::now();
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.trusted_peers.contains_key(&node_id) || st.session_allowed.contains(&node_id) {
+                return ControlConsentCheck::Immediate(None);
+            }
+            let active_cnt = st.active_once_streams.get(&node_id).copied().unwrap_or(0);
+            let within_grace = st
+                .once_grace_until
+                .get(&node_id)
+                .is_some_and(|deadline| *deadline > now);
+            if active_cnt > 0 || within_grace {
+                if is_stream {
+                    let revocation_gen = st.revocation_gen.get(&node_id).copied().unwrap_or(0);
+                    *st.active_once_streams.entry(node_id.clone()).or_insert(0) += 1;
+                    st.once_grace_until.remove(&node_id);
+                    return ControlConsentCheck::Immediate(Some(ControlStreamLeaseGuard {
+                        consent: Arc::clone(self),
+                        node_id,
+                        revocation_gen,
+                    }));
+                }
+                return ControlConsentCheck::Immediate(None);
+            }
+
+            // Coalesce concurrent requests from the same peer into a single approval dialog.
+            if let Some(existing) = st.in_flight.get(&node_id) {
+                existing.waiter_count.fetch_add(1, Ordering::AcqRel);
+                return ControlConsentCheck::Pending(PendingControlApprovalWaiter {
+                    consent: Arc::clone(self),
+                    node_id,
+                    approval_id: existing.approval_id.clone(),
+                    is_stream,
+                    result_rx: existing.result_rx.clone(),
+                    waiter_count: Arc::clone(&existing.waiter_count),
+                    cancel_tx: existing.cancel_tx.clone(),
+                    completed: false,
+                });
+            }
+
+            // First waiter for this cross-group peer: fail-closed if no interactive Runtime attached.
+            let runtime = self
+                .runtime_slot
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let Some(runtime) = runtime else {
+                return ControlConsentCheck::Denied(ControlConsentError::Unavailable(
+                    "对方设备当前未开启交互式授权确认，已拒绝跨组远程控制".to_owned(),
+                ));
+            };
+
+            let short_id: String = node_id.chars().take(12).collect();
+            let display_peer = if peer_name.trim().is_empty() {
+                short_id.clone()
+            } else {
+                peer_name.trim().to_owned()
+            };
+            let req = ApprovalRequest {
+                id: String::new(),
+                agent_id: "remote-control".to_owned(),
+                session_id: format!("cross-group:{short_id}"),
+                tool_name: "remote.control".to_owned(),
+                risk: RiskLevel::High,
+                reason: format!(
+                    "设备「{display_peer}」属于外部组网（{relation_label}），与本机不在同一组网内，需要你点击确认授权后才允许访问画面或操控输入。"
+                ),
+                summary: format!("跨组设备「{display_peer}」请求{request_desc}"),
+                approval_key: format!("remote_control:{short_id}"),
+                created_at: chrono::Utc::now(),
+                source: Some("mesh_control".to_owned()),
+                category: Some("remote_control".to_owned()),
+                title: Some(format!("跨组远程控制请求 · {display_peer}")),
+                flow: None,
+                stage_index: None,
+                stage_total: None,
+                stage_label: None,
+                details: Some(json!({
+                    "请求设备": display_peer,
+                    "节点 ID": short_id,
+                    "组网关系": relation_label,
+                    "请求内容": request_desc,
+                })),
+                allowed_decisions: vec![
+                    "allow_once".to_owned(),
+                    "allow_session".to_owned(),
+                    "allow_project".to_owned(),
+                    "deny".to_owned(),
+                ],
+                downgrade_label: None,
+            };
+
+            let (registered, decision_rx) = runtime.register_external_approval(req);
+            let approval_id = registered.id.clone();
+            let (result_tx, result_rx) = watch::channel::<Option<InFlightConsentOutcome>>(None);
+            let (cancel_tx, mut cancel_rx) = watch::channel(false);
+            let waiter_count = Arc::new(AtomicUsize::new(1));
+
+            st.in_flight.insert(
+                node_id.clone(),
+                InFlightControlApproval {
+                    approval_id: approval_id.clone(),
+                    result_rx: result_rx.clone(),
+                    waiter_count: Arc::clone(&waiter_count),
+                    cancel_tx: cancel_tx.clone(),
+                },
+            );
+
+            let consent_bg = Arc::clone(self);
+            let node_bg = node_id.clone();
+            let account_bg = peer_auth.account_id.clone();
+            let name_bg = display_peer;
+            let approval_id_bg = approval_id.clone();
+            tokio::spawn(async move {
+                let outcome: InFlightConsentOutcome = match runtime
+                    .wait_external_approval(
+                        &registered,
+                        decision_rx,
+                        &mut cancel_rx,
+                        CONTROL_APPROVAL_TIMEOUT,
+                    )
+                    .await
+                {
+                    Ok(dec) => Ok(dec),
+                    Err(err) => {
+                        if err.contains("timed out") {
+                            Err(ControlConsentError::TimedOut)
+                        } else {
+                            Err(ControlConsentError::Denied(None))
+                        }
+                    }
+                };
+
+                let mut to_persist: Option<Vec<TrustedControlPeer>> = None;
+                {
+                    let mut st_bg = consent_bg.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st_bg
+                        .in_flight
+                        .get(&node_bg)
+                        .is_some_and(|e| e.approval_id == approval_id_bg)
+                    {
+                        st_bg.in_flight.remove(&node_bg);
+                    }
+                    match &outcome {
+                        Ok(ApprovalDecision::AllowSession) => {
+                            st_bg.session_allowed.insert(node_bg.clone());
+                        }
+                        Ok(ApprovalDecision::AllowProject) => {
+                            st_bg.session_allowed.insert(node_bg.clone());
+                            st_bg.trusted_peers.insert(
+                                node_bg.clone(),
+                                TrustedControlPeer {
+                                    node_id: node_bg.clone(),
+                                    name: name_bg,
+                                    account_id: account_bg,
+                                    trusted_at: chrono::Utc::now().to_rfc3339(),
+                                },
+                            );
+                            to_persist = Some(st_bg.trusted_peers.values().cloned().collect());
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(list) = to_persist {
+                    consent_bg.save_trusted_peers_list(&list);
+                }
+                let _ = result_tx.send(Some(outcome));
+            });
+
+            ControlConsentCheck::Pending(PendingControlApprovalWaiter {
+                consent: Arc::clone(self),
+                node_id,
+                approval_id,
+                is_stream,
+                result_rx,
+                waiter_count,
+                cancel_tx,
+                completed: false,
+            })
+        }
+    }
+}
+
+/// View of an outbound standalone invite-code remote control session (in-memory only;
+/// NEVER persisted to Mesh nodes or savedHosts).
+#[derive(Clone, Debug, Serialize)]
+pub struct OutboundControlSessionView {
+    pub session_id: String,
+    pub host_node_id: String,
+    pub host_name: String,
+    pub host_os: String,
+    pub host_arch: String,
+    pub invite_kind: ControlInviteKind,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug)]
+struct OutboundControlSession {
+    session_id: String,
+    host_node_id: String,
+    host_name: String,
+    host_os: String,
+    host_arch: String,
+    host_addr: NodeAddrResponse,
+    invite_kind: ControlInviteKind,
+    ticket: SignedControlTicket,
+    created_at: String,
+}
+
+impl OutboundControlSession {
+    fn to_view(&self) -> OutboundControlSessionView {
+        OutboundControlSessionView {
+            session_id: self.session_id.clone(),
+            host_node_id: self.host_node_id.clone(),
+            host_name: self.host_name.clone(),
+            host_os: self.host_os.clone(),
+            host_arch: self.host_arch.clone(),
+            invite_kind: self.invite_kind,
+            created_at: self.created_at.clone(),
+        }
+    }
+}
+
+struct InboundControlSessionEntry {
+    session_id: String,
+    controller_node_id: String,
+    controller_name: String,
+    invite_kind: ControlInviteKind,
+    invite_version: i64,
+    connected_at: String,
+    expires_at_unix: i64,
+    cancel_tx: watch::Sender<bool>,
+    active_streams: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct InboundControlSessionView {
+    pub session_id: String,
+    pub controller_node_id: String,
+    pub controller_name: String,
+    pub invite_kind: ControlInviteKind,
+    pub invite_version: i64,
+    pub connected_at: String,
+    pub active_streams: usize,
+}
+
+struct StandaloneControlInner {
+    min_permanent_version: i64,
+    permanent_enabled: bool,
+    revoked_sessions: HashSet<String>,
+    inbound_sessions: HashMap<String, InboundControlSessionEntry>,
+    outbound_sessions: HashMap<String, OutboundControlSession>,
+}
+
+impl Default for StandaloneControlInner {
+    fn default() -> Self {
+        Self {
+            min_permanent_version: 0,
+            permanent_enabled: true,
+            revoked_sessions: HashSet::new(),
+            inbound_sessions: HashMap::new(),
+            outbound_sessions: HashMap::new(),
+        }
+    }
+}
+
+pub struct InboundControlStreamGuard {
+    registry: Arc<StandaloneControlRegistry>,
+    session_id: String,
+}
+
+impl Drop for InboundControlStreamGuard {
+    fn drop(&mut self) {
+        let mut st = self
+            .registry
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = st.inbound_sessions.get_mut(&self.session_id) {
+            entry.active_streams = entry.active_streams.saturating_sub(1);
+        }
+    }
+}
+
+/// Thread-safe runtime state for standalone invite-code remote control (both Host A inbound
+/// ticket validation/revocation and Controller B in-memory outbound sessions).
+pub struct StandaloneControlRegistry {
+    self_node_id: String,
+    hub_signing_key: RwLock<Option<EndpointId>>,
+    state: StdMutex<StandaloneControlInner>,
+    events_tx: broadcast::Sender<Value>,
+}
+
+impl StandaloneControlRegistry {
+    pub fn new(self_node_id: String) -> Self {
+        let (events_tx, _) = broadcast::channel(128);
+        Self {
+            self_node_id,
+            hub_signing_key: RwLock::new(None),
+            state: StdMutex::new(StandaloneControlInner::default()),
+            events_tx,
+        }
+    }
+
+    pub fn set_hub_signing_key(&self, key: Option<EndpointId>) {
+        *self
+            .hub_signing_key
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = key;
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<Value> {
+        self.events_tx.subscribe()
+    }
+
+    pub fn emit_event(&self, event: Value) {
+        let _ = self.events_tx.send(event);
+    }
+
+    pub fn sync_permanent_policy(&self, version: i64, enabled: bool) -> Vec<String> {
+        let mut kicked_peers = Vec::new();
+        let mut revoked_ids = Vec::new();
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if version > st.min_permanent_version {
+                st.min_permanent_version = version;
+            }
+            st.permanent_enabled = enabled;
+            let min_ver = st.min_permanent_version;
+            let perm_enabled = st.permanent_enabled;
+            st.inbound_sessions.retain(|sid, entry| {
+                let invalidate = entry.invite_kind == ControlInviteKind::Permanent
+                    && (!perm_enabled || entry.invite_version < min_ver);
+                if invalidate {
+                    let _ = entry.cancel_tx.send(true);
+                    kicked_peers.push(entry.controller_node_id.clone());
+                    revoked_ids.push(sid.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            for sid in &revoked_ids {
+                st.revoked_sessions.insert(sid.clone());
+            }
+        }
+        for sid in revoked_ids {
+            self.emit_event(json!({
+                "type": "control_session_revoked",
+                "session_id": sid,
+                "reason": if enabled { "permanent_invite_refreshed" } else { "permanent_invite_disabled" },
+            }));
+        }
+        kicked_peers
+    }
+
+    pub fn revoke_session(&self, session_id: &str, reason: &str) -> Option<String> {
+        let clean = session_id.trim();
+        let mut kicked_peer = None;
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.revoked_sessions.len() > 4096 {
+                st.revoked_sessions.clear();
+            }
+            st.revoked_sessions.insert(clean.to_owned());
+            if let Some(entry) = st.inbound_sessions.remove(clean) {
+                let _ = entry.cancel_tx.send(true);
+                kicked_peer = Some(entry.controller_node_id);
+            }
+            st.outbound_sessions.remove(clean);
+        }
+        self.emit_event(json!({
+            "type": "control_session_revoked",
+            "session_id": clean,
+            "reason": reason,
+        }));
+        kicked_peer
+    }
+
+    fn register_outbound(&self, session: OutboundControlSession) -> OutboundControlSessionView {
+        let view = session.to_view();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.outbound_sessions.insert(session.session_id.clone(), session);
+        view
+    }
+
+    fn get_outbound(&self, session_id: &str) -> Option<OutboundControlSession> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.outbound_sessions.get(session_id.trim()).cloned()
+    }
+
+    pub fn list_outbound(&self) -> Vec<OutboundControlSessionView> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut list: Vec<OutboundControlSessionView> =
+            st.outbound_sessions.values().map(|s| s.to_view()).collect();
+        list.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        list
+    }
+
+    pub fn list_inbound(&self) -> Vec<InboundControlSessionView> {
+        let now = chrono::Utc::now().timestamp();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.inbound_sessions.retain(|_, e| e.expires_at_unix > now);
+        let mut list: Vec<InboundControlSessionView> = st
+            .inbound_sessions
+            .values()
+            .map(|e| InboundControlSessionView {
+                session_id: e.session_id.clone(),
+                controller_node_id: e.controller_node_id.clone(),
+                controller_name: e.controller_name.clone(),
+                invite_kind: e.invite_kind,
+                invite_version: e.invite_version,
+                connected_at: e.connected_at.clone(),
+                active_streams: e.active_streams,
+            })
+            .collect();
+        list.sort_by(|a, b| b.connected_at.cmp(&a.connected_at));
+        list
+    }
+
+    pub fn verify_and_enter_inbound(
+        self: &Arc<Self>,
+        peer_auth: &PeerAuthInfo,
+        auth_payload: &[u8],
+    ) -> Result<(InboundControlStreamGuard, watch::Receiver<bool>), (&'static str, String)> {
+        let ticket: SignedControlTicket = serde_json::from_slice(auth_payload)
+            .map_err(|_| ("invalid_ticket", "远控票据格式无效".to_owned()))?;
+        let hub_key = self
+            .hub_signing_key
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .ok_or_else(|| ("hub_key_missing", "本机未获取 Hub 签名公钥，无法校验远控票据".to_owned()))?;
+        verify_control_ticket(&hub_key, &ticket)
+            .map_err(|_| ("invalid_signature", "远控票据签名校验失败".to_owned()))?;
+
+        let p = &ticket.payload;
+        if p.host_node_id != self.self_node_id {
+            return Err(("wrong_host", "远控票据目标主机不匹配".to_owned()));
+        }
+        if p.controller_node_id != peer_auth.remote_node_id {
+            return Err(("wrong_controller", "远控票据控制端身份与当前连接不匹配".to_owned()));
+        }
+
+        let now = chrono::Utc::now().timestamp();
+        let mut newly_connected: Option<Value> = None;
+        let cancel_rx = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.revoked_sessions.contains(&p.session_id) {
+                return Err(("session_revoked", "该远控会话已断开或已失效".to_owned()));
+            }
+            if p.invite_kind == ControlInviteKind::Permanent {
+                if !st.permanent_enabled {
+                    return Err(("invite_disabled", "主机已停用永久远控邀请码".to_owned()));
+                }
+                if p.invite_version < st.min_permanent_version {
+                    return Err(("invite_refreshed", "主机已手动刷新永久远控邀请码，请使用新邀请码重连".to_owned()));
+                }
+            }
+
+            if let Some(entry) = st.inbound_sessions.get_mut(&p.session_id) {
+                if now > entry.expires_at_unix {
+                    let _ = entry.cancel_tx.send(true);
+                    st.inbound_sessions.remove(&p.session_id);
+                    return Err(("session_expired", "远控会话已过期，请重新输入邀请码".to_owned()));
+                }
+                entry.active_streams += 1;
+                entry.cancel_tx.subscribe()
+            } else {
+                if now > p.expires_at {
+                    return Err(("ticket_expired", "远控票据已过期，请重新输入邀请码".to_owned()));
+                }
+                let (cancel_tx, cancel_rx) = watch::channel(false);
+                let connected_at = chrono::Utc::now().to_rfc3339();
+                st.inbound_sessions.insert(
+                    p.session_id.clone(),
+                    InboundControlSessionEntry {
+                        session_id: p.session_id.clone(),
+                        controller_node_id: p.controller_node_id.clone(),
+                        controller_name: p.controller_name.clone(),
+                        invite_kind: p.invite_kind,
+                        invite_version: p.invite_version,
+                        connected_at: connected_at.clone(),
+                        expires_at_unix: now + 12 * 3600,
+                        cancel_tx,
+                        active_streams: 1,
+                    },
+                );
+                newly_connected = Some(json!({
+                    "type": "control_session_connected",
+                    "session_id": p.session_id,
+                    "controller_node_id": p.controller_node_id,
+                    "controller_name": p.controller_name,
+                    "invite_kind": p.invite_kind.as_str(),
+                    "invite_version": p.invite_version,
+                    "connected_at": connected_at,
+                }));
+                cancel_rx
+            }
+        };
+
+        if let Some(ev) = newly_connected {
+            self.emit_event(ev);
+        }
+
+        Ok((
+            InboundControlStreamGuard {
+                registry: Arc::clone(self),
+                session_id: p.session_id.clone(),
+            },
+            cancel_rx,
+        ))
+    }
+}
+
 #[derive(Clone)]
 pub struct MeshManager {
     inner: Arc<Mutex<MeshInner>>,
     /// Held independently from `inner` so slow Mesh network I/O never blocks `status_view`,
     /// `close_tunnel` or other concurrent in-memory operations. Never nest the two locks.
-    node: Arc<tokio::sync::RwLock<Option<MeshNode>>>,
+    node: Arc<tokio::sync::RwLock<Option<Arc<MeshNode>>>>,
+    tun: Arc<Mutex<Option<MeshTunHandle>>>,
     store: ConfigStore,
     home: PathBuf,
     router_slot: Arc<RwLock<Option<Router>>>,
     peer_cache: Arc<RwLock<MeshPeerCache>>,
+    control_consent: Arc<ControlConsentManager>,
+    standalone_control: Arc<StandaloneControlRegistry>,
+    network: Arc<MeshNetworkManager>,
     http: reqwest::Client,
 }
 
@@ -398,6 +1226,21 @@ pub fn resolve_default_hub_url() -> String {
         .map(|s| s.trim().trim_end_matches('/').to_owned())
         .filter(|s| validate_mesh_hub_url(s).is_ok())
         .unwrap_or_else(|| DEFAULT_HUB_URL.to_owned())
+}
+
+pub fn parse_env_startup_join_codes() -> Vec<String> {
+    let mut out = Vec::new();
+    for var_name in ["ASTMORA_JOIN_CODES", "ASTMORA_JOIN_CODE"] {
+        if let Ok(raw) = std::env::var(var_name) {
+            for part in raw.split([',', ';', '\n', '\r']) {
+                let clean = part.trim().to_ascii_uppercase();
+                if !clean.is_empty() && !out.contains(&clean) {
+                    out.push(clean);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn is_ephemeral_home(home: &Path) -> bool {
@@ -456,17 +1299,23 @@ impl MeshManager {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
+        let control_consent = Arc::new(ControlConsentManager::new(store.clone()));
+        let standalone_control = Arc::new(StandaloneControlRegistry::new(self_node_id.clone()));
+        let network = Arc::new(MeshNetworkManager::new(store.clone()));
         Self {
             inner: Arc::new(Mutex::new(MeshInner {
                 identity,
                 persisted,
                 status: "disabled".to_owned(),
                 relay_url: None,
+                mesh_ip: None,
+                tun_last_error: None,
                 last_error: None,
                 tunnels: HashMap::new(),
                 capabilities,
             })),
             node: Arc::new(tokio::sync::RwLock::new(None)),
+            tun: Arc::new(Mutex::new(None)),
             store,
             home,
             router_slot: Arc::new(RwLock::new(None)),
@@ -474,8 +1323,62 @@ impl MeshManager {
                 self_node_id,
                 ..Default::default()
             })),
+            control_consent,
+            standalone_control,
+            network,
             http,
         }
+    }
+
+    pub fn attach_runtime(&self, runtime: Runtime) {
+        self.control_consent.attach_runtime(runtime);
+    }
+
+    pub fn control_consent(&self) -> &Arc<ControlConsentManager> {
+        &self.control_consent
+    }
+
+    pub fn list_trusted_control_peers(&self) -> Vec<TrustedControlPeer> {
+        self.control_consent.list_trusted_peers()
+    }
+
+    pub fn list_session_control_peers(&self) -> Vec<String> {
+        self.control_consent.list_session_allowed_node_ids()
+    }
+
+    pub async fn revoke_trusted_control_peer(&self, node_id: &str) -> bool {
+        let removed = self.control_consent.revoke_peer(node_id);
+        if let Ok(peer) = node_id.trim().parse::<EndpointId>() {
+            let slot = self.node.read().await;
+            if let Some(node) = slot.as_ref() {
+                node.disconnect_peer(peer);
+            }
+        }
+        removed
+    }
+
+    pub fn resolve_peer_display_info(&self, remote_node_id: &str) -> (String, &'static str) {
+        if let Ok(cache) = self.peer_cache.read() {
+            if let Some(node) = cache.nodes.iter().find(|n| n.node_id == remote_node_id) {
+                let rel = match node.relation {
+                    PeerRelation::SelfAccount | PeerRelation::MeshGroup => "同组网设备",
+                    PeerRelation::GroupPeer => "跨组协作成员",
+                    PeerRelation::PeerGrant => "跨组授权设备",
+                };
+                return (node.name.clone(), rel);
+            }
+        }
+        (String::new(), "外部组网设备")
+    }
+
+    pub fn peer_requires_control_approval(&self, raw_node_id: &str) -> bool {
+        if self.is_local_control_target(raw_node_id) {
+            return false;
+        }
+        let clean = parse_mesh_node_id(raw_node_id).unwrap_or(raw_node_id.trim());
+        self.cached_node(clean).is_some_and(|n| {
+            !matches!(n.relation, PeerRelation::SelfAccount | PeerRelation::MeshGroup)
+        })
     }
 
     pub async fn node_id(&self) -> String {
@@ -487,7 +1390,18 @@ impl MeshManager {
         let slot = self.node.read().await;
         if let Some(node) = slot.as_ref() {
             node.set_workbench_handler(Some(in_process_axum_handler(self.router_slot.clone())));
+            node.set_control_handler(Some(native_control_handler(
+                Arc::clone(&self.control_consent),
+                Arc::clone(&self.peer_cache),
+                Arc::clone(&self.standalone_control),
+            )));
+            node.set_forward_handler(Some(self.network.forward_handler()));
         }
+    }
+
+    pub async fn local_device_identity(&self) -> (String, String) {
+        let guard = self.inner.lock().await;
+        (guard.identity.node_id_str(), guard.identity.name.clone())
     }
 
     pub async fn update_capabilities(&self, capabilities: DeviceCapabilitiesDto) {
@@ -496,11 +1410,197 @@ impl MeshManager {
     }
 
     pub async fn status_view(&self) -> MeshStatusView {
+        let tun = self.tun_status().await;
         let guard = self.inner.lock().await;
-        Self::build_status_view(&guard)
+        Self::build_status_view(&guard, tun)
     }
 
-    fn build_status_view(guard: &MeshInner) -> MeshStatusView {
+    pub async fn tun_status(&self) -> TunStatusSnapshot {
+        if let Some(handle) = self.tun.lock().await.as_ref() {
+            return handle.status();
+        }
+        let guard = self.inner.lock().await;
+        TunStatusSnapshot {
+            enabled: guard.persisted.tun_enabled,
+            running: false,
+            interface_name: guard
+                .persisted
+                .tun_name
+                .clone()
+                .unwrap_or_else(|| ASTMORA_MESH_DEFAULT_TUN_NAME.to_owned()),
+            mesh_ip: guard.mesh_ip.clone(),
+            cidr: ASTMORA_MESH_VIRTUAL_NET_CIDR.to_owned(),
+            mtu: ASTMORA_MESH_TUN_MTU,
+            peer_count: 0,
+            tx_packets: 0,
+            rx_packets: 0,
+            tx_bytes: 0,
+            rx_bytes: 0,
+            last_error: guard.tun_last_error.clone(),
+        }
+    }
+
+    async fn stop_tun_internal(&self) {
+        if let Some(handle) = self.tun.lock().await.take() {
+            handle.shutdown().await;
+        }
+    }
+
+    async fn sync_tun_peers_from_nodes(&self, nodes: &[NodeSummary]) {
+        let self_node_id = self.node_id().await;
+        if let Some(self_ip) = nodes
+            .iter()
+            .find(|n| n.node_id == self_node_id)
+            .and_then(|n| n.mesh_ip.clone())
+        {
+            let mut guard = self.inner.lock().await;
+            if guard.mesh_ip.as_deref() != Some(self_ip.as_str()) {
+                guard.mesh_ip = Some(self_ip);
+            }
+        }
+        let peers: Vec<(EndpointId, Ipv4Addr)> = nodes
+            .iter()
+            .filter(|n| {
+                n.node_id != self_node_id
+                    && matches!(n.relation, PeerRelation::SelfAccount | PeerRelation::MeshGroup)
+            })
+            .filter_map(|n| {
+                let ep = n.node_id.parse::<EndpointId>().ok()?;
+                let ip = n.mesh_ip.as_deref()?.parse::<Ipv4Addr>().ok()?;
+                Some((ep, ip))
+            })
+            .collect();
+        if let Some(handle) = self.tun.lock().await.as_ref() {
+            handle.update_peers(&peers).await;
+        }
+    }
+
+    async fn start_tun_internal(&self) -> Result<TunStatusSnapshot, String> {
+        self.stop_tun_internal().await;
+        let node = self
+            .node
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| "Mesh 尚未连接，请先连接 Astmora Hub".to_owned())?;
+
+        let (mut mesh_ip_opt, if_name) = {
+            let guard = self.inner.lock().await;
+            (
+                guard.mesh_ip.clone(),
+                guard
+                    .persisted
+                    .tun_name
+                    .clone()
+                    .unwrap_or_else(|| ASTMORA_MESH_DEFAULT_TUN_NAME.to_owned()),
+            )
+        };
+        if mesh_ip_opt.is_none() {
+            let _ = self.list_nodes().await;
+            mesh_ip_opt = self.inner.lock().await.mesh_ip.clone();
+        }
+        let mesh_ip_str = mesh_ip_opt.ok_or_else(|| {
+            "Hub 尚未为本机分配虚拟组网 IP（100.88.0.0/16），请先升级 Hub 后重试".to_owned()
+        })?;
+        let self_ip: Ipv4Addr = mesh_ip_str
+            .parse()
+            .map_err(|e| format!("无效的虚拟组网 IP '{mesh_ip_str}': {e}"))?;
+
+        let handle = match MeshTunRouter::start_system(node, self_ip, if_name.clone()) {
+            Ok(h) => h,
+            Err(err) => {
+                let msg = err.to_string();
+                self.inner.lock().await.tun_last_error = Some(msg.clone());
+                return Err(msg);
+            }
+        };
+
+        let cached_nodes = self
+            .peer_cache
+            .read()
+            .map(|c| c.nodes.clone())
+            .unwrap_or_default();
+        let self_node_id = self.node_id().await;
+        let peers: Vec<(EndpointId, Ipv4Addr)> = cached_nodes
+            .iter()
+            .filter(|n| {
+                n.node_id != self_node_id
+                    && matches!(n.relation, PeerRelation::SelfAccount | PeerRelation::MeshGroup)
+            })
+            .filter_map(|n| {
+                let ep = n.node_id.parse::<EndpointId>().ok()?;
+                let ip = n.mesh_ip.as_deref()?.parse::<Ipv4Addr>().ok()?;
+                Some((ep, ip))
+            })
+            .collect();
+        handle.update_peers(&peers).await;
+        let snapshot = handle.status();
+        *self.tun.lock().await = Some(handle);
+        self.inner.lock().await.tun_last_error = None;
+        Ok(snapshot)
+    }
+
+    pub async fn set_tun_enabled(
+        &self,
+        enabled: bool,
+        interface_name: Option<String>,
+    ) -> Result<TunStatusSnapshot, String> {
+        let clean_name = match interface_name {
+            Some(raw) => {
+                let t = raw.trim();
+                if t.is_empty() {
+                    None
+                } else if t.len() > 15
+                    || !t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                {
+                    return Err("虚拟网卡名称仅允许 1~15 位字母、数字、- 或 _".to_owned());
+                } else {
+                    Some(t.to_owned())
+                }
+            }
+            None => None,
+        };
+
+        if !enabled {
+            self.stop_tun_internal().await;
+            {
+                let mut guard = self.inner.lock().await;
+                guard.persisted.tun_enabled = false;
+                if let Some(name) = clean_name {
+                    guard.persisted.tun_name = Some(name);
+                }
+                guard.tun_last_error = None;
+                self.save_persisted(&guard.persisted);
+            }
+            return Ok(self.tun_status().await);
+        }
+
+        if self.node.read().await.is_none() {
+            return Err("Mesh 尚未连接，请先接入组网后再开启虚拟网卡".to_owned());
+        }
+
+        {
+            let mut guard = self.inner.lock().await;
+            if let Some(name) = clean_name {
+                guard.persisted.tun_name = Some(name);
+            }
+            guard.persisted.tun_enabled = true;
+            self.save_persisted(&guard.persisted);
+        }
+
+        match self.start_tun_internal().await {
+            Ok(snap) => Ok(snap),
+            Err(err) => {
+                let mut guard = self.inner.lock().await;
+                guard.persisted.tun_enabled = false;
+                guard.tun_last_error = Some(err.clone());
+                self.save_persisted(&guard.persisted);
+                Err(err)
+            }
+        }
+    }
+
+    fn build_status_view(guard: &MeshInner, tun: TunStatusSnapshot) -> MeshStatusView {
         let active_tunnels = guard
             .tunnels
             .iter()
@@ -528,6 +1628,8 @@ impl MeshManager {
             auth_mode,
             status: guard.status.clone(),
             relay_url: guard.relay_url.clone(),
+            mesh_ip: guard.mesh_ip.clone(),
+            tun,
             last_error: guard.last_error.clone(),
             active_tunnels,
         }
@@ -705,39 +1807,44 @@ impl MeshManager {
         session_token: Option<String>,
         access_key: Option<String>,
         identity: DeviceKeypair,
-        capabilities: DeviceCapabilitiesDto,
+        mut capabilities: DeviceCapabilitiesDto,
     ) -> Result<MeshStatusView, String> {
+        capabilities
+            .extra
+            .insert("control_v1".to_owned(), json!(true));
+        self.network.apply_capabilities(&mut capabilities);
         let hub_client = HubClient::new(hub_url.clone(), identity.secret_key.clone())
             .map_err(|e| format!("create hub client: {e}"))?;
         let reg_req = RegisterDeviceRequest {
             name: identity.name.clone(),
             legacy_device_id: identity.legacy_device_id.clone(),
             machine_id: astmora_mesh::compute_machine_id(&self.home),
-            os: std::env::consts::OS.to_owned(),
+            os: astmora_control::host_platform().to_owned(),
             arch: std::env::consts::ARCH.to_owned(),
             app_version: env!("CARGO_PKG_VERSION").to_owned(),
             capabilities: capabilities.clone(),
         };
 
-        let enrolled_account_id = if session_token.is_some() {
+        let (enrolled_account_id, enrolled_mesh_ip) = if session_token.is_some() {
             hub_client.set_session_token(session_token.clone());
             let dev = hub_client
                 .register_device(&reg_req)
                 .await
                 .map_err(|e| format!("register device with hub failed: {e}"))?;
-            dev.account_id
+            (dev.account_id, dev.mesh_ip)
         } else {
             hub_client.set_access_key(access_key.clone());
             let dev = hub_client
                 .enroll_device(&reg_req)
                 .await
                 .map_err(|e| format!("anonymous enroll with hub failed: {e}"))?;
-            dev.account_id
+            (dev.account_id, dev.mesh_ip)
         };
 
         {
             let mut guard = self.inner.lock().await;
             guard.persisted.account_id = Some(enrolled_account_id);
+            guard.mesh_ip = enrolled_mesh_ip;
             self.save_persisted(&guard.persisted);
         }
 
@@ -750,31 +1857,96 @@ impl MeshManager {
             .await
             .map_err(|e| format!("start mesh endpoint failed: {e}"))?;
         node.hub_client().set_access_key(access_key);
+        self.standalone_control
+            .set_hub_signing_key(node.hub_signing_key());
         node.set_workbench_handler(Some(in_process_axum_handler(self.router_slot.clone())));
+        node.set_control_handler(Some(native_control_handler(
+            Arc::clone(&self.control_consent),
+            Arc::clone(&self.peer_cache),
+            Arc::clone(&self.standalone_control),
+        )));
+        node.set_forward_handler(Some(self.network.forward_handler()));
+
+        // Auto-join any startup fixed Mesh group invite code(s) from ASTMORA_JOIN_CODES / ASTMORA_JOIN_CODE.
+        for code in parse_env_startup_join_codes() {
+            match node.hub_client().join_mesh_group(&code).await {
+                Ok(group) => {
+                    tracing::info!(
+                        group_id = %group.id,
+                        group_name = %group.name,
+                        "astmora-server auto-joined Mesh group via startup fixed invite code"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        code = %code,
+                        %err,
+                        "astmora-server startup fixed invite code join failed"
+                    );
+                }
+            }
+        }
+
         let _ = node.sync_authorizations().await;
+        // Prime permanent invite policy version right after boot so revoked/older permanent
+        // tickets are rejected immediately even before the user opens `/remote-control`.
+        {
+            let hub_for_prime = node.hub_client().clone();
+            let standalone = Arc::clone(&self.standalone_control);
+            tokio::spawn(async move {
+                if let Ok(invites) = hub_for_prime.get_control_invites().await {
+                    if let Some(perm) = invites.permanent {
+                        let _ = standalone.sync_permanent_policy(perm.version, perm.enabled);
+                    }
+                }
+            });
+        }
 
         let relay_url = node.relay_url().to_string();
+        let should_auto_start_tun = {
+            let guard = self.inner.lock().await;
+            guard.persisted.tun_enabled
+        };
 
-        let (prev_tunnels, view) = {
+        self.stop_tun_internal().await;
+
+        let prev_tunnels = {
             let mut guard = self.inner.lock().await;
             let prev_tunnels: Vec<OpenTunnelEntry> =
                 guard.tunnels.drain().map(|(_, v)| v).collect();
             guard.status = "ready".to_owned();
             guard.relay_url = Some(relay_url);
             guard.last_error = None;
-            (prev_tunnels, Self::build_status_view(&guard))
+            prev_tunnels
         };
 
-        let prev_node = self.node.write().await.replace(node);
+        let prev_node = self.node.write().await.replace(Arc::new(node));
 
         for entry in prev_tunnels {
             entry.tunnel.shutdown().await;
         }
         if let Some(old) = prev_node {
-            old.shutdown().await;
+            match Arc::try_unwrap(old) {
+                Ok(owned) => owned.shutdown().await,
+                Err(shared) => shared.raw_endpoint().close().await,
+            }
         }
 
-        Ok(view)
+        // Bring persisted Exit Proxy, Jump Rules, and optional TUN online automatically after Mesh connects.
+        {
+            let this = self.clone();
+            tokio::spawn(async move {
+                let _ = this.list_nodes().await;
+                let _ = this.network_status().await;
+                if should_auto_start_tun {
+                    if let Err(err) = this.start_tun_internal().await {
+                        tracing::warn!(%err, "persisted Mesh TUN failed to auto-start on boot");
+                    }
+                }
+            });
+        }
+
+        Ok(self.status_view().await)
     }
 
     pub async fn connect_anonymous(
@@ -844,6 +2016,8 @@ impl MeshManager {
                 anonymous: true,
                 enabled: true,
                 user_disabled: false,
+                tun_enabled: prev.tun_enabled,
+                tun_name: prev.tun_name.clone(),
             };
             self.save_persisted(&guard.persisted);
             prev
@@ -873,20 +2047,7 @@ impl MeshManager {
         password: String,
         device_name: Option<String>,
     ) -> Result<MeshStatusView, String> {
-        let clean_hub = hub_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.trim_end_matches('/').to_owned())
-            .unwrap_or_else(resolve_default_hub_url);
-        let parsed_hub = validate_mesh_hub_url(&clean_hub)?;
-
-        let clean_handle = handle.trim();
-        if clean_handle.is_empty() || password.len() < 6 {
-            return Err("账号名不能为空且密码至少 6 位".into());
-        }
-
-        let (mut identity, caps) = {
+        let (clean_hub, preserved_key, mut identity, caps) = {
             let mut guard = self.inner.lock().await;
             if let Some(name) = device_name
                 .as_deref()
@@ -899,14 +2060,36 @@ impl MeshManager {
                     &guard.identity,
                 );
             }
+            let hub = hub_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.trim_end_matches('/').to_owned())
+                .unwrap_or_else(|| {
+                    if guard.persisted.hub_url.trim().is_empty() {
+                        resolve_default_hub_url()
+                    } else {
+                        guard.persisted.hub_url.clone()
+                    }
+                });
+            let key = guard.persisted.access_key.clone();
             guard.status = "connecting".to_owned();
             guard.last_error = None;
-            (guard.identity.clone(), guard.capabilities.clone())
+            (hub, key, guard.identity.clone(), guard.capabilities.clone())
         };
+        let parsed_hub = validate_mesh_hub_url(&clean_hub)?;
+
+        let clean_handle = handle.trim();
+        if clean_handle.is_empty() || password.len() < 6 {
+            return Err("账号名不能为空且密码至少 6 位".into());
+        }
         let _ = &mut identity;
 
         let client = HubClient::new(parsed_hub.clone(), identity.secret_key.clone())
             .map_err(|e| format!("初始化 Hub 客户端失败：{e}"))?;
+        if let Some(ref k) = preserved_key {
+            client.set_access_key(Some(k.clone()));
+        }
         let auth = if register {
             client
                 .register_account(clean_handle, &password)
@@ -921,24 +2104,37 @@ impl MeshManager {
 
         {
             let mut guard = self.inner.lock().await;
+            let prev_tun_enabled = guard.persisted.tun_enabled;
+            let prev_tun_name = guard.persisted.tun_name.clone();
             guard.persisted = MeshPersistedState {
                 hub_url: clean_hub,
                 account_id: Some(auth.account_id),
                 account_handle: Some(auth.handle),
                 session_token: Some(auth.session_token.clone()),
-                access_key: None,
+                access_key: preserved_key.clone(),
                 anonymous: false,
                 enabled: true,
                 user_disabled: false,
+                tun_enabled: prev_tun_enabled,
+                tun_name: prev_tun_name,
             };
             self.save_persisted(&guard.persisted);
         }
 
         match self
-            .boot_node(parsed_hub, Some(auth.session_token), None, identity, caps)
+            .boot_node(
+                parsed_hub,
+                Some(auth.session_token),
+                preserved_key,
+                identity,
+                caps,
+            )
             .await
         {
-            Ok(view) => Ok(view),
+            Ok(view) => {
+                let _ = self.list_nodes().await;
+                Ok(view)
+            }
             Err(err) => {
                 let mut guard = self.inner.lock().await;
                 guard.status = "error".to_owned();
@@ -948,8 +2144,34 @@ impl MeshManager {
         }
     }
 
+    /// Unbinds this device from its bound password account and seamlessly transitions back to
+    /// anonymous `device_key` mode (removing it from the account's personal default Mesh group
+    /// while preserving custom Mesh groups).
+    pub async fn hub_unbind_account(&self) -> Result<MeshStatusView, String> {
+        if let Ok(hub) = self.active_hub_client().await {
+            hub.unbind_device()
+                .await
+                .map_err(|e| format!("退出账号解绑失败：{e}"))?;
+        }
+        let (hub_url, access_key) = {
+            let guard = self.inner.lock().await;
+            (
+                if guard.persisted.hub_url.trim().is_empty() {
+                    None
+                } else {
+                    Some(guard.persisted.hub_url.clone())
+                },
+                guard.persisted.access_key.clone(),
+            )
+        };
+        let view = self.connect_anonymous(hub_url, None, access_key).await?;
+        let _ = self.list_nodes().await;
+        Ok(view)
+    }
+
     pub async fn hub_logout(&self) -> Result<MeshStatusView, String> {
-        let (prev_tunnels, view) = {
+        self.stop_tun_internal().await;
+        let prev_tunnels = {
             let mut guard = self.inner.lock().await;
             let prev_tunnels: Vec<OpenTunnelEntry> =
                 guard.tunnels.drain().map(|(_, v)| v).collect();
@@ -962,12 +2184,15 @@ impl MeshManager {
             guard.persisted.user_disabled = true;
             guard.status = "disabled".to_owned();
             guard.relay_url = None;
+            guard.mesh_ip = None;
+            guard.tun_last_error = None;
             guard.last_error = None;
             self.save_persisted(&guard.persisted);
-            (prev_tunnels, Self::build_status_view(&guard))
+            prev_tunnels
         };
 
         let prev_node = self.node.write().await.take();
+        self.network.shutdown_all().await;
         {
             let mut cache = self.peer_cache.write().unwrap_or_else(|e| e.into_inner());
             cache.nodes.clear();
@@ -980,9 +2205,12 @@ impl MeshManager {
         }
         if let Some(node) = prev_node {
             let _ = node.hub_client().logout().await;
-            node.shutdown().await;
+            match Arc::try_unwrap(node) {
+                Ok(owned) => owned.shutdown().await,
+                Err(shared) => shared.raw_endpoint().close().await,
+            }
         }
-        Ok(view)
+        Ok(self.status_view().await)
     }
 
     pub async fn active_hub_client(&self) -> Result<Arc<HubClient>, String> {
@@ -1000,6 +2228,7 @@ impl MeshManager {
             .await
             .map_err(|e| format!("查询 Mesh 节点列表失败：{e}"))?;
         self.update_cached_nodes(&resp.nodes);
+        self.sync_tun_peers_from_nodes(&resp.nodes).await;
         Ok(resp.nodes)
     }
 
@@ -1034,6 +2263,160 @@ impl MeshManager {
             .unwrap_or_default()
     }
 
+    pub fn cached_remote_control_nodes(&self) -> Vec<NodeSummary> {
+        let Ok(cache) = self.peer_cache.read() else {
+            return Vec::new();
+        };
+        cache
+            .nodes
+            .iter()
+            .filter(|n| {
+                n.node_id != cache.self_node_id
+                    && (matches!(n.relation, PeerRelation::SelfAccount | PeerRelation::MeshGroup)
+                        || n.scopes.iter().any(|s| {
+                            s == SCOPE_CONTROL
+                                || s == SCOPE_GROUP
+                                || s == SCOPE_WORKBENCH
+                                || s == SCOPE_XFER
+                        }))
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub async fn control_nodes(&self, refresh: bool) -> Vec<NodeSummary> {
+        let cache_empty = self
+            .peer_cache
+            .read()
+            .map(|c| c.nodes.is_empty())
+            .unwrap_or(true);
+        if (refresh || cache_empty) && self.has_node().await {
+            let _ = self.list_nodes().await;
+        }
+        self.cached_remote_control_nodes()
+    }
+
+    pub fn is_local_control_target(&self, raw_id: &str) -> bool {
+        let clean = parse_mesh_node_id(raw_id).unwrap_or(raw_id.trim());
+        if clean.is_empty()
+            || clean.eq_ignore_ascii_case("local")
+            || clean.eq_ignore_ascii_case("self")
+        {
+            return true;
+        }
+        let self_id = self.self_node_id_cached();
+        !self_id.is_empty() && clean.eq_ignore_ascii_case(&self_id)
+    }
+
+    /// Invokes a native `astmora-control` RPC action either locally or over `/astmora/control/1`
+    /// QUIC P2P stream to a remote authorized peer.
+    pub async fn invoke_control_rpc(
+        &self,
+        raw_node_id: &str,
+        req: astmora_control::ControlRpcRequest,
+        timeout: Duration,
+    ) -> Result<astmora_control::ControlRpcResponse, String> {
+        if self.is_local_control_target(raw_node_id) {
+            return Ok(
+                match astmora_control::execute_local_action(&req.action, &req.params, req.ai).await
+                {
+                    Ok(result) => astmora_control::ControlRpcResponse::ok(result),
+                    Err(err) => astmora_control::ControlRpcResponse::err(err),
+                },
+            );
+        }
+        let clean = parse_mesh_node_id(raw_node_id).unwrap_or(raw_node_id.trim());
+        let peer: EndpointId = clean
+            .parse()
+            .map_err(|_| format!("无效的 Mesh 节点 ID：{clean}"))?;
+
+        let mut last_err = String::new();
+        for attempt in 0..2 {
+            let (send, recv) = {
+                let slot = self.node.read().await;
+                let node = slot
+                    .as_ref()
+                    .ok_or_else(|| "Mesh 尚未连接，无法控制远端节点".to_owned())?;
+                match node.open_control_stream(peer).await {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        last_err = format!("连接远端控制通道失败：{err}");
+                        if attempt == 0 {
+                            continue;
+                        }
+                        return Err(last_err);
+                    }
+                }
+            };
+            match tokio::time::timeout(
+                timeout,
+                astmora_control::invoke_control_rpc(send, recv, &req),
+            )
+            .await
+            {
+                Ok(Ok(resp)) => return Ok(resp),
+                Ok(Err(err)) => {
+                    last_err = format!("远端控制 RPC 失败：{err}");
+                    if attempt == 0 {
+                        continue;
+                    }
+                    return Err(last_err);
+                }
+                Err(_) => return Err("远端控制 RPC 超时".to_owned()),
+            }
+        }
+        Err(last_err)
+    }
+
+    /// Opens a full-duplex live H.264/JPEG + input control stream over `/astmora/control/1`.
+    pub async fn open_control_stream(
+        &self,
+        raw_node_id: &str,
+        start: astmora_control::ControlStreamStart,
+    ) -> Result<astmora_control::RemoteControlStream<SendStream, RecvStream>, String> {
+        let clean = parse_mesh_node_id(raw_node_id).unwrap_or(raw_node_id.trim());
+        let peer: EndpointId = clean
+            .parse()
+            .map_err(|_| format!("无效的 Mesh 节点 ID：{clean}"))?;
+
+        let mut last_err = String::new();
+        for attempt in 0..2 {
+            let (send, recv) = {
+                let slot = self.node.read().await;
+                let node = slot
+                    .as_ref()
+                    .ok_or_else(|| "Mesh 尚未连接，无法打开远端屏幕流".to_owned())?;
+                match node.open_control_stream(peer).await {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        last_err = format!("连接远端控制流失败：{err}");
+                        if attempt == 0 {
+                            continue;
+                        }
+                        return Err(last_err);
+                    }
+                }
+            };
+            match tokio::time::timeout(
+                Duration::from_secs(12),
+                astmora_control::open_remote_control_stream(send, recv, &start),
+            )
+            .await
+            {
+                Ok(Ok(stream)) => return Ok(stream),
+                Ok(Err(err)) => {
+                    last_err = format!("初始化远端屏幕流失败：{err}");
+                    if attempt == 0 {
+                        continue;
+                    }
+                    return Err(last_err);
+                }
+                Err(_) => return Err("初始化远端屏幕流超时".to_owned()),
+            }
+        }
+        Err(last_err)
+    }
+
     pub fn cached_remote_workbench_nodes(&self) -> Vec<NodeSummary> {
         let Ok(cache) = self.peer_cache.read() else {
             return Vec::new();
@@ -1043,14 +2426,14 @@ impl MeshManager {
             .iter()
             .filter(|n| {
                 n.node_id != cache.self_node_id
-                    && (n.relation == PeerRelation::SelfAccount
+                    && (matches!(n.relation, PeerRelation::SelfAccount | PeerRelation::MeshGroup)
                         || n.scopes.iter().any(|s| s == SCOPE_WORKBENCH))
             })
             .cloned()
             .collect()
     }
 
-    /// Same-account machines and external peers granted only (or also) `compute`.
+    /// Same-account / same-mesh-group machines and external peers granted only (or also) `compute`.
     pub fn cached_compute_share_nodes(&self) -> Vec<NodeSummary> {
         let Ok(cache) = self.peer_cache.read() else {
             return Vec::new();
@@ -1060,7 +2443,7 @@ impl MeshManager {
             .iter()
             .filter(|n| {
                 n.node_id != cache.self_node_id
-                    && (n.relation == PeerRelation::SelfAccount
+                    && (matches!(n.relation, PeerRelation::SelfAccount | PeerRelation::MeshGroup)
                         || n.scopes.iter().any(|s| s == SCOPE_COMPUTE))
             })
             .cloned()
@@ -1163,8 +2546,10 @@ impl MeshManager {
                     for node in nodes {
                         let allowed = node.node_id != self_id
                             && node.online
-                            && (node.relation == PeerRelation::SelfAccount
-                                || node.scopes.iter().any(|s| s == SCOPE_WORKBENCH));
+                            && (matches!(
+                                node.relation,
+                                PeerRelation::SelfAccount | PeerRelation::MeshGroup
+                            ) || node.scopes.iter().any(|s| s == SCOPE_WORKBENCH));
                         if !allowed {
                             continue;
                         }
@@ -1173,6 +2558,504 @@ impl MeshManager {
                 }
             }
         })
+    }
+
+    // ========================================================================
+    // Multi-Group Device Mesh Management (Hub-managed + Local Unseal)
+    // ========================================================================
+
+    async fn local_secret_key(&self) -> astmora_mesh::SecretKey {
+        self.inner.lock().await.identity.secret_key.clone()
+    }
+
+    fn unseal_mesh_group_invites_with_key(
+        secret_key: &astmora_mesh::SecretKey,
+        group: &mut MeshGroupView,
+    ) {
+        let aad = format!("mesh_group_invite:{}", group.id);
+        if let Some(ref mut inv) = group.active_invite {
+            if inv.code.is_none() {
+                if let Some(ref sealed) = inv.code_sealed {
+                    if let Ok(plain) = unseal_for_node(secret_key, aad.as_bytes(), sealed) {
+                        if let Ok(code_str) = String::from_utf8(plain) {
+                            inv.code = Some(code_str);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn unseal_control_invite_with_key(
+        secret_key: &astmora_mesh::SecretKey,
+        inv: &mut ControlInviteView,
+    ) {
+        if inv.code.is_none() {
+            if let Some(ref sealed) = inv.code_sealed {
+                let aad = format!("control_invite:{}", inv.kind.as_str());
+                if let Ok(plain) = unseal_for_node(secret_key, aad.as_bytes(), sealed) {
+                    if let Ok(code_str) = String::from_utf8(plain) {
+                        inv.code = Some(code_str);
+                    }
+                }
+            }
+        }
+    }
+
+    async fn refresh_mesh_auth_and_nodes(&self) {
+        let _ = self.sync_authorizations().await;
+        let _ = self.list_nodes().await;
+    }
+
+    pub async fn list_mesh_groups(&self) -> Result<Vec<MeshGroupView>, String> {
+        let hub = self.active_hub_client().await?;
+        let mut resp = hub
+            .list_mesh_groups()
+            .await
+            .map_err(|e| format!("查询 Mesh 分组列表失败：{e}"))?;
+        let sk = self.local_secret_key().await;
+        let self_node_id = self.node_id().await;
+        let mut peer_ips: HashMap<EndpointId, Ipv4Addr> = HashMap::new();
+        let mut found_self_ip: Option<String> = None;
+        for g in &mut resp.groups {
+            Self::unseal_mesh_group_invites_with_key(&sk, g);
+            for m in &g.members {
+                if m.node_id == self_node_id {
+                    if found_self_ip.is_none() {
+                        found_self_ip = m.mesh_ip.clone();
+                    }
+                } else if let (Ok(ep), Some(Ok(ip))) = (
+                    m.node_id.parse::<EndpointId>(),
+                    m.mesh_ip.as_deref().map(str::parse::<Ipv4Addr>),
+                ) {
+                    peer_ips.insert(ep, ip);
+                }
+            }
+        }
+        if let Some(ip) = found_self_ip {
+            let mut guard = self.inner.lock().await;
+            if guard.mesh_ip.as_deref() != Some(ip.as_str()) {
+                guard.mesh_ip = Some(ip);
+            }
+        }
+        if let Some(handle) = self.tun.lock().await.as_ref() {
+            if !peer_ips.is_empty() {
+                let entries: Vec<(EndpointId, Ipv4Addr)> = peer_ips.into_iter().collect();
+                handle.update_peers(&entries).await;
+            }
+        }
+        Ok(resp.groups)
+    }
+
+    pub async fn create_mesh_group(
+        &self,
+        req: CreateMeshGroupRequest,
+    ) -> Result<MeshGroupView, String> {
+        let hub = self.active_hub_client().await?;
+        let mut group = hub
+            .create_mesh_group(&req)
+            .await
+            .map_err(|e| format!("创建 Mesh 分组失败：{e}"))?;
+        let sk = self.local_secret_key().await;
+        Self::unseal_mesh_group_invites_with_key(&sk, &mut group);
+        self.refresh_mesh_auth_and_nodes().await;
+        Ok(group)
+    }
+
+    pub async fn get_mesh_group(&self, group_id: &str) -> Result<MeshGroupView, String> {
+        let hub = self.active_hub_client().await?;
+        let mut group = hub
+            .get_mesh_group(group_id)
+            .await
+            .map_err(|e| format!("获取 Mesh 分组详情失败：{e}"))?;
+        let sk = self.local_secret_key().await;
+        Self::unseal_mesh_group_invites_with_key(&sk, &mut group);
+        Ok(group)
+    }
+
+    pub async fn update_mesh_group(
+        &self,
+        group_id: &str,
+        req: UpdateMeshGroupRequest,
+    ) -> Result<MeshGroupView, String> {
+        let hub = self.active_hub_client().await?;
+        let mut group = hub
+            .update_mesh_group(group_id, &req)
+            .await
+            .map_err(|e| format!("更新 Mesh 分组失败：{e}"))?;
+        let sk = self.local_secret_key().await;
+        Self::unseal_mesh_group_invites_with_key(&sk, &mut group);
+        Ok(group)
+    }
+
+    pub async fn delete_mesh_group(&self, group_id: &str) -> Result<(), String> {
+        let hub = self.active_hub_client().await?;
+        hub.delete_mesh_group(group_id)
+            .await
+            .map_err(|e| format!("解散 Mesh 分组失败：{e}"))?;
+        self.refresh_mesh_auth_and_nodes().await;
+        Ok(())
+    }
+
+    pub async fn create_mesh_group_invite(
+        &self,
+        group_id: &str,
+        req: CreateMeshGroupInviteRequest,
+    ) -> Result<MeshGroupInviteView, String> {
+        let hub = self.active_hub_client().await?;
+        let mut inv = hub
+            .create_mesh_group_invite(group_id, &req)
+            .await
+            .map_err(|e| format!("生成 Mesh 分组邀请码失败：{e}"))?;
+        if inv.code.is_none() {
+            if let Some(ref sealed) = inv.code_sealed {
+                let sk = self.local_secret_key().await;
+                let aad = format!("mesh_group_invite:{group_id}");
+                if let Ok(plain) = unseal_for_node(&sk, aad.as_bytes(), sealed) {
+                    if let Ok(code_str) = String::from_utf8(plain) {
+                        inv.code = Some(code_str);
+                    }
+                }
+            }
+        }
+        Ok(inv)
+    }
+
+    pub async fn revoke_mesh_group_invite(
+        &self,
+        group_id: &str,
+        invite_id: &str,
+    ) -> Result<(), String> {
+        let hub = self.active_hub_client().await?;
+        hub.revoke_mesh_group_invite(group_id, invite_id)
+            .await
+            .map_err(|e| format!("撤销分组邀请码失败：{e}"))
+    }
+
+    pub async fn join_mesh_group(&self, code_or_uri: &str) -> Result<MeshGroupView, String> {
+        let (code, hub_opt) = parse_mesh_group_join_input(code_or_uri)?;
+        if let Some(hub_url) = hub_opt {
+            if self.active_hub_client().await.is_err() {
+                self.connect_anonymous(Some(hub_url), None, None).await?;
+            }
+        }
+        let hub = self.active_hub_client().await?;
+        let mut group = hub
+            .join_mesh_group(&code)
+            .await
+            .map_err(|e| format!("加入 Mesh 分组失败：{e}"))?;
+        let sk = self.local_secret_key().await;
+        Self::unseal_mesh_group_invites_with_key(&sk, &mut group);
+        self.refresh_mesh_auth_and_nodes().await;
+        Ok(group)
+    }
+
+    pub async fn active_hub_url(&self) -> String {
+        let status = self.status_view().await;
+        status.hub_url
+    }
+
+    pub async fn update_mesh_group_member(
+        &self,
+        group_id: &str,
+        node_id: &str,
+        role: MeshGroupRole,
+    ) -> Result<MeshGroupMemberView, String> {
+        let hub = self.active_hub_client().await?;
+        hub.update_mesh_group_member(group_id, node_id, role)
+            .await
+            .map_err(|e| format!("更新分组成员角色失败：{e}"))
+    }
+
+    pub async fn remove_mesh_group_member(
+        &self,
+        group_id: &str,
+        node_id: &str,
+    ) -> Result<(), String> {
+        let hub = self.active_hub_client().await?;
+        hub.remove_mesh_group_member(group_id, node_id)
+            .await
+            .map_err(|e| format!("移除分组成员失败：{e}"))?;
+        self.refresh_mesh_auth_and_nodes().await;
+        Ok(())
+    }
+
+    // ========================================================================
+    // Standalone Remote Control (Dual Invite Codes + Zero Mesh Discovery)
+    // ========================================================================
+
+    pub fn subscribe_control_events(&self) -> broadcast::Receiver<Value> {
+        self.standalone_control.subscribe_events()
+    }
+
+    pub async fn get_control_invites(&self) -> Result<ControlInvitesResponse, String> {
+        let hub = self.active_hub_client().await?;
+        let mut resp = hub
+            .get_control_invites()
+            .await
+            .map_err(|e| format!("获取远控邀请码失败：{e}"))?;
+        let sk = self.local_secret_key().await;
+        if let Some(ref mut ot) = resp.one_time {
+            Self::unseal_control_invite_with_key(&sk, ot);
+        }
+        if let Some(ref mut perm) = resp.permanent {
+            Self::unseal_control_invite_with_key(&sk, perm);
+            let kicked = self
+                .standalone_control
+                .sync_permanent_policy(perm.version, perm.enabled);
+            self.disconnect_ticket_peers(&kicked).await;
+        }
+        Ok(resp)
+    }
+
+    pub async fn refresh_control_invite(
+        &self,
+        kind: ControlInviteKind,
+    ) -> Result<ControlInviteView, String> {
+        let hub = self.active_hub_client().await?;
+        let mut inv = hub
+            .refresh_control_invite(kind)
+            .await
+            .map_err(|e| format!("刷新远控邀请码失败：{e}"))?;
+        let sk = self.local_secret_key().await;
+        Self::unseal_control_invite_with_key(&sk, &mut inv);
+        if inv.kind == ControlInviteKind::Permanent {
+            let kicked = self
+                .standalone_control
+                .sync_permanent_policy(inv.version, inv.enabled);
+            self.disconnect_ticket_peers(&kicked).await;
+        }
+        self.standalone_control.emit_event(json!({
+            "type": "control_invite_rotated",
+            "kind": inv.kind.as_str(),
+            "version": inv.version,
+            "reason": "manual_refresh",
+            "invite": inv,
+        }));
+        Ok(inv)
+    }
+
+    pub async fn set_control_invite_enabled(
+        &self,
+        kind: ControlInviteKind,
+        enabled: bool,
+    ) -> Result<ControlInviteView, String> {
+        let hub = self.active_hub_client().await?;
+        let mut inv = hub
+            .set_control_invite_enabled(kind, enabled)
+            .await
+            .map_err(|e| format!("更新远控邀请码状态失败：{e}"))?;
+        let sk = self.local_secret_key().await;
+        Self::unseal_control_invite_with_key(&sk, &mut inv);
+        if inv.kind == ControlInviteKind::Permanent {
+            let kicked = self
+                .standalone_control
+                .sync_permanent_policy(inv.version, inv.enabled);
+            self.disconnect_ticket_peers(&kicked).await;
+        }
+        Ok(inv)
+    }
+
+    /// Redeems a standalone remote control invite code (`RC1-...` or `RCP-...`) and registers
+    /// an ephemeral in-memory control session (NEVER persisted into Mesh nodes or savedHosts).
+    pub async fn connect_control_by_code(
+        &self,
+        code: &str,
+    ) -> Result<OutboundControlSessionView, String> {
+        let hub = self.active_hub_client().await?;
+        let redeemed = hub
+            .redeem_control_invite(code)
+            .await
+            .map_err(|e| format!("连接远控邀请码失败：{e}"))?;
+        let session = OutboundControlSession {
+            session_id: redeemed.session_id,
+            host_node_id: redeemed.host_node_id,
+            host_name: redeemed.host_name,
+            host_os: redeemed.host_os,
+            host_arch: redeemed.host_arch,
+            host_addr: redeemed.host_addr,
+            invite_kind: redeemed.invite_kind,
+            ticket: redeemed.ticket,
+            created_at: chrono::Utc::now().to_rfc3339(),
+        };
+        Ok(self.standalone_control.register_outbound(session))
+    }
+
+    pub fn get_outbound_control_session_view(
+        &self,
+        session_id: &str,
+    ) -> Option<OutboundControlSessionView> {
+        self.standalone_control
+            .get_outbound(session_id)
+            .map(|s| s.to_view())
+    }
+
+    pub async fn list_control_sessions(
+        &self,
+    ) -> Result<(Vec<InboundControlSessionView>, Vec<OutboundControlSessionView>, Vec<ControlSessionView>), String>
+    {
+        let inbound = self.standalone_control.list_inbound();
+        let outbound = self.standalone_control.list_outbound();
+        let hub_sessions = match self.active_hub_client().await {
+            Ok(hub) => hub
+                .list_control_sessions()
+                .await
+                .map(|r| r.sessions)
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        Ok((inbound, outbound, hub_sessions))
+    }
+
+    pub async fn close_control_session(&self, session_id: &str) -> Result<(), String> {
+        let clean = session_id.trim();
+        if let Ok(hub) = self.active_hub_client().await {
+            let _ = hub.revoke_control_session(clean).await;
+        }
+        if let Some(peer) = self.standalone_control.revoke_session(clean, "closed") {
+            self.disconnect_ticket_peers(&[peer]).await;
+        }
+        Ok(())
+    }
+
+    async fn disconnect_ticket_peers(&self, node_ids: &[String]) {
+        if node_ids.is_empty() {
+            return;
+        }
+        let slot = self.node.read().await;
+        let Some(node) = slot.as_ref() else {
+            return;
+        };
+        for raw in node_ids {
+            if let Ok(peer) = raw.trim().parse::<EndpointId>() {
+                node.disconnect_ticket_peer(peer);
+            }
+        }
+    }
+
+    /// Invokes a single `astmora-control` RPC over a standalone invite-code session.
+    pub async fn invoke_control_rpc_by_session(
+        &self,
+        session_id: &str,
+        req: astmora_control::ControlRpcRequest,
+        timeout: Duration,
+    ) -> Result<astmora_control::ControlRpcResponse, String> {
+        let session = self
+            .standalone_control
+            .get_outbound(session_id)
+            .ok_or_else(|| "远控会话不存在或已断开，请重新输入邀请码".to_owned())?;
+        let auth_bytes = serde_json::to_vec(&session.ticket)
+            .map_err(|e| format!("序列化远控票据失败：{e}"))?;
+
+        let (send, recv) = {
+            let slot = self.node.read().await;
+            let node = slot
+                .as_ref()
+                .ok_or_else(|| "Mesh 尚未连接，无法连接远控主机".to_owned())?;
+            node.open_control_stream_direct(&session.host_addr)
+                .await
+                .map_err(|e| format!("直连远控主机失败：{e}"))?
+        };
+        match tokio::time::timeout(
+            timeout,
+            astmora_control::invoke_control_rpc_with_auth(send, recv, &auth_bytes, &req),
+        )
+        .await
+        {
+            Ok(Ok(resp)) => Ok(resp),
+            Ok(Err(err)) => Err(format!("远控指令执行失败：{err}")),
+            Err(_) => Err("远控指令执行超时".to_owned()),
+        }
+    }
+
+    /// Opens a full-duplex live H.264/JPEG screen stream over a standalone invite-code session
+    /// using the direct `host_addr` returned at redeem time (bypassing Mesh discovery).
+    pub async fn open_control_stream_by_session(
+        &self,
+        session_id: &str,
+        start: astmora_control::ControlStreamStart,
+    ) -> Result<astmora_control::RemoteControlStream<SendStream, RecvStream>, String> {
+        let session = self
+            .standalone_control
+            .get_outbound(session_id)
+            .ok_or_else(|| "远控会话不存在或已断开，请重新输入邀请码".to_owned())?;
+        let auth_bytes = serde_json::to_vec(&session.ticket)
+            .map_err(|e| format!("序列化远控票据失败：{e}"))?;
+
+        let (send, recv) = {
+            let slot = self.node.read().await;
+            let node = slot
+                .as_ref()
+                .ok_or_else(|| "Mesh 尚未连接，无法打开远控画面".to_owned())?;
+            node.open_control_stream_direct(&session.host_addr)
+                .await
+                .map_err(|e| format!("连接远控主机画面流失败：{e}"))?
+        };
+        match tokio::time::timeout(
+            Duration::from_secs(12),
+            astmora_control::open_remote_control_stream_with_auth(send, recv, &auth_bytes, &start),
+        )
+        .await
+        {
+            Ok(Ok(stream)) => Ok(stream),
+            Ok(Err(err)) => Err(format!("初始化远控画面流失败：{err}")),
+            Err(_) => Err("初始化远控画面流超时".to_owned()),
+        }
+    }
+
+    /// Handles Hub Bell WebSocket push events (`WS /api/v1/events`) for Mesh groups and
+    /// standalone remote control (one-time invite auto-rotation, permanent invite revocation,
+    /// and real-time session disconnects).
+    pub async fn handle_hub_bell_event(&self, ev: HubBellEvent) {
+        match ev {
+            HubBellEvent::DeviceRevoked { .. } => {
+                let _ = self.sync_authorizations().await;
+            }
+            HubBellEvent::MeshGroupChanged { group_id, reason } => {
+                self.refresh_mesh_auth_and_nodes().await;
+                {
+                    let slot = self.node.read().await;
+                    if let Some(node) = slot.as_ref() {
+                        let _ = node.sync_relays().await;
+                    }
+                }
+                self.standalone_control.emit_event(json!({
+                    "type": "mesh_group_changed",
+                    "group_id": group_id,
+                    "reason": reason,
+                }));
+            }
+            HubBellEvent::RelaysChanged { .. } => {
+                let slot = self.node.read().await;
+                if let Some(node) = slot.as_ref() {
+                    let _ = node.sync_relays().await;
+                }
+            }
+            HubBellEvent::ControlInviteRotated {
+                kind,
+                version,
+                reason,
+            } => {
+                if kind == ControlInviteKind::Permanent {
+                    let kicked = self.standalone_control.sync_permanent_policy(version, true);
+                    self.disconnect_ticket_peers(&kicked).await;
+                }
+                let invites = self.get_control_invites().await.ok();
+                self.standalone_control.emit_event(json!({
+                    "type": "control_invite_rotated",
+                    "kind": kind.as_str(),
+                    "version": version,
+                    "reason": reason,
+                    "invites": invites,
+                }));
+            }
+            HubBellEvent::ControlSessionRevoked { session_id, reason } => {
+                if let Some(peer) = self.standalone_control.revoke_session(&session_id, &reason) {
+                    self.disconnect_ticket_peers(&[peer]).await;
+                }
+            }
+            _ => {}
+        }
     }
 
     async fn rpc_post_json(
@@ -1864,12 +3747,19 @@ impl MeshManager {
             .map_err(|e| format!("无效的目标节点 ID：{e}"))?;
 
         {
-            let guard = self.inner.lock().await;
+            let mut guard = self.inner.lock().await;
             if let Some(existing) = guard.tunnels.get(&clean_id) {
-                return Ok(MeshTunnelResponse {
-                    node_id: clean_id,
-                    local_url: existing.local_url.clone(),
-                    ws_url: existing.ws_url.clone(),
+                if existing.tunnel.is_alive() {
+                    return Ok(MeshTunnelResponse {
+                        node_id: clean_id,
+                        local_url: existing.local_url.clone(),
+                        ws_url: existing.ws_url.clone(),
+                    });
+                }
+            }
+            if let Some(dead) = guard.tunnels.remove(&clean_id) {
+                tokio::spawn(async move {
+                    dead.tunnel.shutdown().await;
                 });
             }
         }
@@ -1923,6 +3813,7 @@ impl MeshManager {
     }
 
     pub async fn shutdown(&self) {
+        self.stop_tun_internal().await;
         let tunnels = {
             let mut guard = self.inner.lock().await;
             let tunnels: Vec<OpenTunnelEntry> = guard.tunnels.drain().map(|(_, v)| v).collect();
@@ -1930,11 +3821,15 @@ impl MeshManager {
             tunnels
         };
         let node = self.node.write().await.take();
+        self.network.shutdown_all().await;
         for entry in tunnels {
             entry.tunnel.shutdown().await;
         }
         if let Some(node) = node {
-            node.shutdown().await;
+            match Arc::try_unwrap(node) {
+                Ok(owned) => owned.shutdown().await,
+                Err(shared) => shared.raw_endpoint().close().await,
+            }
         }
     }
 
@@ -1946,7 +3841,16 @@ impl MeshManager {
         account_id: String,
         account_handle: String,
     ) {
+        self.stop_tun_internal().await;
+        self.standalone_control
+            .set_hub_signing_key(node.hub_signing_key());
         node.set_workbench_handler(Some(in_process_axum_handler(self.router_slot.clone())));
+        node.set_control_handler(Some(native_control_handler(
+            Arc::clone(&self.control_consent),
+            Arc::clone(&self.peer_cache),
+            Arc::clone(&self.standalone_control),
+        )));
+        node.set_forward_handler(Some(self.network.forward_handler()));
         let relay_url = node.relay_url().to_string();
         {
             let mut guard = self.inner.lock().await;
@@ -1958,10 +3862,422 @@ impl MeshManager {
             guard.relay_url = Some(relay_url);
             guard.last_error = None;
         }
-        if let Some(old) = self.node.write().await.replace(node) {
-            old.shutdown().await;
+        if let Some(old) = self.node.write().await.replace(Arc::new(node)) {
+            match Arc::try_unwrap(old) {
+                Ok(owned) => owned.shutdown().await,
+                Err(shared) => shared.raw_endpoint().close().await,
+            }
         }
     }
+
+    fn forward_dial_fn(&self) -> astmora_mesh::ForwardDialFn {
+        let node_slot = Arc::clone(&self.node);
+        Arc::new(move |peer: EndpointId| {
+            let node_slot = Arc::clone(&node_slot);
+            Box::pin(async move {
+                let guard = node_slot.read().await;
+                let node = guard
+                    .as_ref()
+                    .ok_or_else(|| "Mesh 尚未就绪，无法建立跳板转发通道".to_owned())?;
+                node.open_forward_stream(peer)
+                    .await
+                    .map_err(|e| format!("打开跳板 QUIC 通道失败：{e}"))
+            })
+        })
+    }
+
+    async fn reconcile_network_with_nodes(&self, nodes: &[NodeSummary]) -> MeshNetworkStatusView {
+        let self_node_id = self.node_id().await;
+        let mesh_ready = self.node.read().await.is_some();
+        let dial = if mesh_ready {
+            Some(self.forward_dial_fn())
+        } else {
+            None
+        };
+        self.network
+            .reconcile(mesh_ready, dial, &self_node_id, nodes)
+            .await;
+        self.network
+            .status_view(mesh_ready, &self_node_id, nodes)
+            .await
+    }
+
+    async fn load_fresh_or_cached_nodes(&self) -> Vec<NodeSummary> {
+        if let Ok(fresh) = self.list_nodes().await {
+            return fresh;
+        }
+        self.peer_cache
+            .read()
+            .map(|c| c.nodes.clone())
+            .unwrap_or_default()
+    }
+
+    pub async fn network_status(&self) -> MeshNetworkStatusView {
+        let nodes = self.load_fresh_or_cached_nodes().await;
+        self.reconcile_network_with_nodes(&nodes).await
+    }
+
+    pub async fn update_exit_network(
+        &self,
+        patch: ExitNetworkPatch,
+    ) -> Result<MeshNetworkStatusView, String> {
+        let self_node_id = self.node_id().await;
+        let caps_changed = self.network.update_exit_config(patch, &self_node_id)?;
+        if caps_changed {
+            let mut caps = {
+                let mut guard = self.inner.lock().await;
+                self.network.apply_capabilities(&mut guard.capabilities);
+                guard.capabilities.clone()
+            };
+            caps.extra.insert("control_v1".to_owned(), json!(true));
+            let slot = self.node.read().await;
+            if let Some(node) = slot.as_ref() {
+                node.set_capabilities(caps);
+                if let Err(err) = node.publish_now().await {
+                    tracing::warn!(%err, "failed to republish exit capabilities to Hub");
+                }
+            }
+        }
+        let nodes = self.load_fresh_or_cached_nodes().await;
+        Ok(self.reconcile_network_with_nodes(&nodes).await)
+    }
+
+    pub async fn create_jump_rule(
+        &self,
+        req: CreateJumpRuleRequest,
+    ) -> Result<MeshNetworkStatusView, String> {
+        let self_node_id = self.node_id().await;
+        let nodes = self.load_fresh_or_cached_nodes().await;
+        let _ = self
+            .network
+            .create_jump_rule(req, &self_node_id, &nodes)?;
+        Ok(self.reconcile_network_with_nodes(&nodes).await)
+    }
+
+    pub async fn update_jump_rule(
+        &self,
+        id: &str,
+        req: UpdateJumpRuleRequest,
+    ) -> Result<MeshNetworkStatusView, String> {
+        let self_node_id = self.node_id().await;
+        let nodes = self.load_fresh_or_cached_nodes().await;
+        let _ = self
+            .network
+            .update_jump_rule(id, req, &self_node_id, &nodes)?;
+        Ok(self.reconcile_network_with_nodes(&nodes).await)
+    }
+
+    pub async fn delete_jump_rule(&self, id: &str) -> Result<MeshNetworkStatusView, String> {
+        if !self.network.delete_jump_rule(id) {
+            return Err("未找到指定的跳板规则".to_owned());
+        }
+        let nodes = self.load_fresh_or_cached_nodes().await;
+        Ok(self.reconcile_network_with_nodes(&nodes).await)
+    }
+
+    pub async fn probe_network_target(
+        &self,
+        jump_node_id: &str,
+        host: &str,
+        port: u16,
+        purpose: astmora_mesh::ForwardPurpose,
+    ) -> Result<Value, String> {
+        let peer: EndpointId = jump_node_id
+            .trim()
+            .parse()
+            .map_err(|_| format!("无效的节点 ID：{jump_node_id}"))?;
+        let slot = self.node.read().await;
+        let node = slot
+            .as_ref()
+            .ok_or_else(|| "Mesh 尚未连接，请先等待组网就绪".to_owned())?;
+        let (rtt_ms, resolved) =
+            astmora_mesh::probe_forward_target(node, peer, host, port, purpose).await?;
+        Ok(format_probe_summary(rtt_ms, resolved))
+    }
+}
+
+fn describe_control_initial_frame(tag: u8, payload: &[u8]) -> (String, bool) {
+    match tag {
+        astmora_control::FRAME_STREAM_START => ("实时查看并控制本机屏幕".to_owned(), true),
+        astmora_control::FRAME_RPC_REQ => {
+            let action = serde_json::from_slice::<astmora_control::ControlRpcRequest>(payload)
+                .map(|r| r.action)
+                .unwrap_or_else(|_| "control.rpc".to_owned());
+            let label = match action.as_str() {
+                "screen.capture" => "截取本机屏幕画面".to_owned(),
+                "input.action" => "发送键鼠或触控输入".to_owned(),
+                "clipboard.get" => "读取本机剪贴板".to_owned(),
+                "clipboard.set" => "写入本机剪贴板".to_owned(),
+                "desktop.ui" | "ui.tree" | "ui.screen" => "读取本机界面元素结构".to_owned(),
+                other => format!("执行远控指令（{other}）"),
+            };
+            (label, false)
+        }
+        _ => ("发起远程控制请求".to_owned(), false),
+    }
+}
+
+async fn write_control_consent_denied(
+    send: &mut SendStream,
+    tag: u8,
+    err: &ControlConsentError,
+) {
+    use tokio::io::AsyncWriteExt as _;
+    let msg = err.message();
+    if tag == astmora_control::FRAME_RPC_REQ {
+        let resp = astmora_control::ControlRpcResponse::err(msg);
+        if let Ok(bytes) = serde_json::to_vec(&resp) {
+            let _ = astmora_control::write_control_frame(
+                send,
+                astmora_control::FRAME_RPC_RESP,
+                &bytes,
+            )
+            .await;
+        }
+    } else {
+        let ev = json!({
+            "type": "error",
+            "code": err.code(),
+            "fatal": true,
+            "message": msg,
+        });
+        if let Ok(bytes) = serde_json::to_vec(&ev) {
+            let _ = astmora_control::write_control_frame(
+                send,
+                astmora_control::FRAME_STREAM_EVENT,
+                &bytes,
+            )
+            .await;
+        }
+    }
+    let _ = send.shutdown().await;
+}
+
+async fn write_control_ticket_error<W: tokio::io::AsyncWrite + Unpin>(
+    send: &mut W,
+    tag: u8,
+    code: &str,
+    message: &str,
+) {
+    use tokio::io::AsyncWriteExt as _;
+    if tag == astmora_control::FRAME_RPC_REQ {
+        let resp = astmora_control::ControlRpcResponse::err(message);
+        if let Ok(bytes) = serde_json::to_vec(&resp) {
+            let _ = astmora_control::write_control_frame(
+                send,
+                astmora_control::FRAME_RPC_RESP,
+                &bytes,
+            )
+            .await;
+        }
+    } else {
+        let ev = json!({
+            "type": "error",
+            "code": code,
+            "fatal": true,
+            "message": message,
+        });
+        if let Ok(bytes) = serde_json::to_vec(&ev) {
+            let _ = astmora_control::write_control_frame(
+                send,
+                astmora_control::FRAME_STREAM_EVENT,
+                &bytes,
+            )
+            .await;
+        }
+    }
+    let _ = send.shutdown().await;
+}
+
+/// Builds a native `/astmora/control/1` stream handler backed directly by `astmora-control`
+/// (hardware H.264 streaming, screen capture, mouse/keyboard injection, UIA, clipboard, human takeover).
+///
+/// Authorization policy:
+/// 1. Initial frame == `FRAME_CONTROL_AUTH`: standalone invite-code ticket verification via
+///    [`StandaloneControlRegistry`] (Hub Ed25519 signature + controller identity + version/revocation).
+/// 2. Unauthorized ticket-pending peer without `FRAME_CONTROL_AUTH`: fail-closed 403 reject.
+/// 3. Same account or same Device Mesh Group (`peer_auth.is_zero_auth_control()`): **zero-auth**,
+///    immediate handoff.
+/// 4. Cross-group / different account (`GroupPeer` / `PeerGrant`): **fail-closed** interactive
+///    click-to-confirm authorization via [`ControlConsentManager`].
+fn native_control_handler(
+    consent: Arc<ControlConsentManager>,
+    peer_cache: Arc<RwLock<MeshPeerCache>>,
+    standalone: Arc<StandaloneControlRegistry>,
+) -> ControlStreamHandler {
+    Arc::new(move |peer_auth, mut send, mut recv| {
+        let consent = Arc::clone(&consent);
+        let peer_cache = Arc::clone(&peer_cache);
+        let standalone = Arc::clone(&standalone);
+        Box::pin(async move {
+            let (tag, payload) = match astmora_control::read_control_frame(&mut recv).await {
+                Ok(pair) => pair,
+                Err(_) => return,
+            };
+
+            // Branch 1: Standalone invite-code ticket authentication (works for both strangers
+            // and same-mesh peers who explicitly dialed via an invite code).
+            if tag == astmora_control::FRAME_CONTROL_AUTH {
+                match standalone.verify_and_enter_inbound(&peer_auth, &payload) {
+                    Ok((_session_guard, mut cancel_rx)) => {
+                        let next = match tokio::time::timeout(
+                            Duration::from_secs(10),
+                            astmora_control::read_control_frame(&mut recv),
+                        )
+                        .await
+                        {
+                            Ok(Ok(pair)) => pair,
+                            _ => return,
+                        };
+                        let (next_tag, next_payload) = next;
+                        tokio::select! {
+                            biased;
+                            _ = async {
+                                while !*cancel_rx.borrow() {
+                                    if cancel_rx.changed().await.is_err() {
+                                        break;
+                                    }
+                                }
+                            } => {}
+                            _ = astmora_control::handle_control_stream_with_initial_frame(
+                                send,
+                                recv,
+                                next_tag,
+                                next_payload,
+                            ) => {}
+                        }
+                        return;
+                    }
+                    Err((code, msg)) => {
+                        // Peek the follow-up frame tag (if sent in the same flight) so RPC callers
+                        // receive `FRAME_RPC_RESP` and screen viewers receive `FRAME_STREAM_EVENT`.
+                        let follow_tag = tokio::time::timeout(
+                            Duration::from_millis(500),
+                            astmora_control::read_control_frame(&mut recv),
+                        )
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .map(|(t, _)| t)
+                        .unwrap_or(astmora_control::FRAME_STREAM_START);
+                        write_control_ticket_error(&mut send, follow_tag, code, &msg).await;
+                        return;
+                    }
+                }
+            }
+
+            // Branch 2: Unauthorized peer connecting on ALPN_CONTROL without a valid control ticket.
+            if peer_auth.is_control_ticket_pending {
+                write_control_ticket_error(
+                    &mut send,
+                    tag,
+                    "ticket_required",
+                    "需要有效的远控邀请码票据才能建立远程控制连接",
+                )
+                .await;
+                return;
+            }
+
+            // Branch 3: Same-account / same-Mesh-group devices get zero-authorization remote control.
+            if peer_auth.is_zero_auth_control() {
+                astmora_control::handle_control_stream_with_initial_frame(send, recv, tag, payload)
+                    .await;
+                return;
+            }
+
+            // Branch 4: Cross-group peer -> interactive click-to-confirm authorization.
+            let (request_desc, is_stream) = describe_control_initial_frame(tag, &payload);
+            let (peer_name, relation_label) = peer_cache
+                .read()
+                .ok()
+                .and_then(|cache| {
+                    cache
+                        .nodes
+                        .iter()
+                        .find(|n| n.node_id == peer_auth.remote_node_id)
+                        .map(|n| {
+                            let rel = match n.relation {
+                                PeerRelation::SelfAccount | PeerRelation::MeshGroup => "同组网设备",
+                                PeerRelation::GroupPeer => "跨组协作成员",
+                                PeerRelation::PeerGrant => "跨组授权设备",
+                            };
+                            (n.name.clone(), rel)
+                        })
+                })
+                .unwrap_or_else(|| (String::new(), "外部组网设备"));
+
+            let _lease_guard = match consent.check_or_request(
+                &peer_auth,
+                &peer_name,
+                relation_label,
+                &request_desc,
+                is_stream,
+            ) {
+                ControlConsentCheck::Immediate(guard) => guard,
+                ControlConsentCheck::Denied(err) => {
+                    write_control_consent_denied(&mut send, tag, &err).await;
+                    return;
+                }
+                ControlConsentCheck::Pending(waiter) => {
+                    if is_stream {
+                        let ev = json!({
+                            "type": "approval_pending",
+                            "approval_id": waiter.approval_id(),
+                            "message": "已向对方发送跨组远程控制请求，等待对方点击确认授权…",
+                        });
+                        if let Ok(bytes) = serde_json::to_vec(&ev) {
+                            if astmora_control::write_control_frame(
+                                &mut send,
+                                astmora_control::FRAME_STREAM_EVENT,
+                                &bytes,
+                            )
+                            .await
+                            .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+
+                    let decision = tokio::select! {
+                        biased;
+                        res = waiter.wait() => res,
+                        _ = send.stopped() => {
+                            // Caller closed the stream while waiting -> dropping `waiter`
+                            // automatically cancels the host confirmation popup.
+                            return;
+                        }
+                    };
+                    match decision {
+                        Ok(guard) => {
+                            if is_stream {
+                                let ev = json!({
+                                    "type": "approval_granted",
+                                    "message": "对方已确认远程控制授权，正在建立画面…",
+                                });
+                                if let Ok(bytes) = serde_json::to_vec(&ev) {
+                                    let _ = astmora_control::write_control_frame(
+                                        &mut send,
+                                        astmora_control::FRAME_STREAM_EVENT,
+                                        &bytes,
+                                    )
+                                    .await;
+                                }
+                            }
+                            guard
+                        }
+                        Err(err) => {
+                            write_control_consent_denied(&mut send, tag, &err).await;
+                            return;
+                        }
+                    }
+                }
+            };
+
+            astmora_control::handle_control_stream_with_initial_frame(send, recv, tag, payload)
+                .await;
+        })
+    })
 }
 
 /// Builds an in-process `/astmora/workbench/1` stream handler that serves HTTP/1.1 + WebSocket
@@ -1988,6 +4304,7 @@ pub fn in_process_axum_handler(router_slot: Arc<RwLock<Option<Router>>>) -> Work
                 remote_node_id: peer_auth.remote_node_id,
                 account_id: peer_auth.account_id,
                 is_same_account: peer_auth.is_same_account,
+                is_same_mesh_group: peer_auth.is_same_mesh_group,
                 scopes: peer_auth.scopes,
             };
 
@@ -2022,6 +4339,66 @@ pub fn in_process_axum_handler(router_slot: Arc<RwLock<Option<Router>>>) -> Work
     })
 }
 
+pub const MESH_GROUP_URI_SCHEME: &str = "astmora://mesh-group?";
+
+/// Parse either a bare `MG-...` fixed invite code or a scanned QR deep-link
+/// `astmora://mesh-group?code=MG-...&hub=http%3A%2F%2F...` into `(normalized_code, optional_hub_url)`.
+pub fn parse_mesh_group_join_input(raw: &str) -> Result<(String, Option<String>), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("请输入分组邀请码或扫描分组二维码".to_owned());
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    if lowered.starts_with(MESH_GROUP_URI_SCHEME) {
+        let parsed = reqwest::Url::parse(trimmed)
+            .map_err(|e| format!("无法解析分组二维码链接：{e}"))?;
+        let mut code: Option<String> = None;
+        let mut hub: Option<String> = None;
+        for (k, v) in parsed.query_pairs() {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if val.is_empty() {
+                continue;
+            }
+            match key.as_str() {
+                "code" | "invite" => code = Some(val.to_ascii_uppercase()),
+                "hub" | "hub_url" => hub = Some(val.trim_end_matches('/').to_owned()),
+                _ => {}
+            }
+        }
+        let clean_code = code.ok_or_else(|| "分组二维码中缺少邀请码参数".to_owned())?;
+        return Ok((clean_code, hub));
+    }
+    Ok((trimmed.to_ascii_uppercase(), None))
+}
+
+/// Build an `astmora://mesh-group?code=...&hub=...` deep-link URI and crisp SVG QR code
+/// for an account Mesh group's fixed invite code.
+pub fn build_mesh_group_invite_qr(hub_url: &str, code: &str) -> Option<(String, String)> {
+    let clean_code = code.trim().to_ascii_uppercase();
+    if clean_code.is_empty() {
+        return None;
+    }
+    let mut uri = reqwest::Url::parse("astmora://mesh-group").ok()?;
+    {
+        let mut pairs = uri.query_pairs_mut();
+        pairs.append_pair("code", &clean_code);
+        let clean_hub = hub_url.trim().trim_end_matches('/');
+        if !clean_hub.is_empty() {
+            pairs.append_pair("hub", clean_hub);
+        }
+    }
+    let invite_uri = uri.to_string();
+    let qr = QrCode::new(invite_uri.as_bytes()).ok()?;
+    let qr_svg = qr
+        .render::<svg::Color<'_>>()
+        .min_dimensions(220, 220)
+        .dark_color(svg::Color("#111827"))
+        .light_color(svg::Color("#ffffff"))
+        .build();
+    Some((invite_uri, qr_svg))
+}
+
 pub fn default_home_for_tests(workspace_root: &Path) -> PathBuf {
     workspace_root.join(".astmora-mesh-home")
 }
@@ -2054,6 +4431,9 @@ mod tests {
             node_id: node_id.to_owned(),
             account_id: "acct".to_owned(),
             name: node_id.to_owned(),
+            mesh_ip: None,
+            direct_addrs: Vec::new(),
+            relay_url: None,
             os: "linux".to_owned(),
             arch: "x86_64".to_owned(),
             online: true,
@@ -2066,6 +4446,7 @@ mod tests {
             },
             relation: PeerRelation::SelfAccount,
             scopes: vec![SCOPE_WORKBENCH.to_owned()],
+            mesh_group_ids: Vec::new(),
         }
     }
 
@@ -2381,6 +4762,8 @@ mod tests {
                 anonymous: false,
                 enabled: true,
                 user_disabled: false,
+                tun_enabled: false,
+                tun_name: None,
             };
             manager.save_persisted(&guard.persisted);
         }
@@ -2534,5 +4917,22 @@ mod tests {
         assert!(is_loopback_hub_url("http://[::1]:16990"));
         assert!(!is_loopback_hub_url("http://144.225.124.184:16990"));
         assert!(!is_loopback_hub_url(""));
+    }
+
+    #[test]
+    fn mesh_group_qr_uri_builds_and_roundtrips() {
+        let (uri, svg) = build_mesh_group_invite_qr("http://144.225.124.184:16990/", "mg-ab12-cd34-ef56")
+            .expect("build qr");
+        assert!(uri.starts_with("astmora://mesh-group?"));
+        assert!(svg.contains("<svg"));
+
+        let (code, hub) = parse_mesh_group_join_input(&uri).expect("parse uri");
+        assert_eq!(code, "MG-AB12-CD34-EF56");
+        assert_eq!(hub.as_deref(), Some("http://144.225.124.184:16990"));
+
+        let (bare_code, bare_hub) =
+            parse_mesh_group_join_input("  mg-9999-aaaa-bbbb  ").expect("parse bare code");
+        assert_eq!(bare_code, "MG-9999-AAAA-BBBB");
+        assert_eq!(bare_hub, None);
     }
 }

@@ -1,6 +1,7 @@
 use std::{
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -18,8 +19,11 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, Notify};
 
-use crate::browser::{
-    BackendMode, BrowserLeaseMode, BrowserManager, ControlMode, PolicyMode, StreamEvent,
+use crate::{
+    browser::{
+        BackendMode, BrowserLeaseMode, BrowserManager, ControlMode, PolicyMode, StreamEvent,
+    },
+    mesh::MeshPeerContext,
 };
 
 use super::{ApiError, AppState};
@@ -27,11 +31,23 @@ use super::{ApiError, AppState};
 const MAX_STATIC_PREVIEW_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_PROXY_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const PREVIEW_PROXY_HOP_HEADER: &str = "x-astmora-preview-proxy";
+const BROWSER_WS_PING_INTERVAL: Duration = Duration::from_secs(15);
+const BROWSER_WS_SEND_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Default, Deserialize)]
 pub struct AgentBrowserQuery {
     #[serde(default)]
     pub agent_id: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct BrowserStreamQuery {
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub quality: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -535,44 +551,81 @@ impl LatestFrameMailbox {
 pub async fn browser_stream_ws(
     ws: WebSocketUpgrade,
     Extension(browser): Extension<BrowserManager>,
-    Query(query): Query<AgentBrowserQuery>,
+    mesh_peer: Option<Extension<MeshPeerContext>>,
+    Query(query): Query<BrowserStreamQuery>,
 ) -> impl IntoResponse {
     let browser = browser.for_agent(query.agent_id.as_deref());
-    ws.on_upgrade(move |socket| handle_browser_stream(socket, browser))
+    let initial_format = query
+        .format
+        .or_else(|| mesh_peer.map(|_| "jpeg".to_owned()));
+    let initial_quality = query.quality.or_else(|| {
+        initial_format
+            .as_deref()
+            .filter(|f| f.eq_ignore_ascii_case("jpeg") || f.eq_ignore_ascii_case("jpg"))
+            .map(|_| 78)
+    });
+    ws.on_upgrade(move |socket| {
+        handle_browser_stream(socket, browser, initial_format, initial_quality)
+    })
 }
 
-async fn handle_browser_stream(socket: WebSocket, browser: BrowserManager) {
+async fn handle_browser_stream(
+    socket: WebSocket,
+    browser: BrowserManager,
+    initial_format: Option<String>,
+    initial_quality: Option<u64>,
+) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     // Control/metadata messages stay on an ordered bounded channel; binary video frames use a
-    // zero-backlog 1-slot latest-frame mailbox so Wi-Fi backpressure never builds multi-frame lag.
+    // zero-backlog 1-slot latest-frame mailbox so Wi-Fi/WAN backpressure never builds multi-frame lag.
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Message>(64);
     let mailbox = LatestFrameMailbox::default();
+    let writer_closed = Arc::new(Notify::new());
 
     let writer_mailbox = mailbox.clone();
+    let writer_browser = browser.clone();
+    let writer_closed_tx = writer_closed.clone();
     let writer = tokio::spawn(async move {
+        let mut ping_interval = tokio::time::interval(BROWSER_WS_PING_INTERVAL);
+        ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ping_interval.tick().await;
         loop {
-            let next_msg = tokio::select! {
+            let (next_msg, is_frame) = tokio::select! {
                 biased;
                 ctrl = ctrl_rx.recv() => {
                     match ctrl {
-                        Some(m) => m,
+                        Some(m) => (m, false),
                         None => break,
                     }
                 }
+                _ = ping_interval.tick() => {
+                    (Message::Ping(Bytes::new()), false)
+                }
                 _ = writer_mailbox.notified() => {
                     match writer_mailbox.take() {
-                        Some(bytes) => Message::Binary(bytes),
+                        Some(bytes) => (Message::Binary(bytes), true),
                         None => continue,
                     }
                 }
             };
-            if ws_tx.send(next_msg).await.is_err() {
-                break;
+            let started = Instant::now();
+            match tokio::time::timeout(BROWSER_WS_SEND_TIMEOUT, ws_tx.send(next_msg)).await {
+                Ok(Ok(())) => {
+                    if is_frame {
+                        writer_browser
+                            .note_stream_frame_sent(started.elapsed().as_millis() as u64);
+                    }
+                }
+                Ok(Err(_)) | Err(_) => break,
             }
         }
+        writer_closed_tx.notify_waiters();
     });
 
     browser.register_stream_subscriber();
+    if initial_format.is_some() {
+        browser.apply_client_stream_format(initial_format.as_deref(), initial_quality);
+    }
 
     // Send initial snapshots immediately so canvas + badges hydrate in 0ms.
     let vp = browser.current_viewport();
@@ -711,11 +764,15 @@ async fn handle_browser_stream(socket: WebSocket, browser: BrowserManager) {
         }
     });
 
-    while let Some(incoming) = ws_rx.next().await {
-        let Ok(msg) = incoming else {
-            break;
+    loop {
+        let incoming = tokio::select! {
+            _ = writer_closed.notified() => break,
+            next = ws_rx.next() => match next {
+                Some(Ok(msg)) => msg,
+                Some(Err(_)) | None => break,
+            },
         };
-        match msg {
+        match incoming {
             Message::Text(text) => {
                 if let Ok(val) = serde_json::from_str::<Value>(text.as_str()) {
                     if let Err(err) = browser.dispatch_input(&val).await {
@@ -760,13 +817,28 @@ pub async fn browser_native_bridge_ws(
 async fn handle_native_bridge(socket: WebSocket, browser: BrowserManager) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+    let writer_closed = Arc::new(Notify::new());
 
+    let writer_closed_tx = writer_closed.clone();
     let writer = tokio::spawn(async move {
-        while let Some(text) = out_rx.recv().await {
-            if ws_tx.send(Message::Text(text.into())).await.is_err() {
-                break;
+        let mut ping_interval = tokio::time::interval(BROWSER_WS_PING_INTERVAL);
+        ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ping_interval.tick().await;
+        loop {
+            let msg = tokio::select! {
+                biased;
+                text = out_rx.recv() => match text {
+                    Some(t) => Message::Text(t.into()),
+                    None => break,
+                },
+                _ = ping_interval.tick() => Message::Ping(Bytes::new()),
+            };
+            match tokio::time::timeout(BROWSER_WS_SEND_TIMEOUT, ws_tx.send(msg)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) | Err(_) => break,
             }
         }
+        writer_closed_tx.notify_waiters();
     });
 
     let bridge_id = browser.register_native_bridge(out_tx.clone());
@@ -785,9 +857,13 @@ async fn handle_native_bridge(socket: WebSocket, browser: BrowserManager) {
         .to_string(),
     );
 
-    while let Some(incoming) = ws_rx.next().await {
-        let Ok(msg) = incoming else {
-            break;
+    loop {
+        let msg = tokio::select! {
+            _ = writer_closed.notified() => break,
+            next = ws_rx.next() => match next {
+                Some(Ok(m)) => m,
+                Some(Err(_)) | None => break,
+            },
         };
         match msg {
             Message::Text(text) => {

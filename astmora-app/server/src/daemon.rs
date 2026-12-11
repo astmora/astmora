@@ -301,7 +301,7 @@ impl DaemonManager {
             name: guard.persisted.name.clone(),
             env: crate::launcher::resolve_runtime_env(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
-            os: std::env::consts::OS.to_owned(),
+            os: astmora_control::host_platform().to_owned(),
             arch: std::env::consts::ARCH.to_owned(),
             bind_addr: guard.bind_addr.clone(),
             port: guard.port,

@@ -4,6 +4,7 @@ pub mod browser;
 pub mod bus;
 pub mod channels;
 pub mod config;
+pub mod control;
 pub mod credentials;
 pub mod daemon;
 pub mod device_locks;
@@ -11,7 +12,6 @@ pub mod devices;
 pub mod files;
 pub mod groups;
 pub mod install;
-pub mod issues;
 pub mod llm;
 pub mod mcp_bridge;
 pub mod mesh;
@@ -31,11 +31,12 @@ pub mod ws;
 use std::{collections::BTreeMap, convert::Infallible, path::PathBuf};
 
 use axum::{
-    extract::{DefaultBodyLimit, Path, Query, State},
-    http::StatusCode,
+    body::Body,
+    extract::{DefaultBodyLimit, FromRequest, Multipart, Path, Query, Request, State},
+    http::{header, HeaderValue, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
-        IntoResponse,
+        IntoResponse, Response,
     },
     routing::{any, delete, get, patch, post, put},
     Extension, Json, Router,
@@ -68,7 +69,6 @@ use crate::{
     mesh::{default_home_for_tests, MeshManager},
     moralink::MoraLinkBridge,
     plugins::PluginRegistry,
-    projects::ProjectStore,
     runtime::{Runtime, RuntimeEvent, TurnRequest},
     web_access::ServerWebAccess,
     wecom::WeComBridge,
@@ -81,8 +81,14 @@ pub struct AppState {
     pub workspace_root: PathBuf,
     pub bus: AttentionBus,
     pub devices: DeviceHub,
-    pub projects: ProjectStore,
+    pub shared_db: astmora_core::domain::SharedSqlite,
     pub config: ConfigStore,
+}
+
+impl axum::extract::FromRef<AppState> for DeviceHub {
+    fn from_ref(state: &AppState) -> Self {
+        state.devices.clone()
+    }
 }
 
 /// View-only projection: overlays the live runtime state onto persisted session rows so a
@@ -325,6 +331,7 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
     state
         .devices
         .attach_to_runtime_with_bridges(&state.runtime, moralink.clone(), mesh.clone());
+    mesh.attach_runtime(state.runtime.clone());
     let library_data_dir = state.runtime.memory().paths().data_dir().to_path_buf();
     let mut library_engine = LibraryEngine::open_with_llm(
         library_data_dir.clone(),
@@ -340,10 +347,13 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         state.runtime.sessions().clone(),
         state.runtime.archive().clone(),
     );
-    let endurance = library_engine.attach_endurance(
+    let mut endurance = library_engine.attach_endurance(
         Some(state.runtime.archive().clone()),
         state.llm.api().store().cloned(),
     );
+    // Stale offline pure-web device GC rides the 6h endurance daemon (idempotent,
+    // capped per cycle — never online/paired/control/mesh-bound devices).
+    endurance.attach_devices(state.devices.clone());
     state.runtime.register_hook(session_sync.runtime_hook());
     state
         .runtime
@@ -352,7 +362,7 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         .runtime
         .register_tool_provider(library_engine.experience_tool_provider());
     groups
-        .attach_local_db(state.projects.shared_db())
+        .attach_local_db(state.shared_db.clone())
         .expect("initialize local group store");
     groups.attach_runtime(state.runtime.clone());
     state.runtime.register_hook(groups.runtime_hook());
@@ -375,41 +385,36 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         );
     });
     let library_state = library_engine.state().clone();
-    let project_engine = crate::projects::ProjectEngine::open_with_store(
-        library_data_dir.clone(),
-        state.workspace_root.clone(),
-        state.projects.clone(),
-    )
-    .expect("initialize project workbench store")
-    .with_runtime(state.runtime.clone())
-    .with_experiences(library_state.experiences.clone())
-    .with_library_store(library_state.store.clone())
-    .with_groups(groups.clone());
-    state
-        .runtime
-        .register_tool_provider(project_engine.tool_provider());
     let triad_service = crate::triad::TriadService::open(
-        state.projects.shared_db(),
+        state.shared_db.clone(),
         state.runtime.clone(),
         library_state.experiences.clone(),
-        state.projects.clone(),
         state.workspace_root.clone(),
         daemon.device_branch_slug(),
     )
     .expect("initialize triad self-optimization service");
     // Task #5: non-timeout dropped-run escalation notices (L2) need the bus.
     triad_service.attach_bus(state.bus.clone());
-    state.runtime.register_hook(triad_service.runtime_hook());
+    // Autonomy v3: legacy per-agent automatic Triad hook is superseded by the Hub-Centric
+    // Darwinian Evolution Engine (`autonomy::evolution`) so specialist agents never run
+    // redundant fragmented Triad pipelines. Manual/legacy Triad tools & API remain available.
     state
         .runtime
         .register_tool_provider(triad_service.tool_provider());
-    let issue_autonomy = crate::issues::autonomy::IssueAutonomyCoordinator::new(
+    let autonomy_kernel = crate::autonomy::AutonomyKernel::open(
+        state.shared_db.clone(),
         state.runtime.clone(),
-        state.projects.clone(),
+        library_state.experiences.clone(),
+        state.bus.clone(),
         state.workspace_root.clone(),
-    );
-    project_engine.attach_autonomy(issue_autonomy.clone());
-    state.runtime.register_hook(issue_autonomy.runtime_hook());
+    )
+    .expect("initialize autonomy v3 kernel");
+    state
+        .runtime
+        .register_tool_provider(std::sync::Arc::new(
+            crate::autonomy::AutonomyToolProvider::new(autonomy_kernel.clone()),
+        ));
+    autonomy_kernel.spawn_pump();
     let apps_engine = crate::apps::AppsEngine::open(library_data_dir.clone())
         .expect("initialize apps launchpad store");
     let file_workbench = crate::files_ext::FileWorkbench::open(
@@ -429,20 +434,25 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         moralink.clone(),
         wecom.clone(),
     );
+    let plugin_data_store = crate::plugins::PluginDataStore::new(state.shared_db.clone())
+        .expect("initialize plugin_kv store");
     let hub_control = crate::hub_control::HubControlService::new(
-        state.projects.shared_db(),
+        state.shared_db.clone(),
         state.runtime.clone(),
         state.bus.clone(),
         state.config.clone(),
         plugin_registry.clone(),
-        project_engine.clone(),
-        issue_autonomy.clone(),
+        state.workspace_root.clone(),
         state.devices.clone(),
         triad_service.clone(),
     )
     .expect("initialize intelligence-hub control service");
+    hub_control.attach_autonomy_kernel(autonomy_kernel.clone());
+    // 4c long_term auto-promotion is owner-gated (HubAutonomyPolicy::auto_promote_long_term,
+    // default OFF); keep the kernel-side switch in sync at assembly time.
+    autonomy_kernel.set_auto_promote_long_term(hub_control.autonomy_policy().auto_promote_long_term);
+    autonomy_kernel.attach_directive_dispatcher(hub_control.directive_dispatcher());
     hub_control.spawn_background_hooks();
-    issue_autonomy.spawn_startup_recovery_with_flag(hub_control.autonomy_policy().enabled);
     let hub_for_triad = hub_control.clone();
     triad_service.attach_decision_recorder(std::sync::Arc::new(
         move |aid, rid, status, summary| {
@@ -531,12 +541,6 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
             "/api/runtime/session-traces",
             get(runtime_overview::get_session_traces),
         )
-        .route("/api/runtime/autonomy", get(issues::get_autonomy_status))
-        .route("/api/runtime/autonomy/pulse", post(issues::pulse_autonomy))
-        .route(
-            "/api/runtime/tasks/{task_id}",
-            get(runtime_overview::get_task_runtime),
-        )
         .route("/api/runtime/drain", post(set_runtime_drain))
         // Security Policy, OS Sandbox Status & Interactive Tool Approvals
         .route(
@@ -583,7 +587,32 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         .route("/api/mesh/hub/register", post(mesh::hub_register))
         .route("/api/mesh/hub/login", post(mesh::hub_login))
         .route("/api/mesh/hub/logout", post(mesh::hub_logout))
+        .route("/api/mesh/hub/unbind", post(mesh::hub_unbind))
         .route("/api/mesh/nodes", get(mesh::list_mesh_nodes))
+        // Multi-Group Device Mesh Management
+        .route(
+            "/api/mesh/groups",
+            get(mesh::list_mesh_groups).post(mesh::create_mesh_group),
+        )
+        .route("/api/mesh/groups/join", post(mesh::join_mesh_group))
+        .route(
+            "/api/mesh/groups/{group_id}",
+            get(mesh::get_mesh_group)
+                .patch(mesh::update_mesh_group)
+                .delete(mesh::delete_mesh_group),
+        )
+        .route(
+            "/api/mesh/groups/{group_id}/invites",
+            post(mesh::create_mesh_group_invite),
+        )
+        .route(
+            "/api/mesh/groups/{group_id}/invites/{invite_id}",
+            delete(mesh::revoke_mesh_group_invite),
+        )
+        .route(
+            "/api/mesh/groups/{group_id}/members/{node_id}",
+            patch(mesh::update_mesh_group_member).delete(mesh::remove_mesh_group_member),
+        )
         .route("/api/mesh/ping/{node_id}", post(mesh::ping_mesh_node))
         .route("/api/mesh/pair/create", post(mesh::create_mesh_pair_invite))
         .route("/api/mesh/pair/redeem", post(mesh::redeem_mesh_pair_invite))
@@ -596,6 +625,23 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         .route(
             "/api/mesh/tunnels/{node_id}",
             delete(mesh::close_mesh_tunnel),
+        )
+        // Optional L3 Virtual NIC (TUN) control
+        .route(
+            "/api/mesh/tun",
+            get(mesh::get_mesh_tun_status).post(mesh::update_mesh_tun),
+        )
+        // Mesh Network Management (Exit Node, Subnet Router & Jump Port Forwards)
+        .route("/api/mesh/network/status", get(mesh::get_mesh_network_status))
+        .route("/api/mesh/network/exit", post(mesh::update_mesh_exit_network))
+        .route("/api/mesh/network/jump", post(mesh::create_mesh_jump_rule))
+        .route(
+            "/api/mesh/network/jump/{id}",
+            patch(mesh::update_mesh_jump_rule).delete(mesh::delete_mesh_jump_rule),
+        )
+        .route(
+            "/api/mesh/network/probe",
+            post(mesh::probe_mesh_network_target),
         )
         // Authenticated Mesh-Peer-Only Remote Execution RPCs (Hands + Remote ACP)
         .route("/api/mesh/rpc/info", get(mesh::rpc_info))
@@ -836,6 +882,27 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
             "/api/hub/decisions",
             get(crate::hub_control::http::list_decisions),
         )
+        .route(
+            "/api/hub/brains",
+            get(crate::hub_control::http::get_hub_brains),
+        )
+        .route(
+            "/api/hub/brains/{id}/stop",
+            post(crate::hub_control::http::stop_hub_brain),
+        )
+        .route(
+            "/api/hub/directives",
+            get(crate::hub_control::http::list_directives)
+                .post(crate::hub_control::http::create_directive),
+        )
+        .route(
+            "/api/hub/directives/{id}/cancel",
+            post(crate::hub_control::http::cancel_directive),
+        )
+        .route(
+            "/api/hub/inbox",
+            get(crate::hub_control::http::list_main_inbox),
+        )
         // Unified Plugin Control Plane & Marketplace (APP/1.0)
         .route("/api/plugins", get(plugins::list_plugins))
         .route("/api/plugins/skill", post(plugins::upsert_skill_plugin))
@@ -848,8 +915,69 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
             post(plugins::refresh_external_plugin),
         )
         .route(
+            "/api/plugins/external/{id}/events",
+            post(crate::autonomy::http::ingest_external_plugin_event),
+        )
+        .route(
             "/api/plugins/external/{id}",
             delete(plugins::remove_external_plugin),
+        )
+        // Astmora Autonomy v3: Unified 3-Lane Job Queues, Homeostasis Sensor, Hub Evolution & Fitness
+        .route(
+            "/api/autonomy/overview",
+            get(crate::autonomy::http::get_autonomy_overview),
+        )
+        .route(
+            "/api/autonomy/fitness",
+            get(crate::autonomy::http::get_autonomy_fitness),
+        )
+        .route(
+            "/api/autonomy/genes",
+            get(crate::autonomy::http::list_autonomy_genes),
+        )
+        .route(
+            "/api/autonomy/genes/{id}/rollback",
+            post(crate::autonomy::http::rollback_autonomy_gene),
+        )
+        .route(
+            "/api/autonomy/evolution/runs",
+            get(crate::autonomy::http::list_evolution_runs),
+        )
+        .route(
+            "/api/autonomy/evolution/run",
+            post(crate::autonomy::http::trigger_evolution_run),
+        )
+        .route(
+            "/api/autonomy/companion/reach-out",
+            post(crate::autonomy::http::trigger_companion_reach_out),
+        )
+        .route(
+            "/api/autonomy/companion/weather",
+            get(crate::autonomy::http::get_companion_weather),
+        )
+        .route(
+            "/api/queues",
+            get(crate::autonomy::http::list_queues).post(crate::autonomy::http::enqueue_queue_job),
+        )
+        .route(
+            "/api/queues/stats",
+            get(crate::autonomy::http::get_queue_stats),
+        )
+        .route(
+            "/api/queues/{id}",
+            get(crate::autonomy::http::get_queue_job),
+        )
+        .route(
+            "/api/queues/{id}/promote",
+            post(crate::autonomy::http::promote_queue_job),
+        )
+        .route(
+            "/api/queues/{id}/requeue",
+            post(crate::autonomy::http::requeue_queue_job),
+        )
+        .route(
+            "/api/queues/{id}/cancel",
+            post(crate::autonomy::http::cancel_queue_job),
         )
         .route("/api/plugins/market", get(plugins::list_market))
         .route("/api/plugins/market/sync", post(plugins::sync_market))
@@ -881,6 +1009,67 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         .route(
             "/api/plugins/{id}/config",
             put(plugins::update_plugin_config).post(plugins::update_plugin_config),
+        )
+        .route("/api/plugins/{id}/ui", get(plugins::get_plugin_ui_bundle))
+        .route(
+            "/api/plugins/{id}/ui/{*asset_path}",
+            get(plugins::get_plugin_ui_asset),
+        )
+        .route("/api/plugins/{id}/data", get(plugins::list_plugin_data))
+        .route(
+            "/api/plugins/{id}/data/{*key}",
+            get(plugins::get_plugin_data)
+                .put(plugins::put_plugin_data)
+                .delete(plugins::delete_plugin_data),
+        )
+        // Native Astmora Control (cross-device hardware H.264 streaming & remote input over /astmora/control/1)
+        .route("/api/control/devices", get(control::list_devices))
+        .route(
+            "/api/control/devices/{id}/invoke",
+            post(control::invoke_device),
+        )
+        .route(
+            "/api/control/devices/{id}/screen/stream",
+            get(control::screen_stream_ws),
+        )
+        .route(
+            "/api/control/mobile-uplink/{stream_id}",
+            get(control::mobile_uplink_ws),
+        )
+        .route(
+            "/api/control/trusted-peers",
+            get(control::list_trusted_peers),
+        )
+        .route(
+            "/api/control/trusted-peers/{node_id}",
+            delete(control::revoke_trusted_peer),
+        )
+        // Standalone Invite-Code Remote Control (Dual Invites + Zero Mesh Discovery)
+        .route(
+            "/api/control/invites",
+            get(control::get_control_invites).patch(control::update_control_invite),
+        )
+        .route(
+            "/api/control/invites/refresh",
+            post(control::refresh_control_invite),
+        )
+        .route("/api/control/events", get(control::control_events_sse))
+        .route(
+            "/api/control/connect-code",
+            post(control::connect_control_by_code),
+        )
+        .route("/api/control/sessions", get(control::list_control_sessions))
+        .route(
+            "/api/control/sessions/{session_id}",
+            delete(control::close_control_session),
+        )
+        .route(
+            "/api/control/sessions/{session_id}/invoke",
+            post(control::invoke_control_session),
+        )
+        .route(
+            "/api/control/sessions/{session_id}/screen/stream",
+            get(control::control_session_stream_ws),
         )
         // MoraLink (`astmora-link2`) cross-device management, files & hands infrastructure
         .route("/api/moralink/status", get(moralink::get_status))
@@ -1091,6 +1280,13 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         .route("/api/agent", get(list_agents).post(create_agent))
         .route("/api/agent/models", get(list_agent_models))
         .route("/api/agent/{id}", get(get_agent).delete(retire_agent))
+        .route(
+            "/api/agent/{id}/avatar",
+            get(get_agent_avatar)
+                .post(upload_agent_avatar)
+                .delete(delete_agent_avatar)
+                .layer(DefaultBodyLimit::max(6 * 1024 * 1024)),
+        )
         .route("/api/agent/{id}/model", post(update_agent_model))
         .route(
             "/api/agent/{id}/reasoning-effort",
@@ -1101,6 +1297,10 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
             post(update_agent_empowerment),
         )
         .route("/api/agent/{id}/trigger", put(update_agent_trigger))
+        .route(
+            "/api/agent/{id}/guide",
+            get(get_agent_guide).put(put_agent_guide),
+        )
         .route("/api/agent/{id}/schedules", get(list_agent_schedules))
         .route("/api/agent/{id}/chat", post(agent_chat_sse))
         .route("/api/agent/{id}/steer", post(steer_agent))
@@ -1173,6 +1373,7 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
             get(get_agent_checkpoint_diff),
         )
         .route("/api/agent/{id}/rewind", post(rewind_agent_checkpoint))
+        .route("/api/agent/{id}/rewind/undo", post(undo_agent_rewind))
         // Sandboxed workspace file browser/editor/upload/trash/crud routes for the workbench UI
         .route("/api/files", get(files::list_files))
         .route("/api/files/preview", get(files::preview_file))
@@ -1364,8 +1565,6 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         .with_state(state)
         // Native Embedded Astmora Library (Knowledge Base + Visual Memory Vault + Media Vault)
         .nest("/api/library", library_engine.router())
-        // Multi-View Project Management (/api/projects)
-        .nest("/api/projects", project_engine.router())
         // Sun-Panel / KodCloud-inspired Apps Launchpad & Local App Launcher (/api/apps)
         .nest("/api/apps", apps_engine.router())
         .layer(axum::middleware::from_fn(daemon::remote_auth_middleware))
@@ -1373,6 +1572,7 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         .layer(Extension(moralink))
         .layer(Extension(replay_hub))
         .layer(Extension(plugin_registry))
+        .layer(Extension(plugin_data_store))
         .layer(Extension(web_access))
         .layer(Extension(daemon))
         .layer(Extension(mesh))
@@ -1382,8 +1582,8 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         .layer(Extension(file_workbench))
         .layer(Extension(library_state))
         .layer(Extension(triad_service))
-        .layer(Extension(issue_autonomy))
         .layer(Extension(hub_control))
+        .layer(Extension(autonomy_kernel))
         .layer(CorsLayer::permissive())
 }
 
@@ -1871,10 +2071,63 @@ pub(crate) fn resolve_agent_device_name(
         .or(Some(dev_id))
 }
 
+const MAX_AGENT_AVATAR_BYTES: usize = 5 * 1024 * 1024;
+const AGENT_AVATAR_EXTS: &[(&str, &str)] = &[
+    ("png", "image/png"),
+    ("jpg", "image/jpeg"),
+    ("webp", "image/webp"),
+    ("gif", "image/gif"),
+];
+
+fn sniff_avatar_image_type(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some(("png", "image/png"));
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some(("jpg", "image/jpeg"));
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some(("gif", "image/gif"));
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some(("webp", "image/webp"));
+    }
+    None
+}
+
+pub(crate) fn find_agent_avatar_file(
+    agent_dir: &std::path::Path,
+) -> Option<(PathBuf, &'static str, u128)> {
+    for &(ext, mime) in AGENT_AVATAR_EXTS {
+        let candidate = agent_dir.join(format!("avatar.{ext}"));
+        if let Ok(meta) = std::fs::metadata(&candidate) {
+            if meta.is_file() && meta.len() > 0 {
+                let mtime_ms = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                return Some((candidate, mime, mtime_ms));
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn agent_avatar_url(state: &AppState, agent_id: &str) -> Option<String> {
+    let dir = state.runtime.agents().paths().agent_dir(agent_id);
+    let (_, _, mtime_ms) = find_agent_avatar_file(&dir)?;
+    Some(format!("/api/agent/{agent_id}/avatar?v={mtime_ms}"))
+}
+
 fn agent_summary_json(state: &AppState, agent: &AgentConfig) -> Value {
     let mut obj = serde_json::to_value(agent).unwrap_or_else(|_| json!({}));
     if let Some(map) = obj.as_object_mut() {
         map.insert("category".to_owned(), json!(agent.effective_category()));
+        if let Some(avatar_url) = agent_avatar_url(state, &agent.id) {
+            map.insert("avatar_url".to_owned(), json!(avatar_url));
+        }
         if let Some(device_name) = resolve_agent_device_name(state, agent.device_id.as_deref()) {
             map.insert("device_name".to_owned(), json!(device_name));
         }
@@ -2281,6 +2534,9 @@ async fn get_agent(
     let mut agent_json = serde_json::to_value(&agent).unwrap_or_else(|_| json!({}));
     if let Some(map) = agent_json.as_object_mut() {
         map.insert("category".to_owned(), json!(agent.effective_category()));
+        if let Some(avatar_url) = agent_avatar_url(&state, &id) {
+            map.insert("avatar_url".to_owned(), json!(avatar_url));
+        }
         if let Some(device_name) = resolve_agent_device_name(&state, agent.device_id.as_deref()) {
             map.insert("device_name".to_owned(), json!(device_name));
         }
@@ -2295,6 +2551,174 @@ async fn get_agent(
         "agent": agent_json,
         "sessions": annotate_sessions_with_live_status(&state.runtime, &id, &sessions),
         "hot_memory": hot_memory,
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AvatarQuery {
+    #[serde(default)]
+    v: Option<String>,
+}
+
+async fn get_agent_avatar(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<AvatarQuery>,
+) -> Result<Response, ApiError> {
+    validate_id(&id)?;
+    let dir = state.runtime.agents().paths().agent_dir(&id);
+    let Some((path, mime, _)) = find_agent_avatar_file(&dir) else {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "未设置自定义头像"));
+    };
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|_| ApiError::new(StatusCode::NOT_FOUND, "头像文件读取失败"))?;
+    let cache_ctrl = if query.v.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+    let mut resp = Response::new(Body::from(bytes));
+    *resp.status_mut() = StatusCode::OK;
+    let headers = resp.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_ctrl));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    Ok(resp)
+}
+
+async fn upload_agent_avatar(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    validate_id(&id)?;
+    let mut agent = state.runtime.agents().get(&id)?;
+    let content_type = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let raw_bytes: Vec<u8> = if content_type.starts_with("multipart/form-data") {
+        let mut mp = Multipart::from_request(req, &state).await.map_err(|e| {
+            ApiError::new(StatusCode::BAD_REQUEST, format!("头像表单解析失败：{e}"))
+        })?;
+        let mut found: Option<Vec<u8>> = None;
+        while let Some(field) = mp.next_field().await.map_err(|e| {
+            ApiError::new(StatusCode::BAD_REQUEST, format!("头像文件读取失败：{e}"))
+        })? {
+            let name = field.name().unwrap_or("").to_ascii_lowercase();
+            let data = field.bytes().await.map_err(|e| {
+                ApiError::new(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!("头像体积超限或读取失败：{e}"),
+                )
+            })?;
+            if data.is_empty() {
+                continue;
+            }
+            if data.len() > MAX_AGENT_AVATAR_BYTES {
+                return Err(ApiError::new(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "头像文件大小不能超过 5 MB",
+                ));
+            }
+            if name == "file" || name == "avatar" || found.is_none() {
+                found = Some(data.to_vec());
+                if name == "file" || name == "avatar" {
+                    break;
+                }
+            }
+        }
+        found.ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "请选择要上传的头像图片"))?
+    } else {
+        let bytes = axum::body::to_bytes(req.into_body(), MAX_AGENT_AVATAR_BYTES + 1)
+            .await
+            .map_err(|e| {
+                ApiError::new(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!("头像体积超限或读取失败：{e}"),
+                )
+            })?;
+        if bytes.len() > MAX_AGENT_AVATAR_BYTES {
+            return Err(ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "头像文件大小不能超过 5 MB",
+            ));
+        }
+        bytes.to_vec()
+    };
+
+    if raw_bytes.is_empty() {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "头像文件不能为空"));
+    }
+    let Some((ext, _mime)) = sniff_avatar_image_type(&raw_bytes) else {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "仅支持 PNG、JPG、WebP、GIF 格式图片",
+        ));
+    };
+
+    let dir = state.runtime.agents().paths().agent_dir(&id);
+    std::fs::create_dir_all(&dir).map_err(|e| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("创建智能体目录失败：{e}"),
+        )
+    })?;
+
+    let target = dir.join(format!("avatar.{ext}"));
+    let tmp = dir.join(format!("avatar.{ext}.tmp"));
+    std::fs::write(&tmp, &raw_bytes).map_err(|e| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("写入头像文件失败：{e}"),
+        )
+    })?;
+    std::fs::rename(&tmp, &target).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("保存头像文件失败：{e}"),
+        )
+    })?;
+    for &(other_ext, _) in AGENT_AVATAR_EXTS {
+        if other_ext != ext {
+            let _ = std::fs::remove_file(dir.join(format!("avatar.{other_ext}")));
+        }
+    }
+
+    agent.updated_at = Utc::now();
+    let _ = state.runtime.agents().save(&agent);
+    let avatar_url = agent_avatar_url(&state, &id);
+    Ok(Json(json!({
+        "ok": true,
+        "avatar_url": avatar_url,
+        "agent": agent_summary_json(&state, &agent),
+    })))
+}
+
+async fn delete_agent_avatar(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    validate_id(&id)?;
+    let mut agent = state.runtime.agents().get(&id)?;
+    let dir = state.runtime.agents().paths().agent_dir(&id);
+    for &(ext, _) in AGENT_AVATAR_EXTS {
+        let _ = std::fs::remove_file(dir.join(format!("avatar.{ext}")));
+    }
+    agent.updated_at = Utc::now();
+    let _ = state.runtime.agents().save(&agent);
+    Ok(Json(json!({
+        "ok": true,
+        "avatar_url": Value::Null,
+        "agent": agent_summary_json(&state, &agent),
     })))
 }
 
@@ -2541,6 +2965,77 @@ fn collect_message_images(
         ));
     }
     images
+}
+
+#[derive(Debug, Deserialize)]
+struct PutAgentGuideBody {
+    content: String,
+}
+
+async fn get_agent_guide(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let agent = state.runtime.agents().get(&id)?;
+    let path = astmora_core::runtime::agent_guide_path(&state.workspace_root, &id);
+    let legacy = agent
+        .system_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (source, exists, is_default, content) =
+        if let Some(loaded) = astmora_core::runtime::load_agent_guide(
+            &state.workspace_root,
+            &id,
+            legacy.is_none(),
+        ) {
+            let src = if loaded.is_default {
+                "default_guide_md"
+            } else {
+                "guide_md"
+            };
+            (src, !loaded.is_default, loaded.is_default, loaded.content)
+        } else if let Some(custom) = legacy {
+            ("legacy_system_prompt", false, false, custom.to_owned())
+        } else {
+            (
+                "template",
+                false,
+                false,
+                astmora_core::runtime::generate_default_guide_template(&agent),
+            )
+        };
+    Ok(Json(json!({
+        "agent_id": id,
+        "path": path.to_string_lossy(),
+        "exists": exists,
+        "is_default": is_default,
+        "source": source,
+        "content": content,
+    })))
+}
+
+async fn put_agent_guide(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<PutAgentGuideBody>,
+) -> Result<Json<Value>, ApiError> {
+    let _agent = state.runtime.agents().get(&id)?;
+    let path = astmora_core::runtime::write_agent_guide(
+        &state.workspace_root,
+        &id,
+        &body.content,
+    )
+    .map_err(|e| ApiError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message: format!("failed to write GUIDE.md: {e}"),
+    })?;
+    Ok(Json(json!({
+        "ok": true,
+        "agent_id": id,
+        "path": path.to_string_lossy(),
+        "bytes": body.content.len(),
+    })))
 }
 
 async fn agent_chat_sse(
@@ -3510,10 +4005,12 @@ async fn list_agent_checkpoints(
     let _ = state.runtime.agents().get(&id)?;
     let session_id = normalize_session_id(query.session_id.as_deref(), &id);
     let checkpoints = state.runtime.list_checkpoints(&id, &session_id);
+    let rewind_undo = state.runtime.rewind_undo_summary(&id, &session_id);
     Ok(Json(json!({
         "agent_id": id,
         "session_id": session_id,
         "checkpoints": checkpoints,
+        "rewind_undo": rewind_undo,
     })))
 }
 
@@ -3551,6 +4048,21 @@ async fn rewind_agent_checkpoint(
             req.rewind_conversation,
         )
         .await?;
+    Ok(Json(json!({
+        "ok": true,
+        "report": report,
+    })))
+}
+
+async fn undo_agent_rewind(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<SessionScopedQuery>>,
+) -> Result<Json<Value>, ApiError> {
+    let _ = state.runtime.agents().get(&id)?;
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let session_id = normalize_session_id(req.session_id.as_deref(), &id);
+    let report = state.runtime.undo_last_rewind(&id, &session_id)?;
     Ok(Json(json!({
         "ok": true,
         "report": report,
@@ -3647,7 +4159,7 @@ mod tests {
             workspace_root: dir.path().to_path_buf(),
             bus: AttentionBus::in_memory().unwrap(),
             devices: DeviceHub::in_memory().unwrap(),
-            projects: ProjectStore::in_memory().unwrap(),
+            shared_db: std::sync::Arc::new(std::sync::Mutex::new(rusqlite::Connection::open_in_memory().unwrap())),
             config: ConfigStore::in_memory().unwrap(),
         });
 
@@ -3702,7 +4214,7 @@ mod tests {
         )
         .unwrap();
         // `inspect_sessions` now also reports the Hub's internal fixed-brain background
-        // windows (mind-tactical / mind-ops / mind-strategy, bootstrap raced by design), so the
+        // windows (brain-research / brain-dispatch / brain-action / brain-forge / brain-ops, bootstrap raced by design), so the
         // cold-start contract under test is: exactly ONE `main` session for intelligence-hub plus
         // only internal `background` windows — no other agents, no fork/compact sessions.
         let sessions_arr = sess_json["sessions"].as_array().unwrap();
@@ -4513,7 +5025,7 @@ mod tests {
             workspace_root: dir.path().to_path_buf(),
             bus: AttentionBus::in_memory().unwrap(),
             devices: DeviceHub::in_memory().unwrap(),
-            projects: ProjectStore::in_memory().unwrap(),
+            shared_db: std::sync::Arc::new(std::sync::Mutex::new(rusqlite::Connection::open_in_memory().unwrap())),
             config: ConfigStore::in_memory().unwrap(),
         });
 
@@ -4609,7 +5121,7 @@ mod tests {
             workspace_root: dir.path().to_path_buf(),
             bus: AttentionBus::in_memory().unwrap(),
             devices: DeviceHub::in_memory().unwrap(),
-            projects: ProjectStore::in_memory().unwrap(),
+            shared_db: std::sync::Arc::new(std::sync::Mutex::new(rusqlite::Connection::open_in_memory().unwrap())),
             config: ConfigStore::in_memory().unwrap(),
         });
 
@@ -4674,5 +5186,782 @@ mod tests {
         assert_eq!(cleared["ok"], true);
         assert_eq!(cleared["agent"]["name"], "智能中枢");
         assert!(cleared["agent"].get("nickname").is_none());
+    }
+
+    #[tokio::test]
+    async fn agent_avatar_upload_serve_and_reset_roundtrip() {
+        let dir = tempdir().unwrap();
+        let paths = DataPaths::from_data_dir(dir.path().join(".data"));
+        let agents = AgentStore::new(paths.clone());
+        agents.ensure_hub_bootstrapped().unwrap();
+        let sessions = SessionStore::new(paths.clone());
+        let archive = ArchiveStore::open(paths.db_path()).unwrap();
+        let memory = MemoryStore::open(paths.clone()).unwrap();
+        let tasks = HubTaskStore::open(paths.clone()).unwrap();
+        let caps =
+            CapabilityRegistry::discover(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
+        let llm = LlmHub::new(
+            Arc::new(
+                ApiLlmClient::new(
+                    Some(crate::llm::LlmStore::open_in_memory().unwrap()),
+                    "mock",
+                )
+                .unwrap(),
+            ),
+            AcpRuntime::default(),
+        );
+        let runtime = Runtime::with_custom_client(
+            Arc::new(EchoLlm),
+            AcpRuntime::default(),
+            "mock",
+            agents,
+            sessions,
+            archive,
+            memory,
+            tasks,
+            caps,
+            CompactPolicy::default(),
+            dir.path(),
+        );
+        let app = router(AppState {
+            llm,
+            runtime,
+            workspace_root: dir.path().to_path_buf(),
+            bus: AttentionBus::in_memory().unwrap(),
+            devices: DeviceHub::in_memory().unwrap(),
+            shared_db: std::sync::Arc::new(std::sync::Mutex::new(rusqlite::Connection::open_in_memory().unwrap())),
+            config: ConfigStore::in_memory().unwrap(),
+        });
+        // 1x1 transparent PNG
+        let png_bytes: Vec<u8> = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+
+        // Reject non-image SVG/HTML payload
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/agent/intelligence-hub/avatar")
+                    .header("content-type", "image/svg+xml")
+                    .body(Body::from("<svg></svg>"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // Upload valid PNG
+        let uploaded = oneshot_json(
+            &app,
+            Request::post("/api/agent/intelligence-hub/avatar")
+                .header("content-type", "image/png")
+                .body(Body::from(png_bytes.clone()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(uploaded["ok"], true);
+        let url = uploaded["avatar_url"].as_str().unwrap().to_owned();
+        assert!(url.starts_with("/api/agent/intelligence-hub/avatar?v="));
+        assert_eq!(uploaded["agent"]["avatar_url"], url);
+
+        // Serve uploaded image
+        let img_resp = app
+            .clone()
+            .oneshot(Request::get(&url).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(img_resp.status(), StatusCode::OK);
+        assert_eq!(
+            img_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/png"
+        );
+        let served = axum::body::to_bytes(img_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(served.as_ref(), png_bytes.as_slice());
+
+        // Listed & fetched agent both expose avatar_url
+        let listed = oneshot_json(
+            &app,
+            Request::get("/api/agent").body(Body::empty()).unwrap(),
+        )
+        .await;
+        let hub_listed = listed["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == "intelligence-hub")
+            .unwrap();
+        assert_eq!(hub_listed["avatar_url"], url);
+
+        // Delete resets to default
+        let deleted = oneshot_json(
+            &app,
+            Request::delete("/api/agent/intelligence-hub/avatar")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(deleted["ok"], true);
+        assert!(deleted["avatar_url"].is_null());
+        assert!(deleted["agent"].get("avatar_url").is_none());
+
+        let missing = app
+            .clone()
+            .oneshot(
+                Request::get("/api/agent/intelligence-hub/avatar")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn http_hub_five_brains_directive_bus_routes_and_consumer_main_tools() {
+        let dir = tempdir().unwrap();
+        let paths = DataPaths::from_data_dir(dir.path().join(".data"));
+        let agents = AgentStore::new(paths.clone());
+        agents.ensure_hub_bootstrapped().unwrap();
+        let sessions = SessionStore::new(paths.clone());
+        sessions.load_or_create_main(HUB_AGENT_ID).await.unwrap();
+        let archive = ArchiveStore::open(paths.db_path()).unwrap();
+        let memory = MemoryStore::open(paths.clone()).unwrap();
+        let tasks = HubTaskStore::open(paths.clone()).unwrap();
+        let caps =
+            CapabilityRegistry::discover(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
+
+        let llm = LlmHub::new(
+            Arc::new(
+                ApiLlmClient::new(
+                    Some(crate::llm::LlmStore::open_in_memory().unwrap()),
+                    "mock",
+                )
+                .unwrap(),
+            ),
+            AcpRuntime::default(),
+        );
+        let runtime = Runtime::with_custom_client(
+            Arc::new(EchoLlm),
+            AcpRuntime::default(),
+            "mock",
+            agents,
+            sessions,
+            archive,
+            memory,
+            tasks,
+            caps,
+            CompactPolicy::default(),
+            dir.path(),
+        )
+        .with_runtime_mode(crate::runtime::RuntimeMode::ConsumerApp);
+        let shared_db = crate::domain::open_shared_in_memory().unwrap();
+        let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
+        runtime.register_tool_provider(bus.tool_provider());
+
+        let app = router(AppState {
+            llm,
+            runtime: runtime.clone(),
+            workspace_root: dir.path().to_path_buf(),
+            bus,
+            devices: DeviceHub::in_memory().unwrap(),
+            shared_db,
+            config: ConfigStore::in_memory().unwrap(),
+        });
+
+        // Wait briefly for fixed brain bootstrap task.
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        // 1. ConsumerApp Hub main context exposes ONLY the 6 decision-brain tools.
+        let ctx = oneshot_json(
+            &app,
+            Request::get("/api/agent/intelligence-hub/sessions/main/context")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        let mut tool_names: Vec<String> = ctx["tool_names"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+            .collect();
+        tool_names.sort();
+        assert_eq!(
+            tool_names,
+            vec![
+                "ask_choice",
+                "brain_dispatch",
+                "decision_resolve",
+                "hub_briefing",
+                "hub_companion",
+                "hub_orchestrate",
+                "hub_queue",
+                "memory_recall",
+                "memory_write",
+                "schedule",
+                "session_close",
+                "session_open",
+                "session_status",
+                "shared_memory",
+            ]
+        );
+
+        // 2. GET /api/hub/brains surfaces `brain-ops` plus fork/shared-memory observability fields.
+        let brains_resp = oneshot_json(
+            &app,
+            Request::get("/api/hub/brains").body(Body::empty()).unwrap(),
+        )
+        .await;
+        let brain_ids: Vec<&str> = brains_resp["brains"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|b| b["session_id"].as_str())
+            .collect();
+        assert_eq!(brain_ids, vec!["brain-ops"]);
+        assert!(brains_resp["forks"].is_array());
+        assert!(brains_resp["recent_merges"].is_array());
+        assert!(brains_resp["shared_facts"].is_array());
+        assert!(brains_resp["unconsolidated_merges"].is_number());
+
+        // 3. POST /api/hub/directives creates queued directive; GET lists it; cancel marks cancelled.
+        let created_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/hub/directives")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "target_brain": "brain-ops",
+                            "title": "调研路由模块",
+                            "goal": "只读核查入口",
+                            "priority": 80
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created_resp.status(), StatusCode::CREATED);
+        let created: Value = serde_json::from_slice(
+            &axum::body::to_bytes(created_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(created["ok"], true);
+        let dir_id = created["directive"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(created["directive"]["target_brain"], "brain-ops");
+
+        let listed = oneshot_json(
+            &app,
+            Request::get("/api/hub/directives?brain=brain-ops")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert!(listed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["id"].as_str() == Some(&dir_id)));
+
+        let cancelled = oneshot_json(
+            &app,
+            Request::post(&format!("/api/hub/directives/{dir_id}/cancel"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"reason": "test stop"}).to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(cancelled["ok"], true);
+
+        let stopped = oneshot_json(
+            &app,
+            Request::post("/api/hub/brains/brain-ops/stop")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(stopped["ok"], true);
+        assert_eq!(stopped["brain_id"], "brain-ops");
+
+        let stopped_fork = oneshot_json(
+            &app,
+            Request::post("/api/hub/brains/fork-test/stop")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(stopped_fork["ok"], true);
+        assert_eq!(stopped_fork["kind"], "fork");
+        assert_eq!(stopped_fork["brain_id"], "fork-test");
+
+        let inbox = oneshot_json(
+            &app,
+            Request::get("/api/hub/inbox").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert!(inbox["items"].is_array());
+    }
+
+    #[tokio::test]
+    async fn hub_directive_bus_runs_dispatch_report_and_coalesces_main_digest_end_to_end() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        struct BrainBusLlm {
+            digest_done: Arc<Notify>,
+            main_calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl LlmClient for BrainBusLlm {
+            async fn complete(
+                &self,
+                req: CompletionRequest,
+                _events: Option<EventSink>,
+                _cancel: Option<&mut watch::Receiver<bool>>,
+            ) -> Result<CompletionResponse, LlmError> {
+                let sid = req.window_id.clone().unwrap_or_default();
+                let last = req.messages.last().unwrap();
+
+                if sid == "main" {
+                    if last.role == crate::llm::MessageRole::Tool {
+                        assert!(
+                            last.content.contains("\"queued\":true")
+                                || last.content.contains("\"queued\": true"),
+                            "brain_dispatch must return queued directive immediately: {}",
+                            last.content
+                        );
+                        return Ok(CompletionResponse {
+                            id: "main-dispatched".into(),
+                            model: req.model,
+                            provider_id: "mock".into(),
+                            content: "已交给情报调研脑在后台核查，请稍等。".into(),
+                            ..Default::default()
+                        });
+                    }
+                    if last.content.contains("[事件 · 执行脑回报汇总]") {
+                        assert!(last.content.contains("已完成调研：路由入口正常"));
+                        self.digest_done.notify_one();
+                        return Ok(CompletionResponse {
+                            id: "main-digested".into(),
+                            model: req.model,
+                            provider_id: "mock".into(),
+                            content: "调研结果回来了：路由入口一切正常。".into(),
+                            ..Default::default()
+                        });
+                    }
+                    if self.main_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        return Ok(CompletionResponse {
+                            id: "main-call-dispatch".into(),
+                            model: req.model,
+                            provider_id: "mock".into(),
+                            tool_calls: vec![crate::llm::ToolCall {
+                                id: "tc-dispatch".into(),
+                                name: "brain_dispatch".into(),
+                                arguments: json!({
+                                    "action": "dispatch",
+                                    "target_brain": "brain-ops",
+                                    "title": "核查路由入口",
+                                    "goal": "确认路由逻辑正常"
+                                }),
+                            }],
+                            ..Default::default()
+                        });
+                    }
+                }
+
+                if sid == "brain-ops" && req.messages.iter().any(|m| m.content.contains("核查路由入口"))
+                {
+                    if last.role == crate::llm::MessageRole::Tool {
+                        return Ok(CompletionResponse {
+                            id: "ops-done".into(),
+                            model: req.model,
+                            provider_id: "mock".into(),
+                            content: "已向主脑提交结构化汇报。".into(),
+                            ..Default::default()
+                        });
+                    }
+                    return Ok(CompletionResponse {
+                        id: "ops-report".into(),
+                        model: req.model,
+                        provider_id: "mock".into(),
+                        tool_calls: vec![crate::llm::ToolCall {
+                            id: "tc-report".into(),
+                            name: "directive_report".into(),
+                            arguments: json!({
+                                "status": "done",
+                                "summary": "已完成调研：路由入口正常",
+                                "artifacts": ["src/http/mod.rs"],
+                                "urgent": true
+                            }),
+                        }],
+                        ..Default::default()
+                    });
+                }
+
+                Ok(CompletionResponse {
+                    id: "direct-brain".into(),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    content: "直接与执行脑对话完成。".into(),
+                    ..Default::default()
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let paths = DataPaths::from_data_dir(dir.path().join(".data"));
+        let agents = AgentStore::new(paths.clone());
+        agents.ensure_hub_bootstrapped().unwrap();
+        let sessions = SessionStore::new(paths.clone());
+        sessions.load_or_create_main(HUB_AGENT_ID).await.unwrap();
+        let archive = ArchiveStore::open(paths.db_path()).unwrap();
+        let memory = MemoryStore::open(paths.clone()).unwrap();
+        let tasks = HubTaskStore::open(paths.clone()).unwrap();
+        let caps =
+            CapabilityRegistry::discover(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
+
+        let llm = LlmHub::new(
+            Arc::new(
+                ApiLlmClient::new(
+                    Some(crate::llm::LlmStore::open_in_memory().unwrap()),
+                    "mock",
+                )
+                .unwrap(),
+            ),
+            AcpRuntime::default(),
+        );
+        let digest_done = Arc::new(Notify::new());
+        let runtime = Runtime::with_custom_client(
+            Arc::new(BrainBusLlm {
+                digest_done: digest_done.clone(),
+                main_calls: AtomicUsize::new(0),
+            }),
+            AcpRuntime::default(),
+            "mock",
+            agents,
+            sessions,
+            archive,
+            memory,
+            tasks,
+            caps,
+            CompactPolicy::default(),
+            dir.path(),
+        )
+        .with_runtime_mode(crate::runtime::RuntimeMode::ConsumerApp);
+        let shared_db = crate::domain::open_shared_in_memory().unwrap();
+        let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
+        runtime.register_tool_provider(bus.tool_provider());
+
+        let app = router(AppState {
+            llm,
+            runtime: runtime.clone(),
+            workspace_root: dir.path().to_path_buf(),
+            bus,
+            devices: DeviceHub::in_memory().unwrap(),
+            shared_db,
+            config: ConfigStore::in_memory().unwrap(),
+        });
+
+        // 1. User directly chats in brain-ops first -> silent UserBrainChat event recorded without interrupting main.
+        runtime
+            .sessions()
+            .load_or_create_hub_mind(HUB_AGENT_ID, crate::domain::BRAIN_OPS_SESSION_ID)
+            .await
+            .unwrap();
+        runtime
+            .run_turn(
+                crate::runtime::TurnRequest {
+                    agent_id: HUB_AGENT_ID.into(),
+                    session_id: crate::domain::BRAIN_OPS_SESSION_ID.into(),
+                    message: "在运维脑里直接问一句".into(),
+                    images: vec![],
+                    model_override: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let silent_inbox = oneshot_json(
+            &app,
+            Request::get("/api/hub/inbox?include_silent=true")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert!(silent_inbox["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "user_brain_chat" && e["severity"] == "silent"));
+
+        // 2. User talks to main -> main calls brain_dispatch -> bus runs brain-ops ->
+        //    brain-ops calls directive_report -> main coalesces & digests report!
+        let main_out = runtime
+            .run_turn(
+                crate::runtime::TurnRequest {
+                    agent_id: HUB_AGENT_ID.into(),
+                    session_id: "main".into(),
+                    message: "帮我查一下路由入口".into(),
+                    images: vec![],
+                    model_override: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(main_out.content, "已交给情报调研脑在后台核查，请稍等。");
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), digest_done.notified())
+            .await
+            .expect("main must digest execution brain report");
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+        let dirs = oneshot_json(
+            &app,
+            Request::get("/api/hub/directives?brain=brain-ops")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(dirs["items"][0]["status"], "done");
+        assert_eq!(dirs["items"][0]["result_summary"], "已完成调研：路由入口正常");
+
+        let main_sess = runtime.sessions().get(HUB_AGENT_ID, "main").await.unwrap();
+        assert!(main_sess
+            .entries
+            .iter()
+            .any(|e| e.content.contains("调研结果回来了：路由入口一切正常。")));
+    }
+
+    #[tokio::test]
+    async fn autonomy_pump_directive_bus_unification_dedup_and_silent_severity() {
+        use crate::{
+            autonomy::{jobs::EnqueueJobInput, AutonomyKernel},
+            domain::BRAIN_OPS_SESSION_ID,
+            hub_control::{
+                CreateDirectiveInput, DirectiveStatus, HubControlService, MainEventSeverity,
+            },
+            library::LibraryEngine,
+            moralink::MoraLinkBridge,
+            plugins::PluginRegistry,
+            triad::TriadService,
+            wecom::WeComBridge,
+        };
+
+        let dir = tempdir().unwrap();
+        let paths = DataPaths::from_data_dir(dir.path().join(".data"));
+        let agents = AgentStore::new(paths.clone());
+        agents.ensure_hub_bootstrapped().unwrap();
+        let sessions = SessionStore::new(paths.clone());
+        let shared_db = crate::domain::open_shared_in_memory().unwrap();
+        let archive = ArchiveStore::from_shared(shared_db.clone()).unwrap();
+        let memory = MemoryStore::from_shared(paths.clone(), shared_db.clone()).unwrap();
+        let tasks = HubTaskStore::from_shared(paths.clone(), shared_db.clone()).unwrap();
+        let caps =
+            CapabilityRegistry::discover(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
+        let runtime = Runtime::with_custom_client(
+            Arc::new(EchoLlm),
+            AcpRuntime::default(),
+            "mock",
+            agents,
+            sessions,
+            archive,
+            memory,
+            tasks,
+            caps,
+            CompactPolicy::default(),
+            dir.path(),
+        )
+        .with_runtime_mode(crate::runtime::RuntimeMode::ConsumerApp);
+        let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
+        let config = ConfigStore::in_memory().unwrap();
+        let library_engine = LibraryEngine::open_with_llm(
+            paths.data_dir().to_path_buf(),
+            dir.path().to_path_buf(),
+            runtime.memory().clone(),
+            runtime.memory_embedder(),
+            false,
+            None,
+        )
+        .unwrap();
+        let triad = TriadService::open(
+            shared_db.clone(),
+            runtime.clone(),
+            library_engine.state().experiences.clone(),
+            dir.path().to_path_buf(),
+            "dev".to_owned(),
+        )
+        .unwrap();
+        let kernel = AutonomyKernel::open(
+            shared_db.clone(),
+            runtime.clone(),
+            library_engine.state().experiences.clone(),
+            bus.clone(),
+            dir.path().to_path_buf(),
+        )
+        .unwrap();
+        let moralink = MoraLinkBridge::new(runtime.credentials().clone(), config.clone());
+        let wecom = WeComBridge::new(runtime.clone(), config.clone(), runtime.credentials().clone());
+        let plugins = PluginRegistry::new(
+            runtime.credentials().clone(),
+            config.clone(),
+            runtime.clone(),
+            moralink,
+            wecom,
+        );
+        let hub_control = HubControlService::new(
+            shared_db,
+            runtime,
+            bus,
+            config,
+            plugins,
+            dir.path().to_path_buf(),
+            DeviceHub::in_memory().unwrap(),
+            triad,
+        )
+        .unwrap();
+        kernel.attach_directive_dispatcher(hub_control.directive_dispatcher());
+
+        // 1. Deduplicated autonomous dispatch skips duplicates while target_brain already holds an active directive.
+        let d1 = hub_control
+            .dispatch_autonomous_directive_if_idle(CreateDirectiveInput {
+                target_brain: BRAIN_OPS_SESSION_ID.into(),
+                title: "sensor check".into(),
+                goal: "inspect anomaly".into(),
+                source: Some("sensor_anomaly".into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .expect("first idle autonomous dispatch must enqueue");
+        let dup = hub_control
+            .dispatch_autonomous_directive_if_idle(CreateDirectiveInput {
+                target_brain: BRAIN_OPS_SESSION_ID.into(),
+                title: "duplicate check".into(),
+                goal: "duplicate".into(),
+                source: Some("sensor_anomaly".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(dup.is_none(), "duplicate autonomous dispatch must be skipped");
+
+        // 2. Severity semantics: Done on autonomous background source -> Silent; WaitingDecision -> Urgent; Failed -> Normal.
+        let (_, ev_done) = hub_control
+            .report_directive(
+                BRAIN_OPS_SESSION_ID,
+                Some(&d1.id),
+                DirectiveStatus::Done,
+                "circuit clean",
+                vec![],
+                false,
+            )
+            .unwrap();
+        assert_eq!(ev_done.severity, MainEventSeverity::Silent);
+
+        let d2 = hub_control
+            .dispatch_autonomous_directive_if_idle(CreateDirectiveInput {
+                target_brain: BRAIN_OPS_SESSION_ID.into(),
+                title: "fail check".into(),
+                goal: "fail loudly".into(),
+                source: Some("autonomy_ops_heal".into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+        let (_, ev_fail) = hub_control
+            .report_directive(
+                BRAIN_OPS_SESSION_ID,
+                Some(&d2.id),
+                DirectiveStatus::Failed,
+                "probe crashed",
+                vec![],
+                false,
+            )
+            .unwrap();
+        assert_eq!(ev_fail.severity, MainEventSeverity::Normal);
+
+        let d3 = hub_control
+            .dispatch_autonomous_directive_if_idle(CreateDirectiveInput {
+                target_brain: BRAIN_OPS_SESSION_ID.into(),
+                title: "escalate check".into(),
+                goal: "needs boss".into(),
+                source: Some("autonomy_ops_heal".into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+        let (_, ev_wait) = hub_control
+            .report_directive(
+                BRAIN_OPS_SESSION_ID,
+                Some(&d3.id),
+                DirectiveStatus::WaitingDecision,
+                "needs token",
+                vec![],
+                false,
+            )
+            .unwrap();
+        assert_eq!(ev_wait.severity, MainEventSeverity::Urgent);
+        // Cleanly close `d3` before exercising step 3 autonomous dispatch.
+        hub_control
+            .cancel_directive(&d3.id, "resolved in test")
+            .unwrap();
+
+        // 3. AutonomyKernel wakeups route through DirectiveBus for both suspended L2 self-heal & long_term promotion.
+        let stuck = kernel
+            .jobs()
+            .enqueue(EnqueueJobInput {
+                agent_id: "proj-a".into(),
+                lane: Some("immediate".into()),
+                title: "stuck job".into(),
+                prompt: "fix it".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        kernel
+            .jobs()
+            .mark_suspended(&stuck.job.id, "same_error_loop", "sig1", "err", "out")
+            .unwrap();
+        kernel
+            .jobs()
+            .enqueue(EnqueueJobInput {
+                agent_id: "proj-a".into(),
+                lane: Some("long_term".into()),
+                title: "long term task".into(),
+                prompt: "advance".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        kernel.wake_mind_ops_for_suspended().await;
+        let ops_heal_dirs = hub_control.directives().list_active_directives().unwrap();
+        let heal_dir = ops_heal_dirs
+            .iter()
+            .find(|d| d.target_brain == BRAIN_OPS_SESSION_ID && d.source == "autonomy_ops_heal")
+            .cloned()
+            .expect("expected brain-ops L2 self-heal directive");
+        hub_control
+            .cancel_directive(&heal_dir.id, "clear slot for long-term promotion test")
+            .unwrap();
+
+        kernel.wake_mind_strategy_for_long_term().await;
+        let active = hub_control.directives().list_active_directives().unwrap();
+        assert!(
+            active
+                .iter()
+                .any(|d| d.target_brain == BRAIN_OPS_SESSION_ID
+                    && d.source == "autonomy_long_term"),
+            "expected brain-ops long_term promotion directive in {active:?}"
+        );
     }
 }

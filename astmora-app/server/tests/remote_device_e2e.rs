@@ -25,7 +25,6 @@ use astmora_server::{
         CompletionResponse, EventSink, LlmClient, LlmError, LlmHub, LlmStreamEvent, ToolCall,
     },
     memory::MemoryStore,
-    projects::ProjectStore,
     runtime::{CompactPolicy, Runtime, TurnRequest},
 };
 
@@ -87,7 +86,7 @@ async fn remote_cli_node_supports_hands_routing_remote_acp_and_mcp_tunnel() {
     let tasks = HubTaskStore::from_shared(paths.clone(), shared_db.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared_db.clone()).unwrap();
-    let projects = ProjectStore::from_shared(shared_db.clone(), None).unwrap();
+    let shared_db_state = shared_db.clone();
     let config = ConfigStore::from_shared(shared_db.clone()).unwrap();
     let capabilities = CapabilityRegistry::discover(&workspace);
 
@@ -137,7 +136,7 @@ async fn remote_cli_node_supports_hands_routing_remote_acp_and_mcp_tunnel() {
         workspace_root: workspace.clone(),
         bus,
         devices: devices.clone(),
-        projects,
+        shared_db: shared_db_state,
         config,
     });
 

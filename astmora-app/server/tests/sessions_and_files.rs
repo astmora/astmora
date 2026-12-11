@@ -27,7 +27,6 @@ use astmora_server::{
         ImageAttachment, LlmClient, LlmError, LlmHub, LlmStore,
     },
     memory::MemoryStore,
-    projects::ProjectStore,
     runtime::{CompactPolicy, Runtime},
 };
 
@@ -79,7 +78,7 @@ async fn native_sessions_lifecycle_multimodal_images_and_file_trash() {
     let tasks = HubTaskStore::from_shared(paths.clone(), shared_db.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared_db.clone()).unwrap();
-    let projects = ProjectStore::from_shared(shared_db, None).unwrap();
+    let shared_db_state = shared_db;
     let caps = CapabilityRegistry::discover(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
 
     let captured_images = Arc::new(Mutex::new(Vec::new()));
@@ -108,7 +107,7 @@ async fn native_sessions_lifecycle_multimodal_images_and_file_trash() {
         workspace_root: dir.path().to_path_buf(),
         bus,
         devices,
-        projects,
+        shared_db: shared_db_state,
         config: astmora_server::config::ConfigStore::in_memory().unwrap(),
     });
 
@@ -737,7 +736,7 @@ async fn steer_endpoint_queues_instruction_without_interrupting() {
     let tasks = HubTaskStore::from_shared(paths.clone(), shared_db.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared_db.clone()).unwrap();
-    let projects = ProjectStore::from_shared(shared_db, None).unwrap();
+    let shared_db_state = shared_db;
     let caps = CapabilityRegistry::discover(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
 
     let llm = LlmHub::new(
@@ -765,7 +764,7 @@ async fn steer_endpoint_queues_instruction_without_interrupting() {
         workspace_root: dir.path().to_path_buf(),
         bus,
         devices,
-        projects,
+        shared_db: shared_db_state,
         config: astmora_server::config::ConfigStore::in_memory().unwrap(),
     });
 
@@ -822,7 +821,7 @@ async fn worktree_and_checkpoint_http_routes_lifecycle() {
     let tasks = HubTaskStore::from_shared(paths.clone(), shared_db.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared_db.clone()).unwrap();
-    let projects = ProjectStore::from_shared(shared_db, None).unwrap();
+    let shared_db_state = shared_db;
     let caps = CapabilityRegistry::discover(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
 
     let llm = LlmHub::new(
@@ -850,7 +849,7 @@ async fn worktree_and_checkpoint_http_routes_lifecycle() {
         workspace_root: dir.path().to_path_buf(),
         bus,
         devices,
-        projects,
+        shared_db: shared_db_state,
         config: astmora_server::config::ConfigStore::in_memory().unwrap(),
     });
 

@@ -6,11 +6,13 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
+use super::directives::{CreateDirectiveInput, DirectiveStatus};
+use super::sensor::is_system_introspection_session;
 use astmora_core::{
     domain::{
         is_protected_system_agent_id, parse_run_at, AgentConfig, CreateScheduleRequest, DelayUnit,
-        FrictionEventRow, HotSession, ScheduleDelay, ScheduleTarget, SessionKind, TriggerMode,
-        HUB_AGENT_ID, MAIN_SESSION_ID,
+        FrictionEventRow, HotSession, HubBrainRole, ScheduleDelay, ScheduleTarget, SessionKind,
+        TriggerMode, BRAIN_OPS_SESSION_ID, HUB_AGENT_ID, MAIN_SESSION_ID,
     },
     llm::ToolDefinition,
     runtime::{
@@ -22,18 +24,9 @@ use astmora_core::{
 use crate::{
     bus::{AttentionLevel, NewNotice, ServiceNoticeLevel},
     plugins::protocol::UpdatePluginConfigRequest,
-    projects::{
-        owner::{
-            provision_project_owner, provision_project_reviewer, ProvisionOwnerOptions,
-            ProvisionReviewerOptions,
-        },
-        router::{create_project_internal, CreateProjectReq},
-        CreateGlobalTaskInput, GlobalTaskFilter, UpdateProjectInput, UpdateTaskInput,
-    },
 };
 
 use super::{
-    autonomy::HubAutonomyMode,
     gatekeeper::HubControlService,
     mind,
     store::{HubDecisionKind, HubDecisionRecord, HubDecisionStatus},
@@ -56,11 +49,13 @@ impl ToolProvider for HubControlToolProvider {
             return Vec::new();
         }
         vec![
+            def_hub_briefing(),
+            def_brain_dispatch(),
+            def_decision_resolve(),
+            def_directive_report(),
             def_hub_overview(),
             def_hub_manage_experts(),
             def_hub_manage_plugins(),
-            def_hub_manage_projects(),
-            def_hub_manage_tasks(),
             def_hub_trigger_evolution(),
             def_hub_strategic_mind(),
             def_hub_manage_schedules(),
@@ -68,12 +63,18 @@ impl ToolProvider for HubControlToolProvider {
             def_hub_decide_choice(),
             def_hub_decide_approval(),
             def_hub_escalate_to_user(),
-            def_hub_publish_user_notice(),
         ]
     }
 
-    fn classify_safety(&self, name: &str, _arguments: &Value) -> ToolSafetyClass {
-        if name == "hub_overview" {
+    fn classify_safety(&self, name: &str, arguments: &Value) -> ToolSafetyClass {
+        if matches!(name, "hub_overview" | "hub_briefing") {
+            ToolSafetyClass::ReadOnlySpeculative
+        } else if name == "brain_dispatch"
+            && arguments
+                .get("action")
+                .and_then(Value::as_str)
+                .is_some_and(|a| a.trim() == "status")
+        {
             ToolSafetyClass::ReadOnlySpeculative
         } else {
             ToolSafetyClass::ExclusiveSerial
@@ -88,11 +89,13 @@ impl ToolProvider for HubControlToolProvider {
     ) -> Option<ToolExecutionOutput> {
         let handled = matches!(
             name,
-            "hub_overview"
+            "hub_briefing"
+                | "brain_dispatch"
+                | "decision_resolve"
+                | "directive_report"
+                | "hub_overview"
                 | "hub_manage_experts"
                 | "hub_manage_plugins"
-                | "hub_manage_projects"
-                | "hub_manage_tasks"
                 | "hub_trigger_evolution"
                 | "hub_strategic_mind"
                 | "hub_manage_schedules"
@@ -100,7 +103,6 @@ impl ToolProvider for HubControlToolProvider {
                 | "hub_decide_choice"
                 | "hub_decide_approval"
                 | "hub_escalate_to_user"
-                | "hub_publish_user_notice"
         );
         if !handled {
             return None;
@@ -114,11 +116,13 @@ impl ToolProvider for HubControlToolProvider {
         }
 
         let out = match name {
+            "hub_briefing" => self.exec_briefing(arguments),
+            "brain_dispatch" => self.exec_brain_dispatch(arguments),
+            "decision_resolve" => self.exec_decision_resolve(arguments),
+            "directive_report" => self.exec_directive_report(ctx, arguments),
             "hub_overview" => self.exec_overview(arguments).await,
             "hub_manage_experts" => self.exec_manage_experts(arguments).await,
             "hub_manage_plugins" => self.exec_manage_plugins(arguments).await,
-            "hub_manage_projects" => self.exec_manage_projects(arguments).await,
-            "hub_manage_tasks" => self.exec_manage_tasks(arguments).await,
             "hub_trigger_evolution" => self.exec_trigger_evolution(arguments).await,
             "hub_strategic_mind" => self.exec_strategic_mind(arguments),
             "hub_manage_schedules" => self.exec_manage_schedules(arguments),
@@ -126,7 +130,6 @@ impl ToolProvider for HubControlToolProvider {
             "hub_decide_choice" => self.exec_decide_choice(arguments),
             "hub_decide_approval" => self.exec_decide_approval(arguments),
             "hub_escalate_to_user" => self.exec_escalate_to_user(arguments),
-            "hub_publish_user_notice" => self.exec_publish_user_notice(arguments),
             _ => unreachable!(),
         };
         Some(out)
@@ -134,6 +137,242 @@ impl ToolProvider for HubControlToolProvider {
 }
 
 impl HubControlToolProvider {
+    fn exec_briefing(&self, args: &Value) -> ToolExecutionOutput {
+        let dir_limit = args
+            .get("directives_limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(15)
+            .clamp(1, 50) as usize;
+        let evt_limit = args
+            .get("events_limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(12)
+            .clamp(1, 50) as usize;
+        let payload = self.service.brains_status_payload();
+        let recent_directives = self
+            .service
+            .directives()
+            .list_directives(None, None, dir_limit)
+            .unwrap_or_default();
+        let choices = self
+            .service
+            .0
+            .bus
+            .list_choices_with_options(None, None, true, true);
+        let approvals = self.service.0.runtime.list_pending_approvals();
+        let pending_inbox_events = self
+            .service
+            .directives()
+            .list_main_events(Some("pending"), false, evt_limit)
+            .unwrap_or_default();
+        let sensor = self.service.sense_system();
+        json_out(json!({
+            "ok": true,
+            "brains": payload["brains"],
+            "forks": payload["forks"],
+            "recent_merges": payload["recent_merges"],
+            "shared_facts": payload["shared_facts"],
+            "unconsolidated_merges": payload["unconsolidated_merges"],
+            "active_count": payload["active_count"],
+            "active_directives": payload["active_directives"],
+            "recent_directives": recent_directives,
+            "pending_decisions": {
+                "choices_count": choices.items.len(),
+                "choices": choices.items,
+                "approvals_count": approvals.len(),
+                "approvals": approvals,
+            },
+            "pending_inbox_events": pending_inbox_events,
+            "system_health": {
+                "health_alerts": sensor.health_alerts,
+                "feature_freeze_active": sensor.feature_freeze_active,
+                "quota_exhausted_models": sensor.quota_exhausted_models,
+            }
+        }))
+    }
+
+    fn exec_brain_dispatch(&self, args: &Value) -> ToolExecutionOutput {
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("dispatch")
+            .trim()
+            .to_ascii_lowercase();
+        match action.as_str() {
+            "dispatch" => {
+                let target_brain = req_str(args, "target_brain").unwrap_or(BRAIN_OPS_SESSION_ID);
+                let Some(title) = req_str(args, "title") else {
+                    return ToolExecutionOutput::err("missing title");
+                };
+                let Some(goal) = req_str(args, "goal") else {
+                    return ToolExecutionOutput::err("missing goal");
+                };
+                let input = CreateDirectiveInput {
+                    target_brain: target_brain.to_owned(),
+                    title: title.to_owned(),
+                    goal: goal.to_owned(),
+                    context: args.get("context").cloned(),
+                    priority: args.get("priority").and_then(Value::as_i64),
+                    source: Some("main".to_owned()),
+                };
+                match self.service.dispatch_directive(input) {
+                    Ok(rec) => json_out(json!({
+                        "ok": true,
+                        "queued": true,
+                        "directive": rec,
+                    })),
+                    Err(err) => ToolExecutionOutput::err(err),
+                }
+            }
+            "status" => {
+                if let Some(did) = req_str(args, "directive_id") {
+                    match self.service.directives().get_directive(did) {
+                        Ok(Some(rec)) => json_out(json!({ "ok": true, "directive": rec })),
+                        Ok(None) => ToolExecutionOutput::err(format!("directive not found: {did}")),
+                        Err(err) => ToolExecutionOutput::err(err),
+                    }
+                } else {
+                    let brain = req_str(args, "target_brain");
+                    let status = req_str(args, "status");
+                    let limit = args
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(20)
+                        .clamp(1, 100) as usize;
+                    match self
+                        .service
+                        .directives()
+                        .list_directives(brain, status, limit)
+                    {
+                        Ok(list) => {
+                            let snap = self.service.brains_status_payload();
+                            json_out(json!({
+                                "ok": true,
+                                "brains": snap["brains"],
+                                "directives": list,
+                            }))
+                        }
+                        Err(err) => ToolExecutionOutput::err(err),
+                    }
+                }
+            }
+            "stop" => {
+                let reason = args
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("stopped by decision brain");
+                if let Some(did) = req_str(args, "directive_id") {
+                    match self.service.cancel_directive(did, reason) {
+                        Ok(rec) => json_out(json!({ "ok": true, "directive": rec })),
+                        Err(err) => ToolExecutionOutput::err(err),
+                    }
+                } else if let Some(brain) = req_str(args, "target_brain") {
+                    match self.service.stop_brain(brain, reason) {
+                        Ok(v) => json_out(v),
+                        Err(err) => ToolExecutionOutput::err(err),
+                    }
+                } else {
+                    ToolExecutionOutput::err(
+                        "stop action requires either `directive_id` or `target_brain`",
+                    )
+                }
+            }
+            other => ToolExecutionOutput::err(format!(
+                "unknown brain_dispatch action `{other}` (expected dispatch|status|stop)"
+            )),
+        }
+    }
+
+    fn exec_decision_resolve(&self, args: &Value) -> ToolExecutionOutput {
+        let Some(target_type) = req_str(args, "target_type") else {
+            return ToolExecutionOutput::err("missing target_type (expected choice|approval)");
+        };
+        let Some(target_id) = req_str(args, "target_id") else {
+            return ToolExecutionOutput::err("missing target_id");
+        };
+        match target_type {
+            "choice" => {
+                let mapped = json!({
+                    "choice_id": target_id,
+                    "selected_ids": args.get("selected_ids").cloned().unwrap_or_else(|| json!([])),
+                    "custom_text": args.get("custom_text").cloned().unwrap_or(Value::Null),
+                    "rationale": args.get("rationale").cloned().unwrap_or_else(|| json!("主脑确认选择")),
+                });
+                self.exec_decide_choice(&mapped)
+            }
+            "approval" => {
+                let mapped = json!({
+                    "approval_id": target_id,
+                    "decision": args.get("decision").cloned().unwrap_or(Value::Null),
+                    "rationale": args.get("rationale").cloned().unwrap_or_else(|| json!("主脑审批决策")),
+                });
+                self.exec_decide_approval(&mapped)
+            }
+            other => ToolExecutionOutput::err(format!(
+                "invalid target_type `{other}` (expected choice|approval)"
+            )),
+        }
+    }
+
+    fn exec_directive_report(&self, ctx: &ToolContext, args: &Value) -> ToolExecutionOutput {
+        if HubBrainRole::from_session_id(&ctx.session_id).is_none()
+            && !ctx.session_id.starts_with("bg-")
+        {
+            return ToolExecutionOutput::err(
+                "directive_report is intended for Hub execution brain sessions",
+            );
+        }
+        let directive_id = req_str(args, "directive_id");
+        let status_raw = args
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("done")
+            .trim();
+        let status = match DirectiveStatus::parse(status_raw) {
+            Ok(s @ (DirectiveStatus::Done | DirectiveStatus::Failed | DirectiveStatus::WaitingDecision)) => {
+                s
+            }
+            _ => {
+                return ToolExecutionOutput::err(format!(
+                    "invalid directive_report status `{status_raw}` (expected done|failed|waiting_decision)"
+                ));
+            }
+        };
+        let Some(summary) = req_str(args, "summary") else {
+            return ToolExecutionOutput::err("missing summary");
+        };
+        let artifacts: Vec<String> = args
+            .get("artifacts")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let urgent = args.get("urgent").and_then(Value::as_bool).unwrap_or(false);
+        match self.service.report_directive(
+            &ctx.session_id,
+            directive_id,
+            status,
+            summary,
+            artifacts,
+            urgent,
+        ) {
+            Ok((dir, ev)) => json_out(json!({
+                "ok": true,
+                "directive": dir,
+                "event": ev,
+            })),
+            Err(err) => ToolExecutionOutput::err(err),
+        }
+    }
+
     async fn exec_overview(&self, args: &Value) -> ToolExecutionOutput {
         let inner = &self.service.0;
         let agents = inner.runtime.agents().list().unwrap_or_default();
@@ -157,34 +396,6 @@ impl HubControlToolProvider {
         let choices = inner.bus.list_choices_with_options(None, None, true, true);
         let approvals = inner.runtime.list_pending_approvals();
         let (plugin_stats, _) = inner.plugins.list_all().await;
-        let active_projects = inner
-            .projects
-            .store
-            .list_active_projects()
-            .unwrap_or_default();
-        let projects_brief: Vec<Value> = active_projects
-            .iter()
-            .take(20)
-            .map(|p| {
-                json!({
-                    "id": p.id,
-                    "name": p.name,
-                    "status": p.status,
-                    "owner_agent_id": p.owner_agent_id,
-                    "reviewer_agent_id": p.reviewer_agent_id,
-                })
-            })
-            .collect();
-        let open_tasks = inner
-            .projects
-            .store
-            .list_tasks_global(GlobalTaskFilter {
-                workflow_status: Some("active".to_owned()),
-                limit: Some(50),
-                ..Default::default()
-            })
-            .unwrap_or_default();
-        let autonomy = inner.autonomy.snapshot();
         let devices = inner.devices.list().unwrap_or_default();
         let include_offline = req_bool(args, "include_offline").unwrap_or(false);
         let verbose_triad = req_bool(args, "verbose_triad").unwrap_or(false);
@@ -200,21 +411,22 @@ impl HubControlToolProvider {
             .schedules()
             .list(None, false, 50)
             .unwrap_or_default();
-        let recent_friction_raw = inner
+        let recent_friction_raw: Vec<FrictionEventRow> = inner
             .runtime
             .archive()
             .list_friction_events(None, None, MAX_FRICTION_LIMIT)
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            // 摩擦传感器去噪：mind-* 脑窗 / compact-* 系统压缩会话的例行 bash
+            // 探针（cold_discovery_tax / tool_error_burst）是系统自检噪声，
+            // 不进入面向用户的 recent_friction 展示与计数。
+            .filter(|f| !is_system_introspection_session(&f.session_id))
+            .collect();
         let (recent_friction, recent_friction_total) =
             compact_recent_friction(&recent_friction_raw, friction_limit, verbose_friction);
         let hub_autonomy = self.service.compact_autonomy_status_snapshot(&sensor);
         let strategic_mind_files =
             mind::list_mind_files(self.service.workspace_root()).unwrap_or_default();
-        let project_autonomy = inner
-            .projects
-            .store
-            .list_project_autonomy_map()
-            .unwrap_or_default();
 
         json_out(json!({
             "ok": true,
@@ -226,10 +438,6 @@ impl HubControlToolProvider {
             "specialists_count": specialists.len(),
             "specialists": specialists,
             "plugins_summary": plugin_stats,
-            "projects_count": active_projects.len(),
-            "projects": projects_brief,
-            "open_issues_count": open_tasks.len(),
-            "autonomy": autonomy,
             "devices_count": devices.len(),
             "devices_online_count": devices.len() - devices_offline_count,
             "devices_offline_count": devices_offline_count,
@@ -242,7 +450,6 @@ impl HubControlToolProvider {
             "recent_friction_total": recent_friction_total,
             "hub_autonomy": hub_autonomy,
             "strategic_mind_files": strategic_mind_files,
-            "project_autonomy": project_autonomy,
         }))
     }
 
@@ -471,411 +678,6 @@ impl HubControlToolProvider {
         }
     }
 
-    async fn exec_manage_projects(&self, args: &Value) -> ToolExecutionOutput {
-        let projects = &self.service.0.projects;
-        let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
-        match action {
-            "list" => match projects.store.list_active_projects() {
-                Ok(list) => json_out(json!({ "ok": true, "projects": list })),
-                Err(err) => ToolExecutionOutput::err(err),
-            },
-            "create" => {
-                let Some(name) = req_str(args, "name") else {
-                    return ToolExecutionOutput::err("missing name");
-                };
-                let req = CreateProjectReq {
-                    name: name.to_owned(),
-                    description: args
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                    workspace_dir: args
-                        .get("workspace_dir")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                    owner_agent_id: args
-                        .get("owner_agent_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                    reviewer_agent_id: args
-                        .get("reviewer_agent_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                    auto_create_owner: args
-                        .get("auto_create_owner")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                    auto_create_reviewer: args
-                        .get("auto_create_reviewer")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                    auto_create_group: args
-                        .get("auto_create_group")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                    init_workspace_dir: args
-                        .get("init_workspace_dir")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                    ..Default::default()
-                };
-                match create_project_internal(projects, req).await {
-                    Ok(v) => json_out(json!({ "ok": true, "project": v })),
-                    Err(err) => ToolExecutionOutput::err(err.message),
-                }
-            }
-            "update" | "archive" => {
-                let Some(pid) = req_str(args, "project_id") else {
-                    return ToolExecutionOutput::err("missing project_id");
-                };
-                let input = if action == "archive" {
-                    UpdateProjectInput {
-                        status: Some("archived".to_owned()),
-                        ..Default::default()
-                    }
-                } else {
-                    UpdateProjectInput {
-                        name: args
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned),
-                        description: args
-                            .get("description")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned),
-                        status: args
-                            .get("status")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned),
-                        owner_agent_id: args
-                            .get("owner_agent_id")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned),
-                        reviewer_agent_id: args
-                            .get("reviewer_agent_id")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned),
-                        ..Default::default()
-                    }
-                };
-                match projects.store.update_project(pid, input) {
-                    Ok(proj) => json_out(json!({ "ok": true, "project": proj })),
-                    Err(err) => ToolExecutionOutput::err(err),
-                }
-            }
-            "provision_owner" | "provision_reviewer" => {
-                let Some(pid) = req_str(args, "project_id") else {
-                    return ToolExecutionOutput::err("missing project_id");
-                };
-                let proj = match projects
-                    .store
-                    .update_project(pid, UpdateProjectInput::default())
-                {
-                    Ok(p) => p,
-                    Err(err) => return ToolExecutionOutput::err(err),
-                };
-                if action == "provision_owner" {
-                    let opts = ProvisionOwnerOptions {
-                        existing_owner_id: args
-                            .get("agent_id")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned),
-                        owner_name: args
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned),
-                        owner_model: args
-                            .get("model")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned),
-                        owner_engine: None,
-                    };
-                    match provision_project_owner(projects, &proj, opts).await {
-                        Ok(out) => json_out(
-                            json!({ "ok": true, "project": out.project, "owner": out.owner_agent }),
-                        ),
-                        Err(err) => ToolExecutionOutput::err(err),
-                    }
-                } else {
-                    let opts = ProvisionReviewerOptions {
-                        existing_reviewer_id: args
-                            .get("agent_id")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned),
-                        reviewer_name: args
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned),
-                        reviewer_model: args
-                            .get("model")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned),
-                        reviewer_engine: None,
-                    };
-                    match provision_project_reviewer(projects, &proj, opts).await {
-                        Ok(out) => json_out(
-                            json!({ "ok": true, "project": out.project, "reviewer": out.reviewer_agent }),
-                        ),
-                        Err(err) => ToolExecutionOutput::err(err),
-                    }
-                }
-            }
-            other => {
-                ToolExecutionOutput::err(format!("unknown hub_manage_projects action `{other}`"))
-            }
-        }
-    }
-
-    async fn exec_manage_tasks(&self, args: &Value) -> ToolExecutionOutput {
-        let store = &self.service.0.projects.store;
-        let autonomy = &self.service.0.autonomy;
-        let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
-        let resolve_ref = || -> Option<String> {
-            args.get("task_id")
-                .or_else(|| args.get("issue_id"))
-                .and_then(|v| {
-                    v.as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned)
-                        .or_else(|| v.as_i64().map(|n| n.to_string()))
-                })
-        };
-        match action {
-            "list" => {
-                let filter = GlobalTaskFilter {
-                    project_id: args
-                        .get("project_id")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned),
-                    project_slug: args
-                        .get("project")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned),
-                    workflow_status: args
-                        .get("workflow_status")
-                        .or_else(|| args.get("status"))
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned),
-                    kind: args
-                        .get("kind")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned),
-                    handler: args
-                        .get("handler")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned),
-                    include_subtasks: args
-                        .get("include_subtasks")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                    limit: Some(args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize),
-                };
-                match store.list_tasks_global(filter) {
-                    Ok(list) => json_out(
-                        json!({ "ok": true, "tasks": list, "autonomy": autonomy.snapshot() }),
-                    ),
-                    Err(err) => ToolExecutionOutput::err(err),
-                }
-            }
-            "get" => {
-                let Some(task_ref) = resolve_ref() else {
-                    return ToolExecutionOutput::err("missing task_id");
-                };
-                match store.get_task_with_events(&task_ref) {
-                    Ok(Some((task, events))) => {
-                        json_out(json!({ "ok": true, "task": task, "events": events }))
-                    }
-                    Ok(None) => ToolExecutionOutput::err(format!("task '{task_ref}' not found")),
-                    Err(err) => ToolExecutionOutput::err(err),
-                }
-            }
-            "create" => {
-                let Some(title) = req_str(args, "title") else {
-                    return ToolExecutionOutput::err("missing title");
-                };
-                let description = args
-                    .get("description")
-                    .or_else(|| args.get("detail"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let mut handler = args
-                    .get("handler")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_owned();
-                let project = args
-                    .get("project")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let wf_status = args
-                    .get("workflow_status")
-                    .or_else(|| args.get("status"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("open")
-                    .to_owned();
-                if handler.is_empty()
-                    && !project.trim().is_empty()
-                    && crate::issues::is_active_status(&wf_status)
-                {
-                    handler = crate::http::issues::resolve_project_owner_agent(
-                        &self.service.0.runtime,
-                        &project,
-                    );
-                }
-                let input = CreateGlobalTaskInput {
-                    project_id: args
-                        .get("project_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                    project,
-                    list_id: args
-                        .get("list_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                    title: title.to_owned(),
-                    description,
-                    priority: args
-                        .get("priority")
-                        .and_then(Value::as_str)
-                        .unwrap_or("normal")
-                        .to_owned(),
-                    kind: args
-                        .get("kind")
-                        .and_then(Value::as_str)
-                        .unwrap_or("task")
-                        .to_owned(),
-                    workflow_status: wf_status,
-                    source: HUB_AGENT_ID.to_owned(),
-                    handler,
-                    owner: String::new(),
-                    window_id: String::new(),
-                    note: args
-                        .get("note")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                    tags: Vec::new(),
-                };
-                match store.create_task_global(input) {
-                    Ok(created) => {
-                        autonomy.on_task_mutated(&created, HUB_AGENT_ID, true);
-                        json_out(json!({ "ok": true, "task": created }))
-                    }
-                    Err(err) => ToolExecutionOutput::err(err),
-                }
-            }
-            "update" | "revise" => {
-                let Some(task_ref) = resolve_ref() else {
-                    return ToolExecutionOutput::err("missing task_id");
-                };
-                let description = args
-                    .get("description")
-                    .or_else(|| args.get("detail"))
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned);
-                let workflow_status = args
-                    .get("workflow_status")
-                    .or_else(|| args.get("status"))
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned);
-                let patch = UpdateTaskInput {
-                    project_id: args
-                        .get("project_id")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned),
-                    title: args
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned),
-                    description,
-                    kind: args
-                        .get("kind")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned),
-                    workflow_status,
-                    handler: args
-                        .get("handler")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned),
-                    note: args
-                        .get("note")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned),
-                    priority: args
-                        .get("priority")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned),
-                    actor: Some(HUB_AGENT_ID.to_owned()),
-                    board_reopen: args
-                        .get("reopen_done")
-                        .or_else(|| args.get("board_reopen"))
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                    ..Default::default()
-                };
-                match store.update_task(&task_ref, patch) {
-                    Ok(updated) => {
-                        autonomy.on_task_mutated(&updated, HUB_AGENT_ID, true);
-                        json_out(json!({ "ok": true, "task": updated }))
-                    }
-                    Err(err) => ToolExecutionOutput::err(err),
-                }
-            }
-            "relate" => {
-                let Some(task_ref) = resolve_ref() else {
-                    return ToolExecutionOutput::err("missing task_id");
-                };
-                let Some(relate_action) = req_str(args, "relate_action") else {
-                    return ToolExecutionOutput::err("missing relate_action");
-                };
-                let related_seq = args.get("related_seq").and_then(Value::as_i64);
-                let note = args.get("note").and_then(Value::as_str);
-                match store.relate_task(
-                    &task_ref,
-                    relate_action,
-                    related_seq,
-                    note,
-                    Some(HUB_AGENT_ID),
-                ) {
-                    Ok(Some(updated)) => {
-                        autonomy.on_task_mutated(&updated, HUB_AGENT_ID, true);
-                        json_out(json!({ "ok": true, "task": updated }))
-                    }
-                    Ok(None) => ToolExecutionOutput::err(format!("task '{task_ref}' not found")),
-                    Err(err) => ToolExecutionOutput::err(err),
-                }
-            }
-            "dispatch" => {
-                let Some(task_ref) = resolve_ref() else {
-                    return ToolExecutionOutput::err("missing task_id");
-                };
-                match autonomy.dispatch_issue_by_hub(&task_ref).await {
-                    Ok(res) => json_out(res),
-                    Err(err) => ToolExecutionOutput::err(err),
-                }
-            }
-            "reconcile" => {
-                let force_plan = args
-                    .get("force_plan")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let report = autonomy.reconcile_for_hub(force_plan).await;
-                json_out(json!({ "ok": true, "report": report, "snapshot": autonomy.snapshot() }))
-            }
-            other => ToolExecutionOutput::err(format!("unknown hub_manage_tasks action `{other}`")),
-        }
-    }
-
     async fn exec_trigger_evolution(&self, args: &Value) -> ToolExecutionOutput {
         let triad = &self.service.0.triad;
         let action = args
@@ -892,6 +694,57 @@ impl HubControlToolProvider {
                 Ok(ov) => json_out(json!({ "ok": true, "overview": ov })),
                 Err(err) => ToolExecutionOutput::err(err),
             },
+            "propose" => {
+                let proposal_kind = args
+                    .get("proposal_kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("experience");
+                let project = args
+                    .get("project")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let title = args
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let content = args
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let trigger = args
+                    .get("trigger")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let reason = args
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("hub_unified_review")
+                    .to_owned();
+                match triad
+                    .submit_hub_proposal(proposal_kind, target, project, title, content, trigger)
+                    .await
+                {
+                    Ok(promoted) => {
+                        let rec = HubDecisionRecord::new(
+                            HubDecisionKind::Evolution,
+                            target.unwrap_or(HUB_AGENT_ID),
+                            project.unwrap_or(target.unwrap_or(HUB_AGENT_ID)),
+                            format!("中枢统一提案（{proposal_kind}）：{title}"),
+                            HubDecisionStatus::AutoResolved,
+                            promoted.clone(),
+                            reason,
+                            false,
+                        );
+                        self.service.record_decision(&rec);
+                        json_out(json!({ "ok": true, "proposal": promoted }))
+                    }
+                    Err(err) => ToolExecutionOutput::err(err),
+                }
+            }
             "trigger" => {
                 let Some(aid) = target else {
                     return ToolExecutionOutput::err("missing target_agent_id");
@@ -1164,12 +1017,6 @@ impl HubControlToolProvider {
                 let mut snap = self.service.autonomy_status_snapshot();
                 if let Some(obj) = snap.as_object_mut() {
                     obj.insert("ok".to_owned(), Value::Bool(true));
-                    if let Ok(pmap) = self.service.0.projects.store.list_project_autonomy_map() {
-                        obj.insert(
-                            "project_autonomy".to_owned(),
-                            serde_json::to_value(pmap).unwrap_or(Value::Null),
-                        );
-                    }
                 }
                 json_out(snap)
             }
@@ -1220,17 +1067,32 @@ impl HubControlToolProvider {
                 if let Some(v) = args.get("fixed_brain_windows").and_then(Value::as_bool) {
                     next.fixed_brain_windows = v;
                 }
-                if let Some(v) = args.get("tactical_model").and_then(Value::as_str) {
+                if let Some(v) = args.get("auto_promote_long_term").and_then(Value::as_bool) {
+                    next.auto_promote_long_term = v;
+                }
+                if let Some(v) = args.get("research_model").and_then(Value::as_str) {
                     let trimmed = v.trim();
-                    next.tactical_model = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                    next.research_model = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                }
+                if let Some(v) = args
+                    .get("dispatch_model")
+                    .or_else(|| args.get("tactical_model"))
+                    .and_then(Value::as_str)
+                {
+                    let trimmed = v.trim();
+                    next.dispatch_model = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                }
+                if let Some(v) = args.get("action_model").and_then(Value::as_str) {
+                    let trimmed = v.trim();
+                    next.action_model = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                }
+                if let Some(v) = args.get("forge_model").and_then(Value::as_str) {
+                    let trimmed = v.trim();
+                    next.forge_model = (!trimmed.is_empty()).then(|| trimmed.to_owned());
                 }
                 if let Some(v) = args.get("ops_model").and_then(Value::as_str) {
                     let trimmed = v.trim();
                     next.ops_model = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-                }
-                if let Some(v) = args.get("strategy_model").and_then(Value::as_str) {
-                    let trimmed = v.trim();
-                    next.strategy_model = (!trimmed.is_empty()).then(|| trimmed.to_owned());
                 }
                 if let Some(v) = args.get("brain_max_hot_entries").and_then(Value::as_u64) {
                     next.brain_max_hot_entries = v as usize;
@@ -1247,23 +1109,13 @@ impl HubControlToolProvider {
                 }
             }
             "pulse_now" => {
-                let mode = match args
+                let raw_mode = args
                     .get("mode")
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                {
-                    Some(raw) => match HubAutonomyMode::parse(raw) {
-                        Some(m) => Some(m),
-                        None => {
-                            return ToolExecutionOutput::err(format!(
-                                "invalid autonomy mode `{raw}` (expected self_heal|tactical_plan|self_reflect|strategic_explore)"
-                            ));
-                        }
-                    },
-                    None => None,
-                };
-                let force = args.get("force").and_then(Value::as_bool).unwrap_or(true);
+                    .unwrap_or("ops")
+                    .to_ascii_lowercase();
                 let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(false);
                 let reason = args
                     .get("reason")
@@ -1272,62 +1124,66 @@ impl HubControlToolProvider {
                     .filter(|s| !s.is_empty())
                     .unwrap_or("hub_tool_pulse")
                     .to_owned();
-                if wait {
-                    match self.service.run_autonomy_cycle(mode, force, &reason).await {
-                        Ok(res) => json_out(res),
-                        Err(err) => ToolExecutionOutput::err(err),
+                if raw_mode == "evolve" {
+                    let Some(kernel) = self.service.autonomy_kernel() else {
+                        return ToolExecutionOutput::err("autonomy kernel is not attached");
+                    };
+                    if wait {
+                        match kernel.run_evolution_cycle(&reason).await {
+                            Ok(run) => json_out(json!({ "ok": true, "run": run })),
+                            Err(err) => ToolExecutionOutput::err(err),
+                        }
+                    } else {
+                        tokio::spawn(async move {
+                            if let Err(err) = kernel.run_evolution_cycle(&reason).await {
+                                tracing::warn!(%err, "background hub evolution pulse failed");
+                            }
+                        });
+                        json_out(json!({ "ok": true, "accepted": true, "mode": "evolve" }))
                     }
                 } else {
-                    let svc = self.service.clone();
-                    tokio::spawn(async move {
-                        if let Err(err) = svc.run_autonomy_cycle(mode, force, &reason).await {
-                            tracing::warn!(%err, "background hub_manage_autonomy pulse failed");
+                    let (target_brain, title, goal) = match raw_mode.as_str() {
+                        "ops" | "self_heal" | "heal" | "reflect" | "self_reflect" => (
+                            BRAIN_OPS_SESSION_ID,
+                            format!("运维巡检与自愈脉冲 ({raw_mode})"),
+                            format!("执行一次运维巡检、异常检查与自我反思建议（触发原因：{reason}），并在完成后通过 `directive_report` 汇报。"),
+                        ),
+                        "dispatch" | "tactical" | "tactical_plan" | "plan" => (
+                            BRAIN_OPS_SESSION_ID,
+                            format!("队列巡检与推进脉冲 ({raw_mode})"),
+                            format!("盘点项目与任务队列推进情况（触发原因：{reason}），并在完成后通过 `directive_report` 汇报。"),
+                        ),
+                        "research" | "explore" | "strategic_explore" | "vision" => (
+                            BRAIN_OPS_SESSION_ID,
+                            format!("战略探索与进化巡检脉冲 ({raw_mode})"),
+                            format!("围绕近期工作与技术路线开展只读诊断与战略建议（触发原因：{reason}），并在完成后通过 `directive_report` 汇报。"),
+                        ),
+                        other => {
+                            return ToolExecutionOutput::err(format!(
+                                "invalid pulse mode `{other}` (expected ops|dispatch|research|evolve)"
+                            ));
                         }
-                    });
-                    json_out(json!({
-                        "ok": true,
-                        "accepted": true,
-                        "mode": mode.map(|m| m.as_str()),
-                    }))
+                    };
+                    match self.service.dispatch_directive(CreateDirectiveInput {
+                        target_brain: target_brain.to_owned(),
+                        title,
+                        goal,
+                        context: Some(json!({ "pulse_mode": raw_mode, "reason": reason })),
+                        priority: Some(60),
+                        source: Some("pulse".to_owned()),
+                    }) {
+                        Ok(rec) => json_out(json!({
+                            "ok": true,
+                            "accepted": true,
+                            "mode": raw_mode,
+                            "directive": rec,
+                        })),
+                        Err(err) => ToolExecutionOutput::err(err),
+                    }
                 }
             }
             "set_project_autonomy" => {
-                let Some(proj_ref) =
-                    req_str(args, "project_id").or_else(|| req_str(args, "project"))
-                else {
-                    return ToolExecutionOutput::err("missing project_id or project");
-                };
-                let mut cfg = match self.service.0.projects.store.get_project_autonomy(proj_ref) {
-                    Ok(c) => c,
-                    Err(err) => return ToolExecutionOutput::err(err),
-                };
-                if let Some(v) = args.get("enabled").and_then(Value::as_bool) {
-                    cfg.enabled = v;
-                }
-                if let Some(v) = args.get("auto_plan_deduction").and_then(Value::as_bool) {
-                    cfg.auto_plan_deduction = v;
-                }
-                if let Some(v) = args.get("target_pipeline_depth").and_then(Value::as_u64) {
-                    cfg.target_pipeline_depth = Some(v as usize);
-                }
-                if let Some(v) = args.get("notes").and_then(Value::as_str) {
-                    let trimmed = v.trim();
-                    cfg.notes = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-                }
-                match self
-                    .service
-                    .0
-                    .projects
-                    .store
-                    .set_project_autonomy(proj_ref, &cfg)
-                {
-                    Ok((project_id, saved)) => json_out(json!({
-                        "ok": true,
-                        "project_id": project_id,
-                        "project_autonomy": saved,
-                    })),
-                    Err(err) => ToolExecutionOutput::err(err),
-                }
+                ToolExecutionOutput::err("内置项目管理模块已下线，请改用外部 Studio MCP")
             }
             other => {
                 ToolExecutionOutput::err(format!("unknown hub_manage_autonomy action `{other}`"))
@@ -1578,47 +1434,6 @@ impl HubControlToolProvider {
             other => ToolExecutionOutput::err(format!(
                 "invalid target_type `{other}` (expected `choice` or `approval`)"
             )),
-        }
-    }
-
-    fn exec_publish_user_notice(&self, args: &Value) -> ToolExecutionOutput {
-        let level_raw = args.get("level").and_then(Value::as_str).unwrap_or("l2");
-        let attention_level = AttentionLevel::parse(level_raw).unwrap_or(AttentionLevel::L2);
-        let title = req_str(args, "title").unwrap_or("智能中枢提醒").to_owned();
-        let detail = args
-            .get("detail")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let category = args
-            .get("category")
-            .and_then(Value::as_str)
-            .unwrap_or("hub_digest")
-            .to_owned();
-        let agent_id = args
-            .get("agent_id")
-            .and_then(Value::as_str)
-            .unwrap_or(HUB_AGENT_ID)
-            .to_owned();
-        let session_id = args
-            .get("session_id")
-            .and_then(Value::as_str)
-            .unwrap_or(MAIN_SESSION_ID)
-            .to_owned();
-
-        match self.service.0.bus.publish_notice(NewNotice {
-            level: attention_level.default_notice_level(),
-            attention_level,
-            category,
-            title,
-            detail,
-            agent_id,
-            agent_name: "智能中枢".to_owned(),
-            session_id,
-            deduplicate: false,
-        }) {
-            Ok(notice) => json_out(json!({ "ok": true, "notice": notice })),
-            Err(err) => ToolExecutionOutput::err(err.to_string()),
         }
     }
 }
@@ -2174,74 +1989,20 @@ fn def_hub_manage_plugins() -> ToolDefinition {
     }
 }
 
-fn def_hub_manage_projects() -> ToolDefinition {
-    ToolDefinition {
-        name: "hub_manage_projects".into(),
-        description: "统管项目空间与责任人：list / create / update / archive / provision_owner / provision_reviewer。".into(),
-        parameters: json!({
-            "type": "object",
-            "properties": {
-                "action": { "type": "string", "enum": ["list", "create", "update", "archive", "provision_owner", "provision_reviewer"] },
-                "project_id": { "type": "string" },
-                "name": { "type": "string" },
-                "description": { "type": "string" },
-                "status": { "type": "string" },
-                "workspace_dir": { "type": "string" },
-                "owner_agent_id": { "type": "string" },
-                "reviewer_agent_id": { "type": "string" },
-                "agent_id": { "type": "string" },
-                "model": { "type": "string" },
-                "auto_create_owner": { "type": "boolean" },
-                "auto_create_reviewer": { "type": "boolean" },
-                "auto_create_group": { "type": "boolean" },
-                "init_workspace_dir": { "type": "boolean" }
-            },
-            "required": ["action"]
-        }),
-    }
-}
-
-fn def_hub_manage_tasks() -> ToolDefinition {
-    ToolDefinition {
-        name: "hub_manage_tasks".into(),
-        description:
-            "统管统一项目看板任务与自治调度：list / get / create / update / relate / dispatch / reconcile。"
-                .into(),
-        parameters: json!({
-            "type": "object",
-            "properties": {
-                "action": { "type": "string", "enum": ["list", "get", "create", "update", "relate", "dispatch", "reconcile"] },
-                "task_id": { "type": "string", "description": "任务 ID（task_xxx）或 #seq 序号" },
-                "project_id": { "type": "string" },
-                "project": { "type": "string" },
-                "kind": { "type": "string" },
-                "workflow_status": { "type": "string" },
-                "status": { "type": "string" },
-                "title": { "type": "string" },
-                "description": { "type": "string" },
-                "priority": { "type": "string" },
-                "handler": { "type": "string" },
-                "note": { "type": "string" },
-                "relate_action": { "type": "string" },
-                "related_seq": { "type": "integer" },
-                "limit": { "type": "integer" },
-                "reopen_done": { "type": "boolean" },
-                "force_plan": { "type": "boolean" }
-            },
-            "required": ["action"]
-        }),
-    }
-}
-
 fn def_hub_trigger_evolution() -> ToolDefinition {
     ToolDefinition {
         name: "hub_trigger_evolution".into(),
-        description: "查看三方进化全局状态、手动触发业务智能体或中枢自身进入三方进化（overview / trigger），或复位已熔断的 Triad 保护器（reset_circuit，支持 `*` 批量复位）。".into(),
+        description: "智能中枢统一复盘与提案入口：查看全局复盘与摩擦态势（overview）、由中枢直接发起并落盘标准化提案（propose：支持 experience 经验卡 / memory 规则热记忆 / issue 看板工单派发）、手动触发指定智能体进入三方复盘（trigger），或复位已熔断的 Triad 保护器（reset_circuit，支持 `*` 批量复位）。".into(),
         parameters: json!({
             "type": "object",
             "properties": {
-                "action": { "type": "string", "enum": ["overview", "trigger", "reset_circuit"] },
-                "target_agent_id": { "type": "string", "description": "目标智能体 ID；reset_circuit 时可传 `*` 批量复位所有熔断中的智能体" },
+                "action": { "type": "string", "enum": ["overview", "propose", "trigger", "reset_circuit"] },
+                "proposal_kind": { "type": "string", "enum": ["experience", "memory", "issue"], "description": "action=propose 时的提案类型：experience（发布复盘经验卡）、memory（写入目标角色/项目规则热记忆）、issue（直接创建标准看板工单并派发给项目负责人）" },
+                "target_agent_id": { "type": "string", "description": "目标智能体 ID（propose 时默认 intelligence-hub；reset_circuit 时可传 `*` 批量复位所有熔断中的智能体）" },
+                "project": { "type": "string", "description": "action=propose 时的目标项目 slug（如 astmora）" },
+                "title": { "type": "string", "description": "action=propose 时的提案标题" },
+                "content": { "type": "string", "description": "action=propose 时的提案正文、规则要点或工单描述" },
+                "trigger": { "type": "string", "description": "action=propose 且 proposal_kind=experience 时的触发场景说明（可选）" },
                 "session_id": { "type": "string", "description": "trigger 复盘来源会话 ID（默认 main）" },
                 "focus": { "type": "string" },
                 "reason": { "type": "string" }
@@ -2300,14 +2061,96 @@ fn def_hub_manage_schedules() -> ToolDefinition {
     }
 }
 
-fn def_hub_manage_autonomy() -> ToolDefinition {
+fn def_hub_briefing() -> ToolDefinition {
     ToolDefinition {
-        name: "hub_manage_autonomy".into(),
-        description: "管理智能中枢自主大脑策略、即时触发主动循环脉冲（self_heal / tactical_plan / self_reflect / strategic_explore）及开关项目级自治（status / update_policy / pulse_now / set_project_autonomy）。".into(),
+        name: "hub_briefing".into(),
+        description: "主窗口专用只读简报：一次性查看「后台（`brain-ops`）」队列与状态、活跃/近期 Context Fork 分支、最近 Squash Merge 记录与共享工作记忆、待主人拍板项及未消化回报事件。".into(),
         parameters: json!({
             "type": "object",
             "properties": {
-                "action": { "type": "string", "enum": ["status", "update_policy", "pulse_now", "set_project_autonomy"] },
+                "directives_limit": { "type": "integer", "description": "返回最近指令条数，默认 15" },
+                "events_limit": { "type": "integer", "description": "返回待处理事件条数，默认 12" }
+            }
+        }),
+    }
+}
+
+fn def_brain_dispatch() -> ToolDefinition {
+    ToolDefinition {
+        name: "brain_dispatch".into(),
+        description: "将多步复杂任务、后台持续跟踪或巡检/自愈/进化工作放入「后台（`brain-ops`）」异步消费队列（不阻塞主对话，自动附带主窗口精简上下文与共享记忆，并由后台按需并发开 Context Fork 执行），也支持查询或停止运行中的 `brain-ops` / `fork-*`；单步轻活请直接用 `session_open(role=...)` 或一跳 `hub_orchestrate` / `hub_queue`。".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["dispatch", "status", "stop"],
+                    "default": "dispatch"
+                },
+                "target_brain": {
+                    "type": "string",
+                    "enum": ["brain-ops"],
+                    "description": "目标固定后台窗口，默认 `brain-ops`（「后台」）；stop 动作也支持传入运行中的 `fork-*` 分支 ID"
+                },
+                "directive_id": { "type": "string", "description": "指令 ID（用于 status/stop）" },
+                "title": { "type": "string", "description": "简短指令标题（在进度胶囊与执行脑卡片显示）" },
+                "goal": { "type": "string", "description": "明确、完整、自包含的执行目标" },
+                "context": { "type": "object", "description": "可选补充上下文 JSON" },
+                "priority": { "type": "integer", "description": "优先级 0..=100，默认 50" },
+                "status": { "type": "string", "enum": ["queued", "running", "waiting_decision", "done", "failed", "cancelled"] },
+                "limit": { "type": "integer" },
+                "reason": { "type": "string" }
+            },
+            "required": ["action"]
+        }),
+    }
+}
+
+fn def_decision_resolve() -> ToolDefinition {
+    ToolDefinition {
+        name: "decision_resolve".into(),
+        description: "对下级或执行脑提交的待拍板 ChoiceCard 或工具审批作出结论（遵循安全红线）。".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "target_type": { "type": "string", "enum": ["choice", "approval"] },
+                "target_id": { "type": "string" },
+                "decision": { "type": "string", "enum": ["allow_once", "allow_session", "deny"] },
+                "selected_ids": { "type": "array", "items": { "type": "string" } },
+                "custom_text": { "type": "string" },
+                "rationale": { "type": "string" }
+            },
+            "required": ["target_type", "target_id", "rationale"]
+        }),
+    }
+}
+
+fn def_directive_report() -> ToolDefinition {
+    ToolDefinition {
+        name: "directive_report".into(),
+        description: "执行脑专用：向决策主脑（MainEventInbox）提交指令完成、失败或需要主人拍板的结构化汇报。".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "directive_id": { "type": "string", "description": "可选指令 ID；省略时自动关联当前运行中的指令" },
+                "status": { "type": "string", "enum": ["done", "failed", "waiting_decision"], "default": "done" },
+                "summary": { "type": "string", "description": "简明扼要、基于实测结果的结论摘要" },
+                "artifacts": { "type": "array", "items": { "type": "string" }, "description": "涉及产物路径、工单号或关键引用" },
+                "urgent": { "type": "boolean", "description": "是否需主脑立即播报（waiting_decision 默认为 urgent）" }
+            },
+            "required": ["summary"]
+        }),
+    }
+}
+
+fn def_hub_manage_autonomy() -> ToolDefinition {
+    ToolDefinition {
+        name: "hub_manage_autonomy".into(),
+        description: "管理智能中枢固定执行脑策略与模型配置，或即时向运维/调度/调研/进化通道发起一次脉冲（status / update_policy / pulse_now）。".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "action": { "type": "string", "enum": ["status", "update_policy", "pulse_now"] },
                 "enabled": { "type": "boolean" },
                 "sensor_interval_secs": { "type": "integer" },
                 "self_heal_cooldown_secs": { "type": "integer" },
@@ -2320,22 +2163,20 @@ fn def_hub_manage_autonomy() -> ToolDefinition {
                 "allow_self_evolution": { "type": "boolean" },
                 "allow_auto_circuit_reset": { "type": "boolean" },
                 "notify_digest": { "type": "boolean" },
-                "hub_only_orchestration": { "type": "boolean", "description": "开启「仅由智能中枢统一统筹」模式（关闭后台盲目派单与 Triad 自动复盘，全部由中枢择机调度）" },
-                "fixed_brain_windows": { "type": "boolean", "description": "启用 3 个常驻固定脑窗口（mind-tactical / mind-ops / mind-strategy），替代每次新建临时窗口" },
-                "tactical_model": { "type": "string", "description": "统筹调度脑 (mind-tactical) 专用模型覆盖（传空串恢复默认）" },
-                "ops_model": { "type": "string", "description": "守门自愈脑 (mind-ops) 专用模型覆盖（传空串恢复默认）" },
-                "strategy_model": { "type": "string", "description": "战略反思脑 (mind-strategy) 专用模型覆盖（传空串恢复默认）" },
-                "brain_max_hot_entries": { "type": "integer", "description": "固定脑窗口热记忆滑窗上限条目数（默认 24，范围 8..=80）" },
-                "max_dirty_files_before_freeze": { "type": "integer", "description": "项目工作树脏文件触发债务熔断（禁止新特性探索）阈值，默认 50，0 表示禁用" },
-                "mode": { "type": "string", "enum": ["self_heal", "tactical_plan", "self_reflect", "strategic_explore"] },
+                "hub_only_orchestration": { "type": "boolean", "description": "开启「仅由智能中枢统一统筹」模式" },
+                "fixed_brain_windows": { "type": "boolean", "description": "启用常驻后台窗口（`brain-ops`）与动态记忆共享 Context Fork 分支" },
+                "auto_promote_long_term": { "type": "boolean", "description": "默认关闭：允许 4c 泵在长期队列有货时自动唤醒 brain-ops 晋升 long_term 编码任务（需老板显式授权开启）" },
+                "research_model": { "type": "string", "description": "research 角色 Fork 推荐模型覆盖（传空串恢复默认）" },
+                "dispatch_model": { "type": "string", "description": "general 角色 Fork 推荐模型覆盖（传空串恢复默认）" },
+                "action_model": { "type": "string", "description": "action 角色 Fork 推荐模型覆盖（传空串恢复默认）" },
+                "forge_model": { "type": "string", "description": "forge 角色 Fork 推荐模型覆盖（传空串恢复默认）" },
+                "ops_model": { "type": "string", "description": "后台 (`brain-ops`) 专用模型覆盖（传空串恢复默认）" },
+                "brain_max_hot_entries": { "type": "integer", "description": "固定执行脑热记忆滑窗上限条目数（默认 24，范围 8..=80）" },
+                "max_dirty_files_before_freeze": { "type": "integer", "description": "项目工作树脏文件触发告警阈值，默认 50，0 表示禁用" },
+                "mode": { "type": "string", "enum": ["ops", "dispatch", "research", "evolve", "self_heal", "tactical_plan", "self_reflect", "strategic_explore"] },
                 "force": { "type": "boolean" },
                 "wait": { "type": "boolean" },
-                "reason": { "type": "string" },
-                "project_id": { "type": "string" },
-                "project": { "type": "string" },
-                "auto_plan_deduction": { "type": "boolean" },
-                "target_pipeline_depth": { "type": "integer" },
-                "notes": { "type": "string" }
+                "reason": { "type": "string" }
             },
             "required": ["action"]
         }),
@@ -2376,7 +2217,7 @@ fn def_hub_decide_approval() -> ToolDefinition {
     }
 }
 
-fn def_hub_escalate_to_user() -> ToolDefinition {
+    fn def_hub_escalate_to_user() -> ToolDefinition {
     ToolDefinition {
         name: "hub_escalate_to_user".into(),
         description:
@@ -2391,26 +2232,6 @@ fn def_hub_escalate_to_user() -> ToolDefinition {
                 "recommendation": { "type": "string" }
             },
             "required": ["target_type", "target_id", "summary"]
-        }),
-    }
-}
-
-fn def_hub_publish_user_notice() -> ToolDefinition {
-    ToolDefinition {
-        name: "hub_publish_user_notice".into(),
-        description:
-            "向工作台发送分级提醒（L0 静默记录 / L1 摘要通知 / L2 建议关注 / L3 紧急阻塞）。".into(),
-        parameters: json!({
-            "type": "object",
-            "properties": {
-                "level": { "type": "string", "enum": ["l0", "l1", "l2", "l3"] },
-                "category": { "type": "string" },
-                "title": { "type": "string" },
-                "detail": { "type": "string" },
-                "agent_id": { "type": "string" },
-                "session_id": { "type": "string" }
-            },
-            "required": ["title", "detail"]
         }),
     }
 }
@@ -2435,6 +2256,7 @@ mod overview_payload_tests {
             online,
             connections: if online { 1 } else { 0 },
             hands: false,
+            control: false,
             full_disk: false,
             os: None,
             workspace: None,
@@ -2645,7 +2467,7 @@ mod overview_payload_tests {
         FrictionEventRow {
             id,
             agent_id: "intelligence-hub".into(),
-            session_id: "mind-ops".into(),
+            session_id: "brain-ops".into(),
             turn_span_id: format!("span-{id}"),
             kind: "cold_discovery_tax".into(),
             severity: "medium".into(),

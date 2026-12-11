@@ -171,7 +171,7 @@ pub async fn remote_auth_middleware(req: Request, next: Next) -> Response {
         return next.run(req).await;
     }
     if let Some(mesh_peer) = req.extensions().get::<MeshPeerContext>() {
-        if mesh_peer.is_same_account
+        if mesh_peer.is_trusted_mesh()
             || mesh_peer
                 .scopes
                 .iter()

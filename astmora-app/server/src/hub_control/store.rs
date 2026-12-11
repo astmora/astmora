@@ -1,5 +1,5 @@
 use chrono::Utc;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -64,7 +64,7 @@ fn default_true_bool() -> bool {
 }
 
 fn default_brain_max_hot_entries() -> usize {
-    24
+    12
 }
 
 fn default_max_dirty_files_before_freeze() -> usize {
@@ -175,16 +175,30 @@ pub struct HubAutonomyPolicy {
     pub allow_auto_circuit_reset: bool,
     #[serde(default = "default_true_bool")]
     pub notify_digest: bool,
-    #[serde(default)]
+    #[serde(default = "default_true_bool")]
     pub hub_only_orchestration: bool,
     #[serde(default = "default_true_bool")]
     pub fixed_brain_windows: bool,
+    /// When true (default in production), disables mechanical fixed-interval Hub cron cycles
+    /// (`TacticalPlan` / `SelfReflect` / `StrategicExplore`) in favor of Shaniu companion
+    /// presence/life-rhythm outreach + event-driven `SelfHeal`.
+    #[serde(default = "default_true_bool")]
+    pub companion_mode: bool,
+    /// Default-off kill switch (owner-gated): only when explicitly enabled may pump 4c wake
+    /// `brain-ops` to auto-promote `long_term` coding jobs into `immediate`. Prevents
+    /// unattended self-scheduling of coding work without a human decision.
+    #[serde(default)]
+    pub auto_promote_long_term: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tactical_model: Option<String>,
+    pub research_model: Option<String>,
+    #[serde(default, alias = "tactical_model", skip_serializing_if = "Option::is_none")]
+    pub dispatch_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forge_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ops_model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub strategy_model: Option<String>,
     #[serde(default = "default_brain_max_hot_entries")]
     pub brain_max_hot_entries: usize,
     #[serde(default = "default_max_dirty_files_before_freeze")]
@@ -212,11 +226,15 @@ impl HubAutonomyPolicy {
             allow_self_evolution: true,
             allow_auto_circuit_reset: true,
             notify_digest: true,
-            hub_only_orchestration: false,
+            hub_only_orchestration: true,
             fixed_brain_windows: true,
-            tactical_model: None,
+            companion_mode: false,
+            auto_promote_long_term: false,
+            research_model: None,
+            dispatch_model: None,
+            action_model: None,
+            forge_model: None,
             ops_model: None,
-            strategy_model: None,
             brain_max_hot_entries: default_brain_max_hot_entries(),
             max_dirty_files_before_freeze: default_max_dirty_files_before_freeze(),
         }
@@ -225,6 +243,7 @@ impl HubAutonomyPolicy {
     pub fn autonomous_default() -> Self {
         Self {
             enabled: true,
+            companion_mode: true,
             ..Self::disabled_default()
         }
     }
@@ -265,9 +284,11 @@ impl HubAutonomyPolicy {
         } else {
             self.max_daily_cycles.clamp(1, 120)
         };
-        self.tactical_model = normalize_opt_model(self.tactical_model.take());
+        self.research_model = normalize_opt_model(self.research_model.take());
+        self.dispatch_model = normalize_opt_model(self.dispatch_model.take());
+        self.action_model = normalize_opt_model(self.action_model.take());
+        self.forge_model = normalize_opt_model(self.forge_model.take());
         self.ops_model = normalize_opt_model(self.ops_model.take());
-        self.strategy_model = normalize_opt_model(self.strategy_model.take());
         self.brain_max_hot_entries = if self.brain_max_hot_entries == 0 {
             default_brain_max_hot_entries()
         } else {
@@ -277,11 +298,19 @@ impl HubAutonomyPolicy {
     }
 
     pub fn model_for_brain(&self, session_id: &str) -> Option<&str> {
-        match session_id.trim() {
-            astmora_core::domain::MIND_TACTICAL_SESSION_ID => self.tactical_model.as_deref(),
-            astmora_core::domain::MIND_OPS_SESSION_ID => self.ops_model.as_deref(),
-            astmora_core::domain::MIND_STRATEGY_SESSION_ID => self.strategy_model.as_deref(),
-            _ => None,
+        use astmora_core::domain::HubBrainRole;
+        match HubBrainRole::from_session_id(session_id)? {
+            HubBrainRole::Ops => self.ops_model.as_deref(),
+        }
+    }
+
+    pub fn model_for_fork_role(&self, role: astmora_core::domain::HubForkRole) -> Option<&str> {
+        use astmora_core::domain::HubForkRole;
+        match role {
+            HubForkRole::Research => self.research_model.as_deref(),
+            HubForkRole::Action => self.action_model.as_deref(),
+            HubForkRole::Forge => self.forge_model.as_deref(),
+            HubForkRole::General => self.dispatch_model.as_deref(),
         }
     }
 }
@@ -558,17 +587,6 @@ impl HubDecisionStore {
             .unwrap_or_default()
     }
 
-    pub fn save_autonomy_state(
-        config: &ConfigStore,
-        state: &HubAutonomyPersistedState,
-    ) -> Result<(), DomainError> {
-        config.save_internal_json(
-            INTERNAL_HUB_AUTONOMY_STATE_KEY,
-            "Intelligence Hub autonomous strategic brain cadence state",
-            state,
-        )
-    }
-
     pub fn record(&self, rec: &HubDecisionRecord) -> Result<(), DomainError> {
         let conn = self
             .db
@@ -659,39 +677,48 @@ impl HubDecisionStore {
         }
         Ok(out)
     }
+}
 
-    pub fn get_latest_by_target(
-        &self,
-        kind: &HubDecisionKind,
-        target_id: &str,
-    ) -> Option<HubDecisionRecord> {
-        let conn = self.db.lock().ok()?;
-        conn.query_row(
-            "SELECT id, kind, target_id, source_agent_id, summary, status, decision_json, rationale, user_overridable, created_at, resolved_at
-             FROM hub_decisions WHERE kind = ?1 AND target_id = ?2 ORDER BY created_at DESC LIMIT 1",
-            params![kind.as_str(), target_id],
-            |r| {
-                let kind_raw: String = r.get(1)?;
-                let status_raw: String = r.get(5)?;
-                let decision_raw: String = r.get(6)?;
-                let overridable: i64 = r.get(8)?;
-                Ok(HubDecisionRecord {
-                    id: r.get(0)?,
-                    kind: HubDecisionKind::parse(&kind_raw),
-                    target_id: r.get(2)?,
-                    source_agent_id: r.get(3)?,
-                    summary: r.get(4)?,
-                    status: HubDecisionStatus::parse(&status_raw),
-                    decision_json: serde_json::from_str(&decision_raw).unwrap_or(Value::Null),
-                    rationale: r.get(7)?,
-                    user_overridable: overridable != 0,
-                    created_at: r.get(9)?,
-                    resolved_at: r.get(10)?,
-                })
-            },
-        )
-        .optional()
-        .ok()
-        .flatten()
+#[cfg(test)]
+mod tests {
+    use super::{HubAutonomyPolicy, INTERNAL_HUB_AUTONOMY_KEY};
+
+    #[test]
+    fn autonomy_policy_defaults_keep_long_term_auto_promotion_off() {
+        // Job 2/2 ①: `auto_promote_long_term` is an owner-gated kill switch —
+        // every default construction path must default to `false` so pump 4c
+        // never auto-promotes `long_term` coding work without a human decision.
+        assert!(!HubAutonomyPolicy::disabled_default().auto_promote_long_term);
+        assert!(!HubAutonomyPolicy::autonomous_default().auto_promote_long_term);
+        assert!(!HubAutonomyPolicy::default().auto_promote_long_term);
+        // serde(default) must also fill `false` for legacy JSON that predates
+        // the field (old persisted policy stays non-promoting after upgrade).
+        let legacy: HubAutonomyPolicy =
+            serde_json::from_str(r#"{"enabled": true}"#).unwrap();
+        assert!(!legacy.auto_promote_long_term);
+    }
+
+    #[test]
+    fn brain_max_hot_entries_default_is_narrowed_to_12() {
+        // Job 2/2 ②: the `brain-ops` hot-entry sliding window default is
+        // narrowed 24 -> 12 to keep the resident ops brain context tight.
+        assert_eq!(HubAutonomyPolicy::disabled_default().brain_max_hot_entries, 12);
+        assert_eq!(HubAutonomyPolicy::autonomous_default().brain_max_hot_entries, 12);
+        let legacy: HubAutonomyPolicy =
+            serde_json::from_str(r#"{"enabled": true}"#).unwrap();
+        assert_eq!(legacy.brain_max_hot_entries, 12);
+    }
+
+    #[test]
+    fn autonomy_policy_json_roundtrip_preserves_promotion_flag_and_hot_entries() {
+        let mut policy = HubAutonomyPolicy::autonomous_default();
+        policy.auto_promote_long_term = true;
+        policy.brain_max_hot_entries = 8;
+        let serialized = serde_json::to_string(&policy).unwrap();
+        let parsed: HubAutonomyPolicy = serde_json::from_str(&serialized).unwrap();
+        assert!(parsed.auto_promote_long_term);
+        assert_eq!(parsed.brain_max_hot_entries, 8);
+        // The policy key remains stable so persisted configs keep resolving.
+        assert_eq!(INTERNAL_HUB_AUTONOMY_KEY, "hub_autonomy_policy");
     }
 }

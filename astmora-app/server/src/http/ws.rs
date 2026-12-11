@@ -313,7 +313,7 @@ async fn handle_socket(
     // and host-level E2EE group chat signals into top-level `group` frames (for local & same-owner/paired clients).
     let allow_group_push = mesh_peer
         .as_ref()
-        .map(|ctx| ctx.is_same_account)
+        .map(|ctx| ctx.is_trusted_mesh())
         .unwrap_or(true);
     let mut rt_rx = state.runtime.subscribe_events();
     let mut replay_rx = replay_hub.subscribe();
@@ -643,6 +643,15 @@ async fn handle_socket(
                                 break;
                             }
                         }
+                        Ok(BusSignal::HubBrainsUpdated { payload }) => {
+                            let frame = json!({
+                                "type": "hub_brains",
+                                "payload": payload,
+                            });
+                            if bus_out.send(frame.to_string()).is_err() {
+                                break;
+                            }
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                             let notice_ping = json!({ "type": "service_notices" });
                             let choice_ping = json!({ "type": "choice" });
@@ -770,6 +779,10 @@ async fn handle_client_frame(
             .filter(|s| !s.trim().is_empty())
             .or(peer_ip);
         let hands = frame.get("hands").and_then(Value::as_bool).unwrap_or(false);
+        let control = frame
+            .get("control")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let full_disk = frame
             .get("fullDisk")
             .or_else(|| frame.get("full_disk"))
@@ -820,6 +833,7 @@ async fn handle_client_frame(
             device_address,
             DeviceCapabilities {
                 hands,
+                control,
                 full_disk,
                 os,
                 workspace,
@@ -849,6 +863,7 @@ async fn handle_client_frame(
                 "deviceId": client_id,
                 "connectionId": connection_id,
                 "hands": hands,
+                "control": control,
                 "acpAgentsCount": acp_count,
                 "protocolVersion": 1,
                 "service": "astmora-next-server",

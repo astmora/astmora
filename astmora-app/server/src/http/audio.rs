@@ -1133,7 +1133,6 @@ mod tests {
             LlmError, LlmHub, LlmStore,
         },
         memory::MemoryStore,
-        projects::ProjectStore,
         runtime::{CompactPolicy, Runtime},
     };
 
@@ -1190,7 +1189,7 @@ mod tests {
             workspace_root: dir.path().to_path_buf(),
             bus: AttentionBus::in_memory().unwrap(),
             devices: DeviceHub::in_memory().unwrap(),
-            projects: ProjectStore::in_memory().unwrap(),
+            shared_db: std::sync::Arc::new(std::sync::Mutex::new(rusqlite::Connection::open_in_memory().unwrap())),
             config: ConfigStore::in_memory().unwrap(),
         }
     }

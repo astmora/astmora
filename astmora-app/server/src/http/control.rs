@@ -1,0 +1,2274 @@
+//! Native cross-device remote control & hardware H.264 streaming endpoints (`/api/control/*`).
+//!
+//! Powered directly by `astmora-control` + `astmora-mesh` (`/astmora/control/1`) with zero
+//! external MoraLink dependency.
+
+use std::{
+    collections::{hash_map::DefaultHasher, HashMap, HashSet},
+    convert::Infallible,
+    hash::{Hash, Hasher},
+    sync::{Arc, Mutex as StdMutex, OnceLock},
+    time::{Duration, Instant},
+};
+
+use astmora_control::{
+    recv_stream_packet, send_stream_command, ControlRpcRequest, ControlStreamPacket,
+    ControlStreamStart,
+};
+use axum::{
+    body::Bytes,
+    extract::{
+        ws::{rejection::WebSocketUpgradeRejection, Message, WebSocket, WebSocketUpgrade},
+        Extension, Path, Query, Request, State,
+    },
+    http::StatusCode,
+    response::{
+        sse::{Event as SseEvent, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
+    Json,
+};
+use base64::Engine as _;
+use futures::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    sync::{mpsc, watch, Mutex, Notify},
+};
+
+use astmora_mesh::{
+    alpn::PeerAuthInfo,
+    proto::{ControlInviteKind, PeerRelation},
+};
+use crate::{
+    devices::DeviceHub,
+    mesh::{
+        is_true_local_request, ControlConsentCheck, ControlConsentError, MeshManager,
+        MeshPeerContext,
+    },
+};
+
+use super::ApiError;
+
+const WS_PING_INTERVAL: Duration = Duration::from_secs(15);
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(20);
+
+#[derive(Debug, Default, Deserialize)]
+pub struct RefreshDevicesQuery {
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InvokeControlBody {
+    pub action: String,
+    #[serde(default)]
+    pub params: Value,
+    #[serde(default)]
+    pub ai: bool,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ControlStreamQuery {
+    #[serde(default)]
+    pub display: Option<String>,
+    #[serde(default)]
+    pub display_id: Option<i32>,
+    #[serde(default)]
+    pub codec: Option<String>,
+    #[serde(default)]
+    pub fps: Option<u32>,
+    #[serde(default)]
+    pub bitrate_kbps: Option<u32>,
+    #[serde(default)]
+    pub max_edge: Option<u32>,
+    #[serde(default)]
+    pub quality: Option<u8>,
+    #[serde(default)]
+    pub target_width: Option<u16>,
+    #[serde(default)]
+    pub target_height: Option<u16>,
+    #[serde(default)]
+    pub target_scale_percent: Option<u16>,
+}
+
+fn default_desktop_actions() -> Vec<Value> {
+    [
+        "device.info",
+        "desktop.status",
+        "desktop.control",
+        "display.virtual.status",
+        "display.virtual.apply",
+        "screen.capture",
+        "input.action",
+        "desktop.ui",
+        "desktop.ui_action",
+        "clipboard.get",
+        "clipboard.set",
+    ]
+    .into_iter()
+    .map(|name| json!({ "name": name }))
+    .collect()
+}
+
+fn default_phone_actions() -> Vec<Value> {
+    [
+        "device.info",
+        "device.status",
+        "shell.boost",
+        "screen.capture",
+        "ui.capture",
+        "ui.snapshot",
+        "ui.tree",
+        "ui.screen",
+        "ocr.text",
+        "ui.action",
+        "ui.steps",
+        "android.apps",
+        "list_apps",
+        "virtual.open",
+        "virtual.list",
+        "virtual.show",
+        "virtual.close",
+        "virtual.resize",
+        "virtual.mute",
+        "app.open",
+        "url.open",
+        "clipboard.get",
+        "clipboard.set",
+        "volume.set",
+        "brightness.set",
+        "torch.set",
+        "alarm.set",
+        "timer.set",
+        "reminder.set",
+        "notification.post",
+    ]
+    .into_iter()
+    .map(|name| json!({ "name": name }))
+    .collect()
+}
+
+fn normalize_os(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "windows" | "win32" | "win" => "windows".to_owned(),
+        "linux" => "linux".to_owned(),
+        "macos" | "darwin" | "osx" => "macos".to_owned(),
+        "android" => "android".to_owned(),
+        "harmonyos" | "ohos" => "harmonyos".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn is_mobile_os(os: &str) -> bool {
+    matches!(os, "android" | "harmonyos")
+}
+
+/// `GET /api/control/devices`
+/// Lists the local host, authorized `astmora-mesh` peers capable of native remote control,
+/// and online Android/mobile devices connected over `/ws` with native `control: true`.
+pub async fn list_devices(
+    State(devices_hub): State<DeviceHub>,
+    Extension(mesh): Extension<MeshManager>,
+    Query(query): Query<RefreshDevicesQuery>,
+) -> Json<Value> {
+    let (self_node_id, self_name) = mesh.local_device_identity().await;
+    let local_os = normalize_os(astmora_control::host_platform());
+    let local_id = if self_node_id.is_empty() {
+        "local".to_owned()
+    } else {
+        self_node_id.clone()
+    };
+    let local_label = if self_name.trim().is_empty() {
+        "本机桌面".to_owned()
+    } else {
+        self_name.clone()
+    };
+    let local_h264 = matches!(local_os.as_str(), "windows" | "linux" | "android");
+
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    seen_ids.insert(local_id.clone());
+
+    let mut devices: Vec<Value> = vec![json!({
+        "id": local_id,
+        "node_id": local_id,
+        "source": "control",
+        "kind": if is_mobile_os(&local_os) { "phone" } else { "desktop" },
+        "name": local_label,
+        "alias": local_label,
+        "host_platform": local_os,
+        "arch": std::env::consts::ARCH,
+        "is_local": true,
+        "online": true,
+        "h264_supported": local_h264,
+        "relation": "self",
+        "requires_approval": false,
+        "auth_mode": "zero_auth",
+        "actions": if is_mobile_os(&local_os) {
+            default_phone_actions()
+        } else {
+            default_desktop_actions()
+        },
+    })];
+
+    let remote_nodes = mesh.control_nodes(query.refresh).await;
+    for node in remote_nodes {
+        let os = normalize_os(&node.os);
+        let has_control_flag = node
+            .capabilities
+            .extra
+            .get("control_v1")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        // Only advertise peers that explicitly run the `/astmora/control/1` protocol (`control_v1`).
+        if !has_control_flag {
+            continue;
+        }
+        if !seen_ids.insert(node.node_id.clone()) {
+            continue;
+        }
+        let mobile = is_mobile_os(&os);
+        let h264_supported =
+            matches!(os.as_str(), "windows" | "linux" | "android") || (!mobile && has_control_flag);
+        let label = if node.name.trim().is_empty() {
+            node.node_id.chars().take(12).collect::<String>()
+        } else {
+            node.name.clone()
+        };
+        let relation_str = match node.relation {
+            PeerRelation::SelfAccount => "self",
+            PeerRelation::MeshGroup => "mesh_group",
+            PeerRelation::GroupPeer => "group_peer",
+            PeerRelation::PeerGrant => "peer",
+        };
+        let requires_approval =
+            !matches!(node.relation, PeerRelation::SelfAccount | PeerRelation::MeshGroup);
+        devices.push(json!({
+            "id": node.node_id,
+            "node_id": node.node_id,
+            "source": "control",
+            "kind": if mobile { "phone" } else { "desktop" },
+            "name": label,
+            "alias": label,
+            "host_platform": os,
+            "arch": node.arch,
+            "is_local": false,
+            "online": node.online,
+            "h264_supported": h264_supported,
+            "relation": relation_str,
+            "requires_approval": requires_approval,
+            "auth_mode": if requires_approval { "confirm_required" } else { "zero_auth" },
+            "actions": if mobile {
+                default_phone_actions()
+            } else {
+                default_desktop_actions()
+            },
+        }));
+    }
+
+    // Native Android / mobile devices connected via AstmoraBridgeService `/ws` (`control: true`).
+    for mob in devices_hub.online_control_mobile_devices() {
+        if !seen_ids.insert(mob.id.clone()) {
+            continue;
+        }
+        let os = mob
+            .os
+            .as_deref()
+            .map(normalize_os)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "android".to_owned());
+        let label = if mob.name.trim().is_empty() {
+            mob.id.clone()
+        } else {
+            mob.name.clone()
+        };
+        devices.push(json!({
+            "id": mob.id,
+            "node_id": mob.mesh_node_id.unwrap_or_else(|| mob.id.clone()),
+            "source": "control",
+            "kind": "phone",
+            "name": label,
+            "alias": label,
+            "host_platform": os,
+            "arch": "aarch64",
+            "is_local": false,
+            "online": mob.online,
+            "h264_supported": true,
+            "relation": "self",
+            "requires_approval": false,
+            "auth_mode": "zero_auth",
+            "transport": "ws_bridge",
+            "actions": default_phone_actions(),
+        }));
+    }
+
+    Json(json!({
+        "enabled": true,
+        "self_node_id": self_node_id,
+        "devices": devices,
+    }))
+}
+
+/// `GET /api/control/trusted-peers`
+/// Lists cross-group peers that the local owner has approved for persistent or session remote control.
+pub async fn list_trusted_peers(
+    Extension(mesh): Extension<MeshManager>,
+    mesh_peer: Option<Extension<MeshPeerContext>>,
+) -> Result<Json<Value>, ApiError> {
+    if let Some(Extension(ctx)) = mesh_peer {
+        if !ctx.is_trusted_mesh() {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "跨组外部节点无权查看或管理受信任远控设备列表",
+            ));
+        }
+    }
+    Ok(Json(json!({
+        "trusted_peers": mesh.list_trusted_control_peers(),
+        "session_allowed_node_ids": mesh.list_session_control_peers(),
+    })))
+}
+
+/// `DELETE /api/control/trusted-peers/{node_id}`
+/// Revokes persistent / session remote control trust for a cross-group peer and disconnects it.
+pub async fn revoke_trusted_peer(
+    Extension(mesh): Extension<MeshManager>,
+    mesh_peer: Option<Extension<MeshPeerContext>>,
+    Path(node_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    if let Some(Extension(ctx)) = mesh_peer {
+        if !ctx.is_trusted_mesh() {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "跨组外部节点无权修改受信任远控设备列表",
+            ));
+        }
+    }
+    let removed = mesh.revoke_trusted_control_peer(&node_id).await;
+    Ok(Json(json!({
+        "ok": true,
+        "node_id": node_id,
+        "removed": removed,
+    })))
+}
+
+fn peer_ctx_to_auth_info(ctx: &MeshPeerContext) -> PeerAuthInfo {
+    PeerAuthInfo {
+        remote_node_id: ctx.remote_node_id.clone(),
+        account_id: ctx.account_id.clone(),
+        is_same_account: ctx.is_same_account,
+        is_same_mesh_group: ctx.is_same_mesh_group,
+        is_control_ticket_pending: false,
+        scopes: ctx.scopes.clone(),
+    }
+}
+
+/// `POST /api/control/devices/{id}/invoke`
+/// Executes a single native `astmora-control` RPC locally, over `/astmora/control/1`,
+/// or over the connected Android `/ws` control bridge.
+pub async fn invoke_device(
+    State(devices_hub): State<DeviceHub>,
+    Extension(mesh): Extension<MeshManager>,
+    mesh_peer: Option<Extension<MeshPeerContext>>,
+    Path(raw_id): Path<String>,
+    Json(body): Json<InvokeControlBody>,
+) -> Result<Json<Value>, ApiError> {
+    let action = body.action.trim().to_owned();
+    if action.is_empty() {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "action 不能为空"));
+    }
+
+    // If a cross-group Mesh peer calls `/api/control/devices/*/invoke` over `/astmora/workbench/1`,
+    // enforce the exact same click-to-confirm authorization gate as `/astmora/control/1`.
+    if let Some(Extension(ctx)) = mesh_peer {
+        if !ctx.is_trusted_mesh() {
+            let auth = peer_ctx_to_auth_info(&ctx);
+            let (peer_name, relation_label) = mesh.resolve_peer_display_info(&ctx.remote_node_id);
+            let req_desc = format!("执行远控指令（{action}）");
+            match mesh
+                .control_consent()
+                .check_or_request(&auth, &peer_name, relation_label, &req_desc, false)
+            {
+                ControlConsentCheck::Immediate(_) => {}
+                ControlConsentCheck::Denied(err) => {
+                    return Err(ApiError::new(StatusCode::FORBIDDEN, err.message()));
+                }
+                ControlConsentCheck::Pending(waiter) => {
+                    if let Err(err) = waiter.wait().await {
+                        return Err(ApiError::new(StatusCode::FORBIDDEN, err.message()));
+                    }
+                }
+            }
+        }
+    }
+
+    let default_timeout_ms = if mesh.peer_requires_control_approval(&raw_id) {
+        70_000
+    } else {
+        25_000
+    };
+    let timeout = Duration::from_millis(
+        body.timeout_ms
+            .unwrap_or(default_timeout_ms)
+            .clamp(1_000, 120_000),
+    );
+    let params = if body.params.is_null() {
+        json!({})
+    } else {
+        body.params
+    };
+
+    if devices_hub.device_has_control(&raw_id) {
+        let res = devices_hub
+            .call_control_command(&raw_id, &action, params, timeout)
+            .await
+            .map_err(|err| ApiError::new(StatusCode::BAD_GATEWAY, err))?;
+        return Ok(Json(json!({
+            "ok": true,
+            "device_id": raw_id,
+            "action": action,
+            "result": res,
+        })));
+    }
+
+    let req = ControlRpcRequest {
+        action: action.clone(),
+        params,
+        ai: body.ai,
+    };
+    let resp = mesh
+        .invoke_control_rpc(&raw_id, req, timeout)
+        .await
+        .map_err(|err| ApiError::new(StatusCode::BAD_GATEWAY, err))?;
+    if !resp.ok {
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            resp.error.unwrap_or_else(|| format!("执行 {action} 失败")),
+        ));
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "device_id": raw_id,
+        "action": action,
+        "result": resp.result,
+    })))
+}
+
+fn normalize_display_opt(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        .map(ToOwned::to_owned)
+}
+
+fn build_stream_start(q: &ControlStreamQuery) -> ControlStreamStart {
+    let codec = q
+        .codec
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| s == "h264" || s == "jpeg")
+        .unwrap_or_else(|| "h264".to_owned());
+    let fps = q.fps.unwrap_or(60).clamp(1, 120);
+    let bitrate_bps = q
+        .bitrate_kbps
+        .map(|kb| kb.clamp(500, 60_000) * 1000)
+        .unwrap_or(20_000_000);
+    let max_edge = q.max_edge.unwrap_or(3840).clamp(480, 3840);
+    let quality = q.quality.unwrap_or(78).clamp(30, 95);
+
+    let target_width = q.target_width.filter(|&w| (640..=4096).contains(&w));
+    let target_height = q.target_height.filter(|&h| (480..=2160).contains(&h));
+    let target_scale_percent = q
+        .target_scale_percent
+        .filter(|&s| (100..=350).contains(&s));
+
+    ControlStreamStart {
+        display: normalize_display_opt(q.display.as_deref()),
+        display_id: q.display_id,
+        codec,
+        fps,
+        bitrate_bps,
+        max_edge,
+        quality,
+        target_width,
+        target_height,
+        target_scale_percent,
+    }
+}
+
+#[derive(Clone, Debug)]
+struct DeviceStreamLabel {
+    id: String,
+    name: String,
+    kind: String,
+    platform: String,
+}
+
+/// `GET /api/control/devices/{id}/screen/stream` (WebSocket)
+/// Streams live hardware H.264 Annex-B (binary `0x02...`) or JPEG/PNG frames + metadata/control
+/// events and relays interactive mouse/keyboard/touch/virtual-display commands over `/astmora/control/1`
+/// or the native Android `/ws` control bridge.
+pub async fn screen_stream_ws(
+    State(devices_hub): State<DeviceHub>,
+    Extension(mesh): Extension<MeshManager>,
+    mesh_peer: Option<Extension<MeshPeerContext>>,
+    Path(raw_id): Path<String>,
+    Query(query): Query<ControlStreamQuery>,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Result<Response, ApiError> {
+    let ws = ws.map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let incoming_cross_group_peer = mesh_peer.and_then(|Extension(ctx)| {
+        if ctx.is_trusted_mesh() {
+            None
+        } else {
+            Some(ctx)
+        }
+    });
+    let is_mobile_bridge = devices_hub.device_has_control(&raw_id);
+    let is_local = !is_mobile_bridge && mesh.is_local_control_target(&raw_id);
+    let start = build_stream_start(&query);
+
+    let label = if is_mobile_bridge {
+        let name = devices_hub
+            .device_name(&raw_id)
+            .unwrap_or_else(|| raw_id.clone());
+        DeviceStreamLabel {
+            id: raw_id.clone(),
+            name,
+            kind: "phone".to_owned(),
+            platform: "android".to_owned(),
+        }
+    } else if is_local {
+        let (self_id, self_name) = mesh.local_device_identity().await;
+        let os = normalize_os(astmora_control::host_platform());
+        DeviceStreamLabel {
+            id: if self_id.is_empty() {
+                "local".to_owned()
+            } else {
+                self_id
+            },
+            name: if self_name.trim().is_empty() {
+                "本机桌面".to_owned()
+            } else {
+                self_name
+            },
+            kind: if is_mobile_os(&os) {
+                "phone".to_owned()
+            } else {
+                "desktop".to_owned()
+            },
+            platform: os,
+        }
+    } else {
+        let cached = mesh.cached_node(&raw_id);
+        let os = cached
+            .as_ref()
+            .map(|n| normalize_os(&n.os))
+            .unwrap_or_else(|| "desktop".to_owned());
+        let name = cached
+            .as_ref()
+            .map(|n| n.name.clone())
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| raw_id.chars().take(12).collect());
+        DeviceStreamLabel {
+            id: raw_id.clone(),
+            name,
+            kind: if is_mobile_os(&os) {
+                "phone".to_owned()
+            } else {
+                "desktop".to_owned()
+            },
+            platform: os,
+        }
+    };
+
+    Ok(ws
+        .on_upgrade(move |mut socket| async move {
+            // If a cross-group Mesh peer opened this WebSocket over `/astmora/workbench/1`,
+            // enforce interactive click-to-confirm before streaming local or bridged phone screen.
+            let _ws_consent_lease = if let Some(ctx) = incoming_cross_group_peer {
+                let auth = peer_ctx_to_auth_info(&ctx);
+                let (peer_name, relation_label) =
+                    mesh.resolve_peer_display_info(&ctx.remote_node_id);
+                let req_desc = format!("实时查看并控制「{}」屏幕", label.name);
+                match mesh
+                    .control_consent()
+                    .check_or_request(&auth, &peer_name, relation_label, &req_desc, true)
+                {
+                    ControlConsentCheck::Immediate(guard) => guard,
+                    ControlConsentCheck::Denied(err) => {
+                        send_ws_consent_error(socket, &err).await;
+                        return;
+                    }
+                    ControlConsentCheck::Pending(waiter) => {
+                        let pending_ev = json!({
+                            "type": "approval_pending",
+                            "approval_id": waiter.approval_id(),
+                            "message": "已向对方发送跨组远程控制请求，等待对方点击确认授权…",
+                        });
+                        if socket
+                            .send(Message::Text(pending_ev.to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        let mut waiter_fut = Box::pin(waiter.wait());
+                        let decision = loop {
+                            tokio::select! {
+                                biased;
+                                res = &mut waiter_fut => break Some(res),
+                                incoming = socket.recv() => {
+                                    match incoming {
+                                        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                                            // Caller disconnected -> drop waiter to auto-cancel popup.
+                                            break None;
+                                        }
+                                        Some(Ok(Message::Ping(p))) => {
+                                            let _ = socket.send(Message::Pong(p)).await;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        };
+                        let Some(decision) = decision else {
+                            return;
+                        };
+                        match decision {
+                            Ok(guard) => {
+                                let granted_ev = json!({
+                                    "type": "approval_granted",
+                                    "message": "对方已确认远程控制授权，正在建立画面…",
+                                });
+                                let _ = socket
+                                    .send(Message::Text(granted_ev.to_string().into()))
+                                    .await;
+                                guard
+                            }
+                            Err(err) => {
+                                send_ws_consent_error(socket, &err).await;
+                                return;
+                            }
+                        }
+                    }
+                }
+            } else {
+                None
+            };
+
+            if is_mobile_bridge {
+                bridge_ws_and_mobile_device(socket, devices_hub, raw_id, label, query).await;
+            } else if is_local {
+                let (client_io, server_io) = tokio::io::duplex(512 * 1024);
+                let (c_read, c_write) = tokio::io::split(client_io);
+                let (s_read, s_write) = tokio::io::split(server_io);
+                let host_task = tokio::spawn(astmora_control::handle_control_stream(s_write, s_read));
+                match astmora_control::open_remote_control_stream(c_write, c_read, &start).await {
+                    Ok(stream) => {
+                        let (send, recv) = stream.into_split();
+                        bridge_ws_and_control_stream(socket, send, recv, label).await;
+                    }
+                    Err(err) => {
+                        send_ws_fatal_error(socket, format!("打开本机屏幕流失败：{err}")).await;
+                    }
+                }
+                host_task.abort();
+            } else {
+                match mesh.open_control_stream(&raw_id, start).await {
+                    Ok(stream) => {
+                        let (send, recv) = stream.into_split();
+                        bridge_ws_and_control_stream(socket, send, recv, label).await;
+                    }
+                    Err(err) => {
+                        send_ws_fatal_error(socket, err).await;
+                    }
+                }
+            }
+        })
+        .into_response())
+}
+
+async fn send_ws_consent_error(mut socket: WebSocket, err: &ControlConsentError) {
+    let payload = json!({
+        "type": "error",
+        "code": err.code(),
+        "fatal": true,
+        "message": err.message(),
+    });
+    let _ = socket.send(Message::Text(payload.to_string().into())).await;
+    let _ = socket.close().await;
+}
+
+async fn send_ws_fatal_error(mut socket: WebSocket, message: String) {
+    let payload = json!({
+        "type": "error",
+        "message": message,
+    });
+    let _ = socket.send(Message::Text(payload.to_string().into())).await;
+    let _ = socket.close().await;
+}
+
+async fn bridge_ws_and_control_stream<W, R>(
+    socket: WebSocket,
+    mut ctrl_send: W,
+    mut ctrl_recv: R,
+    label: DeviceStreamLabel,
+) where
+    W: AsyncWrite + Unpin + Send + 'static,
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    // Separate high-priority control/meta channel from bounded 10-frame video channel so
+    // 60fps micro-jitter never falsely drops P-frames while still capping lag under ~160ms.
+    let (text_tx, mut text_rx) = mpsc::channel::<Message>(32);
+    let (video_tx, mut video_rx) = mpsc::channel::<Message>(10);
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<Value>(64);
+
+    let (writer_closed_tx, mut writer_closed_rx) = tokio::sync::oneshot::channel::<()>();
+    let (cmd_closed_tx, mut cmd_closed_rx) = tokio::sync::oneshot::channel::<()>();
+    let (ctrl_closed_tx, mut ctrl_closed_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let writer_task = tokio::spawn(async move {
+        let mut ping_ticker = tokio::time::interval(WS_PING_INTERVAL);
+        ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ping_ticker.tick().await;
+        loop {
+            tokio::select! {
+                biased;
+                maybe_text = text_rx.recv() => {
+                    let Some(msg) = maybe_text else { break };
+                    match tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.send(msg)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) | Err(_) => break,
+                    }
+                }
+                maybe_video = video_rx.recv() => {
+                    let Some(msg) = maybe_video else { break };
+                    match tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.send(msg)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) | Err(_) => break,
+                    }
+                }
+                _ = ping_ticker.tick() => {
+                    match tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.send(Message::Ping(Vec::new().into()))).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) | Err(_) => break,
+                    }
+                }
+            }
+        }
+        let _ = writer_closed_tx.send(());
+    });
+
+    // Dedicated writer task owns `ctrl_send` exclusively.
+    let cmd_writer_task = tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            if send_stream_command(&mut ctrl_send, &cmd).await.is_err() {
+                break;
+            }
+        }
+        let _ = cmd_closed_tx.send(());
+    });
+
+    // Dedicated reader task owns `ctrl_recv` exclusively so `recv_stream_packet` (which calls
+    // non-cancel-safe `read_exact`) is NEVER cancelled mid-frame by browser WebSocket traffic.
+    let ctrl_reader_task = {
+        let text_tx = text_tx.clone();
+        let video_tx = video_tx.clone();
+        let cmd_tx = cmd_tx.clone();
+        tokio::spawn(async move {
+            let mut need_keyframe_recovery = false;
+            while let Ok(pkt) = recv_stream_packet(&mut ctrl_recv).await {
+                match pkt {
+                    ControlStreamPacket::Meta(meta) => {
+                        let meta_msg = json!({
+                            "type": "meta",
+                            "assetId": label.id,
+                            "name": label.name,
+                            "kind": label.kind,
+                            "platform": label.platform,
+                            "codec": meta.codec,
+                            "screenWidth": meta.screen_width,
+                            "screenHeight": meta.screen_height,
+                            "imageWidth": meta.width,
+                            "imageHeight": meta.height,
+                            "display": meta.display,
+                            "displayId": meta.display_id,
+                            "source": meta.backend,
+                        });
+                        if text_tx
+                            .send(Message::Text(meta_msg.to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        if !meta.control_state.is_null() || !meta.displays.is_null() {
+                            let ctrl_msg = json!({
+                                "type": "control",
+                                "controlState": meta.control_state,
+                                "displays": meta.displays,
+                            });
+                            let _ = text_tx.try_send(Message::Text(ctrl_msg.to_string().into()));
+                        }
+                    }
+                    ControlStreamPacket::Video(frame) => {
+                        // If a previous P-frame was dropped due to WS backpressure, drop further
+                        // P-frames until the requested IDR arrives so WebCodecs/MSE never glitches.
+                        if need_keyframe_recovery && !frame.keyframe {
+                            continue;
+                        }
+                        let raw = frame.encode_ws_packet();
+                        if frame.keyframe {
+                            if video_tx.send(Message::Binary(raw.into())).await.is_err() {
+                                break;
+                            }
+                            need_keyframe_recovery = false;
+                        } else {
+                            match video_tx.try_send(Message::Binary(raw.into())) {
+                                Ok(()) => {}
+                                Err(mpsc::error::TrySendError::Full(_)) => {
+                                    need_keyframe_recovery = true;
+                                    let _ = cmd_tx.try_send(json!({ "type": "keyframe" }));
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => break,
+                            }
+                        }
+                    }
+                    ControlStreamPacket::Image(img) => {
+                        match video_tx.try_send(Message::Binary(img.data.into())) {
+                            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                            Err(mpsc::error::TrySendError::Closed(_)) => break,
+                        }
+                    }
+                    ControlStreamPacket::Event(ev) => {
+                        if text_tx
+                            .send(Message::Text(ev.to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = ctrl_closed_tx.send(());
+        })
+    };
+
+    // Main loop only awaits cancel-safe WebSocket stream & task completion signals.
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut writer_closed_rx => break,
+            _ = &mut cmd_closed_rx => break,
+            _ = &mut ctrl_closed_rx => break,
+            ws_msg = ws_rx.next() => {
+                match ws_msg {
+                    Some(Ok(Message::Text(text))) => {
+                        if let Ok(mut cmd) = serde_json::from_str::<Value>(&text) {
+                            // Normalize optional `bitrate_kbps` from frontend into `bitrate_bps`.
+                            if cmd.get("type").and_then(Value::as_str) == Some("config") {
+                                if let Some(kbps) = cmd.get("bitrate_kbps").and_then(Value::as_u64) {
+                                    if let Some(obj) = cmd.as_object_mut() {
+                                        obj.insert("bitrate_bps".to_owned(), json!(kbps.clamp(500, 60_000) * 1000));
+                                    }
+                                }
+                            }
+                            if cmd_tx.try_send(cmd).is_err() && cmd_tx.is_closed() {
+                                break;
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(Message::Binary(_))) => {}
+                }
+            }
+        }
+    }
+
+    drop(cmd_tx);
+    drop(text_tx);
+    drop(video_tx);
+    ctrl_reader_task.abort();
+    cmd_writer_task.abort();
+    let _ = writer_task.await;
+}
+
+#[derive(Clone, Debug)]
+struct MobileStreamConfig {
+    display_id: i32,
+    max_edge: u32,
+    quality: u8,
+    fps: u32,
+    force_frame: bool,
+}
+
+impl MobileStreamConfig {
+    fn from_query(q: &ControlStreamQuery) -> Self {
+        Self {
+            display_id: q.display_id.unwrap_or(0).max(0),
+            max_edge: q.max_edge.unwrap_or(1080).clamp(320, 2400),
+            quality: q.quality.unwrap_or(72).clamp(30, 95),
+            fps: q.fps.unwrap_or(6).clamp(1, 15),
+            force_frame: true,
+        }
+    }
+}
+
+fn mobile_frame_fingerprint(bytes: &[u8]) -> u64 {
+    let mut h = DefaultHasher::new();
+    bytes.len().hash(&mut h);
+    if bytes.len() <= 2048 {
+        bytes.hash(&mut h);
+    } else {
+        let step = (bytes.len() / 256).max(1);
+        let mut idx = 0usize;
+        while idx < bytes.len() {
+            bytes[idx].hash(&mut h);
+            idx += step;
+        }
+        bytes[bytes.len() - 1].hash(&mut h);
+    }
+    h.finish()
+}
+
+fn extract_mobile_frame_bytes(res: &Value) -> Option<Vec<u8>> {
+    let raw = res
+        .get("image_b64")
+        .or_else(|| res.get("imageBase64"))
+        .and_then(Value::as_str)?
+        .trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let clean = raw
+        .split_once("base64,")
+        .map(|(_, b64)| b64)
+        .unwrap_or(raw);
+    base64::engine::general_purpose::STANDARD.decode(clean).ok()
+}
+
+fn pick_u32_field(val: &Value, keys: &[&str]) -> u32 {
+    for k in keys {
+        if let Some(v) = val.get(*k).and_then(Value::as_u64) {
+            if v > 0 {
+                return v as u32;
+            }
+        }
+    }
+    0
+}
+
+fn normalize_mobile_input_params(payload: &Value, display_id: i32) -> Value {
+    let mut map = payload.as_object().cloned().unwrap_or_default();
+    if !map.contains_key("displayId") && !map.contains_key("display_id") {
+        map.insert("displayId".to_owned(), json!(display_id));
+    }
+    // Frontend swipe sends x/y/x2/y2; ensure x1/y1 are also populated for compatibility.
+    if map
+        .get("operation")
+        .and_then(Value::as_str)
+        .is_some_and(|op| op.eq_ignore_ascii_case("swipe"))
+    {
+        if !map.contains_key("x1") {
+            if let Some(x) = map.get("x").cloned() {
+                map.insert("x1".to_owned(), x);
+            }
+        }
+        if !map.contains_key("y1") {
+            if let Some(y) = map.get("y").cloned() {
+                map.insert("y1".to_owned(), y);
+            }
+        }
+    }
+    Value::Object(map)
+}
+
+async fn push_mobile_virtual_sessions(
+    devices: &DeviceHub,
+    device_id: &str,
+    out_tx: &mpsc::Sender<Message>,
+    last_sessions_json: &mut String,
+) {
+    if let Ok(res) = devices
+        .call_control_command(device_id, "virtual.list", json!({}), Duration::from_secs(4))
+        .await
+    {
+        let sessions = res.get("sessions").cloned().unwrap_or_else(|| json!([]));
+        let count = res
+            .get("count")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| sessions.as_array().map_or(0, |a| a.len() as u64));
+        let msg = json!({
+            "type": "virtual_sessions",
+            "sessions": sessions,
+            "count": count,
+        });
+        let key = msg.to_string();
+        if key != *last_sessions_json {
+            *last_sessions_json = key;
+            let _ = out_tx.try_send(Message::Text(msg.to_string().into()));
+        }
+    }
+}
+
+struct MobileUplinkHandle {
+    video_rx: mpsc::Receiver<Bytes>,
+    meta_rx: mpsc::Receiver<Value>,
+    cmd_tx: mpsc::Sender<String>,
+}
+
+fn mobile_uplink_slots(
+) -> &'static StdMutex<HashMap<String, tokio::sync::oneshot::Sender<MobileUplinkHandle>>> {
+    static SLOTS: OnceLock<
+        StdMutex<HashMap<String, tokio::sync::oneshot::Sender<MobileUplinkHandle>>>,
+    > = OnceLock::new();
+    SLOTS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+/// `GET /api/control/mobile-uplink/{stream_id}` (WebSocket)
+/// Dedicated binary reverse stream opened on demand by an Android phone's `MobileStreamUplink`
+/// to push raw `0x02` hardware H.264 frames directly from `AstmoraShellHostMain` without
+/// blocking or Base64-encoding over the main `/ws` chat/control channel.
+pub async fn mobile_uplink_ws(
+    Path(stream_id): Path<String>,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Result<Response, ApiError> {
+    let ws = ws.map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let ready_tx = {
+        let mut map = mobile_uplink_slots()
+            .lock()
+            .expect("mobile uplink slots poisoned");
+        map.remove(&stream_id)
+    };
+    let Some(ready_tx) = ready_tx else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "mobile stream slot not found or expired",
+        ));
+    };
+
+    Ok(ws
+        .on_upgrade(move |socket| async move {
+            let (mut ws_tx, mut ws_rx) = socket.split();
+            let (video_tx, video_rx) = mpsc::channel::<Bytes>(4);
+            let (meta_tx, meta_rx) = mpsc::channel::<Value>(16);
+            let (cmd_tx, mut cmd_rx) = mpsc::channel::<String>(64);
+
+            if ready_tx
+                .send(MobileUplinkHandle {
+                    video_rx,
+                    meta_rx,
+                    cmd_tx,
+                })
+                .is_err()
+            {
+                return;
+            }
+
+            let (writer_closed_tx, mut writer_closed_rx) = tokio::sync::oneshot::channel::<()>();
+            let (internal_cmd_tx, mut internal_cmd_rx) = mpsc::channel::<String>(8);
+
+            let writer_task = tokio::spawn(async move {
+                let mut ping_ticker = tokio::time::interval(WS_PING_INTERVAL);
+                ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                ping_ticker.tick().await;
+                loop {
+                    tokio::select! {
+                        biased;
+                        maybe_int = internal_cmd_rx.recv() => {
+                            let Some(txt) = maybe_int else { break };
+                            if tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.send(Message::Text(txt.into()))).await.is_err() {
+                                break;
+                            }
+                        }
+                        maybe_cmd = cmd_rx.recv() => {
+                            let Some(txt) = maybe_cmd else { break };
+                            if tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.send(Message::Text(txt.into()))).await.is_err() {
+                                break;
+                            }
+                        }
+                        _ = ping_ticker.tick() => {
+                            if tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.send(Message::Ping(Vec::new().into()))).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = writer_closed_tx.send(());
+            });
+
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut writer_closed_rx => break,
+                    maybe_msg = ws_rx.next() => {
+                        match maybe_msg {
+                            Some(Ok(Message::Binary(bytes))) => {
+                                match video_tx.try_send(bytes) {
+                                    Ok(()) => {}
+                                    Err(mpsc::error::TrySendError::Full(_)) => {
+                                        // Backpressure: drop stale P-frame and request fresh IDR immediately.
+                                        let _ = internal_cmd_tx.try_send(json!({"type":"keyframe"}).to_string());
+                                    }
+                                    Err(mpsc::error::TrySendError::Closed(_)) => break,
+                                }
+                            }
+                            Some(Ok(Message::Text(text))) => {
+                                if let Ok(val) = serde_json::from_str::<Value>(text.as_str()) {
+                                    if meta_tx.try_send(val).is_err() && meta_tx.is_closed() {
+                                        break;
+                                    }
+                                }
+                            }
+                            Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => {}
+                            Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                        }
+                    }
+                }
+            }
+
+            drop(internal_cmd_tx);
+            drop(video_tx);
+            drop(meta_tx);
+            let _ = writer_task.await;
+        })
+        .into_response())
+}
+
+async fn try_open_mobile_h264_uplink(
+    devices: &DeviceHub,
+    device_id: &str,
+    query: &ControlStreamQuery,
+) -> Option<(String, MobileUplinkHandle)> {
+    let stream_id = uuid::Uuid::new_v4().to_string();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<MobileUplinkHandle>();
+    {
+        let mut map = mobile_uplink_slots()
+            .lock()
+            .expect("mobile uplink slots poisoned");
+        map.insert(stream_id.clone(), ready_tx);
+    }
+
+    let fps = query.fps.unwrap_or(60).clamp(15, 120);
+    let bitrate_bps = query
+        .bitrate_kbps
+        .map(|kb| kb.clamp(1000, 32_000) * 1000)
+        .unwrap_or(10_000_000);
+    let max_edge = query.max_edge.unwrap_or(1920).clamp(720, 2400);
+    let display_id = query.display_id.unwrap_or(0).max(0);
+
+    let start_res = devices
+        .call_control_command(
+            device_id,
+            "screen.stream.start",
+            json!({
+                "streamId": stream_id,
+                "fps": fps,
+                "bitrateBps": bitrate_bps,
+                "maxEdge": max_edge,
+                "displayId": display_id,
+            }),
+            Duration::from_secs(3),
+        )
+        .await;
+
+    let started = match start_res {
+        Ok(val) => {
+            let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            if !ok {
+                false
+            } else if display_id > 0 {
+                // Ensure the remote APK actually honored displayId rather than ignoring it and
+                // mirroring Display 0 on an older client build.
+                let confirmed = val
+                    .get("displayId")
+                    .or_else(|| val.get("display_id"))
+                    .and_then(Value::as_i64)
+                    == Some(i64::from(display_id));
+                if !confirmed {
+                    let dev_clone = devices.clone();
+                    let dev_id = device_id.to_owned();
+                    let sid = stream_id.clone();
+                    tokio::spawn(async move {
+                        let _ = dev_clone
+                            .call_control_command(
+                                &dev_id,
+                                "screen.stream.stop",
+                                json!({ "streamId": sid }),
+                                Duration::from_secs(2),
+                            )
+                            .await;
+                    });
+                }
+                confirmed
+            } else {
+                true
+            }
+        }
+        Err(_) => false,
+    };
+    if !started {
+        let mut map = mobile_uplink_slots()
+            .lock()
+            .expect("mobile uplink slots poisoned");
+        map.remove(&stream_id);
+        return None;
+    }
+
+    match tokio::time::timeout(Duration::from_secs(3), ready_rx).await {
+        Ok(Ok(handle)) => Some((stream_id, handle)),
+        _ => {
+            let mut map = mobile_uplink_slots()
+                .lock()
+                .expect("mobile uplink slots poisoned");
+            map.remove(&stream_id);
+            let dev_clone = devices.clone();
+            let dev_id = device_id.to_owned();
+            let sid = stream_id.clone();
+            tokio::spawn(async move {
+                let _ = dev_clone
+                    .call_control_command(
+                        &dev_id,
+                        "screen.stream.stop",
+                        json!({ "streamId": sid }),
+                        Duration::from_secs(2),
+                    )
+                    .await;
+            });
+            None
+        }
+    }
+}
+
+enum MobileH264Exit {
+    Closed,
+    SwitchDisplay(ControlStreamQuery),
+    SwitchToJpeg(ControlStreamQuery),
+}
+
+async fn run_mobile_h264_relay(
+    mut ws_tx: futures::stream::SplitSink<WebSocket, Message>,
+    mut ws_rx: futures::stream::SplitStream<WebSocket>,
+    stream_id: String,
+    mut handle: MobileUplinkHandle,
+    devices: DeviceHub,
+    device_id: String,
+    label: DeviceStreamLabel,
+    mut query: ControlStreamQuery,
+) -> Option<(
+    MobileH264Exit,
+    futures::stream::SplitSink<WebSocket, Message>,
+    futures::stream::SplitStream<WebSocket>,
+)> {
+    let (text_tx, mut text_rx) = mpsc::channel::<Message>(32);
+    let (video_tx, mut video_rx) = mpsc::channel::<Message>(4);
+    let (writer_closed_tx, mut writer_closed_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let writer_task = tokio::spawn(async move {
+        let mut ping_ticker = tokio::time::interval(WS_PING_INTERVAL);
+        ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ping_ticker.tick().await;
+        loop {
+            tokio::select! {
+                biased;
+                maybe_text = text_rx.recv() => {
+                    let Some(msg) = maybe_text else { break };
+                    if tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.send(msg)).await.is_err() {
+                        break;
+                    }
+                }
+                maybe_video = video_rx.recv() => {
+                    let Some(msg) = maybe_video else { break };
+                    if tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.send(msg)).await.is_err() {
+                        break;
+                    }
+                }
+                _ = ping_ticker.tick() => {
+                    if tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.send(Message::Ping(Vec::new().into()))).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = writer_closed_tx.send(());
+        ws_tx
+    });
+
+    let mut last_sessions_json = String::new();
+    push_mobile_virtual_sessions(&devices, &device_id, &text_tx, &mut last_sessions_json).await;
+    let mut sessions_ticker = tokio::time::interval(Duration::from_secs(5));
+    sessions_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    sessions_ticker.tick().await;
+
+    let active_did = query.display_id.unwrap_or(0).max(0);
+    let exit;
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut writer_closed_rx => {
+                exit = MobileH264Exit::Closed;
+                break;
+            }
+            maybe_meta = handle.meta_rx.recv() => {
+                let Some(val) = maybe_meta else {
+                    // Phone uplink closed unexpectedly: gracefully fall back to JPEG capture loop.
+                    query.codec = Some("jpeg".to_owned());
+                    exit = MobileH264Exit::SwitchToJpeg(query);
+                    break;
+                };
+                if val.get("type").and_then(Value::as_str) == Some("error") {
+                    query.codec = Some("jpeg".to_owned());
+                    exit = MobileH264Exit::SwitchToJpeg(query);
+                    break;
+                }
+                let reported_did = val
+                    .get("displayId")
+                    .or_else(|| val.get("display_id"))
+                    .and_then(Value::as_i64)
+                    .map(|v| (v as i32).max(0))
+                    .unwrap_or(active_did);
+                let mut enriched = val.as_object().cloned().unwrap_or_default();
+                enriched.insert("type".to_owned(), json!("meta"));
+                enriched.insert("assetId".to_owned(), json!(label.id));
+                enriched.insert("name".to_owned(), json!(label.name));
+                enriched.insert("kind".to_owned(), json!(label.kind));
+                enriched.insert("platform".to_owned(), json!(label.platform));
+                enriched.insert("codec".to_owned(), json!("h264"));
+                enriched.insert("displayId".to_owned(), json!(reported_did));
+                enriched.insert(
+                    "source".to_owned(),
+                    json!(if reported_did > 0 { "android_virtual_h264" } else { "android_h264" }),
+                );
+                if let Some(w) = enriched.get("width").cloned() {
+                    enriched.entry("imageWidth".to_owned()).or_insert(w);
+                }
+                if let Some(h) = enriched.get("height").cloned() {
+                    enriched.entry("imageHeight".to_owned()).or_insert(h);
+                }
+                let _ = text_tx.try_send(Message::Text(Value::Object(enriched).to_string().into()));
+            }
+            maybe_video = handle.video_rx.recv() => {
+                let Some(bytes) = maybe_video else {
+                    query.codec = Some("jpeg".to_owned());
+                    exit = MobileH264Exit::SwitchToJpeg(query);
+                    break;
+                };
+                match video_tx.try_send(Message::Binary(bytes)) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        let _ = handle.cmd_tx.try_send(json!({"type":"keyframe"}).to_string());
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        exit = MobileH264Exit::Closed;
+                        break;
+                    }
+                }
+            }
+            _ = sessions_ticker.tick() => {
+                push_mobile_virtual_sessions(&devices, &device_id, &text_tx, &mut last_sessions_json).await;
+            }
+            ws_msg = ws_rx.next() => {
+                match ws_msg {
+                    Some(Ok(Message::Text(text))) => {
+                        let Ok(val) = serde_json::from_str::<Value>(text.as_str()) else {
+                            continue;
+                        };
+                        match val.get("type").and_then(Value::as_str).unwrap_or("") {
+                            "keyframe" | "refresh" => {
+                                let _ = handle.cmd_tx.try_send(json!({"type":"keyframe"}).to_string());
+                            }
+                            "config" => {
+                                let req_did = val
+                                    .get("display_id")
+                                    .or_else(|| val.get("displayId"))
+                                    .and_then(Value::as_i64)
+                                    .map(|v| (v as i32).max(0));
+                                let req_codec = val
+                                    .get("codec")
+                                    .and_then(Value::as_str)
+                                    .map(|s| s.trim().to_ascii_lowercase());
+                                if req_codec.as_deref() == Some("jpeg") {
+                                    if let Some(d) = req_did {
+                                        query.display_id = Some(d);
+                                    }
+                                    query.codec = Some("jpeg".to_owned());
+                                    exit = MobileH264Exit::SwitchToJpeg(query);
+                                    break;
+                                }
+                                if let Some(d) = req_did {
+                                    if d != active_did {
+                                        query.display_id = Some(d);
+                                        exit = MobileH264Exit::SwitchDisplay(query);
+                                        break;
+                                    }
+                                }
+                                let mut fwd = val.as_object().cloned().unwrap_or_default();
+                                if let Some(kbps) = fwd.get("bitrate_kbps").and_then(Value::as_u64) {
+                                    fwd.insert(
+                                        "bitrate_bps".to_owned(),
+                                        json!(kbps.clamp(500, 32_000) * 1000),
+                                    );
+                                }
+                                let _ = handle.cmd_tx.try_send(Value::Object(fwd).to_string());
+                            }
+                            "input" => {
+                                let payload = val.get("payload").cloned().unwrap_or_else(|| json!({}));
+                                let params = normalize_mobile_input_params(&payload, active_did);
+                                let _ = handle.cmd_tx.try_send(
+                                    json!({
+                                        "type": "input",
+                                        "payload": params,
+                                    })
+                                    .to_string(),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                        exit = MobileH264Exit::Closed;
+                        break;
+                    }
+                    Some(Ok(Message::Binary(_))) => {}
+                }
+            }
+        }
+    }
+
+    let _ = handle.cmd_tx.try_send(json!({"type":"stop"}).to_string());
+    drop(handle);
+    let dev_clone = devices.clone();
+    let dev_id_clone = device_id.clone();
+    tokio::spawn(async move {
+        let _ = dev_clone
+            .call_control_command(
+                &dev_id_clone,
+                "screen.stream.stop",
+                json!({ "streamId": stream_id }),
+                Duration::from_secs(2),
+            )
+            .await;
+    });
+
+    drop(text_tx);
+    drop(video_tx);
+    let ws_tx = writer_task.await.ok()?;
+    Some((exit, ws_tx, ws_rx))
+}
+
+async fn bridge_ws_and_mobile_device(
+    socket: WebSocket,
+    devices: DeviceHub,
+    device_id: String,
+    label: DeviceStreamLabel,
+    mut query: ControlStreamQuery,
+) {
+    let (mut ws_tx, mut ws_rx) = socket.split();
+
+    loop {
+        let want_h264 = !query
+            .codec
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case("jpeg"));
+        if !want_h264 {
+            break;
+        }
+        let Some((stream_id, handle)) =
+            try_open_mobile_h264_uplink(&devices, &device_id, &query).await
+        else {
+            break;
+        };
+        let Some((exit, returned_tx, returned_rx)) = run_mobile_h264_relay(
+            ws_tx,
+            ws_rx,
+            stream_id,
+            handle,
+            devices.clone(),
+            device_id.clone(),
+            label.clone(),
+            query.clone(),
+        )
+        .await
+        else {
+            return;
+        };
+        ws_tx = returned_tx;
+        ws_rx = returned_rx;
+        match exit {
+            MobileH264Exit::Closed => return,
+            MobileH264Exit::SwitchDisplay(next_q) => {
+                query = next_q;
+                continue;
+            }
+            MobileH264Exit::SwitchToJpeg(next_q) => {
+                query = next_q;
+                break;
+            }
+        }
+    }
+
+    let (out_tx, mut out_rx) = mpsc::channel::<Message>(10);
+    let (writer_closed_tx, mut writer_closed_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let writer_task = tokio::spawn(async move {
+        let mut ping_ticker = tokio::time::interval(WS_PING_INTERVAL);
+        ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ping_ticker.tick().await;
+        loop {
+            tokio::select! {
+                maybe_msg = out_rx.recv() => {
+                    let Some(msg) = maybe_msg else { break };
+                    match tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.send(msg)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) | Err(_) => break,
+                    }
+                }
+                _ = ping_ticker.tick() => {
+                    match tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.send(Message::Ping(Vec::new().into()))).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) | Err(_) => break,
+                    }
+                }
+            }
+        }
+        let _ = writer_closed_tx.send(());
+    });
+
+    let cfg = Arc::new(Mutex::new(MobileStreamConfig::from_query(&query)));
+    let wake = Arc::new(Notify::new());
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+
+    let init_did = { cfg.lock().await.display_id };
+    let _ = out_tx
+        .send(Message::Text(
+            json!({
+                "type": "meta",
+                "assetId": label.id,
+                "name": label.name,
+                "kind": label.kind,
+                "platform": label.platform,
+                "codec": "jpeg",
+                "displayId": init_did,
+                "source": "ws_bridge",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await;
+
+    let cap_cfg = Arc::clone(&cfg);
+    let cap_wake = Arc::clone(&wake);
+    let cap_tx = out_tx.clone();
+    let cap_devices = devices.clone();
+    let cap_dev_id = device_id.clone();
+    let cap_label = label.clone();
+
+    let capture_task = tokio::spawn(async move {
+        let mut last_meta_json = String::new();
+        let mut last_sessions_json = String::new();
+        let mut last_fp: Option<u64> = None;
+        let mut idle_streak: u32 = 0;
+        let mut last_error: Option<(String, Instant)> = None;
+
+        push_mobile_virtual_sessions(&cap_devices, &cap_dev_id, &cap_tx, &mut last_sessions_json)
+            .await;
+        let mut last_aux_refresh = Instant::now();
+
+        loop {
+            if *stop_rx.borrow() || cap_tx.is_closed() {
+                break;
+            }
+            let snapshot = {
+                let mut guard = cap_cfg.lock().await;
+                let s = guard.clone();
+                guard.force_frame = false;
+                s
+            };
+            let interval_ms = (1000 / u64::from(snapshot.fps.clamp(1, 15))).max(65);
+
+            if snapshot.force_frame || last_aux_refresh.elapsed() >= Duration::from_secs(3) {
+                push_mobile_virtual_sessions(
+                    &cap_devices,
+                    &cap_dev_id,
+                    &cap_tx,
+                    &mut last_sessions_json,
+                )
+                .await;
+                last_aux_refresh = Instant::now();
+            }
+
+            let cap_params = json!({
+                "displayId": snapshot.display_id,
+                "maxLongEdge": snapshot.max_edge,
+                "quality": snapshot.quality,
+            });
+            let delay = match cap_devices
+                .call_control_command(
+                    &cap_dev_id,
+                    "screen.capture",
+                    cap_params,
+                    Duration::from_secs(8),
+                )
+                .await
+            {
+                Ok(res) => {
+                    last_error = None;
+                    let screen_w = pick_u32_field(&res, &["screenWidth", "screen_width", "width"]);
+                    let screen_h =
+                        pick_u32_field(&res, &["screenHeight", "screen_height", "height"]);
+                    let image_w = pick_u32_field(&res, &["imageWidth", "width"]);
+                    let image_h = pick_u32_field(&res, &["imageHeight", "height"]);
+                    let active_did = res
+                        .get("displayId")
+                        .or_else(|| res.get("display_id"))
+                        .and_then(Value::as_i64)
+                        .unwrap_or(i64::from(snapshot.display_id));
+
+                    let meta_msg = json!({
+                        "type": "meta",
+                        "assetId": cap_label.id,
+                        "name": cap_label.name,
+                        "kind": cap_label.kind,
+                        "platform": cap_label.platform,
+                        "codec": "jpeg",
+                        "screenWidth": screen_w,
+                        "screenHeight": screen_h,
+                        "imageWidth": image_w,
+                        "imageHeight": image_h,
+                        "display": Value::Null,
+                        "displayId": active_did,
+                        "source": if active_did > 0 { "android_virtual" } else { "android_main" },
+                    });
+                    let meta_key = meta_msg.to_string();
+                    if meta_key != last_meta_json {
+                        last_meta_json = meta_key;
+                        let _ = cap_tx.try_send(Message::Text(meta_msg.to_string().into()));
+                    }
+
+                    if let Some(bytes) = extract_mobile_frame_bytes(&res) {
+                        let fp = mobile_frame_fingerprint(&bytes);
+                        if snapshot.force_frame || last_fp != Some(fp) {
+                            last_fp = Some(fp);
+                            idle_streak = 0;
+                            match cap_tx.try_send(Message::Binary(Bytes::from(bytes))) {
+                                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                                Err(mpsc::error::TrySendError::Closed(_)) => break,
+                            }
+                        } else {
+                            idle_streak = idle_streak.saturating_add(1);
+                        }
+                    }
+
+                    let effective_ms = if idle_streak >= 10 {
+                        interval_ms.max(600)
+                    } else {
+                        interval_ms
+                    };
+                    Duration::from_millis(effective_ms)
+                }
+                Err(err) => {
+                    let should_emit = match &last_error {
+                        Some((prev, at)) => prev != &err || at.elapsed() >= Duration::from_secs(10),
+                        None => true,
+                    };
+                    if should_emit {
+                        last_error = Some((err.clone(), Instant::now()));
+                        let _ = cap_tx.try_send(Message::Text(
+                            json!({ "type": "error", "message": err }).to_string().into(),
+                        ));
+                    }
+                    Duration::from_millis(2000)
+                }
+            };
+
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = cap_wake.notified() => {}
+                _ = stop_rx.changed() => break,
+            }
+        }
+    });
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut writer_closed_rx => break,
+            ws_msg = ws_rx.next() => {
+                match ws_msg {
+                    Some(Ok(Message::Text(text))) => {
+                        let Ok(val) = serde_json::from_str::<Value>(text.as_str()) else {
+                            continue;
+                        };
+                        match val.get("type").and_then(Value::as_str).unwrap_or("") {
+                            "config" => {
+                                let mut guard = cfg.lock().await;
+                                if let Some(did) = val.get("display_id").or_else(|| val.get("displayId")).and_then(Value::as_i64) {
+                                    guard.display_id = (did as i32).max(0);
+                                }
+                                if let Some(me) = val.get("max_edge").and_then(Value::as_u64) {
+                                    guard.max_edge = (me as u32).clamp(320, 2400);
+                                }
+                                if let Some(q) = val.get("quality").and_then(Value::as_u64) {
+                                    guard.quality = (q as u8).clamp(30, 95);
+                                }
+                                if let Some(fps) = val.get("fps").and_then(Value::as_u64) {
+                                    guard.fps = (fps as u32).clamp(1, 15);
+                                }
+                                guard.force_frame = true;
+                                drop(guard);
+                                wake.notify_one();
+                            }
+                            "refresh" => {
+                                {
+                                    let mut guard = cfg.lock().await;
+                                    guard.force_frame = true;
+                                }
+                                wake.notify_one();
+                            }
+                            "input" => {
+                                let payload = val.get("payload").cloned().unwrap_or_else(|| json!({}));
+                                let cur_did = { cfg.lock().await.display_id };
+                                let params = normalize_mobile_input_params(&payload, cur_did);
+                                let dev_hub = devices.clone();
+                                let dev_id = device_id.clone();
+                                let tx = out_tx.clone();
+                                let wake_clone = Arc::clone(&wake);
+                                let cfg_clone = Arc::clone(&cfg);
+                                tokio::spawn(async move {
+                                    if let Err(err) = dev_hub
+                                        .call_control_command(
+                                            &dev_id,
+                                            "ui.action",
+                                            params,
+                                            Duration::from_secs(6),
+                                        )
+                                        .await
+                                    {
+                                        let _ = tx.try_send(Message::Text(
+                                            json!({
+                                                "type": "input_error",
+                                                "message": err,
+                                            })
+                                            .to_string()
+                                            .into(),
+                                        ));
+                                    } else {
+                                        tokio::time::sleep(Duration::from_millis(70)).await;
+                                        {
+                                            let mut guard = cfg_clone.lock().await;
+                                            guard.force_frame = true;
+                                        }
+                                        wake_clone.notify_one();
+                                    }
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(Message::Binary(_))) => {}
+                }
+            }
+        }
+    }
+
+    let _ = stop_tx.send(true);
+    capture_task.abort();
+    drop(out_tx);
+    let _ = writer_task.await;
+}
+
+// ============================================================================
+// Standalone Invite-Code Remote Control Endpoints (Zero Mesh Discovery)
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+pub struct RefreshControlInviteBody {
+    pub kind: ControlInviteKind,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateControlInviteBody {
+    pub kind: ControlInviteKind,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ConnectControlByCodeBody {
+    pub code: String,
+}
+
+/// `GET /api/control/invites`
+/// Returns the host's standalone remote control invites (`one_time` and `permanent`),
+/// locally unsealed with this device's Ed25519 secret key.
+pub async fn get_control_invites(
+    Extension(mesh): Extension<MeshManager>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !is_true_local_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机原生客户端查看或管理本机远控邀请码",
+        ));
+    }
+    let resp = mesh
+        .get_control_invites()
+        .await
+        .map_err(|msg| ApiError::new(StatusCode::BAD_GATEWAY, msg))?;
+    Ok(Json(
+        serde_json::to_value(resp).unwrap_or_else(|_| json!({})),
+    ))
+}
+
+/// `POST /api/control/invites/refresh`
+/// Creates or manually refreshes either the `one_time` or `permanent` standalone remote control
+/// invite code. Manually refreshing `permanent` immediately revokes older active sessions.
+pub async fn refresh_control_invite(
+    Extension(mesh): Extension<MeshManager>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !is_true_local_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机原生客户端刷新本机远控邀请码",
+        ));
+    }
+    let bytes = axum::body::to_bytes(req.into_body(), 16 * 1024)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid body: {e}")))?;
+    let body: RefreshControlInviteBody = serde_json::from_slice(&bytes)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid json: {e}")))?;
+    let inv = mesh
+        .refresh_control_invite(body.kind)
+        .await
+        .map_err(|msg| ApiError::new(StatusCode::BAD_GATEWAY, msg))?;
+    Ok(Json(
+        serde_json::to_value(inv).unwrap_or_else(|_| json!({})),
+    ))
+}
+
+/// `PATCH /api/control/invites`
+/// Enables or disables a standalone remote control invite (`permanent` or `one_time`).
+pub async fn update_control_invite(
+    Extension(mesh): Extension<MeshManager>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !is_true_local_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机原生客户端启停本机远控邀请码",
+        ));
+    }
+    let bytes = axum::body::to_bytes(req.into_body(), 16 * 1024)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid body: {e}")))?;
+    let body: UpdateControlInviteBody = serde_json::from_slice(&bytes)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid json: {e}")))?;
+    let inv = mesh
+        .set_control_invite_enabled(body.kind, body.enabled)
+        .await
+        .map_err(|msg| ApiError::new(StatusCode::BAD_GATEWAY, msg))?;
+    Ok(Json(
+        serde_json::to_value(inv).unwrap_or_else(|_| json!({})),
+    ))
+}
+
+/// `GET /api/control/events` (SSE)
+/// Real-time push stream for local UI: delivers one-time invite auto-rotation, inbound/outbound
+/// control session connect/revoke events, and Mesh group updates.
+pub async fn control_events_sse(
+    Extension(mesh): Extension<MeshManager>,
+    req: Request,
+) -> Result<Response, ApiError> {
+    if !is_true_local_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机客户端订阅远控事件流",
+        ));
+    }
+    let rx = mesh.subscribe_control_events();
+    let stream = futures::stream::unfold(rx, |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok(val) => {
+                    let event_type = val
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("control_event");
+                    let ev = SseEvent::default()
+                        .event(event_type)
+                        .data(val.to_string());
+                    return Some((Ok::<SseEvent, Infallible>(ev), rx));
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+    Ok(Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(20)))
+        .into_response())
+}
+
+/// `POST /api/control/connect-code`
+/// Redeems a standalone remote control invite code (`RC1-...` or `RCP-...`) and creates an
+/// ephemeral in-memory session without adding the target host to Mesh discovery.
+pub async fn connect_control_by_code(
+    Extension(mesh): Extension<MeshManager>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !is_true_local_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机原生客户端使用远控邀请码连接主机",
+        ));
+    }
+    let bytes = axum::body::to_bytes(req.into_body(), 16 * 1024)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid body: {e}")))?;
+    let body: ConnectControlByCodeBody = serde_json::from_slice(&bytes)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid json: {e}")))?;
+    let code = body.code.trim();
+    if code.is_empty() || code.len() > 128 {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "请输入有效的远控邀请码"));
+    }
+    let session = mesh
+        .connect_control_by_code(code)
+        .await
+        .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?;
+    Ok(Json(json!({
+        "ok": true,
+        "session": session,
+    })))
+}
+
+/// `GET /api/control/sessions`
+/// Lists active inbound and outbound standalone remote control sessions.
+pub async fn list_control_sessions(
+    Extension(mesh): Extension<MeshManager>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !is_true_local_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机原生客户端查看远控会话列表",
+        ));
+    }
+    let (inbound, outbound, hub_sessions) = mesh
+        .list_control_sessions()
+        .await
+        .map_err(|msg| ApiError::new(StatusCode::BAD_GATEWAY, msg))?;
+    Ok(Json(json!({
+        "inbound": inbound,
+        "outbound": outbound,
+        "hub_sessions": hub_sessions,
+    })))
+}
+
+/// `DELETE /api/control/sessions/{session_id}`
+/// Disconnects and revokes a standalone remote control session (from either host or controller).
+pub async fn close_control_session(
+    Extension(mesh): Extension<MeshManager>,
+    Path(session_id): Path<String>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !is_true_local_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机原生客户端断开远控会话",
+        ));
+    }
+    let clean = session_id.trim();
+    if clean.is_empty() || clean.len() > 128 {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "无效的 session_id"));
+    }
+    mesh.close_control_session(clean)
+        .await
+        .map_err(|msg| ApiError::new(StatusCode::BAD_GATEWAY, msg))?;
+    Ok(Json(json!({ "ok": true, "session_id": clean })))
+}
+
+/// `POST /api/control/sessions/{session_id}/invoke`
+/// Executes an `astmora-control` RPC action over a standalone invite-code session.
+pub async fn invoke_control_session(
+    Extension(mesh): Extension<MeshManager>,
+    Path(session_id): Path<String>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !is_true_local_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机客户端调用远控会话指令",
+        ));
+    }
+    let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid body: {e}")))?;
+    let body: InvokeControlBody = serde_json::from_slice(&bytes)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid json: {e}")))?;
+    let action = body.action.trim().to_owned();
+    if action.is_empty() {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "action 不能为空"));
+    }
+    let timeout = Duration::from_millis(body.timeout_ms.unwrap_or(25_000).clamp(1_000, 120_000));
+    let params = if body.params.is_null() {
+        json!({})
+    } else {
+        body.params
+    };
+    let rpc = ControlRpcRequest {
+        action: action.clone(),
+        params,
+        ai: body.ai,
+    };
+    let resp = mesh
+        .invoke_control_rpc_by_session(&session_id, rpc, timeout)
+        .await
+        .map_err(|err| ApiError::new(StatusCode::BAD_GATEWAY, err))?;
+    if !resp.ok {
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            resp.error.unwrap_or_else(|| format!("执行 {action} 失败")),
+        ));
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "session_id": session_id,
+        "action": action,
+        "result": resp.result,
+    })))
+}
+
+/// `GET /api/control/sessions/{session_id}/screen/stream` (WebSocket)
+/// Streams live hardware H.264/JPEG frames and interactive inputs over a standalone invite-code
+/// remote control session (`ALPN_CONTROL` with signed ticket auth, zero Mesh discovery).
+pub async fn control_session_stream_ws(
+    Extension(mesh): Extension<MeshManager>,
+    mesh_peer: Option<Extension<MeshPeerContext>>,
+    Path(session_id): Path<String>,
+    Query(query): Query<ControlStreamQuery>,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Result<Response, ApiError> {
+    if mesh_peer.is_some() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机客户端打开远控邀请码画面流",
+        ));
+    }
+    let ws = ws.map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let session = mesh
+        .get_outbound_control_session_view(&session_id)
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "远控会话不存在或已断开，请重新输入邀请码",
+            )
+        })?;
+    let start = build_stream_start(&query);
+    let os = normalize_os(&session.host_os);
+    let label = DeviceStreamLabel {
+        id: session.session_id.clone(),
+        name: if session.host_name.trim().is_empty() {
+            session.host_node_id.chars().take(12).collect()
+        } else {
+            session.host_name.clone()
+        },
+        kind: if is_mobile_os(&os) {
+            "phone".to_owned()
+        } else {
+            "desktop".to_owned()
+        },
+        platform: os,
+    };
+
+    Ok(ws
+        .on_upgrade(move |socket| async move {
+            match mesh.open_control_stream_by_session(&session_id, start).await {
+                Ok(stream) => {
+                    let (send, recv) = stream.into_split();
+                    bridge_ws_and_control_stream(socket, send, recv, label).await;
+                }
+                Err(err) => {
+                    send_ws_fatal_error(socket, err).await;
+                }
+            }
+        })
+        .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::devices::DeviceCapabilities;
+    use axum::{
+        body::Body,
+        http::{Method, Request},
+        routing::{get, post},
+        Router,
+    };
+    use tower::ServiceExt;
+
+    fn test_control_router() -> (Router, DeviceHub, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::config::ConfigStore::in_memory().expect("config store");
+        let mesh = MeshManager::new(store, dir.path().join("mesh-home"));
+        let devices = DeviceHub::in_memory().expect("device hub");
+        let app = Router::new()
+            .route("/api/control/devices", get(list_devices))
+            .route("/api/control/devices/{id}/invoke", post(invoke_device))
+            .layer(Extension(mesh))
+            .with_state(devices.clone());
+        (app, devices, dir)
+    }
+
+    #[tokio::test]
+    async fn control_devices_lists_local_host_without_moralink() {
+        let (app, _devices, _dir) = test_control_router();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/control/devices")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let val: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(val["enabled"], true);
+        let devices = val["devices"].as_array().expect("devices array");
+        assert!(!devices.is_empty());
+        assert_eq!(devices[0]["source"], "control");
+        assert_eq!(devices[0]["is_local"], true);
+        assert_eq!(devices[0]["online"], true);
+    }
+
+    #[tokio::test]
+    async fn control_invoke_local_device_info_and_takeover_roundtrip() {
+        let (app, _devices, _dir) = test_control_router();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/control/devices/local/invoke")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "action": "device.info", "params": {} }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let val: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(val["ok"], true);
+        assert!(val["result"]["platform"].as_str().is_some());
+    }
+
+    #[tokio::test]
+    async fn control_lists_and_invokes_connected_android_control_bridge() {
+        let (app, devices, _dir) = test_control_router();
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let _guard = devices
+            .register_connection_with_caps(
+                "android-test-phone",
+                "mobile",
+                Some("android"),
+                Some("Xiaomi 2206122SC"),
+                Some("10.123.45.11"),
+                DeviceCapabilities {
+                    control: true,
+                    interactive: true,
+                    ..Default::default()
+                },
+                tx,
+            )
+            .unwrap();
+
+        let list_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/control/devices")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_bytes = axum::body::to_bytes(list_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let list_val: Value = serde_json::from_slice(&list_bytes).unwrap();
+        let devs = list_val["devices"].as_array().unwrap();
+        let phone = devs
+            .iter()
+            .find(|d| d["id"] == "android-test-phone")
+            .expect("android phone listed");
+        assert_eq!(phone["kind"], "phone");
+        assert_eq!(phone["host_platform"], "android");
+        assert_eq!(phone["source"], "control");
+        assert_eq!(phone["h264_supported"], true);
+        assert_eq!(phone["transport"], "ws_bridge");
+
+        // Mock the Android bridge responding to `device.status` over /ws.
+        let hub_reply = devices.clone();
+        tokio::spawn(async move {
+            let raw = rx.recv().await.expect("device_command frame");
+            let frame: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(frame["type"], "device_command");
+            assert_eq!(frame["command"], "device.status");
+            let req_id = frame["requestId"].as_str().unwrap();
+            hub_reply.resolve_command_result(
+                req_id,
+                true,
+                json!({
+                    "ok": true,
+                    "model": "2206122SC",
+                    "shellPrivileged": true,
+                    "accessibilityConnected": true
+                }),
+            );
+        });
+
+        let inv_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/control/devices/android-test-phone/invoke")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "action": "device.status", "params": {} }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(inv_resp.status(), StatusCode::OK);
+        let inv_bytes = axum::body::to_bytes(inv_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let inv_val: Value = serde_json::from_slice(&inv_bytes).unwrap();
+        assert_eq!(inv_val["ok"], true);
+        assert_eq!(inv_val["result"]["model"], "2206122SC");
+        assert_eq!(inv_val["result"]["shellPrivileged"], true);
+    }
+}

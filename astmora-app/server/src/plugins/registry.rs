@@ -20,7 +20,7 @@ use super::{
         AddMarketSourceRequest, PluginMarketResponse, PluginMarketSource, PluginRecord,
         PluginSummaryStats, PluginTone, UpdatePluginConfigRequest, UpsertSkillPluginRequest,
     },
-    skill_plugins::SkillPluginManager,
+    skill_plugins::{BundledPluginUi, SkillPluginManager},
 };
 
 #[derive(Clone)]
@@ -211,5 +211,17 @@ impl PluginRegistry {
         blueprint_id: &str,
     ) -> Result<(AgentBlueprint, Vec<String>), String> {
         self.market.install_blueprint(source_id, blueprint_id).await
+    }
+
+    pub fn bundle_ui_html(&self, id: &str) -> Result<BundledPluginUi, String> {
+        self.skill.bundle_ui_html(id)
+    }
+
+    pub fn read_ui_asset(
+        &self,
+        id: &str,
+        rel_path: &str,
+    ) -> Result<(Vec<u8>, &'static str), String> {
+        self.skill.read_ui_asset(id, rel_path)
     }
 }

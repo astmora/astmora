@@ -1834,6 +1834,7 @@ pub async fn run_mcp_stdio_bridge(url: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
 pub fn socket_url(base: &str) -> Result<String, String> {
     socket_url_with_token(base, None)
 }
@@ -3896,6 +3897,7 @@ pub(crate) fn ensure_device(path: &Path) -> Result<(String, String), String> {
     Ok((identity.stable_device_id(), identity.name))
 }
 
+#[cfg(test)]
 fn valid_id(id: &str) -> bool {
     (1..=80).contains(&id.len())
         && id

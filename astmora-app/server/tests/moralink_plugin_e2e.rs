@@ -40,7 +40,6 @@ use astmora_server::{
     },
     memory::MemoryStore,
     moralink::MoraLinkBridge,
-    projects::ProjectStore,
     runtime::{AssembleOptions, CompactPolicy, Runtime, RuntimeEvent, TurnRequest},
 };
 
@@ -624,7 +623,7 @@ async fn moralink_core_external_plugin_powers_devices_files_and_agent_hands() {
     let tasks = HubTaskStore::from_shared(paths.clone(), shared_db.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared_db.clone()).unwrap();
-    let projects = ProjectStore::from_shared(shared_db.clone(), None).unwrap();
+    let shared_db_state = shared_db.clone();
     let config = ConfigStore::from_shared(shared_db.clone()).unwrap();
     let credentials = CredentialStore::from_shared(paths.data_dir(), shared_db.clone()).unwrap();
     let capabilities = CapabilityRegistry::discover(&ws);
@@ -699,7 +698,7 @@ async fn moralink_core_external_plugin_powers_devices_files_and_agent_hands() {
             workspace_root: ws,
             bus,
             devices,
-            projects,
+            shared_db: shared_db_state,
             config,
         },
         browser,
@@ -1270,7 +1269,7 @@ async fn moralink_reports_unsupported_when_cli_is_missing() {
     let tasks = HubTaskStore::from_shared(paths.clone(), shared_db.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared_db.clone()).unwrap();
-    let projects = ProjectStore::from_shared(shared_db.clone(), None).unwrap();
+    let shared_db_state = shared_db.clone();
     let config = ConfigStore::from_shared(shared_db.clone()).unwrap();
     let credentials = CredentialStore::from_shared(paths.data_dir(), shared_db.clone()).unwrap();
     let capabilities = CapabilityRegistry::discover(&ws);
@@ -1325,7 +1324,7 @@ async fn moralink_reports_unsupported_when_cli_is_missing() {
             workspace_root: ws,
             bus,
             devices,
-            projects,
+            shared_db: shared_db_state,
             config,
         },
         browser,

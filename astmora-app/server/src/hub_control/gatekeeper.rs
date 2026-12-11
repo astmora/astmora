@@ -1,34 +1,43 @@
 use std::{
     collections::{HashMap, HashSet},
-    path::Path,
-    sync::{Arc, Mutex, RwLock},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, RwLock, Weak,
+    },
     time::{Duration, Instant},
 };
 
 use chrono::Utc;
-use serde_json::json;
-use tokio::sync::broadcast;
+use serde_json::{json, Value};
+use tokio::sync::{broadcast, Notify};
 use uuid::Uuid;
 
 use crate::{
-    bus::{AttentionBus, BusGatekeeperBridge, ChoiceCard, ChoiceStatus, GatekeeperState},
+    bus::{
+        notices::{AttentionLevel, NewNotice, ServiceNoticeLevel},
+        AttentionBus, BusGatekeeperBridge, ChoiceCard, ChoiceStatus, GatekeeperState,
+    },
     config::ConfigStore,
     devices::DeviceHub,
     domain::{
-        hub_mind_role_goal, is_hub_mind_session_id, DomainError, HotSession, SessionEngine,
-        SessionKind, SessionStatus, SharedSqlite, HUB_AGENT_ID, HUB_MIND_SESSION_IDS,
-        MAIN_SESSION_ID, MIND_OPS_SESSION_ID,
+        hub_mind_role_goal, hub_mind_short_label, is_hub_mind_session_id, DomainError, HotSession,
+        HubBrainRole, HubForkRole, SessionEngine, SessionKind, SessionStatus, SharedSqlite,
+        BRAIN_OPS_SESSION_ID, HUB_AGENT_ID, HUB_MIND_SESSION_IDS, MAIN_SESSION_ID,
+        RETIRED_HUB_MIND_SESSION_IDS,
     },
-    issues::autonomy::IssueAutonomyCoordinator,
     plugins::PluginRegistry,
-    projects::ProjectEngine,
     runtime::{
-        ApprovalRequest, BroadcastEvent, RiskLevel, Runtime, RuntimeEvent, ToolProvider,
-        TurnOutcome, TurnRequest,
+        ApprovalRequest, BroadcastEvent, ForkRunStatus, RiskLevel, Runtime, RuntimeEvent,
+        ToolProvider, TurnOutcome, TurnRequest,
     },
     triad::TriadService,
 };
 
+use super::directives::{
+    CreateDirectiveInput, DirectiveStatus, DirectiveStore, EnqueueMainEventInput,
+    HubDirectiveRecord, MainEventKind, MainEventRecord, MainEventSeverity,
+};
 use super::store::{
     HubAutonomyPersistedState, HubAutonomyPolicy, HubDecisionKind, HubDecisionRecord,
     HubDecisionStatus, HubDecisionStore, HubGatekeeperPolicy,
@@ -36,6 +45,27 @@ use super::store::{
 use super::tools::HubControlToolProvider;
 
 const INCIDENT_COOLDOWN_SECS: u64 = 600;
+
+fn is_silent_background_source(source: &str) -> bool {
+    let s = source.trim();
+    s.starts_with("autonomy_") || s == "sensor_anomaly"
+}
+
+fn resolve_directive_event_severity(
+    directive_source: &str,
+    status: DirectiveStatus,
+    urgent: bool,
+) -> MainEventSeverity {
+    if urgent || status == DirectiveStatus::WaitingDecision {
+        MainEventSeverity::Urgent
+    } else if status == DirectiveStatus::Failed {
+        MainEventSeverity::Normal
+    } else if is_silent_background_source(directive_source) {
+        MainEventSeverity::Silent
+    } else {
+        MainEventSeverity::Normal
+    }
+}
 
 struct InFlightKeyGuard {
     inner: Arc<HubControlInner>,
@@ -163,23 +193,72 @@ pub(super) struct HubControlInner {
     pub bus: AttentionBus,
     pub config: ConfigStore,
     pub decisions: HubDecisionStore,
+    pub directives: DirectiveStore,
     pub plugins: PluginRegistry,
-    pub projects: ProjectEngine,
-    pub autonomy: IssueAutonomyCoordinator,
+    pub workspace_root: PathBuf,
     pub devices: DeviceHub,
     pub triad: TriadService,
+    pub(super) autonomy_kernel: RwLock<Option<crate::autonomy::AutonomyKernel>>,
     policy: RwLock<HubGatekeeperPolicy>,
     pub(super) autonomy_policy: RwLock<HubAutonomyPolicy>,
     pub(super) autonomy_state: Mutex<HubAutonomyPersistedState>,
-    pub(super) active_autonomy_run: Mutex<Option<super::autonomy::ActiveAutonomyRun>>,
-    pub(super) autonomy_cycle_lock: Arc<tokio::sync::Mutex<()>>,
+    bus_notify: Arc<Notify>,
+    active_brain_directives: Mutex<HashMap<String, String>>,
+    active_internal_brain_turns: Mutex<HashSet<String>>,
+    main_digest_in_flight: AtomicBool,
+    main_digest_retry: Mutex<(u32, Option<Instant>)>,
     in_flight_keys: Mutex<HashSet<String>>,
     incident_cooldowns: Mutex<HashMap<String, Instant>>,
     approval_reviewing: Mutex<HashSet<String>>,
     approval_escalated_meta: Mutex<HashMap<String, (Option<String>, Option<String>)>>,
-    pub(super) dirty_repo_cache: Mutex<Option<(Instant, Vec<super::autonomy::DirtyRepoDebt>)>>,
     pub(super) router_quota_cache:
         Mutex<Option<(Instant, Option<super::router_quota::RouterQuotaSnapshot>)>>,
+    pub(super) dirty_repo_cache: Mutex<Option<(Instant, Vec<super::sensor::DirtyRepoDebt>)>>,
+    last_anomaly_scan_at: Mutex<Option<Instant>>,
+    last_anomaly_dispatch_at: Mutex<Option<Instant>>,
+    anomaly_scan_in_flight: AtomicBool,
+}
+
+struct DirectiveExecutionGuard {
+    svc: HubControlService,
+    brain_sid: String,
+    directive_id: String,
+}
+
+impl Drop for DirectiveExecutionGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.svc.0.active_brain_directives.lock() {
+            if map.get(&self.brain_sid).is_some_and(|v| v == &self.directive_id) {
+                map.remove(&self.brain_sid);
+            }
+        }
+        self.svc.emit_brains_updated();
+        self.svc.notify_directive_bus();
+    }
+}
+
+struct InternalBrainTurnGuard {
+    svc: HubControlService,
+    brain_sid: String,
+}
+
+impl Drop for InternalBrainTurnGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.svc.0.active_internal_brain_turns.lock() {
+            set.remove(&self.brain_sid);
+        }
+    }
+}
+
+struct DigestFlagGuard {
+    svc: HubControlService,
+}
+
+impl Drop for DigestFlagGuard {
+    fn drop(&mut self) {
+        self.svc.0.main_digest_in_flight.store(false, Ordering::SeqCst);
+        self.svc.notify_directive_bus();
+    }
 }
 
 impl HubControlService {
@@ -190,43 +269,49 @@ impl HubControlService {
         bus: AttentionBus,
         config: ConfigStore,
         plugins: PluginRegistry,
-        projects: ProjectEngine,
-        autonomy: IssueAutonomyCoordinator,
+        workspace_root: PathBuf,
         devices: DeviceHub,
         triad: TriadService,
     ) -> Result<Self, DomainError> {
-        let decisions = HubDecisionStore::from_shared(db)?;
+        let decisions = HubDecisionStore::from_shared(db.clone())?;
+        let directives = DirectiveStore::from_shared(db)?;
         let initial_policy = HubDecisionStore::load_policy(&config);
         let initial_autonomy_policy = HubDecisionStore::load_autonomy_policy(&config);
         let initial_autonomy_state = HubDecisionStore::load_autonomy_state(&config);
-        autonomy.set_hub_only_orchestration(initial_autonomy_policy.hub_only_orchestration);
         triad.set_hub_only_orchestration(initial_autonomy_policy.hub_only_orchestration);
         Ok(Self(Arc::new(HubControlInner {
             runtime,
             bus,
             config,
             decisions,
+            directives,
             plugins,
-            projects,
-            autonomy,
+            workspace_root,
             devices,
             triad,
+            autonomy_kernel: RwLock::new(None),
             policy: RwLock::new(initial_policy),
             autonomy_policy: RwLock::new(initial_autonomy_policy),
             autonomy_state: Mutex::new(initial_autonomy_state),
-            active_autonomy_run: Mutex::new(None),
-            autonomy_cycle_lock: Arc::new(tokio::sync::Mutex::new(())),
+            bus_notify: Arc::new(Notify::new()),
+            active_brain_directives: Mutex::new(HashMap::new()),
+            active_internal_brain_turns: Mutex::new(HashSet::new()),
+            main_digest_in_flight: AtomicBool::new(false),
+            main_digest_retry: Mutex::new((0, None)),
             in_flight_keys: Mutex::new(HashSet::new()),
             incident_cooldowns: Mutex::new(HashMap::new()),
             approval_reviewing: Mutex::new(HashSet::new()),
             approval_escalated_meta: Mutex::new(HashMap::new()),
-            dirty_repo_cache: Mutex::new(None),
             router_quota_cache: Mutex::new(None),
+            dirty_repo_cache: Mutex::new(None),
+            last_anomaly_scan_at: Mutex::new(None),
+            last_anomaly_dispatch_at: Mutex::new(None),
+            anomaly_scan_in_flight: AtomicBool::new(false),
         })))
     }
 
     pub fn workspace_root(&self) -> &Path {
-        &self.0.projects.workspace_root
+        &self.0.workspace_root
     }
 
     pub fn policy(&self) -> HubGatekeeperPolicy {
@@ -263,6 +348,10 @@ impl HubControlService {
         next: HubAutonomyPolicy,
     ) -> Result<HubAutonomyPolicy, DomainError> {
         let saved = HubDecisionStore::save_autonomy_policy(&self.0.config, next)?;
+        // Mirror the 4c auto-promotion kill switch into the autonomy kernel (pump 4c guard).
+        if let Some(kernel) = self.autonomy_kernel() {
+            kernel.set_auto_promote_long_term(saved.auto_promote_long_term);
+        }
         {
             let mut guard = self
                 .0
@@ -271,9 +360,6 @@ impl HubControlService {
                 .unwrap_or_else(|e| e.into_inner());
             *guard = saved.clone();
         }
-        self.0
-            .autonomy
-            .set_hub_only_orchestration(saved.hub_only_orchestration);
         self.0
             .triad
             .set_hub_only_orchestration(saved.hub_only_orchestration);
@@ -291,6 +377,425 @@ impl HubControlService {
 
     pub fn decisions(&self) -> &HubDecisionStore {
         &self.0.decisions
+    }
+
+    pub fn directives(&self) -> &DirectiveStore {
+        &self.0.directives
+    }
+
+    pub fn attach_autonomy_kernel(&self, kernel: crate::autonomy::AutonomyKernel) {
+        if let Ok(mut guard) = self.0.autonomy_kernel.write() {
+            *guard = Some(kernel);
+        }
+    }
+
+    pub fn autonomy_kernel(&self) -> Option<crate::autonomy::AutonomyKernel> {
+        self.0.autonomy_kernel.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn notify_directive_bus(&self) {
+        self.0.bus_notify.notify_one();
+    }
+
+    pub fn brains_status_payload(&self) -> Value {
+        let policy = self.autonomy_policy();
+        let brains = self.build_brain_status_views(&policy);
+        let running_brains = brains
+            .iter()
+            .filter(|b| b["running"].as_bool().unwrap_or(false))
+            .count();
+
+        let all_forks = self.0.runtime.list_forks(Some(HUB_AGENT_ID));
+        let mut finished_kept = 0usize;
+        let forks: Vec<Value> = all_forks
+            .into_iter()
+            .filter(|f| {
+                if f.status == ForkRunStatus::Running {
+                    true
+                } else if finished_kept < 12 {
+                    finished_kept += 1;
+                    true
+                } else {
+                    false
+                }
+            })
+            .map(|f| {
+                let role = HubForkRole::from_capability(f.capability.as_deref());
+                let label = role.map(HubForkRole::short_label).unwrap_or("并行任务");
+                json!({
+                    "session_id": f.session_id,
+                    "parent_session_id": f.parent_session_id,
+                    "role": role.map(HubForkRole::as_str),
+                    "label": label,
+                    "capability": f.capability,
+                    "goal": f.goal,
+                    "status": f.status,
+                    "running": f.status == ForkRunStatus::Running,
+                    "summary": f.summary,
+                    "error": f.error,
+                    "started_at": f.started_at,
+                    "finished_at": f.finished_at,
+                })
+            })
+            .collect();
+        let running_forks = forks
+            .iter()
+            .filter(|f| f["running"].as_bool().unwrap_or(false))
+            .count();
+
+        let shared_mem = self.0.runtime.shared_memory();
+        let mut recent_merges = shared_mem
+            .list_merges(HUB_AGENT_ID, MAIN_SESSION_ID, 10)
+            .unwrap_or_default();
+        let ops_merges = shared_mem
+            .list_merges(HUB_AGENT_ID, BRAIN_OPS_SESSION_ID, 10)
+            .unwrap_or_default();
+        if !ops_merges.is_empty() {
+            recent_merges.extend(ops_merges);
+            recent_merges.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+            recent_merges.truncate(10);
+        }
+        let shared_facts = shared_mem
+            .list_facts("intelligence-hub:main", 20)
+            .unwrap_or_default();
+        let unconsolidated_merges = shared_mem
+            .count_unconsolidated_merges(HUB_AGENT_ID, MAIN_SESSION_ID)
+            + shared_mem.count_unconsolidated_merges(HUB_AGENT_ID, BRAIN_OPS_SESSION_ID);
+
+        let active_count = running_brains + running_forks;
+        let active_directives = self.0.directives.list_active_directives().unwrap_or_default();
+        let pending_events_count = self.0.directives.count_pending_main_events();
+        json!({
+            "brains": brains,
+            "forks": forks,
+            "recent_merges": recent_merges,
+            "shared_facts": shared_facts,
+            "unconsolidated_merges": unconsolidated_merges,
+            "active_count": active_count,
+            "active_directives": active_directives,
+            "pending_events_count": pending_events_count,
+        })
+    }
+
+    pub fn emit_brains_updated(&self) {
+        self.0
+            .bus
+            .emit_hub_brains_updated(self.brains_status_payload());
+    }
+
+    pub fn dispatch_directive(
+        &self,
+        input: CreateDirectiveInput,
+    ) -> Result<HubDirectiveRecord, String> {
+        let rec = self.0.directives.enqueue_directive(input)?;
+        self.notify_directive_bus();
+        self.emit_brains_updated();
+        Ok(rec)
+    }
+
+    /// Dispatches a background autonomous directive only when `target_brain` is completely idle
+    /// (neither active in Runtime nor owning a queued/running directive), preventing duplicate piles.
+    pub fn dispatch_autonomous_directive_if_idle(
+        &self,
+        input: CreateDirectiveInput,
+    ) -> Result<Option<HubDirectiveRecord>, String> {
+        let canonical = HubBrainRole::from_session_id(&input.target_brain)
+            .map(HubBrainRole::session_id)
+            .ok_or_else(|| format!("invalid target_brain `{}`", input.target_brain))?;
+        let has_active_directive = self
+            .0
+            .directives
+            .list_active_directives()
+            .unwrap_or_default()
+            .into_iter()
+            .any(|d| d.target_brain == canonical);
+        let tracked_active = self
+            .0
+            .active_brain_directives
+            .lock()
+            .ok()
+            .is_some_and(|map| map.contains_key(canonical));
+        let runtime_active = self.0.runtime.is_session_active(HUB_AGENT_ID, canonical);
+        if has_active_directive || tracked_active || runtime_active {
+            return Ok(None);
+        }
+        self.dispatch_directive(input).map(Some)
+    }
+
+    /// Returns a cycle-safe (`Weak`) callback used by subsystems such as `AutonomyKernel` to route
+    /// background wakeups onto the unified 0-Token Directive Bus.
+    pub fn directive_dispatcher(
+        &self,
+    ) -> Arc<dyn Fn(CreateDirectiveInput) -> Result<Option<HubDirectiveRecord>, String> + Send + Sync>
+    {
+        let weak: Weak<HubControlInner> = Arc::downgrade(&self.0);
+        Arc::new(move |input| {
+            let Some(inner) = weak.upgrade() else {
+                return Err("hub control service dropped".to_owned());
+            };
+            HubControlService(inner).dispatch_autonomous_directive_if_idle(input)
+        })
+    }
+
+    /// Pure 0-Token anomaly scan: inspects open Triad circuits, unreachable gateways, and repeated
+    /// incident timeouts, dispatching a deduplicated `brain-ops` directive when real faults appear.
+    pub fn scan_and_dispatch_anomalies_now(&self) -> Option<HubDirectiveRecord> {
+        if self.0.runtime.is_draining() || self.0.runtime.is_shadow_mode() {
+            return None;
+        }
+        let policy = self.autonomy_policy();
+        if !policy.enabled {
+            return None;
+        }
+        let sensor = self.sense_system();
+        let mut anomalies: Vec<String> = Vec::new();
+        if !sensor.open_triad_circuits.is_empty()
+            && !sensor.llm_all_degraded
+            && policy.allow_auto_circuit_reset
+        {
+            for c in &sensor.open_triad_circuits {
+                anomalies.push(format!(
+                    "Triad 熔断打开：{}（{}，连续失败 {} 次）",
+                    c.agent_id, c.reason, c.consecutive_failures
+                ));
+            }
+        }
+        for alert in &sensor.health_alerts {
+            if alert.contains("LLM 网关不可达") {
+                anomalies.push(alert.clone());
+            }
+        }
+        if sensor.recent_incident_timeouts >= 3 {
+            anomalies.push(format!(
+                "近 24h 后台异常分诊超时 {} 次",
+                sensor.recent_incident_timeouts
+            ));
+        }
+        if anomalies.is_empty() {
+            return None;
+        }
+
+        let goal = format!(
+            "0-Token 系统异常传感器检测到以下真实异常，请在 `brain-ops` 职责内开展核查与自愈：\n{}\n\n\
+             执行要求：\n\
+             1. 若包含可恢复的 Triad 熔断且对应模型/网关已恢复，可用只读工具核查原因并视情调用 `hub_trigger_evolution(action=\"reset_circuit\", ...)` 复位；\n\
+             2. 若属于网关不可达或需人工介入的系统级阻塞，请勿盲目重试，直接通过 `directive_report(status=\"waiting_decision\", urgent=true, summary=...)` 上报主脑转交主人；\n\
+             3. 其余自愈处理完成后通过 `directive_report(status=\"done\", summary=...)` 收口。",
+            anomalies
+                .iter()
+                .map(|a| format!("- {a}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+
+        match self.dispatch_autonomous_directive_if_idle(CreateDirectiveInput {
+            target_brain: BRAIN_OPS_SESSION_ID.to_owned(),
+            title: "系统异常自动自愈巡检".to_owned(),
+            goal,
+            context: Some(json!({
+                "anomalies": anomalies,
+                "open_triad_circuits": sensor.open_triad_circuits.len(),
+                "recent_incident_timeouts": sensor.recent_incident_timeouts,
+            })),
+            priority: Some(85),
+            source: Some("sensor_anomaly".to_owned()),
+        }) {
+            Ok(Some(rec)) => {
+                if let Ok(mut guard) = self.0.last_anomaly_dispatch_at.lock() {
+                    *guard = Some(Instant::now());
+                }
+                tracing::info!(
+                    directive_id = %rec.id,
+                    "0-Token anomaly sensor dispatched brain-ops self-heal directive"
+                );
+                Some(rec)
+            }
+            Ok(None) => None,
+            Err(err) => {
+                tracing::warn!(%err, "0-Token anomaly sensor failed dispatching brain-ops directive");
+                None
+            }
+        }
+    }
+
+    fn maybe_scan_and_dispatch_system_anomalies(&self) {
+        if self.0.runtime.is_draining() || self.0.runtime.is_shadow_mode() {
+            return;
+        }
+        let policy = self.autonomy_policy();
+        if !policy.enabled {
+            return;
+        }
+        let scan_interval = Duration::from_secs(policy.sensor_interval_secs.max(60));
+        let heal_cooldown = Duration::from_secs(policy.self_heal_cooldown_secs.max(120));
+        {
+            let mut last_scan = self
+                .0
+                .last_anomaly_scan_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match *last_scan {
+                None => {
+                    *last_scan = Some(Instant::now());
+                    return;
+                }
+                Some(prev) if prev.elapsed() < scan_interval => return,
+                Some(_) => {
+                    *last_scan = Some(Instant::now());
+                }
+            }
+        }
+        let in_cooldown = self
+            .0
+            .last_anomaly_dispatch_at
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .is_some_and(|t| t.elapsed() < heal_cooldown);
+        if in_cooldown {
+            return;
+        }
+        if self
+            .0
+            .anomaly_scan_in_flight
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let svc = self.clone();
+        tokio::spawn(async move {
+            let svc_scan = svc.clone();
+            let _ = tokio::task::spawn_blocking(move || svc_scan.scan_and_dispatch_anomalies_now())
+                .await;
+            svc.0.anomaly_scan_in_flight.store(false, Ordering::SeqCst);
+        });
+    }
+
+    pub fn cancel_directive(&self, id: &str, reason: &str) -> Result<HubDirectiveRecord, String> {
+        let rec = self.0.directives.cancel_directive(id, reason)?;
+        let should_stop = self
+            .0
+            .active_brain_directives
+            .lock()
+            .ok()
+            .is_some_and(|map| map.get(&rec.target_brain).is_some_and(|cur| cur == &rec.id));
+        if should_stop {
+            if let Ok(mut map) = self.0.active_brain_directives.lock() {
+                if map.get(&rec.target_brain).is_some_and(|cur| cur == &rec.id) {
+                    map.remove(&rec.target_brain);
+                }
+            }
+            let _ = self.0.runtime.stop(HUB_AGENT_ID, &rec.target_brain);
+        }
+        self.notify_directive_bus();
+        self.emit_brains_updated();
+        Ok(rec)
+    }
+
+    pub fn stop_brain(&self, brain_sid: &str, reason: &str) -> Result<Value, String> {
+        let trimmed = brain_sid.trim();
+        if trimmed.starts_with("fork-") {
+            let stopped = self.0.runtime.stop(HUB_AGENT_ID, trimmed);
+            self.emit_brains_updated();
+            return Ok(json!({
+                "ok": true,
+                "brain_id": trimmed,
+                "kind": "fork",
+                "stopped": stopped,
+                "cancelled_directives": Vec::<String>::new(),
+            }));
+        }
+        let canonical = HubBrainRole::from_session_id(trimmed)
+            .map(HubBrainRole::session_id)
+            .ok_or_else(|| format!("invalid hub brain session id `{brain_sid}`"))?;
+        let cancelled = self.0.directives.cancel_active_for_brain(canonical, reason)?;
+        if let Ok(mut map) = self.0.active_brain_directives.lock() {
+            map.remove(canonical);
+        }
+        let stopped = self.0.runtime.stop(HUB_AGENT_ID, canonical);
+        self.notify_directive_bus();
+        self.emit_brains_updated();
+        Ok(json!({
+            "ok": true,
+            "brain_id": canonical,
+            "stopped": stopped,
+            "cancelled_directives": cancelled.iter().map(|d| d.id.clone()).collect::<Vec<_>>(),
+        }))
+    }
+
+    pub fn report_directive(
+        &self,
+        caller_session_id: &str,
+        directive_id: Option<&str>,
+        status: DirectiveStatus,
+        summary: &str,
+        artifacts: Vec<String>,
+        urgent: bool,
+    ) -> Result<(Option<HubDirectiveRecord>, MainEventRecord), String> {
+        if summary.trim().is_empty() {
+            return Err("summary cannot be empty".to_owned());
+        }
+        let resolved_id = directive_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                self.0
+                    .active_brain_directives
+                    .lock()
+                    .ok()
+                    .and_then(|map| map.get(caller_session_id.trim()).cloned())
+            });
+
+        let (updated_dir, source_brain, title, dir_source) = if let Some(ref did) = resolved_id {
+            let last_err = if status == DirectiveStatus::Failed {
+                Some(summary)
+            } else {
+                None
+            };
+            let rec = self.0.directives.mark_directive_reported(
+                did,
+                status,
+                summary,
+                artifacts.clone(),
+                last_err,
+            )?;
+            let src = rec.source.clone();
+            (Some(rec.clone()), rec.target_brain, rec.title, src)
+        } else {
+            let brain = HubBrainRole::from_session_id(caller_session_id)
+                .map(HubBrainRole::session_id)
+                .unwrap_or_else(|| caller_session_id.trim());
+            (
+                None,
+                brain.to_owned(),
+                format!("{} 主动汇报", hub_mind_short_label(brain)),
+                String::new(),
+            )
+        };
+
+        let kind = match status {
+            DirectiveStatus::Failed => MainEventKind::DirectiveFailed,
+            DirectiveStatus::WaitingDecision => MainEventKind::DecisionNeeded,
+            _ => MainEventKind::DirectiveDone,
+        };
+        let severity = resolve_directive_event_severity(&dir_source, status, urgent);
+        let event = self.0.directives.enqueue_main_event(EnqueueMainEventInput {
+            kind,
+            source_brain,
+            directive_id: resolved_id.unwrap_or_default(),
+            title,
+            summary: summary.trim().to_owned(),
+            payload: json!({
+                "status": status.as_str(),
+                "artifacts": artifacts,
+            }),
+            severity,
+        })?;
+        self.notify_directive_bus();
+        self.emit_brains_updated();
+        Ok((updated_dir, event))
     }
 
     pub fn runtime(&self) -> &Runtime {
@@ -347,34 +852,6 @@ impl HubControlService {
         self.0.runtime.register_tool_provider(self.tool_provider());
         self.0.bus.attach_gatekeeper(Arc::new(self.clone()));
 
-        let svc_for_stall = self.clone();
-        self.0
-            .autonomy
-            .attach_stall_escalator(Arc::new(move |issue, failures, err_msg| {
-                if matches!(issue.workflow_status.trim(), "done" | "cancelled") {
-                    return;
-                }
-                let agent_id = if issue.handler.trim().is_empty() {
-                    "unassigned"
-                } else {
-                    issue.handler.trim()
-                };
-                let proj_label = if !issue.project_slug.trim().is_empty() {
-                    issue.project_slug.as_str()
-                } else {
-                    issue.project_name.as_str()
-                };
-                let title = format!(
-                    "任务 #{}（{}）连续失败 {failures} 次",
-                    issue.seq, issue.title
-                );
-                let detail = format!(
-                    "项目：{}\n状态：{}\n最近错误：{err_msg}",
-                    proj_label, issue.workflow_status
-                );
-                svc_for_stall.on_system_incident(agent_id, "", "issue_stall", &title, &detail);
-            }));
-
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
@@ -408,6 +885,64 @@ impl HubControlService {
                                 map.remove(&approval_id);
                             }
                         }
+                        RuntimeEvent::TurnStart {
+                            agent_id: turn_aid,
+                            session_id,
+                            ..
+                        } if turn_aid == HUB_AGENT_ID && is_hub_mind_session_id(&session_id) => {
+                            svc.emit_brains_updated();
+                        }
+                        RuntimeEvent::Done {
+                            agent_id: done_aid,
+                            session_id,
+                            content,
+                            ..
+                        } if done_aid == HUB_AGENT_ID => {
+                            if session_id == MAIN_SESSION_ID {
+                                svc.notify_directive_bus();
+                            } else if is_hub_mind_session_id(&session_id) {
+                                let is_directive = svc
+                                    .0
+                                    .active_brain_directives
+                                    .lock()
+                                    .ok()
+                                    .is_some_and(|m| m.contains_key(&session_id));
+                                let is_internal = svc
+                                    .0
+                                    .active_internal_brain_turns
+                                    .lock()
+                                    .ok()
+                                    .is_some_and(|s| s.contains(&session_id));
+                                if !is_directive && !is_internal && !content.trim().is_empty() {
+                                    let _ =
+                                        svc.0.directives.enqueue_main_event(EnqueueMainEventInput {
+                                            kind: MainEventKind::UserBrainChat,
+                                            source_brain: session_id.clone(),
+                                            directive_id: String::new(),
+                                            title: format!(
+                                                "主人在 {} 直接对话",
+                                                hub_mind_short_label(&session_id)
+                                            ),
+                                            summary: content.chars().take(400).collect(),
+                                            payload: json!({ "session_id": session_id }),
+                                            severity: MainEventSeverity::Silent,
+                                        });
+                                }
+                                svc.emit_brains_updated();
+                            }
+                        }
+                        RuntimeEvent::Error { session_id, .. }
+                            if agent_id == HUB_AGENT_ID && is_hub_mind_session_id(&session_id) =>
+                        {
+                            svc.emit_brains_updated();
+                        }
+                        RuntimeEvent::SessionForked { .. }
+                        | RuntimeEvent::SessionFinished { .. }
+                        | RuntimeEvent::BranchMerged { .. }
+                            if agent_id == HUB_AGENT_ID =>
+                        {
+                            svc.emit_brains_updated();
+                        }
                         _ => {}
                     },
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
@@ -431,7 +966,7 @@ impl HubControlService {
                 .recover_aborted_delegations_on_restart()
                 .await;
         });
-        self.spawn_autonomy_loop();
+        self.spawn_directive_bus_loop();
     }
 
     pub async fn ensure_fixed_brains_bootstrapped(&self) {
@@ -440,6 +975,14 @@ impl HubControlService {
         }
         if self.0.runtime.agents().get(HUB_AGENT_ID).is_err() {
             return;
+        }
+        for legacy_sid in RETIRED_HUB_MIND_SESSION_IDS {
+            let _ = self
+                .0
+                .runtime
+                .sessions()
+                .close_and_remove(HUB_AGENT_ID, legacy_sid)
+                .await;
         }
         for sid in HUB_MIND_SESSION_IDS {
             if let Err(err) = self
@@ -452,9 +995,487 @@ impl HubControlService {
                 tracing::warn!(%err, session_id = %sid, "failed bootstrapping hub fixed brain window");
             }
         }
+        self.emit_brains_updated();
     }
 
-    /// #87 缺陷②：重启后扫描中枢脑（mind-ops/mind-tactical/mind-strategy）会话尾部，
+    fn spawn_directive_bus_loop(&self) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if let Ok(n) = self.0.directives.recover_interrupted_on_startup() {
+            if n > 0 {
+                tracing::warn!(recovered = n, "marked interrupted hub directives as failed on startup");
+            }
+        }
+        if let Ok(n) = self.0.directives.recover_digesting_events_on_startup() {
+            if n > 0 {
+                tracing::warn!(recovered = n, "reset stuck digesting main events back to pending on startup");
+            }
+        }
+
+        let svc = self.clone();
+        let notify = self.0.bus_notify.clone();
+        handle.spawn(async move {
+            loop {
+                let wait_secs = svc.directive_bus_tick().await;
+                tokio::select! {
+                    _ = notify.notified() => {},
+                    _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => {},
+                }
+            }
+        });
+    }
+
+    /// Executes one 0-Token scheduling pass across the fixed back brain (brain-ops) and the Main Event Inbox.
+    /// Returns the recommended next poll interval in seconds (1s while coalescing a non-urgent batch, else 2s).
+    async fn directive_bus_tick(&self) -> u64 {
+        if self.0.runtime.is_draining() || self.0.runtime.is_shadow_mode() {
+            return 2;
+        }
+
+        // A. Dispatch highest-priority queued directive to the fixed back brain (brain-ops) when idle.
+        for &sid in &HUB_MIND_SESSION_IDS {
+            let already_tracked = self
+                .0
+                .active_brain_directives
+                .lock()
+                .ok()
+                .is_some_and(|map| map.contains_key(sid));
+            if already_tracked || self.0.runtime.is_session_active(HUB_AGENT_ID, sid) {
+                continue;
+            }
+            match self.0.directives.claim_next_for_brain(sid) {
+                Ok(Some(dir)) => {
+                    if let Ok(mut map) = self.0.active_brain_directives.lock() {
+                        map.insert(sid.to_owned(), dir.id.clone());
+                    }
+                    self.emit_brains_updated();
+                    let svc = self.clone();
+                    tokio::spawn(async move {
+                        svc.execute_claimed_directive(dir).await;
+                    });
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(%err, brain = sid, "claim_next_for_brain failed");
+                }
+            }
+        }
+
+        // B. Coalesce and digest Main Event Inbox entries into `intelligence-hub/main` when main is idle.
+        if self.0.main_digest_in_flight.load(Ordering::SeqCst)
+            || self.0.runtime.is_session_active(HUB_AGENT_ID, MAIN_SESSION_ID)
+        {
+            return 2;
+        }
+        let backoff_active = self
+            .0
+            .main_digest_retry
+            .lock()
+            .ok()
+            .is_some_and(|guard| guard.1.is_some_and(|t| Instant::now() < t));
+        if backoff_active {
+            return 2;
+        }
+
+        let Ok((count, has_urgent, oldest_at, newest_at)) =
+            self.0.directives.pending_digest_stats()
+        else {
+            return 2;
+        };
+        if count == 0 {
+            return 2;
+        }
+        if !has_urgent {
+            let now = Utc::now();
+            let newest_age = newest_at
+                .map(|dt| (now - dt).num_seconds())
+                .unwrap_or(0);
+            let oldest_age = oldest_at
+                .map(|dt| (now - dt).num_seconds())
+                .unwrap_or(0);
+            if newest_age < 3 && oldest_age < 8 {
+                return 1;
+            }
+        }
+
+        if self
+            .0
+            .main_digest_in_flight
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            let svc = self.clone();
+            tokio::spawn(async move {
+                svc.run_main_digest_turn().await;
+            });
+        }
+        self.maybe_scan_and_dispatch_system_anomalies();
+        2
+    }
+
+    async fn execute_claimed_directive(&self, dir: HubDirectiveRecord) {
+        let _guard = DirectiveExecutionGuard {
+            svc: self.clone(),
+            brain_sid: dir.target_brain.clone(),
+            directive_id: dir.id.clone(),
+        };
+        let policy = self.autonomy_policy();
+        let sess = match self
+            .0
+            .runtime
+            .sessions()
+            .load_or_create_hub_mind(HUB_AGENT_ID, &dir.target_brain)
+            .await
+        {
+            Ok(s) => s,
+            Err(err) => {
+                let err_msg = format!("load execution brain `{}` failed: {err}", dir.target_brain);
+                let _ = self.0.directives.mark_directive_reported(
+                    &dir.id,
+                    DirectiveStatus::Failed,
+                    &err_msg,
+                    vec![],
+                    Some(&err_msg),
+                );
+                let _ = self.0.directives.enqueue_main_event(EnqueueMainEventInput {
+                    kind: MainEventKind::DirectiveFailed,
+                    source_brain: dir.target_brain.clone(),
+                    directive_id: dir.id.clone(),
+                    title: dir.title.clone(),
+                    summary: err_msg,
+                    payload: json!({ "status": "failed" }),
+                    severity: MainEventSeverity::Normal,
+                });
+                return;
+            }
+        };
+
+        let max_hot = policy.brain_max_hot_entries;
+        if max_hot > 0 && sess.entries.len() > max_hot {
+            let _ = self
+                .0
+                .runtime
+                .sessions()
+                .trim_entries_on_user_boundary(HUB_AGENT_ID, &dir.target_brain, max_hot)
+                .await;
+        }
+        let model_override = if sess.model.is_some() {
+            None
+        } else {
+            policy.model_for_brain(&dir.target_brain).map(ToOwned::to_owned)
+        };
+        let ctx_block = if dir.context.as_object().is_none_or(|m| m.is_empty()) {
+            String::new()
+        } else {
+            format!(
+                "上下文参数：\n```json\n{}\n```\n",
+                serde_json::to_string_pretty(&dir.context).unwrap_or_else(|_| "{}".to_owned())
+            )
+        };
+        let front_ctx = if dir.source == MAIN_SESSION_ID {
+            self.build_front_brain_context_block().await
+        } else {
+            String::new()
+        };
+        let prompt = format!(
+            "[主脑调度指令 · `{}`]\n\
+             标题：{}\n\
+             目标：{}\n\
+             {}{}\
+             执行要求：你正在「后台（`brain-ops`）」消费队列。对多步、并行或耗时操作，请优先并发开记忆共享 Context Fork（`session_open(role=\"research\"|\"action\"|\"forge\", background=true)`）或用 `hub_orchestrate` / `hub_queue` 直派专职专家，不要在后台窗亲自写源码或长时间阻塞队列；中间发现与结论通过 `shared_memory` 与主窗口互通，完成后务必调用 `directive_report(directive_id=\"{}\", status=\"done\"|\"failed\"|\"waiting_decision\", summary=..., artifacts=[...])` 汇报。",
+            dir.id, dir.title, dir.goal, ctx_block, front_ctx, dir.id
+        );
+        let timeout_secs = policy.cycle_timeout_secs.clamp(60, 900);
+        let req = TurnRequest {
+            agent_id: HUB_AGENT_ID.to_owned(),
+            session_id: dir.target_brain.clone(),
+            message: prompt,
+            images: Vec::new(),
+            model_override,
+        };
+        let res = self
+            .run_turn_with_timeout(&dir.target_brain, req, Duration::from_secs(timeout_secs))
+            .await;
+
+        let max_hot_after = policy.brain_max_hot_entries;
+        if max_hot_after > 0 {
+            if let Ok(after) = self
+                .0
+                .runtime
+                .sessions()
+                .get(HUB_AGENT_ID, &dir.target_brain)
+                .await
+            {
+                if after.entries.len() > max_hot_after {
+                    let _ = self
+                        .0
+                        .runtime
+                        .sessions()
+                        .trim_entries_on_user_boundary(
+                            HUB_AGENT_ID,
+                            &dir.target_brain,
+                            max_hot_after,
+                        )
+                        .await;
+                }
+            }
+        }
+
+        // Fallback safety net: if the brain ended without calling `directive_report` (and wasn't cancelled),
+        // synthesize the report from turn outcome so no directive disappears silently.
+        if let Ok(Some(current)) = self.0.directives.get_directive(&dir.id) {
+            if current.status == DirectiveStatus::Running {
+                match res {
+                    Ok(outcome) => {
+                        let summary: String = if outcome.content.trim().is_empty() {
+                            format!("已完成指令「{}」", dir.title)
+                        } else {
+                            outcome.content.trim().chars().take(1200).collect()
+                        };
+                        let _ = self.0.directives.mark_directive_reported(
+                            &dir.id,
+                            DirectiveStatus::Done,
+                            &summary,
+                            vec![],
+                            None,
+                        );
+                        let severity = resolve_directive_event_severity(
+                            &dir.source,
+                            DirectiveStatus::Done,
+                            false,
+                        );
+                        let _ = self.0.directives.enqueue_main_event(EnqueueMainEventInput {
+                            kind: MainEventKind::DirectiveDone,
+                            source_brain: dir.target_brain.clone(),
+                            directive_id: dir.id.clone(),
+                            title: dir.title.clone(),
+                            summary,
+                            payload: json!({ "status": "done", "fallback": true }),
+                            severity,
+                        });
+                    }
+                    Err(err) => {
+                        let summary = format!("执行失败：{err}");
+                        let _ = self.0.directives.mark_directive_reported(
+                            &dir.id,
+                            DirectiveStatus::Failed,
+                            &summary,
+                            vec![],
+                            Some(&err),
+                        );
+                        let _ = self.0.directives.enqueue_main_event(EnqueueMainEventInput {
+                            kind: MainEventKind::DirectiveFailed,
+                            source_brain: dir.target_brain.clone(),
+                            directive_id: dir.id.clone(),
+                            title: dir.title.clone(),
+                            summary,
+                            payload: json!({ "status": "failed", "error": err }),
+                            severity: MainEventSeverity::Normal,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    async fn build_front_brain_context_block(&self) -> String {
+        let mut sections: Vec<String> = Vec::new();
+        if let Ok(facts) = self
+            .0
+            .runtime
+            .shared_memory()
+            .list_facts("intelligence-hub:main", 10)
+        {
+            if !facts.is_empty() {
+                let lines: Vec<String> = facts
+                    .into_iter()
+                    .map(|f| format!("- `{}`: {}", f.fact_key, f.value))
+                    .collect();
+                sections.push(format!("共享事实：\n{}", lines.join("\n")));
+            }
+        }
+        if let Ok(main_sess) = self
+            .0
+            .runtime
+            .sessions()
+            .load_or_create_main(HUB_AGENT_ID)
+            .await
+        {
+            let mut conv: Vec<String> = main_sess
+                .entries
+                .iter()
+                .rev()
+                .filter(|e| {
+                    (e.role == astmora_core::llm::MessageRole::User
+                        && e.tool_call_id.is_none()
+                        && !e.content.trim().is_empty())
+                        || (e.role == astmora_core::llm::MessageRole::Assistant
+                            && !e.content.trim().is_empty())
+                })
+                .take(4)
+                .map(|e| {
+                    let who = if e.role == astmora_core::llm::MessageRole::User {
+                        "User"
+                    } else {
+                        "Main"
+                    };
+                    let snippet: String = e.content.trim().chars().take(260).collect();
+                    format!("- {who}: {snippet}")
+                })
+                .collect();
+            conv.reverse();
+            if !conv.is_empty() {
+                sections.push(format!("主窗口近期对话：\n{}", conv.join("\n")));
+            }
+        }
+        if sections.is_empty() {
+            return String::new();
+        }
+        let body: String = sections.join("\n").chars().take(1200).collect();
+        format!("<front_brain_context>\n{body}\n</front_brain_context>\n")
+    }
+
+    async fn run_main_digest_turn(&self) {
+        let _guard = DigestFlagGuard { svc: self.clone() };
+        if self.0.runtime.is_draining()
+            || self
+                .0
+                .runtime
+                .is_session_active(HUB_AGENT_ID, MAIN_SESSION_ID)
+        {
+            return;
+        }
+        let Ok((events, silent_notes)) = self.0.directives.claim_pending_main_events_for_digest(10)
+        else {
+            return;
+        };
+        if events.is_empty() {
+            return;
+        }
+        let ids: Vec<String> = events.iter().map(|e| e.id.clone()).collect();
+        if self
+            .0
+            .runtime
+            .is_session_active(HUB_AGENT_ID, MAIN_SESSION_ID)
+        {
+            let _ = self.0.directives.requeue_digesting_main_events(&ids);
+            return;
+        }
+
+        let mut lines = Vec::new();
+        for ev in &events {
+            let brain_label = hub_mind_short_label(&ev.source_brain);
+            let status_tag = ev
+                .payload
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or(ev.kind.as_str());
+            let artifacts = ev
+                .payload
+                .get("artifacts")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            let art_part = if artifacts.is_empty() {
+                String::new()
+            } else {
+                format!("\n  产物：{artifacts}")
+            };
+            let dir_part = if ev.directive_id.is_empty() {
+                String::new()
+            } else {
+                format!(" (`{}`)", ev.directive_id)
+            };
+            lines.push(format!(
+                "- [{} · {}] **{}**{}\n  {}{}",
+                brain_label, status_tag, ev.title, dir_part, ev.summary, art_part
+            ));
+        }
+
+        let silent_block = if silent_notes.is_empty() {
+            String::new()
+        } else {
+            let note_lines: Vec<String> = silent_notes
+                .iter()
+                .map(|n| format!("- [{}] {}：{}", hub_mind_short_label(&n.source_brain), n.title, n.summary))
+                .collect();
+            format!(
+                "\n\n### 近期静默背景同步（主人直接在执行脑窗口操作或已知悉，供保持上下文连贯，不必重复打扰）\n{}",
+                note_lines.join("\n")
+            )
+        };
+
+        let prompt = format!(
+            "[事件 · 执行脑回报汇总]\n\
+             以下 {} 项后台执行脑结果待你向主人消化汇报：\n\
+             {}{silent_block}\n\n\
+             要求：\n\
+             1. 以「智能中枢主大脑」的唯一对外口吻，提炼关键结果、结论与下一步建议自然告知主人（同批多项合并成一条清晰简报，禁止罗列工程噪音）；\n\
+             2. 若包含待拍板（`waiting_decision` / `decision_needed`）事项，清晰列出核心选项方便主人确认（或直接调 `ask_choice`）。",
+            events.len(),
+            lines.join("\n")
+        );
+
+        let req = TurnRequest {
+            agent_id: HUB_AGENT_ID.to_owned(),
+            session_id: MAIN_SESSION_ID.to_owned(),
+            message: prompt,
+            images: Vec::new(),
+            model_override: None,
+        };
+        match self
+            .run_turn_with_timeout(MAIN_SESSION_ID, req, Duration::from_secs(120))
+            .await
+        {
+            Ok(_) => {
+                let _ = self.0.directives.mark_main_events_digested(&ids);
+                if let Ok(mut retry) = self.0.main_digest_retry.lock() {
+                    *retry = (0, None);
+                }
+                self.emit_brains_updated();
+            }
+            Err(err) => {
+                tracing::warn!(%err, count = ids.len(), "main event digest turn failed");
+                let streak = {
+                    let mut retry = self
+                        .0
+                        .main_digest_retry
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    retry.0 += 1;
+                    retry.1 = Some(Instant::now() + Duration::from_secs(15));
+                    retry.0
+                };
+                if streak >= 3 {
+                    let _ = self.0.directives.dismiss_main_events(&ids);
+                    if let Ok(mut retry) = self.0.main_digest_retry.lock() {
+                        *retry = (0, None);
+                    }
+                    let _ = self.0.bus.publish_notice(NewNotice {
+                        level: ServiceNoticeLevel::Warning,
+                        attention_level: AttentionLevel::L2,
+                        category: "main_digest_failed".to_owned(),
+                        title: "主脑汇总执行脑回报连续失败".to_owned(),
+                        detail: format!("连续 3 次汇总失败（最后错误：{err}），请在执行脑窗口或简报中查看结果。"),
+                        agent_id: HUB_AGENT_ID.to_owned(),
+                        agent_name: "智能中枢".to_owned(),
+                        session_id: MAIN_SESSION_ID.to_owned(),
+                        deduplicate: true,
+                    });
+                } else {
+                    let _ = self.0.directives.requeue_digesting_main_events(&ids);
+                }
+            }
+        }
+    }
+
+    /// #87 缺陷②：重启后扫描后台（brain-ops）会话尾部，
     /// 若末尾是未获助手回复的 `[Delegation Completed]` / `[Background Fork Completed]`
     /// 用户回调消息（重启瞬间的委派回执落盘但未唤醒脑），则幂等补跑一次脑回合。
     ///
@@ -534,7 +1555,7 @@ impl HubControlService {
     /// 启动 15s 后扫描 run_events —— `hub_delegated` 记录在途委派，
     /// `fork_callback_delivered` / `collab_reply` 记录完成回调；两者不闭环即在途委派被
     /// 重启吞掉 → 先幂等落 `delegation_aborted_on_restart` 标记（明确可恢复，绝不静默），
-    /// 再唤醒守门自愈脑（mind-ops）一次性续派/重派。排空超时由 deploy-dev 的
+    /// 再唤醒后台（brain-ops）一次性续派/重派。排空超时由 deploy-dev 的
     /// idle_wait_secs 上限兜底；超时强制重启后由本恢复器兜住被取消的在途任务。
     async fn recover_aborted_delegations_on_restart(&self) {
         // 晚于缺陷②回调补跑（5s）执行，避开启动尖峰与 fixed brains 自举。
@@ -683,12 +1704,12 @@ impl HubControlService {
         }
         let outcome = self
             .run_fixed_brain_turn(
-                MIND_OPS_SESSION_ID,
-                "重启丢失委派续派",
+                BRAIN_OPS_SESSION_ID,
+                "重启丢失委派恢复",
                 None,
                 briefing,
                 Duration::from_secs(180),
-                0,
+                self.autonomy_policy().brain_max_hot_entries,
             )
             .await;
         if let Err(err) = outcome {
@@ -729,16 +1750,14 @@ impl HubControlService {
         timeout: Duration,
         max_hot_entries: usize,
     ) -> Result<TurnOutcome, String> {
-        if let Err(err) = self
+        let sess = self
             .0
             .runtime
             .sessions()
             .load_or_create_hub_mind(HUB_AGENT_ID, sid)
             .await
-        {
-            return Err(format!("load fixed brain session `{sid}` failed: {err}"));
-        }
-        if max_hot_entries > 0 {
+            .map_err(|e| format!("load fixed brain session `{sid}` failed: {e}"))?;
+        if max_hot_entries > 0 && sess.entries.len() > max_hot_entries {
             let _ = self
                 .0
                 .runtime
@@ -760,13 +1779,25 @@ impl HubControlService {
             runtime: self.0.runtime.clone(),
             session_id: sid.to_owned(),
         };
+        if let Ok(mut set) = self.0.active_internal_brain_turns.lock() {
+            set.insert(sid.to_owned());
+        }
+        let _internal_guard = InternalBrainTurnGuard {
+            svc: self.clone(),
+            brain_sid: sid.to_owned(),
+        };
+        let effective_override = if sess.model.is_some() {
+            None
+        } else {
+            model_override
+        };
 
         let req = TurnRequest {
             agent_id: HUB_AGENT_ID.to_owned(),
             session_id: sid.to_owned(),
             message: prompt,
             images: Vec::new(),
-            model_override,
+            model_override: effective_override,
         };
         let res = self.run_turn_with_timeout(sid, req, timeout).await;
         if max_hot_entries > 0 {
@@ -804,6 +1835,8 @@ impl HubControlService {
             acp_device: None,
             acp_host_device: None,
             acp_session_id: None,
+            acp_pending_sync_seqs: Vec::new(),
+            acp_synced_guide_hash: None,
             acp_mode: None,
             acp_model: None,
             acp_usage: None,
@@ -951,6 +1984,19 @@ impl HubControlService {
             false,
         );
         self.record_decision(&record);
+        let _ = self.0.directives.enqueue_main_event(EnqueueMainEventInput {
+            kind: MainEventKind::DecisionNeeded,
+            source_brain: BRAIN_OPS_SESSION_ID.to_owned(),
+            directive_id: String::new(),
+            title: format!("待确认审批：{}", req.tool_name),
+            summary: if record.summary.is_empty() {
+                req.summary.clone()
+            } else {
+                record.summary.clone()
+            },
+            payload: json!({ "target_type": "approval", "target_id": req.id }),
+            severity: MainEventSeverity::Silent,
+        });
     }
 
     fn spawn_approval_review(&self, approval_id: String) {
@@ -1031,10 +2077,10 @@ impl HubControlService {
             let auto_policy = svc.autonomy_policy();
             let focus_title = format!("中枢守护：预审审批 {}", req.tool_name);
             let outcome = if auto_policy.fixed_brain_windows
-                && !svc.0.runtime.is_session_active(HUB_AGENT_ID, MIND_OPS_SESSION_ID)
+                && !svc.0.runtime.is_session_active(HUB_AGENT_ID, BRAIN_OPS_SESSION_ID)
             {
                 svc.run_fixed_brain_turn(
-                    MIND_OPS_SESSION_ID,
+                    BRAIN_OPS_SESSION_ID,
                     &focus_title,
                     auto_policy.ops_model.clone(),
                     prompt,
@@ -1201,10 +2247,10 @@ impl BusGatekeeperBridge for HubControlService {
             let auto_policy = svc.autonomy_policy();
             let focus_title = format!("中枢守护：处理选项 {}", card.title);
             let outcome = if auto_policy.fixed_brain_windows
-                && !svc.0.runtime.is_session_active(HUB_AGENT_ID, MIND_OPS_SESSION_ID)
+                && !svc.0.runtime.is_session_active(HUB_AGENT_ID, BRAIN_OPS_SESSION_ID)
             {
                 svc.run_fixed_brain_turn(
-                    MIND_OPS_SESSION_ID,
+                    BRAIN_OPS_SESSION_ID,
                     &focus_title,
                     auto_policy.ops_model.clone(),
                     prompt,
@@ -1263,10 +2309,19 @@ impl BusGatekeeperBridge for HubControlService {
                             HubDecisionStatus::Escalated
                         },
                         json!({ "action": "escalate", "recommendation": rec }),
-                        reason,
+                        &reason,
                         false,
                     );
                     svc.record_decision(&record);
+                    let _ = svc.0.directives.enqueue_main_event(EnqueueMainEventInput {
+                        kind: MainEventKind::DecisionNeeded,
+                        source_brain: BRAIN_OPS_SESSION_ID.to_owned(),
+                        directive_id: String::new(),
+                        title: format!("待确认选项：{}", card.title),
+                        summary: reason,
+                        payload: json!({ "target_type": "choice", "target_id": card.id }),
+                        severity: MainEventSeverity::Silent,
+                    });
                 }
             }
         });
@@ -1287,11 +2342,15 @@ impl BusGatekeeperBridge for HubControlService {
         if agent_id == HUB_AGENT_ID {
             return false;
         }
-        if source.is_some_and(|s| s.eq_ignore_ascii_case("mesh_e2ee")) {
+        if source.is_some_and(|s| {
+            s.eq_ignore_ascii_case("mesh_e2ee") || s.eq_ignore_ascii_case("mesh_control")
+        }) {
             return false;
         }
         if category.is_some_and(|c| {
-            c.eq_ignore_ascii_case("credential") || c.eq_ignore_ascii_case("credentials")
+            c.eq_ignore_ascii_case("credential")
+                || c.eq_ignore_ascii_case("credentials")
+                || c.eq_ignore_ascii_case("remote_control")
         }) {
             return false;
         }
@@ -1392,15 +2451,15 @@ impl BusGatekeeperBridge for HubControlService {
                  智能体：`{agent_id}`（会话 `{session_id}`）\n\
                  标题：{title}\n\
                  详情：{detail}\n\n\
-                 请先使用控制面工具诊断情况：\n\
-                 - 可调 `hub_manage_experts`、`hub_manage_tasks`、`hub_overview` 检查现状并尝试自愈/修正配置；\n\
-                 - 若只需记录结论而不打扰用户，无需额外发高优先级通知；\n\
-                 - 若确需人工介入，调用 `hub_publish_user_notice(level=\"l2\", category=\"{category}\", title=..., detail=..., agent_id=\"{agent_id}\")`。"
+                 请先使用后台（brain-ops）诊断工具：\n\
+                 - 可调 `read` / `glob` / `grep` / 只读 `bash` / `hub_patrol_sessions` / `hub_queue` 检查现状并尝试自愈/提单；\n\
+                 - 若只需记录结论而不打扰主人，直接完成本轮；\n\
+                 - 若确需主人介入或拍板，请调用 `directive_report(status=\"waiting_decision\", urgent=true, summary=...)` 提交结构化警报。"
             );
             let incident_timeout = svc.policy().incident_timeout_secs.max(30);
             let auto_policy = svc.autonomy_policy();
             let effective_ops_model =
-                svc.resolve_effective_brain_model(&auto_policy, MIND_OPS_SESSION_ID);
+                svc.resolve_effective_brain_model(&auto_policy, BRAIN_OPS_SESSION_ID);
             if !effective_ops_model.is_empty() && svc.is_model_quota_exhausted(&effective_ops_model)
             {
                 let record = HubDecisionRecord::new(
@@ -1414,16 +2473,22 @@ impl BusGatekeeperBridge for HubControlService {
                     &title,
                     HubDecisionStatus::Escalated,
                     json!({ "category": category, "skipped_model": effective_ops_model }),
-                    "守门自愈脑模型配额耗尽，跳过 LLM 分诊避免超时空转".to_owned(),
+                    "后台（brain-ops）模型配额耗尽，跳过 LLM 分诊避免超时空转".to_owned(),
                     false,
                 );
                 svc.record_decision(&record);
                 return;
             }
             let focus_title = format!("中枢守护：分诊 {title}");
-            let outcome = if auto_policy.fixed_brain_windows {
+            // Busy-avoidance: when brain-ops is mid-turn (e.g. L2 self-heal owns the lock),
+            // fall back to a throwaway `bg-gatekeeper-incident-*` window instead of racing
+            // for the fixed brain session (same pattern as spawn_approval_review /
+            // try_intercept_choice).
+            let outcome = if auto_policy.fixed_brain_windows
+                && !svc.0.runtime.is_session_active(HUB_AGENT_ID, BRAIN_OPS_SESSION_ID)
+            {
                 svc.run_fixed_brain_turn(
-                    MIND_OPS_SESSION_ID,
+                    BRAIN_OPS_SESSION_ID,
                     &focus_title,
                     auto_policy.ops_model.clone(),
                     prompt,
@@ -1617,19 +2682,19 @@ mod tests {
         // 在途任务遇重启：委派 del_d4c192a6ee（22:01 换版强杀事故现场）无任何完成回调
         // → 判丢失，恢复器标记 aborted_on_restart 并可识别续派；已闭环 del_ok 不误伤。
         let delegated = vec![
-            ledger("del_d4c192a6ee", "product-experience-officer", "mind-tactical"),
-            ledger("del_ok", "proj-astmora", "mind-ops"),
+            ledger("del_d4c192a6ee", "product-experience-officer", "brain-dispatch"),
+            ledger("del_ok", "proj-astmora", "brain-ops"),
         ];
         let delivered: HashSet<String> = ["del_ok".to_owned()].into_iter().collect();
         let lost = classify_lost_delegations(&delegated, &delivered, &HashSet::new());
         assert_eq!(lost.len(), 1);
         assert_eq!(lost[0].task_id, "del_d4c192a6ee");
-        assert_eq!(lost[0].callback_session_id, "mind-tactical");
+        assert_eq!(lost[0].callback_session_id, "brain-dispatch");
         // 幂等防重：已标记 aborted_on_restart 的委派不再重复续派（重启循环防护）。
         let marked: HashSet<String> = ["del_d4c192a6ee".to_owned()].into_iter().collect();
         assert!(classify_lost_delegations(&delegated, &delivered, &marked).is_empty());
         // 空 task_id 防御（payload 解析残缺不进恢复队列）。
-        let bad = vec![ledger("", "proj-astmora", "mind-ops")];
+        let bad = vec![ledger("", "proj-astmora", "brain-ops")];
         assert!(classify_lost_delegations(&bad, &HashSet::new(), &HashSet::new()).is_empty());
     }
 
@@ -1643,7 +2708,7 @@ mod tests {
         let delegated = vec![DelegationLedgerEntry {
             task_id: "del_x".to_owned(),
             target_agent_id: "proj-astmora".to_owned(),
-            callback_session_id: "mind-ops".to_owned(),
+            callback_session_id: "brain-ops".to_owned(),
             task_text: "t".to_owned(),
             created_at: "t".to_owned(),
         }];

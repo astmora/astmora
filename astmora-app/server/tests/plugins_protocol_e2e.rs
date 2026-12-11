@@ -27,7 +27,6 @@ use astmora_server::{
     llm::{LlmHub, LlmStore},
     memory::MemoryStore,
     moralink::MoraLinkBridge,
-    projects::ProjectStore,
     runtime::{AssembleOptions, CompactPolicy, Runtime, RuntimeMode},
 };
 
@@ -207,7 +206,7 @@ async fn unified_plugin_protocol_manages_external_manifest_plugins_with_isolatio
     let collab = CollabStore::from_shared(shared_db.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared_db.clone()).unwrap();
-    let projects = ProjectStore::from_shared(shared_db, None).unwrap();
+    let shared_db_state = shared_db;
     let capabilities = CapabilityRegistry::discover(&workspace_root);
 
     let runtime = Runtime::from_llm_hub(
@@ -236,24 +235,25 @@ async fn unified_plugin_protocol_manages_external_manifest_plugins_with_isolatio
             workspace_root,
             bus,
             devices,
-            projects,
+            shared_db: shared_db_state,
             config,
         },
         browser_mgr,
         moralink,
     );
 
-    // 1. Minimal kernel starts with only the 3 official non-removable built-in plugins
-    //    (`moralink-device`, `moralink-ops`, `wecom-aibot`, all disabled by default;
-    //    Library is now a native first-class subsystem of `astmora-server`, not a plugin;
+    // 1. Minimal kernel starts with 3 disabled official non-removable built-in plugins
+    //    (`moralink-device`, `moralink-ops`, `wecom-aibot`) plus the auto-enabled
+    //    built-in HTML UI plugin `project-board` from `astmora-core/capabilities/plugins`.
+    //    (Library is now a native first-class subsystem of `astmora-server`, not a plugin;
     //    internal kernel packs `session-compact`, `moralink` never leak into plugins).
     let (code, list_resp) = json_request(&app, "GET", "/api/plugins", None).await;
     assert_eq!(code, StatusCode::OK);
     assert_eq!(list_resp["schema_version"], json!(1));
-    assert_eq!(list_resp["summary"]["total"], json!(3));
-    assert_eq!(list_resp["summary"]["enabled"], json!(0));
+    assert_eq!(list_resp["summary"]["total"], json!(4));
+    assert_eq!(list_resp["summary"]["enabled"], json!(1));
     let listed = list_resp["plugins"].as_array().unwrap();
-    assert_eq!(listed.len(), 3, "expected 3 builtin plugins: {listed:?}");
+    assert_eq!(listed.len(), 4, "expected 4 builtin plugins: {listed:?}");
     for expected_id in ["moralink-device", "moralink-ops"] {
         let rec = listed
             .iter()
@@ -272,6 +272,22 @@ async fn unified_plugin_protocol_manages_external_manifest_plugins_with_isolatio
     assert_eq!(wecom_rec["manifest"]["origin"], json!("builtin"));
     assert_eq!(wecom_rec["manifest"]["removable"], json!(false));
     assert_eq!(wecom_rec["status"]["enabled"], json!(false));
+
+    let board_rec = listed
+        .iter()
+        .find(|p| p["manifest"]["id"] == "project-board")
+        .expect("missing builtin plugin `project-board`");
+    assert_eq!(board_rec["manifest"]["origin"], json!("builtin"));
+    assert_eq!(board_rec["manifest"]["removable"], json!(false));
+    assert_eq!(board_rec["manifest"]["has_bundled_ui"], json!(true));
+    assert_eq!(board_rec["status"]["enabled"], json!(true));
+    let (board_ui_code, board_ui_resp) =
+        json_request(&app, "GET", "/api/plugins/project-board/ui", None).await;
+    assert_eq!(board_ui_code, StatusCode::OK);
+    assert!(board_ui_resp["html"]
+        .as_str()
+        .unwrap_or("")
+        .contains("项目看板"));
     assert!(!runtime.capability_plugin_enabled());
 
     let (trn_code, _) = json_request(&app, "GET", "/api/training/status", None).await;
@@ -754,4 +770,212 @@ async fn unified_plugin_protocol_manages_external_manifest_plugins_with_isolatio
     );
 
     ext_handle.abort();
+}
+
+#[tokio::test]
+async fn bundled_html_ui_and_scoped_kv_data_e2e() {
+    let tmp = tempdir().unwrap();
+    let workspace_root = tmp.path().join("workspace");
+    let data_dir = tmp.path().join("data");
+    let db_path = data_dir.join("astmora.db");
+    std::fs::create_dir_all(&workspace_root).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    let paths = DataPaths::new(data_dir.clone(), db_path);
+    let shared_db = open_shared_sqlite(paths.db_path()).unwrap();
+    let config = ConfigStore::from_shared(shared_db.clone()).unwrap();
+    let credentials = CredentialStore::from_shared(paths.data_dir(), shared_db.clone()).unwrap();
+    let llm_store = LlmStore::from_shared(shared_db.clone()).unwrap();
+    let llm = LlmHub::from_env(Some(llm_store)).unwrap();
+    let agents = AgentStore::new(paths.clone());
+    agents.ensure_hub_bootstrapped().unwrap();
+    let sessions = SessionStore::new(paths.clone());
+    let archive = ArchiveStore::from_shared(shared_db.clone()).unwrap();
+    let memory = MemoryStore::from_shared(paths.clone(), shared_db.clone()).unwrap();
+    let tasks = HubTaskStore::from_shared(paths.clone(), shared_db.clone()).unwrap();
+    let schedules = ScheduleStore::from_shared(shared_db.clone()).unwrap();
+    let collab = CollabStore::from_shared(shared_db.clone()).unwrap();
+    let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
+    let devices = DeviceHub::from_shared(shared_db.clone()).unwrap();
+    let capabilities = CapabilityRegistry::discover(&workspace_root);
+
+    let runtime = Runtime::from_llm_hub(
+        &llm,
+        agents,
+        sessions,
+        archive,
+        memory,
+        tasks,
+        schedules,
+        collab,
+        capabilities,
+        CompactPolicy::default(),
+        &workspace_root,
+    )
+    .with_credentials(credentials.clone());
+
+    let browser_mgr = BrowserManager::new(data_dir);
+    let moralink = MoraLinkBridge::new_isolated(credentials, config.clone());
+
+    let app = router_with_extensions(
+        AppState {
+            llm,
+            runtime,
+            workspace_root,
+            bus,
+            devices,
+            shared_db,
+            config,
+        },
+        browser_mgr,
+        moralink,
+    );
+
+    // 1. Create custom HTML UI plugin A & plugin B via POST /api/plugins/skill
+    for pid in ["kanban-demo", "notes-demo"] {
+        let (code, resp) = json_request(
+            &app,
+            "POST",
+            "/api/plugins/skill",
+            Some(json!({
+                "id": pid,
+                "name": format!("UI {pid}"),
+                "category": "engineering",
+                "description": "HTML 沙箱插件测试",
+                "tools": [],
+                "body": "",
+                "html_body": format!("<!doctype html><html><body><h1>{pid}</h1></body></html>"),
+                "nav_entry": {
+                    "url": "",
+                    "html_entry": "ui/index.html",
+                    "bridge_scopes": ["storage", "queues:read"],
+                    "open_mode": "embed",
+                    "show_in_sidebar": true,
+                    "app_chrome": true
+                }
+            })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::CREATED, "create {pid} failed: {resp}");
+        assert_eq!(resp["plugin"]["manifest"]["has_bundled_ui"], json!(true));
+        assert_eq!(resp["plugin"]["status"]["configured"], json!(true));
+        assert_eq!(
+            resp["plugin"]["status"]["nav_entry"]["html_entry"],
+            json!("ui/index.html")
+        );
+    }
+
+    // 2. Fetch bundled HTML JSON payload
+    let (ui_code, ui_resp) = json_request(&app, "GET", "/api/plugins/kanban-demo/ui", None).await;
+    assert_eq!(ui_code, StatusCode::OK, "fetch ui bundle failed: {ui_resp}");
+    assert_eq!(ui_resp["plugin_id"], json!("kanban-demo"));
+    assert_eq!(ui_resp["entry"], json!("ui/index.html"));
+    assert!(ui_resp["html"].as_str().unwrap().contains("<h1>kanban-demo</h1>"));
+    assert!(!ui_resp["sha256"].as_str().unwrap().is_empty());
+    assert_eq!(ui_resp["bridge_scopes"], json!(["storage", "queues:read"]));
+
+    // 3. Fetch raw UI asset and inspect strict sandbox CSP headers
+    let asset_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/plugins/kanban-demo/ui/index.html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(asset_resp.status(), StatusCode::OK);
+    let csp = asset_resp
+        .headers()
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(csp.contains("sandbox allow-scripts"));
+    assert!(csp.contains("connect-src 'none'"));
+    assert!(!csp.contains("allow-same-origin"));
+    assert_eq!(
+        asset_resp
+            .headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        asset_resp
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+
+    // Path traversal out of ui/ must be rejected
+    let trav_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/plugins/kanban-demo/ui/..%2FPLUGIN.yaml")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        trav_resp.status().is_client_error(),
+        "path traversal must fail with 4xx, got {}",
+        trav_resp.status()
+    );
+
+    // 4. Scoped KV data store CRUD, 409 optimistic version conflict, and cross-plugin isolation
+    let (put1_code, put1) = json_request(
+        &app,
+        "PUT",
+        "/api/plugins/kanban-demo/data/state",
+        Some(json!({ "value": { "cards": ["c1"] }, "expected_version": 0 })),
+    )
+    .await;
+    assert_eq!(put1_code, StatusCode::OK, "put1 failed: {put1}");
+    assert_eq!(put1["entry"]["version"], json!(1));
+
+    // Stale expected_version -> 409 Conflict with current_version
+    let (conflict_code, conflict_body) = json_request(
+        &app,
+        "PUT",
+        "/api/plugins/kanban-demo/data/state",
+        Some(json!({ "value": { "cards": ["stale"] }, "expected_version": 0 })),
+    )
+    .await;
+    assert_eq!(conflict_code, StatusCode::CONFLICT, "expected 409: {conflict_body}");
+    assert_eq!(conflict_body["current_version"], json!(1));
+
+    // Matching expected_version succeeds -> version 2
+    let (put2_code, put2) = json_request(
+        &app,
+        "PUT",
+        "/api/plugins/kanban-demo/data/state",
+        Some(json!({ "value": { "cards": ["c1", "c2"] }, "expected_version": 1 })),
+    )
+    .await;
+    assert_eq!(put2_code, StatusCode::OK);
+    assert_eq!(put2["entry"]["version"], json!(2));
+
+    // Plugin isolation: notes-demo does NOT see kanban-demo's `state` key
+    let (iso_get_code, _) = json_request(&app, "GET", "/api/plugins/notes-demo/data/state", None).await;
+    assert_eq!(iso_get_code, StatusCode::NOT_FOUND);
+
+    let (list_code, list_body) =
+        json_request(&app, "GET", "/api/plugins/kanban-demo/data?prefix=st", None).await;
+    assert_eq!(list_code, StatusCode::OK);
+    assert_eq!(list_body["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        list_body["entries"][0]["value"],
+        json!({ "cards": ["c1", "c2"] })
+    );
+
+    let (del_code, del_body) =
+        json_request(&app, "DELETE", "/api/plugins/kanban-demo/data/state", None).await;
+    assert_eq!(del_code, StatusCode::OK);
+    assert_eq!(del_body["deleted"], json!(true));
 }

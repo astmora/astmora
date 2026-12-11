@@ -25,7 +25,6 @@ use astmora_server::{
         LlmError, LlmHub, LlmStore,
     },
     memory::MemoryStore,
-    projects::ProjectStore,
     runtime::{CompactPolicy, PermissionMode, Runtime},
 };
 
@@ -138,7 +137,7 @@ async fn config_center_http_crud_secret_masking_dotenv_and_security_persistence(
     let tasks = HubTaskStore::from_shared(paths.clone(), shared.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared.clone()).unwrap();
-    let projects = ProjectStore::from_shared(shared.clone(), None).unwrap();
+    let shared_db_state = shared.clone();
     let config = ConfigStore::from_shared(shared).unwrap();
 
     let core_caps =
@@ -168,7 +167,7 @@ async fn config_center_http_crud_secret_masking_dotenv_and_security_persistence(
         workspace_root: dir.path().to_path_buf(),
         bus,
         devices,
-        projects,
+        shared_db: shared_db_state,
         config: config.clone(),
     });
 

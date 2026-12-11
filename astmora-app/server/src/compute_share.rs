@@ -417,7 +417,7 @@ pub fn is_key_expired(expires_at: &str) -> bool {
 }
 
 pub fn is_compute_only(peer: &MeshPeerContext) -> bool {
-    !peer.is_same_account
+    !peer.is_trusted_mesh()
         && !peer.scopes.iter().any(|s| s == SCOPE_WORKBENCH)
         && peer.scopes.iter().any(|s| s == SCOPE_COMPUTE)
 }
@@ -856,7 +856,7 @@ async fn summarize_shared_peers(
 
     for node in mesh.cached_compute_share_nodes() {
         seen_nodes.insert(node.node_id.clone());
-        let compute_only = node.relation != PeerRelation::SelfAccount
+        let compute_only = !matches!(node.relation, PeerRelation::SelfAccount | PeerRelation::MeshGroup)
             && !node.scopes.iter().any(|s| s == SCOPE_WORKBENCH)
             && node.scopes.iter().any(|s| s == SCOPE_COMPUTE);
         let cat = catalog_map.get(&node.node_id);
@@ -1842,7 +1842,7 @@ async fn fetch_peer_catalog(
         .cloned()
         .and_then(|value| serde_json::from_value::<Vec<CatalogAgent>>(value).ok())
         .unwrap_or_default();
-    let compute_only = node.relation != PeerRelation::SelfAccount
+    let compute_only = !matches!(node.relation, PeerRelation::SelfAccount | PeerRelation::MeshGroup)
         && !node.scopes.iter().any(|scope| scope == SCOPE_WORKBENCH)
         && node.scopes.iter().any(|scope| scope == SCOPE_COMPUTE);
     Some(CatalogPeer {
@@ -2060,6 +2060,7 @@ mod tests {
             remote_node_id: node_id.to_owned(),
             account_id: format!("acc_{node_id}"),
             is_same_account: false,
+            is_same_mesh_group: false,
             scopes: vec![SCOPE_COMPUTE.to_owned()],
         }
     }
@@ -2069,6 +2070,7 @@ mod tests {
             remote_node_id: node_id.to_owned(),
             account_id: "acc_self".to_owned(),
             is_same_account: true,
+            is_same_mesh_group: false,
             scopes: vec![SCOPE_WORKBENCH.to_owned()],
         }
     }

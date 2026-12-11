@@ -28,7 +28,6 @@ use astmora_server::{
     llm::{AcpRuntime, ApiLlmClient, LlmHub, LlmStore},
     memory::MemoryStore,
     moralink::MoraLinkBridge,
-    projects::ProjectStore,
     runtime::{CompactPolicy, Runtime, RuntimeMode},
 };
 
@@ -150,7 +149,7 @@ async fn setup_isolated_app(tmp: &Path, releases_url: &str, slots_dir: &Path) ->
     let collab = astmora_server::domain::CollabStore::from_shared(shared_db.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared_db.clone()).unwrap();
-    let projects = ProjectStore::from_shared(shared_db.clone(), None).unwrap();
+    let shared_db_state = shared_db.clone();
     let config = ConfigStore::from_shared(shared_db.clone()).unwrap();
     let credentials = CredentialStore::from_shared(paths.data_dir(), shared_db.clone()).unwrap();
     let _llm_store = LlmStore::from_shared(shared_db.clone()).unwrap();
@@ -196,7 +195,7 @@ async fn setup_isolated_app(tmp: &Path, releases_url: &str, slots_dir: &Path) ->
             workspace_root: ws,
             bus,
             devices,
-            projects,
+            shared_db: shared_db_state,
             config,
         },
         browser,

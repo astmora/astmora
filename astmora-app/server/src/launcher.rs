@@ -23,7 +23,6 @@ use crate::{
     memory::MemoryStore,
     mesh::MeshManager,
     moralink::MoraLinkBridge,
-    projects::ProjectStore,
     runtime::{record_process_panic, CompactPolicy, Runtime, RuntimeMode, SchedulerConfig},
     web_access::{ServerWebAccess, ServerWebAccessConfig},
     wecom::WeComBridge,
@@ -387,12 +386,7 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
         .map_err(|e| format!("init service_notices attention bus: {e}"))?;
     let devices = DeviceHub::from_shared(shared_db.clone())
         .map_err(|e| format!("init devices bridge hub: {e}"))?;
-    let projects = ProjectStore::from_shared(
-        shared_db.clone(),
-        Some(&paths.data_dir().join("projects.db")),
-    )
-    .map_err(|e| format!("init unified projects store: {e}"))?;
-    let credentials = CredentialStore::from_shared(paths.data_dir(), shared_db)
+    let credentials = CredentialStore::from_shared(paths.data_dir(), shared_db.clone())
         .map_err(|e| format!("init credentials vault store: {e}"))?;
     let capabilities = CapabilityRegistry::discover(&workspace_root);
     let compact_policy = CompactPolicy::from_env();
@@ -543,7 +537,7 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
             workspace_root,
             bus,
             devices,
-            projects,
+            shared_db,
             config: config.clone(),
         },
         browser.clone(),
@@ -555,6 +549,7 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
         wecom.clone(),
         channels.clone(),
     );
+    astmora_control::init_platform_desktop();
     mesh.attach_router(app.clone()).await;
     let _group_bell_task = groups.spawn_bell_listener();
     let mesh_peer_sync_task = mesh.spawn_peer_sync();

@@ -296,6 +296,17 @@ pub fn group_window_session_id(group_id: &str) -> String {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GroupAvatarMemberView {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_self: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GroupListMetaResponse {
     pub groups: Vec<GroupView>,
     pub self_node_id: String,
@@ -307,6 +318,8 @@ pub struct GroupListMetaResponse {
     pub pinned_groups: Vec<String>,
     #[serde(default)]
     pub muted_groups: Vec<String>,
+    #[serde(default)]
+    pub group_avatars: HashMap<String, Vec<GroupAvatarMemberView>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -4960,6 +4973,9 @@ impl GroupManager {
                 muted,
             )
         };
+        let group_avatars = self
+            .build_group_avatars(&groups, &self_node_id, &mesh_status.device_name)
+            .await;
         Ok(GroupListMetaResponse {
             groups,
             self_node_id,
@@ -4969,7 +4985,170 @@ impl GroupManager {
             e2ee_groups,
             pinned_groups,
             muted_groups,
+            group_avatars,
         })
+    }
+
+    async fn build_group_avatars(
+        &self,
+        groups: &[GroupView],
+        self_node_id: &str,
+        self_device_name: &str,
+    ) -> HashMap<String, Vec<GroupAvatarMemberView>> {
+        let rt_opt = self.attached_runtime();
+        let hub_opt = self.hub().await.ok();
+        let dev_label = if self_device_name.trim().is_empty() {
+            "本机".to_owned()
+        } else {
+            self_device_name.trim().to_owned()
+        };
+
+        let futs = groups.iter().map(|g| {
+            let gid = g.id.clone();
+            let self_nid = self_node_id.to_owned();
+            let dev_name = dev_label.clone();
+            let rt = rt_opt.clone();
+            let hub = hub_opt.clone();
+            async move {
+                let mut tiles: Vec<GroupAvatarMemberView> = Vec::new();
+                let mut seen_agents: HashSet<String> = HashSet::new();
+                let mut seen_nodes: HashSet<String> = HashSet::new();
+
+                let resolve_agent_display = |aid: &str, fallback_nick: Option<&str>, fallback_name: &str| -> String {
+                    if let Some(nick) = fallback_nick.map(str::trim).filter(|s| !s.is_empty()) {
+                        return nick.to_owned();
+                    }
+                    if let Some(ref runtime) = rt {
+                        if let Ok(cfg) = runtime.agents().get(aid) {
+                            return cfg.display_name().to_owned();
+                        }
+                    }
+                    let trimmed = fallback_name.trim();
+                    if !trimmed.is_empty() {
+                        trimmed.to_owned()
+                    } else {
+                        aid.to_owned()
+                    }
+                };
+
+                if is_local_group_id(&gid) {
+                    if let Ok(agents) = self.local_store().list_agents(&gid, &dev_name) {
+                        for a in agents {
+                            if tiles.len() >= 9 {
+                                break;
+                            }
+                            if seen_agents.insert(a.agent_id.clone()) {
+                                let name = resolve_agent_display(
+                                    &a.agent_id,
+                                    a.nickname.as_deref(),
+                                    &a.agent_name,
+                                );
+                                tiles.push(GroupAvatarMemberView {
+                                    id: a.agent_id.clone(),
+                                    name,
+                                    kind: "agent".to_owned(),
+                                    agent_id: Some(a.agent_id),
+                                    is_self: None,
+                                });
+                            }
+                        }
+                    }
+                    if tiles.len() < 9 {
+                        tiles.push(GroupAvatarMemberView {
+                            id: LOCAL_NODE_ID.to_owned(),
+                            name: dev_name,
+                            kind: "member".to_owned(),
+                            agent_id: None,
+                            is_self: Some(true),
+                        });
+                    }
+                } else {
+                    let mut fetched_agents = false;
+                    if let Some(ref hub_client) = hub {
+                        let (ag_res, mem_res) = tokio::join!(
+                            tokio::time::timeout(
+                                Duration::from_millis(1500),
+                                hub_client.list_group_agents(&gid),
+                            ),
+                            tokio::time::timeout(
+                                Duration::from_millis(1500),
+                                hub_client.list_group_members(&gid),
+                            ),
+                        );
+                        if let Ok(Ok(resp)) = ag_res {
+                            fetched_agents = true;
+                            for a in resp.agents {
+                                if tiles.len() >= 9 {
+                                    break;
+                                }
+                                if seen_agents.insert(a.agent_id.clone()) {
+                                    let name = resolve_agent_display(
+                                        &a.agent_id,
+                                        a.nickname.as_deref(),
+                                        &a.agent_name,
+                                    );
+                                    tiles.push(GroupAvatarMemberView {
+                                        id: a.agent_id.clone(),
+                                        name,
+                                        kind: "agent".to_owned(),
+                                        agent_id: Some(a.agent_id),
+                                        is_self: None,
+                                    });
+                                }
+                            }
+                        }
+                        if let Ok(Ok(resp)) = mem_res {
+                            for m in resp.members {
+                                if tiles.len() >= 9 {
+                                    break;
+                                }
+                                if seen_nodes.insert(m.node_id.clone()) {
+                                    let is_self = !self_nid.is_empty() && m.node_id == self_nid;
+                                    let name = if !m.device_name.trim().is_empty() {
+                                        m.device_name.trim().to_owned()
+                                    } else {
+                                        m.node_id.clone()
+                                    };
+                                    tiles.push(GroupAvatarMemberView {
+                                        id: m.node_id,
+                                        name,
+                                        kind: "member".to_owned(),
+                                        agent_id: None,
+                                        is_self: is_self.then_some(true),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    if !fetched_agents {
+                        if let Ok(cached) = self.enhanced_store().list_memberships_for_group(&gid) {
+                            for row in cached {
+                                if tiles.len() >= 9 {
+                                    break;
+                                }
+                                if seen_agents.insert(row.agent_id.clone()) {
+                                    let name = resolve_agent_display(
+                                        &row.agent_id,
+                                        row.nickname.as_deref(),
+                                        &row.agent_id,
+                                    );
+                                    tiles.push(GroupAvatarMemberView {
+                                        id: row.agent_id.clone(),
+                                        name,
+                                        kind: "agent".to_owned(),
+                                        agent_id: Some(row.agent_id),
+                                        is_self: None,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                (gid, tiles)
+            }
+        });
+
+        futures::future::join_all(futs).await.into_iter().collect()
     }
 
     pub async fn create_local_group(
@@ -7290,8 +7469,12 @@ impl GroupManager {
                                                 )
                                                 .await;
                                             }
-                                            HubBellEvent::DeviceRevoked { .. } => {
-                                                let _ = mgr.mesh.sync_authorizations().await;
+                                            ev @ (HubBellEvent::DeviceRevoked { .. }
+                                            | HubBellEvent::MeshGroupChanged { .. }
+                                            | HubBellEvent::ControlInviteRotated { .. }
+                                            | HubBellEvent::ControlSessionRevoked { .. }
+                                            | HubBellEvent::RelaysChanged { .. }) => {
+                                                mgr.mesh.handle_hub_bell_event(ev).await;
                                             }
                                             HubBellEvent::Ping => {}
                                         }

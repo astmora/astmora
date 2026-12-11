@@ -938,6 +938,50 @@ impl GroupEnhancedStore {
         Ok(out)
     }
 
+    pub fn list_memberships_for_group(
+        &self,
+        group_id: &str,
+    ) -> Result<Vec<CachedMembershipRow>, String> {
+        let clean = group_id.trim();
+        if clean.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| "group_store sqlite mutex poisoned".to_owned())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT group_id, group_name, agent_id, nickname, role, updated_at
+                 FROM group_agent_memberships
+                 WHERE group_id = ?1
+                 ORDER BY updated_at ASC, agent_id ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![clean], |r| {
+                let nick_raw: String = r.get(3)?;
+                Ok(CachedMembershipRow {
+                    group_id: r.get(0)?,
+                    group_name: r.get(1)?,
+                    agent_id: r.get(2)?,
+                    nickname: if nick_raw.trim().is_empty() {
+                        None
+                    } else {
+                        Some(nick_raw.trim().to_owned())
+                    },
+                    role: r.get(4)?,
+                    updated_at: r.get(5)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
     pub fn delete_group_data(&self, group_id: &str) -> Result<(), String> {
         let mut conn = self
             .db

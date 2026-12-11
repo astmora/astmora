@@ -37,7 +37,6 @@ use astmora_server::{
     memory::MemoryStore,
     mesh::{MeshManager, MeshPeerContext},
     moralink::MoraLinkBridge,
-    projects::ProjectStore,
     runtime::{CompactPolicy, Runtime, RuntimeMode, ToolContext, ToolHookDecision},
     web_access::ServerWebAccess,
 };
@@ -91,7 +90,7 @@ async fn boot_server_node_with_client(
     let collab = CollabStore::from_shared(shared_db.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared_db.clone()).unwrap();
-    let projects = ProjectStore::from_shared(shared_db.clone(), None).unwrap();
+    let shared_db_state = shared_db.clone();
     let credentials = CredentialStore::from_shared(paths.data_dir(), shared_db).unwrap();
     let capabilities = CapabilityRegistry::discover(dir.path());
 
@@ -147,7 +146,7 @@ async fn boot_server_node_with_client(
             workspace_root: dir.path().to_path_buf(),
             bus: bus.clone(),
             devices,
-            projects,
+            shared_db: shared_db_state,
             config: config.clone(),
         },
         browser,
@@ -240,6 +239,8 @@ async fn group_collab_e2e_security_bell_and_xfer() {
     let hub = HubServer::start(HubConfig {
         http_bind: "127.0.0.1:0".parse().unwrap(),
         relay_bind: "127.0.0.1:0".parse().unwrap(),
+        relay_quic_bind: None,
+        disable_relay_quic: false,
         public_hub_url: None,
         public_relay_url: None,
         db_path: Some(hub_dir.path().join("hub.db")),
@@ -331,6 +332,7 @@ async fn group_collab_e2e_security_bell_and_xfer() {
         remote_node_id: dev_b.node_id.clone(),
         account_id: dev_b.account_id.clone(),
         is_same_account: false,
+        is_same_mesh_group: false,
         scopes: vec![SCOPE_XFER.into(), SCOPE_GROUP.into()],
     });
     let wb_denied_resp = host_a.app.clone().oneshot(wb_denied_req).await.unwrap();
@@ -348,6 +350,7 @@ async fn group_collab_e2e_security_bell_and_xfer() {
             remote_node_id: "peer-other-account".into(),
             account_id: dev_b.account_id.clone(),
             is_same_account: false,
+            is_same_mesh_group: false,
             scopes: vec![
                 SCOPE_WORKBENCH.into(),
                 SCOPE_XFER.into(),
@@ -375,6 +378,7 @@ async fn group_collab_e2e_security_bell_and_xfer() {
             remote_node_id: "peer-same-account".into(),
             account_id: host_a.account_id.clone(),
             is_same_account: true,
+            is_same_mesh_group: false,
             scopes: vec![
                 SCOPE_WORKBENCH.into(),
                 SCOPE_XFER.into(),
@@ -864,6 +868,8 @@ async fn start_test_hub() -> (HubServer, tempfile::TempDir) {
     let hub = HubServer::start(HubConfig {
         http_bind: "127.0.0.1:0".parse().unwrap(),
         relay_bind: "127.0.0.1:0".parse().unwrap(),
+        relay_quic_bind: None,
+        disable_relay_quic: false,
         public_hub_url: None,
         public_relay_url: None,
         db_path: Some(hub_dir.path().join("hub.db")),
@@ -917,6 +923,7 @@ async fn group_retry_api_and_failure_notice_e2e() {
         remote_node_id: "other-peer".into(),
         account_id: "other-account".into(),
         is_same_account: false,
+        is_same_mesh_group: false,
         scopes: vec![SCOPE_XFER.into(), SCOPE_GROUP.into()],
     });
     let denied_resp = host_a.app.clone().oneshot(denied_req).await.unwrap();
@@ -1317,7 +1324,7 @@ async fn local_chat_and_state_machine_groups_work_offline_without_hub() {
     let tasks = HubTaskStore::from_shared(paths.clone(), shared_db.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared_db.clone()).unwrap();
-    let projects = ProjectStore::from_shared(shared_db.clone(), None).unwrap();
+    let shared_db_state = shared_db.clone();
     let capabilities = CapabilityRegistry::discover(dir.path());
 
     let runtime = Runtime::with_custom_client(
@@ -1356,7 +1363,7 @@ async fn local_chat_and_state_machine_groups_work_offline_without_hub() {
             workspace_root: dir.path().to_path_buf(),
             bus,
             devices,
-            projects,
+            shared_db: shared_db_state,
             config,
         },
         browser,
@@ -1723,7 +1730,7 @@ async fn boot_local_test_node(
     let _collab = CollabStore::from_shared(shared_db.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared_db.clone()).unwrap();
-    let projects = ProjectStore::from_shared(shared_db.clone(), None).unwrap();
+    let shared_db_state = shared_db.clone();
     let credentials = CredentialStore::from_shared(paths.data_dir(), shared_db).unwrap();
     let capabilities = CapabilityRegistry::discover(dir.path());
     let client: Arc<dyn LlmClient> = custom_client.unwrap_or_else(|| Arc::new(EchoGroupLlm));
@@ -1763,7 +1770,7 @@ async fn boot_local_test_node(
             workspace_root: dir.path().to_path_buf(),
             bus,
             devices,
-            projects,
+            shared_db: shared_db_state,
             config,
         },
         browser,

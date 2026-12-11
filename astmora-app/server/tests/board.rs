@@ -19,7 +19,6 @@ use astmora_server::{
     http::{router, AppState},
     llm::{AcpRuntime, ApiLlmClient, LlmHub, LlmStore},
     memory::MemoryStore,
-    projects::ProjectStore,
     runtime::{CompactPolicy, Runtime},
 };
 
@@ -40,7 +39,7 @@ async fn board_http_attention_lifo_and_dag_auto_archive_roundtrip() {
     let tasks = HubTaskStore::from_shared(paths.clone(), shared.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared.clone()).unwrap();
-    let projects = ProjectStore::from_shared(shared, None).unwrap();
+    let shared_db_state = shared;
 
     let core_caps =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../astmora-core/capabilities");
@@ -69,7 +68,7 @@ async fn board_http_attention_lifo_and_dag_auto_archive_roundtrip() {
         workspace_root: ws,
         bus,
         devices,
-        projects,
+        shared_db: shared_db_state,
         config: astmora_server::config::ConfigStore::in_memory().unwrap(),
     });
 

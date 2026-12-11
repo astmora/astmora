@@ -51,6 +51,9 @@ pub enum BusSignal {
         approval: Value,
     },
     HubGatekeeperUpdated,
+    HubBrainsUpdated {
+        payload: Value,
+    },
 }
 
 /// Optional gatekeeper bridge attached by `HubControlService` to intercept specialist choices,
@@ -140,6 +143,12 @@ impl AttentionBus {
 
     pub fn emit_gatekeeper_updated(&self) {
         let _ = self.signals.send(BusSignal::HubGatekeeperUpdated);
+    }
+
+    pub fn emit_hub_brains_updated(&self, payload: Value) {
+        let _ = self
+            .signals
+            .send(BusSignal::HubBrainsUpdated { payload });
     }
 
     pub fn should_intercept_approval(

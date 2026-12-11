@@ -428,6 +428,7 @@ pub async fn run_mesh(home: &Path, base: &str, action: MeshAction) -> Result<(),
                 let marker = if n.online { "● 在线" } else { "○ 离线" };
                 let relation = match n.relation {
                     PeerRelation::SelfAccount => "同主人设备",
+                    PeerRelation::MeshGroup => "同 Mesh 分组设备",
                     PeerRelation::PeerGrant => "单次跨端授权",
                     PeerRelation::GroupPeer => "协作群成员",
                 };

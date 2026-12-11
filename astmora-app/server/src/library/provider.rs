@@ -277,9 +277,8 @@ impl KnowledgeProvider for EmbeddedLibraryProvider {
 mod tests {
     use super::*;
     use astmora_core::{
-        domain::{AgentConfig, DataPaths, SessionKind},
+        domain::DataPaths,
         memory::{MemoryEmbedder, MemoryStore},
-        runtime::ToolContext,
     };
     use serde_json::json;
 
@@ -303,63 +302,22 @@ mod tests {
         )
         .unwrap();
 
-        let proj_engine = crate::projects::ProjectEngine::open(data_dir.clone(), ws_root.clone())
-            .unwrap()
-            .with_experiences(lib.state().experiences.clone());
-
-        let created = proj_engine
-            .store
-            .create_project(crate::projects::CreateProjectInput {
-                name: "Acme Demo".to_owned(),
-                workspace_id: String::new(),
-                description: "Acme build test".to_owned(),
-                group_id: String::new(),
-                workspace_dir: "projects/acme-demo".to_owned(),
-                git_url: String::new(),
-                owner_agent_id: "proj-acme-demo".to_owned(),
-                skip_template_tasks: true,
-                cover: String::new(),
-                from_template_id: String::new(),
-                is_template: false,
-                template_category: String::new(),
-                meta: None,
+        let upserted = lib
+            .state()
+            .experiences
+            .upsert(crate::library::experiences::UpsertExperienceReq {
+                id: Some("acme-build-rules".to_owned()),
+                title: "Acme Maven 构建与测试铁律".to_owned(),
+                kind: Some("playbook".to_owned()),
+                status: Some("verified".to_owned()),
+                load: Some("always".to_owned()),
+                projects: vec!["acme-demo".to_owned()],
+                body_markdown: "## 触发场景\n在 Acme 后端执行 mvn 编译、单测或 Mockito 测试时\n\n## 解决做法\n1. 必须设置 `JAVA_HOME=/usr/lib/jvm/java-17-openjdk`（JDK 21 会导致 Mockito inline mock 失败）。\n2. 离线测试必须带 `-o -pl yudao-module-system,<target-module> -Dsurefire.failIfNoSpecifiedTests=false`。\n".to_owned(),
+                ..Default::default()
             })
-            .unwrap();
-
-        let mut agent = AgentConfig::default_hub();
-        agent.id = "proj-acme-demo".to_owned();
-        agent.owned_projects = vec!["acme-demo".to_owned()];
-        agent.workspace = Some("projects/acme-demo".to_owned());
-
-        let ctx = ToolContext {
-            agent,
-            session_id: "chat-test01".to_owned(),
-            session_kind: SessionKind::Main,
-            base_cwd: ws_root.join("projects/acme-demo"),
-            workspace_root: ws_root.clone(),
-        };
-
-        let tool_provider = proj_engine.tool_provider();
-        let out = tool_provider
-            .execute(
-                &ctx,
-                "project_equip",
-                &json!({
-                    "action": "write_sop",
-                    "project_id": created.id,
-                    "sop_id": "acme-build-rules",
-                    "title": "Acme Maven 构建与测试铁律",
-                    "trigger": "在 Acme 后端执行 mvn 编译、单测或 Mockito 测试时",
-                    "content": "1. 必须设置 `JAVA_HOME=/usr/lib/jvm/java-17-openjdk`（JDK 21 会导致 Mockito inline mock 失败）。\n2. 离线测试必须带 `-o -pl yudao-module-system,<target-module> -Dsurefire.failIfNoSpecifiedTests=false`。"
-                }),
-            )
             .await
-            .expect("project_equip handled");
-        assert!(out.ok, "write_sop failed: {}", out.content);
-        let parsed: serde_json::Value = serde_json::from_str(&out.content).unwrap();
-        assert_eq!(parsed["indexed"], json!(true));
-        assert_eq!(parsed["load"], json!("always"));
-        let sop_id = parsed["sop_id"].as_str().unwrap().to_owned();
+            .unwrap();
+        let sop_id = upserted.id;
 
         // 1) Immediately present in ExperienceService without watcher or restart!
         let card = lib
@@ -493,31 +451,6 @@ mod tests {
             .expect("shared LLM client must be active");
         assert_eq!(model, "ui-custom-model");
 
-        // Seam 2 & 3: Unified project_overview snapshot + cascade delete cleanup
-        let proj_engine = crate::projects::ProjectEngine::open(data_dir.clone(), ws_root.clone())
-            .unwrap()
-            .with_experiences(lib.state().experiences.clone())
-            .with_library_store(lib.state().store.clone());
-
-        let created = proj_engine
-            .store
-            .create_project(crate::projects::CreateProjectInput {
-                name: "Closed Loop Demo".to_owned(),
-                workspace_id: String::new(),
-                description: "Verify 4 seams".to_owned(),
-                group_id: String::new(),
-                workspace_dir: "projects/closed-loop-demo".to_owned(),
-                git_url: String::new(),
-                owner_agent_id: "proj-closed-loop-demo".to_owned(),
-                skip_template_tasks: true,
-                cover: String::new(),
-                from_template_id: String::new(),
-                is_template: false,
-                template_category: String::new(),
-                meta: None,
-            })
-            .unwrap();
-
         // Mount a KB doc under project:closed-loop-demo + write a project SOP + write domain memory
         let col_id = "project:closed-loop-demo";
         lib.state()
@@ -569,35 +502,6 @@ mod tests {
                 astmora_core::memory::MemoryTier::Hot,
             )
             .unwrap();
-
-        let mut agent = AgentConfig::default_hub();
-        agent.id = "proj-closed-loop-demo".to_owned();
-        agent.owned_projects = vec!["closed-loop-demo".to_owned()];
-        let ctx = ToolContext {
-            agent,
-            session_id: "chat-seams".to_owned(),
-            session_kind: SessionKind::Main,
-            base_cwd: ws_root.join("projects/closed-loop-demo"),
-            workspace_root: ws_root.clone(),
-        };
-
-        let overview_out = proj_engine
-            .tool_provider()
-            .execute(
-                &ctx,
-                "project_overview",
-                &json!({ "action": "snapshot", "project_id": created.id }),
-            )
-            .await
-            .unwrap();
-        assert!(
-            overview_out.ok,
-            "project_overview failed: {}",
-            overview_out.content
-        );
-        let snap_val: serde_json::Value = serde_json::from_str(&overview_out.content).unwrap();
-        assert_eq!(snap_val["knowledge_context"]["kb_docs_count"], json!(1));
-        assert_eq!(snap_val["knowledge_context"]["sops_count"], json!(1));
 
         // Verify cascade delete removes project KB collection & domain memory without touching user scope
         let removed_docs = lib.state().store.delete_collection_cascade(col_id).unwrap();

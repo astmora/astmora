@@ -33,7 +33,6 @@ use astmora_server::{
     memory::MemoryStore,
     mesh::{MeshManager, MeshPeerContext},
     moralink::MoraLinkBridge,
-    projects::ProjectStore,
     runtime::{CompactPolicy, Runtime, RuntimeMode},
     web_access::ServerWebAccess,
 };
@@ -58,7 +57,7 @@ async fn build_test_app_with_mesh(
     let collab = CollabStore::from_shared(shared_db.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared_db.clone()).unwrap();
-    let projects = ProjectStore::from_shared(shared_db.clone(), None).unwrap();
+    let shared_db_state = shared_db.clone();
     let credentials = CredentialStore::from_shared(paths.data_dir(), shared_db).unwrap();
     let capabilities = CapabilityRegistry::discover(dir.path());
 
@@ -104,7 +103,7 @@ async fn build_test_app_with_mesh(
             workspace_root: dir.path().to_path_buf(),
             bus,
             devices,
-            projects,
+            shared_db: shared_db_state,
             config,
         },
         browser,
@@ -155,6 +154,7 @@ async fn mesh_peer_cannot_bypass_loopback_guards() {
                 remote_node_id: "node_remote".into(),
                 account_id: "acc_1".into(),
                 is_same_account,
+                is_same_mesh_group: false,
                 scopes: vec![SCOPE_WORKBENCH.into(), SCOPE_XFER.into()],
             });
 
@@ -177,6 +177,7 @@ async fn mesh_peer_cannot_bypass_loopback_guards() {
         remote_node_id: "node_xfer_only".into(),
         account_id: "acc_2".into(),
         is_same_account: false,
+        is_same_mesh_group: false,
         scopes: vec![SCOPE_XFER.into()],
     });
     let xfer_resp = app.clone().oneshot(xfer_only_req).await.unwrap();
@@ -192,6 +193,7 @@ async fn mesh_peer_cannot_bypass_loopback_guards() {
         remote_node_id: "node_wb".into(),
         account_id: "acc_2".into(),
         is_same_account: false,
+        is_same_mesh_group: false,
         scopes: vec![SCOPE_WORKBENCH.into()],
     });
     let wb_resp = app.clone().oneshot(wb_req).await.unwrap();
@@ -216,6 +218,8 @@ async fn mesh_in_process_workbench_tunnel_http_ws_and_security() {
     let hub = HubServer::start(HubConfig {
         http_bind: "127.0.0.1:0".parse().unwrap(),
         relay_bind: "127.0.0.1:0".parse().unwrap(),
+        relay_quic_bind: None,
+        disable_relay_quic: false,
         public_hub_url: None,
         public_relay_url: None,
         db_path: None,
@@ -410,6 +414,8 @@ async fn accountless_enroll_and_same_owner_pair_uri_e2e() {
     let hub = HubServer::start(HubConfig {
         http_bind: "127.0.0.1:0".parse().unwrap(),
         relay_bind: "127.0.0.1:0".parse().unwrap(),
+        relay_quic_bind: None,
+        disable_relay_quic: false,
         public_hub_url: None,
         public_relay_url: None,
         db_path: None,
@@ -484,6 +490,8 @@ async fn mesh_remote_hands_rpc_and_security_e2e() {
     let hub = HubServer::start(HubConfig {
         http_bind: "127.0.0.1:0".parse().unwrap(),
         relay_bind: "127.0.0.1:0".parse().unwrap(),
+        relay_quic_bind: None,
+        disable_relay_quic: false,
         public_hub_url: None,
         public_relay_url: None,
         db_path: None,
@@ -520,6 +528,7 @@ async fn mesh_remote_hands_rpc_and_security_e2e() {
         remote_node_id: "node_group_peer".into(),
         account_id: "acc_other".into(),
         is_same_account: false,
+        is_same_mesh_group: false,
         scopes: vec![SCOPE_XFER.into()],
     });
     let group_only_resp = app_a.clone().oneshot(group_only_req).await.unwrap();
@@ -645,6 +654,7 @@ async fn compute_share_scope_can_read_catalog_but_not_disk_or_workbench() {
         remote_node_id: "node_compute".into(),
         account_id: "acc_ext".into(),
         is_same_account: false,
+        is_same_mesh_group: false,
         scopes: vec![SCOPE_COMPUTE.into()],
     });
     let catalog_resp = app.clone().oneshot(catalog_req).await.unwrap();
@@ -665,6 +675,7 @@ async fn compute_share_scope_can_read_catalog_but_not_disk_or_workbench() {
         remote_node_id: "node_compute".into(),
         account_id: "acc_ext".into(),
         is_same_account: false,
+        is_same_mesh_group: false,
         scopes: vec![SCOPE_COMPUTE.into()],
     });
     let agent_resp = app.clone().oneshot(agent_req).await.unwrap();
@@ -680,6 +691,7 @@ async fn compute_share_scope_can_read_catalog_but_not_disk_or_workbench() {
         remote_node_id: "node_compute".into(),
         account_id: "acc_ext".into(),
         is_same_account: false,
+        is_same_mesh_group: false,
         scopes: vec![SCOPE_COMPUTE.into()],
     });
     let tool_resp = app.clone().oneshot(tool_req).await.unwrap();
@@ -695,6 +707,7 @@ async fn compute_share_scope_can_read_catalog_but_not_disk_or_workbench() {
         remote_node_id: "node_compute".into(),
         account_id: "acc_ext".into(),
         is_same_account: false,
+        is_same_mesh_group: false,
         scopes: vec![SCOPE_COMPUTE.into()],
     });
     let forward_resp = app.clone().oneshot(forward_req).await.unwrap();
@@ -709,6 +722,7 @@ async fn compute_share_scope_can_read_catalog_but_not_disk_or_workbench() {
         remote_node_id: "node_xfer".into(),
         account_id: "acc_ext".into(),
         is_same_account: false,
+        is_same_mesh_group: false,
         scopes: vec![SCOPE_XFER.into()],
     });
     let xfer_resp = app.clone().oneshot(xfer_req).await.unwrap();
@@ -773,6 +787,7 @@ async fn compute_share_records_enforce_per_peer_isolation_and_toggle() {
             remote_node_id: node.into(),
             account_id: format!("acc_{node}"),
             is_same_account: false,
+            is_same_mesh_group: false,
             scopes: vec![SCOPE_COMPUTE.into()],
         });
         let resp = app.clone().oneshot(req).await.unwrap();
@@ -828,6 +843,7 @@ async fn compute_share_records_enforce_per_peer_isolation_and_toggle() {
         remote_node_id: "peer_a".into(),
         account_id: "acc_peer_a".into(),
         is_same_account: false,
+        is_same_mesh_group: false,
         scopes: vec![SCOPE_COMPUTE.into()],
     });
     assert_eq!(
@@ -844,6 +860,7 @@ async fn compute_share_records_enforce_per_peer_isolation_and_toggle() {
         remote_node_id: "peer_b".into(),
         account_id: "acc_peer_b".into(),
         is_same_account: false,
+        is_same_mesh_group: false,
         scopes: vec![SCOPE_COMPUTE.into()],
     });
     assert_eq!(
@@ -895,4 +912,384 @@ async fn compute_share_records_enforce_per_peer_isolation_and_toggle() {
     let after_del = astmora_server::compute_share::load_store(&config);
     assert_eq!(after_del.records.len(), 1);
     assert_eq!(after_del.records[0].id, "cs_beta");
+}
+
+async fn poll_pending_remote_control_approval(app: &axum::Router) -> serde_json::Value {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
+    loop {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/security/approvals")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        if let Some(item) = parsed["items"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|it| it["category"] == "remote_control"))
+            .cloned()
+        {
+            return item;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for pending remote_control approval, last response: {parsed}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    }
+}
+
+async fn resolve_approval_http(app: &axum::Router, approval_id: &str, decision: &str) {
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/security/approvals/{approval_id}/resolve"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "decision": decision }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "resolve approval {approval_id} with {decision} failed"
+    );
+}
+
+#[tokio::test]
+async fn remote_control_same_mesh_zero_auth_and_cross_group_confirm_e2e() {
+    let hub = HubServer::start(HubConfig {
+        http_bind: "127.0.0.1:0".parse().unwrap(),
+        relay_bind: "127.0.0.1:0".parse().unwrap(),
+        relay_quic_bind: None,
+        disable_relay_quic: false,
+        public_hub_url: None,
+        public_relay_url: None,
+        db_path: None,
+        allow_register: false,
+        allow_anonymous_enroll: true,
+        access_key: None,
+        addr_ttl_secs: 300,
+    })
+    .await
+    .unwrap();
+
+    // Host A: controlled target device (advertises control_v1 = true)
+    let (app_a, mesh_a, _daemon_a, _dir_a) = build_test_app_with_mesh(true).await;
+    let mut caps_a = DeviceCapabilitiesDto::default();
+    caps_a
+        .extra
+        .insert("control_v1".to_owned(), json!(true));
+    mesh_a.update_capabilities(caps_a).await;
+    let status_a = mesh_a
+        .connect_anonymous(
+            Some(hub.http_url().to_string()),
+            Some("host-a-target".into()),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Peer B: SAME mesh group (SameOwner) -> zero-auth remote control
+    let invite_same = mesh_a
+        .create_pair_invite(vec![], Some(300), PairInviteMode::SameOwner)
+        .await
+        .unwrap();
+    let (app_b, mesh_b, _daemon_b, _dir_b) = build_test_app_with_mesh(true).await;
+    mesh_b.redeem_pair_invite(&invite_same.pair_uri).await.unwrap();
+
+    // Peer C: DIFFERENT mesh group (PeerGrant) -> MUST request authorization & click confirm
+    let invite_cross = mesh_a
+        .create_pair_invite(vec![], Some(300), PairInviteMode::PeerGrant)
+        .await
+        .unwrap();
+    let (app_c, mesh_c, _daemon_c, _dir_c) = build_test_app_with_mesh(true).await;
+    mesh_c.redeem_pair_invite(&invite_cross.pair_uri).await.unwrap();
+    let status_c = mesh_c.status_view().await;
+
+    // Refresh caches on all sides
+    let _ = mesh_a.list_nodes().await;
+    let _ = mesh_b.list_nodes().await;
+    let _ = mesh_c.list_nodes().await;
+
+    // 1. Verify `/api/control/devices` marks SameOwner as zero_auth and PeerGrant as confirm_required
+    let dev_b_resp = app_b
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/control/devices?refresh=true")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dev_b_resp.status(), StatusCode::OK);
+    let dev_b_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(dev_b_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let host_a_for_b = dev_b_json["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == status_a.node_id)
+        .expect("Host A visible in Peer B /api/control/devices");
+    assert_eq!(host_a_for_b["requires_approval"], false);
+    assert_eq!(host_a_for_b["auth_mode"], "zero_auth");
+
+    let dev_c_resp = app_c
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/control/devices?refresh=true")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dev_c_resp.status(), StatusCode::OK);
+    let dev_c_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(dev_c_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let host_a_for_c = dev_c_json["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == status_a.node_id)
+        .expect("Host A visible in Peer C /api/control/devices");
+    assert_eq!(host_a_for_c["requires_approval"], true);
+    assert_eq!(host_a_for_c["auth_mode"], "confirm_required");
+
+    // 2. Same-mesh Peer B -> Host A: ZERO authorization, succeeds immediately with 0 pending approvals!
+    let rpc_b = mesh_b
+        .invoke_control_rpc(
+            &status_a.node_id,
+            astmora_control::ControlRpcRequest {
+                action: "device.info".to_owned(),
+                params: json!({}),
+                ai: false,
+            },
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .expect("same-mesh zero-auth RPC");
+    assert!(rpc_b.ok, "expected zero-auth ok, got {:?}", rpc_b.error);
+
+    let approvals_after_b = app_a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/security/approvals")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let approvals_after_b_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(approvals_after_b.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        approvals_after_b_json["pending_count"], 0,
+        "same-mesh remote control must NEVER create an approval prompt"
+    );
+
+    // 3. Cross-group Peer C -> Host A (DENY): blocks on interactive approval, fails cleanly on Deny!
+    let mesh_c_deny = mesh_c.clone();
+    let target_a_id = status_a.node_id.clone();
+    let deny_call = tokio::spawn(async move {
+        mesh_c_deny
+            .invoke_control_rpc(
+                &target_a_id,
+                astmora_control::ControlRpcRequest {
+                    action: "device.info".to_owned(),
+                    params: json!({}),
+                    ai: false,
+                },
+                std::time::Duration::from_secs(15),
+            )
+            .await
+    });
+    let pending_deny = poll_pending_remote_control_approval(&app_a).await;
+    assert_eq!(pending_deny["source"], "mesh_control");
+    assert_eq!(pending_deny["category"], "remote_control");
+    resolve_approval_http(&app_a, pending_deny["id"].as_str().unwrap(), "deny").await;
+
+    let deny_resp = deny_call.await.unwrap().expect("RPC returned structured denial");
+    assert!(!deny_resp.ok, "denied cross-group control must fail");
+    assert!(
+        deny_resp
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("拒绝"),
+        "expected Chinese denial message, got {:?}",
+        deny_resp.error
+    );
+
+    // 4. Cross-group Peer C -> Host A live stream: receives `approval_pending`, then `approval_granted` on AllowOnce!
+    let mut stream_c = mesh_c
+        .open_control_stream(&status_a.node_id, astmora_control::ControlStreamStart::default())
+        .await
+        .expect("open cross-group control stream");
+    let first_pkt = tokio::time::timeout(std::time::Duration::from_secs(6), stream_c.recv_packet())
+        .await
+        .expect("approval_pending timeout")
+        .expect("approval_pending frame");
+    match first_pkt {
+        astmora_control::ControlStreamPacket::Event(ev) => {
+            assert_eq!(ev["type"], "approval_pending", "expected approval_pending event: {ev}");
+        }
+        other => panic!("expected approval_pending event first, got {other:?}"),
+    }
+    let pending_stream = poll_pending_remote_control_approval(&app_a).await;
+    resolve_approval_http(&app_a, pending_stream["id"].as_str().unwrap(), "allow_once").await;
+
+    let second_pkt = tokio::time::timeout(std::time::Duration::from_secs(6), stream_c.recv_packet())
+        .await
+        .expect("approval_granted timeout")
+        .expect("approval_granted frame");
+    match second_pkt {
+        astmora_control::ControlStreamPacket::Event(ev) => {
+            assert_eq!(ev["type"], "approval_granted", "expected approval_granted event: {ev}");
+        }
+        other => panic!("expected approval_granted event, got {other:?}"),
+    }
+    drop(stream_c);
+
+    // 5. Cross-group AllowProject (persistent trust) + Revoke:
+    // First revoke any allow_once grace lease, request again, approve with allow_project,
+    // verify second call needs ZERO approval, then revoke and verify it prompts again!
+    let _ = mesh_a.revoke_trusted_control_peer(&status_c.node_id).await;
+
+    let mesh_c_trust = mesh_c.clone();
+    let target_a_id2 = status_a.node_id.clone();
+    let trust_call = tokio::spawn(async move {
+        mesh_c_trust
+            .invoke_control_rpc(
+                &target_a_id2,
+                astmora_control::ControlRpcRequest {
+                    action: "device.info".to_owned(),
+                    params: json!({}),
+                    ai: false,
+                },
+                std::time::Duration::from_secs(15),
+            )
+            .await
+    });
+    let pending_trust = poll_pending_remote_control_approval(&app_a).await;
+    resolve_approval_http(&app_a, pending_trust["id"].as_str().unwrap(), "allow_project").await;
+    let trust_resp = trust_call.await.unwrap().expect("trusted RPC ok");
+    assert!(trust_resp.ok);
+
+    // Second call after allow_project succeeds immediately without a new approval!
+    let second_trusted = mesh_c
+        .invoke_control_rpc(
+            &status_a.node_id,
+            astmora_control::ControlRpcRequest {
+                action: "device.info".to_owned(),
+                params: json!({}),
+                ai: false,
+            },
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .expect("second trusted RPC ok");
+    assert!(second_trusted.ok);
+
+    // Verify GET /api/control/trusted-peers lists Peer C, then DELETE revokes it
+    let list_trusted = app_a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/control/trusted-peers")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_trusted.status(), StatusCode::OK);
+    let trusted_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(list_trusted.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        trusted_json["trusted_peers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["node_id"] == status_c.node_id),
+        "expected Peer C in trusted_peers: {trusted_json}"
+    );
+
+    let revoke_resp = app_a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/control/trusted-peers/{}", status_c.node_id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoke_resp.status(), StatusCode::OK);
+
+    // 6. Cross-group workbench-tunnel `/api/control/devices/local/invoke` MUST ALSO require approval!
+    let app_a_wb = app_a.clone();
+    let node_c_for_wb = status_c.node_id.clone();
+    let wb_call = tokio::spawn(async move {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/api/control/devices/local/invoke")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"action":"device.info","params":{}}"#))
+            .unwrap();
+        req.extensions_mut().insert(MeshPeerContext {
+            remote_node_id: node_c_for_wb,
+            account_id: "acc_cross".into(),
+            is_same_account: false,
+            is_same_mesh_group: false,
+            scopes: vec![SCOPE_WORKBENCH.into()],
+        });
+        app_a_wb.oneshot(req).await.unwrap()
+    });
+    let pending_wb = poll_pending_remote_control_approval(&app_a).await;
+    resolve_approval_http(&app_a, pending_wb["id"].as_str().unwrap(), "deny").await;
+    let wb_resp = wb_call.await.unwrap();
+    assert_eq!(
+        wb_resp.status(),
+        StatusCode::FORBIDDEN,
+        "denied cross-group /api/control over workbench tunnel must return 403"
+    );
+
+    mesh_c.shutdown().await;
+    mesh_b.shutdown().await;
+    mesh_a.shutdown().await;
+    hub.shutdown().await;
 }

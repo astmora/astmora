@@ -20,7 +20,6 @@ use astmora_server::{
     http::{router, AppState},
     llm::{AcpRuntime, ApiLlmClient, LlmHub, LlmStore, MessageRole},
     memory::MemoryStore,
-    projects::ProjectStore,
     runtime::{CompactPolicy, MemoryScopeContext, PreTurnRecallRequest, Runtime},
 };
 
@@ -66,7 +65,7 @@ async fn embedded_library_kb_graph_media_memory_vault_jsonl_and_reindex_e2e() {
     let tasks = HubTaskStore::from_shared(paths.clone(), shared.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared.clone()).unwrap();
-    let projects = ProjectStore::from_shared(shared.clone(), None).unwrap();
+    let shared_db_state = shared.clone();
     let config = ConfigStore::from_shared(shared).unwrap();
 
     let temp_ai_dir = tmp.path().join("_ai");
@@ -118,7 +117,7 @@ async fn embedded_library_kb_graph_media_memory_vault_jsonl_and_reindex_e2e() {
         workspace_root: ws,
         bus,
         devices,
-        projects,
+        shared_db: shared_db_state,
         config,
     });
 
@@ -979,7 +978,7 @@ async fn runtime_unified_memory_experience_and_split_brain_e2e() {
     let tasks = HubTaskStore::from_shared(paths.clone(), shared.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared.clone()).unwrap();
-    let projects = ProjectStore::from_shared(shared.clone(), None).unwrap();
+    let shared_db_state = shared.clone();
     let config = ConfigStore::from_shared(shared).unwrap();
 
     let temp_ai_dir = tmp.path().join("_ai");
@@ -1031,7 +1030,7 @@ async fn runtime_unified_memory_experience_and_split_brain_e2e() {
         workspace_root: ws.clone(),
         bus,
         devices,
-        projects,
+        shared_db: shared_db_state,
         config,
     });
 
@@ -1597,7 +1596,7 @@ async fn self_evolving_experience_memory_bridge_and_fork_recall_e2e() {
     let tasks = HubTaskStore::from_shared(paths.clone(), shared.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared.clone()).unwrap();
-    let projects = ProjectStore::from_shared(shared.clone(), None).unwrap();
+    let shared_db_state = shared.clone();
     let config = ConfigStore::from_shared(shared).unwrap();
 
     let temp_ai_dir = tmp.path().join("_ai");
@@ -1649,7 +1648,7 @@ async fn self_evolving_experience_memory_bridge_and_fork_recall_e2e() {
         workspace_root: ws.clone(),
         bus,
         devices,
-        projects,
+        shared_db: shared_db_state,
         config,
     });
 
@@ -2082,7 +2081,7 @@ async fn live_cross_session_memory_and_experience_transfer() {
     let tasks = HubTaskStore::from_shared(paths.clone(), shared.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared.clone()).unwrap();
-    let projects = ProjectStore::from_shared(shared.clone(), None).unwrap();
+    let shared_db_state = shared.clone();
     let config = ConfigStore::from_shared(shared.clone()).unwrap();
 
     let temp_ai_dir = tmp.path().join("_ai");
@@ -2133,7 +2132,7 @@ async fn live_cross_session_memory_and_experience_transfer() {
         workspace_root: ws.clone(),
         bus,
         devices,
-        projects,
+        shared_db: shared_db_state,
         config,
     });
 
@@ -2343,7 +2342,7 @@ async fn triad_v5_single_baton_forward_and_upstream_backprop_e2e() {
     let tasks = HubTaskStore::from_shared(paths.clone(), shared.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared.clone()).unwrap();
-    let projects = ProjectStore::from_shared(shared.clone(), None).unwrap();
+    let shared_db_state = shared.clone();
     let config = ConfigStore::from_shared(shared).unwrap();
 
     let temp_ai_dir = tmp.path().join("_ai");
@@ -2694,7 +2693,7 @@ async fn triad_v5_single_baton_forward_and_upstream_backprop_e2e() {
         workspace_root: tmp.path().to_path_buf(),
         bus,
         devices,
-        projects,
+        shared_db: shared_db_state,
         config,
     });
 

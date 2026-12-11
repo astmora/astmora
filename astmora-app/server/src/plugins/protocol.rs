@@ -1,9 +1,17 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const PLUGIN_PROTOCOL_SCHEMA_VERSION: u32 = 1;
+pub const ALLOWED_BRIDGE_SCOPES: &[&str] = &[
+    "storage",
+    "agents:read",
+    "queues:read",
+    "queues:write",
+    "board:read",
+    "events:emit",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -85,6 +93,141 @@ pub struct PluginExternalLink {
     pub url: String,
 }
 
+fn default_nav_open_mode() -> String {
+    "embed".to_owned()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+pub fn normalize_nav_open_mode(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "external" => "external".to_owned(),
+        _ => "embed".to_owned(),
+    }
+}
+
+/// Validates a user- or manifest-supplied navigation URL.
+/// Only `http://` and `https://` URLs with a non-empty host are accepted.
+pub fn validate_nav_http_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("外部链接地址不能为空".to_owned());
+    }
+    if trimmed.len() > 2048 {
+        return Err("外部链接地址长度超过 2048 字符上限".to_owned());
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) || trimmed.chars().any(char::is_whitespace) {
+        return Err("外部链接地址包含非法控制字符或空白".to_owned());
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| format!("外部链接地址格式无效: {e}"))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => {
+            return Err(format!(
+                "外部链接仅支持 http:// 或 https:// 协议，不支持 `{other}:`"
+            ))
+        }
+    }
+    if parsed.host_str().is_none_or(|h| h.trim().is_empty()) {
+        return Err("外部链接地址缺少有效主机名".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Validates a relative bundled HTML entry path under a plugin's `ui/` directory.
+/// Normalizes `"index.html"` -> `"ui/index.html"` and enforces `.html` / `.htm`.
+pub fn validate_html_entry_path(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("本地 HTML 入口路径不能为空".to_owned());
+    }
+    if trimmed.len() > 512 {
+        return Err("本地 HTML 入口路径长度超过 512 字符上限".to_owned());
+    }
+    if trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("本地 HTML 入口路径包含非法字符、反斜杠或空白".to_owned());
+    }
+    let stripped = trimmed.strip_prefix("ui/").unwrap_or(trimmed);
+    if stripped.is_empty() {
+        return Err("本地 HTML 入口路径不能为空".to_owned());
+    }
+    let mut parts = Vec::new();
+    for seg in stripped.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err("本地 HTML 入口路径不得包含空片段或父目录跳转 `..`".to_owned());
+        }
+        if !seg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        {
+            return Err(format!("本地 HTML 入口路径片段 `{seg}` 含非法字符"));
+        }
+        parts.push(seg);
+    }
+    let normalized = format!("ui/{}", parts.join("/"));
+    let lower = normalized.to_ascii_lowercase();
+    if !lower.ends_with(".html") && !lower.ends_with(".htm") {
+        return Err("本地 HTML 入口文件必须为 .html 或 .htm".to_owned());
+    }
+    Ok(normalized)
+}
+
+/// Sanitizes and validates declared `window.astmora` bridge permission scopes.
+pub fn sanitize_bridge_scopes(raw: &[String]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in raw {
+        let norm = item.trim().to_ascii_lowercase();
+        if norm.is_empty() {
+            continue;
+        }
+        if !ALLOWED_BRIDGE_SCOPES.contains(&norm.as_str()) {
+            return Err(format!(
+                "不支持的插件桥接权限 `{norm}`（允许：{}）",
+                ALLOWED_BRIDGE_SCOPES.join(", ")
+            ));
+        }
+        if seen.insert(norm.clone()) {
+            out.push(norm);
+        }
+    }
+    Ok(out)
+}
+
+/// Declarative or resolved sidebar navigation entry for a UI-capable plugin.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginNavEntry {
+    #[serde(default)]
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html_entry: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bridge_scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// `"embed"` (workbench inline app view) | `"external"` (system browser).
+    #[serde(default = "default_nav_open_mode")]
+    pub open_mode: String,
+    #[serde(default = "default_true")]
+    pub show_in_sidebar: bool,
+    /// When true, hides the browser address bar by default for a native app feel.
+    #[serde(default = "default_true")]
+    pub app_chrome: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent_color: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PluginManifest {
     pub schema_version: u32,
@@ -114,6 +257,8 @@ pub struct PluginManifest {
     pub has_skill_doc: bool,
     #[serde(default)]
     pub has_remote_service: bool,
+    #[serde(default)]
+    pub has_bundled_ui: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -135,6 +280,8 @@ pub struct PluginStatusSnapshot {
     pub quick_enable_supported: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub external_links: Vec<PluginExternalLink>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nav_entry: Option<PluginNavEntry>,
     /// Non-secret configuration values for form hydration; secrets MUST NEVER appear here.
     #[serde(default)]
     pub config_values: BTreeMap<String, Value>,
@@ -148,6 +295,8 @@ pub struct PluginRecord {
     pub status: PluginStatusSnapshot,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill_body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html_body: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -194,6 +343,10 @@ pub struct ExternalServiceManifest {
     pub prompt_hint: Option<String>,
     #[serde(default)]
     pub homepage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nav_entry: Option<PluginNavEntry>,
 }
 
 fn default_schema_version() -> u32 {
@@ -235,6 +388,10 @@ pub struct UpsertSkillPluginRequest {
     pub body: String,
     #[serde(default)]
     pub config_schema: Vec<PluginConfigField>,
+    #[serde(default)]
+    pub nav_entry: Option<PluginNavEntry>,
+    #[serde(default)]
+    pub html_body: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

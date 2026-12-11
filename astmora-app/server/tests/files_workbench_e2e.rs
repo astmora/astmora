@@ -25,7 +25,6 @@ use astmora_server::{
         LlmError, LlmHub, LlmStore,
     },
     memory::MemoryStore,
-    projects::ProjectStore,
     runtime::{CompactPolicy, Runtime},
 };
 use async_trait::async_trait;
@@ -69,7 +68,7 @@ fn build_test_app(dir: &std::path::Path) -> axum::Router {
     let tasks = HubTaskStore::from_shared(paths.clone(), shared_db.clone()).unwrap();
     let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
     let devices = DeviceHub::from_shared(shared_db.clone()).unwrap();
-    let projects = ProjectStore::from_shared(shared_db, None).unwrap();
+    let shared_db_state = shared_db;
     let caps = CapabilityRegistry::discover(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
 
     let llm = LlmHub::new(
@@ -95,7 +94,7 @@ fn build_test_app(dir: &std::path::Path) -> axum::Router {
         workspace_root: dir.to_path_buf(),
         bus,
         devices,
-        projects,
+        shared_db: shared_db_state,
         config: ConfigStore::in_memory().unwrap(),
     })
 }

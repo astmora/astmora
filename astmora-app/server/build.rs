@@ -28,6 +28,17 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
 }
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_EMBED_WEB");
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    if env::var_os("CARGO_FEATURE_EMBED_WEB").is_none() {
+        fs::write(
+            out_dir.join("embedded_web_dist.rs"),
+            "pub static EMBEDDED_WEB_DIST: &[(&str, &[u8])] = &[];\n",
+        )
+        .expect("write empty embedded_web_dist.rs");
+        return;
+    }
+
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let dist_dir = manifest_dir.join("../clients/app/dist");
     println!("cargo:rerun-if-changed={}", dist_dir.display());
@@ -37,7 +48,6 @@ fn main() {
         collect_files(&dist_dir, &dist_dir, &mut files);
     }
 
-    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let mut code = String::from("pub static EMBEDDED_WEB_DIST: &[(&str, &[u8])] = &[\n");
     for (rel, abs) in &files {
         let abs_str = abs

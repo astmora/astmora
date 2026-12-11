@@ -28,10 +28,7 @@ use astmora_core::{
 };
 
 use crate::bus::{AttentionLevel, NewNotice, ServiceNoticeLevel};
-use crate::{
-    library::experiences::{ExperienceService, UpsertExperienceReq},
-    projects::{CreateGlobalTaskInput, ProjectStore, UpdateTaskInput},
-};
+use crate::library::experiences::{ExperienceService, UpsertExperienceReq};
 
 use self::{
     lessons::{RoleLesson, RoleLessonStore, TriadRole},
@@ -608,7 +605,6 @@ pub struct TriadService {
     pub(super) db: SharedSqlite,
     pub(super) runtime: Runtime,
     pub(super) experiences: ExperienceService,
-    pub(super) projects: ProjectStore,
     pub(super) lessons: RoleLessonStore,
     pub(super) groups: Arc<Mutex<Option<crate::groups::GroupManager>>>,
     pub(super) workspace_root: PathBuf,
@@ -639,7 +635,6 @@ impl TriadService {
         db: SharedSqlite,
         runtime: Runtime,
         experiences: ExperienceService,
-        projects: ProjectStore,
         workspace_root: PathBuf,
         device_slug: String,
     ) -> Result<Self, String> {
@@ -658,7 +653,6 @@ impl TriadService {
             db,
             runtime,
             experiences,
-            projects,
             lessons,
             groups: Arc::new(Mutex::new(None)),
             workspace_root,
@@ -2902,48 +2896,7 @@ impl TriadService {
                 ))
             }
             "platform_issue" => {
-                let tag = format!("[triad:{}]", proposal.topic_key);
-                let title = if sub.staged_title.contains(&tag) {
-                    sub.staged_title.clone()
-                } else {
-                    format!("{tag} {}", sub.staged_title)
-                };
-                let detail = format!(
-                    "来源智能体：`{}`（异步三方自优化环 · run `{run_id}`）\n摘要：{}\n\n### 核验复现与证据\n{}",
-                    agent.id, sub.artifact_summary, sub.staged_content
-                );
-                let default_handler =
-                    crate::http::issues::resolve_project_owner_agent(&self.runtime, "astmora");
-                let task = self
-                    .projects
-                    .create_task_global(CreateGlobalTaskInput {
-                        kind: "problem".to_owned(),
-                        title,
-                        description: detail,
-                        project: "astmora".to_owned(),
-                        source: "triad".to_owned(),
-                        window_id: format!("{}:review", agent.id),
-                        handler: default_handler,
-                        ..Default::default()
-                    })
-                    .map_err(|e| format!("create platform task: {e}"))?;
-                crate::http::issues::spawn_task_handoff_if_needed(
-                    &self.runtime,
-                    &self.workspace_root,
-                    &self.projects,
-                    &task,
-                    "triad",
-                );
-                let snap = RollbackSnapshot {
-                    kind: "platform_issue".to_owned(),
-                    issue_id: Some(task.seq),
-                    ..empty_rollback_snapshot()
-                };
-                Ok((
-                    "platform_issue".to_owned(),
-                    task.seq.to_string(),
-                    serde_json::to_string(&snap).unwrap_or_default(),
-                ))
+                return Err("内置项目管理/工单模块已下线，请改用 sop/memory/project_patch/plugin_evolve 或通过外部 Studio MCP 管理工单".to_owned());
             }
             _ => {
                 // Default: `sop` experience card with snapshot of any existing card before overwrite.
@@ -3035,50 +2988,7 @@ impl TriadService {
 
         match norm_kind.as_str() {
             "issue" | "platform_issue" | "task" => {
-                let slug = project_slug.unwrap_or_else(|| "astmora".to_owned());
-                let full_title = if clean_title.starts_with('[') {
-                    clean_title.to_owned()
-                } else {
-                    format!("[中枢提案] {clean_title}")
-                };
-                let description = format!(
-                    "来源：智能中枢统一复盘与提案（目标角色：`{target_agent}`）\n\n{clean_content}"
-                );
-                let handler = if target_agent != astmora_core::domain::HUB_AGENT_ID
-                    && self.runtime.agents().get(target_agent).is_ok()
-                {
-                    target_agent.to_owned()
-                } else {
-                    crate::http::issues::resolve_project_owner_agent(&self.runtime, &slug)
-                };
-                let task = self
-                    .projects
-                    .create_task_global(CreateGlobalTaskInput {
-                        kind: "problem".to_owned(),
-                        title: full_title,
-                        description,
-                        project: slug.clone(),
-                        source: "hub_review".to_owned(),
-                        window_id: "intelligence-hub:mind-strategy".to_owned(),
-                        handler: handler.clone(),
-                        ..Default::default()
-                    })
-                    .map_err(|e| format!("create hub proposal task: {e}"))?;
-                crate::http::issues::spawn_task_handoff_if_needed(
-                    &self.runtime,
-                    &self.workspace_root,
-                    &self.projects,
-                    &task,
-                    "hub_review",
-                );
-                Ok(json!({
-                    "kind": "issue",
-                    "issue_seq": task.seq,
-                    "task_id": task.id,
-                    "project": slug,
-                    "handler": handler,
-                    "title": task.title,
-                }))
+                return Err("内置项目管理/工单模块已下线，请改用 memory/experience 或外部 Studio MCP".to_owned());
             }
             "memory" | "rule" => {
                 let scope = match project_slug {
@@ -3143,7 +3053,7 @@ impl TriadService {
                         devices: Vec::new(),
                         tags: vec!["hub-review".to_owned(), "triad".to_owned()],
                         priority: Some(80),
-                        source_session: Some("intelligence-hub/mind-strategy".to_owned()),
+                        source_session: Some("intelligence-hub/brain-ops".to_owned()),
                         body_markdown,
                     })
                     .await?;
@@ -3245,22 +3155,7 @@ impl TriadService {
                     "no worktree info in snapshot".to_owned()
                 }
             }
-            "platform_issue" => {
-                if let Some(iid) = snap.issue_id {
-                    let _ = self.projects.update_task(
-                        &iid.to_string(),
-                        UpdateTaskInput {
-                            workflow_status: Some("done".to_owned()),
-                            note: Some(format!("Rolled back by user from triad run {run_id}")),
-                            actor: Some(format!("{agent_id}:triad_rollback")),
-                            ..Default::default()
-                        },
-                    );
-                    format!("closed promoted platform task #{iid}")
-                } else {
-                    "no issue_id in snapshot".to_owned()
-                }
-            }
+            "platform_issue" => "built-in issue tracker retired; nothing to roll back".to_owned(),
             other => return Err(format!("unsupported rollback kind '{other}'")),
         };
 
@@ -4047,7 +3942,7 @@ impl RuntimeHook for TriadRuntimeHook {
             return;
         }
         // Unified Hub-Centric Review: specialist agents no longer spawn autonomous per-agent
-        // Triad LLM cycles (preventing split-brain with `mind-strategy` and rogue worktree edits).
+        // Triad LLM cycles (preventing split-brain with Hub brains and rogue worktree edits).
         // Instead, record a lightweight signal event for Intelligence Hub to review & propose.
         if agent.id != astmora_core::domain::HUB_AGENT_ID {
             let _ = self.service.runtime.archive().record_event(
@@ -4984,7 +4879,7 @@ mod project_patch_precheck_tests {
                 open_shared_sqlite, AgentStore, ArchiveStore, DataPaths, HubTaskStore,
                 NewFrictionEvent, NewHistoryEntry, SessionKind, SessionStore, MAIN_SESSION_ID,
             },
-            llm::{AcpRuntime, ApiLlmClient, LlmStore},
+            llm::AcpRuntime,
             memory::MemoryStore,
             runtime::CompactPolicy,
         };
@@ -5066,12 +4961,10 @@ mod project_patch_precheck_tests {
         let mind_store =
             crate::library::LibraryStore::open(&dir.path().join("library.db"), embedder).unwrap();
         let exp = ExperienceService::new(mind_store, dir.path(), dir.path().join("ws")).unwrap();
-        let store = ProjectStore::from_shared(shared_db.clone(), None).unwrap();
         let triad = TriadService::open(
             shared_db,
             rt,
             exp,
-            store,
             dir.path().join("ws"),
             "dev".to_owned(),
         )

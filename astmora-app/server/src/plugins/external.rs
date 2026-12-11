@@ -17,8 +17,9 @@ use crate::{
 };
 
 use super::protocol::{
-    ExternalServiceManifest, PluginBadge, PluginBadgeTone, PluginCapability, PluginConfigField,
-    PluginExternalLink, PluginFieldType, PluginManifest, PluginRecord, PluginStatusSnapshot,
+    normalize_nav_open_mode, validate_nav_http_url, ExternalServiceManifest, PluginBadge,
+    PluginBadgeTone, PluginCapability, PluginConfigField, PluginExternalLink, PluginFieldOption,
+    PluginFieldType, PluginManifest, PluginNavEntry, PluginRecord, PluginStatusSnapshot,
     PluginTone, UpdatePluginConfigRequest, PLUGIN_PROTOCOL_SCHEMA_VERSION,
 };
 
@@ -46,6 +47,8 @@ pub struct StoredExternalPlugin {
     pub base_url: String,
     pub enabled: bool,
     pub manifest: ExternalServiceManifest,
+    #[serde(default)]
+    pub nav_overrides: BTreeMap<String, Value>,
 }
 
 fn validate_plugin_id(id: &str) -> Result<String, String> {
@@ -489,6 +492,21 @@ impl ExternalPluginManager {
                 validate_homepage_url(home)?;
             }
         }
+        if let Some(ui_url) = parsed.ui_url.as_deref() {
+            if !ui_url.trim().is_empty() {
+                validate_nav_http_url(ui_url)?;
+            }
+        }
+        if let Some(ref nav) = parsed.nav_entry {
+            if !nav.url.trim().is_empty() {
+                validate_nav_http_url(&nav.url)?;
+            }
+            if let Some(lan) = nav.lan_url.as_deref() {
+                if !lan.trim().is_empty() {
+                    validate_nav_http_url(lan)?;
+                }
+            }
+        }
         let canonical_base = base_url
             .strip_suffix("/.well-known/astmora-plugin.json")
             .unwrap_or(&base_url)
@@ -511,6 +529,7 @@ impl ExternalPluginManager {
             base_url,
             enabled: false,
             manifest,
+            nav_overrides: BTreeMap::new(),
         };
         if let Some(existing) = list.iter().find(|item| item.id == stored.id).cloned() {
             let old_origin = parse_normalized_url(&existing.base_url)?;
@@ -601,6 +620,21 @@ impl ExternalPluginManager {
         {
             capabilities.push(PluginCapability::Prompt);
         }
+        let has_ui = stored.manifest.nav_entry.is_some()
+            || stored
+                .manifest
+                .ui_url
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || capabilities.contains(&PluginCapability::Ui)
+            || stored
+                .nav_overrides
+                .get("nav_url")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+        if has_ui && !capabilities.contains(&PluginCapability::Ui) {
+            capabilities.push(PluginCapability::Ui);
+        }
 
         let needs_auth = !matches!(
             stored
@@ -635,6 +669,71 @@ impl ExternalPluginManager {
                 options: Vec::new(),
             });
         }
+        if has_ui {
+            let default_nav = self.resolve_external_nav_entry(stored);
+            config_schema.push(PluginConfigField {
+                key: "nav_url".to_owned(),
+                label: "导航应用链接".to_owned(),
+                field_type: PluginFieldType::Url,
+                required: false,
+                secret: false,
+                placeholder: Some("https://example.com/app".to_owned()),
+                help: Some("留空时默认使用外部服务清单声明的界面地址".to_owned()),
+                default_value: default_nav.as_ref().map(|n| json!(n.url)),
+                options: Vec::new(),
+            });
+            config_schema.push(PluginConfigField {
+                key: "nav_show_in_sidebar".to_owned(),
+                label: "显示在左侧导航栏".to_owned(),
+                field_type: PluginFieldType::Boolean,
+                required: false,
+                secret: false,
+                placeholder: None,
+                help: None,
+                default_value: Some(json!(default_nav
+                    .as_ref()
+                    .map(|n| n.show_in_sidebar)
+                    .unwrap_or(true))),
+                options: Vec::new(),
+            });
+            config_schema.push(PluginConfigField {
+                key: "nav_open_mode".to_owned(),
+                label: "打开方式".to_owned(),
+                field_type: PluginFieldType::Select,
+                required: false,
+                secret: false,
+                placeholder: None,
+                help: None,
+                default_value: Some(json!(default_nav
+                    .as_ref()
+                    .map(|n| normalize_nav_open_mode(&n.open_mode))
+                    .unwrap_or_else(|| "embed".to_owned()))),
+                options: vec![
+                    PluginFieldOption {
+                        value: "embed".to_owned(),
+                        label: "工作台内嵌应用".to_owned(),
+                    },
+                    PluginFieldOption {
+                        value: "external".to_owned(),
+                        label: "外部浏览器打开".to_owned(),
+                    },
+                ],
+            });
+            config_schema.push(PluginConfigField {
+                key: "nav_app_chrome".to_owned(),
+                label: "纯净应用模式（默认隐藏地址栏）".to_owned(),
+                field_type: PluginFieldType::Boolean,
+                required: false,
+                secret: false,
+                placeholder: None,
+                help: None,
+                default_value: Some(json!(default_nav
+                    .as_ref()
+                    .map(|n| n.app_chrome)
+                    .unwrap_or(true))),
+                options: Vec::new(),
+            });
+        }
 
         PluginManifest {
             schema_version: PLUGIN_PROTOCOL_SCHEMA_VERSION,
@@ -661,7 +760,100 @@ impl ExternalPluginManager {
             scripts: Vec::new(),
             has_skill_doc: false,
             has_remote_service: true,
+            has_bundled_ui: false,
         }
+    }
+
+    fn resolve_external_nav_entry(&self, stored: &StoredExternalPlugin) -> Option<PluginNavEntry> {
+        let base = stored.manifest.nav_entry.as_ref();
+        let ov_str = |key: &str| -> Option<String> {
+            stored
+                .nav_overrides
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        let ov_bool = |key: &str| -> Option<bool> {
+            stored.nav_overrides.get(key).and_then(Value::as_bool)
+        };
+        let has_ui_cap = stored.manifest.capabilities.contains(&PluginCapability::Ui);
+
+        let raw_url = ov_str("nav_url")
+            .or_else(|| base.map(|b| b.url.trim().to_owned()).filter(|s| !s.is_empty()))
+            .or_else(|| {
+                stored
+                    .manifest
+                    .ui_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .or_else(|| {
+                if has_ui_cap {
+                    stored
+                        .manifest
+                        .homepage
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                } else {
+                    None
+                }
+            })?;
+
+        let url = validate_nav_http_url(&raw_url).ok()?;
+        let lan_url = ov_str("nav_lan_url")
+            .or_else(|| {
+                base.and_then(|b| b.lan_url.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .and_then(|u| validate_nav_http_url(&u).ok());
+        let title = ov_str("nav_title")
+            .or_else(|| {
+                base.and_then(|b| b.title.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .or_else(|| Some(stored.manifest.name.clone()));
+        let icon = ov_str("nav_icon")
+            .or_else(|| {
+                base.and_then(|b| b.icon.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .or_else(|| stored.manifest.icon.clone());
+        let open_mode = ov_str("nav_open_mode")
+            .map(|s| normalize_nav_open_mode(&s))
+            .unwrap_or_else(|| {
+                base.map(|b| normalize_nav_open_mode(&b.open_mode))
+                    .unwrap_or_else(|| "embed".to_owned())
+            });
+        let show_in_sidebar = ov_bool("nav_show_in_sidebar")
+            .unwrap_or_else(|| base.map(|b| b.show_in_sidebar).unwrap_or(true));
+        let app_chrome = ov_bool("nav_app_chrome")
+            .unwrap_or_else(|| base.map(|b| b.app_chrome).unwrap_or(true));
+        let accent_color = base.and_then(|b| b.accent_color.clone());
+
+        Some(PluginNavEntry {
+            url,
+            html_entry: None,
+            bridge_scopes: Vec::new(),
+            lan_url,
+            title,
+            icon,
+            open_mode,
+            show_in_sidebar,
+            app_chrome,
+            accent_color,
+        })
     }
 
     pub async fn record_for(&self, stored: &StoredExternalPlugin) -> PluginRecord {
@@ -767,6 +959,21 @@ impl ExternalPluginManager {
 
         let mut config_values = BTreeMap::new();
         config_values.insert("base_url".to_owned(), json!(stored.base_url));
+        let nav_entry = self.resolve_external_nav_entry(stored);
+        if let Some(ref nav) = nav_entry {
+            badges.push(PluginBadge {
+                label: if nav.show_in_sidebar {
+                    "侧栏导航".to_owned()
+                } else {
+                    "内嵌应用".to_owned()
+                },
+                tone: PluginBadgeTone::Info,
+            });
+            config_values.insert("nav_url".to_owned(), json!(nav.url));
+            config_values.insert("nav_show_in_sidebar".to_owned(), json!(nav.show_in_sidebar));
+            config_values.insert("nav_open_mode".to_owned(), json!(nav.open_mode));
+            config_values.insert("nav_app_chrome".to_owned(), json!(nav.app_chrome));
+        }
 
         let mut external_links = Vec::new();
         if let Some(ref home) = stored.manifest.homepage {
@@ -793,10 +1000,12 @@ impl ExternalPluginManager {
                 attention_count: 0,
                 quick_enable_supported: true,
                 external_links,
+                nav_entry,
                 config_values,
                 error,
             },
             skill_body: None,
+            html_body: None,
         }
     }
 
@@ -844,6 +1053,53 @@ impl ExternalPluginManager {
         }
         if let Some(tok) = new_token {
             self.save_token(entry, tok)?;
+        }
+        for key in [
+            "nav_url",
+            "nav_lan_url",
+            "nav_title",
+            "nav_icon",
+            "nav_show_in_sidebar",
+            "nav_open_mode",
+            "nav_app_chrome",
+        ] {
+            if let Some(val) = req.values.get(key) {
+                match key {
+                    "nav_url" | "nav_lan_url" => {
+                        if let Some(raw) = val.as_str() {
+                            let trimmed = raw.trim();
+                            if trimmed.is_empty() {
+                                entry.nav_overrides.remove(key);
+                            } else {
+                                let valid = validate_nav_http_url(trimmed)?;
+                                entry.nav_overrides.insert(key.to_owned(), json!(valid));
+                            }
+                        }
+                    }
+                    "nav_open_mode" => {
+                        if let Some(raw) = val.as_str() {
+                            entry
+                                .nav_overrides
+                                .insert(key.to_owned(), json!(normalize_nav_open_mode(raw)));
+                        }
+                    }
+                    "nav_show_in_sidebar" | "nav_app_chrome" => {
+                        if let Some(b) = val.as_bool() {
+                            entry.nav_overrides.insert(key.to_owned(), json!(b));
+                        }
+                    }
+                    _ => {
+                        if let Some(raw) = val.as_str() {
+                            let trimmed = raw.trim();
+                            if trimmed.is_empty() {
+                                entry.nav_overrides.remove(key);
+                            } else {
+                                entry.nav_overrides.insert(key.to_owned(), json!(trimmed));
+                            }
+                        }
+                    }
+                }
+            }
         }
         if let Some(enabled) = req.enabled {
             entry.enabled = enabled;
@@ -1000,6 +1256,7 @@ mod tests {
             base_url: base_url.to_owned(),
             enabled,
             manifest: serde_json::from_value(manifest_value(id)).unwrap(),
+            nav_overrides: BTreeMap::new(),
         }
     }
 

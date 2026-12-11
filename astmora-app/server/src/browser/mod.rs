@@ -216,14 +216,6 @@ fn parse_client_screencast_format(raw: Option<&str>, quality: Option<u64>) -> Op
     }
 }
 
-fn screencast_format_from_env() -> ScreencastFormat {
-    parse_screencast_format(
-        std::env::var("ASTMORA_BROWSER_STREAM_FORMAT")
-            .ok()
-            .as_deref(),
-    )
-}
-
 pub const MANAGED_CHROMIUM_MAX_DPR: f64 = 4.0;
 const EXTERNAL_CHROMIUM_MAX_DPR: f64 = 2.0;
 const SCREENCAST_MAX_EDGE_PX: f64 = 3840.0;
@@ -596,6 +588,8 @@ struct BrowserManagerInner {
     crisp_seq: AtomicU64,
     last_crisp_ms: AtomicU64,
     last_input_ms: AtomicU64,
+    last_frame_send_ms: AtomicU64,
+    last_frame_send_at_ms: AtomicU64,
     last_used_ms: AtomicI64,
     managed_chrome: AsyncMutex<Option<ManagedChrome>>,
     connect_lock: AsyncMutex<()>,
@@ -637,6 +631,8 @@ impl BrowserManagerInner {
             crisp_seq: AtomicU64::new(0),
             last_crisp_ms: AtomicU64::new(0),
             last_input_ms: AtomicU64::new(0),
+            last_frame_send_ms: AtomicU64::new(0),
+            last_frame_send_at_ms: AtomicU64::new(0),
             last_used_ms: AtomicI64::new(Utc::now().timestamp_millis()),
             managed_chrome: AsyncMutex::new(None),
             connect_lock: AsyncMutex::new(()),
@@ -1166,6 +1162,53 @@ impl BrowserManager {
         st.stream_format_override.unwrap_or(ScreencastFormat::Png)
     }
 
+    /// Applies an initial or runtime client stream format preference (`jpeg`/`png` + optional quality)
+    /// before or during screencast streaming. Returns `true` if the override changed.
+    pub fn apply_client_stream_format(&self, format: Option<&str>, quality: Option<u64>) -> bool {
+        let Some(fmt) = parse_client_screencast_format(format, quality) else {
+            return false;
+        };
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = st.stream_format_override;
+        st.stream_format_override = Some(fmt);
+        prev != Some(fmt)
+    }
+
+    /// Records the observed WebSocket write duration of a screencast binary frame so CDP
+    /// `Page.screencastFrameAck` pacing can adapt smoothly to remote WAN/Mesh throughput.
+    pub fn note_stream_frame_sent(&self, elapsed_ms: u64) {
+        let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+        let prev_at = self
+            .inner
+            .last_frame_send_at_ms
+            .swap(now_ms, Ordering::Relaxed);
+        let prev = self.inner.last_frame_send_ms.load(Ordering::Relaxed);
+        let next = if prev_at == 0 || now_ms.saturating_sub(prev_at) > 1500 {
+            elapsed_ms
+        } else {
+            (prev.saturating_add(elapsed_ms)) / 2
+        };
+        self.inner.last_frame_send_ms.store(next, Ordering::Relaxed);
+    }
+
+    fn recent_frame_send_ms(&self) -> u64 {
+        let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+        let last_at = self.inner.last_frame_send_at_ms.load(Ordering::Relaxed);
+        if last_at == 0 || now_ms.saturating_sub(last_at) > 1500 {
+            return 0;
+        }
+        self.inner.last_frame_send_ms.load(Ordering::Relaxed)
+    }
+
+    fn screencast_ack_delay_ms(&self) -> u64 {
+        let send_ms = self.recent_frame_send_ms();
+        if send_ms <= 25 {
+            0
+        } else {
+            (send_ms / 2).clamp(15, 220)
+        }
+    }
+
     pub fn current_control(&self) -> ControlState {
         self.inner
             .state
@@ -1546,7 +1589,8 @@ impl BrowserManager {
                 let frame_sid = ev.params.get("sessionId").and_then(Value::as_i64);
                 let data_b64 = ev.params.get("data").and_then(Value::as_str);
 
-                // Always ACK immediately so Chromium keeps sending frames!
+                // ACK Chromium with lightweight network-paced backpressure so fast links run at full
+                // framerate while congested remote WAN/Mesh links don't flood queued frames ahead of input.
                 let (client_opt, is_active, vp) = {
                     let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
                     let active_matches =
@@ -1554,11 +1598,28 @@ impl BrowserManager {
                     (st.cdp.clone(), active_matches, st.viewport.clone())
                 };
                 if let (Some(client), Some(ack_id)) = (client_opt, frame_sid) {
-                    let _ = client.send_fire_and_forget(
-                        Some(sid),
-                        "Page.screencastFrameAck",
-                        json!({ "sessionId": ack_id }),
-                    );
+                    let ack_delay_ms = if is_active {
+                        self.screencast_ack_delay_ms()
+                    } else {
+                        0
+                    };
+                    if ack_delay_ms == 0 {
+                        let _ = client.send_fire_and_forget(
+                            Some(sid),
+                            "Page.screencastFrameAck",
+                            json!({ "sessionId": ack_id }),
+                        );
+                    } else {
+                        let sid_owned = sid.to_owned();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(ack_delay_ms)).await;
+                            let _ = client.send_fire_and_forget(
+                                Some(&sid_owned),
+                                "Page.screencastFrameAck",
+                                json!({ "sessionId": ack_id }),
+                            );
+                        });
+                    }
                 }
                 if !is_active {
                     return;
@@ -1583,12 +1644,12 @@ impl BrowserManager {
 
                         // In default lossless PNG stream mode every frame is already crisp, so never
                         // run concurrent Page.captureScreenshot (which causes compositor viewport wobble).
-                        // In JPEG stream mode (env or mobile client pref) settle to lossless PNG after 220ms idle.
+                        // In JPEG stream mode (remote host / mobile pref) settle to a crisp frame after 350ms idle.
                         if matches!(self.effective_screencast_format(), ScreencastFormat::Jpeg { .. }) {
                             let ticket = self.inner.crisp_seq.fetch_add(1, Ordering::Relaxed) + 1;
                             let mgr_crisp = self.clone();
                             tokio::spawn(async move {
-                                tokio::time::sleep(Duration::from_millis(220)).await;
+                                tokio::time::sleep(Duration::from_millis(350)).await;
                                 if mgr_crisp.inner.crisp_seq.load(Ordering::Relaxed) == ticket
                                     && mgr_crisp.subscriber_count() > 0
                                     && mgr_crisp.inner.frame_seq.load(Ordering::Acquire) == seq_now
@@ -1596,7 +1657,7 @@ impl BrowserManager {
                                     let now_ms = Utc::now().timestamp_millis().max(0) as u64;
                                     let last_input =
                                         mgr_crisp.inner.last_input_ms.load(Ordering::Acquire);
-                                    if now_ms.saturating_sub(last_input) >= 220 {
+                                    if now_ms.saturating_sub(last_input) >= 350 {
                                         let _ = mgr_crisp
                                             .capture_screenshot_internal(
                                                 true,
@@ -2675,8 +2736,17 @@ impl BrowserManager {
             vp.dpr
         };
         let clip_scale = (vp.dpr / emulate_dpr).clamp(0.5, 2.0);
+        // For remote JPEG streams over slower links, keep idle crisp settle frames lightweight
+        // high-quality JPEG (~150KB) instead of multi-MB lossless PNGs that stall scroll resumption.
+        let use_hq_jpeg = broadcast
+            && matches!(self.effective_screencast_format(), ScreencastFormat::Jpeg { .. })
+            && self.recent_frame_send_ms() > 35;
         let capture_params = if (clip_scale - 1.0).abs() < 0.01 {
-            json!({ "format": "png" })
+            if use_hq_jpeg {
+                json!({ "format": "jpeg", "quality": 92 })
+            } else {
+                json!({ "format": "png" })
+            }
         } else {
             // `Page.captureScreenshot` `clip.x`/`clip.y` are in CSS document coordinates;
             // align to the live scrolled viewport so crisp settle frames NEVER jump to top!
@@ -2697,16 +2767,30 @@ impl BrowserManager {
                     )
                 })
                 .unwrap_or((0.0, 0.0));
-            json!({
-                "format": "png",
-                "clip": {
-                    "x": page_x,
-                    "y": page_y,
-                    "width": vp.width,
-                    "height": vp.height,
-                    "scale": clip_scale,
-                }
-            })
+            if use_hq_jpeg {
+                json!({
+                    "format": "jpeg",
+                    "quality": 92,
+                    "clip": {
+                        "x": page_x,
+                        "y": page_y,
+                        "width": vp.width,
+                        "height": vp.height,
+                        "scale": clip_scale,
+                    }
+                })
+            } else {
+                json!({
+                    "format": "png",
+                    "clip": {
+                        "x": page_x,
+                        "y": page_y,
+                        "width": vp.width,
+                        "height": vp.height,
+                        "scale": clip_scale,
+                    }
+                })
+            }
         };
         let res = client
             .send_cmd_timeout(
@@ -6209,6 +6293,21 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(mgr.stop_screencast());
         assert_eq!(mgr.effective_screencast_format(), ScreencastFormat::Png);
+
+        // Initial WS query / Mesh auto-override helper + network-paced ACK delay.
+        assert!(mgr.apply_client_stream_format(Some("jpeg"), Some(78)));
+        assert_eq!(
+            mgr.effective_screencast_format(),
+            ScreencastFormat::Jpeg { quality: 78 }
+        );
+        assert!(!mgr.apply_client_stream_format(Some("jpeg"), Some(78)));
+        assert_eq!(mgr.screencast_ack_delay_ms(), 0);
+        mgr.note_stream_frame_sent(12);
+        assert_eq!(mgr.screencast_ack_delay_ms(), 0);
+        mgr.note_stream_frame_sent(200);
+        assert!(mgr.screencast_ack_delay_ms() >= 40);
+        mgr.note_stream_frame_sent(800);
+        assert!(mgr.screencast_ack_delay_ms() <= 220);
     }
 
     #[test]
