@@ -43,11 +43,13 @@
 # Rust / Node / Python / Android build artifacts
 **/target/
 **/node_modules/
+/dist-packages/
 /astmora-app/dist/
 /astmora-app/clients/app/dist/
 /astmora-app/clients/app/android/build/
 /astmora-app/clients/app/android/app/build/
 /astmora-app/clients/app/android/.gradle/
+/astmora-app/clients/app/android/app/src/main/jniLibs/
 **/.pytest_cache/
 **/__pycache__/
 *.pyc
