@@ -1,0 +1,88 @@
+[package]
+name = "astmora-node"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/astmora/astmora"
+description = "Modular lightweight Astmora Mesh node binary (pure mesh / port-forward / relay / hands / remote-control) with zero AI workbench, Web UI, or SQLite overhead"
+
+[lib]
+name = "astmora_node"
+path = "src/lib.rs"
+
+[[bin]]
+name = "astmora-node"
+path = "src/main.rs"
+
+[features]
+# Default build: Pure Mesh + explicit opt-in P2P encrypted TCP port forwarding.
+# Zero astmora-core, zero astmora-server, zero SQLite, zero Web UI, zero X11/Wayland/PipeWire.
+default = ["port-forward"]
+
+# Encrypted P2P TCP port forwarding over /astmora/fwd/1 (trusted Mesh peers + explicit --expose only).
+port-forward = []
+
+# Embedded NAT hole-punching (QAD UDP 16882) + encrypted Relay server (TCP 16881) with Group/Global ACL.
+# Zero SQLite, zero astmora-hub, zero astmora-core, zero Web UI, zero desktop capture libs.
+relay = [
+    "dep:base64",
+    "dep:iroh-relay",
+    "dep:rcgen",
+    "dep:rustls-pki-types",
+]
+
+# Lightweight server Hands + Remote ACP execution over /astmora/workbench/1 (zero astmora-core/SQLite/Web UI).
+hands = [
+    "dep:axum",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:tower",
+    "dep:astmora-acp",
+    "dep:astmora-hands",
+]
+
+# Lightweight headless/desktop Remote Control host over /astmora/control/1 with dual invite codes.
+remote-control = [
+    "dep:astmora-control",
+    "astmora-control/desktop-host",
+]
+
+# All modular node capabilities combined (still zero astmora-core/SQLite/Web UI).
+full = ["port-forward", "relay", "hands", "remote-control"]
+
+[dependencies]
+astmora-mesh = { path = "../astmora-mesh" }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+futures = "0.3"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+# Optional: Embedded Relay + QAD server feature
+base64 = { version = "0.22", optional = true }
+iroh-relay = { version = "1.6.0", features = ["server"], optional = true }
+rcgen = { version = "0.14", optional = true }
+rustls-pki-types = { version = "1", optional = true }
+
+# Optional: Hands feature
+astmora-acp = { path = "../astmora-acp", optional = true }
+astmora-hands = { path = "../astmora-app/crates/hands", optional = true }
+axum = { version = "0.8", features = ["ws"], optional = true }
+hyper = { version = "1", features = ["http1", "server"], optional = true }
+hyper-util = { version = "0.1", features = ["tokio"], optional = true }
+tower = { version = "0.5", features = ["util"], optional = true }
+
+# Optional: Remote control host feature
+astmora-control = { path = "../astmora-control", default-features = false, optional = true }
+
+[dev-dependencies]
+astmora-hub = { path = "../astmora-hub" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tempfile = "3"

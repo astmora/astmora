@@ -1,0 +1,33 @@
+//! `astmora-control`: Cross-platform remote desktop & mobile device control +
+//! hardware-accelerated H.264 Annex-B streaming SDK for Astmora.
+//!
+//! Designed to run natively over `astmora-mesh` (`/astmora/control/1`) with zero external
+//! MoraLink dependency.
+
+pub mod desktop;
+pub mod mobile_bridge;
+pub mod proto;
+pub mod stream_engine;
+pub mod transport;
+
+pub use desktop::{
+    execute_local_action, host_platform, init_platform_desktop, local_device_info,
+    maybe_run_display_watchdog_from_env, maybe_run_session0_broker,
+};
+pub use proto::{
+    ControlDeviceInfo, ControlProtoError, ControlRpcRequest, ControlRpcResponse, ControlStreamMeta,
+    ControlStreamStart, H264VideoFrame, ImageFallbackFrame, FRAME_CONTROL_AUTH,
+    FRAME_IMAGE_FALLBACK, FRAME_RPC_REQ, FRAME_RPC_RESP, FRAME_STREAM_CMD, FRAME_STREAM_EVENT,
+    FRAME_STREAM_META, FRAME_STREAM_START, FRAME_VIDEO_H264, H264_HEADER_BYTES,
+    VIDEO_FLAG_KEYFRAME, WS_BIN_H264_MAGIC,
+};
+pub use stream_engine::{
+    spawn_local_stream, ControlStreamCommand, ControlStreamPacket, LocalStreamController,
+    LocalStreamHandle,
+};
+pub use transport::{
+    handle_control_stream, handle_control_stream_with_initial_frame, invoke_control_rpc,
+    invoke_control_rpc_with_auth, open_remote_control_stream, open_remote_control_stream_with_auth,
+    read_control_frame, recv_stream_packet, send_stream_command, write_control_frame,
+    RemoteControlStream,
+};

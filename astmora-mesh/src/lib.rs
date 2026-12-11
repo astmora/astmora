@@ -4,6 +4,7 @@
 //! or default `endpoint` feature for the full `iroh`-backed `MeshNode`, loopback workbench tunnel,
 //! and resumable SHA-256 file transfer.
 
+pub mod bypass;
 pub mod identity;
 pub mod proto;
 
@@ -14,27 +15,72 @@ pub mod discovery;
 #[cfg(feature = "endpoint")]
 pub mod endpoint;
 #[cfg(feature = "endpoint")]
+pub mod forward;
+#[cfg(feature = "endpoint")]
 pub mod hub_client;
+#[cfg(feature = "endpoint")]
+pub mod net_filter;
+#[cfg(feature = "endpoint")]
+pub mod stun;
+#[cfg(feature = "endpoint")]
+pub mod tun;
 #[cfg(feature = "endpoint")]
 pub mod tunnel;
 #[cfg(feature = "endpoint")]
 pub mod xfer;
 
+pub use bypass::{
+    geoip_cn_ipv4, is_force_exit_domain, is_geoip_cn_ipv4, is_routable_public_ipv4,
+    parse_advertise_subnets, ExitBypassPolicy, Ipv4Cidr, MAX_ADVERTISE_SUBNETS, MAX_EXCLUDE_RULES,
+};
 pub use identity::{compute_machine_id, DeviceKeypair, IdentityError};
 pub use iroh_base::{EndpointId, RelayUrl, SecretKey};
 pub use proto::{
-    MeshPairUri, PairInviteMode, ProtoError, SignedRequestHeaders, HEADER_HUB_KEY, SCOPE_COMPUTE,
-    SCOPE_GROUP, SCOPE_WORKBENCH, SCOPE_XFER,
+    seal_for_node, sign_control_ticket, unseal_for_node, verify_control_ticket,
+    AdminCreateMeshGroupRequest, ControlInviteKind, ControlInviteView, ControlInvitesResponse,
+    ControlSessionView, ControlSessionsResponse, ControlTicketPayload, MeshGroupInviteView,
+    MeshGroupListResponse, MeshGroupMemberView, MeshGroupRole, MeshGroupView, MeshPairUri,
+    PairInviteMode, ProtoError, PublishRelayRequest, RedeemControlInviteResponse,
+    RelayEndpointView, RelayListResponse, RelayPeerAuthorizeResponse, RelayScope,
+    SignedControlTicket, SignedRequestHeaders, ASTMORA_MESH_DEFAULT_TUN_NAME,
+    ASTMORA_MESH_TUN_MTU, ASTMORA_MESH_TUN_PREFIX_LEN, ASTMORA_MESH_VIRTUAL_NET_CIDR,
+    DEFAULT_HUB_HTTP_PORT, DEFAULT_NODE_QUIC_PORT, DEFAULT_RELAY_PORT, DEFAULT_RELAY_QUIC_PORT,
+    HEADER_HUB_KEY, SCOPE_COMPUTE, SCOPE_CONTROL, SCOPE_GROUP, SCOPE_WORKBENCH, SCOPE_XFER,
 };
 
 #[cfg(feature = "endpoint")]
-pub use alpn::{MeshAuthorizer, PeerAuthInfo, ALPN_GROUP, ALPN_PING, ALPN_WORKBENCH, ALPN_XFER};
+pub use alpn::{
+    MeshAuthorizer, PeerAuthInfo, ALPN_CONTROL, ALPN_FWD, ALPN_GROUP, ALPN_PING, ALPN_TUN,
+    ALPN_WORKBENCH, ALPN_XFER,
+};
 #[cfg(feature = "endpoint")]
-pub use endpoint::{MeshError, MeshNode, MeshNodeConfig, PathKind, PingReport, DEFAULT_MAX_XFER_BYTES};
+pub use endpoint::{
+    ControlStreamHandler, ForwardStreamHandler, MeshError, MeshNode, MeshNodeConfig, PathKind,
+    PingReport, TunConnectionHandler, DEFAULT_MAX_XFER_BYTES,
+};
+#[cfg(feature = "endpoint")]
+pub use forward::{
+    await_forward_response, dial_via_mesh_peer, handle_mesh_forward_stream, mesh_forward_handler,
+    open_forward_stream_pipelined, probe_forward_target, ExitProxyRouter, ForwardConnectRequest,
+    ForwardConnectResponse, ForwardDialFn, ForwardPurpose, ForwardServerPolicy, MixedProxyMode,
+    MixedSocksHttpProxy, TcpForwardProxy, TrafficCounters, TrafficSnapshot,
+    DEFAULT_EXIT_PROXY_PORT,
+};
 #[cfg(feature = "endpoint")]
 pub use hub_client::{HubClient, HubClientError};
 #[cfg(feature = "endpoint")]
-pub use tunnel::{tcp_upstream_handler, LoopbackTunnel, QuicBiIo, WorkbenchStreamHandler};
+pub use net_filter::{is_overlay_interface_name, OverlayAwarePathSelector, OverlayFilter};
+#[cfg(all(feature = "endpoint", unix))]
+pub use tun::FdTunDevice;
+#[cfg(feature = "endpoint")]
+pub use tun::{
+    memory_tun_pair, open_system_tun, MemoryTun, MeshTunHandle, MeshTunRouter, TunDevice, TunError,
+    TunStatusSnapshot,
+};
+#[cfg(feature = "endpoint")]
+pub use tunnel::{
+    tcp_upstream_handler, LoopbackTunnel, QuicBiIo, TunnelReconnectFn, WorkbenchStreamHandler,
+};
 #[cfg(feature = "endpoint")]
 pub use iroh::endpoint::{RecvStream, SendStream};
 #[cfg(feature = "endpoint")]

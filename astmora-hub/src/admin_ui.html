@@ -1,0 +1,951 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Astmora Hub 管理控制台</title>
+<style>
+  :root {
+    --bg: #0b0f14;
+    --surface: #121821;
+    --surface2: #18212d;
+    --border: #253142;
+    --text: #e6edf5;
+    --muted: #8b9bb0;
+    --accent: #10b981;
+    --accent-dim: rgba(16, 185, 129, 0.14);
+    --blue: #38bdf8;
+    --blue-dim: rgba(56, 189, 248, 0.14);
+    --amber: #f59e0b;
+    --amber-dim: rgba(245, 158, 11, 0.14);
+    --danger: #ef4444;
+    --danger-dim: rgba(239, 68, 68, 0.14);
+    --purple: #a78bfa;
+    --purple-dim: rgba(167, 139, 250, 0.14);
+    --radius: 10px;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+    font-size: 14px; line-height: 1.5; -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--blue); text-decoration: none; }
+  button, input, select { font: inherit; color: inherit; }
+  .hidden { display: none !important; }
+
+  /* Login Gate */
+  .login-wrap {
+    min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px;
+    background: radial-gradient(circle at 20% 20%, rgba(16,185,129,0.08), transparent 45%),
+                radial-gradient(circle at 80% 80%, rgba(56,189,248,0.06), transparent 45%), var(--bg);
+  }
+  .login-card {
+    width: 100%; max-width: 420px; background: var(--surface); border: 1px solid var(--border);
+    border-radius: 14px; padding: 28px; box-shadow: 0 20px 60px rgba(0,0,0,0.45);
+  }
+  .brand-row { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
+  .brand-dot {
+    width: 32px; height: 32px; border-radius: 9px; display: grid; place-items: center;
+    background: var(--accent-dim); border: 1px solid rgba(16,185,129,0.35); color: var(--accent);
+    font-weight: 700; font-size: 16px;
+  }
+  .login-card h1 { margin: 0; font-size: 19px; font-weight: 600; }
+  .login-sub { margin: 4px 0 20px; color: var(--muted); font-size: 13px; }
+  .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+  .input {
+    width: 100%; padding: 10px 12px; border-radius: 8px; background: var(--bg);
+    border: 1px solid var(--border); color: var(--text); outline: none; transition: border-color .15s;
+  }
+  .input:focus { border-color: var(--accent); }
+  .check-row { display: flex; align-items: center; gap: 8px; margin: 12px 0 18px; color: var(--muted); font-size: 13px; cursor: pointer; }
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    padding: 8px 14px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--surface2); color: var(--text); cursor: pointer; font-weight: 500;
+    transition: background .15s, border-color .15s, opacity .15s; white-space: nowrap;
+  }
+  .btn:hover { background: #202c3c; border-color: #35465e; }
+  .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  .btn-primary { background: var(--accent); border-color: var(--accent); color: #052e1f; font-weight: 600; }
+  .btn-primary:hover { background: #16ca8d; border-color: #16ca8d; }
+  .btn-danger { background: var(--danger-dim); border-color: rgba(239,68,68,0.35); color: #fca5a5; }
+  .btn-danger:hover { background: rgba(239,68,68,0.24); border-color: rgba(239,68,68,0.55); }
+  .btn-amber { background: var(--amber-dim); border-color: rgba(245,158,11,0.35); color: #fcd34d; }
+  .btn-amber:hover { background: rgba(245,158,11,0.24); }
+  .btn-sm { padding: 4px 10px; font-size: 12px; border-radius: 6px; }
+  .btn-full { width: 100%; padding: 10px 14px; }
+  .err-box {
+    margin-top: 12px; padding: 9px 12px; border-radius: 8px; font-size: 13px;
+    background: var(--danger-dim); border: 1px solid rgba(239,68,68,0.35); color: #fecaca;
+  }
+
+  /* Main App Shell */
+  .topbar {
+    position: sticky; top: 0; z-index: 20; background: rgba(11,15,20,0.92);
+    backdrop-filter: blur(10px); border-bottom: 1px solid var(--border);
+  }
+  .topbar-inner {
+    max-width: 1360px; margin: 0 auto; padding: 12px 20px;
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  }
+  .top-left { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .top-title { font-size: 16px; font-weight: 600; }
+  .hub-url-pill {
+    font-family: var(--mono); font-size: 12px; color: var(--muted);
+    padding: 3px 9px; border-radius: 999px; background: var(--surface); border: 1px solid var(--border);
+  }
+  .top-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .container { max-width: 1360px; margin: 0 auto; padding: 20px; }
+
+  /* KPI Cards */
+  .stats-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 12px; margin-bottom: 20px;
+  }
+  .stat-card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 16px;
+  }
+  .stat-label { font-size: 12px; color: var(--muted); margin-bottom: 6px; display: flex; justify-content: space-between; }
+  .stat-val { font-size: 24px; font-weight: 700; letter-spacing: -0.02em; }
+  .stat-sub { font-size: 12px; color: var(--muted); margin-top: 3px; }
+
+  /* Tabs */
+  .tabs {
+    display: flex; gap: 6px; border-bottom: 1px solid var(--border); margin-bottom: 16px;
+    overflow-x: auto; padding-bottom: 10px;
+  }
+  .tab {
+    padding: 7px 14px; border-radius: 8px; border: 1px solid transparent; background: transparent;
+    color: var(--muted); cursor: pointer; font-weight: 500; white-space: nowrap;
+  }
+  .tab:hover { color: var(--text); background: var(--surface); }
+  .tab.active {
+    color: var(--accent); background: var(--accent-dim); border-color: rgba(16,185,129,0.3);
+  }
+  .tab-badge {
+    display: inline-block; margin-left: 5px; padding: 0 6px; border-radius: 999px;
+    background: rgba(255,255,255,0.08); font-size: 11px; color: var(--text);
+  }
+
+  /* Toolbar & Panels */
+  .toolbar {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    flex-wrap: wrap; margin-bottom: 12px;
+  }
+  .filters { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .chip {
+    padding: 5px 11px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface);
+    color: var(--muted); font-size: 12px; cursor: pointer;
+  }
+  .chip.active { background: var(--blue-dim); border-color: rgba(56,189,248,0.4); color: #bae6fd; }
+  .search-input { width: 240px; padding: 6px 11px; font-size: 13px; }
+
+  .panel {
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden;
+  }
+  .table-wrap { width: 100%; overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; min-width: 760px; }
+  th, td {
+    text-align: left; padding: 11px 14px; border-bottom: 1px solid var(--border); vertical-align: middle;
+  }
+  th {
+    font-size: 12px; font-weight: 600; color: var(--muted); background: rgba(255,255,255,0.02);
+    white-space: nowrap;
+  }
+  tr:last-child td { border-bottom: none; }
+  tr:hover td { background: rgba(255,255,255,0.018); }
+
+  /* Pills & Tags */
+  .badge {
+    display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px;
+    border-radius: 999px; font-size: 11px; font-weight: 600; white-space: nowrap;
+  }
+  .badge-green { background: var(--accent-dim); color: #6ee7b7; border: 1px solid rgba(16,185,129,0.3); }
+  .badge-blue { background: var(--blue-dim); color: #7dd3fc; border: 1px solid rgba(56,189,248,0.3); }
+  .badge-amber { background: var(--amber-dim); color: #fcd34d; border: 1px solid rgba(245,158,11,0.3); }
+  .badge-red { background: var(--danger-dim); color: #fca5a5; border: 1px solid rgba(239,68,68,0.3); }
+  .badge-purple { background: var(--purple-dim); color: #ddd6fe; border: 1px solid rgba(167,139,250,0.3); }
+  .badge-gray { background: rgba(139,155,176,0.12); color: var(--muted); border: 1px solid rgba(139,155,176,0.25); }
+  .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
+  .dot-on { background: var(--accent); box-shadow: 0 0 6px var(--accent); }
+  .dot-off { background: #64748b; }
+  .dot-bad { background: var(--danger); }
+
+  .mono { font-family: var(--mono); font-size: 12px; }
+  .copyable {
+    font-family: var(--mono); font-size: 12px; padding: 2px 6px; border-radius: 5px;
+    background: var(--bg); border: 1px solid var(--border); cursor: pointer; display: inline-block;
+  }
+  .copyable:hover { border-color: var(--accent); color: var(--accent); }
+  .muted { color: var(--muted); font-size: 12px; }
+  .actions { display: flex; gap: 6px; flex-wrap: wrap; }
+  .tag-list { display: flex; gap: 5px; flex-wrap: wrap; }
+
+  /* Group Cards */
+  .group-card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 16px 18px; margin-bottom: 14px;
+  }
+  .group-head {
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    margin-bottom: 12px;
+  }
+  .group-title { font-size: 16px; font-weight: 600; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .invite-bar {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    padding: 10px 12px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border);
+    margin-bottom: 12px;
+  }
+  .member-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 8px; }
+  .member-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 9px 11px; border-radius: 8px; background: var(--surface2); border: 1px solid var(--border);
+  }
+  .add-member-row {
+    display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 12px; padding-top: 12px;
+    border-top: 1px dashed var(--border);
+  }
+  .select {
+    padding: 6px 10px; border-radius: 7px; background: var(--bg); border: 1px solid var(--border);
+    color: var(--text); font-size: 13px; max-width: 320px;
+  }
+
+  .empty { padding: 36px 20px; text-align: center; color: var(--muted); }
+  .toast {
+    position: fixed; right: 20px; bottom: 20px; z-index: 99; padding: 10px 16px;
+    border-radius: 9px; background: #1e293b; border: 1px solid var(--accent);
+    color: var(--text); box-shadow: 0 12px 32px rgba(0,0,0,0.45); font-size: 13px;
+    max-width: 420px;
+  }
+  .toast.err { border-color: var(--danger); color: #fecaca; }
+</style>
+</head>
+<body>
+
+<!-- Login Screen -->
+<div id="login-view" class="login-wrap">
+  <div class="login-card">
+    <div class="brand-row">
+      <div class="brand-dot">A</div>
+      <h1>Astmora Hub 管理控制台</h1>
+    </div>
+    <p class="login-sub">集中管理组网中继池、出口节点、设备虚拟 IP、分组与账号权限</p>
+    <form id="login-form">
+      <div class="field">
+        <label for="key-input">Hub 管理密钥（ASTMORA_HUB_ADMIN_KEY）</label>
+        <input id="key-input" class="input mono" type="password" placeholder="输入管理密钥..." autocomplete="current-password" required />
+      </div>
+      <label class="check-row">
+        <input id="remember-chk" type="checkbox" />
+        <span>在本浏览器记住密钥（localStorage）</span>
+      </label>
+      <button id="login-btn" class="btn btn-primary btn-full" type="submit">验证并进入控制台</button>
+      <div id="login-err" class="err-box hidden"></div>
+    </form>
+  </div>
+</div>
+
+<!-- Main Dashboard -->
+<div id="app-view" class="hidden">
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="top-left">
+        <div class="brand-dot" style="width:28px;height:28px;font-size:14px;">A</div>
+        <span class="top-title">Astmora Hub 管理控制台</span>
+        <span id="hub-url-pill" class="hub-url-pill">-</span>
+        <span id="last-sync" class="muted"></span>
+      </div>
+      <div class="top-right">
+        <label class="muted" style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+          <input id="auto-refresh-chk" type="checkbox" checked />
+          自动刷新 (15s)
+        </label>
+        <button id="refresh-btn" class="btn btn-sm" type="button">刷新</button>
+        <button id="logout-btn" class="btn btn-sm" type="button">退出</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="stats-grid" id="stats-grid"></section>
+
+    <nav class="tabs" id="tabs">
+      <button class="tab active" data-tab="relays">中继与出口池 <span class="tab-badge" id="cnt-relays">0</span></button>
+      <button class="tab" data-tab="devices">设备与虚拟 IP <span class="tab-badge" id="cnt-devices">0</span></button>
+      <button class="tab" data-tab="groups">Mesh 分组 <span class="tab-badge" id="cnt-groups">0</span></button>
+      <button class="tab" data-tab="accounts">账号管理 <span class="tab-badge" id="cnt-accounts">0</span></button>
+      <button class="tab" data-tab="sessions">远控会话 <span class="tab-badge" id="cnt-sessions">0</span></button>
+      <button class="tab" data-tab="audit">审计日志 <span class="tab-badge" id="cnt-audit">0</span></button>
+    </nav>
+
+    <!-- Tab: Relays -->
+    <section id="tab-relays" class="tab-pane">
+      <div class="toolbar">
+        <div class="muted">中继池负责全网打洞加速（global）或组内中继（group）；仅标记「出口」且同分组/同账号设备可用作公网出口。</div>
+      </div>
+      <div class="panel"><div class="table-wrap"><table id="tbl-relays"></table></div></div>
+    </section>
+
+    <!-- Tab: Devices -->
+    <section id="tab-devices" class="tab-pane hidden">
+      <div class="toolbar">
+        <div class="filters" id="device-filters">
+          <button class="chip active" data-filter="all">全部</button>
+          <button class="chip" data-filter="online">在线</button>
+          <button class="chip" data-filter="exit">出口节点</button>
+          <button class="chip" data-filter="relay">中继节点</button>
+          <button class="chip" data-filter="revoked">已吊销</button>
+        </div>
+        <input id="device-search" class="input search-input" placeholder="搜索设备名 / Mesh IP / 账号 / Node ID..." />
+      </div>
+      <div class="panel"><div class="table-wrap"><table id="tbl-devices"></table></div></div>
+    </section>
+
+    <!-- Tab: Groups -->
+    <section id="tab-groups" class="tab-pane hidden">
+      <div id="groups-list"></div>
+    </section>
+
+    <!-- Tab: Accounts -->
+    <section id="tab-accounts" class="tab-pane hidden">
+      <div class="toolbar">
+        <div class="filters" id="account-filters">
+          <button class="chip active" data-filter="all">全部</button>
+          <button class="chip" data-filter="password">注册账号</button>
+          <button class="chip" data-filter="anonymous">匿名主体</button>
+          <button class="chip" data-filter="disabled">已禁用</button>
+        </div>
+        <input id="account-search" class="input search-input" placeholder="搜索账号 handle / ID..." />
+      </div>
+      <div class="panel"><div class="table-wrap"><table id="tbl-accounts"></table></div></div>
+    </section>
+
+    <!-- Tab: Control Sessions -->
+    <section id="tab-sessions" class="tab-pane hidden">
+      <div class="toolbar">
+        <div class="muted">展示独立远控邀请码建立的远控会话；可随时强制断开并下发踢出通知。</div>
+      </div>
+      <div class="panel"><div class="table-wrap"><table id="tbl-sessions"></table></div></div>
+    </section>
+
+    <!-- Tab: Audit -->
+    <section id="tab-audit" class="tab-pane hidden">
+      <div class="toolbar">
+        <div class="muted">展示最近 100 条控制面审计记录（注册、吊销、中继变更、管理操作等）。</div>
+      </div>
+      <div class="panel"><div class="table-wrap"><table id="tbl-audit"></table></div></div>
+    </section>
+  </main>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+
+<script>
+(() => {
+  const KEY_STORAGE = 'astmora_hub_admin_key_v1';
+  const state = {
+    key: '',
+    tab: 'relays',
+    deviceFilter: 'all',
+    deviceQuery: '',
+    accountFilter: 'all',
+    accountQuery: '',
+    overview: null,
+    relays: [],
+    devices: [],
+    groups: [],
+    accounts: [],
+    sessions: [],
+    logs: [],
+    timer: null,
+  };
+
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const shortId = (id) => id && id.length > 14 ? id.slice(0, 12) + '…' : (id || '-');
+
+  function fmtTime(iso) {
+    if (!iso || iso === 'permanent') return iso === 'permanent' ? '常驻' : '-';
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return iso;
+    return d.toLocaleString('zh-CN', { hour12: false });
+  }
+
+  function relTime(iso) {
+    if (!iso) return '-';
+    if (iso === 'permanent') return '常驻';
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return iso;
+    const diff = Math.round((d.getTime() - Date.now()) / 1000);
+    const abs = Math.abs(diff);
+    let txt;
+    if (abs < 60) txt = abs + 's';
+    else if (abs < 3600) txt = Math.floor(abs / 60) + 'm';
+    else if (abs < 86400) txt = Math.floor(abs / 3600) + 'h';
+    else txt = Math.floor(abs / 86400) + 'd';
+    return diff >= 0 ? txt + ' 后到期' : txt + ' 前';
+  }
+
+  let toastTimer = null;
+  function toast(msg, isErr = false) {
+    const el = $('toast');
+    el.textContent = msg;
+    el.className = 'toast' + (isErr ? ' err' : '');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.add('hidden'), 3200);
+  }
+
+  async function copyText(text, label = '内容') {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast('已复制 ' + label + '：' + (text.length > 36 ? text.slice(0, 36) + '…' : text));
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = text; document.body.appendChild(ta); ta.select();
+      document.execCommand('copy'); ta.remove();
+      toast('已复制 ' + label);
+    }
+  }
+
+  async function api(path, opts = {}) {
+    const headers = Object.assign({ 'X-Astmora-Hub-Key': state.key }, opts.headers || {});
+    if (opts.body && !headers['Content-Type']) headers['Content-Type'] = 'application/json';
+    const res = await fetch(path, Object.assign({}, opts, { headers }));
+    let data = null;
+    try { data = await res.json(); } catch {}
+    if (!res.ok) {
+      const msg = (data && (data.message || data.error)) || ('HTTP ' + res.status);
+      const err = new Error(msg);
+      err.status = res.status;
+      throw err;
+    }
+    return data;
+  }
+
+  function showLogin(errMsg = '') {
+    clearInterval(state.timer);
+    $('app-view').classList.add('hidden');
+    $('login-view').classList.remove('hidden');
+    if (errMsg) {
+      $('login-err').textContent = errMsg;
+      $('login-err').classList.remove('hidden');
+    } else {
+      $('login-err').classList.add('hidden');
+    }
+  }
+
+  function showApp() {
+    $('login-view').classList.add('hidden');
+    $('app-view').classList.remove('hidden');
+    restartAutoRefresh();
+  }
+
+  function restartAutoRefresh() {
+    clearInterval(state.timer);
+    if ($('auto-refresh-chk').checked) {
+      state.timer = setInterval(() => loadAll(true), 15000);
+    }
+  }
+
+  async function loadAll(silent = false) {
+    if (!silent) $('refresh-btn').disabled = true;
+    try {
+      const [ov, rl, dv, gr, ac, cs, au] = await Promise.all([
+        api('/api/v1/admin/overview'),
+        api('/api/v1/admin/relays'),
+        api('/api/v1/admin/devices'),
+        api('/api/v1/admin/mesh-groups'),
+        api('/api/v1/admin/accounts'),
+        api('/api/v1/admin/control-sessions'),
+        api('/api/v1/admin/audit-logs?limit=100'),
+      ]);
+      state.overview = ov;
+      state.relays = rl.relays || [];
+      state.devices = dv.devices || [];
+      state.groups = gr.groups || [];
+      state.accounts = ac.accounts || [];
+      state.sessions = cs.sessions || [];
+      state.logs = au.logs || [];
+      renderAll();
+      $('last-sync').textContent = '更新于 ' + new Date().toLocaleTimeString('zh-CN', { hour12: false });
+    } catch (err) {
+      if (err.status === 401 || err.status === 403) {
+        sessionStorage.removeItem(KEY_STORAGE);
+        localStorage.removeItem(KEY_STORAGE);
+        state.key = '';
+        showLogin(err.message);
+        return;
+      }
+      if (!silent) toast('刷新失败：' + err.message, true);
+    } finally {
+      $('refresh-btn').disabled = false;
+    }
+  }
+
+  function renderAll() {
+    renderOverview();
+    renderRelays();
+    renderDevices();
+    renderGroups();
+    renderAccounts();
+    renderSessions();
+    renderAudit();
+  }
+
+  function renderOverview() {
+    const ov = state.overview;
+    if (!ov) return;
+    const s = ov.stats || {};
+    const h = ov.hub || {};
+    $('hub-url-pill').textContent = h.public_hub_url || location.origin;
+    $('cnt-relays').textContent = state.relays.length;
+    $('cnt-devices').textContent = state.devices.length;
+    $('cnt-groups').textContent = state.groups.length;
+    $('cnt-accounts').textContent = state.accounts.length;
+    $('cnt-sessions').textContent = s.active_control_sessions ?? state.sessions.length;
+    $('cnt-audit').textContent = state.logs.length;
+
+    const cards = [
+      { label: '在线设备', val: `${s.online_devices ?? 0} / ${s.total_devices ?? 0}`, sub: `已吊销 ${s.revoked_devices ?? 0} 台`, color: 'var(--accent)' },
+      { label: '在线中继池', val: `${s.total_relays_online ?? 1}`, sub: `内置 1 + 边缘 ${s.edge_relays_online ?? 0}/${s.edge_relays_total ?? 0}`, color: 'var(--blue)' },
+      { label: '可用出口节点', val: `${s.exit_nodes_online ?? 0} / ${s.exit_nodes_total ?? 0}`, sub: '仅限同账号/同组使用', color: 'var(--purple)' },
+      { label: '注册账号', val: `${s.registered_accounts ?? 0}`, sub: `总主体 ${s.total_accounts ?? 0} · 禁用 ${s.disabled_accounts ?? 0}`, color: 'var(--text)' },
+      { label: 'Mesh 分组', val: `${s.total_groups ?? 0}`, sub: `心跳 TTL ${h.addr_ttl_secs ?? 300}s`, color: 'var(--text)' },
+      { label: '活跃远控会话', val: `${s.active_control_sessions ?? 0}`, sub: h.allow_register ? '开放账号注册' : '关闭公开注册', color: 'var(--amber)' },
+    ];
+    $('stats-grid').innerHTML = cards.map(c => `
+      <div class="stat-card">
+        <div class="stat-label"><span>${esc(c.label)}</span></div>
+        <div class="stat-val" style="color:${c.color}">${esc(c.val)}</div>
+        <div class="stat-sub">${esc(c.sub)}</div>
+      </div>
+    `).join('');
+  }
+
+  function renderRelays() {
+    const rows = state.relays;
+    const head = `<thead><tr>
+      <th>中继节点</th><th>状态</th><th>Relay URL</th><th>QAD 打洞端口</th>
+      <th>共享范围</th><th>区域</th><th>角色能力</th><th>心跳 / 有效期</th><th>操作</th>
+    </tr></thead>`;
+    if (!rows.length) {
+      $('tbl-relays').innerHTML = head + `<tbody><tr><td colspan="9" class="empty">暂无中继节点</td></tr></tbody>`;
+      return;
+    }
+    const body = rows.map(r => {
+      const statusBadge = r.online
+        ? `<span class="badge badge-green"><span class="dot dot-on"></span>在线</span>`
+        : `<span class="badge badge-gray"><span class="dot dot-off"></span>离线/过期</span>`;
+      const scopeBadge = r.scope === 'global'
+        ? `<span class="badge badge-blue">global 全局打洞</span>`
+        : `<span class="badge badge-amber">group 仅组内</span>`;
+      const caps = [];
+      if (r.is_builtin) caps.push(`<span class="badge badge-green">Hub 内置</span>`);
+      else caps.push(`<span class="badge badge-gray">边缘中继</span>`);
+      if (r.advertise_exit) caps.push(`<span class="badge badge-purple">出口 Exit</span>`);
+      const act = r.is_builtin
+        ? `<span class="muted">常驻内置</span>`
+        : `<button class="btn btn-sm btn-danger" data-act="evict-relay" data-id="${esc(r.node_id)}" data-name="${esc(r.name)}">踢出中继池</button>`;
+      return `<tr>
+        <td>
+          <div style="font-weight:600">${esc(r.name)}</div>
+          <div class="muted">${r.mesh_ip ? `<span class="mono">${esc(r.mesh_ip)}</span> · ` : ''}<span class="mono">${esc(shortId(r.node_id))}</span></div>
+        </td>
+        <td>${statusBadge}</td>
+        <td><span class="copyable" data-copy="${esc(r.relay_url)}" data-label="Relay URL">${esc(r.relay_url)}</span></td>
+        <td class="mono">${r.quic_port ? `UDP ${esc(r.quic_port)}` : '<span class="muted">未启用</span>'}</td>
+        <td>${scopeBadge}</td>
+        <td><span class="badge badge-gray">${esc(r.region || '-')}</span></td>
+        <td><div class="tag-list">${caps.join('')}</div></td>
+        <td>
+          <div>${esc(relTime(r.expires_at))}</div>
+          <div class="muted">${esc(fmtTime(r.updated_at))}</div>
+        </td>
+        <td>${act}</td>
+      </tr>`;
+    }).join('');
+    $('tbl-relays').innerHTML = head + `<tbody>${body}</tbody>`;
+  }
+
+  function renderDevices() {
+    const q = state.deviceQuery.trim().toLowerCase();
+    const f = state.deviceFilter;
+    const rows = state.devices.filter(d => {
+      if (f === 'online' && !d.online) return false;
+      if (f === 'exit' && !d.advertise_exit) return false;
+      if (f === 'relay' && !d.is_relay) return false;
+      if (f === 'revoked' && !d.revoked_at) return false;
+      if (q) {
+        const hay = [d.name, d.node_id, d.mesh_ip, d.account_handle, d.account_id, d.os, d.arch, (d.direct_addrs || []).join(' ')].join(' ').toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    const head = `<thead><tr>
+      <th>设备 / Node ID</th><th>状态</th><th>Mesh IP</th><th>所属账号 / 分组</th>
+      <th>能力角色</th><th>直连地址 &amp; 主中继</th><th>最近活跃</th><th>操作</th>
+    </tr></thead>`;
+    if (!rows.length) {
+      $('tbl-devices').innerHTML = head + `<tbody><tr><td colspan="8" class="empty">没有匹配的设备</td></tr></tbody>`;
+      return;
+    }
+    const body = rows.map(d => {
+      let st;
+      if (d.revoked_at) st = `<span class="badge badge-red"><span class="dot dot-bad"></span>已吊销</span>`;
+      else if (d.online) st = `<span class="badge badge-green"><span class="dot dot-on"></span>在线</span>`;
+      else st = `<span class="badge badge-gray"><span class="dot dot-off"></span>离线</span>`;
+
+      const caps = [];
+      if (d.advertise_exit) caps.push(`<span class="badge badge-purple">出口 Exit</span>`);
+      if (d.is_relay) caps.push(`<span class="badge badge-blue">中继 ${esc(d.relay_scope || '')}</span>`);
+      if (d.advertise_routes && d.advertise_routes.length) caps.push(`<span class="badge badge-amber">子网 ${d.advertise_routes.length}</span>`);
+      if (!caps.length) caps.push(`<span class="muted">普通节点</span>`);
+
+      const grps = (d.groups || []).map(g => `<span class="badge badge-gray">${esc(g.name)}</span>`).join(' ');
+      const addrs = (d.direct_addrs || []).slice(0, 2).map(a => `<div class="mono muted">${esc(a)}</div>`).join('');
+      const more = (d.direct_addrs || []).length > 2 ? `<div class="muted">+${d.direct_addrs.length - 2} 地址</div>` : '';
+
+      const btns = [];
+      if (d.revoked_at) {
+        btns.push(`<button class="btn btn-sm" data-act="restore-device" data-id="${esc(d.node_id)}" data-name="${esc(d.name)}">恢复</button>`);
+      } else {
+        btns.push(`<button class="btn btn-sm btn-amber" data-act="revoke-device" data-id="${esc(d.node_id)}" data-name="${esc(d.name)}">吊销</button>`);
+      }
+      btns.push(`<button class="btn btn-sm btn-danger" data-act="delete-device" data-id="${esc(d.node_id)}" data-name="${esc(d.name)}">删除</button>`);
+
+      return `<tr>
+        <td>
+          <div style="font-weight:600">${esc(d.name)}</div>
+          <div class="muted"><span class="copyable" data-copy="${esc(d.node_id)}" data-label="Node ID">${esc(shortId(d.node_id))}</span> ${esc(d.os)}${d.arch ? '/' + esc(d.arch) : ''}</div>
+        </td>
+        <td>${st}</td>
+        <td>${d.mesh_ip ? `<span class="copyable" data-copy="${esc(d.mesh_ip)}" data-label="Mesh IP">${esc(d.mesh_ip)}</span>` : '<span class="muted">-</span>'}</td>
+        <td>
+          <div>${d.account_auth_kind === 'password' ? `<span class="badge badge-green">@${esc(d.account_handle)}</span>` : `<span class="muted mono">${esc(shortId(d.account_id))}</span>`}</div>
+          <div class="tag-list" style="margin-top:4px">${grps || '<span class="muted">未入组</span>'}</div>
+        </td>
+        <td><div class="tag-list">${caps.join('')}</div></td>
+        <td>
+          ${addrs}${more}
+          ${d.relay_url ? `<div class="muted mono" style="font-size:11px">Relay: ${esc(d.relay_url)}</div>` : ''}
+        </td>
+        <td>
+          <div>${esc(relTime(d.last_seen_at))}</div>
+          <div class="muted">${esc(fmtTime(d.last_seen_at))}</div>
+        </td>
+        <td><div class="actions">${btns.join('')}</div></td>
+      </tr>`;
+    }).join('');
+    $('tbl-devices').innerHTML = head + `<tbody>${body}</tbody>`;
+  }
+
+  function renderGroups() {
+    const el = $('groups-list');
+    if (!state.groups.length) {
+      el.innerHTML = `<div class="panel"><div class="empty">暂无 Mesh 分组</div></div>`;
+      return;
+    }
+    const activeDevices = state.devices.filter(d => !d.revoked_at);
+    el.innerHTML = state.groups.map(g => {
+      const members = g.members || [];
+      const memberIds = new Set(members.map(m => m.node_id));
+      const onlineCnt = members.filter(m => m.online).length;
+      const invite = g.active_invite;
+      const codeHtml = invite && invite.code
+        ? `<span class="copyable" data-copy="${esc(invite.code)}" data-label="固定邀请码" style="font-size:13px;padding:4px 9px;color:var(--accent)">${esc(invite.code)}</span>`
+        : `<span class="muted">暂无明文固定邀请码（可点击右侧刷新生成）</span>`;
+
+      const memberHtml = members.map(m => `
+        <div class="member-item">
+          <div style="min-width:0">
+            <div style="font-weight:600;display:flex;align-items:center;gap:6px">
+              <span class="dot ${m.online ? 'dot-on' : 'dot-off'}"></span>
+              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(m.name)}</span>
+              <span class="badge badge-gray">${esc(m.role)}</span>
+            </div>
+            <div class="muted mono">${esc(m.mesh_ip || '-')} · ${esc(shortId(m.node_id))}</div>
+          </div>
+          <button class="btn btn-sm btn-danger" data-act="remove-member" data-gid="${esc(g.id)}" data-nid="${esc(m.node_id)}" data-name="${esc(m.name)}">移出</button>
+        </div>
+      `).join('');
+
+      const addable = activeDevices.filter(d => !memberIds.has(d.node_id));
+      const opts = addable.map(d => `<option value="${esc(d.node_id)}">${esc(d.name)} (${esc(d.mesh_ip || shortId(d.node_id))})</option>`).join('');
+
+      return `
+        <div class="group-card">
+          <div class="group-head">
+            <div>
+              <div class="group-title">
+                <span>${esc(g.name)}</span>
+                ${g.is_account_default ? `<span class="badge badge-green">账号专属组</span>` : `<span class="badge badge-blue">自定义组</span>`}
+                <span class="badge badge-gray">在线 ${onlineCnt} / ${members.length}</span>
+              </div>
+              <div class="muted" style="margin-top:3px">Group ID: <span class="mono">${esc(g.id)}</span>${g.description ? ' · ' + esc(g.description) : ''}</div>
+            </div>
+            <div class="actions">
+              <button class="btn btn-sm" data-act="rotate-invite" data-gid="${esc(g.id)}" data-name="${esc(g.name)}">刷新邀请码</button>
+              ${g.is_account_default ? '' : `<button class="btn btn-sm btn-danger" data-act="delete-group" data-gid="${esc(g.id)}" data-name="${esc(g.name)}">解散分组</button>`}
+            </div>
+          </div>
+          <div class="invite-bar">
+            <span class="muted">固定邀请码：</span>
+            ${codeHtml}
+            ${invite ? `<span class="muted">已使用 ${invite.used_count ?? 0} 次</span>` : ''}
+          </div>
+          <div class="member-grid">${memberHtml || '<div class="muted">暂无成员</div>'}</div>
+          ${addable.length ? `
+            <div class="add-member-row">
+              <select class="select" id="add-sel-${esc(g.id)}">${opts}</select>
+              <button class="btn btn-sm btn-primary" data-act="add-member" data-gid="${esc(g.id)}">+ 加入分组</button>
+            </div>
+          ` : ''}
+        </div>
+      `;
+    }).join('');
+  }
+
+  function renderAccounts() {
+    const q = state.accountQuery.trim().toLowerCase();
+    const f = state.accountFilter;
+    const rows = state.accounts.filter(a => {
+      if (f === 'password' && a.auth_kind !== 'password') return false;
+      if (f === 'anonymous' && a.auth_kind === 'password') return false;
+      if (f === 'disabled' && !a.disabled_at) return false;
+      if (q) {
+        const hay = [a.handle, a.id, a.auth_kind].join(' ').toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    const head = `<thead><tr>
+      <th>账号 Handle / ID</th><th>类型</th><th>状态</th><th>设备数（在线 / 总计）</th>
+      <th>默认分组</th><th>创建时间</th><th>操作</th>
+    </tr></thead>`;
+    if (!rows.length) {
+      $('tbl-accounts').innerHTML = head + `<tbody><tr><td colspan="7" class="empty">没有匹配的账号</td></tr></tbody>`;
+      return;
+    }
+    const body = rows.map(a => {
+      const kind = a.auth_kind === 'password'
+        ? `<span class="badge badge-green">注册账号</span>`
+        : `<span class="badge badge-gray">匿名主体</span>`;
+      const st = a.disabled_at
+        ? `<span class="badge badge-red">已禁用</span>`
+        : `<span class="badge badge-green">正常</span>`;
+      const btn = a.disabled_at
+        ? `<button class="btn btn-sm" data-act="enable-account" data-id="${esc(a.id)}" data-name="${esc(a.handle)}">重新启用</button>`
+        : `<button class="btn btn-sm btn-danger" data-act="disable-account" data-id="${esc(a.id)}" data-name="${esc(a.handle)}">禁用账号</button>`;
+      return `<tr>
+        <td>
+          <div style="font-weight:600">${esc(a.handle)}</div>
+          <div class="muted mono">${esc(a.id)}</div>
+        </td>
+        <td>${kind}</td>
+        <td>${st}</td>
+        <td class="mono">${a.online_device_count} / ${a.device_count}</td>
+        <td class="mono muted">${esc(a.default_group_id || '-')}</td>
+        <td class="muted">${esc(fmtTime(a.created_at))}</td>
+        <td>${btn}</td>
+      </tr>`;
+    }).join('');
+    $('tbl-accounts').innerHTML = head + `<tbody>${body}</tbody>`;
+  }
+
+  function renderSessions() {
+    const rows = state.sessions;
+    const head = `<thead><tr>
+      <th>会话 ID</th><th>被控主机</th><th>控制端</th><th>邀请类型</th><th>状态</th><th>创建 / 过期时间</th><th>操作</th>
+    </tr></thead>`;
+    if (!rows.length) {
+      $('tbl-sessions').innerHTML = head + `<tbody><tr><td colspan="7" class="empty">暂无独立远控会话记录</td></tr></tbody>`;
+      return;
+    }
+    const body = rows.map(s => {
+      const st = s.status === 'active'
+        ? `<span class="badge badge-green">活跃</span>`
+        : `<span class="badge badge-gray">${esc(s.status)}</span>`;
+      const act = s.status === 'active'
+        ? `<button class="btn btn-sm btn-danger" data-act="revoke-session" data-id="${esc(s.id)}">强制断开</button>`
+        : `<span class="muted">-</span>`;
+      return `<tr>
+        <td class="mono">${esc(shortId(s.id))}</td>
+        <td><div>${esc(s.host_name)}</div><div class="muted mono">${esc(shortId(s.host_node_id))}</div></td>
+        <td><div>${esc(s.controller_name)}</div><div class="muted mono">${esc(shortId(s.controller_node_id))}</div></td>
+        <td><span class="badge badge-blue">${esc(s.invite_kind)}</span></td>
+        <td>${st}</td>
+        <td class="muted"><div>${esc(fmtTime(s.created_at))}</div><div>${esc(relTime(s.expires_at))}</div></td>
+        <td>${act}</td>
+      </tr>`;
+    }).join('');
+    $('tbl-sessions').innerHTML = head + `<tbody>${body}</tbody>`;
+  }
+
+  function renderAudit() {
+    const rows = state.logs;
+    const head = `<thead><tr>
+      <th>ID</th><th>时间</th><th>动作</th><th>操作主体</th><th>目标</th><th>详情</th>
+    </tr></thead>`;
+    if (!rows.length) {
+      $('tbl-audit').innerHTML = head + `<tbody><tr><td colspan="6" class="empty">暂无审计日志</td></tr></tbody>`;
+      return;
+    }
+    const body = rows.map(l => {
+      const cls = l.action.includes('revoke') || l.action.includes('delete') || l.action.includes('disable') || l.action.includes('evict')
+        ? 'badge-red' : (l.action.includes('admin') ? 'badge-amber' : 'badge-blue');
+      const actor = l.actor_name ? `${esc(l.actor_name)} (${esc(shortId(l.actor_node_id))})` : (l.actor_node_id ? esc(shortId(l.actor_node_id)) : '<span class="badge badge-purple">Hub Admin</span>');
+      return `<tr>
+        <td class="mono muted">#${l.id}</td>
+        <td class="muted" style="white-space:nowrap">${esc(fmtTime(l.created_at))}</td>
+        <td><span class="badge ${cls}">${esc(l.action)}</span></td>
+        <td>${actor}</td>
+        <td class="mono">${esc(shortId(l.target))}</td>
+        <td class="mono muted" style="max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(l.detail_json)}">${esc(l.detail_json)}</td>
+      </tr>`;
+    }).join('');
+    $('tbl-audit').innerHTML = head + `<tbody>${body}</tbody>`;
+  }
+
+  // Tab switching
+  $('tabs').addEventListener('click', (e) => {
+    const btn = e.target.closest('.tab');
+    if (!btn) return;
+    state.tab = btn.dataset.tab;
+    document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t === btn));
+    document.querySelectorAll('.tab-pane').forEach(p => p.classList.toggle('hidden', p.id !== 'tab-' + state.tab));
+  });
+
+  // Filters & search
+  $('device-filters').addEventListener('click', (e) => {
+    const c = e.target.closest('.chip');
+    if (!c) return;
+    state.deviceFilter = c.dataset.filter;
+    $('device-filters').querySelectorAll('.chip').forEach(x => x.classList.toggle('active', x === c));
+    renderDevices();
+  });
+  $('device-search').addEventListener('input', (e) => { state.deviceQuery = e.target.value; renderDevices(); });
+
+  $('account-filters').addEventListener('click', (e) => {
+    const c = e.target.closest('.chip');
+    if (!c) return;
+    state.accountFilter = c.dataset.filter;
+    $('account-filters').querySelectorAll('.chip').forEach(x => x.classList.toggle('active', x === c));
+    renderAccounts();
+  });
+  $('account-search').addEventListener('input', (e) => { state.accountQuery = e.target.value; renderAccounts(); });
+
+  // Global delegated click actions
+  document.addEventListener('click', async (e) => {
+    const cp = e.target.closest('[data-copy]');
+    if (cp) {
+      copyText(cp.dataset.copy, cp.dataset.label || '内容');
+      return;
+    }
+    const btn = e.target.closest('[data-act]');
+    if (!btn) return;
+    const act = btn.dataset.act;
+    try {
+      if (act === 'evict-relay') {
+        if (!confirm(`确认将中继「${btn.dataset.name}」移出中继池？节点重启或下次心跳后会重新注册，若需永久下线请直接吊销设备。`)) return;
+        await api(`/api/v1/admin/relays/${encodeURIComponent(btn.dataset.id)}`, { method: 'DELETE' });
+        toast(`已将中继 ${btn.dataset.name} 移出中继池`);
+      } else if (act === 'revoke-device') {
+        if (!confirm(`确认吊销设备「${btn.dataset.name}」？吊销后将立即无法接入组网、中继和出口。`)) return;
+        await api(`/api/v1/admin/devices/${encodeURIComponent(btn.dataset.id)}/revoke`, { method: 'POST' });
+        toast(`已吊销设备 ${btn.dataset.name}`);
+      } else if (act === 'restore-device') {
+        await api(`/api/v1/admin/devices/${encodeURIComponent(btn.dataset.id)}/restore`, { method: 'POST' });
+        toast(`已恢复设备 ${btn.dataset.name}`);
+      } else if (act === 'delete-device') {
+        if (!confirm(`确认彻底删除设备「${btn.dataset.name}」？将同时释放其 100.88.0.x 虚拟 IP 并清理分组关系，操作不可恢复。`)) return;
+        await api(`/api/v1/admin/devices/${encodeURIComponent(btn.dataset.id)}`, { method: 'DELETE' });
+        toast(`已彻底删除设备 ${btn.dataset.name}`);
+      } else if (act === 'disable-account') {
+        if (!confirm(`确认禁用账号「${btn.dataset.name}」？将立即清空其登录态并阻止该账号登录。`)) return;
+        await api(`/api/v1/admin/accounts/${encodeURIComponent(btn.dataset.id)}/disable`, { method: 'POST', body: JSON.stringify({ disabled: true }) });
+        toast(`已禁用账号 ${btn.dataset.name}`);
+      } else if (act === 'enable-account') {
+        await api(`/api/v1/admin/accounts/${encodeURIComponent(btn.dataset.id)}/disable`, { method: 'POST', body: JSON.stringify({ disabled: false }) });
+        toast(`已重新启用账号 ${btn.dataset.name}`);
+      } else if (act === 'rotate-invite') {
+        if (!confirm(`确认刷新分组「${btn.dataset.name}」的固定邀请码？旧邀请码将立即失效（已入组设备不受影响）。`)) return;
+        const r = await api(`/api/v1/admin/mesh-groups/${encodeURIComponent(btn.dataset.gid)}/invites/rotate`, { method: 'POST' });
+        toast('新固定邀请码：' + (r.invite && r.invite.code ? r.invite.code : '已刷新'));
+      } else if (act === 'remove-member') {
+        if (!confirm(`确认将「${btn.dataset.name}」移出该分组？`)) return;
+        await api(`/api/v1/admin/mesh-groups/${encodeURIComponent(btn.dataset.gid)}/members/${encodeURIComponent(btn.dataset.nid)}`, { method: 'DELETE' });
+        toast(`已移出成员 ${btn.dataset.name}`);
+      } else if (act === 'add-member') {
+        const sel = document.getElementById('add-sel-' + btn.dataset.gid);
+        if (!sel || !sel.value) return;
+        await api(`/api/v1/admin/mesh-groups/${encodeURIComponent(btn.dataset.gid)}/members`, {
+          method: 'POST',
+          body: JSON.stringify({ node_id: sel.value, role: 'member' }),
+        });
+        toast('已将设备加入分组');
+      } else if (act === 'delete-group') {
+        if (!confirm(`确认解散分组「${btn.dataset.name}」？`)) return;
+        await api(`/api/v1/admin/mesh-groups/${encodeURIComponent(btn.dataset.gid)}`, { method: 'DELETE' });
+        toast(`已解散分组 ${btn.dataset.name}`);
+      } else if (act === 'revoke-session') {
+        if (!confirm('确认强制断开该独立远控会话？')) return;
+        await api(`/api/v1/admin/control-sessions/${encodeURIComponent(btn.dataset.id)}`, { method: 'DELETE' });
+        toast('已强制断开远控会话');
+      } else {
+        return;
+      }
+      await loadAll(true);
+    } catch (err) {
+      toast('操作失败：' + err.message, true);
+    }
+  });
+
+  // Login / Logout / Refresh
+  $('login-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const k = $('key-input').value.trim();
+    if (!k) return;
+    $('login-btn').disabled = true;
+    $('login-err').classList.add('hidden');
+    state.key = k;
+    try {
+      await api('/api/v1/admin/overview');
+      sessionStorage.setItem(KEY_STORAGE, k);
+      if ($('remember-chk').checked) localStorage.setItem(KEY_STORAGE, k);
+      else localStorage.removeItem(KEY_STORAGE);
+      $('key-input').value = '';
+      showApp();
+      await loadAll(false);
+    } catch (err) {
+      state.key = '';
+      $('login-err').textContent = err.message;
+      $('login-err').classList.remove('hidden');
+    } finally {
+      $('login-btn').disabled = false;
+    }
+  });
+
+  $('refresh-btn').addEventListener('click', () => loadAll(false));
+  $('auto-refresh-chk').addEventListener('change', restartAutoRefresh);
+  $('logout-btn').addEventListener('click', () => {
+    sessionStorage.removeItem(KEY_STORAGE);
+    localStorage.removeItem(KEY_STORAGE);
+    state.key = '';
+    showLogin();
+  });
+
+  // Boot with saved key if available
+  const saved = sessionStorage.getItem(KEY_STORAGE) || localStorage.getItem(KEY_STORAGE);
+  if (saved) {
+    state.key = saved;
+    showApp();
+    loadAll(false);
+  } else {
+    showLogin();
+  }
+})();
+</script>
+</body>
+</html>

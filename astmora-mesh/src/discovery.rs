@@ -10,18 +10,24 @@ use tracing::{debug, warn};
 
 use crate::{
     hub_client::HubClient,
+    net_filter::OverlayFilter,
     proto::{DeviceCapabilitiesDto, UpdateEndpointAddrRequest},
 };
 
 pub const HUB_PROVENANCE: &str = "astmora-hub";
 
 /// Custom `iroh` `AddressLookup` backed strictly by the private `astmora-hub` directory API.
+///
+/// Filters out local VPN/TUN/overlay/container virtual interface subnets on both publish and
+/// resolve so `astmora-mesh` stays strictly independent of co-located overlays such as MoraLink
+/// or EasyTier.
 #[derive(Clone, Debug)]
 pub struct HubAddressLookup {
     hub: Arc<HubClient>,
     runtime: tokio::runtime::Handle,
     default_relay_url: RelayUrl,
     capabilities: Arc<RwLock<DeviceCapabilitiesDto>>,
+    overlay_filter: Arc<OverlayFilter>,
 }
 
 impl HubAddressLookup {
@@ -30,12 +36,14 @@ impl HubAddressLookup {
         runtime: tokio::runtime::Handle,
         default_relay_url: RelayUrl,
         capabilities: Arc<RwLock<DeviceCapabilitiesDto>>,
+        overlay_filter: Arc<OverlayFilter>,
     ) -> Self {
         Self {
             hub,
             runtime,
             default_relay_url,
             capabilities,
+            overlay_filter,
         }
     }
 }
@@ -47,15 +55,18 @@ impl AddressLookup for HubAddressLookup {
             .next()
             .cloned()
             .unwrap_or_else(|| self.default_relay_url.clone());
-        let direct_addrs: Vec<SocketAddr> = data.ip_addrs().copied().collect();
+        let raw_addrs: Vec<SocketAddr> = data.ip_addrs().copied().collect();
         let caps = self
             .capabilities
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let hub = self.hub.clone();
+        let overlay_filter = self.overlay_filter.clone();
 
         self.runtime.spawn(async move {
+            overlay_filter.refresh().await;
+            let direct_addrs = overlay_filter.filter_socket_addrs(raw_addrs);
             let req = UpdateEndpointAddrRequest {
                 relay_url: relay_url.to_string(),
                 direct_addrs,
@@ -71,6 +82,7 @@ impl AddressLookup for HubAddressLookup {
 
     fn resolve(&self, endpoint_id: EndpointId) -> Option<BoxStream<Result<Item, LookupError>>> {
         let hub = self.hub.clone();
+        let overlay_filter = self.overlay_filter.clone();
         let fut = async move {
             let addr_resp = hub
                 .resolve_addr(&endpoint_id.to_string())
@@ -81,7 +93,7 @@ impl AddressLookup for HubAddressLookup {
             if let Ok(relay_url) = addr_resp.relay_url.parse::<RelayUrl>() {
                 transport_addrs.push(TransportAddr::Relay(relay_url));
             }
-            for ip in addr_resp.direct_addrs {
+            for ip in overlay_filter.filter_socket_addrs(addr_resp.direct_addrs) {
                 transport_addrs.push(TransportAddr::Ip(ip));
             }
             let addr = EndpointAddr::from_parts(endpoint_id, transport_addrs);

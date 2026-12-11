@@ -1,0 +1,701 @@
+use astmora_hub::{HubConfig, HubServer};
+use astmora_node::{start_node, NodeRunConfig};
+use chrono::Utc;
+use tempfile::TempDir;
+
+async fn start_test_hub() -> HubServer {
+    HubServer::start(HubConfig {
+        http_bind: "127.0.0.1:0".parse().unwrap(),
+        relay_bind: "127.0.0.1:0".parse().unwrap(),
+        relay_quic_bind: None,
+        disable_relay_quic: false,
+        public_hub_url: None,
+        public_relay_url: None,
+        db_path: None,
+        allow_register: true,
+        allow_anonymous_enroll: true,
+        access_key: Some("fleet-secret".into()),
+        addr_ttl_secs: 300,
+    })
+    .await
+    .expect("start test hub")
+}
+
+#[tokio::test]
+async fn pure_mesh_node_fixed_invite_join_restart_idempotency_and_ping() {
+    let hub = start_test_hub().await;
+    let boot = hub
+        .store()
+        .ensure_bootstrap_mesh_group("Server Fleet", "MG-FLEET-FIXED-01", Utc::now())
+        .await
+        .expect("bootstrap fixed group");
+
+    let home_a = TempDir::new().unwrap();
+    let home_b = TempDir::new().unwrap();
+
+    // Server A boots with fixed invite code MG-FLEET-FIXED-01.
+    let mut cfg_a = NodeRunConfig::minimal(hub.http_url().clone());
+    cfg_a.hub_key = Some("fleet-secret".into());
+    cfg_a.name = Some("prod-server-a".into());
+    cfg_a.home = Some(home_a.path().to_path_buf());
+    cfg_a.join_codes = vec!["mg-fleet-fixed-01".into()];
+    let node_a = start_node(cfg_a.clone()).await.expect("start node A");
+    let node_a_id = node_a.node_id();
+    assert_eq!(node_a.joined_groups.len(), 1);
+    assert_eq!(node_a.joined_groups[0].id, boot.id);
+
+    // Restart Server A with the SAME persistent home & fixed code -> must be 100% idempotent!
+    node_a.shutdown().await;
+    let node_a = start_node(cfg_a).await.expect("restart node A idempotently");
+    assert_eq!(node_a.node_id(), node_a_id);
+    assert_eq!(node_a.joined_groups.len(), 1);
+    assert_eq!(node_a.joined_groups[0].member_count, 1);
+
+    // Server B boots with the SAME fixed invite code -> both discover each other and P2P ping works!
+    let mut cfg_b = NodeRunConfig::minimal(hub.http_url().clone());
+    cfg_b.hub_key = Some("fleet-secret".into());
+    cfg_b.name = Some("prod-server-b".into());
+    cfg_b.home = Some(home_b.path().to_path_buf());
+    cfg_b.join_codes = vec!["MG-FLEET-FIXED-01".into()];
+    let node_b = start_node(cfg_b).await.expect("start node B");
+    assert_eq!(node_b.joined_groups[0].member_count, 2);
+
+    // Sync A so A immediately sees B and ping over QUIC!
+    node_a.mesh_node().sync_authorizations().await.unwrap();
+    let report = node_b
+        .mesh_node()
+        .ping(node_a.node_id())
+        .await
+        .expect("P2P ping from B to A over Mesh");
+    assert!(report.rtt_ms < 5000);
+
+    node_b.shutdown().await;
+    node_a.shutdown().await;
+    hub.shutdown().await;
+}
+
+#[cfg(feature = "port-forward")]
+#[tokio::test]
+async fn encrypted_port_forward_allows_exposed_and_denies_unexposed() {
+    use astmora_node::{dial_forwarded_stream, spawn_local_tcp_forwarder, ExposeRule};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+    };
+
+    let hub = start_test_hub().await;
+    hub.store()
+        .ensure_bootstrap_mesh_group("Forward Cluster", "MG-FWD-CLUSTER-01", Utc::now())
+        .await
+        .unwrap();
+
+    // Start a local echo TCP service on Server A's loopback.
+    let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo_listener.local_addr().unwrap();
+    let echo_task = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = echo_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                loop {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if sock.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let home_a = TempDir::new().unwrap();
+    let home_b = TempDir::new().unwrap();
+
+    let mut cfg_a = NodeRunConfig::minimal(hub.http_url().clone());
+    cfg_a.hub_key = Some("fleet-secret".into());
+    cfg_a.name = Some("srv-exposed".into());
+    cfg_a.home = Some(home_a.path().to_path_buf());
+    cfg_a.join_codes = vec!["MG-FWD-CLUSTER-01".into()];
+    cfg_a.expose = vec![ExposeRule::parse(&format!("echo={echo_addr}")).unwrap()];
+    let node_a = start_node(cfg_a).await.unwrap();
+
+    let mut cfg_b = NodeRunConfig::minimal(hub.http_url().clone());
+    cfg_b.hub_key = Some("fleet-secret".into());
+    cfg_b.name = Some("ops-laptop".into());
+    cfg_b.home = Some(home_b.path().to_path_buf());
+    cfg_b.join_codes = vec!["MG-FWD-CLUSTER-01".into()];
+    let node_b = start_node(cfg_b).await.unwrap();
+
+    node_a.mesh_node().sync_authorizations().await.unwrap();
+    node_b.mesh_node().sync_authorizations().await.unwrap();
+
+    // 1. Forwarded alias "echo" succeeds end-to-end through encrypted QUIC ALPN_FWD!
+    let (local_addr, fwd_task) = spawn_local_tcp_forwarder(
+        node_b.mesh_node().clone(),
+        node_a.node_id(),
+        "127.0.0.1:0".parse().unwrap(),
+        "echo".into(),
+    )
+    .await
+    .unwrap();
+
+    let mut client = TcpStream::connect(local_addr).await.unwrap();
+    client.write_all(b"hello-encrypted-mesh-fwd").await.unwrap();
+    let mut reply = vec![0u8; 24];
+    client.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"hello-encrypted-mesh-fwd");
+
+    // 2. Non-exposed port MUST be denied!
+    let denied = dial_forwarded_stream(node_b.mesh_node(), node_a.node_id(), "22")
+        .await
+        .unwrap_err();
+    assert!(
+        denied.contains("not exposed"),
+        "expected non-exposed target denial, got: {denied}"
+    );
+
+    fwd_task.abort();
+    echo_task.abort();
+    node_b.shutdown().await;
+    node_a.shutdown().await;
+    hub.shutdown().await;
+}
+
+#[cfg(feature = "hands")]
+#[tokio::test]
+async fn hands_node_executes_remote_mesh_rpc_tools_without_astmora_core() {
+    let hub = start_test_hub().await;
+    hub.store()
+        .ensure_bootstrap_mesh_group("Hands Pool", "MG-HANDS-POOL-01", Utc::now())
+        .await
+        .unwrap();
+
+    let ws_dir = TempDir::new().unwrap();
+    std::fs::write(ws_dir.path().join("hello.txt"), "astmora-hands-server-ok\n").unwrap();
+
+    let home_srv = TempDir::new().unwrap();
+    let home_cli = TempDir::new().unwrap();
+
+    let mut cfg_srv = NodeRunConfig::minimal(hub.http_url().clone());
+    cfg_srv.hub_key = Some("fleet-secret".into());
+    cfg_srv.name = Some("hands-server".into());
+    cfg_srv.home = Some(home_srv.path().to_path_buf());
+    cfg_srv.join_codes = vec!["MG-HANDS-POOL-01".into()];
+    cfg_srv.enable_hands = true;
+    cfg_srv.workspace = Some(ws_dir.path().to_path_buf());
+    cfg_srv.read_only = true;
+    let node_srv = start_node(cfg_srv).await.unwrap();
+
+    let mut cfg_cli = NodeRunConfig::minimal(hub.http_url().clone());
+    cfg_cli.hub_key = Some("fleet-secret".into());
+    cfg_cli.name = Some("workbench-caller".into());
+    cfg_cli.home = Some(home_cli.path().to_path_buf());
+    cfg_cli.join_codes = vec!["MG-HANDS-POOL-01".into()];
+    cfg_cli.enable_hands = false;
+    let node_cli = start_node(cfg_cli).await.unwrap();
+
+    node_srv.mesh_node().sync_authorizations().await.unwrap();
+    node_cli.mesh_node().sync_authorizations().await.unwrap();
+
+    let tunnel = node_cli
+        .mesh_node()
+        .open_workbench_tunnel(node_srv.node_id())
+        .await
+        .expect("open ALPN_WORKBENCH tunnel to hands node");
+
+    let http = reqwest::Client::new();
+    let info: serde_json::Value = http
+        .get(format!("http://{}/api/mesh/rpc/info", tunnel.local_addr()))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(info["ok"], true);
+    assert_eq!(info["hands"], true);
+    assert_eq!(info["read_only"], true);
+
+    // Read file succeeds
+    let read_resp: serde_json::Value = http
+        .post(format!("http://{}/api/mesh/rpc/tool", tunnel.local_addr()))
+        .json(&serde_json::json!({
+            "name": "read",
+            "arguments": { "path": "hello.txt" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(read_resp["ok"], true);
+    assert!(read_resp["content"]
+        .as_str()
+        .unwrap_or("")
+        .contains("astmora-hands-server-ok"));
+
+    // Write file denied because read_only = true
+    let write_resp: serde_json::Value = http
+        .post(format!("http://{}/api/mesh/rpc/tool", tunnel.local_addr()))
+        .json(&serde_json::json!({
+            "name": "write",
+            "arguments": { "path": "blocked.txt", "content": "nope" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(write_resp["ok"], false);
+    assert!(!ws_dir.path().join("blocked.txt").exists());
+
+    tunnel.shutdown().await;
+    node_cli.shutdown().await;
+    node_srv.shutdown().await;
+    hub.shutdown().await;
+}
+
+#[cfg(feature = "remote-control")]
+#[tokio::test]
+async fn remote_control_node_dual_invites_zero_discovery_and_refresh_revocation() {
+    use astmora_mesh::ControlInviteKind;
+
+    let hub = start_test_hub().await;
+    let home_host = TempDir::new().unwrap();
+    let home_guest = TempDir::new().unwrap();
+
+    // Host starts WITHOUT joining any Mesh group, with both one-time & permanent codes!
+    let mut cfg_host = NodeRunConfig::minimal(hub.http_url().clone());
+    cfg_host.hub_key = Some("fleet-secret".into());
+    cfg_host.name = Some("rc-host-node".into());
+    cfg_host.home = Some(home_host.path().to_path_buf());
+    cfg_host.enable_control = true;
+    cfg_host.init_one_time_code = true;
+    cfg_host.init_permanent_code = true;
+    let host = start_node(cfg_host).await.unwrap();
+    let ot_code = host
+        .initial_one_time_code
+        .clone()
+        .expect("initial one-time code");
+    let perm_code = host
+        .initial_permanent_code
+        .clone()
+        .expect("initial permanent code");
+    assert!(ot_code.starts_with("RC1-"));
+    assert!(perm_code.starts_with("RCP-"));
+
+    // Unrelated stranger guest node
+    let mut cfg_guest = NodeRunConfig::minimal(hub.http_url().clone());
+    cfg_guest.hub_key = Some("fleet-secret".into());
+    cfg_guest.name = Some("rc-guest-controller".into());
+    cfg_guest.home = Some(home_guest.path().to_path_buf());
+    cfg_guest.enable_control = false;
+    let guest = start_node(cfg_guest).await.unwrap();
+
+    // Zero discovery invariant: guest does NOT see host in Mesh nodes!
+    let guest_nodes = guest.hub_client().list_nodes().await.unwrap().nodes;
+    assert!(!guest_nodes.iter().any(|n| n.node_id == host.node_id_str()));
+
+    // 1. Guest redeems one-time code and invokes `device.info` over ALPN_CONTROL with ticket!
+    let redeemed_ot = guest.hub_client().redeem_control_invite(&ot_code).await.unwrap();
+    let (mut send, mut recv) = guest
+        .mesh_node()
+        .open_control_stream_direct(&redeemed_ot.host_addr)
+        .await
+        .expect("connect direct ALPN_CONTROL");
+    let ticket_bytes = serde_json::to_vec(&redeemed_ot.ticket).unwrap();
+    let resp = astmora_control::invoke_control_rpc_with_auth(
+        &mut send,
+        &mut recv,
+        &ticket_bytes,
+        &astmora_control::ControlRpcRequest {
+            action: "device.info".into(),
+            params: serde_json::json!({}),
+            ai: false,
+        },
+    )
+    .await
+    .expect("device.info over standalone one-time control ticket");
+    assert!(resp.ok, "expected ok device.info, got {:?}", resp.error);
+
+    // 2. Reusing the one-time code fails immediately!
+    assert!(guest.hub_client().redeem_control_invite(&ot_code).await.is_err());
+
+    // 3. Permanent code works, then manual refresh invalidates the old permanent ticket!
+    let redeemed_perm = guest
+        .hub_client()
+        .redeem_control_invite(&perm_code)
+        .await
+        .unwrap();
+    let refreshed = host
+        .hub_client()
+        .refresh_control_invite(ControlInviteKind::Permanent)
+        .await
+        .unwrap();
+    // Sync refreshed permanent version onto host control state (also happens automatically via Bell WS).
+    if let Some(ref ctrl) = host.control_state {
+        ctrl.sync_permanent_policy(refreshed.version, refreshed.enabled);
+    }
+
+    let (mut send2, mut recv2) = guest
+        .mesh_node()
+        .open_control_stream_direct(&redeemed_perm.host_addr)
+        .await
+        .unwrap();
+    let old_ticket_bytes = serde_json::to_vec(&redeemed_perm.ticket).unwrap();
+    let rejected = astmora_control::invoke_control_rpc_with_auth(
+        &mut send2,
+        &mut recv2,
+        &old_ticket_bytes,
+        &astmora_control::ControlRpcRequest {
+            action: "device.info".into(),
+            params: serde_json::json!({}),
+            ai: false,
+        },
+    )
+    .await
+    .expect("receive rejection frame for refreshed permanent ticket");
+    assert!(
+        !rejected.ok,
+        "old permanent ticket MUST be rejected after manual refresh"
+    );
+
+    guest.shutdown().await;
+    host.shutdown().await;
+    hub.shutdown().await;
+}
+
+#[cfg(feature = "relay")]
+#[tokio::test]
+async fn relay_node_forwards_group_peers_and_blocks_strangers_e2e() {
+    use astmora_mesh::{PathKind, RelayScope, Url};
+    use astmora_node::NodeRelayConfig;
+
+    let hub = start_test_hub().await;
+    hub.store()
+        .ensure_bootstrap_mesh_group("Relay Fleet", "MG-RELAY-FLEET-01", Utc::now())
+        .await
+        .unwrap();
+
+    let home_relay = TempDir::new().unwrap();
+    let home_a = TempDir::new().unwrap();
+    let home_b = TempDir::new().unwrap();
+    let home_stranger = TempDir::new().unwrap();
+
+    // 1. Server R runs astmora-node with embedded Relay + QAD (Group-scoped private relay!).
+    let mut cfg_relay = NodeRunConfig::minimal(hub.http_url().clone());
+    cfg_relay.hub_key = Some("fleet-secret".into());
+    cfg_relay.name = Some("vps-edge-relay".into());
+    cfg_relay.home = Some(home_relay.path().to_path_buf());
+    cfg_relay.join_codes = vec!["MG-RELAY-FLEET-01".into()];
+    cfg_relay.relay = Some(NodeRelayConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        public_url: None,
+        quic_bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+        disable_quic: false,
+        scope: RelayScope::Group,
+        region: "cn-sz".into(),
+    });
+    let node_relay = start_node(cfg_relay).await.expect("start relay node R");
+    let relay_info = node_relay.relay.as_ref().expect("embedded relay running");
+    let relay_r_url_str = relay_info.public_url().to_string();
+    let relay_r_url = Url::parse(&relay_r_url_str).unwrap();
+    assert!(relay_info.quic_addr().is_some(), "QAD UDP listener must be active");
+
+    // 2. Peer A & Peer B join the SAME group and verify auto-discovery of Relay R via Hub!
+    let mut cfg_a = NodeRunConfig::minimal(hub.http_url().clone());
+    cfg_a.hub_key = Some("fleet-secret".into());
+    cfg_a.name = Some("peer-a".into());
+    cfg_a.home = Some(home_a.path().to_path_buf());
+    cfg_a.join_codes = vec!["MG-RELAY-FLEET-01".into()];
+    cfg_a.force_relay_only = true;
+    // Pin to Server R's embedded relay so we prove real QUIC traffic flows through astmora-node's Relay!
+    cfg_a.relay_url = Some(relay_r_url.clone());
+
+    let mut cfg_b = NodeRunConfig::minimal(hub.http_url().clone());
+    cfg_b.hub_key = Some("fleet-secret".into());
+    cfg_b.name = Some("peer-b".into());
+    cfg_b.home = Some(home_b.path().to_path_buf());
+    cfg_b.join_codes = vec!["MG-RELAY-FLEET-01".into()];
+    cfg_b.force_relay_only = true;
+    cfg_b.relay_url = Some(relay_r_url.clone());
+
+    let node_a = start_node(cfg_a).await.expect("start peer A on relay R");
+    let node_b = start_node(cfg_b).await.expect("start peer B on relay R");
+
+    // Verify Peer A discovers BOTH Hub built-in relay AND Server R's relay from Hub /api/v1/relays!
+    let a_relays = node_a.hub_client().list_relays().await.unwrap().relays;
+    assert!(
+        a_relays.iter().any(|r| r.node_id == node_relay.node_id_str()),
+        "Peer A must discover Server R's group-scoped relay"
+    );
+
+    node_a.mesh_node().sync_authorizations().await.unwrap();
+    node_b.mesh_node().sync_authorizations().await.unwrap();
+
+    // Real P2P QUIC ping between A and B relayed strictly through Server R's astmora-node Relay!
+    let ping = node_a
+        .mesh_node()
+        .ping(node_b.node_id())
+        .await
+        .expect("P2P ping relayed through astmora-node embedded relay");
+    assert!(
+        matches!(&ping.path_kind, PathKind::Relay(u) if u.trim_end_matches('/') == relay_r_url_str.trim_end_matches('/')),
+        "expected traffic relayed via Server R ({relay_r_url_str}), got {:?}",
+        ping.path_kind
+    );
+
+    // 3. Two unrelated strangers S1 & S2 (in their OWN separate Mesh group MG-OTHER-GROUP-02,
+    //    NOT in MG-RELAY-FLEET-01) must NOT see Server R in list_relays AND must NOT be able
+    //    to freeload traffic through Server R's private group-scoped relay!
+    hub.store()
+        .ensure_bootstrap_mesh_group("Other Group", "MG-OTHER-GROUP-02", Utc::now())
+        .await
+        .unwrap();
+    let home_stranger_2 = TempDir::new().unwrap();
+
+    let mut cfg_s1 = NodeRunConfig::minimal(hub.http_url().clone());
+    cfg_s1.hub_key = Some("fleet-secret".into());
+    cfg_s1.name = Some("stranger-s1".into());
+    cfg_s1.home = Some(home_stranger.path().to_path_buf());
+    cfg_s1.join_codes = vec!["MG-OTHER-GROUP-02".into()];
+    cfg_s1.force_relay_only = true;
+    cfg_s1.relay_url = Some(relay_r_url.clone());
+
+    let mut cfg_s2 = NodeRunConfig::minimal(hub.http_url().clone());
+    cfg_s2.hub_key = Some("fleet-secret".into());
+    cfg_s2.name = Some("stranger-s2".into());
+    cfg_s2.home = Some(home_stranger_2.path().to_path_buf());
+    cfg_s2.join_codes = vec!["MG-OTHER-GROUP-02".into()];
+    cfg_s2.force_relay_only = true;
+    cfg_s2.relay_url = Some(relay_r_url.clone());
+
+    let (node_s1, node_s2) = tokio::join!(start_node(cfg_s1), start_node(cfg_s2));
+    let node_s1 = node_s1.expect("start stranger S1");
+    let node_s2 = node_s2.expect("start stranger S2");
+
+    let s1_relays = node_s1.hub_client().list_relays().await.unwrap().relays;
+    assert!(
+        !s1_relays.iter().any(|r| r.node_id == node_relay.node_id_str()),
+        "Stranger S1 must NOT see Server R's group-scoped relay in /api/v1/relays"
+    );
+    node_s1.mesh_node().sync_authorizations().await.unwrap();
+    node_s2.mesh_node().sync_authorizations().await.unwrap();
+
+    // Even though S1 and S2 are in the same group (MG-OTHER-GROUP-02), Server R's
+    // NodeRelayAccessControl rejects their /relay WebSocket connections so traffic CANNOT pass!
+    let freeload_attempt = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        node_s1.mesh_node().ping(node_s2.node_id()),
+    )
+    .await;
+    assert!(
+        !matches!(freeload_attempt, Ok(Ok(_))),
+        "Strangers outside MG-RELAY-FLEET-01 must NEVER be able to relay traffic through Server R's private relay, got: {freeload_attempt:?}"
+    );
+
+    // 4. Clean shutdown of Server R removes it from Hub's relay directory!
+    let relay_r_id = node_relay.node_id_str();
+    node_relay.shutdown().await;
+    let relays_after = node_a.hub_client().list_relays().await.unwrap().relays;
+    assert!(
+        !relays_after.iter().any(|r| r.node_id == relay_r_id),
+        "Shutting down Server R must remove it from Hub's active relay list"
+    );
+
+    node_s2.shutdown().await;
+    node_s1.shutdown().await;
+    node_b.shutdown().await;
+    node_a.shutdown().await;
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn lightweight_node_joins_registered_account_group_via_fixed_invite_code() {
+    use astmora_mesh::{
+        identity::DeviceKeypair,
+        proto::{DeviceCapabilitiesDto, RegisterDeviceRequest},
+        HubClient,
+    };
+
+    let hub = start_test_hub().await;
+
+    // 1. User registers a password account on Hub -> automatically gets 1 account group with fixed MG-... code!
+    let owner_kp = DeviceKeypair::generate("owner-laptop");
+    let owner_client = HubClient::new(hub.http_url().clone(), owner_kp.secret_key.clone()).unwrap();
+    owner_client.set_access_key(Some("fleet-secret".into()));
+    owner_client.register_account("maxen_demo", "pass123456").await.unwrap();
+    owner_client
+        .register_device(&RegisterDeviceRequest {
+            name: "owner-laptop".into(),
+            legacy_device_id: None,
+            machine_id: None,
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            app_version: "0.1.0".into(),
+            capabilities: DeviceCapabilitiesDto::default(),
+        })
+        .await
+        .unwrap();
+
+    let groups = owner_client.list_mesh_groups().await.unwrap().groups;
+    assert_eq!(groups.len(), 1);
+    let account_group = &groups[0];
+    assert!(account_group.is_account_default);
+    let account_fixed_code = account_group
+        .active_invite
+        .as_ref()
+        .and_then(|inv| inv.code.clone())
+        .expect("account group auto-generates fixed MG-... invite code");
+    assert!(account_fixed_code.starts_with("MG-"));
+
+    // 2. An anonymous headless server boots with `--join-code <account's MG-... code>`!
+    let home_srv = TempDir::new().unwrap();
+    let mut cfg_srv = NodeRunConfig::minimal(hub.http_url().clone());
+    cfg_srv.hub_key = Some("fleet-secret".into());
+    cfg_srv.name = Some("headless-vps-01".into());
+    cfg_srv.home = Some(home_srv.path().to_path_buf());
+    cfg_srv.join_codes = vec![account_fixed_code];
+    let node_srv = start_node(cfg_srv).await.expect("start server node joining account group");
+
+    assert_eq!(node_srv.joined_groups.len(), 1);
+    assert_eq!(node_srv.joined_groups[0].id, account_group.id);
+    assert!(
+        node_srv.joined_groups[0].active_invite.is_none(),
+        "external member server must never see the account owner's invite code"
+    );
+
+    // 3. Account owner immediately discovers the joined server!
+    let owner_peers = owner_client.list_nodes().await.unwrap().nodes;
+    assert!(
+        owner_peers.iter().any(|n| n.node_id == node_srv.node_id_str()),
+        "account owner must discover server joined via account fixed invite code"
+    );
+
+    node_srv.shutdown().await;
+    hub.shutdown().await;
+}
+
+#[cfg(feature = "port-forward")]
+#[tokio::test]
+async fn lightweight_node_exit_jump_and_expose_multiplex() {
+    use astmora_mesh::{dial_via_mesh_peer, ForwardPurpose};
+    use astmora_node::{dial_forwarded_stream, ExposeRule};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let hub = start_test_hub().await;
+    hub.store()
+        .ensure_bootstrap_mesh_group("Exit Multiplex Group", "MG-EXIT-MUX-01", Utc::now())
+        .await
+        .expect("bootstrap exit mux group");
+
+    // Local TCP echo service on 127.0.0.1
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = listener.local_addr().unwrap();
+    let echo_task = tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 64];
+                if let Ok(n) = s.read(&mut buf).await {
+                    let _ = s.write_all(&buf[..n]).await;
+                }
+            });
+        }
+    });
+
+    let home_exit = TempDir::new().unwrap();
+    let mut cfg_exit = NodeRunConfig::minimal(hub.http_url().clone());
+    cfg_exit.hub_key = Some("fleet-secret".into());
+    cfg_exit.name = Some("exit-mux-node".into());
+    cfg_exit.home = Some(home_exit.path().to_path_buf());
+    cfg_exit.join_codes = vec!["MG-EXIT-MUX-01".into()];
+    cfg_exit.force_relay_only = true;
+    cfg_exit.advertise_exit = true;
+    cfg_exit.allow_jump_lan = true;
+    cfg_exit.advertise_routes = vec!["10.99.0.0/24".into()];
+    cfg_exit.expose = vec![ExposeRule::parse(&format!("echo={echo_addr}")).unwrap()];
+
+    let home_client = TempDir::new().unwrap();
+    let mut cfg_client = NodeRunConfig::minimal(hub.http_url().clone());
+    cfg_client.hub_key = Some("fleet-secret".into());
+    cfg_client.name = Some("exit-client".into());
+    cfg_client.home = Some(home_client.path().to_path_buf());
+    cfg_client.join_codes = vec!["MG-EXIT-MUX-01".into()];
+    cfg_client.force_relay_only = true;
+
+    let (node_exit, node_client) = tokio::join!(start_node(cfg_exit), start_node(cfg_client));
+    let node_exit = node_exit.expect("start exit node");
+    let node_client = node_client.expect("start client node");
+    node_exit.mesh_node().sync_authorizations().await.unwrap();
+    node_client.mesh_node().sync_authorizations().await.unwrap();
+
+    // 1. Verify capabilities advertised via Hub
+    let peers = node_client.hub_client().list_nodes().await.unwrap().nodes;
+    let exit_summary = peers
+        .iter()
+        .find(|n| n.node_id == node_exit.node_id_str())
+        .expect("client discovers exit node");
+    assert_eq!(
+        exit_summary.capabilities.extra.get("advertise_exit"),
+        Some(&serde_json::json!(true))
+    );
+    assert_eq!(
+        exit_summary.capabilities.extra.get("allow_jump_lan"),
+        Some(&serde_json::json!(true))
+    );
+    assert_eq!(
+        exit_summary.capabilities.extra.get("advertise_routes"),
+        Some(&serde_json::json!(["10.99.0.0/24"]))
+    );
+
+    // 2. Unified Jump forward (0x00 framed header) works to loopback
+    let (mut send, mut recv, _) = dial_via_mesh_peer(
+        node_client.mesh_node(),
+        node_exit.node_id(),
+        "127.0.0.1",
+        echo_addr.port(),
+        ForwardPurpose::Jump,
+    )
+    .await
+    .expect("jump dial should succeed");
+    send.write_all(b"ping-jump").await.unwrap();
+    let _ = send.finish();
+    let mut out = Vec::new();
+    let mut buf = [0u8; 64];
+    while let Ok(Some(n)) = recv.read(&mut buf).await {
+        out.extend_from_slice(&buf[..n]);
+    }
+    assert_eq!(out, b"ping-jump");
+
+    // 3. Exit mode blocks loopback SSRF even when advertise_exit + allow_jump_lan are true
+    let ssrf = dial_via_mesh_peer(
+        node_client.mesh_node(),
+        node_exit.node_id(),
+        "127.0.0.1",
+        echo_addr.port(),
+        ForwardPurpose::Exit,
+    )
+    .await;
+    assert!(ssrf.is_err(), "Exit mode must reject loopback SSRF");
+
+    // 4. Legacy `--expose` newline-JSON protocol still works on the exact same node!
+    let (mut exp_send, mut exp_recv) =
+        dial_forwarded_stream(node_client.mesh_node(), node_exit.node_id(), "echo")
+            .await
+            .expect("legacy --expose dial should still work");
+    exp_send.write_all(b"ping-expose").await.unwrap();
+    let _ = exp_send.finish();
+    let mut exp_out = Vec::new();
+    exp_recv.read_to_end(&mut exp_out).await.unwrap();
+    assert_eq!(exp_out, b"ping-expose");
+
+    echo_task.abort();
+    node_client.shutdown().await;
+    node_exit.shutdown().await;
+    hub.shutdown().await;
+}

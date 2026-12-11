@@ -1,0 +1,23 @@
+[package]
+name = "capture"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+build = "build.rs"
+
+[dependencies]
+anyhow = "1"
+libc = "0.2"
+media = { path = "../media" }
+metrics = { path = "../metrics" }
+session = { path = "../session" }
+wire = { path = "../wire" }
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+memmap2 = "0.9"
+rustix = { version = "0.38", features = ["shm", "mm", "event"] }
+zbus = "5"
+
+[build-dependencies]
+cc = "1"
+pkg-config = "0.3"

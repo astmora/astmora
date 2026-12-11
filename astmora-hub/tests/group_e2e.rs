@@ -22,6 +22,8 @@ async fn start_test_hub() -> HubServer {
     HubServer::start(HubConfig {
         http_bind: "127.0.0.1:0".parse().unwrap(),
         relay_bind: "127.0.0.1:0".parse().unwrap(),
+        relay_quic_bind: None,
+        disable_relay_quic: false,
         public_hub_url: None,
         public_relay_url: None,
         db_path: None,

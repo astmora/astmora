@@ -1,24 +1,31 @@
 use std::{
     net::SocketAddr,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
 };
 
 use astmora_mesh::proto::{
-    CreateGroupRequest, CreateGroupTaskRequest, DeviceCapabilitiesDto, GroupCatchupResponse,
-    GroupEventView, GroupMemberView, GroupSummaryView, GroupTaskView, GroupView, JoinRequestView,
-    PairInviteMode, PostGroupEventRequest, PostGroupSummaryRequest, ReviewGroupTaskRequest,
-    ReviewJoinRequestBody, SubmitGroupTaskResultRequest, UpdateGroupMemberBody, UpdateGroupRequest,
-    SCOPE_GROUP, SCOPE_WORKBENCH, SCOPE_XFER,
+    AdminCreateMeshGroupRequest, ControlInviteKind, ControlInvitesResponse, ControlSessionView,
+    CreateGroupRequest, CreateGroupTaskRequest, CreateMeshGroupInviteRequest,
+    CreateMeshGroupRequest, DeviceCapabilitiesDto, GroupCatchupResponse, GroupEventView,
+    GroupMemberView, GroupSummaryView, GroupTaskView, GroupView, JoinRequestView,
+    MeshGroupInviteView, MeshGroupMemberView, MeshGroupRole, MeshGroupView, PairInviteMode,
+    PostGroupEventRequest, PostGroupSummaryRequest, PublishRelayRequest, RelayEndpointView,
+    ReviewGroupTaskRequest, ReviewJoinRequestBody, SubmitGroupTaskResultRequest,
+    UpdateGroupMemberBody, UpdateGroupRequest, UpdateMeshGroupRequest, SCOPE_GROUP,
+    SCOPE_WORKBENCH, SCOPE_XFER,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use iroh_base::SecretKey;
 use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
 
 use super::{
-    AccountRecord, DeviceEndpointRecord, DeviceRecord, EnrollDeviceInput, HubStore, NodeWithStatus,
-    PeerGrantRecord, StoreError, UpsertDeviceInput,
+    AccountRecord, AdminAccountView, AdminAuditLogView, AdminControlSessionView, AdminDeviceView,
+    AdminRelayView, DeviceEndpointRecord, DeviceRecord, EnrollDeviceInput, HubStore, NodeWithStatus,
+    PeerGrantRecord, RedeemControlInviteStoreResult, RefreshControlInviteStoreResult, StoreError,
+    UpsertDeviceInput,
 };
 
 const SCHEMA_SQL: &str = r#"
@@ -47,6 +54,7 @@ CREATE TABLE IF NOT EXISTS devices (
     node_id           TEXT PRIMARY KEY,
     account_id        TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
     name              TEXT NOT NULL,
+    mesh_ip           TEXT,
     legacy_device_id  TEXT,
     machine_id        TEXT,
     os                TEXT NOT NULL DEFAULT '',
@@ -104,6 +112,7 @@ CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at);
 #[derive(Clone)]
 pub struct SqliteHubStore {
     conn: Arc<Mutex<Connection>>,
+    hub_signing_key: Arc<RwLock<Option<SecretKey>>>,
 }
 
 fn run_migrations(conn: &Connection) -> Result<(), StoreError> {
@@ -135,11 +144,44 @@ fn run_migrations(conn: &Connection) -> Result<(), StoreError> {
         conn.execute("ALTER TABLE devices ADD COLUMN machine_id TEXT", [])
             .map_err(map_sqlite_err)?;
     }
+    if !dcols.iter().any(|c| c == "mesh_ip") {
+        conn.execute("ALTER TABLE devices ADD COLUMN mesh_ip TEXT", [])
+            .map_err(map_sqlite_err)?;
+    }
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_devices_machine_id ON devices(machine_id)",
         [],
     )
     .map_err(map_sqlite_err)?;
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_devices_mesh_ip
+         ON devices(mesh_ip) WHERE mesh_ip IS NOT NULL",
+        [],
+    )
+    .map_err(map_sqlite_err)?;
+    let missing_mesh_ip_nodes: Vec<String> = {
+        let mut m_stmt = conn
+            .prepare(
+                "SELECT node_id FROM devices
+                 WHERE mesh_ip IS NULL OR TRIM(mesh_ip) = ''
+                 ORDER BY created_at ASC, node_id ASC",
+            )
+            .map_err(map_sqlite_err)?;
+        let rows = m_stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(map_sqlite_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_sqlite_err)?;
+        rows
+    };
+    for node_id in missing_mesh_ip_nodes {
+        let ip = allocate_next_mesh_ip_sync(conn)?;
+        conn.execute(
+            "UPDATE devices SET mesh_ip = ?2 WHERE node_id = ?1",
+            params![node_id, ip],
+        )
+        .map_err(map_sqlite_err)?;
+    }
 
     let mut gstmt = conn
         .prepare("PRAGMA table_info(groups)")
@@ -213,6 +255,102 @@ fn run_migrations(conn: &Connection) -> Result<(), StoreError> {
         )
         .map_err(map_sqlite_err)?;
     }
+
+    // Allow Hub-managed / bootstrap mesh groups without a device/account owner.
+    let mg_owner_notnull: Option<i64> = conn
+        .query_row(
+            "SELECT \"notnull\" FROM pragma_table_info('mesh_groups') WHERE name = 'owner_node_id'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(map_sqlite_err)?;
+    if mg_owner_notnull == Some(1) {
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             BEGIN IMMEDIATE;
+             CREATE TABLE mesh_groups_new (
+                 id                 TEXT PRIMARY KEY,
+                 name               TEXT NOT NULL,
+                 description        TEXT NOT NULL DEFAULT '',
+                 is_account_default INTEGER NOT NULL DEFAULT 0,
+                 owner_node_id      TEXT REFERENCES devices(node_id),
+                 owner_account_id   TEXT REFERENCES accounts(id),
+                 created_at         TEXT NOT NULL,
+                 updated_at         TEXT NOT NULL,
+                 dissolved_at       TEXT
+             );
+             INSERT INTO mesh_groups_new
+                 (id, name, description, is_account_default, owner_node_id, owner_account_id,
+                  created_at, updated_at, dissolved_at)
+             SELECT id, name, description, is_account_default, owner_node_id, owner_account_id,
+                    created_at, updated_at, dissolved_at
+             FROM mesh_groups;
+             DROP TABLE mesh_groups;
+             ALTER TABLE mesh_groups_new RENAME TO mesh_groups;
+             CREATE INDEX IF NOT EXISTS idx_mesh_groups_owner_account
+                 ON mesh_groups(owner_account_id, is_account_default);
+             COMMIT;
+             PRAGMA foreign_keys = ON;",
+        )
+        .map_err(map_sqlite_err)?;
+    }
+
+    let mgi_creator_notnull: Option<i64> = conn
+        .query_row(
+            "SELECT \"notnull\" FROM pragma_table_info('mesh_group_invites') WHERE name = 'created_by_node_id'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(map_sqlite_err)?;
+    if mgi_creator_notnull == Some(1) {
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             BEGIN IMMEDIATE;
+             CREATE TABLE mesh_group_invites_new (
+                 id                 TEXT PRIMARY KEY,
+                 group_id           TEXT NOT NULL REFERENCES mesh_groups(id) ON DELETE CASCADE,
+                 code_hash          TEXT NOT NULL UNIQUE,
+                 code_sealed        TEXT,
+                 created_by_node_id TEXT REFERENCES devices(node_id) ON DELETE CASCADE,
+                 max_uses           INTEGER,
+                 used_count         INTEGER NOT NULL DEFAULT 0,
+                 expires_at         TEXT,
+                 revoked_at         TEXT,
+                 created_at         TEXT NOT NULL
+             );
+             INSERT INTO mesh_group_invites_new
+                 (id, group_id, code_hash, code_sealed, created_by_node_id, max_uses, used_count,
+                  expires_at, revoked_at, created_at)
+             SELECT id, group_id, code_hash, code_sealed, created_by_node_id, max_uses, used_count,
+                    expires_at, revoked_at, created_at
+             FROM mesh_group_invites;
+             DROP TABLE mesh_group_invites;
+             ALTER TABLE mesh_group_invites_new RENAME TO mesh_group_invites;
+             CREATE INDEX IF NOT EXISTS idx_mesh_group_invites_group
+                 ON mesh_group_invites(group_id, created_at DESC);
+             COMMIT;
+             PRAGMA foreign_keys = ON;",
+        )
+        .map_err(map_sqlite_err)?;
+    }
+
+    let mut mgistmt = conn
+        .prepare("PRAGMA table_info(mesh_group_invites)")
+        .map_err(map_sqlite_err)?;
+    let mgicols: Vec<String> = mgistmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(map_sqlite_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(map_sqlite_err)?;
+    if !mgicols.is_empty() && !mgicols.iter().any(|c| c == "code_hub_sealed") {
+        conn.execute(
+            "ALTER TABLE mesh_group_invites ADD COLUMN code_hub_sealed TEXT",
+            [],
+        )
+        .map_err(map_sqlite_err)?;
+    }
     Ok(())
 }
 
@@ -229,9 +367,12 @@ impl SqliteHubStore {
             .map_err(|e| StoreError::Storage(e.to_string()))?;
         conn.execute_batch(super::sqlite_groups::GROUPS_SCHEMA_SQL)
             .map_err(|e| StoreError::Storage(e.to_string()))?;
+        conn.execute_batch(super::sqlite_mesh_groups::MESH_GROUPS_SCHEMA_SQL)
+            .map_err(|e| StoreError::Storage(e.to_string()))?;
         run_migrations(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            hub_signing_key: Arc::new(RwLock::new(None)),
         })
     }
 
@@ -241,10 +382,28 @@ impl SqliteHubStore {
             .map_err(|e| StoreError::Storage(e.to_string()))?;
         conn.execute_batch(super::sqlite_groups::GROUPS_SCHEMA_SQL)
             .map_err(|e| StoreError::Storage(e.to_string()))?;
+        conn.execute_batch(super::sqlite_mesh_groups::MESH_GROUPS_SCHEMA_SQL)
+            .map_err(|e| StoreError::Storage(e.to_string()))?;
         run_migrations(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            hub_signing_key: Arc::new(RwLock::new(None)),
         })
+    }
+
+    pub fn set_hub_signing_key(&self, key: SecretKey) {
+        let mut guard = self
+            .hub_signing_key
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(key);
+    }
+
+    pub(super) fn hub_signing_key(&self) -> Option<SecretKey> {
+        self.hub_signing_key
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub(super) async fn run<F, T>(&self, f: F) -> Result<T, StoreError>
@@ -279,6 +438,59 @@ pub(super) fn map_sqlite_err(err: rusqlite::Error) -> StoreError {
     StoreError::Storage(err.to_string())
 }
 
+pub(super) fn parse_mesh_ipv4_octets(raw: &str) -> Option<(u8, u8)> {
+    let ip: std::net::Ipv4Addr = raw.trim().parse().ok()?;
+    let [a, b, c, d] = ip.octets();
+    if a == 100 && b == 88 && (1..=254).contains(&d) {
+        Some((c, d))
+    } else {
+        None
+    }
+}
+
+pub(super) fn allocate_next_mesh_ip_sync(conn: &Connection) -> Result<String, StoreError> {
+    let mut stmt = conn
+        .prepare("SELECT mesh_ip FROM devices WHERE mesh_ip IS NOT NULL")
+        .map_err(map_sqlite_err)?;
+    let mut used = std::collections::HashSet::<(u8, u8)>::new();
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(map_sqlite_err)?;
+    for row in rows {
+        let ip_str = row.map_err(map_sqlite_err)?;
+        if let Some(pair) = parse_mesh_ipv4_octets(&ip_str) {
+            used.insert(pair);
+        }
+    }
+    drop(stmt);
+
+    for hi in 0u8..=255u8 {
+        for lo in 1u8..=254u8 {
+            if !used.contains(&(hi, lo)) {
+                return Ok(format!("100.88.{hi}.{lo}"));
+            }
+        }
+    }
+    Err(StoreError::Conflict(
+        "virtual mesh IPv4 pool (100.88.0.0/16) is exhausted".into(),
+    ))
+}
+
+pub(super) fn parse_endpoint_addrs_json(raw: Option<String>, online: bool) -> Vec<SocketAddr> {
+    if !online {
+        return Vec::new();
+    }
+    raw.and_then(|s| serde_json::from_str::<Vec<SocketAddr>>(&s).ok())
+        .unwrap_or_default()
+}
+
+pub(super) fn parse_endpoint_relay_url(raw: Option<String>, online: bool) -> Option<String> {
+    if !online {
+        return None;
+    }
+    raw.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
 pub(super) fn read_device_row(row: &rusqlite::Row<'_>) -> Result<DeviceRecord, rusqlite::Error> {
     let caps_raw: String = row.get(7)?;
     let capabilities: DeviceCapabilitiesDto =
@@ -287,10 +499,12 @@ pub(super) fn read_device_row(row: &rusqlite::Row<'_>) -> Result<DeviceRecord, r
     let created_raw: String = row.get(9)?;
     let last_seen_raw: String = row.get(10)?;
     let machine_id: Option<String> = row.get(11)?;
+    let mesh_ip: Option<String> = row.get(12)?;
     Ok(DeviceRecord {
         node_id: row.get(0)?,
         account_id: row.get(1)?,
         name: row.get(2)?,
+        mesh_ip,
         legacy_device_id: row.get(3)?,
         machine_id,
         os: row.get(4)?,
@@ -360,6 +574,23 @@ fn update_existing_device_sync(
         ],
     )
     .map_err(map_sqlite_err)?;
+    let current_mesh_ip: Option<String> = conn
+        .query_row(
+            "SELECT mesh_ip FROM devices WHERE node_id = ?1",
+            params![node_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(map_sqlite_err)?
+        .flatten();
+    if current_mesh_ip.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        let allocated = allocate_next_mesh_ip_sync(conn)?;
+        conn.execute(
+            "UPDATE devices SET mesh_ip = ?2 WHERE node_id = ?1",
+            params![node_id, allocated],
+        )
+        .map_err(map_sqlite_err)?;
+    }
     Ok(())
 }
 
@@ -378,15 +609,17 @@ fn insert_device_sync(
     now: &str,
     audit_action: &str,
 ) -> Result<(), StoreError> {
+    let mesh_ip = allocate_next_mesh_ip_sync(conn)?;
     conn.execute(
         "INSERT INTO devices (
-            node_id, account_id, name, legacy_device_id, machine_id, os, arch, app_version,
+            node_id, account_id, name, mesh_ip, legacy_device_id, machine_id, os, arch, app_version,
             capabilities_json, revoked_at, created_at, last_seen_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, ?10)",
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, ?11)",
         params![
             node_id,
             account_id,
             name,
+            mesh_ip,
             legacy_device_id,
             machine_id,
             os,
@@ -397,7 +630,12 @@ fn insert_device_sync(
         ],
     )
     .map_err(map_sqlite_err)?;
-    let detail = serde_json::json!({ "account_id": account_id, "name": name, "machine_id": machine_id });
+    let detail = serde_json::json!({
+        "account_id": account_id,
+        "name": name,
+        "mesh_ip": mesh_ip,
+        "machine_id": machine_id,
+    });
     let _ = conn.execute(
         "INSERT INTO audit_logs (actor_node_id, action, target, detail_json, created_at)
          VALUES (?1, ?2, ?1, ?3, ?4)",
@@ -505,7 +743,7 @@ fn supersede_offline_same_machine_devices_tx(
 fn fetch_device_sync(conn: &Connection, node_id: &str) -> Result<Option<DeviceRecord>, StoreError> {
     conn.query_row(
         "SELECT node_id, account_id, name, legacy_device_id, os, arch, app_version,
-                capabilities_json, revoked_at, created_at, last_seen_at, machine_id
+                capabilities_json, revoked_at, created_at, last_seen_at, machine_id, mesh_ip
          FROM devices WHERE node_id = ?1",
         params![node_id],
         read_device_row,
@@ -525,23 +763,37 @@ impl HubStore for SqliteHubStore {
         let id = id.to_owned();
         let handle = handle.to_owned();
         let password_hash = password_hash.to_owned();
+        let hub_sk = self.hub_signing_key();
         self.run(move |conn| {
             let now = Utc::now();
             let now_str = now.to_rfc3339();
-            let inserted = conn.execute(
+            let tx = conn.transaction().map_err(map_sqlite_err)?;
+            let inserted = tx.execute(
                 "INSERT INTO accounts (id, handle, password_hash, auth_kind, created_at, disabled_at)
                  VALUES (?1, ?2, ?3, 'password', ?4, NULL)",
                 params![id, handle, password_hash, now_str],
             );
             match inserted {
-                Ok(_) => Ok(AccountRecord {
-                    id,
-                    handle,
-                    password_hash,
-                    auth_kind: "password".into(),
-                    created_at: now,
-                    disabled_at: None,
-                }),
+                Ok(_) => {
+                    // Every registered password account owns exactly one dedicated Mesh group
+                    // with a fixed reusable MG-... invite code right from registration.
+                    super::sqlite_mesh_groups::ensure_account_default_mesh_group_sync(
+                        &tx,
+                        &id,
+                        None,
+                        &now_str,
+                        hub_sk.as_ref(),
+                    )?;
+                    tx.commit().map_err(map_sqlite_err)?;
+                    Ok(AccountRecord {
+                        id,
+                        handle,
+                        password_hash,
+                        auth_kind: "password".into(),
+                        created_at: now,
+                        disabled_at: None,
+                    })
+                }
                 Err(rusqlite::Error::SqliteFailure(err, _))
                     if err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
                         || err.code == rusqlite::ErrorCode::ConstraintViolation =>
@@ -677,6 +929,7 @@ impl HubStore for SqliteHubStore {
     }
 
     async fn upsert_device(&self, input: UpsertDeviceInput) -> Result<DeviceRecord, StoreError> {
+        let hub_sk = self.hub_signing_key();
         self.run(move |conn| {
             let now = Utc::now().to_rfc3339();
             let caps_json =
@@ -684,15 +937,64 @@ impl HubStore for SqliteHubStore {
 
             let tx = conn.transaction().map_err(map_sqlite_err)?;
             if let Some(existing) = fetch_device_sync(&tx, &input.node_id)? {
-                if existing.account_id != input.account_id {
-                    return Err(StoreError::Conflict(
-                        "node_id is already bound to another account".into(),
-                    ));
-                }
                 if existing.revoked_at.is_some() {
                     return Err(StoreError::Forbidden(
                         "device has been revoked; generate a new device key".into(),
                     ));
+                }
+                if existing.account_id != input.account_id {
+                    // Seamless anonymous -> password account claim:
+                    // If the device is currently bound to an anonymous `device_key` account,
+                    // migrate ownership to the authenticated account while preserving all
+                    // custom mesh group memberships. Only reject when bound to another real
+                    // password account.
+                    let existing_auth_kind: Option<String> = tx
+                        .query_row(
+                            "SELECT auth_kind FROM accounts WHERE id = ?1",
+                            params![existing.account_id],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(map_sqlite_err)?;
+                    if existing_auth_kind.as_deref() != Some("device_key") {
+                        return Err(StoreError::Conflict(
+                            "node_id is already bound to another account".into(),
+                        ));
+                    }
+                    tx.execute(
+                        "UPDATE devices SET account_id = ?2 WHERE node_id = ?1",
+                        params![input.node_id, input.account_id],
+                    )
+                    .map_err(map_sqlite_err)?;
+                    tx.execute(
+                        "UPDATE mesh_groups SET owner_account_id = ?2, updated_at = ?3
+                         WHERE owner_node_id = ?1 AND is_account_default = 0",
+                        params![input.node_id, input.account_id, now],
+                    )
+                    .map_err(map_sqlite_err)?;
+                    tx.execute(
+                        "UPDATE groups SET owner_account_id = ?2
+                         WHERE owner_node_id = ?1",
+                        params![input.node_id, input.account_id],
+                    )
+                    .map_err(map_sqlite_err)?;
+                    tx.execute(
+                        "UPDATE pair_invites SET issuer_account_id = ?2
+                         WHERE issuer_node_id = ?1",
+                        params![input.node_id, input.account_id],
+                    )
+                    .map_err(map_sqlite_err)?;
+                    let claim_detail = serde_json::json!({
+                        "from_account_id": existing.account_id,
+                        "to_account_id": input.account_id,
+                    })
+                    .to_string();
+                    tx.execute(
+                        "INSERT INTO audit_logs (actor_node_id, action, target, detail_json, created_at)
+                         VALUES (?1, 'device.claim_account', ?1, ?2, ?3)",
+                        params![input.node_id, claim_detail, now],
+                    )
+                    .map_err(map_sqlite_err)?;
                 }
                 update_existing_device_sync(
                     &tx,
@@ -734,6 +1036,13 @@ impl HubStore for SqliteHubStore {
                 &input.node_id,
                 &now,
             )?;
+            super::sqlite_mesh_groups::ensure_account_default_mesh_group_sync(
+                &tx,
+                &input.account_id,
+                Some(&input.node_id),
+                &now,
+                hub_sk.as_ref(),
+            )?;
 
             let rec = fetch_device_sync(&tx, &input.node_id)?
                 .ok_or_else(|| StoreError::Storage("device missing after upsert".into()))?;
@@ -747,6 +1056,7 @@ impl HubStore for SqliteHubStore {
         &self,
         input: EnrollDeviceInput,
     ) -> Result<DeviceRecord, StoreError> {
+        let hub_sk = self.hub_signing_key();
         self.run(move |conn| {
             let now = Utc::now().to_rfc3339();
             let caps_json =
@@ -808,6 +1118,13 @@ impl HubStore for SqliteHubStore {
 
             let record = fetch_device_sync(&tx, &input.node_id)?
                 .ok_or_else(|| StoreError::Storage("device missing after enroll".into()))?;
+            super::sqlite_mesh_groups::ensure_account_default_mesh_group_sync(
+                &tx,
+                &record.account_id,
+                Some(&record.node_id),
+                &now,
+                hub_sk.as_ref(),
+            )?;
             tx.commit().map_err(map_sqlite_err)?;
             Ok(record)
         })
@@ -847,8 +1164,9 @@ impl HubStore for SqliteHubStore {
                 .prepare(
                     "SELECT d.node_id, d.account_id, d.name, d.legacy_device_id, d.os, d.arch,
                             d.app_version, d.capabilities_json, d.revoked_at, d.created_at,
-                            d.last_seen_at, d.machine_id,
-                            CASE WHEN e.expires_at IS NOT NULL AND e.expires_at > ?2 THEN 1 ELSE 0 END AS is_online
+                            d.last_seen_at, d.machine_id, d.mesh_ip,
+                            CASE WHEN e.expires_at IS NOT NULL AND e.expires_at > ?2 THEN 1 ELSE 0 END AS is_online,
+                            e.direct_addrs_json, e.relay_url
                      FROM devices d
                      LEFT JOIN device_endpoints e ON e.node_id = d.node_id
                      WHERE d.account_id = ?1 AND d.revoked_at IS NULL
@@ -858,10 +1176,14 @@ impl HubStore for SqliteHubStore {
             let rows = stmt
                 .query_map(params![account_id, now_str], |r| {
                     let dev = read_device_row(r)?;
-                    let online: i64 = r.get(12)?;
+                    let online = r.get::<_, i64>(13)? != 0;
+                    let direct_addrs = parse_endpoint_addrs_json(r.get(14)?, online);
+                    let relay_url = parse_endpoint_relay_url(r.get(15)?, online);
                     Ok(NodeWithStatus {
                         device: dev,
-                        online: online != 0,
+                        online,
+                        direct_addrs,
+                        relay_url,
                     })
                 })
                 .map_err(map_sqlite_err)?;
@@ -1731,5 +2053,355 @@ impl HubStore for SqliteHubStore {
     ) -> Result<(GroupTaskView, GroupEventView), StoreError> {
         self.review_group_task_impl(group_id, task_id, reviewer, req)
             .await
+    }
+
+    // ------------------------------------------------------------------------
+    // Device Mesh Groups & Optional Account Binding
+    // ------------------------------------------------------------------------
+
+    async fn unbind_device_from_account(
+        &self,
+        node_id: &str,
+    ) -> Result<(DeviceRecord, Vec<String>), StoreError> {
+        self.unbind_device_from_account_impl(node_id).await
+    }
+
+    async fn shares_active_mesh_group(&self, node_a: &str, node_b: &str) -> Result<bool, StoreError> {
+        self.shares_active_mesh_group_impl(node_a, node_b).await
+    }
+
+    async fn list_mesh_group_peer_nodes(
+        &self,
+        node_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<(NodeWithStatus, Vec<String>)>, StoreError> {
+        self.list_mesh_group_peer_nodes_impl(node_id, now).await
+    }
+
+    async fn create_mesh_group(
+        &self,
+        owner: &DeviceRecord,
+        req: &CreateMeshGroupRequest,
+    ) -> Result<MeshGroupView, StoreError> {
+        self.create_mesh_group_impl(owner, req).await
+    }
+
+    async fn list_mesh_groups_for_node(
+        &self,
+        requester: &DeviceRecord,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<MeshGroupView>, StoreError> {
+        self.list_mesh_groups_for_node_impl(requester, now).await
+    }
+
+    async fn get_mesh_group(
+        &self,
+        group_id: &str,
+        requester: &DeviceRecord,
+        now: DateTime<Utc>,
+    ) -> Result<Option<MeshGroupView>, StoreError> {
+        self.get_mesh_group_impl(group_id, requester, now).await
+    }
+
+    async fn update_mesh_group(
+        &self,
+        group_id: &str,
+        actor: &DeviceRecord,
+        req: &UpdateMeshGroupRequest,
+        now: DateTime<Utc>,
+    ) -> Result<(MeshGroupView, Vec<String>), StoreError> {
+        self.update_mesh_group_impl(group_id, actor, req, now).await
+    }
+
+    async fn delete_mesh_group(
+        &self,
+        group_id: &str,
+        actor: &DeviceRecord,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<String>, StoreError> {
+        self.delete_mesh_group_impl(group_id, actor, now).await
+    }
+
+    async fn create_mesh_group_invite(
+        &self,
+        group_id: &str,
+        actor: &DeviceRecord,
+        req: &CreateMeshGroupInviteRequest,
+        now: DateTime<Utc>,
+    ) -> Result<MeshGroupInviteView, StoreError> {
+        self.create_mesh_group_invite_impl(group_id, actor, req, now)
+            .await
+    }
+
+    async fn revoke_mesh_group_invite(
+        &self,
+        group_id: &str,
+        invite_id: &str,
+        actor: &DeviceRecord,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        self.revoke_mesh_group_invite_impl(group_id, invite_id, actor, now)
+            .await
+    }
+
+    async fn join_mesh_group_by_code(
+        &self,
+        code: &str,
+        joiner: &DeviceRecord,
+        now: DateTime<Utc>,
+    ) -> Result<(MeshGroupView, Vec<String>), StoreError> {
+        self.join_mesh_group_by_code_impl(code, joiner, now).await
+    }
+
+    async fn update_mesh_group_member(
+        &self,
+        group_id: &str,
+        target_node_id: &str,
+        actor: &DeviceRecord,
+        new_role: MeshGroupRole,
+        now: DateTime<Utc>,
+    ) -> Result<(MeshGroupMemberView, Vec<String>), StoreError> {
+        self.update_mesh_group_member_impl(group_id, target_node_id, actor, new_role, now)
+            .await
+    }
+
+    async fn remove_mesh_group_member(
+        &self,
+        group_id: &str,
+        target_node_id: &str,
+        actor: &DeviceRecord,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<String>, StoreError> {
+        self.remove_mesh_group_member_impl(group_id, target_node_id, actor, now)
+            .await
+    }
+
+    async fn admin_list_mesh_groups(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<MeshGroupView>, StoreError> {
+        self.admin_list_mesh_groups_impl(now).await
+    }
+
+    async fn admin_create_mesh_group(
+        &self,
+        req: &AdminCreateMeshGroupRequest,
+        now: DateTime<Utc>,
+    ) -> Result<MeshGroupView, StoreError> {
+        self.admin_create_mesh_group_impl(req, now).await
+    }
+
+    async fn ensure_bootstrap_mesh_group(
+        &self,
+        name: &str,
+        fixed_code: &str,
+        now: DateTime<Utc>,
+    ) -> Result<MeshGroupView, StoreError> {
+        self.ensure_bootstrap_mesh_group_impl(name, fixed_code, now)
+            .await
+    }
+
+    async fn admin_add_mesh_group_member(
+        &self,
+        group_id: &str,
+        node_id: &str,
+        role: MeshGroupRole,
+        now: DateTime<Utc>,
+    ) -> Result<(MeshGroupView, Vec<String>), StoreError> {
+        self.admin_add_mesh_group_member_impl(group_id, node_id, role, now)
+            .await
+    }
+
+    async fn admin_remove_mesh_group_member(
+        &self,
+        group_id: &str,
+        node_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<String>, StoreError> {
+        self.admin_remove_mesh_group_member_impl(group_id, node_id, now)
+            .await
+    }
+
+    async fn admin_delete_mesh_group(
+        &self,
+        group_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<String>, StoreError> {
+        self.admin_delete_mesh_group_impl(group_id, now).await
+    }
+
+    // ------------------------------------------------------------------------
+    // Standalone Remote Control Invites & Sessions
+    // ------------------------------------------------------------------------
+
+    async fn get_control_invites(
+        &self,
+        host_node_id: &str,
+    ) -> Result<ControlInvitesResponse, StoreError> {
+        self.get_control_invites_impl(host_node_id).await
+    }
+
+    async fn refresh_control_invite(
+        &self,
+        host_node_id: &str,
+        kind: ControlInviteKind,
+        now: DateTime<Utc>,
+    ) -> Result<RefreshControlInviteStoreResult, StoreError> {
+        self.refresh_control_invite_impl(host_node_id, kind, now)
+            .await
+    }
+
+    async fn set_control_invite_enabled(
+        &self,
+        host_node_id: &str,
+        kind: ControlInviteKind,
+        enabled: bool,
+        now: DateTime<Utc>,
+    ) -> Result<RefreshControlInviteStoreResult, StoreError> {
+        self.set_control_invite_enabled_impl(host_node_id, kind, enabled, now)
+            .await
+    }
+
+    async fn redeem_control_invite(
+        &self,
+        code: &str,
+        controller: &DeviceRecord,
+        now: DateTime<Utc>,
+    ) -> Result<RedeemControlInviteStoreResult, StoreError> {
+        self.redeem_control_invite_impl(code, controller, now).await
+    }
+
+    async fn list_control_sessions_for_host(
+        &self,
+        host_node_id: &str,
+    ) -> Result<Vec<ControlSessionView>, StoreError> {
+        self.list_control_sessions_for_host_impl(host_node_id).await
+    }
+
+    async fn revoke_control_session(
+        &self,
+        session_id: &str,
+        actor_node_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(String, String), StoreError> {
+        self.revoke_control_session_impl(session_id, actor_node_id, now)
+            .await
+    }
+
+    async fn upsert_relay_node(
+        &self,
+        owner: &DeviceRecord,
+        req: &PublishRelayRequest,
+        ttl_secs: i64,
+        now: DateTime<Utc>,
+    ) -> Result<(RelayEndpointView, Vec<String>), StoreError> {
+        self.upsert_relay_node_impl(owner, req, ttl_secs, now).await
+    }
+
+    async fn delete_relay_node(
+        &self,
+        owner: &DeviceRecord,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<String>, StoreError> {
+        self.delete_relay_node_impl(owner, now).await
+    }
+
+    async fn list_visible_relays_for_node(
+        &self,
+        requester: &DeviceRecord,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<RelayEndpointView>, StoreError> {
+        self.list_visible_relays_for_node_impl(requester, now).await
+    }
+
+    async fn list_global_relays(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<RelayEndpointView>, StoreError> {
+        self.list_global_relays_impl(now).await
+    }
+
+    async fn admin_list_accounts(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<AdminAccountView>, StoreError> {
+        self.admin_list_accounts_impl(now).await
+    }
+
+    async fn admin_set_account_disabled(
+        &self,
+        account_id: &str,
+        disabled: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(AdminAccountView, Vec<String>), StoreError> {
+        self.admin_set_account_disabled_impl(account_id, disabled, now)
+            .await
+    }
+
+    async fn admin_list_devices(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<AdminDeviceView>, StoreError> {
+        self.admin_list_devices_impl(now).await
+    }
+
+    async fn admin_revoke_device(
+        &self,
+        node_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(Vec<String>, bool), StoreError> {
+        self.admin_revoke_device_impl(node_id, now).await
+    }
+
+    async fn admin_restore_device(&self, node_id: &str) -> Result<(), StoreError> {
+        self.admin_restore_device_impl(node_id).await
+    }
+
+    async fn admin_delete_device(
+        &self,
+        node_id: &str,
+    ) -> Result<(Vec<(String, Vec<String>)>, Vec<String>), StoreError> {
+        self.admin_delete_device_impl(node_id).await
+    }
+
+    async fn admin_list_relays(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<AdminRelayView>, StoreError> {
+        self.admin_list_relays_impl(now).await
+    }
+
+    async fn admin_evict_relay(&self, node_id: &str) -> Result<Vec<String>, StoreError> {
+        self.admin_evict_relay_impl(node_id).await
+    }
+
+    async fn admin_rotate_mesh_group_invite(
+        &self,
+        group_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(MeshGroupInviteView, Vec<String>), StoreError> {
+        self.admin_rotate_mesh_group_invite_impl(group_id, now).await
+    }
+
+    async fn admin_list_control_sessions(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<AdminControlSessionView>, StoreError> {
+        self.admin_list_control_sessions_impl(now).await
+    }
+
+    async fn admin_revoke_control_session(
+        &self,
+        session_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(String, String), StoreError> {
+        self.admin_revoke_control_session_impl(session_id, now).await
+    }
+
+    async fn admin_list_audit_logs(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<AdminAuditLogView>, StoreError> {
+        self.admin_list_audit_logs_impl(limit).await
     }
 }

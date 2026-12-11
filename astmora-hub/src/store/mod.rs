@@ -1,13 +1,23 @@
 pub mod sqlite;
+mod sqlite_admin;
 mod sqlite_groups;
+mod sqlite_mesh_groups;
+
+pub use sqlite_admin::{
+    AdminAccountView, AdminAuditLogView, AdminControlSessionView, AdminDeviceGroupRef,
+    AdminDeviceView, AdminRelayView,
+};
+pub use sqlite_mesh_groups::{RedeemControlInviteStoreResult, RefreshControlInviteStoreResult};
 
 use astmora_mesh::proto::{
-    AddGroupAgentRequest, CreateGroupRequest, CreateGroupTaskRequest, DeviceCapabilitiesDto,
-    GroupAgentView, GroupCatchupResponse, GroupEventView, GroupMemberView, GroupSummaryView,
-    GroupTaskView, GroupView, JoinRequestView, PairInviteMode, PostGroupEventRequest,
-    PostGroupSummaryRequest, ReviewGroupTaskRequest, ReviewJoinRequestBody,
-    SubmitGroupTaskResultRequest, UpdateGroupAgentRequest, UpdateGroupMemberBody,
-    UpdateGroupRequest,
+    AddGroupAgentRequest, AdminCreateMeshGroupRequest, ControlInviteKind, ControlInvitesResponse,
+    ControlSessionView, CreateGroupRequest, CreateGroupTaskRequest, CreateMeshGroupInviteRequest,
+    CreateMeshGroupRequest, DeviceCapabilitiesDto, GroupAgentView, GroupCatchupResponse,
+    GroupEventView, GroupMemberView, GroupSummaryView, GroupTaskView, GroupView, JoinRequestView,
+    MeshGroupInviteView, MeshGroupMemberView, MeshGroupRole, MeshGroupView, PairInviteMode,
+    PostGroupEventRequest, PostGroupSummaryRequest, PublishRelayRequest, RelayEndpointView,
+    ReviewGroupTaskRequest, ReviewJoinRequestBody, SubmitGroupTaskResultRequest,
+    UpdateGroupAgentRequest, UpdateGroupMemberBody, UpdateGroupRequest, UpdateMeshGroupRequest,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -43,6 +53,7 @@ pub struct DeviceRecord {
     pub node_id: String,
     pub account_id: String,
     pub name: String,
+    pub mesh_ip: Option<String>,
     pub legacy_device_id: Option<String>,
     pub machine_id: Option<String>,
     pub os: String,
@@ -105,6 +116,8 @@ pub struct PeerGrantRecord {
 pub struct NodeWithStatus {
     pub device: DeviceRecord,
     pub online: bool,
+    pub direct_addrs: Vec<std::net::SocketAddr>,
+    pub relay_url: Option<String>,
 }
 
 #[async_trait]
@@ -453,4 +466,274 @@ pub trait HubStore: Send + Sync {
         reviewer: &DeviceRecord,
         req: &ReviewGroupTaskRequest,
     ) -> Result<(GroupTaskView, GroupEventView), StoreError>;
+
+    // ------------------------------------------------------------------------
+    // Device Mesh Groups & Optional Account Binding
+    // ------------------------------------------------------------------------
+
+    /// Unbinds a device from its password account, assigning it a fresh isolated
+    /// `device_key` anonymous account and removing it from the previous account's
+    /// default personal mesh group (while keeping custom mesh groups).
+    /// Returns `(updated_device, former_account_peer_node_ids)`.
+    async fn unbind_device_from_account(
+        &self,
+        node_id: &str,
+    ) -> Result<(DeviceRecord, Vec<String>), StoreError>;
+
+    async fn shares_active_mesh_group(&self, node_a: &str, node_b: &str) -> Result<bool, StoreError>;
+
+    async fn list_mesh_group_peer_nodes(
+        &self,
+        node_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<(NodeWithStatus, Vec<String>)>, StoreError>;
+
+    async fn create_mesh_group(
+        &self,
+        owner: &DeviceRecord,
+        req: &CreateMeshGroupRequest,
+    ) -> Result<MeshGroupView, StoreError>;
+
+    async fn list_mesh_groups_for_node(
+        &self,
+        requester: &DeviceRecord,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<MeshGroupView>, StoreError>;
+
+    async fn get_mesh_group(
+        &self,
+        group_id: &str,
+        requester: &DeviceRecord,
+        now: DateTime<Utc>,
+    ) -> Result<Option<MeshGroupView>, StoreError>;
+
+    async fn update_mesh_group(
+        &self,
+        group_id: &str,
+        actor: &DeviceRecord,
+        req: &UpdateMeshGroupRequest,
+        now: DateTime<Utc>,
+    ) -> Result<(MeshGroupView, Vec<String>), StoreError>;
+
+    async fn delete_mesh_group(
+        &self,
+        group_id: &str,
+        actor: &DeviceRecord,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<String>, StoreError>;
+
+    async fn create_mesh_group_invite(
+        &self,
+        group_id: &str,
+        actor: &DeviceRecord,
+        req: &CreateMeshGroupInviteRequest,
+        now: DateTime<Utc>,
+    ) -> Result<MeshGroupInviteView, StoreError>;
+
+    async fn revoke_mesh_group_invite(
+        &self,
+        group_id: &str,
+        invite_id: &str,
+        actor: &DeviceRecord,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError>;
+
+    async fn join_mesh_group_by_code(
+        &self,
+        code: &str,
+        joiner: &DeviceRecord,
+        now: DateTime<Utc>,
+    ) -> Result<(MeshGroupView, Vec<String>), StoreError>;
+
+    async fn update_mesh_group_member(
+        &self,
+        group_id: &str,
+        target_node_id: &str,
+        actor: &DeviceRecord,
+        new_role: MeshGroupRole,
+        now: DateTime<Utc>,
+    ) -> Result<(MeshGroupMemberView, Vec<String>), StoreError>;
+
+    async fn remove_mesh_group_member(
+        &self,
+        group_id: &str,
+        target_node_id: &str,
+        actor: &DeviceRecord,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<String>, StoreError>;
+
+    // Admin (Hub-key) server-managed mesh group endpoints
+    async fn admin_list_mesh_groups(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<MeshGroupView>, StoreError>;
+
+    async fn admin_create_mesh_group(
+        &self,
+        req: &AdminCreateMeshGroupRequest,
+        now: DateTime<Utc>,
+    ) -> Result<MeshGroupView, StoreError>;
+
+    async fn ensure_bootstrap_mesh_group(
+        &self,
+        name: &str,
+        fixed_code: &str,
+        now: DateTime<Utc>,
+    ) -> Result<MeshGroupView, StoreError>;
+
+    async fn admin_add_mesh_group_member(
+        &self,
+        group_id: &str,
+        node_id: &str,
+        role: MeshGroupRole,
+        now: DateTime<Utc>,
+    ) -> Result<(MeshGroupView, Vec<String>), StoreError>;
+
+    async fn admin_remove_mesh_group_member(
+        &self,
+        group_id: &str,
+        node_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<String>, StoreError>;
+
+    async fn admin_delete_mesh_group(
+        &self,
+        group_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<String>, StoreError>;
+
+    // ------------------------------------------------------------------------
+    // Standalone Remote Control Invites & Sessions (Zero Mesh Discovery)
+    // ------------------------------------------------------------------------
+
+    async fn get_control_invites(
+        &self,
+        host_node_id: &str,
+    ) -> Result<ControlInvitesResponse, StoreError>;
+
+    async fn refresh_control_invite(
+        &self,
+        host_node_id: &str,
+        kind: ControlInviteKind,
+        now: DateTime<Utc>,
+    ) -> Result<RefreshControlInviteStoreResult, StoreError>;
+
+    async fn set_control_invite_enabled(
+        &self,
+        host_node_id: &str,
+        kind: ControlInviteKind,
+        enabled: bool,
+        now: DateTime<Utc>,
+    ) -> Result<RefreshControlInviteStoreResult, StoreError>;
+
+    async fn redeem_control_invite(
+        &self,
+        code: &str,
+        controller: &DeviceRecord,
+        now: DateTime<Utc>,
+    ) -> Result<RedeemControlInviteStoreResult, StoreError>;
+
+    async fn list_control_sessions_for_host(
+        &self,
+        host_node_id: &str,
+    ) -> Result<Vec<ControlSessionView>, StoreError>;
+
+    async fn revoke_control_session(
+        &self,
+        session_id: &str,
+        actor_node_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(String, String), StoreError>;
+
+    // ------------------------------------------------------------------------
+    // Multi-Relay Registry (Peer-Contributed Server Hole-Punching & Relay)
+    // ------------------------------------------------------------------------
+
+    async fn upsert_relay_node(
+        &self,
+        owner: &DeviceRecord,
+        req: &PublishRelayRequest,
+        ttl_secs: i64,
+        now: DateTime<Utc>,
+    ) -> Result<(RelayEndpointView, Vec<String>), StoreError>;
+
+    async fn delete_relay_node(
+        &self,
+        owner: &DeviceRecord,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<String>, StoreError>;
+
+    async fn list_visible_relays_for_node(
+        &self,
+        requester: &DeviceRecord,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<RelayEndpointView>, StoreError>;
+
+    async fn list_global_relays(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<RelayEndpointView>, StoreError>;
+
+    // ------------------------------------------------------------------------
+    // Hub Admin Console Store API
+    // ------------------------------------------------------------------------
+
+    async fn admin_list_accounts(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<AdminAccountView>, StoreError>;
+
+    async fn admin_set_account_disabled(
+        &self,
+        account_id: &str,
+        disabled: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(AdminAccountView, Vec<String>), StoreError>;
+
+    async fn admin_list_devices(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<AdminDeviceView>, StoreError>;
+
+    async fn admin_revoke_device(
+        &self,
+        node_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(Vec<String>, bool), StoreError>;
+
+    async fn admin_restore_device(&self, node_id: &str) -> Result<(), StoreError>;
+
+    async fn admin_delete_device(
+        &self,
+        node_id: &str,
+    ) -> Result<(Vec<(String, Vec<String>)>, Vec<String>), StoreError>;
+
+    async fn admin_list_relays(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<AdminRelayView>, StoreError>;
+
+    async fn admin_evict_relay(&self, node_id: &str) -> Result<Vec<String>, StoreError>;
+
+    async fn admin_rotate_mesh_group_invite(
+        &self,
+        group_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(MeshGroupInviteView, Vec<String>), StoreError>;
+
+    async fn admin_list_control_sessions(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<AdminControlSessionView>, StoreError>;
+
+    async fn admin_revoke_control_session(
+        &self,
+        session_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(String, String), StoreError>;
+
+    async fn admin_list_audit_logs(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<AdminAuditLogView>, StoreError>;
 }

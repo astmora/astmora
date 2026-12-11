@@ -24,6 +24,8 @@ async fn start_test_hub() -> HubServer {
     HubServer::start(HubConfig {
         http_bind: "127.0.0.1:0".parse().unwrap(),
         relay_bind: "127.0.0.1:0".parse().unwrap(),
+        relay_quic_bind: None,
+        disable_relay_quic: false,
         public_hub_url: None,
         public_relay_url: None,
         db_path: None,
@@ -469,5 +471,255 @@ async fn cross_account_scoped_peer_grant() {
     upstream_task.abort();
     node_a.shutdown().await;
     node_c.shutdown().await;
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn qad_discovery_and_overlay_exclusion_work_without_moralink() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("hub-qad.db");
+
+    // 1. Start persistent Hub and verify QAD UDP listener + self-signed cert are advertised & persisted.
+    let hub = HubServer::start(HubConfig {
+        http_bind: "127.0.0.1:0".parse().unwrap(),
+        relay_bind: "127.0.0.1:0".parse().unwrap(),
+        relay_quic_bind: None,
+        disable_relay_quic: false,
+        public_hub_url: None,
+        public_relay_url: None,
+        db_path: Some(db_path.clone()),
+        allow_register: true,
+        allow_anonymous_enroll: true,
+        access_key: None,
+        addr_ttl_secs: 300,
+    })
+    .await
+    .expect("start hub with QAD");
+
+    let qad_addr = hub.relay_quic_addr().expect("hub should bind QAD UDP port");
+    let cert_b64 = hub
+        .relay_quic_cert_der_b64()
+        .expect("hub should advertise QAD TLS cert")
+        .to_owned();
+    assert!(qad_addr.port() > 0);
+    assert!(tmp.path().join("qad-tls-cert.der").exists());
+    assert!(tmp.path().join("qad-tls-key.der").exists());
+
+    let seed =
+        HubClient::new(hub.http_url().clone(), DeviceKeypair::generate("seed-qad").secret_key)
+            .unwrap();
+    let info = seed.hub_info().await.expect("fetch hub info");
+    assert_eq!(info.relay_quic_port, Some(qad_addr.port()));
+    assert_eq!(info.relay_quic_cert_der_b64.as_deref(), Some(cert_b64.as_str()));
+
+    let acc = seed.register_account("qad-owner", "pass1234").await.unwrap();
+    let node_a = register_and_start_node(
+        &hub,
+        &acc.session_token,
+        "qad-a",
+        false,
+        tmp.path().join("a"),
+        1024 * 1024,
+    )
+    .await;
+    let node_b = register_and_start_node(
+        &hub,
+        &acc.session_token,
+        "qad-b",
+        false,
+        tmp.path().join("b"),
+        1024 * 1024,
+    )
+    .await;
+    node_a.sync_authorizations().await.unwrap();
+    node_b.sync_authorizations().await.unwrap();
+    node_a.publish_now().await.unwrap();
+    node_b.publish_now().await.unwrap();
+
+    // 2. Verify neither node published MoraLink (10.123.45.x) or local overlay/TUN subnets to Hub.
+    let resolved_b = node_a
+        .hub_client()
+        .resolve_addr(&node_b.node_id().to_string())
+        .await
+        .unwrap();
+    for addr in &resolved_b.direct_addrs {
+        assert!(
+            !node_a.overlay_filter().is_excluded_ip(addr.ip()),
+            "published direct addr {addr} should not belong to an excluded overlay/TUN subnet"
+        );
+    }
+
+    // 3. Verify Ping succeeds and never selects an overlay/MoraLink path.
+    let report = node_a.ping(node_b.node_id()).await.expect("qad ping");
+    if let PathKind::Direct(ref addr_str) = report.path_kind {
+        let parsed: SocketAddr = addr_str.parse().expect("valid direct SocketAddr");
+        assert!(
+            !node_a.overlay_filter().is_excluded_ip(parsed.ip()),
+            "selected direct path {parsed} must not traverse an excluded overlay/TUN subnet"
+        );
+    }
+
+    node_a.shutdown().await;
+    node_b.shutdown().await;
+    hub.shutdown().await;
+
+    // 4. Restart Hub against the same db_path and verify the persisted QAD cert is reused.
+    let hub2 = HubServer::start(HubConfig {
+        http_bind: "127.0.0.1:0".parse().unwrap(),
+        relay_bind: "127.0.0.1:0".parse().unwrap(),
+        relay_quic_bind: None,
+        disable_relay_quic: false,
+        public_hub_url: None,
+        public_relay_url: None,
+        db_path: Some(db_path),
+        allow_register: true,
+        allow_anonymous_enroll: true,
+        access_key: None,
+        addr_ttl_secs: 300,
+    })
+    .await
+    .expect("restart hub with persisted QAD cert");
+    assert_eq!(hub2.relay_quic_cert_der_b64(), Some(cert_b64.as_str()));
+    hub2.shutdown().await;
+}
+
+#[tokio::test]
+async fn tun_l3_bidirectional_datagram_and_framed_stream_with_anti_spoofing_e2e() {
+    use astmora_mesh::{
+        memory_tun_pair, MeshTunRouter, ALPN_TUN, ASTMORA_MESH_TUN_MTU,
+    };
+    use std::net::Ipv4Addr;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn make_ipv4(src: Ipv4Addr, dst: Ipv4Addr, payload: &[u8]) -> Vec<u8> {
+        let total = (20 + payload.len()) as u16;
+        let mut pkt = vec![0u8; total as usize];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&total.to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = 17;
+        pkt[12..16].copy_from_slice(&src.octets());
+        pkt[16..20].copy_from_slice(&dst.octets());
+        pkt[20..].copy_from_slice(payload);
+        pkt
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = start_test_hub().await;
+    let seed =
+        HubClient::new(hub.http_url().clone(), DeviceKeypair::generate("seed-tun").secret_key)
+            .unwrap();
+    let acc_ab = seed.register_account("tun_owner", "pass1234").await.unwrap();
+    let acc_c = seed.register_account("tun_stranger", "pass1234").await.unwrap();
+
+    let node_a = Arc::new(
+        register_and_start_node(&hub, &acc_ab.session_token, "tun-a", false, tmp.path().join("a"), 1024 * 1024)
+            .await,
+    );
+    let node_b = Arc::new(
+        register_and_start_node(&hub, &acc_ab.session_token, "tun-b", false, tmp.path().join("b"), 1024 * 1024)
+            .await,
+    );
+    let node_c = Arc::new(
+        register_and_start_node(&hub, &acc_c.session_token, "tun-c", false, tmp.path().join("c"), 1024 * 1024)
+            .await,
+    );
+
+    node_a.sync_authorizations().await.unwrap();
+    node_b.sync_authorizations().await.unwrap();
+    node_c.sync_authorizations().await.unwrap();
+
+    // Fetch Hub-assigned persistent 100.88.0.x virtual IPs
+    let nodes = node_a.hub_client().list_nodes().await.unwrap().nodes;
+    let ip_a: Ipv4Addr = nodes
+        .iter()
+        .find(|n| n.node_id == node_a.node_id().to_string())
+        .and_then(|n| n.mesh_ip.as_deref())
+        .expect("node A has mesh_ip")
+        .parse()
+        .unwrap();
+    let ip_b: Ipv4Addr = nodes
+        .iter()
+        .find(|n| n.node_id == node_b.node_id().to_string())
+        .and_then(|n| n.mesh_ip.as_deref())
+        .expect("node B has mesh_ip")
+        .parse()
+        .unwrap();
+    assert_ne!(ip_a, ip_b);
+
+    let (tun_a_router, tun_a_host) = memory_tun_pair(ASTMORA_MESH_TUN_MTU);
+    let (tun_b_router, tun_b_host) = memory_tun_pair(ASTMORA_MESH_TUN_MTU);
+
+    let handle_a = MeshTunRouter::start(node_a.clone(), Arc::new(tun_a_router), ip_a, "astmora0");
+    let handle_b = MeshTunRouter::start(node_b.clone(), Arc::new(tun_b_router), ip_b, "astmora0");
+
+    handle_a.update_peers(&[(node_b.node_id(), ip_b)]).await;
+    handle_b.update_peers(&[(node_a.node_id(), ip_a)]).await;
+
+    // 1. Small packet (QUIC datagram fast path): A -> B and B -> A
+    let small_ab = make_ipv4(ip_a, ip_b, b"icmp-echo-request-small");
+    tun_a_host.inject(small_ab.clone()).await.unwrap();
+    let got_at_b = tokio::time::timeout(Duration::from_secs(5), tun_b_host.recv())
+        .await
+        .expect("timeout receiving small packet at B")
+        .expect("tun B closed");
+    assert_eq!(got_at_b, small_ab);
+
+    let small_ba = make_ipv4(ip_b, ip_a, b"icmp-echo-reply-small");
+    tun_b_host.inject(small_ba.clone()).await.unwrap();
+    let got_at_a = tokio::time::timeout(Duration::from_secs(5), tun_a_host.recv())
+        .await
+        .expect("timeout receiving reply packet at A")
+        .expect("tun A closed");
+    assert_eq!(got_at_a, small_ba);
+
+    // 2. Full-MTU packet (1380 bytes > 1200B initial QUIC MTU -> framed uni-stream fallback): A -> B
+    let big_payload = vec![0xABu8; (ASTMORA_MESH_TUN_MTU as usize) - 20];
+    let big_ab = make_ipv4(ip_a, ip_b, &big_payload);
+    assert_eq!(big_ab.len(), ASTMORA_MESH_TUN_MTU as usize);
+    tun_a_host.inject(big_ab.clone()).await.unwrap();
+    let got_big_b = tokio::time::timeout(Duration::from_secs(5), tun_b_host.recv())
+        .await
+        .expect("timeout receiving full-MTU packet at B")
+        .expect("tun B closed");
+    assert_eq!(got_big_b, big_ab);
+
+    // 3. Anti-spoofing check: Peer A sends raw QUIC datagram on ALPN_TUN with forged src_ip -> B drops it!
+    let spoofed = make_ipv4(Ipv4Addr::new(100, 88, 99, 99), ip_b, b"spoofed-packet");
+    let raw_conn = node_a.connect_tun(node_b.node_id()).await.unwrap();
+    let _ = raw_conn.send_datagram(spoofed.into());
+    // Follow immediately with a legitimate packet so we know B processed incoming traffic
+    let marker = make_ipv4(ip_a, ip_b, b"after-spoof-legit");
+    tun_a_host.inject(marker.clone()).await.unwrap();
+    let next_at_b = tokio::time::timeout(Duration::from_secs(5), tun_b_host.recv())
+        .await
+        .expect("timeout receiving marker packet at B")
+        .expect("tun B closed");
+    assert_eq!(
+        next_at_b, marker,
+        "spoofed src_ip packet must be dropped before reaching B's TUN"
+    );
+
+    // 4. Unauthorized outsider C cannot connect over ALPN_TUN
+    assert!(node_c.connect_tun(node_b.node_id()).await.is_err());
+    if let Ok(conn) = node_c.raw_endpoint().connect(node_b.node_id(), ALPN_TUN).await {
+        // Callee authorizer closes unauthorized ALPN_TUN with 403
+        let closed = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await;
+        assert!(closed.is_ok(), "unauthorized peer C ALPN_TUN must be closed by callee");
+    }
+
+    let st_a = handle_a.status();
+    let st_b = handle_b.status();
+    assert!(st_a.running && st_a.tx_packets >= 3 && st_a.rx_packets >= 1);
+    assert!(st_b.running && st_b.rx_packets >= 3 && st_b.tx_packets >= 1);
+
+    handle_a.shutdown().await;
+    handle_b.shutdown().await;
+    drop(handle_a);
+    drop(handle_b);
+    Arc::try_unwrap(node_a).ok().unwrap().shutdown().await;
+    Arc::try_unwrap(node_b).ok().unwrap().shutdown().await;
+    Arc::try_unwrap(node_c).ok().unwrap().shutdown().await;
     hub.shutdown().await;
 }

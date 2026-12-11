@@ -1,0 +1,38 @@
+[package]
+name = "astmora-android-mesh"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Lightweight embedded Astmora Mesh + Exit/Jump Proxy + VpnService raw-fd L3 TUN runtime for non-Root Android"
+
+[lib]
+name = "astmora_mesh_android"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+astmora-mesh = { path = "../astmora-mesh" }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp"] }
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = true

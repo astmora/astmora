@@ -11,10 +11,19 @@ use url::Url;
 #[derive(Debug, Parser)]
 #[command(name = "astmora-hub", version, about = "Astmora Hub directory and embedded iroh-relay server")]
 struct Args {
-    #[arg(long, env = "ASTMORA_HUB_HTTP_BIND", default_value = "127.0.0.1:8787")]
+    /// Hub HTTP/WebSocket control-plane bind address (fixed default TCP 16880)
+    #[arg(long, env = "ASTMORA_HUB_HTTP_BIND", default_value = "0.0.0.0:16880")]
     http_bind: SocketAddr,
-    #[arg(long, env = "ASTMORA_HUB_RELAY_BIND", default_value = "127.0.0.1:3340")]
+    /// Embedded iroh-relay HTTP/WS Upgrade bind address (fixed default TCP 16881)
+    #[arg(long, env = "ASTMORA_HUB_RELAY_BIND", default_value = "0.0.0.0:16881")]
     relay_bind: SocketAddr,
+    /// Optional explicit UDP bind address for QUIC Address Discovery (QAD).
+    /// Defaults to `(relay_bind.ip(), relay_bind.port() + 1)` — fixed default UDP 16882.
+    #[arg(long, env = "ASTMORA_HUB_RELAY_QUIC_BIND")]
+    relay_quic_bind: Option<SocketAddr>,
+    /// Disable QUIC Address Discovery (QAD) on the embedded iroh-relay.
+    #[arg(long, env = "ASTMORA_HUB_DISABLE_RELAY_QUIC", default_value_t = false)]
+    disable_relay_quic: bool,
     #[arg(long, env = "ASTMORA_HUB_PUBLIC_URL")]
     public_hub_url: Option<Url>,
     #[arg(long, env = "ASTMORA_HUB_PUBLIC_RELAY_URL")]
@@ -27,6 +36,9 @@ struct Args {
     allow_anonymous_enroll: bool,
     #[arg(long, env = "ASTMORA_HUB_ACCESS_KEY")]
     access_key: Option<String>,
+    /// Separate Hub Admin & Global Edge Relay registration key (keeps anonymous device enrollment open when access_key is unset)
+    #[arg(long, env = "ASTMORA_HUB_ADMIN_KEY")]
+    admin_key: Option<String>,
     #[arg(long, env = "ASTMORA_HUB_ADDR_TTL_SECS", default_value_t = 300)]
     addr_ttl_secs: i64,
     /// Pluggable group file blob storage backend: "local" or "s3" (RustFS / MinIO / OSS / R2 / TOS / AWS S3).
@@ -50,6 +62,14 @@ struct Args {
     s3_prefix: String,
     #[arg(long, env = "ASTMORA_HUB_MAX_FILE_BYTES", default_value_t = DEFAULT_MAX_FILE_BYTES)]
     max_file_bytes: usize,
+    /// Pre-seed one or more Mesh groups with fixed reusable invite codes on boot.
+    /// Format: `group-name:MG-FIXED-CODE` (repeatable or comma-separated via env).
+    #[arg(
+        long = "bootstrap-group",
+        env = "ASTMORA_HUB_BOOTSTRAP_GROUPS",
+        value_delimiter = ','
+    )]
+    bootstrap_groups: Vec<String>,
 }
 
 #[tokio::main]
@@ -92,10 +112,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let backend_label = args.blob_backend.clone();
-    let server = HubServer::start_with_blob(
+    let server = HubServer::start_with_blob_and_admin_key(
         HubConfig {
             http_bind: args.http_bind,
             relay_bind: args.relay_bind,
+            relay_quic_bind: args.relay_quic_bind,
+            disable_relay_quic: args.disable_relay_quic,
             public_hub_url: args.public_hub_url,
             public_relay_url: args.public_relay_url,
             db_path: Some(args.db_path),
@@ -106,12 +128,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         blob_config,
         args.max_file_bytes,
+        args.admin_key,
     )
     .await?;
+
+    for raw_spec in &args.bootstrap_groups {
+        let trimmed = raw_spec.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (group_name, fixed_code) = trimmed.split_once(':').ok_or_else(|| {
+            format!("invalid --bootstrap-group '{trimmed}', expected format 'group-name:MG-FIXED-CODE'")
+        })?;
+        let group = server
+            .store()
+            .ensure_bootstrap_mesh_group(group_name.trim(), fixed_code.trim(), chrono::Utc::now())
+            .await?;
+        info!(
+            group_id = %group.id,
+            group_name = %group.name,
+            "ensured bootstrap mesh group with fixed invite code"
+        );
+    }
 
     info!(
         http = %server.http_url(),
         relay = %server.relay_url(),
+        relay_quic = ?server.relay_quic_addr(),
         blob_backend = %backend_label,
         max_file_bytes = args.max_file_bytes,
         "astmora-hub started"

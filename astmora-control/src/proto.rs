@@ -1,0 +1,292 @@
+//! Wire protocol for `/astmora/control/1` over `astmora-mesh` QUIC bi-streams
+//! (and WebSocket bridge to Astmora Workbench clients).
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+
+/// Control frame type tags for length-prefixed framing (`[tag: u8][len: u32 BE][payload]`).
+pub const FRAME_RPC_REQ: u8 = 0x01;
+pub const FRAME_RPC_RESP: u8 = 0x02;
+/// Optional signed ticket authentication frame sent before `FRAME_RPC_REQ` or `FRAME_STREAM_START`
+/// for standalone invite-code remote control sessions.
+pub const FRAME_CONTROL_AUTH: u8 = 0x03;
+pub const FRAME_STREAM_START: u8 = 0x10;
+pub const FRAME_STREAM_META: u8 = 0x11;
+pub const FRAME_VIDEO_H264: u8 = 0x12;
+pub const FRAME_IMAGE_FALLBACK: u8 = 0x13;
+pub const FRAME_STREAM_CMD: u8 = 0x14;
+pub const FRAME_STREAM_EVENT: u8 = 0x15;
+
+/// Binary WebSocket prefix byte sent to browser WebCodecs viewers for H.264 Annex-B frames.
+/// Layout: `[0x02][flags: u8][width: u16 BE][height: u16 BE][pts_us: u64 BE][annex_b_h264...]`
+/// (Distinct from raw JPEG `0xFF 0xD8` and raw PNG `0x89 0x50` so a single WS carries both cleanly!)
+pub const WS_BIN_H264_MAGIC: u8 = 0x02;
+pub const VIDEO_FLAG_KEYFRAME: u8 = 0x01;
+pub const H264_HEADER_BYTES: usize = 1 + 1 + 2 + 2 + 8;
+
+/// Maximum accepted wire frame payload size (24 MiB; covers 4K keyframes and screenshots).
+pub const MAX_CONTROL_FRAME_BYTES: usize = 24 * 1024 * 1024;
+
+#[derive(Debug, Error)]
+pub enum ControlProtoError {
+    #[error("control frame exceeds maximum size ({0} bytes)")]
+    FrameTooLarge(usize),
+    #[error("invalid control frame header")]
+    InvalidHeader,
+    #[error("unexpected end of stream")]
+    Eof,
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ControlDeviceInfo {
+    pub platform: String,
+    pub kind: String,
+    pub actions: Vec<String>,
+    pub h264_supported: bool,
+    pub uia_supported: bool,
+    #[serde(default)]
+    pub displays: Value,
+    #[serde(default)]
+    pub control_state: Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ControlRpcRequest {
+    pub action: String,
+    #[serde(default)]
+    pub params: Value,
+    #[serde(default)]
+    pub ai: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ControlRpcResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub result: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl ControlRpcResponse {
+    pub fn ok(result: Value) -> Self {
+        Self {
+            ok: true,
+            result,
+            error: None,
+        }
+    }
+
+    pub fn err(msg: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            result: Value::Null,
+            error: Some(msg.into()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ControlStreamStart {
+    #[serde(default)]
+    pub display: Option<String>,
+    #[serde(default)]
+    pub display_id: Option<i32>,
+    /// Preferred codec: `"h264"` (default) or `"jpeg"`.
+    #[serde(default = "default_stream_codec")]
+    pub codec: String,
+    #[serde(default = "default_stream_fps")]
+    pub fps: u32,
+    #[serde(default = "default_stream_bitrate")]
+    pub bitrate_bps: u32,
+    #[serde(default = "default_max_edge")]
+    pub max_edge: u32,
+    #[serde(default = "default_quality")]
+    pub quality: u8,
+    /// Optional viewer display width to match on desktop hosts (auto-restored on disconnect).
+    #[serde(default)]
+    pub target_width: Option<u16>,
+    /// Optional viewer display height to match on desktop hosts (auto-restored on disconnect).
+    #[serde(default)]
+    pub target_height: Option<u16>,
+    /// Optional viewer DPI scale percentage (100..=300) applied when resolution matches.
+    #[serde(default)]
+    pub target_scale_percent: Option<u16>,
+}
+
+fn default_stream_codec() -> String {
+    "h264".to_owned()
+}
+fn default_stream_fps() -> u32 {
+    30
+}
+fn default_stream_bitrate() -> u32 {
+    6_000_000
+}
+fn default_max_edge() -> u32 {
+    1600
+}
+fn default_quality() -> u8 {
+    78
+}
+
+impl Default for ControlStreamStart {
+    fn default() -> Self {
+        Self {
+            display: None,
+            display_id: None,
+            codec: default_stream_codec(),
+            fps: default_stream_fps(),
+            bitrate_bps: default_stream_bitrate(),
+            max_edge: default_max_edge(),
+            quality: default_quality(),
+            target_width: None,
+            target_height: None,
+            target_scale_percent: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ControlStreamMeta {
+    pub codec: String,
+    pub width: u32,
+    pub height: u32,
+    pub screen_width: u32,
+    pub screen_height: u32,
+    #[serde(default)]
+    pub display: Option<String>,
+    #[serde(default)]
+    pub display_id: Option<i32>,
+    #[serde(default)]
+    pub backend: String,
+    #[serde(default)]
+    pub control_state: Value,
+    #[serde(default)]
+    pub displays: Value,
+}
+
+#[derive(Clone, Debug)]
+pub struct H264VideoFrame {
+    pub keyframe: bool,
+    pub width: u16,
+    pub height: u16,
+    pub pts_us: u64,
+    pub data: Vec<u8>,
+}
+
+impl H264VideoFrame {
+    /// Encodes into the unified binary packet shared between QUIC `FRAME_VIDEO_H264` and
+    /// WebSocket WebCodecs viewers (`[0x02][flags][width:u16][height:u16][pts_us:u64][annex_b]`).
+    pub fn encode_ws_packet(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(H264_HEADER_BYTES + self.data.len());
+        out.push(WS_BIN_H264_MAGIC);
+        out.push(if self.keyframe { VIDEO_FLAG_KEYFRAME } else { 0 });
+        out.extend_from_slice(&self.width.to_be_bytes());
+        out.extend_from_slice(&self.height.to_be_bytes());
+        out.extend_from_slice(&self.pts_us.to_be_bytes());
+        out.extend_from_slice(&self.data);
+        out
+    }
+
+    pub fn decode_ws_packet(buf: &[u8]) -> Result<Self, ControlProtoError> {
+        if buf.len() < H264_HEADER_BYTES || buf[0] != WS_BIN_H264_MAGIC {
+            return Err(ControlProtoError::InvalidHeader);
+        }
+        let keyframe = (buf[1] & VIDEO_FLAG_KEYFRAME) != 0;
+        let width = u16::from_be_bytes([buf[2], buf[3]]);
+        let height = u16::from_be_bytes([buf[4], buf[5]]);
+        let pts_us = u64::from_be_bytes([
+            buf[6], buf[7], buf[8], buf[9], buf[10], buf[11], buf[12], buf[13],
+        ]);
+        Ok(Self {
+            keyframe,
+            width,
+            height,
+            pts_us,
+            data: buf[H264_HEADER_BYTES..].to_vec(),
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ImageFallbackFrame {
+    pub is_png: bool,
+    pub width: u16,
+    pub height: u16,
+    pub data: Vec<u8>,
+}
+
+impl ImageFallbackFrame {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(5 + self.data.len());
+        out.push(if self.is_png { 1 } else { 0 });
+        out.extend_from_slice(&self.width.to_be_bytes());
+        out.extend_from_slice(&self.height.to_be_bytes());
+        out.extend_from_slice(&self.data);
+        out
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, ControlProtoError> {
+        if buf.len() < 5 {
+            return Err(ControlProtoError::InvalidHeader);
+        }
+        let is_png = buf[0] == 1;
+        let width = u16::from_be_bytes([buf[1], buf[2]]);
+        let height = u16::from_be_bytes([buf[3], buf[4]]);
+        Ok(Self {
+            is_png,
+            width,
+            height,
+            data: buf[5..].to_vec(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn h264_ws_packet_roundtrip_and_distinct_from_jpeg_png() {
+        let frame = H264VideoFrame {
+            keyframe: true,
+            width: 1920,
+            height: 1080,
+            pts_us: 123_456_789,
+            data: vec![0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1f],
+        };
+        let encoded = frame.encode_ws_packet();
+        assert_eq!(encoded[0], WS_BIN_H264_MAGIC);
+        assert_ne!(encoded[0], 0xFF); // JPEG SOI
+        assert_ne!(encoded[0], 0x89); // PNG magic
+
+        let decoded = H264VideoFrame::decode_ws_packet(&encoded).unwrap();
+        assert!(decoded.keyframe);
+        assert_eq!(decoded.width, 1920);
+        assert_eq!(decoded.height, 1080);
+        assert_eq!(decoded.pts_us, 123_456_789);
+        assert_eq!(decoded.data, frame.data);
+    }
+
+    #[test]
+    fn image_fallback_roundtrip() {
+        let img = ImageFallbackFrame {
+            is_png: false,
+            width: 1280,
+            height: 720,
+            data: vec![0xFF, 0xD8, 0xFF, 0xE0],
+        };
+        let raw = img.encode();
+        let decoded = ImageFallbackFrame::decode(&raw).unwrap();
+        assert!(!decoded.is_png);
+        assert_eq!(decoded.width, 1280);
+        assert_eq!(decoded.height, 720);
+        assert_eq!(decoded.data, img.data);
+    }
+}

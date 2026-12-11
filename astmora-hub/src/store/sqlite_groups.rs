@@ -669,6 +669,7 @@ impl SqliteHubStore {
                     "SELECT DISTINCT d.node_id, d.account_id, d.name, d.legacy_device_id,
                                      d.os, d.arch, d.app_version, d.capabilities_json,
                                      d.revoked_at, d.created_at, d.last_seen_at, d.machine_id,
+                                     d.mesh_ip,
                                      CASE WHEN e.expires_at IS NOT NULL AND e.expires_at > ?2 THEN 1 ELSE 0 END AS is_online
                      FROM group_members gm_self
                      JOIN group_members gm_peer ON gm_peer.group_id = gm_self.group_id
@@ -683,10 +684,12 @@ impl SqliteHubStore {
             let rows = stmt
                 .query_map(params![node_id, now_str], |r| {
                     let dev = read_device_row(r)?;
-                    let online: i64 = r.get(12)?;
+                    let online: i64 = r.get(13)?;
                     Ok(NodeWithStatus {
                         device: dev,
                         online: online != 0,
+                        direct_addrs: Vec::new(),
+                        relay_url: None,
                     })
                 })
                 .map_err(map_sqlite_err)?;

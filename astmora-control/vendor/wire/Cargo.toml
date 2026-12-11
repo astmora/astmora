@@ -1,0 +1,12 @@
+[package]
+name = "wire"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+aes-gcm = "0.10"
+reed-solomon-erasure = "6"
+thiserror = "2"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }

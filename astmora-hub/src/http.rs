@@ -5,8 +5,8 @@ use astmora_mesh::proto::{
     HubInfoResponse, MeshPairUri, NodeAddrResponse, NodeListResponse, NodeSummary,
     PairInviteMode, PatchDeviceRequest, PeerGrantView, PeerGrantsResponse, PeerRelation,
     RedeemPairInviteRequest, RegisterDeviceRequest, RevokeDeviceResponse,
-    UpdateEndpointAddrRequest, HEADER_HUB_KEY, SCOPE_COMPUTE, SCOPE_GROUP, SCOPE_WORKBENCH,
-    SCOPE_XFER,
+    UpdateEndpointAddrRequest, HEADER_HUB_KEY, SCOPE_COMPUTE, SCOPE_CONTROL, SCOPE_GROUP,
+    SCOPE_WORKBENCH, SCOPE_XFER,
 };
 use axum::{
     extract::{DefaultBodyLimit, Path, Request, State},
@@ -16,6 +16,7 @@ use axum::{
     Json, Router,
 };
 use chrono::{Duration, Utc};
+use iroh_base::SecretKey;
 use rand::RngCore;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -23,6 +24,7 @@ use tower_http::cors::CorsLayer;
 use uuid::Uuid;
 
 use crate::{
+    admin_http,
     auth::{
         authenticate_device_signature, authenticate_session, constant_time_eq_secret,
         extract_bearer_token, hash_password, sha256_hex, verify_password,
@@ -31,13 +33,20 @@ use crate::{
     blob_store::BlobStore,
     events::EventBellHub,
     groups_http,
+    mesh_groups_http::{self, InviteRateLimiter},
     store::{
         DeviceRecord, EnrollDeviceInput, HubStore, PeerGrantRecord, StoreError, UpsertDeviceInput,
     },
 };
 
 const SESSION_TTL_DAYS: i64 = 30;
-const ALLOWED_SCOPES: &[&str] = &[SCOPE_WORKBENCH, SCOPE_XFER, SCOPE_GROUP, SCOPE_COMPUTE];
+const ALLOWED_SCOPES: &[&str] = &[
+    SCOPE_WORKBENCH,
+    SCOPE_XFER,
+    SCOPE_GROUP,
+    SCOPE_COMPUTE,
+    SCOPE_CONTROL,
+];
 
 #[derive(Clone)]
 pub struct AppState {
@@ -46,16 +55,24 @@ pub struct AppState {
     pub max_file_bytes: usize,
     pub replay_cache: NonceReplayCache,
     pub bell_hub: EventBellHub,
+    pub signing_key: SecretKey,
+    pub invite_rate_limiter: InviteRateLimiter,
     pub relay_url: String,
+    pub relay_quic_port: Option<u16>,
+    pub relay_quic_cert_der_b64: Option<String>,
     pub public_hub_url: String,
     pub allow_register: bool,
     pub allow_anonymous_enroll: bool,
     pub access_key: Option<String>,
+    /// Optional separate Hub Admin / Global-Relay key (`ASTMORA_HUB_ADMIN_KEY`).
+    /// When set without `access_key`, anonymous device enrollment remains open while admin
+    /// endpoints and `scope=global` edge relay registration stay strictly authenticated.
+    pub admin_key: Option<String>,
     pub addr_ttl_secs: i64,
 }
 
 #[derive(Debug)]
-pub(crate) struct ApiError {
+pub struct ApiError {
     status: StatusCode,
     message: String,
 }
@@ -107,17 +124,141 @@ impl IntoResponse for ApiError {
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/admin", get(admin_http::serve_admin_ui))
+        .route("/admin/", get(admin_http::serve_admin_ui))
         .route("/api/v1/hub/info", get(hub_info))
         .route("/api/v1/auth/register", post(register_account))
         .route("/api/v1/auth/login", post(login_account))
         .route("/api/v1/auth/logout", post(logout_account))
         .route("/api/v1/devices/register", post(register_device))
         .route("/api/v1/devices/enroll", post(enroll_device))
+        .route(
+            "/api/v1/devices/self/unbind",
+            post(mesh_groups_http::unbind_self_device),
+        )
         .route("/api/v1/devices/{node_id}", patch(patch_device))
         .route("/api/v1/devices/{node_id}/revoke", post(revoke_device))
         .route("/api/v1/nodes", get(list_nodes))
         .route("/api/v1/nodes/self/addr", put(publish_self_addr))
         .route("/api/v1/nodes/{node_id}/addr", get(resolve_node_addr))
+        // Device Mesh Groups (Multi-Group Server-Managed Mesh)
+        .route(
+            "/api/v1/mesh-groups",
+            get(mesh_groups_http::list_mesh_groups).post(mesh_groups_http::create_mesh_group),
+        )
+        .route(
+            "/api/v1/mesh-groups/join",
+            post(mesh_groups_http::join_mesh_group),
+        )
+        .route(
+            "/api/v1/mesh-groups/{group_id}",
+            get(mesh_groups_http::get_mesh_group)
+                .patch(mesh_groups_http::update_mesh_group)
+                .delete(mesh_groups_http::delete_mesh_group),
+        )
+        .route(
+            "/api/v1/mesh-groups/{group_id}/invites",
+            post(mesh_groups_http::create_mesh_group_invite),
+        )
+        .route(
+            "/api/v1/mesh-groups/{group_id}/invites/{invite_id}",
+            delete(mesh_groups_http::revoke_mesh_group_invite),
+        )
+        .route(
+            "/api/v1/mesh-groups/{group_id}/members/{node_id}",
+            patch(mesh_groups_http::update_mesh_group_member)
+                .delete(mesh_groups_http::remove_mesh_group_member),
+        )
+        // Hub Admin Console & Management API (X-Astmora-Hub-Key / Bearer)
+        .route("/api/v1/admin/overview", get(admin_http::admin_overview))
+        .route("/api/v1/admin/accounts", get(admin_http::admin_list_accounts))
+        .route(
+            "/api/v1/admin/accounts/{account_id}/disable",
+            post(admin_http::admin_set_account_disabled),
+        )
+        .route("/api/v1/admin/devices", get(admin_http::admin_list_devices))
+        .route(
+            "/api/v1/admin/devices/{node_id}",
+            delete(admin_http::admin_delete_device),
+        )
+        .route(
+            "/api/v1/admin/devices/{node_id}/revoke",
+            post(admin_http::admin_revoke_device),
+        )
+        .route(
+            "/api/v1/admin/devices/{node_id}/restore",
+            post(admin_http::admin_restore_device),
+        )
+        .route("/api/v1/admin/relays", get(admin_http::admin_list_relays))
+        .route(
+            "/api/v1/admin/relays/{node_id}",
+            delete(admin_http::admin_evict_relay),
+        )
+        .route(
+            "/api/v1/admin/control-sessions",
+            get(admin_http::admin_list_control_sessions),
+        )
+        .route(
+            "/api/v1/admin/control-sessions/{session_id}",
+            delete(admin_http::admin_revoke_control_session),
+        )
+        .route(
+            "/api/v1/admin/audit-logs",
+            get(admin_http::admin_list_audit_logs),
+        )
+        .route(
+            "/api/v1/admin/mesh-groups",
+            get(mesh_groups_http::admin_list_mesh_groups)
+                .post(mesh_groups_http::admin_create_mesh_group),
+        )
+        .route(
+            "/api/v1/admin/mesh-groups/{group_id}",
+            delete(mesh_groups_http::admin_delete_mesh_group),
+        )
+        .route(
+            "/api/v1/admin/mesh-groups/{group_id}/invites/rotate",
+            post(admin_http::admin_rotate_mesh_group_invite),
+        )
+        .route(
+            "/api/v1/admin/mesh-groups/{group_id}/members",
+            post(mesh_groups_http::admin_add_mesh_group_member),
+        )
+        .route(
+            "/api/v1/admin/mesh-groups/{group_id}/members/{node_id}",
+            delete(mesh_groups_http::admin_remove_mesh_group_member),
+        )
+        // Standalone Remote Control Invites & Sessions (Zero Mesh Discovery)
+        .route(
+            "/api/v1/control/invites",
+            get(mesh_groups_http::get_control_invites)
+                .patch(mesh_groups_http::update_control_invite),
+        )
+        .route(
+            "/api/v1/control/invites/refresh",
+            post(mesh_groups_http::refresh_control_invite),
+        )
+        .route(
+            "/api/v1/control/invites/redeem",
+            post(mesh_groups_http::redeem_control_invite),
+        )
+        .route(
+            "/api/v1/control/sessions",
+            get(mesh_groups_http::list_control_sessions),
+        )
+        .route(
+            "/api/v1/control/sessions/{session_id}",
+            delete(mesh_groups_http::revoke_control_session),
+        )
+        // Multi-Relay Registry (Peer-Contributed Server Hole-Punching & Relay)
+        .route("/api/v1/relays", get(mesh_groups_http::list_relays))
+        .route(
+            "/api/v1/relays/self",
+            put(mesh_groups_http::publish_self_relay).delete(mesh_groups_http::delete_self_relay),
+        )
+        .route(
+            "/api/v1/relays/authorize/{node_id}",
+            get(mesh_groups_http::authorize_relay_peer),
+        )
         .route("/api/v1/peers/invites", post(create_pair_invite))
         .route("/api/v1/peers/invites/redeem", post(redeem_pair_invite))
         .route("/api/v1/peers/grants", get(list_grants))
@@ -205,15 +346,24 @@ async fn health() -> Json<Value> {
 }
 
 async fn hub_info(State(state): State<AppState>) -> Json<HubInfoResponse> {
+    let extra_relays = state
+        .store
+        .list_global_relays(Utc::now())
+        .await
+        .unwrap_or_default();
     Json(HubInfoResponse {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         relay_url: state.relay_url,
+        relay_quic_port: state.relay_quic_port,
+        relay_quic_cert_der_b64: state.relay_quic_cert_der_b64,
         addr_ttl_secs: state.addr_ttl_secs,
         allow_register: state.allow_register,
         anonymous_enroll: state.allow_anonymous_enroll,
         requires_hub_key: state.access_key.is_some(),
         blob_backend: state.blobs.backend_name().to_owned(),
         max_file_bytes: Some(state.max_file_bytes as u64),
+        hub_signing_key: Some(state.signing_key.public().to_string()),
+        extra_relays,
     })
 }
 
@@ -349,11 +499,12 @@ fn sanitize_machine_id(raw: Option<String>) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
-fn device_to_view(d: DeviceRecord) -> DeviceView {
+pub(crate) fn device_to_view(d: DeviceRecord) -> DeviceView {
     DeviceView {
         node_id: d.node_id,
         account_id: d.account_id,
         name: d.name,
+        mesh_ip: d.mesh_ip,
         legacy_device_id: d.legacy_device_id,
         machine_id: d.machine_id,
         os: d.os,
@@ -407,7 +558,7 @@ async fn register_device(State(state): State<AppState>, req: Request) -> Result<
         .store
         .upsert_device(UpsertDeviceInput {
             node_id: node_id.to_string(),
-            account_id: account.id,
+            account_id: account.id.clone(),
             name: clean_name.chars().take(64).collect(),
             legacy_device_id: body.legacy_device_id,
             machine_id: sanitize_machine_id(body.machine_id),
@@ -417,6 +568,15 @@ async fn register_device(State(state): State<AppState>, req: Request) -> Result<
             capabilities: body.capabilities,
         })
         .await?;
+
+    // Notify same-account peers so they immediately pick up the newly bound device.
+    if let Ok(account_nodes) = state.store.list_account_nodes(&account.id, Utc::now()).await {
+        let targets: Vec<String> = account_nodes
+            .into_iter()
+            .map(|n| n.device.node_id)
+            .collect();
+        mesh_groups_http::notify_mesh_group_changed(&state, "", "account_device_joined", &targets);
+    }
 
     Ok(Json(device_to_view(device)))
 }
@@ -512,6 +672,9 @@ async fn list_nodes(State(state): State<AppState>, req: Request) -> Result<Json<
                 node_id: item.device.node_id,
                 account_id: item.device.account_id,
                 name: item.device.name,
+                mesh_ip: item.device.mesh_ip,
+                direct_addrs: item.direct_addrs,
+                relay_url: item.relay_url,
                 os: item.device.os,
                 arch: item.device.arch,
                 online: item.online,
@@ -522,12 +685,51 @@ async fn list_nodes(State(state): State<AppState>, req: Request) -> Result<Json<
                     SCOPE_WORKBENCH.into(),
                     SCOPE_XFER.into(),
                     SCOPE_GROUP.into(),
+                    SCOPE_CONTROL.into(),
                 ],
+                mesh_group_ids: Vec::new(),
             },
         );
     }
 
     if let Some(ref self_node_id) = requester_node_id {
+        // Multi-group Device Mesh peers: full zero-auth mutual control + workbench switching.
+        // Intentionally NEVER queries `control_invites` / `control_sessions` (zero mesh discovery).
+        let mesh_group_peers = state
+            .store
+            .list_mesh_group_peer_nodes(self_node_id, now)
+            .await?;
+        for (item, group_ids) in mesh_group_peers {
+            if let Some(existing) = by_id.get_mut(&item.device.node_id) {
+                existing.mesh_group_ids = group_ids;
+                continue;
+            }
+            by_id.insert(
+                item.device.node_id.clone(),
+                NodeSummary {
+                    node_id: item.device.node_id,
+                    account_id: item.device.account_id,
+                    name: item.device.name,
+                    mesh_ip: item.device.mesh_ip,
+                    direct_addrs: item.direct_addrs,
+                    relay_url: item.relay_url,
+                    os: item.device.os,
+                    arch: item.device.arch,
+                    online: item.online,
+                    last_seen_at: item.device.last_seen_at.to_rfc3339(),
+                    capabilities: item.device.capabilities,
+                    relation: PeerRelation::MeshGroup,
+                    scopes: vec![
+                        SCOPE_WORKBENCH.into(),
+                        SCOPE_XFER.into(),
+                        SCOPE_GROUP.into(),
+                        SCOPE_CONTROL.into(),
+                    ],
+                    mesh_group_ids: group_ids,
+                },
+            );
+        }
+
         let grants = state.store.list_grants_for_node(self_node_id).await?;
         for grant in grants {
             let peer_id = if grant.owner_node_id == *self_node_id {
@@ -544,17 +746,22 @@ async fn list_nodes(State(state): State<AppState>, req: Request) -> Result<Json<
             if peer_dev.revoked_at.is_some() {
                 continue;
             }
-            let online = state
-                .store
-                .get_device_endpoint(&peer_id, now)
-                .await?
-                .is_some();
+            let ep = state.store.get_device_endpoint(&peer_id, now).await?;
+            let online = ep.is_some();
+            let direct_addrs = ep.as_ref().map(|e| e.direct_addrs.clone()).unwrap_or_default();
+            let relay_url = ep
+                .as_ref()
+                .map(|e| e.relay_url.trim().to_owned())
+                .filter(|s| !s.is_empty());
             by_id.insert(
                 peer_id.clone(),
                 NodeSummary {
                     node_id: peer_dev.node_id,
                     account_id: peer_dev.account_id,
                     name: peer_dev.name,
+                    mesh_ip: peer_dev.mesh_ip,
+                    direct_addrs,
+                    relay_url,
                     os: peer_dev.os,
                     arch: peer_dev.arch,
                     online,
@@ -562,6 +769,7 @@ async fn list_nodes(State(state): State<AppState>, req: Request) -> Result<Json<
                     capabilities: peer_dev.capabilities,
                     relation: PeerRelation::PeerGrant,
                     scopes: grant.scopes,
+                    mesh_group_ids: Vec::new(),
                 },
             );
         }
@@ -577,6 +785,10 @@ async fn list_nodes(State(state): State<AppState>, req: Request) -> Result<Json<
                     node_id: item.device.node_id,
                     account_id: item.device.account_id,
                     name: item.device.name,
+                    // Privacy invariant: unrelated chat-group peers do NOT receive virtual/LAN/WAN IPs.
+                    mesh_ip: None,
+                    direct_addrs: Vec::new(),
+                    relay_url: None,
                     os: item.device.os,
                     arch: item.device.arch,
                     online: item.online,
@@ -585,6 +797,7 @@ async fn list_nodes(State(state): State<AppState>, req: Request) -> Result<Json<
                     relation: PeerRelation::GroupPeer,
                     // Security invariant: group peers only get xfer & group, NEVER workbench!
                     scopes: vec![SCOPE_XFER.into(), SCOPE_GROUP.into()],
+                    mesh_group_ids: Vec::new(),
                 },
             );
         }
@@ -673,6 +886,12 @@ async fn resolve_node_addr(
 
     let same_account = requester.account_id == target.account_id;
     let granted = if same_account {
+        true
+    } else if state
+        .store
+        .shares_active_mesh_group(&requester.node_id, &target.node_id)
+        .await?
+    {
         true
     } else if state
         .store

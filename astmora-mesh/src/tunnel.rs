@@ -10,10 +10,10 @@ use iroh::endpoint::{Connection, RecvStream, SendStream};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpListener, TcpStream},
-    sync::watch,
+    sync::{watch, Mutex, RwLock},
     task::JoinHandle,
 };
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::alpn::PeerAuthInfo;
 
@@ -80,6 +80,8 @@ pub async fn bridge_tcp_and_quic(
     mut quic_send: SendStream,
     mut quic_recv: RecvStream,
 ) -> std::io::Result<()> {
+    // Disable Nagle's algorithm so interactive mouse/keyboard/WS control frames flush immediately.
+    let _ = tcp.set_nodelay(true);
     let (mut tcp_read, mut tcp_write) = tcp.into_split();
     let client_to_peer = async {
         let res = tokio::io::copy(&mut tcp_read, &mut quic_send).await;
@@ -118,6 +120,13 @@ pub fn tcp_upstream_handler(upstream_addr: SocketAddr) -> WorkbenchStreamHandler
     })
 }
 
+/// Callback invoked by [`LoopbackTunnel`] when its underlying QUIC connection closes or fails
+/// to open a bidirectional stream, transparently redialing the remote peer without changing the
+/// local `127.0.0.1:<port>` loopback URL.
+pub type TunnelReconnectFn = Arc<
+    dyn Fn() -> Pin<Box<dyn Future<Output = Result<Connection, String>> + Send>> + Send + Sync,
+>;
+
 /// Client-side local loopback proxy (`http://127.0.0.1:<ephemeral_port>`) forwarding every
 /// accepted TCP connection over a dedicated `/astmora/workbench/1` QUIC bi-stream.
 pub struct LoopbackTunnel {
@@ -128,9 +137,18 @@ pub struct LoopbackTunnel {
 
 impl LoopbackTunnel {
     pub async fn start(conn: Connection) -> std::io::Result<Self> {
+        Self::start_with_reconnect(conn, None).await
+    }
+
+    pub async fn start_with_reconnect(
+        conn: Connection,
+        reconnect: Option<TunnelReconnectFn>,
+    ) -> std::io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let local_addr = listener.local_addr()?;
         let (stop_tx, mut stop_rx) = watch::channel(false);
+        let conn_slot = Arc::new(RwLock::new(conn));
+        let reconnect_lock = Arc::new(Mutex::new(()));
 
         let task = tokio::spawn(async move {
             loop {
@@ -143,17 +161,21 @@ impl LoopbackTunnel {
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((tcp, _peer)) => {
-                                let conn_clone = conn.clone();
+                                let conn_slot_c = conn_slot.clone();
+                                let reconnect_c = reconnect.clone();
+                                let reconnect_lock_c = reconnect_lock.clone();
                                 tokio::spawn(async move {
-                                    match conn_clone.open_bi().await {
-                                        Ok((quic_send, quic_recv)) => {
-                                            if let Err(err) = bridge_tcp_and_quic(tcp, quic_send, quic_recv).await {
-                                                debug!("loopback tunnel stream ended: {err}");
-                                            }
-                                        }
-                                        Err(err) => {
-                                            debug!("failed to open workbench bi-stream: {err}");
-                                        }
+                                    let Some((quic_send, quic_recv)) = open_bi_with_reconnect(
+                                        &conn_slot_c,
+                                        reconnect_c.as_ref(),
+                                        &reconnect_lock_c,
+                                    )
+                                    .await
+                                    else {
+                                        return;
+                                    };
+                                    if let Err(err) = bridge_tcp_and_quic(tcp, quic_send, quic_recv).await {
+                                        debug!("loopback tunnel stream ended: {err}");
                                     }
                                 });
                             }
@@ -172,6 +194,10 @@ impl LoopbackTunnel {
             stop_tx,
             task,
         })
+    }
+
+    pub fn is_alive(&self) -> bool {
+        !self.task.is_finished()
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -194,5 +220,52 @@ impl LoopbackTunnel {
     pub async fn shutdown(self) {
         let _ = self.stop_tx.send(true);
         let _ = self.task.await;
+    }
+}
+
+async fn open_bi_with_reconnect(
+    conn_slot: &RwLock<Connection>,
+    reconnect: Option<&TunnelReconnectFn>,
+    reconnect_lock: &Mutex<()>,
+) -> Option<(SendStream, RecvStream)> {
+    let cur = conn_slot.read().await.clone();
+    let failed_id = cur.stable_id();
+    if cur.close_reason().is_none() {
+        match cur.open_bi().await {
+            Ok(pair) => return Some(pair),
+            Err(err) => {
+                debug!("workbench bi-stream open failed on existing QUIC conn: {err}");
+            }
+        }
+    }
+
+    let reconnect_fn = reconnect?;
+    let _guard = reconnect_lock.lock().await;
+    let latest = conn_slot.read().await.clone();
+    if latest.stable_id() != failed_id && latest.close_reason().is_none() {
+        if let Ok(pair) = latest.open_bi().await {
+            return Some(pair);
+        }
+    }
+
+    match reconnect_fn().await {
+        Ok(fresh) => {
+            info!(
+                remote = %fresh.remote_id(),
+                "loopback workbench tunnel self-healed QUIC connection"
+            );
+            *conn_slot.write().await = fresh.clone();
+            match fresh.open_bi().await {
+                Ok(pair) => Some(pair),
+                Err(err) => {
+                    debug!("failed to open workbench bi-stream after QUIC reconnect: {err}");
+                    None
+                }
+            }
+        }
+        Err(err) => {
+            debug!("loopback workbench tunnel reconnect failed: {err}");
+            None
+        }
     }
 }

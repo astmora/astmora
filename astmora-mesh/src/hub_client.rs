@@ -11,17 +11,25 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::proto::{
-    sign_http_request, AddGroupAgentRequest, AuthRequest, AuthResponse, ClaimGroupTaskRequest,
-    CreateGroupRequest, CreateGroupTaskRequest, CreatePairInviteRequest, CreatePairInviteResponse,
-    DeviceView, GroupAgentView, GroupAgentsResponse, GroupCatchupResponse, GroupEventView,
-    GroupFileView, GroupFilesResponse, GroupListResponse, GroupMemberView, GroupMembersResponse,
-    GroupSummaryView, GroupTaskListResponse, GroupTaskView, GroupView, HubInfoResponse,
-    JoinGroupRequestBody, JoinRequestListResponse, JoinRequestView, NodeAddrResponse,
-    NodeListResponse, PatchDeviceRequest, PeerGrantsResponse, PostGroupEventRequest,
-    PostGroupSummaryRequest, PostGroupTypingRequest, RedeemPairInviteRequest, RegisterDeviceRequest,
+    sign_http_request, AddGroupAgentRequest, AdminAddMeshGroupMemberRequest,
+    AdminCreateMeshGroupRequest, AuthRequest,
+    AuthResponse, ClaimGroupTaskRequest, ControlInviteKind, ControlInviteView,
+    ControlInvitesResponse, ControlSessionsResponse, CreateGroupRequest, CreateGroupTaskRequest,
+    CreateMeshGroupInviteRequest, CreateMeshGroupRequest, CreatePairInviteRequest,
+    CreatePairInviteResponse, DeviceView, GroupAgentView, GroupAgentsResponse,
+    GroupCatchupResponse, GroupEventView, GroupFileView, GroupFilesResponse, GroupListResponse,
+    GroupMemberView, GroupMembersResponse, GroupSummaryView, GroupTaskListResponse, GroupTaskView,
+    GroupView, HubInfoResponse, JoinGroupRequestBody, JoinMeshGroupRequest,
+    JoinRequestListResponse, JoinRequestView, MeshGroupInviteView, MeshGroupListResponse,
+    MeshGroupMemberView, MeshGroupRole, MeshGroupView, NodeAddrResponse, NodeListResponse,
+    PatchDeviceRequest, PeerGrantsResponse, PostGroupEventRequest, PostGroupSummaryRequest,
+    PostGroupTypingRequest, PublishRelayRequest, RedeemControlInviteRequest,
+    RedeemControlInviteResponse, RedeemPairInviteRequest, RefreshControlInviteRequest,
+    RegisterDeviceRequest, RelayEndpointView, RelayListResponse, RelayPeerAuthorizeResponse,
     ReviewGroupTaskRequest, ReviewJoinRequestBody, RevokeDeviceResponse, SignedRequestHeaders,
-    SubmitGroupTaskResultRequest, UpdateEndpointAddrRequest, UpdateGroupAgentRequest,
-    UpdateGroupMemberBody, UpdateGroupRequest, UploadGroupFileMeta, HEADER_FILE_META,
+    SubmitGroupTaskResultRequest, UpdateControlInviteRequest, UpdateEndpointAddrRequest,
+    UpdateGroupAgentRequest, UpdateGroupMemberBody, UpdateGroupRequest,
+    UpdateMeshGroupMemberRequest, UpdateMeshGroupRequest, UploadGroupFileMeta, HEADER_FILE_META,
     HEADER_HUB_KEY, HEADER_NODE_ID, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP,
 };
 
@@ -778,5 +786,288 @@ impl HubClient {
             .send_signed::<(), serde_json::Value>(Method::DELETE, &path, None, false)
             .await?;
         Ok(())
+    }
+
+    // ------------------------------------------------------------------------
+    // Optional Account Unbind, Multi-Group Device Mesh, & Standalone Remote Control
+    // ------------------------------------------------------------------------
+
+    /// Detaches this device from its bound password account back to an isolated anonymous
+    /// device identity, removing it from the previous account's default personal mesh group.
+    pub async fn unbind_device(&self) -> Result<DeviceView, HubClientError> {
+        let dev = self
+            .send_signed::<(), DeviceView>(Method::POST, "/api/v1/devices/self/unbind", None, true)
+            .await?;
+        self.set_session_token(None);
+        Ok(dev)
+    }
+
+    pub async fn create_mesh_group(
+        &self,
+        req: &CreateMeshGroupRequest,
+    ) -> Result<MeshGroupView, HubClientError> {
+        self.send_signed(Method::POST, "/api/v1/mesh-groups", Some(req), false)
+            .await
+    }
+
+    pub async fn list_mesh_groups(&self) -> Result<MeshGroupListResponse, HubClientError> {
+        self.send_signed::<(), MeshGroupListResponse>(Method::GET, "/api/v1/mesh-groups", None, false)
+            .await
+    }
+
+    pub async fn get_mesh_group(&self, group_id: &str) -> Result<MeshGroupView, HubClientError> {
+        let path = format!("/api/v1/mesh-groups/{group_id}");
+        self.send_signed::<(), MeshGroupView>(Method::GET, &path, None, false)
+            .await
+    }
+
+    pub async fn update_mesh_group(
+        &self,
+        group_id: &str,
+        req: &UpdateMeshGroupRequest,
+    ) -> Result<MeshGroupView, HubClientError> {
+        let path = format!("/api/v1/mesh-groups/{group_id}");
+        self.send_signed(Method::PATCH, &path, Some(req), false)
+            .await
+    }
+
+    pub async fn delete_mesh_group(&self, group_id: &str) -> Result<(), HubClientError> {
+        let path = format!("/api/v1/mesh-groups/{group_id}");
+        let _: Value = self
+            .send_signed::<(), Value>(Method::DELETE, &path, None, false)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn create_mesh_group_invite(
+        &self,
+        group_id: &str,
+        req: &CreateMeshGroupInviteRequest,
+    ) -> Result<MeshGroupInviteView, HubClientError> {
+        let path = format!("/api/v1/mesh-groups/{group_id}/invites");
+        self.send_signed(Method::POST, &path, Some(req), false)
+            .await
+    }
+
+    pub async fn revoke_mesh_group_invite(
+        &self,
+        group_id: &str,
+        invite_id: &str,
+    ) -> Result<(), HubClientError> {
+        let path = format!("/api/v1/mesh-groups/{group_id}/invites/{invite_id}");
+        let _: Value = self
+            .send_signed::<(), Value>(Method::DELETE, &path, None, false)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn join_mesh_group(&self, code: &str) -> Result<MeshGroupView, HubClientError> {
+        let body = JoinMeshGroupRequest {
+            code: code.to_owned(),
+        };
+        self.send_signed(Method::POST, "/api/v1/mesh-groups/join", Some(&body), false)
+            .await
+    }
+
+    pub async fn update_mesh_group_member(
+        &self,
+        group_id: &str,
+        node_id: &str,
+        role: MeshGroupRole,
+    ) -> Result<MeshGroupMemberView, HubClientError> {
+        let path = format!("/api/v1/mesh-groups/{group_id}/members/{node_id}");
+        let body = UpdateMeshGroupMemberRequest { role };
+        self.send_signed(Method::PATCH, &path, Some(&body), false)
+            .await
+    }
+
+    pub async fn remove_mesh_group_member(
+        &self,
+        group_id: &str,
+        node_id: &str,
+    ) -> Result<(), HubClientError> {
+        let path = format!("/api/v1/mesh-groups/{group_id}/members/{node_id}");
+        let _: Value = self
+            .send_signed::<(), Value>(Method::DELETE, &path, None, false)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn get_control_invites(&self) -> Result<ControlInvitesResponse, HubClientError> {
+        self.send_signed::<(), ControlInvitesResponse>(
+            Method::GET,
+            "/api/v1/control/invites",
+            None,
+            false,
+        )
+        .await
+    }
+
+    pub async fn refresh_control_invite(
+        &self,
+        kind: ControlInviteKind,
+    ) -> Result<ControlInviteView, HubClientError> {
+        let body = RefreshControlInviteRequest { kind };
+        self.send_signed(
+            Method::POST,
+            "/api/v1/control/invites/refresh",
+            Some(&body),
+            false,
+        )
+        .await
+    }
+
+    pub async fn set_control_invite_enabled(
+        &self,
+        kind: ControlInviteKind,
+        enabled: bool,
+    ) -> Result<ControlInviteView, HubClientError> {
+        let body = UpdateControlInviteRequest { kind, enabled };
+        self.send_signed(Method::PATCH, "/api/v1/control/invites", Some(&body), false)
+            .await
+    }
+
+    pub async fn redeem_control_invite(
+        &self,
+        code: &str,
+    ) -> Result<RedeemControlInviteResponse, HubClientError> {
+        let body = RedeemControlInviteRequest {
+            code: code.to_owned(),
+        };
+        self.send_signed(
+            Method::POST,
+            "/api/v1/control/invites/redeem",
+            Some(&body),
+            false,
+        )
+        .await
+    }
+
+    pub async fn list_control_sessions(&self) -> Result<ControlSessionsResponse, HubClientError> {
+        self.send_signed::<(), ControlSessionsResponse>(
+            Method::GET,
+            "/api/v1/control/sessions",
+            None,
+            false,
+        )
+        .await
+    }
+
+    pub async fn revoke_control_session(&self, session_id: &str) -> Result<(), HubClientError> {
+        let path = format!("/api/v1/control/sessions/{session_id}");
+        let _: Value = self
+            .send_signed::<(), Value>(Method::DELETE, &path, None, false)
+            .await?;
+        Ok(())
+    }
+
+    async fn send_admin<B: Serialize, R: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+    ) -> Result<R, HubClientError> {
+        let url = self.endpoint_url(path)?;
+        let mut req = self.http.request(method, url);
+        if let Some(key) = self.access_key() {
+            req = req.header(HEADER_HUB_KEY, key);
+        }
+        if let Some(payload) = body {
+            req = req.json(payload);
+        }
+        let resp = req.send().await?;
+        Self::decode_response(resp).await
+    }
+
+    pub async fn admin_list_mesh_groups(&self) -> Result<MeshGroupListResponse, HubClientError> {
+        self.send_admin::<(), MeshGroupListResponse>(Method::GET, "/api/v1/admin/mesh-groups", None)
+            .await
+    }
+
+    pub async fn admin_create_mesh_group(
+        &self,
+        req: &AdminCreateMeshGroupRequest,
+    ) -> Result<MeshGroupView, HubClientError> {
+        self.send_admin(Method::POST, "/api/v1/admin/mesh-groups", Some(req))
+            .await
+    }
+
+    pub async fn admin_add_mesh_group_member(
+        &self,
+        group_id: &str,
+        node_id: &str,
+        role: Option<MeshGroupRole>,
+    ) -> Result<MeshGroupView, HubClientError> {
+        let path = format!("/api/v1/admin/mesh-groups/{group_id}/members");
+        let body = AdminAddMeshGroupMemberRequest {
+            node_id: node_id.to_owned(),
+            role,
+        };
+        self.send_admin(Method::POST, &path, Some(&body)).await
+    }
+
+    pub async fn admin_remove_mesh_group_member(
+        &self,
+        group_id: &str,
+        node_id: &str,
+    ) -> Result<(), HubClientError> {
+        let path = format!("/api/v1/admin/mesh-groups/{group_id}/members/{node_id}");
+        let _: Value = self.send_admin::<(), Value>(Method::DELETE, &path, None).await?;
+        Ok(())
+    }
+
+    pub async fn admin_delete_mesh_group(&self, group_id: &str) -> Result<(), HubClientError> {
+        let path = format!("/api/v1/admin/mesh-groups/{group_id}");
+        let _: Value = self.send_admin::<(), Value>(Method::DELETE, &path, None).await?;
+        Ok(())
+    }
+
+    // ========================================================================
+    // Multi-Relay Registry (Peer-Contributed Server Hole-Punching & Relay)
+    // ========================================================================
+
+    pub async fn publish_self_relay(
+        &self,
+        req: &PublishRelayRequest,
+    ) -> Result<RelayEndpointView, HubClientError> {
+        let key = self.access_key();
+        self.send_signed_with_extra(
+            Method::PUT,
+            "/api/v1/relays/self",
+            Some(req),
+            false,
+            key.as_deref(),
+        )
+        .await
+    }
+
+    pub async fn delete_self_relay(&self) -> Result<(), HubClientError> {
+        let _: Value = self
+            .send_signed::<(), Value>(Method::DELETE, "/api/v1/relays/self", None, false)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn list_relays(&self) -> Result<RelayListResponse, HubClientError> {
+        self.send_signed::<(), RelayListResponse>(Method::GET, "/api/v1/relays", None, false)
+            .await
+    }
+
+    pub async fn check_relay_peer_active(
+        &self,
+        target_node_id: &str,
+    ) -> Result<bool, HubClientError> {
+        let path = format!("/api/v1/relays/authorize/{target_node_id}");
+        let key = self.access_key();
+        let resp: RelayPeerAuthorizeResponse = self
+            .send_signed_with_extra::<(), RelayPeerAuthorizeResponse>(
+                Method::GET,
+                &path,
+                None,
+                false,
+                key.as_deref(),
+            )
+            .await?;
+        Ok(resp.active)
     }
 }

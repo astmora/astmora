@@ -1,9 +1,14 @@
 use std::{collections::BTreeMap, net::SocketAddr};
 
+use aes_gcm::{
+    aead::{Aead, KeyInit, Payload},
+    Aes256Gcm, Nonce,
+};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64_URL, Engine as _};
+use curve25519_dalek::edwards::CompressedEdwardsY;
 use iroh_base::{EndpointId, SecretKey, Signature};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 use thiserror::Error;
 use url::Url;
 
@@ -12,13 +17,31 @@ pub const HEADER_TIMESTAMP: &str = "x-astmora-timestamp";
 pub const HEADER_NONCE: &str = "x-astmora-nonce";
 pub const HEADER_SIGNATURE: &str = "x-astmora-signature";
 pub const HEADER_HUB_KEY: &str = "x-astmora-hub-key";
+
+/// Fixed Astmora Mesh default port triplet (`16880` / `16881` / `16882`):
+/// - `16880`: Hub HTTP/WebSocket control plane (TCP) & Node direct P2P QUIC transport (UDP)
+/// - `16881`: Hub / Node Relay HTTP/WS Upgrade transport (TCP)
+/// - `16882`: Hub / Node QAD (QUIC Address Discovery) hole-punching probe (UDP)
+pub const DEFAULT_HUB_HTTP_PORT: u16 = 16880;
+pub const DEFAULT_NODE_QUIC_PORT: u16 = 16880;
+pub const DEFAULT_RELAY_PORT: u16 = 16881;
+pub const DEFAULT_RELAY_QUIC_PORT: u16 = 16882;
 pub const HEADER_FILE_META: &str = "x-astmora-file-meta";
+
+/// Virtual Mesh IPv4 CIDR managed by `astmora-hub` (RFC 6598 CGNAT sub-block,
+/// avoiding common private LANs and MoraLink's `10.123.45.0/24`).
+pub const ASTMORA_MESH_VIRTUAL_NET_CIDR: &str = "100.88.0.0/16";
+pub const ASTMORA_MESH_TUN_PREFIX_LEN: u8 = 16;
+pub const ASTMORA_MESH_TUN_MTU: u16 = 1380;
+pub const ASTMORA_MESH_DEFAULT_TUN_NAME: &str = "astmora0";
 
 pub const SCOPE_WORKBENCH: &str = "workbench";
 pub const SCOPE_XFER: &str = "xfer";
 pub const SCOPE_GROUP: &str = "group";
 /// Remote catalog + API/ACP proxy only. Does not grant disk, shell, or workbench APIs.
 pub const SCOPE_COMPUTE: &str = "compute";
+/// Native remote screen streaming, input injection, and device control (`/astmora/control/1`).
+pub const SCOPE_CONTROL: &str = "control";
 
 pub const MESH_PAIR_SCHEME: &str = "astmora://mesh-pair?";
 
@@ -32,6 +55,8 @@ pub enum ProtoError {
     SignatureVerificationFailed,
     #[error("invalid mesh pairing URI: {0}")]
     InvalidPairUri(String),
+    #[error("crypto operation failed: {0}")]
+    Crypto(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -194,6 +219,14 @@ impl MeshPairUri {
 pub struct HubInfoResponse {
     pub version: String,
     pub relay_url: String,
+    /// Optional UDP port on the relay host serving QUIC Address Discovery (QAD) so nodes
+    /// can learn their public reflexive IP:port and punch NAT without external VPN/TUN overlays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_quic_port: Option<u16>,
+    /// Optional base64-encoded DER certificate for verifying the Hub's self-hosted QAD TLS 1.3
+    /// listener (e.g. when served on a raw IP without a public domain CA certificate).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_quic_cert_der_b64: Option<String>,
     pub addr_ttl_secs: i64,
     pub allow_register: bool,
     #[serde(default)]
@@ -204,6 +237,83 @@ pub struct HubInfoResponse {
     pub blob_backend: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_file_bytes: Option<u64>,
+    /// Hub Ed25519 public key used to verify Hub-issued short-lived remote control tickets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_signing_key: Option<String>,
+    /// Additional active global edge relays registered on this Hub (e.g. `astmora-node --enable-relay --relay-scope global`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_relays: Vec<RelayEndpointView>,
+}
+
+/// Visibility & access scope for a peer-contributed `astmora-node` Relay + QAD server.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelayScope {
+    /// Only devices in the same account or sharing an active Mesh group can discover & use this relay.
+    #[default]
+    Group,
+    /// Hub-wide edge relay usable by all registered devices on the Hub (requires `X-Astmora-Hub-Key` to register).
+    Global,
+}
+
+impl RelayScope {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Group => "group",
+            Self::Global => "global",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "global" => Self::Global,
+            _ => Self::Group,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RelayEndpointView {
+    /// `"hub"` for the Hub's built-in relay, or the server node's Ed25519 `node_id`.
+    pub node_id: String,
+    #[serde(default)]
+    pub name: String,
+    pub relay_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_cert_der_b64: Option<String>,
+    #[serde(default)]
+    pub scope: RelayScope,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub region: String,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub expires_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PublishRelayRequest {
+    pub relay_url: String,
+    #[serde(default)]
+    pub quic_port: Option<u16>,
+    #[serde(default)]
+    pub quic_cert_der_b64: Option<String>,
+    #[serde(default)]
+    pub scope: RelayScope,
+    #[serde(default)]
+    pub region: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RelayListResponse {
+    pub relays: Vec<RelayEndpointView>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RelayPeerAuthorizeResponse {
+    pub active: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -254,6 +364,8 @@ pub struct DeviceView {
     pub node_id: String,
     pub account_id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_ip: Option<String>,
     #[serde(default)]
     pub legacy_device_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -273,6 +385,8 @@ pub struct DeviceView {
 pub enum PeerRelation {
     #[serde(rename = "self")]
     SelfAccount,
+    #[serde(rename = "mesh_group")]
+    MeshGroup,
     #[serde(rename = "peer")]
     PeerGrant,
     #[serde(rename = "group_peer")]
@@ -284,6 +398,12 @@ pub struct NodeSummary {
     pub node_id: String,
     pub account_id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub direct_addrs: Vec<SocketAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
     #[serde(default)]
     pub os: String,
     #[serde(default)]
@@ -296,6 +416,8 @@ pub struct NodeSummary {
     pub relation: PeerRelation,
     #[serde(default)]
     pub scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mesh_group_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -884,6 +1006,22 @@ pub enum HubBellEvent {
     DeviceRevoked {
         node_id: String,
     },
+    MeshGroupChanged {
+        group_id: String,
+        reason: String,
+    },
+    ControlInviteRotated {
+        kind: ControlInviteKind,
+        version: i64,
+        reason: String,
+    },
+    ControlSessionRevoked {
+        session_id: String,
+        reason: String,
+    },
+    RelaysChanged {
+        reason: String,
+    },
     Ping,
 }
 
@@ -927,6 +1065,438 @@ pub struct GroupFilesResponse {
     #[serde(default)]
     pub storage_backend: String,
     pub files: Vec<GroupFileView>,
+}
+
+// ============================================================================
+// Device Mesh Groups (Multi-Group Zero-Auth Networking) & Standalone Remote Control
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeshGroupRole {
+    Owner,
+    Admin,
+    #[default]
+    Member,
+}
+
+impl MeshGroupRole {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Admin => "admin",
+            Self::Member => "member",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "owner" => Self::Owner,
+            "admin" => Self::Admin,
+            _ => Self::Member,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MeshGroupMemberView {
+    pub group_id: String,
+    pub node_id: String,
+    pub account_id: String,
+    pub device_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub direct_addrs: Vec<SocketAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
+    #[serde(default)]
+    pub os: String,
+    #[serde(default)]
+    pub arch: String,
+    pub role: MeshGroupRole,
+    #[serde(default)]
+    pub online: bool,
+    pub joined_at: String,
+    pub last_seen_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MeshGroupInviteView {
+    pub id: String,
+    pub group_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_sealed: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_uses: Option<i64>,
+    #[serde(default)]
+    pub used_count: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MeshGroupView {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub is_account_default: bool,
+    pub owner_node_id: String,
+    pub owner_account_id: String,
+    #[serde(default)]
+    pub my_role: MeshGroupRole,
+    #[serde(default)]
+    pub member_count: u64,
+    #[serde(default)]
+    pub online_count: u64,
+    #[serde(default)]
+    pub members: Vec<MeshGroupMemberView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_invite: Option<MeshGroupInviteView>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MeshGroupListResponse {
+    pub groups: Vec<MeshGroupView>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CreateMeshGroupRequest {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_true")]
+    pub create_invite: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct UpdateMeshGroupRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateMeshGroupInviteRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_uses: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+    #[serde(default = "default_true")]
+    pub revoke_existing: bool,
+    /// Optional operator-chosen fixed invite code (must start with `MG-`, 8..=64 `[A-Z0-9-]`).
+    /// When omitted, the Hub generates a random reusable `MG-XXXX-XXXX-XXXX` invite code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_code: Option<String>,
+}
+
+impl Default for CreateMeshGroupInviteRequest {
+    fn default() -> Self {
+        Self {
+            max_uses: None,
+            ttl_secs: None,
+            revoke_existing: true,
+            custom_code: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AdminCreateMeshGroupRequest {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// Optional fixed invite code to bind immediately (must start with `MG-`, 8..=64 `[A-Z0-9-]`).
+    /// When omitted, the Hub generates a random permanent `MG-XXXX-XXXX-XXXX` invite code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_code: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JoinMeshGroupRequest {
+    pub code: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UpdateMeshGroupMemberRequest {
+    pub role: MeshGroupRole,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AdminAddMeshGroupMemberRequest {
+    pub node_id: String,
+    #[serde(default)]
+    pub role: Option<MeshGroupRole>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlInviteKind {
+    OneTime,
+    Permanent,
+}
+
+impl ControlInviteKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::OneTime => "one_time",
+            Self::Permanent => "permanent",
+        }
+    }
+
+    pub fn from_str_strict(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "one_time" | "onetime" | "once" => Some(Self::OneTime),
+            "permanent" | "perm" => Some(Self::Permanent),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ControlInviteView {
+    pub id: String,
+    pub host_node_id: String,
+    pub kind: ControlInviteKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_sealed: Option<String>,
+    pub version: i64,
+    pub enabled: bool,
+    #[serde(default)]
+    pub used_count: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ControlInvitesResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub one_time: Option<ControlInviteView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permanent: Option<ControlInviteView>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RefreshControlInviteRequest {
+    pub kind: ControlInviteKind,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UpdateControlInviteRequest {
+    pub kind: ControlInviteKind,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RedeemControlInviteRequest {
+    pub code: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlTicketPayload {
+    pub session_id: String,
+    pub host_node_id: String,
+    pub controller_node_id: String,
+    #[serde(default)]
+    pub controller_name: String,
+    pub invite_id: String,
+    pub invite_kind: ControlInviteKind,
+    pub invite_version: i64,
+    pub issued_at: i64,
+    pub expires_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedControlTicket {
+    pub payload: ControlTicketPayload,
+    pub signature: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RedeemControlInviteResponse {
+    pub session_id: String,
+    pub host_node_id: String,
+    pub host_name: String,
+    #[serde(default)]
+    pub host_os: String,
+    #[serde(default)]
+    pub host_arch: String,
+    #[serde(default)]
+    pub capabilities: DeviceCapabilitiesDto,
+    pub host_addr: NodeAddrResponse,
+    pub invite_kind: ControlInviteKind,
+    pub ticket: SignedControlTicket,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ControlSessionView {
+    pub session_id: String,
+    pub host_node_id: String,
+    pub controller_node_id: String,
+    #[serde(default)]
+    pub controller_name: String,
+    pub invite_kind: ControlInviteKind,
+    pub invite_version: i64,
+    pub status: String,
+    pub created_at: String,
+    pub expires_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ControlSessionsResponse {
+    pub sessions: Vec<ControlSessionView>,
+}
+
+fn ed25519_x25519_ecdh(seed: &[u8; 32], peer: &EndpointId) -> Result<[u8; 32], ProtoError> {
+    let peer_ed = CompressedEdwardsY(*peer.as_bytes())
+        .decompress()
+        .ok_or_else(|| ProtoError::Crypto("invalid Ed25519 public key point".into()))?;
+    let peer_mont = peer_ed.to_montgomery();
+    let digest = Sha512::digest(seed);
+    let mut scalar = [0u8; 32];
+    scalar.copy_from_slice(&digest[..32]);
+    let shared = peer_mont.mul_clamped(scalar).to_bytes();
+    if shared.iter().all(|&b| b == 0) {
+        return Err(ProtoError::Crypto("degenerate ECDH shared secret".into()));
+    }
+    Ok(shared)
+}
+
+fn derive_seal_key(
+    shared: &[u8; 32],
+    eph_pub: &[u8; 32],
+    recipient_pub: &[u8; 32],
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"astmora-seal-v1:");
+    hasher.update(shared);
+    hasher.update(eph_pub);
+    hasher.update(recipient_pub);
+    hasher.finalize().into()
+}
+
+/// Encrypts `plaintext` to a target device's Ed25519 `EndpointId` (ephemeral X25519 ECDH +
+/// AES-256-GCM). Only the holder of the target's `SecretKey` can decrypt it.
+pub fn seal_for_node(
+    recipient: &EndpointId,
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<String, ProtoError> {
+    let eph = SecretKey::generate();
+    let eph_pub = *eph.public().as_bytes();
+    let shared = ed25519_x25519_ecdh(&eph.to_bytes(), recipient)?;
+    let key = derive_seal_key(&shared, &eph_pub, recipient.as_bytes());
+    let nonce_seed = SecretKey::generate().to_bytes();
+    let nonce_bytes = &nonce_seed[..12];
+
+    let cipher = Aes256Gcm::new_from_slice(&key)
+        .map_err(|e| ProtoError::Crypto(format!("init cipher: {e}")))?;
+    let ct = cipher
+        .encrypt(
+            Nonce::from_slice(nonce_bytes),
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .map_err(|_| ProtoError::Crypto("seal encryption failed".into()))?;
+
+    let mut blob = Vec::with_capacity(32 + 12 + ct.len());
+    blob.extend_from_slice(&eph_pub);
+    blob.extend_from_slice(nonce_bytes);
+    blob.extend_from_slice(&ct);
+    Ok(format!("v1.{}", B64_URL.encode(&blob)))
+}
+
+/// Decrypts a `v1.<b64>` sealed envelope produced by [`seal_for_node`] using the recipient's
+/// local Ed25519 `SecretKey`.
+pub fn unseal_for_node(
+    recipient_sk: &SecretKey,
+    aad: &[u8],
+    sealed: &str,
+) -> Result<Vec<u8>, ProtoError> {
+    let raw_b64 = sealed
+        .trim()
+        .strip_prefix("v1.")
+        .ok_or_else(|| ProtoError::Crypto("unsupported sealed envelope version".into()))?;
+    let blob = B64_URL
+        .decode(raw_b64)
+        .map_err(|_| ProtoError::Crypto("invalid base64url sealed envelope".into()))?;
+    if blob.len() < 32 + 12 + 16 {
+        return Err(ProtoError::Crypto("sealed envelope truncated".into()));
+    }
+    let eph_pub: [u8; 32] = blob[..32]
+        .try_into()
+        .map_err(|_| ProtoError::Crypto("invalid ephemeral pubkey slice".into()))?;
+    let eph_ep = EndpointId::from_bytes(&eph_pub)
+        .map_err(|e| ProtoError::Crypto(format!("invalid ephemeral pubkey: {e}")))?;
+    let nonce_bytes = &blob[32..44];
+    let ct = &blob[44..];
+
+    let shared = ed25519_x25519_ecdh(&recipient_sk.to_bytes(), &eph_ep)?;
+    let key = derive_seal_key(&shared, &eph_pub, recipient_sk.public().as_bytes());
+    let cipher = Aes256Gcm::new_from_slice(&key)
+        .map_err(|e| ProtoError::Crypto(format!("init cipher: {e}")))?;
+    cipher
+        .decrypt(Nonce::from_slice(nonce_bytes), Payload { msg: ct, aad })
+        .map_err(|_| ProtoError::Crypto("failed to decrypt sealed envelope".into()))
+}
+
+pub fn canonical_control_ticket_bytes(payload: &ControlTicketPayload) -> Vec<u8> {
+    format!(
+        "astmora-control-ticket-v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        payload.session_id,
+        payload.host_node_id,
+        payload.controller_node_id,
+        payload.invite_id,
+        payload.invite_kind.as_str(),
+        payload.invite_version,
+        payload.issued_at,
+        payload.expires_at,
+    )
+    .into_bytes()
+}
+
+pub fn sign_control_ticket(
+    hub_signing_key: &SecretKey,
+    payload: ControlTicketPayload,
+) -> SignedControlTicket {
+    let bytes = canonical_control_ticket_bytes(&payload);
+    let sig = hub_signing_key.sign(&bytes);
+    SignedControlTicket {
+        payload,
+        signature: B64_URL.encode(sig.to_bytes()),
+    }
+}
+
+pub fn verify_control_ticket(
+    hub_verifying_key: &EndpointId,
+    ticket: &SignedControlTicket,
+) -> Result<(), ProtoError> {
+    let raw = B64_URL
+        .decode(ticket.signature.trim())
+        .map_err(|_| ProtoError::InvalidSignatureEncoding)?;
+    let sig_bytes: [u8; 64] = raw
+        .try_into()
+        .map_err(|_| ProtoError::InvalidSignatureEncoding)?;
+    let sig = Signature::from_bytes(&sig_bytes);
+    let bytes = canonical_control_ticket_bytes(&ticket.payload);
+    hub_verifying_key
+        .verify(&bytes, &sig)
+        .map_err(|_| ProtoError::SignatureVerificationFailed)
 }
 
 #[cfg(test)]
@@ -1061,5 +1631,47 @@ mod tests {
         }"#;
         let parsed: GroupCatchupResponse = serde_json::from_str(legacy_catchup).unwrap();
         assert!(parsed.typing_agents.is_empty());
+    }
+
+    #[test]
+    fn seal_and_unseal_for_node_roundtrip_and_isolation() {
+        let alice = SecretKey::generate();
+        let bob = SecretKey::generate();
+        let aad = b"control_invite:permanent";
+        let secret = b"RCP-ABCD-EFGH-JKLM";
+
+        let sealed = seal_for_node(&alice.public(), aad, secret).unwrap();
+        assert!(sealed.starts_with("v1."));
+        let opened = unseal_for_node(&alice, aad, &sealed).unwrap();
+        assert_eq!(opened, secret);
+
+        // Wrong recipient cannot decrypt.
+        assert!(unseal_for_node(&bob, aad, &sealed).is_err());
+        // Wrong AAD cannot decrypt.
+        assert!(unseal_for_node(&alice, b"wrong-aad", &sealed).is_err());
+    }
+
+    #[test]
+    fn control_ticket_sign_and_verify_detects_tampering() {
+        let hub_sk = SecretKey::generate();
+        let other_sk = SecretKey::generate();
+        let payload = ControlTicketPayload {
+            session_id: "cs_123456".into(),
+            host_node_id: SecretKey::generate().public().to_string(),
+            controller_node_id: SecretKey::generate().public().to_string(),
+            controller_name: "Laptop B".into(),
+            invite_id: "ci_1".into(),
+            invite_kind: ControlInviteKind::OneTime,
+            invite_version: 3,
+            issued_at: 1700000000,
+            expires_at: 1700000120,
+        };
+        let ticket = sign_control_ticket(&hub_sk, payload);
+        verify_control_ticket(&hub_sk.public(), &ticket).unwrap();
+        assert!(verify_control_ticket(&other_sk.public(), &ticket).is_err());
+
+        let mut tampered = ticket.clone();
+        tampered.payload.invite_version = 4;
+        assert!(verify_control_ticket(&hub_sk.public(), &tampered).is_err());
     }
 }

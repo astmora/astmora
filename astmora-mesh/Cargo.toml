@@ -8,16 +8,35 @@ description = "TUN-less user-space P2P networking SDK (Ed25519 identity, Hub dis
 
 [features]
 default = ["endpoint"]
-endpoint = ["dep:iroh", "dep:reqwest", "dep:n0-future", "dep:futures"]
+endpoint = [
+    "dep:bytes",
+    "dep:iroh",
+    "dep:iroh-relay",
+    "dep:noq-proto",
+    "dep:ipnet",
+    "dep:netwatch",
+    "dep:rustls-pki-types",
+    "dep:reqwest",
+    "dep:n0-future",
+    "dep:futures",
+]
 
 [dependencies]
+aes-gcm = "0.10"
 base64 = "0.22"
+bytes = { version = "1", optional = true }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+curve25519-dalek = "5"
 futures = { version = "0.3", optional = true }
-iroh = { version = "1.6.0", default-features = false, features = ["tls-ring", "metrics"], optional = true }
+ipnet = { version = "2", optional = true }
+iroh = { version = "1.6.0", default-features = false, features = ["tls-ring", "metrics", "unstable-custom-transports"], optional = true }
 iroh-base = { version = "1.6.0", features = ["key", "relay"] }
+iroh-relay = { version = "1.6.0", default-features = false, features = ["tls-ring"], optional = true }
 n0-future = { version = "0.3", optional = true }
+netwatch = { version = "0.20", optional = true }
+noq-proto = { version = "1.6", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }
+rustls-pki-types = { version = "1", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
@@ -26,6 +45,9 @@ tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"

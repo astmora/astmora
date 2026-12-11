@@ -29,6 +29,8 @@ async fn start_test_hub() -> HubServer {
     HubServer::start(HubConfig {
         http_bind: "127.0.0.1:0".parse().unwrap(),
         relay_bind: "127.0.0.1:0".parse().unwrap(),
+        relay_quic_bind: None,
+        disable_relay_quic: false,
         public_hub_url: None,
         public_relay_url: None,
         db_path: None,
@@ -377,6 +379,8 @@ async fn accountless_enroll_isolation_hub_key_and_same_owner_ring_e2e() {
     let guarded = HubServer::start(HubConfig {
         http_bind: "127.0.0.1:0".parse().unwrap(),
         relay_bind: "127.0.0.1:0".parse().unwrap(),
+        relay_quic_bind: None,
+        disable_relay_quic: false,
         public_hub_url: None,
         public_relay_url: None,
         db_path: Some(guarded_db.clone()),
@@ -413,6 +417,8 @@ async fn accountless_enroll_isolation_hub_key_and_same_owner_ring_e2e() {
     let hub = HubServer::start(HubConfig {
         http_bind: "127.0.0.1:0".parse().unwrap(),
         relay_bind: "127.0.0.1:0".parse().unwrap(),
+        relay_quic_bind: None,
+        disable_relay_quic: false,
         public_hub_url: None,
         public_relay_url: None,
         db_path: Some(db_path.clone()),
