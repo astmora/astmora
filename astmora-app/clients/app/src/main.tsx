@@ -6,7 +6,7 @@ import {
   redirect,
   RouterProvider,
 } from '@tanstack/react-router'
-import { StrictMode, createContext, useContext, useEffect, useRef, useState } from 'react'
+import { StrictMode, Suspense, createContext, lazy, useContext, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 
 import { closeAllLiveSockets } from './api'
@@ -15,22 +15,22 @@ import { KeepAliveOutlet, type KeepAliveScreenRegistry } from './components/layo
 import { AppsScreen } from './screens/apps'
 import { Contacts } from './screens/contacts'
 import { Credentials } from './screens/credentials'
+import { EmbeddedAppScreen } from './screens/embedded-app'
 import { Files } from './screens/files'
 import { Home } from './screens/home'
-import { KanbanScreen } from './screens/kanban'
 import { LibraryScreen } from './screens/library'
 import { Plugins } from './screens/plugins'
-import { Projects } from './screens/projects'
+import { RemoteControlScreen } from './screens/remote-control'
+import { RemoteControlWindowScreen } from './screens/remote-control-window'
 import { Settings } from './screens/settings'
 import { Messages } from './screens/messages'
 import {
   validateAppsSearch,
   validateContactsSearch,
+  validateExtSearch,
   validateFilesSearch,
-  validateKanbanSearch,
   validateMessagesSearch,
   validatePluginsSearch,
-  validateProjectsSearch,
   validateSettingsSearch,
 } from './lib/route-search'
 import { resetWorkspaceTabs } from './lib/workspace-tabs-store'
@@ -114,42 +114,64 @@ const appsRoute = createRoute({
   component: AppsScreen,
 })
 
+const extRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/ext',
+  validateSearch: validateExtSearch,
+  component: EmbeddedAppScreen,
+})
+
 const libraryRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/library',
   component: LibraryScreen,
 })
 
-const projectsRoute = createRoute({
+const LazyWorldScreen = lazy(() => import('./screens/world'))
+
+function WorldRouteScreen() {
+  return (
+    <Suspense
+      fallback={
+        <div className="flex h-full w-full items-center justify-center bg-[#0b0f14] text-xs text-slate-400">
+          正在加载 3D 数字世界…
+        </div>
+      }
+    >
+      <LazyWorldScreen />
+    </Suspense>
+  )
+}
+
+const remoteControlRoute = createRoute({
   getParentRoute: () => rootRoute,
-  path: '/projects',
-  validateSearch: validateProjectsSearch,
-  component: Projects,
+  path: '/remote-control',
+  component: RemoteControlScreen,
 })
 
-const kanbanRoute = createRoute({
+const worldRoute = createRoute({
   getParentRoute: () => rootRoute,
-  path: '/kanban',
-  validateSearch: validateKanbanSearch,
-  component: KanbanScreen,
+  path: '/world',
+  component: WorldRouteScreen,
 })
 
 const KEEP_ALIVE_SCREENS: KeepAliveScreenRegistry = {
   '/': Messages,
   '/home': Home,
   '/apps': AppsScreen,
+  '/ext': EmbeddedAppScreen,
   '/contacts': Contacts,
   '/credentials': Credentials,
   '/plugins': Plugins,
   '/library': LibraryScreen,
-  '/kanban': KanbanScreen,
-  '/projects': Projects,
+  '/world': WorldRouteScreen,
+  '/remote-control': RemoteControlScreen,
   '/settings': Settings,
   '/files': Files,
 }
 
 const router = createRouter({
-  routeTree: rootRoute.addChildren([indexRoute, homeRoute, appsRoute, contactsRoute, credentialsRoute, pluginsRoute, libraryRoute, kanbanRoute, projectsRoute, devicesRoute, settingsRoute, filesRoute]),
+  routeTree: rootRoute.addChildren([indexRoute, homeRoute, appsRoute, extRoute, contactsRoute, credentialsRoute, pluginsRoute, libraryRoute, worldRoute, remoteControlRoute, devicesRoute, settingsRoute, filesRoute]),
 })
 
 declare module '@tanstack/react-router' {
@@ -200,14 +222,12 @@ function AppRoot() {
         navPromise = router.navigate({ to: '/files', search: { path: '', client: '' }, replace: true })
       } else if (pathname.startsWith('/contacts')) {
         navPromise = router.navigate({ to: '/contacts', search: { agent: '' }, replace: true })
-      } else if (pathname.startsWith('/kanban')) {
-        navPromise = router.navigate({ to: '/kanban', search: {}, replace: true })
-      } else if (pathname.startsWith('/projects')) {
-        navPromise = router.navigate({ to: '/projects', search: {}, replace: true })
       } else if (pathname.startsWith('/plugins')) {
         navPromise = router.navigate({ to: '/plugins', search: {}, replace: true })
       } else if (pathname.startsWith('/apps')) {
         navPromise = router.navigate({ to: '/apps', search: {}, replace: true })
+      } else if (pathname.startsWith('/ext')) {
+        navPromise = router.navigate({ to: '/home', replace: true })
       }
 
       const commitEpoch = () => {
@@ -241,16 +261,31 @@ function AppRoot() {
   )
 }
 
+function RemoteWindowRoot() {
+  const [queryClient] = useState(() => createFreshQueryClient())
+  return (
+    <QueryClientProvider client={queryClient}>
+      <ThemeProvider>
+        <RemoteControlWindowScreen />
+      </ThemeProvider>
+    </QueryClientProvider>
+  )
+}
+
 installWebInteraction()
 installAuthFetchInterceptor()
 
 const root = document.getElementById('root')
 if (!root) throw new Error('missing root')
 
+const isRemoteControlWindow =
+  typeof window !== 'undefined' &&
+  new URLSearchParams(window.location.search).get('remote_window') === '1'
+
 void hydrateDesktopEnvironment().finally(() => {
   createRoot(root).render(
     <StrictMode>
-      <AppRoot />
+      {isRemoteControlWindow ? <RemoteWindowRoot /> : <AppRoot />}
     </StrictMode>,
   )
 })

@@ -1,0 +1,421 @@
+package ai.astmora.workbench
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.VpnService
+import android.os.Build
+import android.util.Log
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import java.io.File
+
+internal object EmbeddedMeshNative {
+    private const val TAG = "EmbeddedMeshNative"
+
+    @Volatile
+    private var loadAttempted = false
+
+    @Volatile
+    var isLoaded: Boolean = false
+        private set
+
+    @Volatile
+    var loadError: String = ""
+        private set
+
+    fun ensureLoaded(): Boolean {
+        if (loadAttempted) return isLoaded
+        synchronized(this) {
+            if (loadAttempted) return isLoaded
+            loadAttempted = true
+            try {
+                System.loadLibrary("astmora_mesh_android")
+                isLoaded = true
+                loadError = ""
+            } catch (t: Throwable) {
+                isLoaded = false
+                loadError = t.message ?: t.javaClass.simpleName
+                Log.w(TAG, "Failed to load libastmora_mesh_android.so: $loadError", t)
+            }
+            return isLoaded
+        }
+    }
+
+    @JvmStatic
+    external fun nativeStart(dataDir: String, preferredPort: Int, deviceName: String): Int
+
+    @JvmStatic
+    external fun nativeAttachTunFd(rawFd: Int, interfaceName: String, mtu: Int): String
+
+    @JvmStatic
+    external fun nativeDetachTun(): String
+
+    @JvmStatic
+    external fun nativeGetLastError(): String
+}
+
+internal object EmbeddedMeshEngine {
+    const val DEFAULT_PORT = 18765
+    private val startMutex = Mutex()
+    private val json = Json {
+        ignoreUnknownKeys = true
+        isLenient = true
+    }
+
+    @Volatile
+    private var appContext: Context? = null
+
+    @Volatile
+    private var boundPort: Int = -1
+
+    fun init(context: Context) {
+        appContext = context.applicationContext
+    }
+
+    fun currentBaseUrl(): String? {
+        val p = boundPort
+        return if (p in 1..65535) "http://127.0.0.1:$p" else null
+    }
+
+    fun isEmbeddedBaseUrl(url: String): Boolean {
+        val cur = currentBaseUrl() ?: return false
+        return url.trim().trimEnd('/') == cur
+    }
+
+    suspend fun ensureStarted(context: Context? = null): Result<String> {
+        context?.let { init(it) }
+        currentBaseUrl()?.let { return Result.success(it) }
+
+        return startMutex.withLock {
+            currentBaseUrl()?.let { return@withLock Result.success(it) }
+            withContext(Dispatchers.IO) {
+                val ctx = appContext
+                    ?: return@withContext Result.failure(IllegalStateException("EmbeddedMeshEngine 尚未初始化 Context"))
+                if (!EmbeddedMeshNative.ensureLoaded()) {
+                    return@withContext Result.failure(
+                        IllegalStateException(
+                            "无法加载内置组网引擎（${EmbeddedMeshNative.loadError.ifBlank { "不支持的 CPU 架构" }}）",
+                        ),
+                    )
+                }
+                val dataDir = File(ctx.filesDir, "mesh")
+                if (!dataDir.exists()) dataDir.mkdirs()
+                val deviceName = Build.MODEL.orEmpty().trim().ifBlank { "Android" }
+                val port = runCatching {
+                    EmbeddedMeshNative.nativeStart(dataDir.absolutePath, DEFAULT_PORT, deviceName)
+                }.getOrElse { err ->
+                    return@withContext Result.failure(
+                        IllegalStateException("启动内置组网引擎异常：${err.message ?: err.javaClass.simpleName}"),
+                    )
+                }
+                if (port <= 0 || port > 65535) {
+                    val detail = runCatching { EmbeddedMeshNative.nativeGetLastError() }.getOrDefault("")
+                    return@withContext Result.failure(
+                        IllegalStateException(detail.ifBlank { "启动内置组网引擎失败（port=$port）" }),
+                    )
+                }
+                boundPort = port
+                Result.success("http://127.0.0.1:$port")
+            }
+        }
+    }
+
+    fun attachTunFd(
+        rawFd: Int,
+        interfaceName: String = "tun0",
+        mtu: Int = 1380,
+    ): Result<MeshTunStatusData> {
+        if (!EmbeddedMeshNative.ensureLoaded()) {
+            return Result.failure(IllegalStateException("内置组网引擎未加载"))
+        }
+        val raw = runCatching {
+            EmbeddedMeshNative.nativeAttachTunFd(rawFd, interfaceName, mtu)
+        }.getOrElse { err ->
+            return Result.failure(IllegalStateException(err.message ?: "挂载 VPN 虚拟网卡失败"))
+        }
+        return parseTunResult(raw)
+    }
+
+    fun detachTun(): Result<MeshTunStatusData> {
+        if (!EmbeddedMeshNative.isLoaded) {
+            return Result.success(MeshTunStatusData(enabled = false, running = false))
+        }
+        val raw = runCatching { EmbeddedMeshNative.nativeDetachTun() }
+            .getOrElse { return Result.failure(IllegalStateException(it.message ?: "关闭 VPN 虚拟网卡失败")) }
+        return parseTunResult(raw)
+    }
+
+    private fun parseTunResult(raw: String): Result<MeshTunStatusData> {
+        val obj = runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
+            ?: return Result.failure(IllegalStateException("解析虚拟网卡状态失败"))
+        val err = (obj["error"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+        if (err.isNotEmpty()) {
+            return Result.failure(IllegalStateException(err))
+        }
+        return Result.success(MeshNetworkClient.parseTunStatus(obj))
+    }
+}
+
+internal data class AstmoraVpnState(
+    val running: Boolean = false,
+    val meshIp: String = "",
+    val lastError: String = "",
+)
+
+class AstmoraVpnService : VpnService() {
+    companion object {
+        private const val TAG = "AstmoraVpnService"
+        private const val ACTION_START = "ai.astmora.workbench.vpn.START"
+        private const val ACTION_STOP = "ai.astmora.workbench.vpn.STOP"
+        private const val EXTRA_MESH_IP = "mesh_ip"
+        private const val EXTRA_MTU = "mtu"
+        private const val CHANNEL_ID = "astmora_mesh_vpn"
+        private const val NOTIF_ID = 10880
+
+        private val _stateFlow = MutableStateFlow(AstmoraVpnState())
+        internal val stateFlow: StateFlow<AstmoraVpnState> = _stateFlow.asStateFlow()
+
+        @Volatile
+        private var pendingStart: CompletableDeferred<Result<MeshTunStatusData>>? = null
+
+        @Volatile
+        private var pendingStop: CompletableDeferred<Result<MeshTunStatusData>>? = null
+
+        internal suspend fun startAndAwait(
+            context: Context,
+            meshIp: String,
+            mtu: Int = 1380,
+        ): Result<MeshTunStatusData> {
+            val cleanIp = meshIp.trim()
+            if (cleanIp.isEmpty()) {
+                return Result.failure(IllegalStateException("尚未分配组网虚拟 IP（100.88.0.x），请先接入组网"))
+            }
+            val deferred = CompletableDeferred<Result<MeshTunStatusData>>()
+            pendingStart?.cancel()
+            pendingStart = deferred
+
+            val intent = Intent(context, AstmoraVpnService::class.java).apply {
+                action = ACTION_START
+                putExtra(EXTRA_MESH_IP, cleanIp)
+                putExtra(EXTRA_MTU, mtu)
+            }
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            }.onFailure { err ->
+                pendingStart = null
+                return Result.failure(
+                    IllegalStateException("拉起 Android VPN 服务失败：${err.message ?: err.javaClass.simpleName}"),
+                )
+            }
+
+            return withTimeoutOrNull(10_000L) { deferred.await() }
+                ?: Result.failure(IllegalStateException("等待 Android VPN 启动超时"))
+        }
+
+        internal suspend fun stopAndAwait(context: Context): Result<MeshTunStatusData> {
+            val deferred = CompletableDeferred<Result<MeshTunStatusData>>()
+            pendingStop?.cancel()
+            pendingStop = deferred
+
+            val intent = Intent(context, AstmoraVpnService::class.java).apply {
+                action = ACTION_STOP
+            }
+            val started = runCatching { context.startService(intent) }.isSuccess
+            if (!started) {
+                pendingStop = null
+                val detached = withContext(Dispatchers.IO) { EmbeddedMeshEngine.detachTun() }
+                _stateFlow.value = AstmoraVpnState(running = false)
+                return detached
+            }
+            return withTimeoutOrNull(5_000L) { deferred.await() }
+                ?: run {
+                    val detached = withContext(Dispatchers.IO) { EmbeddedMeshEngine.detachTun() }
+                    _stateFlow.value = AstmoraVpnState(running = false)
+                    detached
+                }
+        }
+    }
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                serviceScope.launch {
+                    val res = EmbeddedMeshEngine.detachTun()
+                    _stateFlow.value = AstmoraVpnState(running = false)
+                    pendingStop?.complete(res)
+                    pendingStop = null
+                    withContext(Dispatchers.Main) {
+                        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                        stopSelf()
+                    }
+                }
+                return START_NOT_STICKY
+            }
+
+            ACTION_START -> {
+                val meshIp = intent.getStringExtra(EXTRA_MESH_IP).orEmpty().trim()
+                val mtu = intent.getIntExtra(EXTRA_MTU, 1380).coerceIn(576, 1500)
+                promoteToForeground(meshIp)
+                serviceScope.launch {
+                    val result = startVpnTunnel(meshIp, mtu)
+                    result.fold(
+                        onSuccess = { snap ->
+                            _stateFlow.value = AstmoraVpnState(
+                                running = snap.running,
+                                meshIp = snap.meshIp.ifBlank { meshIp },
+                                lastError = "",
+                            )
+                            pendingStart?.complete(Result.success(snap))
+                            pendingStart = null
+                        },
+                        onFailure = { err ->
+                            val msg = err.message ?: "开启 Android VPN 失败"
+                            Log.w(TAG, "startVpnTunnel failed: $msg", err)
+                            _stateFlow.value = AstmoraVpnState(running = false, lastError = msg)
+                            pendingStart?.complete(Result.failure(err))
+                            pendingStart = null
+                            withContext(Dispatchers.Main) {
+                                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                                stopSelf()
+                            }
+                        },
+                    )
+                }
+                return START_STICKY
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    private suspend fun startVpnTunnel(meshIp: String, mtu: Int): Result<MeshTunStatusData> {
+        if (meshIp.isEmpty()) {
+            return Result.failure(IllegalStateException("缺少组网虚拟 IP"))
+        }
+        EmbeddedMeshEngine.ensureStarted(applicationContext).onFailure { return Result.failure(it) }
+        // Detach any prior TUN handle cleanly before building the new VpnService interface.
+        EmbeddedMeshEngine.detachTun()
+
+        val builder = Builder()
+            .setSession("Astmora Mesh ($meshIp)")
+            .addAddress(meshIp, 16)
+            .addRoute("0.0.0.0", 0)
+            .addDnsServer("1.1.1.1")
+            .addDnsServer("8.8.8.8")
+            .setMtu(mtu)
+        // Exclude Astmora itself so iroh QUIC/Hub traffic and direct China/LAN bypass sockets
+        // inside libastmora_mesh_android.so never loop back into tun0.
+        runCatching { builder.addDisallowedApplication(packageName) }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            builder.setMetered(false)
+        }
+
+        val pfd = runCatching { builder.establish() }.getOrElse { err ->
+            return Result.failure(
+                IllegalStateException("建立系统 VPN 虚拟网卡失败：${err.message ?: err.javaClass.simpleName}"),
+            )
+        } ?: return Result.failure(IllegalStateException("系统未授予 VPN 权限或 VPN 通道被占用"))
+
+        // Transfer exclusive ownership of the raw TUN fd to Rust `FdTunDevice::from_owned_fd`.
+        val rawFd = pfd.detachFd()
+        return EmbeddedMeshEngine.attachTunFd(rawFd, "tun0", mtu)
+    }
+
+    private fun promoteToForeground(meshIp: String) {
+        val channelId = CHANNEL_ID
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(NotificationManager::class.java)
+            if (nm?.getNotificationChannel(channelId) == null) {
+                nm?.createNotificationChannel(
+                    NotificationChannel(
+                        channelId,
+                        "Astmora 虚拟网卡 (VPN)",
+                        NotificationManager.IMPORTANCE_LOW,
+                    ).apply {
+                        description = "免 Root 组网虚拟网卡后台保活通知"
+                        setShowBadge(false)
+                    },
+                )
+            }
+        }
+
+        val launchIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pi = PendingIntent.getActivity(
+            this,
+            0,
+            launchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, channelId)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+        }
+        val notif = builder
+            .setContentTitle("Astmora 组网与出口 VPN 运行中")
+            .setContentText(if (meshIp.isNotBlank()) "本机虚拟 IP：$meshIp/16 · 智能分流出口已接管" else "100.88.0.0/16 组网与智能分流出口")
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setOngoing(true)
+            .setContentIntent(pi)
+            .build()
+
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            } else {
+                startForeground(NOTIF_ID, notif)
+            }
+        }.onFailure { err ->
+            Log.w(TAG, "startForeground failed (continuing VpnService): ${err.message}")
+        }
+    }
+
+    override fun onRevoke() {
+        Log.i(TAG, "Android system revoked AstmoraVpnService")
+        serviceScope.launch {
+            EmbeddedMeshEngine.detachTun()
+            _stateFlow.value = AstmoraVpnState(running = false)
+            withContext(Dispatchers.Main) {
+                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                stopSelf()
+            }
+        }
+        super.onRevoke()
+    }
+
+    override fun onDestroy() {
+        EmbeddedMeshEngine.detachTun()
+        _stateFlow.value = AstmoraVpnState(running = false)
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+}

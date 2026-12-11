@@ -2,6 +2,8 @@ import { Users } from 'lucide-react'
 import { memo, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react'
 
 import { useAvatarMotionVisibility } from '@/hooks/use-avatar-motion-visibility'
+import { useAgentAvatarUrl } from '@/lib/agent-avatars'
+import { sliceMembersIntoWechatRows, wechatGroupCellMetrics } from '@/lib/group-avatar-grid'
 import { cn } from '@/lib/utils'
 
 export type AgentAvatarActivity =
@@ -317,6 +319,8 @@ export const Face = memo(function Face({
   name,
   seed,
   mine = false,
+  avatarUrl,
+  square = false,
   className = 'size-5 text-[11px]',
   sizePx,
   activity,
@@ -327,6 +331,8 @@ export const Face = memo(function Face({
   name: string
   seed: string
   mine?: boolean
+  avatarUrl?: string
+  square?: boolean
   className?: string
   sizePx?: number
   activity?: AgentAvatarActivity
@@ -336,7 +342,10 @@ export const Face = memo(function Face({
 }) {
   const [pokeIndex, setPokeIndex] = useState(-1)
   const [activePoke, setActivePoke] = useState<AvatarPoke | null>(null)
+  const [failedAvatarUrl, setFailedAvatarUrl] = useState('')
   const pokeTimerRef = useRef<number>(0)
+  const syncedAvatarUrl = useAgentAvatarUrl(mine ? '' : seed)
+  const effectiveAvatarUrl = (avatarUrl ?? syncedAvatarUrl ?? '').trim()
 
   useEffect(() => {
     return () => window.clearTimeout(pokeTimerRef.current)
@@ -391,10 +400,19 @@ export const Face = memo(function Face({
     return (
       <span
         className={cn(
-          'inline-flex shrink-0 select-none items-center justify-center rounded-[25%] bg-brand font-medium leading-none text-white',
+          'inline-flex shrink-0 select-none items-center justify-center bg-brand font-medium leading-none text-white',
+          square ? 'rounded-[16%]' : 'rounded-[25%]',
           className,
         )}
-        style={sizePx ? { width: sizePx, height: sizePx } : undefined}
+        style={
+          sizePx
+            ? {
+                width: sizePx,
+                height: sizePx,
+                fontSize: Math.max(7, Math.round(sizePx * 0.5)),
+              }
+            : undefined
+        }
       >
         我
       </span>
@@ -421,6 +439,38 @@ export const Face = memo(function Face({
       event.preventDefault()
       triggerPoke()
     }
+  }
+
+  if (effectiveAvatarUrl && failedAvatarUrl !== effectiveAvatarUrl) {
+    return (
+      <span
+        ref={ref}
+        role={interactive ? 'button' : undefined}
+        tabIndex={interactive ? 0 : undefined}
+        aria-label={interactive ? `${name || seed} 头像互动` : undefined}
+        onClick={interactive ? triggerPoke : undefined}
+        onKeyDown={interactive ? handleKeyDown : undefined}
+        data-activity={effectiveActivity}
+        data-custom-avatar="true"
+        data-poke={activePoke ?? undefined}
+        className={cn(
+          'astmora-face relative inline-flex shrink-0 select-none items-center justify-center overflow-hidden bg-muted',
+          square ? 'rounded-[16%]' : 'rounded-[24%]',
+          interactive &&
+            'cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+          className,
+        )}
+        style={sizePx ? { width: sizePx, height: sizePx } : undefined}
+      >
+        <img
+          src={effectiveAvatarUrl}
+          alt={name || seed}
+          draggable={false}
+          onError={() => setFailedAvatarUrl(effectiveAvatarUrl)}
+          className="h-full w-full object-cover"
+        />
+      </span>
+    )
   }
 
   const { color, eyeFill, silhouette, eyeTilt, thinkSide, blinkDelayMs, phaseDelayMs, periodMs } =
@@ -493,45 +543,12 @@ export const Face = memo(function Face({
 export interface GroupAvatarMember {
   id: string
   name: string
+  agentId?: string
+  avatarUrl?: string
+  isSelf?: boolean
 }
 
-type GroupSlot = { x: 'start' | 'center' | 'end'; y: 'start' | 'end' }
-
-function groupAvatarLayout<T>(members: readonly T[]): {
-  scale: number
-  shown: { member: T; slot: GroupSlot }[]
-  more: number
-} {
-  const [first, second, third] = members
-  if (!first) return { scale: 1, shown: [], more: 0 }
-  if (!second) {
-    return { scale: 1, shown: [{ member: first, slot: { x: 'start', y: 'start' } }], more: 0 }
-  }
-  if (members.length === 2) {
-    return {
-      scale: 0.64,
-      shown: [
-        { member: first, slot: { x: 'start', y: 'start' } },
-        { member: second, slot: { x: 'end', y: 'end' } },
-      ],
-      more: 0,
-    }
-  }
-  const shown = [
-    { member: first, slot: { x: 'center' as const, y: 'start' as const } },
-    { member: second, slot: { x: 'start' as const, y: 'end' as const } },
-  ]
-  if (members.length === 3 && third) {
-    return {
-      scale: 0.54,
-      shown: [...shown, { member: third, slot: { x: 'end', y: 'end' } }],
-      more: 0,
-    }
-  }
-  return { scale: 0.54, shown, more: members.length - 2 }
-}
-
-/** Composed multi-member group avatar: 1 full, 2 diagonal, 3 triangle, 4+ with +N counter. */
+/** WeChat-style composite multi-member group avatar (up to 9 members in a clean mosaic grid). */
 export const GroupAvatar = memo(function GroupAvatar({
   members,
   fallbackName = '群聊',
@@ -550,14 +567,15 @@ export const GroupAvatar = memo(function GroupAvatar({
     return (
       <span
         aria-hidden="true"
+        data-group-avatar="fallback"
         className={cn(
-          'relative inline-flex shrink-0 select-none items-center justify-center rounded-[28%] border border-border bg-muted text-foreground',
+          'relative inline-flex shrink-0 select-none items-center justify-center rounded-[22%] border border-border bg-muted text-foreground',
           className,
         )}
         style={{ width: size, height: size }}
       >
         <span
-          className="absolute inset-0 rounded-[28%] opacity-15"
+          className="absolute inset-0 rounded-[22%] opacity-15"
           style={{ backgroundColor: color }}
         />
         <Users size={Math.max(12, Math.round(size * 0.46))} strokeWidth={1.65} />
@@ -565,55 +583,54 @@ export const GroupAvatar = memo(function GroupAvatar({
     )
   }
 
-  if (members.length === 1) {
-    const only = members[0]!
-    return (
-      <Face
-        name={only.name}
-        seed={only.id}
-        sizePx={size}
-        motion="static"
-        className={className}
-      />
-    )
-  }
-
-  const layout = groupAvatarLayout(members)
-  const miniSize = Math.max(12, Math.round(size * layout.scale))
-  const place = (slot: GroupSlot): CSSProperties => ({
-    ...(slot.x === 'end'
-      ? { right: 0 }
-      : { left: slot.x === 'center' ? (size - miniSize) / 2 : 0 }),
-    ...(slot.y === 'end' ? { bottom: 0 } : { top: 0 }),
-  })
+  const rows = sliceMembersIntoWechatRows(members)
+  const shownCount = Math.min(members.length, 9)
+  const metrics = wechatGroupCellMetrics(size, shownCount)
 
   return (
     <span
-      className={cn('relative inline-block shrink-0 select-none', className)}
-      style={{ width: size, height: size }}
+      aria-hidden="true"
+      data-group-avatar="mosaic"
+      data-group-avatar-count={shownCount}
+      className={cn(
+        'relative inline-flex shrink-0 select-none flex-col items-center justify-center overflow-hidden rounded-[22%] border border-border/75 bg-muted/90 dark:bg-muted/75',
+        className,
+      )}
+      style={{
+        width: size,
+        height: size,
+        padding: metrics.padding,
+        gap: metrics.gap,
+      }}
     >
-      {layout.shown.map(({ member, slot }, index) => (
+      {rows.map((row, rowIndex) => (
         <span
-          key={member.id || index}
-          className="absolute inline-flex"
-          style={{
-            ...place(slot),
-            zIndex: index + 1,
-            filter: 'drop-shadow(0 0 1.6px var(--background))',
-          }}
+          key={rowIndex}
+          className="flex items-center justify-center"
+          style={{ gap: metrics.gap }}
         >
-          <Face name={member.name} seed={member.id} sizePx={miniSize} motion="static" />
+          {row.map((member, cellIndex) => (
+            <span
+              key={`${member.agentId || member.id}-${rowIndex}-${cellIndex}`}
+              className="inline-flex shrink-0 items-center justify-center overflow-hidden rounded-[16%] bg-background/85"
+              style={{
+                width: metrics.cellPx,
+                height: metrics.cellPx,
+              }}
+            >
+              <Face
+                name={member.name}
+                seed={member.agentId || member.id}
+                mine={Boolean(member.isSelf)}
+                avatarUrl={member.avatarUrl}
+                sizePx={metrics.cellPx}
+                motion="static"
+                square
+              />
+            </span>
+          ))}
         </span>
       ))}
-      {layout.more > 0 ? (
-        <span
-          aria-hidden="true"
-          className="absolute right-0 bottom-0 z-[4] flex items-center justify-center rounded-full border-[1.5px] border-background bg-muted text-[9.5px] leading-none font-semibold text-foreground"
-          style={{ width: miniSize, height: miniSize }}
-        >
-          +{layout.more}
-        </span>
-      ) : null}
     </span>
   )
 })

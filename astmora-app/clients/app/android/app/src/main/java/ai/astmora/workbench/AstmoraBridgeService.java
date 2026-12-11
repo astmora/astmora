@@ -1,5 +1,8 @@
 package ai.astmora.workbench;
 
+import ai.astmora.control.AndroidControlExecutor;
+import ai.astmora.control.ControlShellBootstrapper;
+import ai.astmora.control.MobileStreamUplink;
 import android.app.KeyguardManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -107,6 +110,8 @@ public class AstmoraBridgeService extends Service {
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
     private ExecutorService executor;
+    private ExecutorService controlExecutor;
+    private AndroidControlExecutor controlEngine;
     private ScheduledExecutorService watchdog;
     private String serverUrl;
     private String connectingUrl;
@@ -209,6 +214,9 @@ public class AstmoraBridgeService extends Service {
             .readTimeout(0, TimeUnit.MILLISECONDS)
             .build();
         executor = Executors.newFixedThreadPool(4);
+        controlExecutor = Executors.newFixedThreadPool(3);
+        controlEngine = new AndroidControlExecutor(this);
+        ControlShellBootstrapper.tryAutoStartAsync(this, "bridge_create");
         watchdog = Executors.newSingleThreadScheduledExecutor();
         watchdog.scheduleWithFixedDelay(
             this::sendApplicationPing,
@@ -314,10 +322,12 @@ public class AstmoraBridgeService extends Service {
     @Override
     public void onDestroy() {
         if (activeInstance == this) activeInstance = null;
+        MobileStreamUplink.stopAll();
         if (watchdog != null) watchdog.shutdownNow();
         if (socket != null) socket.close(1000, "service-stopped");
         socket = null;
         if (executor != null) executor.shutdown();
+        if (controlExecutor != null) controlExecutor.shutdownNow();
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
         super.onDestroy();
@@ -429,6 +439,7 @@ public class AstmoraBridgeService extends Service {
                 hello.put("clientType", "mobile");
                 hello.put("kind", "android");
                 hello.put("interactive", true);
+                hello.put("control", true);
                 hello.put("focused", viewing);
                 hello.put("visible", viewing);
                 hello.put("protocolVersion", 1);
@@ -442,6 +453,7 @@ public class AstmoraBridgeService extends Service {
                         retry = 0;
                         lastPongAt = SystemClock.elapsedRealtime();
                     }
+                    ControlShellBootstrapper.tryAutoStartAsync(AstmoraBridgeService.this, "ws_open");
                     return;
                 }
                 webSocket.cancel();
@@ -1079,8 +1091,72 @@ public class AstmoraBridgeService extends Service {
         }
     }
 
+    private void handleDeviceCommand(JSONObject raw) {
+        String requestId = safeStr(raw, "requestId");
+        String command = safeStr(raw, "command");
+        if (requestId.isEmpty() || command.isEmpty()) return;
+        final JSONObject args = raw.optJSONObject("arguments");
+        ExecutorService pool = controlExecutor;
+        AndroidControlExecutor engine = controlEngine;
+        if (pool == null || engine == null) return;
+        pool.execute(() -> {
+            org.json.JSONObject result;
+            boolean ok;
+            try {
+                if ("screen.stream.start".equals(command)) {
+                    String streamId = args != null ? args.optString("streamId", args.optString("stream_id", "")).trim() : "";
+                    int fps = args != null ? args.optInt("fps", 60) : 60;
+                    int bitrateBps = args != null ? args.optInt("bitrateBps", args.optInt("bitrate_bps", 12_000_000)) : 12_000_000;
+                    int maxEdge = args != null ? args.optInt("maxEdge", args.optInt("max_edge", 1920)) : 1920;
+                    int displayId = args != null ? Math.max(0, args.optInt("displayId", args.optInt("display_id", 0))) : 0;
+                    String wsUrl;
+                    synchronized (AstmoraBridgeService.this) {
+                        wsUrl = serverUrl;
+                    }
+                    String token = wsUrl != null ? ServerEndpointStore.INSTANCE.tokenForUrl(wsUrl) : "";
+                    result = MobileStreamUplink.start(AstmoraBridgeService.this, wsUrl, token, streamId, fps, bitrateBps, maxEdge, displayId);
+                    ok = result != null && result.optBoolean("ok", false);
+                } else if ("screen.stream.stop".equals(command)) {
+                    String streamId = args != null ? args.optString("streamId", args.optString("stream_id", "")).trim() : "";
+                    MobileStreamUplink.stop(streamId);
+                    result = new org.json.JSONObject();
+                    result.put("ok", true);
+                    ok = true;
+                } else {
+                    result = engine.execute(command, args);
+                    ok = result != null && result.optBoolean("ok", true);
+                }
+            } catch (Throwable err) {
+                ok = false;
+                result = new org.json.JSONObject();
+                try {
+                    result.put("ok", false);
+                    result.put("error", err.getMessage() != null ? err.getMessage() : err.getClass().getSimpleName());
+                } catch (Throwable ignored) {
+                }
+            }
+            try {
+                org.json.JSONObject reply = new org.json.JSONObject();
+                reply.put("type", "device_result");
+                reply.put("requestId", requestId);
+                reply.put("ok", ok);
+                reply.put("result", result != null ? result : new org.json.JSONObject());
+                WebSocket current = socket;
+                if (current != null) {
+                    current.send(reply.toString());
+                }
+            } catch (Throwable sendErr) {
+                Log.w(TAG, "device_result send failed for " + command, sendErr);
+            }
+        });
+    }
+
     private void handleSessionMessage(JSONObject raw) {
         String rawType = safeStr(raw, "type");
+        if ("device_command".equals(rawType)) {
+            handleDeviceCommand(raw);
+            return;
+        }
         if ("approval".equals(rawType)) {
             handleApprovalEvent(raw);
             return;

@@ -3,18 +3,29 @@ import { useNavigate } from '@tanstack/react-router'
 import {
   Activity,
   ArrowUpCircle,
+  BookOpen,
   Command,
   Cpu,
+  Folder,
   KeyRound,
   Laptop,
+  LayoutGrid,
+  MapPin,
   Maximize2,
+  MessageSquare,
+  MonitorPlay,
   Network,
   PanelRight,
+  Plus,
+  Puzzle,
+  RefreshCw,
+  Server,
   ShieldAlert,
   Smartphone,
+  Sparkles,
   X,
 } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import {
   fetchRuntimeOverview,
@@ -23,15 +34,38 @@ import {
   listCredentialRequests,
   listPendingApprovals,
 } from '@/api'
+import {
+  APPS_QUERY_KEY,
+  fetchAppsState,
+  openExternalUrl,
+} from '@/components/apps/api'
+import { AppTileIcon } from '@/components/apps/app-icon'
 import { openCommandMenu } from '@/components/command-menu'
 import { openCredentialPromptModal } from '@/components/credential-prompt-modal'
 import { openDecisionModal } from '@/components/decision-modal'
 import { HostSpaceSwitcher } from '@/components/host-space-switcher'
+import { fetchPlugins } from '@/components/plugins/api'
+import { NavPluginModal } from '@/components/plugins/nav-plugin-modal'
 import {
   triggerUpdateCheckDialog,
   UPDATE_AVAILABLE_EVENT,
   type DesktopUpdateCheck,
 } from '@/components/update-manager'
+import { fetchControlDevices } from '@/components/workbench-virtual-screen-pane'
+import {
+  setGlobalCopilotDrawerOpen,
+  setUiLauncherOpen,
+  toggleGlobalCopilotDrawer,
+  toggleUiLauncher,
+  useGlobalUiDockState,
+} from '@/lib/global-ui-dock'
+import { useActivePageContext } from '@/lib/page-context'
+import {
+  buildSidebarNavItems,
+  makeSidebarEntryKey,
+  useSidebarEmbedPoolState,
+  type SidebarPluginNavItem,
+} from '@/lib/sidebar-nav'
 import {
   DESKTOP_STATUSBAR_HEIGHT_PX,
   summarizeStatusBarMesh,
@@ -44,10 +78,58 @@ import {
 import {
   closeVirtualScreenPip,
   dockVirtualScreenToWorkbench,
+  isPhoneAsset,
+  openVirtualScreenPip,
   setVirtualScreenPipMinimized,
   useVirtualScreenState,
+  type MoraLinkScreenAsset,
 } from '@/lib/virtual-screen-store'
-import { fetchMeshStatus } from '@/server-base'
+import {
+  activeSpaceSummary,
+  fetchMeshStatus,
+  listMeshNodes,
+  listSavedHosts,
+  pingMeshNode,
+  SPACE_SWITCHED_EVENT,
+  switchToLocalSpace,
+  switchToMeshNode,
+  switchToSavedHost,
+  type MeshNodeSummary,
+  type SavedHostProfile,
+} from '@/server-base'
+
+type StatusBarDeviceItem = {
+  key: string
+  name: string
+  isLocal: boolean
+  isAttached: boolean
+  isPhone: boolean
+  online: boolean
+  platform: string
+  h264: boolean
+  controlAsset?: MoraLinkScreenAsset
+  meshNode?: MeshNodeSummary
+  savedHost?: SavedHostProfile
+}
+
+function normStatusDeviceName(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/\(mesh\)$/i, '')
+    .replace(/-dev$/i, '')
+    .replace(/[\s._-]+/g, '')
+}
+
+function formatPlatformLabel(raw?: string | null, phone?: boolean): string {
+  const s = (raw || '').trim().toLowerCase()
+  if (s.includes('win')) return 'Windows'
+  if (s.includes('mac') || s.includes('darwin')) return 'macOS'
+  if (s.includes('android') || phone) return 'Android'
+  if (s.includes('harmony')) return 'HarmonyOS'
+  if (s.includes('linux')) return 'Linux'
+  return ''
+}
 
 function toneClass(tone?: StatusBarTone): string {
   switch (tone) {
@@ -108,9 +190,25 @@ export function DesktopStatusBar() {
   const visible = useStatusBarVisible()
   const navigate = useNavigate()
   const [availableUpdate, setAvailableUpdate] = useState<DesktopUpdateCheck | null>(null)
+  const [devicesOpen, setDevicesOpen] = useState(false)
+  const [activeSpace, setActiveSpace] = useState(() => activeSpaceSummary())
+  const [devicesLoading, setDevicesLoading] = useState(false)
+  const [devicesError, setDevicesError] = useState('')
+  const [controlDevices, setControlDevices] = useState<MoraLinkScreenAsset[]>([])
+  const [meshNodes, setMeshNodes] = useState<MeshNodeSummary[]>([])
+  const [savedHosts, setSavedHosts] = useState<SavedHostProfile[]>(() => listSavedHosts())
+  const [pingMap, setPingMap] = useState<Record<string, { label: string; rttMs: number }>>({})
+  const [pingingNodeId, setPingingNodeId] = useState('')
+  const [switchingKey, setSwitchingKey] = useState('')
   const [runsOpen, setRunsOpen] = useState(false)
+  const [navModalOpen, setNavModalOpen] = useState(false)
+  const devicesRef = useRef<HTMLDivElement | null>(null)
   const runsRef = useRef<HTMLDivElement | null>(null)
+  const launcherRef = useRef<HTMLDivElement | null>(null)
   const virtualScreen = useVirtualScreenState()
+  const { copilotOpen, uiLauncherOpen } = useGlobalUiDockState()
+  const pageCtx = useActivePageContext()
+  const embedPool = useSidebarEmbedPoolState()
   const leftSlots = useStatusBarItems('left')
   const rightSlots = useStatusBarItems('right')
 
@@ -127,6 +225,50 @@ export function DesktopStatusBar() {
     window.addEventListener(UPDATE_AVAILABLE_EVENT, onUpdate)
     return () => window.removeEventListener(UPDATE_AVAILABLE_EVENT, onUpdate)
   }, [])
+
+  useEffect(() => {
+    const onSpace = () => setActiveSpace(activeSpaceSummary())
+    window.addEventListener(SPACE_SWITCHED_EVENT, onSpace)
+    return () => window.removeEventListener(SPACE_SWITCHED_EVENT, onSpace)
+  }, [])
+
+  const refreshStatusBarDevices = useCallback(async (forceRefresh = false) => {
+    setDevicesLoading(true)
+    setDevicesError('')
+    try {
+      setActiveSpace(activeSpaceSummary())
+      setSavedHosts(listSavedHosts())
+      const [ctrlRes, nodesRes] = await Promise.all([
+        fetchControlDevices(forceRefresh).catch(() => [] as MoraLinkScreenAsset[]),
+        listMeshNodes().catch(() => [] as MeshNodeSummary[]),
+      ])
+      setControlDevices(ctrlRes)
+      setMeshNodes(nodesRes)
+    } catch (err) {
+      setDevicesError(err instanceof Error ? err.message : '加载设备列表失败')
+    } finally {
+      setDevicesLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!devicesOpen) return
+    void refreshStatusBarDevices(false)
+    const onPointerDown = (ev: MouseEvent) => {
+      if (devicesRef.current && !devicesRef.current.contains(ev.target as Node)) {
+        setDevicesOpen(false)
+      }
+    }
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setDevicesOpen(false)
+    }
+    document.addEventListener('mousedown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [devicesOpen, refreshStatusBarDevices])
 
   useEffect(() => {
     if (!runsOpen) return
@@ -146,7 +288,39 @@ export function DesktopStatusBar() {
     }
   }, [runsOpen])
 
+  useEffect(() => {
+    if (!uiLauncherOpen) return
+    const onPointerDown = (ev: MouseEvent) => {
+      if (launcherRef.current && !launcherRef.current.contains(ev.target as Node)) {
+        setUiLauncherOpen(false)
+      }
+    }
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setUiLauncherOpen(false)
+    }
+    document.addEventListener('mousedown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [uiLauncherOpen])
+
   // Reuse existing TanStack Query cache keys for zero duplicate network load
+  const pluginsQuery = useQuery({
+    queryKey: ['plugins'],
+    queryFn: fetchPlugins,
+    enabled: visible,
+    staleTime: 15_000,
+    retry: false,
+  })
+  const appsQuery = useQuery({
+    queryKey: APPS_QUERY_KEY,
+    queryFn: fetchAppsState,
+    enabled: visible,
+    staleTime: 15_000,
+    retry: false,
+  })
   const approvalsQuery = useQuery({
     queryKey: ['approvals', 'global'],
     queryFn: () => listPendingApprovals(),
@@ -213,6 +387,232 @@ export function DesktopStatusBar() {
     [meshQuery.data, computeShareQuery.data],
   )
 
+  const unifiedDevices = useMemo<StatusBarDeviceItem[]>(() => {
+    const selfNodeId = meshQuery.data?.node_id || ''
+    const items: StatusBarDeviceItem[] = []
+    const usedNodeIds = new Set<string>()
+    const usedSavedIds = new Set<string>()
+    const onlineMeshNames = new Set(
+      meshNodes.filter((n) => n.online).map((n) => normStatusDeviceName(n.name || '')),
+    )
+
+    const matchesActiveRemote = (
+      nodeId?: string,
+      daemonId?: string,
+      savedId?: string,
+      url?: string,
+    ): boolean => {
+      if (!activeSpace.isRemote) return false
+      const activeHostId = activeSpace.host?.id || activeSpace.daemonId
+      const activeNodeId = activeSpace.host?.nodeId
+      if (nodeId && (activeNodeId === nodeId || activeHostId === nodeId)) return true
+      if (daemonId && (activeSpace.daemonId === daemonId || activeHostId === daemonId)) return true
+      if (savedId && activeHostId === savedId) return true
+      if (url && activeSpace.url && url.replace(/\/+$/, '') === activeSpace.url.replace(/\/+$/, '')) {
+        return true
+      }
+      return false
+    }
+
+    for (const ctrl of controlDevices) {
+      const isPhone = isPhoneAsset(ctrl)
+      const isLocal = Boolean(ctrl.is_local || ctrl.id === 'local' || (selfNodeId && ctrl.id === selfNodeId))
+      const ctrlNorm = normStatusDeviceName(ctrl.name || ctrl.alias || '')
+      const matchedNode = meshNodes.find(
+        (n) =>
+          !usedNodeIds.has(n.node_id) &&
+          (n.node_id === ctrl.id ||
+            (ctrlNorm && normStatusDeviceName(n.name || '') === ctrlNorm && (n.online || !onlineMeshNames.has(ctrlNorm)))),
+      )
+      if (matchedNode) usedNodeIds.add(matchedNode.node_id)
+
+      const matchedSaved = savedHosts.find(
+        (h) =>
+          !usedSavedIds.has(h.id) &&
+          (h.nodeId === ctrl.id ||
+            h.daemonId === ctrl.id ||
+            (matchedNode && (h.nodeId === matchedNode.node_id || h.daemonId === matchedNode.node_id)) ||
+            (ctrlNorm && normStatusDeviceName(h.name || '') === ctrlNorm)),
+      )
+      if (matchedSaved) usedSavedIds.add(matchedSaved.id)
+
+      const isAttached =
+        (isLocal && activeSpace.isRemote) ||
+        matchesActiveRemote(
+          matchedNode?.node_id || ctrl.id,
+          matchedSaved?.daemonId,
+          matchedSaved?.id,
+          matchedSaved?.activeUrl || matchedSaved?.endpoints[0]?.url,
+        )
+
+      items.push({
+        key: `ctrl:${ctrl.id}`,
+        name: (ctrl.name || ctrl.alias || ctrl.id).trim(),
+        isLocal,
+        isAttached,
+        isPhone,
+        online: Boolean(ctrl.online),
+        platform: formatPlatformLabel(ctrl.host_platform || matchedNode?.os, isPhone),
+        h264: Boolean(ctrl.h264_supported),
+        controlAsset: ctrl,
+        meshNode: matchedNode,
+        savedHost: matchedSaved,
+      })
+    }
+
+    const shownOnlineNames = new Set(
+      items.filter((it) => it.online).map((it) => normStatusDeviceName(it.name)),
+    )
+    for (const node of meshNodes) {
+      if (usedNodeIds.has(node.node_id)) continue
+      if (selfNodeId && node.node_id === selfNodeId) continue
+      const norm = normStatusDeviceName(node.name || '')
+      if (!node.online && norm && (shownOnlineNames.has(norm) || onlineMeshNames.has(norm))) continue
+      usedNodeIds.add(node.node_id)
+      const matchedSaved = savedHosts.find(
+        (h) => !usedSavedIds.has(h.id) && (h.nodeId === node.node_id || h.daemonId === node.node_id),
+      )
+      if (matchedSaved) usedSavedIds.add(matchedSaved.id)
+      const isPhone = /android|ios|iphone|pku|phone/i.test(`${node.name || ''} ${node.os || ''}`)
+      items.push({
+        key: `mesh:${node.node_id}`,
+        name: (node.name || node.node_id.slice(0, 12)).trim(),
+        isLocal: false,
+        isAttached: matchesActiveRemote(
+          node.node_id,
+          matchedSaved?.daemonId,
+          matchedSaved?.id,
+          matchedSaved?.activeUrl || matchedSaved?.endpoints[0]?.url,
+        ),
+        isPhone,
+        online: Boolean(node.online),
+        platform: formatPlatformLabel(node.os, isPhone),
+        h264: !isPhone,
+        meshNode: node,
+        savedHost: matchedSaved,
+      })
+    }
+
+    for (const host of savedHosts) {
+      if (usedSavedIds.has(host.id)) continue
+      const norm = normStatusDeviceName(host.name || '')
+      if (norm && shownOnlineNames.has(norm)) continue
+      usedSavedIds.add(host.id)
+      const primaryUrl = host.activeUrl || host.endpoints[0]?.url || ''
+      items.push({
+        key: `saved:${host.id}`,
+        name: host.name || primaryUrl || host.id,
+        isLocal: false,
+        isAttached: matchesActiveRemote(host.nodeId, host.daemonId, host.id, primaryUrl),
+        isPhone: false,
+        online: true,
+        platform: '主机',
+        h264: true,
+        savedHost: host,
+      })
+    }
+
+    return items.sort((a, b) => {
+      if (a.isAttached !== b.isAttached) return a.isAttached ? -1 : 1
+      if (a.isLocal !== b.isLocal) return a.isLocal ? -1 : 1
+      if (a.online !== b.online) return a.online ? -1 : 1
+      if (Boolean(a.controlAsset) !== Boolean(b.controlAsset)) return a.controlAsset ? -1 : 1
+      return a.name.localeCompare(b.name)
+    })
+  }, [activeSpace, controlDevices, meshNodes, meshQuery.data?.node_id, savedHosts])
+
+  const onlineDeviceCount = useMemo(
+    () => unifiedDevices.filter((d) => d.online).length,
+    [unifiedDevices],
+  )
+
+  const handleOpenRemoteDevice = (asset: MoraLinkScreenAsset) => {
+    const phone = isPhoneAsset(asset)
+    setDevicesOpen(false)
+    openVirtualScreenPip({
+      assetId: asset.id,
+      name: asset.name || asset.alias,
+      platform: asset.host_platform ?? undefined,
+      source: asset.source,
+      display: phone ? undefined : 'auto',
+      displayId: phone ? 0 : undefined,
+      isPhone: phone,
+    })
+  }
+
+  const handlePingDevice = async (node: MeshNodeSummary) => {
+    setPingingNodeId(node.node_id)
+    try {
+      const report = await pingMeshNode(node.node_id)
+      const label =
+        typeof report.path_kind === 'object' && report.path_kind && 'Direct' in report.path_kind
+          ? '直连'
+          : typeof report.path_kind === 'object' && report.path_kind && 'Relay' in report.path_kind
+            ? '中继'
+            : '组网'
+      setPingMap((prev) => ({
+        ...prev,
+        [node.node_id]: { label, rttMs: Math.round(report.rtt_ms) },
+      }))
+    } catch (err) {
+      setDevicesError(err instanceof Error ? err.message : `Ping ${node.name} 失败`)
+    } finally {
+      setPingingNodeId('')
+    }
+  }
+
+  const handleSwitchBackToLocal = async () => {
+    setSwitchingKey('__local__')
+    setDevicesError('')
+    try {
+      await switchToLocalSpace()
+      setActiveSpace(activeSpaceSummary())
+      setDevicesOpen(false)
+    } catch (err) {
+      setDevicesError(err instanceof Error ? err.message : '切回本地主机失败')
+    } finally {
+      setSwitchingKey('')
+    }
+  }
+
+  const handleSwitchDeviceHost = async (item: StatusBarDeviceItem) => {
+    setSwitchingKey(item.key)
+    setDevicesError('')
+    try {
+      if (item.meshNode) {
+        await switchToMeshNode({
+          nodeId: item.meshNode.node_id,
+          name: item.meshNode.name || item.name,
+        })
+      } else if (item.savedHost) {
+        await switchToSavedHost(item.savedHost)
+      }
+      setActiveSpace(activeSpaceSummary())
+      setDevicesOpen(false)
+    } catch (err) {
+      setDevicesError(err instanceof Error ? err.message : `切换主机失败`)
+    } finally {
+      setSwitchingKey('')
+    }
+  }
+  const quickNavItems = useMemo(
+    () => buildSidebarNavItems(pluginsQuery.data?.plugins ?? [], appsQuery.data?.items ?? []),
+    [appsQuery.data?.items, pluginsQuery.data?.plugins],
+  )
+  const runningEmbedKeys = useMemo(
+    () => new Set(embedPool.instances.map((i) => i.entryKey)),
+    [embedPool.instances],
+  )
+
+  const handleOpenQuickNavItem = (item: SidebarPluginNavItem) => {
+    setUiLauncherOpen(false)
+    if (item.openMode === 'external') {
+      void openExternalUrl(item.lanUrl || item.url).catch(() => {})
+      return
+    }
+    void navigate({ to: '/ext', search: { id: item.entryKey } })
+  }
+
   if (!visible) return null
 
   const showDockedPip = virtualScreen.pipOpen && virtualScreen.pipMinimized
@@ -238,23 +638,200 @@ export function DesktopStatusBar() {
 
         <span className="h-3 w-px shrink-0 bg-border/80" aria-hidden />
 
-        <button
-          type="button"
-          title={meshSummary.title}
-          onClick={() => {
-            void navigate({ to: '/settings', search: { tab: 'devices' } })
-          }}
-          className={`inline-flex h-5 max-w-[170px] items-center gap-1.5 rounded px-1.5 text-[11px] leading-none transition-colors ${toneClass(meshSummary.tone)}`}
-        >
-          <span
-            className={`size-1.5 shrink-0 rounded-full ${
-              meshSummary.online ? 'bg-status-online' : 'bg-muted-foreground/40'
-            }`}
-            aria-hidden
-          />
-          <Network size={11} strokeWidth={1.7} className="shrink-0 opacity-80" />
-          <span className="truncate">{meshSummary.label}</span>
-        </button>
+        <div ref={devicesRef} className="relative flex items-center">
+          <button
+            type="button"
+            aria-expanded={devicesOpen}
+            title={`${meshSummary.title}（点击拉起设备列表）`}
+            onClick={() => setDevicesOpen((v) => !v)}
+            className={`inline-flex h-5 max-w-[170px] items-center gap-1.5 rounded px-1.5 text-[11px] leading-none transition-colors ${toneClass(meshSummary.tone)} ${devicesOpen ? 'bg-sidebar-accent text-foreground' : ''}`}
+          >
+            <span
+              className={`size-1.5 shrink-0 rounded-full ${
+                meshSummary.online ? 'bg-status-online' : 'bg-muted-foreground/40'
+              }`}
+              aria-hidden
+            />
+            <Network size={11} strokeWidth={1.7} className="shrink-0 opacity-80" />
+            <span className="truncate">{meshSummary.label}</span>
+          </button>
+
+          {devicesOpen ? (
+            <div
+              className="absolute bottom-full left-0 z-50 mb-1.5 w-[356px] overflow-hidden rounded-lg border border-border bg-popover text-popover-foreground shadow-xl"
+              role="region"
+              aria-label="设备与远程操控列表"
+            >
+              <div className="flex items-center justify-between border-b border-border px-3 py-2">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <Network size={12} className="shrink-0 text-muted-foreground" />
+                  <span className="truncate text-xs font-medium text-foreground">
+                    设备与远程操控（{onlineDeviceCount} 在线）
+                  </span>
+                </div>
+                <div className="flex shrink-0 items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={devicesLoading}
+                    title="刷新设备列表"
+                    onClick={() => void refreshStatusBarDevices(true)}
+                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50"
+                  >
+                    <RefreshCw size={11} className={devicesLoading ? 'animate-spin' : ''} />
+                    <span>刷新</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDevicesOpen(false)
+                      void navigate({ to: '/settings', search: { tab: 'devices' } })
+                    }}
+                    className="text-[11px] text-muted-foreground transition-colors hover:text-foreground"
+                  >
+                    设备管理
+                  </button>
+                </div>
+              </div>
+
+              {devicesError ? (
+                <div className="border-b border-border bg-destructive/10 px-3 py-1.5 text-[11px] text-destructive">
+                  {devicesError}
+                </div>
+              ) : null}
+
+              {devicesLoading && unifiedDevices.length === 0 ? (
+                <p className="px-3 py-4 text-center text-xs text-muted-foreground">正在加载设备列表…</p>
+              ) : unifiedDevices.length === 0 ? (
+                <div className="flex flex-col items-center gap-2 px-3 py-4 text-center">
+                  <p className="text-xs text-muted-foreground">暂无在线组网或可远控设备</p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDevicesOpen(false)
+                      void navigate({ to: '/settings', search: { tab: 'devices' } })
+                    }}
+                    className="rounded border border-border px-2.5 py-1 text-[11px] text-foreground transition-colors hover:bg-accent"
+                  >
+                    前往配对与组网设置
+                  </button>
+                </div>
+              ) : (
+                <ul className="max-h-72 divide-y divide-border overflow-y-auto">
+                  {unifiedDevices.map((item) => {
+                    const ping = item.meshNode ? pingMap[item.meshNode.node_id] : undefined
+                    const canRemote = Boolean(item.controlAsset && item.controlAsset.online)
+                    const canSwitch = !item.isLocal && Boolean((item.meshNode && item.meshNode.online) || item.savedHost)
+                    const canPing = Boolean(item.meshNode && item.meshNode.online && !item.isLocal)
+                    const metaParts = [
+                      item.platform,
+                      item.h264 && item.controlAsset ? 'H.264' : item.isPhone ? '手机远控' : '',
+                      item.meshNode ? 'Mesh' : '',
+                      ping ? `${ping.label} ${ping.rttMs}ms` : '',
+                    ].filter(Boolean)
+
+                    return (
+                      <li
+                        key={item.key}
+                        className="flex items-center justify-between gap-2 px-3 py-2 transition-colors hover:bg-accent/40"
+                      >
+                        <div className="flex min-w-0 flex-1 items-center gap-2">
+                          <span
+                            className={`size-1.5 shrink-0 rounded-full ${
+                              item.online ? 'bg-status-online' : 'bg-muted-foreground/40'
+                            }`}
+                            aria-hidden
+                          />
+                          {item.isPhone ? (
+                            <Smartphone size={13} className="shrink-0 text-muted-foreground" />
+                          ) : item.isLocal ? (
+                            <Server size={13} className="shrink-0 text-brand" />
+                          ) : (
+                            <Laptop size={13} className="shrink-0 text-muted-foreground" />
+                          )}
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5">
+                              <span className="truncate text-xs font-medium text-foreground">
+                                {item.name}
+                              </span>
+                              {item.isAttached ? (
+                                <span className="shrink-0 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium leading-none text-emerald-500">
+                                  已接入
+                                </span>
+                              ) : item.isLocal ? (
+                                <span className="shrink-0 rounded bg-brand/15 px-1 py-0.5 text-[10px] font-medium leading-none text-brand">
+                                  本机
+                                </span>
+                              ) : !item.online ? (
+                                <span className="shrink-0 rounded bg-muted px-1 py-0.5 text-[10px] leading-none text-muted-foreground">
+                                  离线
+                                </span>
+                              ) : null}
+                            </div>
+                            {metaParts.length > 0 ? (
+                              <p className="truncate text-[10.5px] text-muted-foreground">
+                                {metaParts.join(' · ')}
+                              </p>
+                            ) : null}
+                          </div>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-1">
+                          {canPing && item.meshNode ? (
+                            <button
+                              type="button"
+                              title="Ping 测速"
+                              disabled={pingingNodeId === item.meshNode.node_id}
+                              onClick={() => void handlePingDevice(item.meshNode!)}
+                              className="inline-flex h-6 items-center rounded border border-border/80 px-1.5 text-[10.5px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50"
+                            >
+                              <Activity
+                                size={11}
+                                className={pingingNodeId === item.meshNode.node_id ? 'animate-pulse' : ''}
+                              />
+                            </button>
+                          ) : null}
+                          {canRemote && item.controlAsset ? (
+                            <button
+                              type="button"
+                              onClick={() => handleOpenRemoteDevice(item.controlAsset!)}
+                              className={
+                                item.isLocal && !activeSpace.isRemote
+                                  ? 'inline-flex h-6 items-center gap-1 rounded border border-border px-2 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground'
+                                  : 'inline-flex h-6 items-center gap-1 rounded bg-foreground px-2 text-[11px] font-medium text-background transition-opacity hover:opacity-90'
+                              }
+                            >
+                              <MonitorPlay size={11} />
+                              <span>远控</span>
+                            </button>
+                          ) : null}
+                          {item.isAttached && activeSpace.isRemote ? (
+                            <button
+                              type="button"
+                              disabled={switchingKey !== ''}
+                              onClick={() => void handleSwitchBackToLocal()}
+                              className="inline-flex h-6 items-center rounded border border-border px-2 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50"
+                            >
+                              {switchingKey === '__local__' ? '切换中…' : '切回本地'}
+                            </button>
+                          ) : canSwitch ? (
+                            <button
+                              type="button"
+                              disabled={switchingKey === item.key}
+                              onClick={() => void handleSwitchDeviceHost(item)}
+                              className="inline-flex h-6 items-center rounded border border-border px-2 text-[11px] text-foreground transition-colors hover:bg-accent disabled:opacity-50"
+                            >
+                              {switchingKey === item.key ? '接入中…' : '接入'}
+                            </button>
+                          ) : null}
+                        </div>
+                      </li>
+                    )
+                  })}
+                </ul>
+              )}
+            </div>
+          ) : null}
+        </div>
 
         {runtimeSummary.defaultModel ? (
           <>
@@ -302,16 +879,6 @@ export function DesktopStatusBar() {
                     <span className="text-xs font-medium text-foreground">
                       运行中任务（{runtimeSummary.activeCount}）
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setRunsOpen(false)
-                        void navigate({ to: '/kanban', search: { mode: 'runtime' } })
-                      }}
-                      className="text-[11px] text-muted-foreground transition-colors hover:text-foreground"
-                    >
-                      打开总览
-                    </button>
                   </div>
                   {runtimeSummary.activeRuns.length === 0 ? (
                     <p className="px-3 py-3 text-xs text-muted-foreground">
@@ -454,6 +1021,204 @@ export function DesktopStatusBar() {
           </button>
         ) : null}
 
+        {/* Quick UI Panel Launcher */}
+        <div ref={launcherRef} className="relative flex items-center">
+          <button
+            type="button"
+            aria-expanded={uiLauncherOpen}
+            title={`快速唤起 UI 面板与内嵌应用（当前：${pageCtx.title}）`}
+            onClick={() => toggleUiLauncher()}
+            className={`inline-flex h-5 items-center gap-1 rounded px-1.5 text-[11px] leading-none transition-colors ${
+              uiLauncherOpen
+                ? 'bg-sidebar-accent font-medium text-foreground'
+                : 'text-muted-foreground hover:bg-sidebar-accent hover:text-foreground'
+            }`}
+          >
+            <LayoutGrid size={11} strokeWidth={1.7} className="shrink-0" />
+            <span>UI 面板</span>
+            {quickNavItems.length > 0 ? (
+              <span className="rounded bg-muted/80 px-1 py-0.5 font-mono text-[9.5px] tabular-nums text-foreground">
+                {quickNavItems.length}
+              </span>
+            ) : null}
+          </button>
+
+          {uiLauncherOpen ? (
+            <div
+              role="region"
+              aria-label="快速唤起 UI 面板"
+              className="absolute bottom-full right-0 z-50 mb-1.5 w-80 overflow-hidden rounded-lg border border-border bg-popover text-popover-foreground shadow-2xl"
+            >
+              {/* Live Current Page Banner */}
+              <div className="flex items-center justify-between gap-2 border-b border-border bg-muted/30 px-3 py-2">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <MapPin size={12} className="shrink-0 text-violet-500" />
+                  <div className="min-w-0">
+                    <p className="truncate text-[11.5px] font-medium text-foreground">
+                      {pageCtx.title}
+                    </p>
+                    <p className="truncate font-mono text-[10px] text-muted-foreground">
+                      {pageCtx.embedded?.url || pageCtx.pathname}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUiLauncherOpen(false)
+                    setGlobalCopilotDrawerOpen(true)
+                  }}
+                  className="inline-flex h-6 shrink-0 items-center gap-1 rounded bg-violet-500/15 px-2 text-[10.5px] font-medium text-violet-600 transition-colors hover:bg-violet-500/25 dark:text-violet-300"
+                >
+                  <Sparkles size={10.5} />
+                  <span>问 AI</span>
+                </button>
+              </div>
+
+              {/* Embedded / Nav Plugin UIs */}
+              <div className="border-b border-border/80 px-3 py-2">
+                <div className="mb-1.5 flex items-center justify-between">
+                  <span className="text-[10.5px] font-medium text-muted-foreground">
+                    已挂载 UI 应用
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUiLauncherOpen(false)
+                      setNavModalOpen(true)
+                    }}
+                    className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10.5px] text-muted-foreground hover:bg-accent hover:text-foreground"
+                  >
+                    <Plus size={10.5} />
+                    <span>新建</span>
+                  </button>
+                </div>
+                {quickNavItems.length === 0 ? (
+                  <p className="py-1 text-[11px] text-muted-foreground">
+                    暂无外挂 UI 应用，点击右上角「新建」即可挂载。
+                  </p>
+                ) : (
+                  <div className="max-h-40 space-y-1 overflow-y-auto">
+                    {quickNavItems.map((item) => {
+                      const isActive =
+                        pageCtx.pathname.startsWith('/ext') &&
+                        pageCtx.search.id === item.entryKey
+                      const isRunning = runningEmbedKeys.has(item.entryKey)
+                      return (
+                        <button
+                          key={item.entryKey}
+                          type="button"
+                          onClick={() => handleOpenQuickNavItem(item)}
+                          className={`flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left transition-colors ${
+                            isActive
+                              ? 'bg-accent text-foreground'
+                              : 'hover:bg-accent/60 text-foreground'
+                          }`}
+                        >
+                          <div className="flex min-w-0 items-center gap-2">
+                            <AppTileIcon
+                              size="sm"
+                              item={{
+                                title: item.title,
+                                kind: 'web',
+                                target: item.url,
+                                lan_url: item.lanUrl,
+                                icon_kind: item.iconKind,
+                                icon_value: item.iconValue,
+                                accent_color: item.accentColor,
+                              }}
+                            />
+                            <div className="min-w-0">
+                              <p className="truncate text-xs font-medium">{item.title}</p>
+                              <p className="truncate font-mono text-[10px] text-muted-foreground">
+                                {item.lanUrl || item.url}
+                              </p>
+                            </div>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1">
+                            {isActive ? (
+                              <span className="rounded bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-medium text-violet-600 dark:text-violet-300">
+                                当前
+                              </span>
+                            ) : isRunning ? (
+                              <span
+                                className="size-1.5 rounded-full bg-status-online"
+                                title="后台保活运行中"
+                              />
+                            ) : null}
+                          </div>
+                        </button>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Built-in Workbench Panels */}
+              <div className="px-3 py-2">
+                <p className="mb-1.5 text-[10.5px] font-medium text-muted-foreground">
+                  工作台常用视图
+                </p>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {[
+                    { label: '消息', to: '/' as const, icon: MessageSquare, active: pageCtx.routeKind === 'chat' },
+                    { label: '资料库', to: '/library' as const, icon: BookOpen, active: pageCtx.routeKind === 'library' },
+                    { label: '文件', to: '/files' as const, icon: Folder, active: pageCtx.routeKind === 'files' },
+                    { label: '应用中心', to: '/apps' as const, icon: LayoutGrid, active: pageCtx.routeKind === 'apps' },
+                    { label: '插件能力', to: '/plugins' as const, icon: Puzzle, active: pageCtx.routeKind === 'plugins' },
+                  ].map((entry) => {
+                    const Icon = entry.icon
+                    return (
+                      <button
+                        key={entry.to}
+                        type="button"
+                        onClick={() => {
+                          setUiLauncherOpen(false)
+                          void navigate({ to: entry.to })
+                        }}
+                        className={`flex items-center gap-1.5 rounded-md border px-2 py-1.5 text-[11px] transition-colors ${
+                          entry.active
+                            ? 'border-violet-500/40 bg-violet-500/10 font-medium text-foreground'
+                            : 'border-border/70 bg-background/60 text-muted-foreground hover:bg-accent hover:text-foreground'
+                        }`}
+                      >
+                        <Icon size={11.5} className="shrink-0" />
+                        <span className="truncate">{entry.label}</span>
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+            </div>
+          ) : null}
+        </div>
+
+        {/* Global AI Copilot Drawer Trigger with live current-page awareness */}
+        <button
+          type="button"
+          aria-pressed={copilotOpen}
+          title={`唤起 AI 副驾驶 · 当前页面：${pageCtx.title} (${isMac ? '⌘J' : 'Ctrl+J'})`}
+          onClick={() => toggleGlobalCopilotDrawer()}
+          className={`inline-flex h-5 max-w-[190px] items-center gap-1 rounded px-1.5 text-[11px] leading-none transition-colors ${
+            copilotOpen || pageCtx.embedded?.activeLease
+              ? 'bg-violet-500/15 font-medium text-violet-600 hover:bg-violet-500/25 dark:text-violet-300'
+              : 'text-muted-foreground hover:bg-sidebar-accent hover:text-foreground'
+          }`}
+        >
+          {pageCtx.embedded?.activeLease ? (
+            <span className="size-1.5 shrink-0 animate-pulse rounded-full bg-violet-500" aria-hidden />
+          ) : (
+            <Sparkles size={11} strokeWidth={1.8} className="shrink-0" />
+          )}
+          <span className="shrink-0">AI</span>
+          <span className="hidden truncate text-[10px] opacity-80 xl:inline">
+            · {pageCtx.title}
+          </span>
+          <span className="hidden shrink-0 font-mono text-[9.5px] opacity-65 lg:inline">
+            {isMac ? '⌘J' : '^J'}
+          </span>
+        </button>
+
         <button
           type="button"
           title={`打开命令面板 (${isMac ? '⌘K' : 'Ctrl+K'})`}
@@ -464,6 +1229,20 @@ export function DesktopStatusBar() {
           <span className="font-mono text-[10px]">{isMac ? '⌘K' : 'Ctrl+K'}</span>
         </button>
       </div>
+
+      <NavPluginModal
+        open={navModalOpen}
+        onClose={() => setNavModalOpen(false)}
+        onCreated={(plugin) => {
+          setNavModalOpen(false)
+          if (plugin.status.nav_entry?.open_mode === 'embed') {
+            void navigate({
+              to: '/ext',
+              search: { id: makeSidebarEntryKey('plugin', plugin.manifest.id) },
+            })
+          }
+        }}
+      />
     </footer>
   )
 }

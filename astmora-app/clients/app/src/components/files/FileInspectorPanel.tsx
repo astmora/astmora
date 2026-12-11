@@ -2,7 +2,6 @@ import { Link } from '@tanstack/react-router'
 import {
   BookOpen,
   Camera,
-  CircleDot,
   Copy,
   History,
   Info,
@@ -427,27 +426,6 @@ export function FileInspectorPanel({
         {!loading && meta && tab === 'relations' && (
           <div className="space-y-4">
             <section className="space-y-2">
-              <div className="flex items-center gap-1.5 font-medium text-foreground">
-                <CircleDot size={13} className="text-status-running" />
-                <span>关联问题与需求 ({meta.relations.issues.length})</span>
-              </div>
-              {meta.relations.issues.length === 0 ? (
-                <p className="text-muted-foreground">暂无关联工单</p>
-              ) : (
-                meta.relations.issues.map((iss) => (
-                  <Link
-                    key={iss.task_id ?? iss.id}
-                    to="/kanban"
-                    search={{ task: String(iss.seq ?? iss.id) }}
-                    className="block rounded-lg border border-border bg-card/50 p-2 hover:bg-accent"
-                  >
-                    <div className="font-medium text-foreground">#{iss.seq ?? iss.id} {iss.title}</div>
-                    <div className="text-[10.5px] text-muted-foreground">{iss.kind} · {iss.status}</div>
-                  </Link>
-                ))
-              )}
-            </section>
-            <section className="space-y-2 border-t border-border pt-3">
               <div className="flex items-center gap-1.5 font-medium text-foreground">
                 <BookOpen size={13} className="text-sky-400" />
                 <span>关联资料库文档 ({meta.relations.kb_docs.length})</span>

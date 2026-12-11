@@ -3,16 +3,40 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 
 import {
+  buildAvcCRecord,
+  buildFmp4InitSegment,
+  buildFmp4MediaSegment,
+  codecStringFromSps,
+  parseAnnexBAu,
+} from './src/lib/h264-fmp4.ts'
+import {
+  computeControlReconnectDelayMs,
+  extractH264CodecString,
+  isH264WsPacket,
+  parseH264WsPacket,
+  resolveEffectiveControlFps,
+  VIDEO_FLAG_KEYFRAME,
+  WS_BIN_H264_MAGIC,
+} from './src/lib/h264-stream.ts'
+import {
+  buildRemoteControlWindowUrl,
   clampPipRect,
   closeVirtualScreenPip,
+  DEFAULT_DESKTOP_PIP_SIZE,
+  DEFAULT_PHONE_PIP_SIZE,
   dockVirtualScreenToWorkbench,
+  ensureVirtualScreenPipOrientation,
   getVirtualScreenState,
   isPhoneAsset,
   isScreenCapableAsset,
   mapClientPointToScreen,
+  mergeScreenAssets,
   normalizeVirtualSession,
   OPEN_WORKBENCH_VIRTUAL_SCREEN_EVENT,
   openVirtualScreenPip,
+  resolvePipSizeForKind,
+  setVirtualScreenPipGeometry,
+  setVirtualScreenPipPosition,
   setVirtualScreenTarget,
   startVirtualScreen,
   stopVirtualScreen,
@@ -33,6 +57,14 @@ const pipSource = readFileSync(
 )
 const paneSource = readFileSync(
   new URL('./src/components/workbench-virtual-screen-pane.tsx', import.meta.url),
+  'utf8',
+)
+const stageSource = readFileSync(
+  new URL('./src/components/virtual-screen-stage.tsx', import.meta.url),
+  'utf8',
+)
+const playerSource = readFileSync(
+  new URL('./src/lib/web-h264-player.ts', import.meta.url),
   'utf8',
 )
 
@@ -98,6 +130,18 @@ test('mapClientPointToScreen maps landscape and portrait canvas rects accurately
     x: 720,
     y: 1600,
   })
+
+  // Cover & contain fit modes map accurately when container aspect differs from video aspect
+  // 1920x1080 rendered with object-cover inside a taller 960x720 rect (scale=720/1080=0.6667, renderedW=1280, offsetX=-160)
+  assert.deepEqual(
+    mapClientPointToScreen(480, 360, { left: 0, top: 0, width: 960, height: 720 }, 1920, 1080, 'cover'),
+    { x: 960, y: 540 },
+  )
+  // Left edge of cover container (clientX=0) maps to cropped x=240 (160 / 1280 * 1919)
+  assert.deepEqual(
+    mapClientPointToScreen(0, 0, { left: 0, top: 0, width: 960, height: 720 }, 1920, 1080, 'cover'),
+    { x: 240, y: 0 },
+  )
 
   // Invalid / zero rects safely return null
   assert.equal(mapClientPointToScreen(10, 10, { left: 0, top: 0, width: 0, height: 100 }, 1920, 1080), null)
@@ -196,4 +240,186 @@ test('virtual screen stream stays disabled until explicitly started and handles 
   assert.equal(getVirtualScreenState().streamEnabled, false)
 
   stopVirtualScreen()
+})
+
+test('H.264 WS packet parser and SPS avc1 codec extraction handle Annex-B keyframes cleanly', () => {
+  // Build a synthetic packet matching astmora-control `H264VideoFrame::encode_ws_packet`
+  // SPS NAL (type 7): profile=0x64 (High), constraints=0x00, level=0x2a (4.2) -> avc1.64002a
+  const annexB = new Uint8Array([
+    0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x2a, 0xac, 0xd9,
+    0x00, 0x00, 0x00, 0x01, 0x68, 0xeb, 0xe3, 0xcb,
+    0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84,
+  ])
+  const buf = new ArrayBuffer(14 + annexB.length)
+  const view = new DataView(buf)
+  view.setUint8(0, WS_BIN_H264_MAGIC)
+  view.setUint8(1, VIDEO_FLAG_KEYFRAME)
+  view.setUint16(2, 1920, false)
+  view.setUint16(4, 1080, false)
+  view.setUint32(6, 0, false)
+  view.setUint32(10, 1_500_000, false)
+  new Uint8Array(buf, 14).set(annexB)
+
+  assert.equal(isH264WsPacket(buf), true)
+  const pkt = parseH264WsPacket(buf)
+  assert.ok(pkt)
+  assert.equal(pkt.keyframe, true)
+  assert.equal(pkt.width, 1920)
+  assert.equal(pkt.height, 1080)
+  assert.equal(pkt.ptsUs, 1_500_000)
+  assert.equal(extractH264CodecString(pkt.data), 'avc1.64002a')
+
+  // Raw JPEG SOI (0xFF 0xD8) must not be misclassified as H.264
+  const jpeg = new Uint8Array(32)
+  jpeg[0] = 0xff
+  jpeg[1] = 0xd8
+  assert.equal(isH264WsPacket(jpeg.buffer), false)
+
+  // Reconnect backoff stays capped and continuous
+  assert.equal(computeControlReconnectDelayMs(0), 700)
+  assert.equal(computeControlReconnectDelayMs(10), 8000)
+})
+
+test('mergeScreenAssets prefers native astmora-control devices and deduplicates MoraLink overlaps', () => {
+  const controlWin = {
+    id: 'mesh-win-id',
+    kind: 'desktop',
+    name: 'DESKTOP-SK8HL3A',
+    alias: 'DESKTOP-SK8HL3A',
+    host_platform: 'windows',
+    online: true,
+    h264_supported: true,
+    actions: [{ name: 'screen.capture' }],
+  }
+  const mlWinDup = {
+    id: 'ml-win-id',
+    kind: 'desktop',
+    name: 'DESKTOP-SK8HL3A',
+    alias: '',
+    host_platform: 'windows',
+    online: true,
+    actions: [{ name: 'screen.capture' }],
+  }
+  const mlPhone = {
+    id: 'ml-phone-id',
+    kind: 'phone',
+    name: 'PKU110',
+    alias: '',
+    host_platform: 'android',
+    online: true,
+    actions: [{ name: 'screen.capture' }],
+  }
+
+  const merged = mergeScreenAssets([controlWin], [mlWinDup, mlPhone])
+  assert.equal(merged.length, 2)
+  assert.equal(merged[0].id, 'mesh-win-id')
+  assert.equal(merged[0].source, 'control')
+  assert.equal(merged[1].id, 'ml-phone-id')
+  assert.equal(merged[1].source, 'moralink')
+
+  // Stage wires native /api/control/devices stream + dual-backend WebH264Player (WebCodecs + HTTP MSE)
+  assert.match(stageSource, /\/api\/control\/devices\//)
+  assert.match(stageSource, /new WebH264Player\(/)
+  assert.match(playerSource, /new VideoDecoder\(/)
+  assert.match(playerSource, /addSourceBuffer/)
+  assert.match(paneSource, /\/api\/control\/devices/)
+})
+
+test('Annex-B to fMP4 MSE muxer and H.264 FPS normalization produce valid ISO BMFF boxes', () => {
+  const annexB = new Uint8Array([
+    0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x2a, 0xac, 0xd9,
+    0x00, 0x00, 0x00, 0x01, 0x68, 0xeb, 0xe3, 0xcb,
+    0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21,
+  ])
+  const parsed = parseAnnexBAu(annexB)
+  assert.ok(parsed.sps)
+  assert.ok(parsed.pps)
+  assert.equal(parsed.hasIdr, true)
+  assert.equal(parsed.hasVcl, true)
+  assert.equal(codecStringFromSps(parsed.sps), 'avc1.64002a')
+  assert.equal(parsed.avccSample.length, 4 + 4)
+
+  const avcC = buildAvcCRecord(parsed.sps, parsed.pps)
+  assert.equal(avcC[0], 1)
+  assert.equal(avcC[1], 0x64)
+  // High Profile (0x64) includes 4 ISO/IEC 14496-15 extension bytes (4:2:0, 8-bit, 0 spsExt)
+  assert.equal(avcC.length, 11 + parsed.sps.length + parsed.pps.length + 4)
+  assert.deepEqual(Array.from(avcC.subarray(avcC.length - 4)), [0xfd, 0xf8, 0xf8, 0x00])
+
+  // Baseline Profile (0x42) omits High-profile extension bytes
+  const baselineSps = new Uint8Array([0x67, 0x42, 0xe0, 0x1f, 0x8d])
+  const baselineAvcC = buildAvcCRecord(baselineSps, parsed.pps)
+  assert.equal(baselineAvcC.length, 11 + baselineSps.length + parsed.pps.length)
+
+  const initSeg = buildFmp4InitSegment(parsed.sps, parsed.pps, 1920, 1080)
+  assert.equal(String.fromCharCode(...initSeg.subarray(4, 8)), 'ftyp')
+
+  const mediaSeg = buildFmp4MediaSegment(1, 0n, 3000, parsed.avccSample, true)
+  assert.equal(String.fromCharCode(...mediaSeg.subarray(4, 8)), 'moof')
+  assert.equal(String.fromCharCode(...mediaSeg.subarray(104, 108)), 'mdat')
+
+  // Legacy 5fps JPEG default must promote to 30fps for H.264 while preserving explicit 15/30/60/120
+  assert.equal(resolveEffectiveControlFps(5, true), 30)
+  assert.equal(resolveEffectiveControlFps(15, true), 15)
+  assert.equal(resolveEffectiveControlFps(60, true), 60)
+  assert.equal(resolveEffectiveControlFps(120, true), 120)
+  assert.equal(resolveEffectiveControlFps(5, false), 5)
+
+  // NAL type 12 (Filler Data / 0xFF CBR stuffing) must be stripped from AVCC samples
+  const withFiller = new Uint8Array([
+    0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x22,
+    0x00, 0x00, 0x00, 0x01, 0x0c, 0xff, 0xff, 0xff, 0xff, 0x80,
+  ])
+  const parsedFiller = parseAnnexBAu(withFiller)
+  assert.equal(parsedFiller.hasVcl, true)
+  assert.equal(parsedFiller.avccSample.length, 4 + 3)
+})
+
+test('Web PiP orientation auto-healing, independent desktop/phone sizes, and full-window Web URL', () => {
+  // Desktop must never stay trapped in a 280x500 vertical Phone box
+  assert.deepEqual(resolvePipSizeForKind({ width: 280, height: 500 }, false), DEFAULT_DESKTOP_PIP_SIZE)
+  // Phone must never stay trapped in a wide 720x450 Desktop box
+  assert.deepEqual(resolvePipSizeForKind({ width: 720, height: 450 }, true), DEFAULT_PHONE_PIP_SIZE)
+  // Valid custom sizes are preserved
+  assert.deepEqual(resolvePipSizeForKind({ width: 880, height: 540 }, false), { width: 880, height: 540 })
+  assert.deepEqual(resolvePipSizeForKind({ width: 360, height: 660 }, true), { width: 360, height: 660 })
+
+  // Opening Phone then dragging position then opening Desktop keeps Desktop landscape
+  openVirtualScreenPip({ assetId: 'phone-1', name: 'PKU110', isPhone: true, forceInlinePip: true })
+  assert.equal(getVirtualScreenState().pipSize.width < getVirtualScreenState().pipSize.height, true)
+  setVirtualScreenPipPosition({ x: 80, y: 80 })
+  openVirtualScreenPip({ assetId: 'desk-1', name: 'workstation', isPhone: false, forceInlinePip: true })
+  assert.equal(getVirtualScreenState().pipSize.width > getVirtualScreenState().pipSize.height, true)
+
+  // Manually poison state with portrait size and verify ensureVirtualScreenPipOrientation heals Desktop
+  setVirtualScreenPipGeometry({ x: 100, y: 100 }, { width: 280, height: 500 }, true)
+  assert.equal(getVirtualScreenState().pipSize.width, 280)
+  ensureVirtualScreenPipOrientation(false)
+  assert.equal(getVirtualScreenState().pipSize.width >= DEFAULT_DESKTOP_PIP_SIZE.width, true)
+  assert.equal(getVirtualScreenState().pipSize.width > getVirtualScreenState().pipSize.height, true)
+  closeVirtualScreenPip()
+
+  // Web full-window studio URL builder preserves asset, source, and display params
+  const url = buildRemoteControlWindowUrl(
+    {
+      assetId: 'desk-1',
+      name: 'DESKTOP-SK8HL3A',
+      isPhone: false,
+      platform: 'windows',
+      source: 'control',
+      display: '\\\\.\\DISPLAY2',
+    },
+    'http://192.168.31.110:3000',
+  )
+  assert.equal(
+    url,
+    'http://192.168.31.110:3000/?remote_window=1&assetId=desk-1&name=DESKTOP-SK8HL3A&isPhone=0&platform=windows&source=control&display=%5C%5C.%5CDISPLAY2',
+  )
+
+  // Stage hooks H.264 fatal error -> automatic JPEG fallback & autoplay-blocked resume overlay
+  assert.match(stageSource, /setForceJpegFallback\(true\)/)
+  assert.match(stageSource, /onAutoplayBlocked/)
+  assert.match(stageSource, /点击画面恢复实时播放/)
+  // PiP allows Web pop-out to full-featured studio tab (not restricted to Tauri only)
+  assert.match(pipSource, /在新标签页打开全功能远控/)
 })

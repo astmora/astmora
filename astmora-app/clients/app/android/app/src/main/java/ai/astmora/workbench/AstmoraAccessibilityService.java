@@ -1,9 +1,12 @@
 package ai.astmora.workbench;
 
+import ai.astmora.control.AndroidControlExecutor;
+import ai.astmora.control.ControlAccessibilityEngine;
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.AccessibilityServiceInfo;
 import android.accessibilityservice.GestureDescription;
 import android.content.Context;
+import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.Path;
 import android.graphics.Rect;
@@ -12,11 +15,13 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
+import android.util.SparseArray;
 import android.view.Display;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityManager;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
+import java.util.List;
 
 import com.google.mlkit.vision.common.InputImage;
 import com.google.mlkit.vision.text.Text;
@@ -52,6 +57,39 @@ public class AstmoraAccessibilityService extends AccessibilityService {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable syncImeBoundsRunnable = this::syncImeWindowBounds;
     private volatile boolean regionOcrRunning;
+    private final ControlAccessibilityEngine.Host controlHost = new ControlAccessibilityEngine.Host() {
+        @Override
+        public AccessibilityService getService() {
+            return AstmoraAccessibilityService.this;
+        }
+
+        @Override
+        public String getCurrentForegroundPackage() {
+            return currentForegroundPackage();
+        }
+
+        @Override
+        public void performTap(int x, int y, int durationMs) {
+            int clampedDur = Math.max(20, Math.min(durationMs, 1500));
+            Path path = new Path();
+            path.moveTo(x, y);
+            path.lineTo(x, y);
+            GestureDescription.StrokeDescription stroke =
+                new GestureDescription.StrokeDescription(path, 0, clampedDur);
+            dispatchGesture(new GestureDescription.Builder().addStroke(stroke).build(), null, null);
+        }
+
+        @Override
+        public void performSwipe(int x0, int y0, int x1, int y1, int durationMs) {
+            int clampedDur = Math.max(40, Math.min(durationMs, 1500));
+            Path path = new Path();
+            path.moveTo(x0, y0);
+            path.lineTo(x1, y1);
+            GestureDescription.StrokeDescription stroke =
+                new GestureDescription.StrokeDescription(path, 0, clampedDur);
+            dispatchGesture(new GestureDescription.Builder().addStroke(stroke).build(), null, null);
+        }
+    };
 
     public static String currentForegroundPackage() {
         return latestForegroundPackage == null ? "" : latestForegroundPackage;
@@ -592,6 +630,7 @@ public class AstmoraAccessibilityService extends AccessibilityService {
     protected void onServiceConnected() {
         instance = this;
         super.onServiceConnected();
+        ControlAccessibilityEngine.attach(controlHost);
         handler.post(syncImeBoundsRunnable);
     }
 
@@ -601,8 +640,10 @@ public class AstmoraAccessibilityService extends AccessibilityService {
         int type = event.getEventType();
         if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             CharSequence pkg = event.getPackageName();
-            if (pkg != null && pkg.length() > 0) {
-                latestForegroundPackage = pkg.toString();
+            if (pkg != null && pkg.length() > 0 && isEventOnDefaultDisplay(event)) {
+                String pkgStr = pkg.toString();
+                latestForegroundPackage = pkgStr;
+                AndroidControlExecutor.notifyMainForegroundAsync(pkgStr);
             }
         }
         if (type == AccessibilityEvent.TYPE_WINDOWS_CHANGED
@@ -610,6 +651,46 @@ public class AstmoraAccessibilityService extends AccessibilityService {
             handler.removeCallbacks(syncImeBoundsRunnable);
             handler.postDelayed(syncImeBoundsRunnable, 60L);
         }
+    }
+
+    private boolean isEventOnDefaultDisplay(AccessibilityEvent event) {
+        if (event == null) return false;
+        if (Build.VERSION.SDK_INT >= 33) {
+            int wid = event.getWindowId();
+            if (wid >= 0) {
+                try {
+                    SparseArray<List<AccessibilityWindowInfo>> byDisplay = getWindowsOnAllDisplays();
+                    if (byDisplay != null) {
+                        List<AccessibilityWindowInfo> mainWins = byDisplay.get(Display.DEFAULT_DISPLAY);
+                        if (mainWins != null) {
+                            for (AccessibilityWindowInfo w : mainWins) {
+                                if (w != null && w.getId() == wid) {
+                                    return true;
+                                }
+                            }
+                            return false;
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        AccessibilityNodeInfo src = event.getSource();
+        if (src != null) {
+            try {
+                AccessibilityWindowInfo w = src.getWindow();
+                if (w != null && Build.VERSION.SDK_INT >= 30) {
+                    return w.getDisplayId() == Display.DEFAULT_DISPLAY;
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                try {
+                    src.recycle();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return true;
     }
 
     private void syncImeWindowBounds() {
@@ -629,9 +710,17 @@ public class AstmoraAccessibilityService extends AccessibilityService {
     public void onInterrupt() {}
 
     @Override
+    public boolean onUnbind(Intent intent) {
+        ControlAccessibilityEngine.detach(controlHost);
+        if (instance == this) instance = null;
+        return super.onUnbind(intent);
+    }
+
+    @Override
     public void onDestroy() {
         handler.removeCallbacks(syncImeBoundsRunnable);
         AstmoraOverlayService.notifyAccessibilityImeTop(0);
+        ControlAccessibilityEngine.detach(controlHost);
         if (instance == this) instance = null;
         super.onDestroy();
     }

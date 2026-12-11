@@ -6,12 +6,16 @@ import {
   APPS_BROWSER_AGENT_ID,
   APPS_WEB_RENDER_MODE_KEY,
   appendBrowserAgentQuery,
+  appendCdpStreamPrefsQuery,
+  computeCdpStreamReconnectDelayMs,
   computeCdpViewportSize,
   formatCdpKeyCombo,
   mapCdpCanvasCoords,
   mouseButtonName,
   readAppsWebRenderMode,
+  resolveCdpStreamPrefs,
   resolveCdpTabSyncAction,
+  rewriteRemoteHostLocalUrl,
   shouldAcceptCdpFrameSize,
   writeAppsWebRenderMode,
 } from './src/lib/apps-cdp-browser.ts'
@@ -194,4 +198,60 @@ test('AppWebviewPane wires AppCdpStage, fullscreen toggle, and AppsScreen cleans
   assert.match(appCdpStageSource, /activeCdpTabIdRef/)
   assert.match(appCdpStageSource, /shouldAcceptCdpFrameSize/)
   assert.match(appCdpStageSource, /80\)/)
+})
+
+test('remote host CDP stream prefs default to fast JPEG with capped DPR and continuous backoff', () => {
+  assert.deepEqual(resolveCdpStreamPrefs(false), { maxDpr: 3 })
+  assert.deepEqual(resolveCdpStreamPrefs(true), { format: 'jpeg', quality: 78, maxDpr: 1.5 })
+  assert.equal(appendCdpStreamPrefsQuery('/api/browser/stream?agent_id=apps', false), '/api/browser/stream?agent_id=apps')
+  assert.equal(
+    appendCdpStreamPrefsQuery('/api/browser/stream?agent_id=apps', true),
+    '/api/browser/stream?agent_id=apps&format=jpeg&quality=78',
+  )
+  assert.deepEqual(computeCdpViewportSize({ width: 1280, height: 800 }, 2, 1.5), {
+    width: 1280,
+    height: 800,
+    dpr: 1.5,
+  })
+  assert.equal(computeCdpStreamReconnectDelayMs(0), 600)
+  assert.equal(computeCdpStreamReconnectDelayMs(1), 1200)
+  assert.equal(computeCdpStreamReconnectDelayMs(10), 8000)
+})
+
+test('rewriteRemoteHostLocalUrl proxies remote host localhost ports while avoiding mesh tunnel loops', () => {
+  const apiUrlBuilder = (p) => `http://127.0.0.1:43210${p}`
+  assert.equal(
+    rewriteRemoteHostLocalUrl('http://127.0.0.1:5173/app?a=1#top', {
+      isRemoteHost: false,
+      serverBaseUrl: 'http://127.0.0.1:8000',
+      apiUrlBuilder,
+    }),
+    'http://127.0.0.1:5173/app?a=1#top',
+  )
+  assert.equal(
+    rewriteRemoteHostLocalUrl('http://localhost:5173/app?a=1#top', {
+      isRemoteHost: true,
+      serverBaseUrl: 'http://127.0.0.1:43210',
+      apiUrlBuilder,
+    }),
+    'http://127.0.0.1:43210/api/preview/proxy/5173/app?a=1#top',
+  )
+  // Must NOT self-proxy URLs already pointing at the local Mesh loopback tunnel port
+  assert.equal(
+    rewriteRemoteHostLocalUrl('http://127.0.0.1:43210/api/preview/fs/index.html', {
+      isRemoteHost: true,
+      serverBaseUrl: 'http://127.0.0.1:43210',
+      apiUrlBuilder,
+    }),
+    'http://127.0.0.1:43210/api/preview/fs/index.html',
+  )
+  // Public HTTPS URLs stay direct for 60fps local native rendering
+  assert.equal(
+    rewriteRemoteHostLocalUrl('https://github.com/astmora', {
+      isRemoteHost: true,
+      serverBaseUrl: 'http://127.0.0.1:43210',
+      apiUrlBuilder,
+    }),
+    'https://github.com/astmora',
+  )
 })

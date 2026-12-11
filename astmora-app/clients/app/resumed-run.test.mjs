@@ -3,9 +3,12 @@ import { test } from 'node:test'
 
 import {
   foldLiveAnswer,
+  foldLiveAnswerState,
   foldResumed,
   foldResumedBatch,
   isResumedAnswerLanded,
+  joinLiveAnswerSegments,
+  resolveVisibleLiveAnswer,
   runFromFrames,
   turnSessionKey,
 } from './src/lib/resumed-run.ts'
@@ -77,11 +80,11 @@ test('replay and live frames carrying the same seq fold exactly once', () => {
   assert.equal(state[KEY].frames.length, 7)
 })
 
-test('a second tool round does not glue the first round prose onto the answer', () => {
+test('a second tool round archives round 1 prose in closedAnswers without gluing once persisted', () => {
   let state = {}
   const rows = [
     ...replayFrames(),
-    // Round 1 prose is written to the journal next to the tool rows.
+    // Round 1 prose is archived as a closed segment when round 2 tools start.
     frame(8, {
       event: 'tools_started',
       calls: [{ call_id: 'c-2', name: 'bash', detail: '执行 cat', arguments: { command: 'cat a.txt' } }],
@@ -91,7 +94,20 @@ test('a second tool round does not glue the first round prose onto the answer', 
   ]
   for (const row of rows) state = foldResumed(state, row)
   assert.equal(state[KEY].liveAnswer, '文件内容是 hi。')
+  assert.deepEqual(state[KEY].closedAnswers, ['目录里有 a.txt。'])
   assert.equal(state[KEY].steps.length, 3)
+
+  // Before the journal carries round 1's prose (e.g. ACP or pre-refresh API),
+  // both segments stay visible so text never disappears on tools_started.
+  assert.equal(
+    resolveVisibleLiveAnswer(state[KEY], []),
+    '目录里有 a.txt。\n\n文件内容是 hi。',
+  )
+  // Once round 1's prose is already in the journal, only round 2's liveAnswer renders.
+  assert.equal(
+    resolveVisibleLiveAnswer(state[KEY], [{ text: '目录里有 a.txt。' }]),
+    '文件内容是 hi。',
+  )
 })
 
 test('finished keeps the reply until the journal carries the assistant entry', () => {
@@ -225,5 +241,79 @@ test('foldResumedBatch handles out-of-order frames, started turn reset, and mult
   ])
   assert.equal(reset[KEY].userEntryId, 'u-2')
   assert.equal(reset[KEY].liveAnswer, '新回合')
+  assert.deepEqual(reset[KEY].closedAnswers, [])
   assert.equal(reset[otherKey], first[otherKey])
+})
+
+test('foldLiveAnswerState and resolveVisibleLiveAnswer prevent prose vanishing during tool calls', () => {
+  let answer = { closedAnswers: [], liveAnswer: '' }
+  answer = foldLiveAnswerState(answer, { event: 'started' })
+  answer = foldLiveAnswerState(answer, { event: 'answer_delta', text: '我先查一下日志。' })
+  assert.equal(resolveVisibleLiveAnswer(answer, []), '我先查一下日志。')
+
+  // Entering a tool call archives the pre-tool prose instead of wiping it.
+  answer = foldLiveAnswerState(answer, { event: 'tools_started' })
+  assert.deepEqual(answer.closedAnswers, ['我先查一下日志。'])
+  assert.equal(answer.liveAnswer, '')
+  // ACP / pre-refresh API: journal still has no reply -> prose remains visible!
+  assert.equal(resolveVisibleLiveAnswer(answer, []), '我先查一下日志。')
+  // Repeated parallel tools_started does not push empty segments.
+  answer = foldLiveAnswerState(answer, { event: 'tools_started' })
+  assert.deepEqual(answer.closedAnswers, ['我先查一下日志。'])
+
+  // API refresh lands round 1 prose -> seamlessly deduplicated out of live bubble.
+  assert.equal(resolveVisibleLiveAnswer(answer, [{ text: '我先查一下日志。' }]), '')
+
+  // Identical transition prose in round 2 matches 1-to-1 and stays visible until round 2 lands.
+  answer = foldLiveAnswerState(answer, { event: 'answer_delta', text: '我先查一下日志。' })
+  answer = foldLiveAnswerState(answer, { event: 'tools_started' })
+  assert.equal(resolveVisibleLiveAnswer(answer, [{ text: '我先查一下日志。' }]), '我先查一下日志。')
+  assert.equal(
+    resolveVisibleLiveAnswer(answer, [{ text: '我先查一下日志。' }, { text: '我先查一下日志。' }]),
+    '',
+  )
+
+  // ACP finished with combined content after tools does not duplicate closed segments.
+  let acp = { closedAnswers: [], liveAnswer: '' }
+  acp = foldLiveAnswerState(acp, { event: 'answer_delta', text: '第一步说明。' })
+  acp = foldLiveAnswerState(acp, { event: 'tools_started' })
+  acp = foldLiveAnswerState(acp, { event: 'answer_delta', text: '第二步说明。' })
+  acp = foldLiveAnswerState(acp, { event: 'tools_started' })
+  acp = foldLiveAnswerState(acp, {
+    event: 'finished',
+    content: '第一步说明。\n第二步说明。',
+  })
+  assert.deepEqual(acp.closedAnswers, [])
+  assert.equal(acp.liveAnswer, '第一步说明。\n第二步说明。')
+
+  // API finished with non-streamed final round keeps round 1 deduped and shows final content.
+  let apiNonStream = { closedAnswers: [], liveAnswer: '' }
+  apiNonStream = foldLiveAnswerState(apiNonStream, { event: 'answer_delta', text: '先检查配置' })
+  apiNonStream = foldLiveAnswerState(apiNonStream, { event: 'tools_started' })
+  apiNonStream = foldLiveAnswerState(apiNonStream, { event: 'finished', content: '端口为 8080' })
+  assert.equal(
+    resolveVisibleLiveAnswer(apiNonStream, [{ text: '先检查配置' }]),
+    '端口为 8080',
+  )
+  assert.equal(joinLiveAnswerSegments(['第一段\n', '\n第二段']), '第一段\n\n第二段')
+})
+
+test('isResumedAnswerLanded ignores intermediate assistant rows that invoked tool calls', () => {
+  const linesWithIntermediateOnly = [
+    { id: 'u-1', side: 'mine' },
+    { id: 'mid-1', side: 'theirs', hasToolCalls: true },
+  ]
+  assert.equal(
+    isResumedAnswerLanded({ done: true, assistantEntryId: '' }, linesWithIntermediateOnly, false, 0),
+    false,
+  )
+  assert.equal(
+    isResumedAnswerLanded(
+      { done: true, assistantEntryId: '' },
+      [...linesWithIntermediateOnly, { id: 'a-final', side: 'theirs', hasToolCalls: false }],
+      false,
+      0,
+    ),
+    true,
+  )
 })

@@ -1,5 +1,5 @@
-import { BookmarkCheck, Check, Shield, ShieldAlert, ShieldCheck, X } from 'lucide-react'
-import { useState } from 'react'
+import { BookmarkCheck, Check, ChevronDown, ChevronUp, Shield, ShieldAlert, ShieldCheck, X } from 'lucide-react'
+import { useEffect, useMemo, useState } from 'react'
 
 import { Notice } from '@/components/ui/ai-primitives'
 import {
@@ -7,6 +7,7 @@ import {
   type SecurityApprovalDecision,
   type SecurityApprovalRequest,
 } from '../api'
+import { classifyCommandRisks } from '../lib/process-step'
 
 export function ApprovalCardStack({
   approvals,
@@ -88,6 +89,34 @@ export function SingleApprovalCard({
   const [submitting, setSubmitting] = useState(false)
   const [denyReason, setDenyReason] = useState('')
   const [error, setError] = useState('')
+  const [collapsed, setCollapsed] = useState(false)
+  const [armedDecision, setArmedDecision] = useState<SecurityApprovalDecision | null>(null)
+
+  const detectedRisks = useMemo(() => {
+    const parts: string[] = []
+    if (request.summary) parts.push(request.summary)
+    if (request.details && typeof request.details === 'object') {
+      for (const key of ['command', 'cmd', 'CommandLine', 'sql', 'query']) {
+        const val = request.details[key]
+        if (typeof val === 'string' && val.trim()) parts.push(val)
+      }
+    }
+    return classifyCommandRisks(parts.join('\n'))
+  }, [request.details, request.summary])
+
+  const requiresDoubleConfirm =
+    request.risk === 'critical' ||
+    (request.risk === 'high' && detectedRisks.some((r) => r.severity === 'danger'))
+
+  useEffect(() => {
+    if (!armedDecision) return
+    const timer = window.setTimeout(() => setArmedDecision(null), 5000)
+    return () => window.clearTimeout(timer)
+  }, [armedDecision])
+
+  useEffect(() => {
+    setArmedDecision(null)
+  }, [request.id])
 
   const allowedSet = new Set<SecurityApprovalDecision>(
     request.allowed_decisions && request.allowed_decisions.length > 0
@@ -113,13 +142,74 @@ export function SingleApprovalCard({
     }
   }
 
+  function handleAllowClick(decision: SecurityApprovalDecision) {
+    if (submitting) return
+    if (requiresDoubleConfirm && armedDecision !== decision) {
+      setArmedDecision(decision)
+      return
+    }
+    setArmedDecision(null)
+    void decide(decision)
+  }
+
   const riskAccent =
     request.risk === 'critical' || request.risk === 'high'
       ? 'border-s-2 border-s-destructive'
       : request.risk === 'medium'
         ? 'border-s-2 border-s-status-warning'
         : ''
+  const isRemoteControl = request.category === 'remote_control' || request.source === 'mesh_control'
   const techMeta = [request.source, request.category, request.approval_key].filter(Boolean).join(' · ')
+
+  if (collapsed) {
+    return (
+      <div
+        className={`flex flex-wrap items-center gap-2 rounded-2xl border border-border-accent bg-card/95 px-3.5 py-2.5 shadow-sm backdrop-blur-sm ${riskAccent}`}
+      >
+        <ShieldAlert
+          size={14}
+          className={
+            request.risk === 'critical' || request.risk === 'high'
+              ? 'shrink-0 text-destructive'
+              : 'shrink-0 text-status-warning'
+          }
+        />
+        <span className="min-w-0 truncate text-xs font-medium text-foreground">
+          {request.title ? request.title : `安全操作审批 · ${request.tool_name}`}
+        </span>
+        <span
+          className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-medium uppercase ${riskBadgeStyle(request.risk)}`}
+        >
+          {request.risk}
+        </span>
+        {detectedRisks.slice(0, 2).map((flag) => (
+          <span
+            key={flag.kind}
+            className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-medium ${
+              flag.severity === 'danger'
+                ? 'border-destructive/30 bg-destructive/10 text-destructive'
+                : 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+            }`}
+          >
+            {flag.label}
+          </span>
+        ))}
+        {denyReason.trim() ? (
+          <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
+            已填说明
+          </span>
+        ) : null}
+        <button
+          type="button"
+          onClick={() => setCollapsed(false)}
+          className="ms-auto inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-border-accent bg-secondary/70 px-2.5 text-[11px] font-medium text-foreground transition-colors hover:bg-accent"
+        >
+          <ChevronDown size={12} />
+          <span>展开审批</span>
+        </button>
+      </div>
+    )
+  }
 
   return (
     <div
@@ -160,6 +250,22 @@ export function SingleApprovalCard({
           {techMeta ? (
             <p className="mt-1 truncate font-mono text-[11px] text-muted-foreground">{techMeta}</p>
           ) : null}
+          {detectedRisks.length > 0 && (
+            <div className="mt-2 flex flex-wrap items-center gap-1.5">
+              {detectedRisks.map((flag) => (
+                <span
+                  key={flag.kind}
+                  className={`inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-medium ${
+                    flag.severity === 'danger'
+                      ? 'border-destructive/35 bg-destructive/10 text-destructive'
+                      : 'border-amber-500/35 bg-amber-500/12 text-amber-700 dark:text-amber-300'
+                  }`}
+                >
+                  {flag.label}
+                </span>
+              ))}
+            </div>
+          )}
           <div className="mt-2 rounded-lg border border-border bg-background/80 px-2.5 py-1.5 font-mono text-xs text-foreground break-all">
             {request.summary}
           </div>
@@ -178,6 +284,18 @@ export function SingleApprovalCard({
               </div>
             )}
         </div>
+        <button
+          type="button"
+          onClick={() => {
+            setArmedDecision(null)
+            setCollapsed(true)
+          }}
+          title="先收起卡片以便查看上方上下文"
+          className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-border/80 bg-background/70 px-2 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+        >
+          <ChevronUp size={12} />
+          <span>收起</span>
+        </button>
       </div>
 
       <div className="mt-3 flex flex-wrap items-center gap-2">
@@ -185,11 +303,17 @@ export function SingleApprovalCard({
           <button
             type="button"
             disabled={submitting}
-            onClick={() => void decide('allow_once')}
-            className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-primary px-3 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:opacity-50"
+            onClick={() => handleAllowClick('allow_once')}
+            className={`inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-xs font-medium transition-colors disabled:opacity-50 ${
+              armedDecision === 'allow_once'
+                ? 'bg-destructive text-destructive-foreground hover:bg-destructive/90'
+                : 'bg-primary text-primary-foreground hover:bg-primary/90'
+            }`}
           >
             <Check size={13} />
-            <span>允许本次</span>
+            <span>
+              {armedDecision === 'allow_once' ? '再次点击确认：允许本次' : '允许本次'}
+            </span>
           </button>
         )}
         {allowedSet.has('downgrade') && (
@@ -207,23 +331,51 @@ export function SingleApprovalCard({
           <button
             type="button"
             disabled={submitting}
-            onClick={() => void decide('allow_session')}
-            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border-accent bg-secondary/70 px-3 text-xs font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-50"
+            onClick={() => handleAllowClick('allow_session')}
+            className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors disabled:opacity-50 ${
+              armedDecision === 'allow_session'
+                ? 'border-destructive/50 bg-destructive text-destructive-foreground hover:bg-destructive/90'
+                : 'border-border-accent bg-secondary/70 text-foreground hover:bg-accent'
+            }`}
           >
             <ShieldCheck size={13} />
-            <span>本会话放行同类</span>
+            <span>
+              {armedDecision === 'allow_session'
+                ? isRemoteControl
+                  ? '再次点击确认：本次会话允许'
+                  : '再次点击确认：本会话放行同类'
+                : isRemoteControl
+                  ? '本次会话允许'
+                  : '本会话放行同类'}
+            </span>
           </button>
         )}
         {allowedSet.has('allow_project') && (
           <button
             type="button"
             disabled={submitting}
-            title="写入 .astmora/policy.yaml，重启后持续生效"
-            onClick={() => void decide('allow_project')}
-            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border-accent bg-secondary/70 px-3 text-xs font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-50"
+            title={
+              isRemoteControl
+                ? '将该跨组设备加入长期信任列表，重启后免确认（可随时撤销）'
+                : '写入 .astmora/policy.yaml，重启后持续生效'
+            }
+            onClick={() => handleAllowClick('allow_project')}
+            className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors disabled:opacity-50 ${
+              armedDecision === 'allow_project'
+                ? 'border-destructive/50 bg-destructive text-destructive-foreground hover:bg-destructive/90'
+                : 'border-border-accent bg-secondary/70 text-foreground hover:bg-accent'
+            }`}
           >
             <BookmarkCheck size={13} />
-            <span>本项目永久允许</span>
+            <span>
+              {armedDecision === 'allow_project'
+                ? isRemoteControl
+                  ? '再次点击确认：永久信任该设备'
+                  : '再次点击确认：本项目永久允许'
+                : isRemoteControl
+                  ? '永久信任该设备'
+                  : '本项目永久允许'}
+            </span>
           </button>
         )}
         {allowedSet.has('deny') && (
@@ -234,7 +386,7 @@ export function SingleApprovalCard({
             className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-secondary px-3 text-xs font-medium text-muted-foreground transition-colors hover:bg-destructive/12 hover:text-destructive active:bg-destructive/18 disabled:opacity-50"
           >
             <X size={13} />
-            <span>拒绝</span>
+            <span>{isRemoteControl ? '拒绝请求' : '拒绝'}</span>
           </button>
         )}
         <input

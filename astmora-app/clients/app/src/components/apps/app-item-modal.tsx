@@ -7,6 +7,7 @@ import {
   Globe,
   LayoutGrid,
   Monitor,
+  PanelLeft,
   Pin,
   Sparkles,
   Wifi,
@@ -81,6 +82,7 @@ export function AppItemModal({
   const [accentColor, setAccentColor] = useState('#3370ff')
   const [osHint, setOsHint] = useState<AppOsHint>('all')
   const [pinned, setPinned] = useState(false)
+  const [pinToSidebar, setPinToSidebar] = useState(false)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
 
@@ -109,6 +111,7 @@ export function AppItemModal({
       setAccentColor(editingItem.accent_color || '#3370ff')
       setOsHint(editingItem.os_hint || 'all')
       setPinned(editingItem.pinned)
+      setPinToSidebar(Boolean(editingItem.pin_to_sidebar))
     } else {
       const initialKind = defaultKind ?? 'web'
       setKind(initialKind)
@@ -123,6 +126,7 @@ export function AppItemModal({
       setAccentColor(initialKind === 'local' ? '#07c160' : '#3370ff')
       setOsHint('all')
       setPinned(false)
+      setPinToSidebar(false)
     }
   }, [defaultGroupId, defaultKind, editingItem, groups, open])
 
@@ -202,6 +206,7 @@ export function AppItemModal({
           accent_color: accentColor,
           os_hint: osHint,
           pinned,
+          pin_to_sidebar: pinToSidebar,
         },
         editingItem?.id,
       )
@@ -590,19 +595,33 @@ export function AppItemModal({
             </div>
           </div>
 
-          {/* Pin Toggle */}
-          <label className="flex cursor-pointer items-center justify-between rounded-lg border border-border/75 bg-muted/15 px-3 py-2">
-            <span className="flex items-center gap-2 text-[12.5px] text-foreground/90">
-              <Pin size={14} className="text-muted-foreground" />
-              固定到顶部「置顶常用」快捷栏
-            </span>
-            <input
-              type="checkbox"
-              checked={pinned}
-              onChange={(e) => setPinned(e.target.checked)}
-              className="size-4 accent-[var(--brand)]"
-            />
-          </label>
+          {/* Pin Toggles */}
+          <div className="space-y-2">
+            <label className="flex cursor-pointer items-center justify-between rounded-lg border border-border/75 bg-muted/15 px-3 py-2">
+              <span className="flex items-center gap-2 text-[12.5px] text-foreground/90">
+                <Pin size={14} className="text-muted-foreground" />
+                固定到顶部「置顶常用」快捷栏
+              </span>
+              <input
+                type="checkbox"
+                checked={pinned}
+                onChange={(e) => setPinned(e.target.checked)}
+                className="size-4 accent-[var(--brand)]"
+              />
+            </label>
+            <label className="flex cursor-pointer items-center justify-between rounded-lg border border-border/75 bg-muted/15 px-3 py-2">
+              <span className="flex items-center gap-2 text-[12.5px] text-foreground/90">
+                <PanelLeft size={14} className="text-muted-foreground" />
+                固定到左侧主导航栏（点击直接以嵌入式应用打开）
+              </span>
+              <input
+                type="checkbox"
+                checked={pinToSidebar}
+                onChange={(e) => setPinToSidebar(e.target.checked)}
+                className="size-4 accent-[var(--brand)]"
+              />
+            </label>
+          </div>
 
           {error && <p className="text-[12px] text-destructive">{error}</p>}
           </div>

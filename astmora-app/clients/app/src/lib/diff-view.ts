@@ -8,7 +8,7 @@ import {
   languageFromPath,
   normalizeLanguage,
   type HighlightToken,
-} from './highlight'
+} from './highlight.ts'
 
 export type DiffSegment = {
   text: string
@@ -575,37 +575,32 @@ function firstStringProp(row: Record<string, unknown> | null, keys: readonly str
   return ''
 }
 
-function editPair(args: unknown): { path: string; oldText: string; newText: string } | null {
+function editPairs(args: unknown): Array<{ path: string; oldText: string; newText: string }> {
   const row = asRecord(args)
-  if (!row) return null
+  if (!row) return []
   const path = firstStringProp(row, ['path', 'Path', 'file_path', 'TargetFile', 'AbsolutePath'])
   if (typeof row.old_string === 'string' && typeof row.new_string === 'string') {
-    return {
-      path,
-      oldText: row.old_string,
-      newText: row.new_string,
-    }
+    return [{ path, oldText: row.old_string, newText: row.new_string }]
   }
   if (typeof row.Target === 'string' && typeof row.Replacement === 'string') {
-    return {
-      path,
-      oldText: row.Target,
-      newText: row.Replacement,
-    }
+    return [{ path, oldText: row.Target, newText: row.Replacement }]
   }
   if (Array.isArray(row.Edits)) {
+    const out: Array<{ path: string; oldText: string; newText: string }> = []
     for (const item of row.Edits) {
       const editRow = asRecord(item)
       if (editRow && typeof editRow.Target === 'string' && typeof editRow.Replacement === 'string') {
-        return {
-          path,
+        const itemPath = firstStringProp(editRow, ['path', 'Path', 'file_path', 'TargetFile']) || path
+        out.push({
+          path: itemPath,
           oldText: editRow.Target,
           newText: editRow.Replacement,
-        }
+        })
       }
     }
+    return out
   }
-  return null
+  return []
 }
 
 type ParsedShellResult = {
@@ -832,21 +827,29 @@ function formatPrettyJson(value: unknown, fallback: string): string {
   return fallback
 }
 
+function isWriteToolName(name: string): boolean {
+  const norm = name.replace(/^system_/, '').trim().toLowerCase()
+  return norm === 'write' || norm === 'write_file' || norm === 'write_to_file'
+}
+
 function piecesForCall(name: string, args: unknown, result: string, jsonText: string): ReceiptPiece[] {
   const lower = name.toLowerCase()
   const row = asRecord(args)
   const path = firstStringProp(row, ['path', 'Path', 'file_path', 'TargetFile', 'AbsolutePath'])
-  const edit =
+  const edits =
     lower === 'edit' ||
     lower === 'edit_file' ||
     lower === 'system_edit_file' ||
     lower === 'replace_file_content' ||
     lower === 'multi_replace_file_content' ||
-    (lower !== 'system_run' && editPair(args) !== null)
-      ? editPair(args)
-      : null
-  if (edit) {
-    return compact([diffPiece(edit.path, buildLineDiff(edit.oldText, edit.newText)), ...decorate(result)])
+    lower !== 'system_run'
+      ? editPairs(args)
+      : []
+  if (edits.length > 0) {
+    return compact([
+      ...edits.map((edit) => diffPiece(edit.path, buildLineDiff(edit.oldText, edit.newText))),
+      ...decorate(result),
+    ])
   }
   const writeContent =
     typeof row?.content === 'string'
@@ -985,4 +988,149 @@ export function receiptPieces(body: string): ReceiptPiece[] {
   }
   const pieces = piecesForCall(split.name, split.args, split.result, split.jsonText)
   return pieces.length > 0 ? pieces : compact([textPiece(body)])
+}
+
+export type TurnChangedFileBlock =
+  | { kind: 'diff'; lines: DiffLine[] }
+  | { kind: 'code'; language: string; code: string; hidden: number }
+
+export type TurnChangedFile = {
+  path: string
+  fileName: string
+  dirPath: string
+  extLabel: string
+  added: number
+  removed: number
+  editCount: number
+  kind: 'edit' | 'write'
+  blocks: TurnChangedFileBlock[]
+}
+
+export type TurnChangedFilesSummary = {
+  files: TurnChangedFile[]
+  totalAdded: number
+  totalRemoved: number
+}
+
+function normalizeChangedPath(rawPath: string): string {
+  return rawPath.trim().replace(/\\/g, '/').replace(/\/{2,}/g, '/')
+}
+
+function splitChangedPath(normalized: string): {
+  fileName: string
+  dirPath: string
+  extLabel: string
+} {
+  const lastSlash = normalized.lastIndexOf('/')
+  const fileName = lastSlash >= 0 ? normalized.slice(lastSlash + 1) : normalized
+  const rawDir = lastSlash > 0 ? normalized.slice(0, lastSlash) : lastSlash === 0 ? '/' : ''
+  const dirPath = rawDir.replace(/^\/(?:home|Users)\/[^/]+(?=\/|$)/, '~')
+  const dot = fileName.lastIndexOf('.')
+  const extLabel =
+    dot > 0 && dot < fileName.length - 1 ? fileName.slice(dot).toUpperCase() : ''
+  return { fileName, dirPath, extLabel }
+}
+
+export function extractTurnChangedFiles(
+  steps: ReadonlyArray<{ id?: string; body: string; liveOutput?: string; failed?: boolean }>,
+): TurnChangedFilesSummary {
+  const byPath = new Map<string, TurnChangedFile>()
+
+  const recordPieces = (pieces: ReceiptPiece[], allowWriteCode: boolean, touchedInStep: Set<string>) => {
+    for (const piece of pieces) {
+      if (piece.kind === 'diff' && piece.path.trim()) {
+        const path = normalizeChangedPath(piece.path)
+        let added = 0
+        let removed = 0
+        for (const line of piece.lines) {
+          if (line.type === 'add') added += 1
+          else if (line.type === 'remove') removed += 1
+        }
+        let entry = byPath.get(path)
+        if (!entry) {
+          const { fileName, dirPath, extLabel } = splitChangedPath(path)
+          entry = {
+            path,
+            fileName,
+            dirPath,
+            extLabel,
+            added: 0,
+            removed: 0,
+            editCount: 0,
+            kind: 'edit',
+            blocks: [],
+          }
+          byPath.set(path, entry)
+        }
+        entry.added += added
+        entry.removed += removed
+        entry.kind = 'edit'
+        entry.blocks.push({ kind: 'diff', lines: piece.lines })
+        if (!touchedInStep.has(path)) {
+          entry.editCount += 1
+          touchedInStep.add(path)
+        }
+      } else if (allowWriteCode && piece.kind === 'code' && piece.path.trim()) {
+        const path = normalizeChangedPath(piece.path)
+        const added = piece.code ? piece.code.split('\n').length : 0
+        let entry = byPath.get(path)
+        if (!entry) {
+          const { fileName, dirPath, extLabel } = splitChangedPath(path)
+          entry = {
+            path,
+            fileName,
+            dirPath,
+            extLabel,
+            added: 0,
+            removed: 0,
+            editCount: 0,
+            kind: 'write',
+            blocks: [],
+          }
+          byPath.set(path, entry)
+        }
+        entry.added += added
+        entry.blocks.push({
+          kind: 'code',
+          language: piece.language,
+          code: piece.code,
+          hidden: piece.hidden,
+        })
+        if (!touchedInStep.has(path)) {
+          entry.editCount += 1
+          touchedInStep.add(path)
+        }
+      }
+    }
+  }
+
+  for (const step of steps) {
+    if (step.failed || !step.body || !step.body.trim()) continue
+    const touchedInStep = new Set<string>()
+    const split = splitToolBody(step.body)
+    if (split?.name === 'system_run') {
+      const nodes = runNodes(split.args)
+      const sections = nodes ? splitRunSections(split.result, nodes) : null
+      if (nodes && sections) {
+        for (let i = 0; i < nodes.length; i += 1) {
+          const node = nodes[i]
+          const nodePieces = piecesForCall(node.name, node.arguments, sections.bodies[i] ?? '', '')
+          recordPieces(nodePieces, isWriteToolName(node.name), touchedInStep)
+        }
+        continue
+      }
+    }
+    const pieces = receiptPieces(step.body)
+    const allowWriteCode = Boolean(split && isWriteToolName(split.name))
+    recordPieces(pieces, allowWriteCode, touchedInStep)
+  }
+
+  const files = Array.from(byPath.values())
+  let totalAdded = 0
+  let totalRemoved = 0
+  for (const file of files) {
+    totalAdded += file.added
+    totalRemoved += file.removed
+  }
+  return { files, totalAdded, totalRemoved }
 }

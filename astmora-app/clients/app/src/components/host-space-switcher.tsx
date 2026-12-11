@@ -42,67 +42,6 @@ function hostMonogram(name: string): string {
   return chars.slice(0, 2).join('').toUpperCase()
 }
 
-export function RemoteSpaceBanner() {
-  const [space, setSpace] = useState<ActiveSpaceSummary>(() => activeSpaceSummary())
-  const [switchingBack, setSwitchingBack] = useState(false)
-
-  useEffect(() => {
-    const sync = () => setSpace(activeSpaceSummary())
-    window.addEventListener(SPACE_SWITCHED_EVENT, sync)
-    window.addEventListener(HOSTS_UPDATED_EVENT, sync)
-    return () => {
-      window.removeEventListener(SPACE_SWITCHED_EVENT, sync)
-      window.removeEventListener(HOSTS_UPDATED_EVENT, sync)
-    }
-  }, [])
-
-  if (!space.isRemote) return null
-
-  return (
-    <div
-      className="flex h-7 shrink-0 items-center justify-between gap-2 border-b border-brand/25 bg-brand/10 px-3 text-xs text-foreground"
-      role="status"
-      aria-label="当前接入模式主机"
-    >
-      <div className="flex min-w-0 items-center gap-2">
-        <span className="size-1.5 shrink-0 rounded-full bg-status-online" />
-        <span className="truncate font-medium">
-          接入模式 · 已连入主机：{space.name}（本机全盘与 ACP 已挂载）
-        </span>
-        {space.url && (
-          <span className="hidden truncate font-mono text-[11px] text-muted-foreground sm:inline">
-            {space.url}
-          </span>
-        )}
-      </div>
-      <div className="flex shrink-0 items-center gap-1.5">
-        <button
-          type="button"
-          onClick={() => window.dispatchEvent(new CustomEvent(OPEN_SPACE_SWITCHER_EVENT))}
-          className="rounded border border-border bg-background/80 px-2 py-0.5 text-[11px] text-foreground transition-colors hover:bg-background"
-        >
-          切换主机
-        </button>
-        <button
-          type="button"
-          disabled={switchingBack}
-          onClick={() => {
-            setSwitchingBack(true)
-            void switchToLocalSpace()
-              .catch(() => {
-                window.dispatchEvent(new CustomEvent(OPEN_SPACE_SWITCHER_EVENT))
-              })
-              .finally(() => setSwitchingBack(false))
-          }}
-          className="rounded border border-brand/40 bg-brand/15 px-2 py-0.5 text-[11px] font-medium text-brand transition-colors hover:bg-brand/25 disabled:opacity-50"
-        >
-          {switchingBack ? '切换中…' : '切回主机模式'}
-        </button>
-      </div>
-    </div>
-  )
-}
-
 export function HostSpaceSwitcher({
   variant,
   onAfterSelect,
@@ -256,7 +195,7 @@ export function HostSpaceSwitcher({
     (n) =>
       n.node_id !== meshStatus?.node_id &&
       !savedNodeIds.has(n.node_id) &&
-      (n.relation === 'self' || n.scopes.includes('workbench')),
+      (n.relation === 'self' || n.relation === 'mesh_group' || n.scopes.includes('workbench')),
   )
 
   const handlePairAndSwitch = async () => {
@@ -439,9 +378,11 @@ export function HostSpaceSwitcher({
                         <span className="rounded border border-emerald-500/30 bg-emerald-500/10 px-1 py-0.5 text-[9px] text-emerald-500">
                           {node.relation === 'self'
                             ? '同账号'
-                            : node.relation === 'group_peer'
-                              ? '协作群'
-                              : 'Mesh'}
+                            : node.relation === 'mesh_group'
+                              ? 'Mesh 分组'
+                              : node.relation === 'group_peer'
+                                ? '协作群'
+                                : 'Mesh'}
                         </span>
                       </div>
                       <p className="truncate font-mono text-[11px] text-muted-foreground">

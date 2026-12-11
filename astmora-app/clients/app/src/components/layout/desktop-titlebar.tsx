@@ -1,6 +1,7 @@
 import { useQuery } from '@tanstack/react-query'
 import { useNavigate, useRouterState } from '@tanstack/react-router'
 import {
+  AppWindow,
   ArrowLeft,
   ArrowRight,
   ArrowUpCircle,
@@ -8,6 +9,7 @@ import {
   Copy,
   Folder,
   FolderKanban,
+  Globe,
   Home,
   Kanban,
   KeyRound,
@@ -33,9 +35,12 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import { listAgents, listGroups, makeGroupAgentParam, parseGroupChatId } from '@/api'
+import { APPS_QUERY_KEY, fetchAppsState } from '@/components/apps/api'
 import { openCommandMenu } from '@/components/command-menu'
 import { AstmoraLogo } from '@/components/icons/astmora-icons'
 import { ensureMessagesRoster } from '@/components/layout/app-sidebar'
+import { fetchPlugins } from '@/components/plugins/api'
+import { buildSidebarNavItems } from '@/lib/sidebar-nav'
 import {
   invokeDesktopQuit,
   triggerUpdateCheckDialog,
@@ -78,9 +83,11 @@ function routeIcon(pathname: string) {
   if (pathname === '/' || pathname === '') return MessageSquare
   if (pathname.startsWith('/home')) return Home
   if (pathname.startsWith('/apps')) return LayoutGrid
+  if (pathname.startsWith('/ext')) return AppWindow
   if (pathname.startsWith('/contacts')) return Users
   if (pathname.startsWith('/files')) return Folder
   if (pathname.startsWith('/kanban')) return Kanban
+  if (pathname.startsWith('/world')) return Globe
   if (pathname.startsWith('/projects')) return FolderKanban
   if (pathname.startsWith('/library')) return BookOpen
   if (pathname.startsWith('/plugins')) return Puzzle
@@ -94,6 +101,7 @@ function routeDisplayInfo(
   pathname: string,
   search: Record<string, unknown>,
   agentNames: Map<string, string>,
+  extTitles?: Map<string, string>,
 ): { title: string; agentId?: string } {
   if (pathname === '/' || pathname === '') {
     const agentId = typeof search.agent === 'string' ? search.agent.trim() : ''
@@ -113,6 +121,14 @@ function routeDisplayInfo(
   }
   if (pathname.startsWith('/home')) return { title: '首页' }
   if (pathname.startsWith('/apps')) return { title: '应用' }
+  if (pathname.startsWith('/ext')) {
+    const id = typeof search.id === 'string' ? search.id.trim() : ''
+    if (id && extTitles?.has(id)) {
+      return { title: extTitles.get(id) || '导航应用' }
+    }
+    const fallback = id.includes(':') ? id.slice(id.indexOf(':') + 1) : id
+    return { title: fallback || '导航应用' }
+  }
   if (pathname.startsWith('/contacts')) {
     const agentId = typeof search.agent === 'string' ? search.agent.trim() : ''
     return {
@@ -131,6 +147,7 @@ function routeDisplayInfo(
     if (mode === 'runtime') return { title: '全局看板 · 全局态势' }
     return { title: '全局看板' }
   }
+  if (pathname.startsWith('/world')) return { title: '数字世界' }
   if (pathname.startsWith('/projects')) return { title: '项目管理' }
   if (pathname.startsWith('/library')) return { title: '资料库' }
   if (pathname.startsWith('/plugins')) return { title: '插件与能力' }
@@ -163,6 +180,34 @@ export function DesktopTitlebar({
     staleTime: 15_000,
     retry: false,
   })
+  const pluginsQuery = useQuery({
+    queryKey: ['plugins'],
+    queryFn: fetchPlugins,
+    staleTime: 15_000,
+    retry: false,
+  })
+  const appsQuery = useQuery({
+    queryKey: APPS_QUERY_KEY,
+    queryFn: fetchAppsState,
+    staleTime: 15_000,
+    retry: false,
+  })
+
+  const extTitleMap = useMemo(() => {
+    const map = new Map<string, string>()
+    const items = buildSidebarNavItems(
+      pluginsQuery.data?.plugins ?? [],
+      appsQuery.data?.items ?? [],
+      { includeHiddenPlugins: true },
+    )
+    for (const item of items) {
+      map.set(item.entryKey, item.title)
+    }
+    for (const app of appsQuery.data?.items ?? []) {
+      map.set(`app:${app.id}`, app.title || app.target)
+    }
+    return map
+  }, [appsQuery.data?.items, pluginsQuery.data?.plugins])
 
   const agentNameMap = useMemo(() => {
     const map = new Map<string, string>()
@@ -186,7 +231,7 @@ export function DesktopTitlebar({
   const currentSearch = useMemo(() => normalizeWorkspaceSearch(location.search), [location.search])
 
   ensureWorkspaceTabsInitialized(location.pathname, currentSearch, (p, s) =>
-    routeDisplayInfo(p, s, agentNameMap),
+    routeDisplayInfo(p, s, agentNameMap, extTitleMap),
   )
   const tabsState = useWorkspaceTabsState()
   const [maximized, setMaximized] = useState(false)
@@ -225,10 +270,10 @@ export function DesktopTitlebar({
     })
   }, [location.pathname, currentSearch])
 
-  // Refresh live agent / group display names in tab titles without altering route state
+  // Refresh live agent / group / sidebar-plugin display names in tab titles without altering route state
   useEffect(() => {
-    refreshWorkspaceTabTitles((p, s) => routeDisplayInfo(p, s, agentNameMap))
-  }, [agentNameMap, tabsState.tabs])
+    refreshWorkspaceTabTitles((p, s) => routeDisplayInfo(p, s, agentNameMap, extTitleMap))
+  }, [agentNameMap, extTitleMap, tabsState.tabs])
 
   // Show a subtle indicator when a newer desktop release is detected in background
   useEffect(() => {

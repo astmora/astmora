@@ -13,6 +13,9 @@
           (theme !== 'system' || matchMedia('(prefers-color-scheme: dark)').matches)
         if (dark) document.documentElement.classList.add('dark')
         document.documentElement.dataset.theme = theme
+        if (/[?&]remote_window=1/.test(location.search) && /[?&]isPhone=1/.test(location.search)) {
+          document.documentElement.classList.add('remote-floating-transparent')
+        }
       } catch (e) {}
     </script>
   </head>

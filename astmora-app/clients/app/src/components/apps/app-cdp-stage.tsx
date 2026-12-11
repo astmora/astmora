@@ -17,10 +17,13 @@ import {
 import { BrowserGhostHud } from '@/components/browser-ghost-hud'
 import {
   appendBrowserAgentQuery,
+  appendCdpStreamPrefsQuery,
+  computeCdpStreamReconnectDelayMs,
   computeCdpViewportSize,
   formatCdpKeyCombo,
   mapCdpCanvasCoords,
   mouseButtonName,
+  resolveCdpStreamPrefs,
   resolveCdpTabSyncAction,
   shouldAcceptCdpFrameSize,
 } from '@/lib/apps-cdp-browser'
@@ -30,7 +33,7 @@ import {
   type BrowserAgentActionEvent,
   type BrowserTabLease,
 } from '@/lib/browser-collab'
-import { apiUrl, websocketUrl } from '@/server-base'
+import { activeSpaceSummary, apiUrl, websocketUrl } from '@/server-base'
 
 export type AppCdpStageStatus = 'connecting' | 'live' | 'error'
 
@@ -50,7 +53,7 @@ function cdpApiUrl(path: string): string {
 }
 
 function cdpWsUrl(path: string): string {
-  return websocketUrl(appendBrowserAgentQuery(path))
+  return websocketUrl(appendCdpStreamPrefsQuery(appendBrowserAgentQuery(path), activeSpaceSummary().isRemote))
 }
 
 export const AppCdpStage = forwardRef<
@@ -169,10 +172,11 @@ export const AppCdpStage = forwardRef<
     const stage = stageRef.current
     if (!stage) return
     const rect = stage.getBoundingClientRect()
-    const vp = computeCdpViewportSize(rect, window.devicePixelRatio || 1)
+    const streamPrefs = resolveCdpStreamPrefs(activeSpaceSummary().isRemote)
+    const vp = computeCdpViewportSize(rect, window.devicePixelRatio || 1, streamPrefs.maxDpr)
     if (!vp) return
     const currentTabId = activeCdpTabIdRef.current
-    const key = `${currentTabId}:${vp.width}x${vp.height}@${vp.dpr}`
+    const key = `${currentTabId}:${vp.width}x${vp.height}@${vp.dpr}:${streamPrefs.format ?? 'png'}`
     if (!force && lastResizeKeyRef.current === key) return
     lastResizeKeyRef.current = key
 
@@ -185,6 +189,7 @@ export const AppCdpStage = forwardRef<
           height: vp.height,
           dpr: vp.dpr,
           mobile: false,
+          ...(streamPrefs.format ? { format: streamPrefs.format, quality: streamPrefs.quality } : {}),
         }),
       )
     } else if (currentTabId) {
@@ -478,26 +483,37 @@ export const AppCdpStage = forwardRef<
     ws.onclose = () => {
       if (disposed) return
       if (streamRef.current === ws) streamRef.current = null
-      if (streamRetryRef.current < 5) {
-        const delay = Math.min(8000, 600 * 2 ** streamRetryRef.current)
-        streamRetryRef.current += 1
-        updateStatus('connecting')
-        streamRetryTimerRef.current = window.setTimeout(() => {
-          streamRetryTimerRef.current = null
-          setStreamReconnectSeq((s) => s + 1)
-        }, delay)
-      } else {
-        updateStatus('error')
-      }
+      const delay = computeCdpStreamReconnectDelayMs(streamRetryRef.current)
+      streamRetryRef.current = Math.min(streamRetryRef.current + 1, 12)
+      updateStatus('connecting')
+      streamRetryTimerRef.current = window.setTimeout(() => {
+        streamRetryTimerRef.current = null
+        setStreamReconnectSeq((s) => s + 1)
+      }, delay)
     }
 
     ws.onerror = () => {
       if (disposed) return
-      updateStatus('error')
+      // Keep status in 'connecting' while onclose schedules exponential-backoff recovery.
+      updateStatus('connecting')
     }
+
+    const handleOnline = () => {
+      if (disposed) return
+      if (!streamRef.current || streamRef.current.readyState === WebSocket.CLOSED) {
+        if (streamRetryTimerRef.current !== null) {
+          window.clearTimeout(streamRetryTimerRef.current)
+          streamRetryTimerRef.current = null
+        }
+        streamRetryRef.current = 0
+        setStreamReconnectSeq((s) => s + 1)
+      }
+    }
+    window.addEventListener('online', handleOnline)
 
     return () => {
       disposed = true
+      window.removeEventListener('online', handleOnline)
       if (streamRetryTimerRef.current !== null) {
         window.clearTimeout(streamRetryTimerRef.current)
         streamRetryTimerRef.current = null

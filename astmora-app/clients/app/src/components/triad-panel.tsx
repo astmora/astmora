@@ -12,12 +12,9 @@ import {
   Play,
   RefreshCw,
   RotateCcw,
-  ScanSearch,
   ShieldAlert,
-  ShieldCheck,
   SlidersHorizontal,
   Workflow,
-  Wrench,
   X,
 } from 'lucide-react'
 import { apiUrl, authHeaders } from '@/server-base'
@@ -251,108 +248,6 @@ export async function updateTriadConfig(
   if (!res.ok) {
     throw new Error(`update triad config failed (${res.status})`)
   }
-}
-
-/**
- * Right-anchored fixed governance windows ordered right-to-left: [实作] [守门] [审校].
- * Strictly single-baton: at most ONE spinner runs at any instant.
- */
-export function TriadHeaderStrip({
-  activeSessionId,
-  hasActiveFileTab,
-  overview,
-  onSelectSession,
-}: {
-  activeSessionId: string
-  hasActiveFileTab: boolean
-  overview?: TriadOverview
-  onSelectSession: (sid: TriadSessionId) => void
-}) {
-  const baton = overview?.baton
-  const enabled = overview?.enabled ?? true
-  const circuitOpen = overview?.guard_status?.circuit_open ?? false
-  const items: Array<{
-    id: TriadSessionId
-    label: string
-    title: string
-    icon: typeof ScanSearch
-  }> = [
-    {
-      id: 'builder',
-      label: '实作',
-      title: '实作（C · Builder）：隔离沙箱/独立 Worktree 执行与客观单测验证，零侵入主工作区',
-      icon: Wrench,
-    },
-    {
-      id: 'guardian',
-      label: '守门',
-      title: '守门（B · Guardian）：默认否决只读把关，校验上游审校证据并拦截低质提案',
-      icon: ShieldCheck,
-    },
-    {
-      id: 'review',
-      label: '审校',
-      title: '审校（A · Reviewer）：异步复盘主会话提出高杠杆提案，并终审实作产物完成晋升',
-      icon: ScanSearch,
-    },
-  ]
-
-  return (
-    <div
-      className="flex shrink-0 items-center gap-1"
-      aria-label="异步三方自优化固定窗口"
-    >
-      {items.map((item) => {
-        const Icon = item.icon
-        const selected =
-          !hasActiveFileTab &&
-          (activeSessionId === item.id || (item.id === 'review' && activeSessionId === 'coach'))
-        const isHoldingBaton = Boolean(
-          baton?.active &&
-            (baton.active_session_id === item.id ||
-              (item.id === 'review' && baton.active_role === 'reviewer')),
-        )
-        const lessonCount =
-          overview?.role_lessons?.[sessionIdToTriadRole(item.id)]?.length ?? 0
-        return (
-          <button
-            key={item.id}
-            type="button"
-            data-session={item.id}
-            title={`${item.title}${!enabled ? '（当前已暂停）' : ''}${lessonCount > 0 ? ` · 角色经验 ${lessonCount}/5` : ''}`}
-            onClick={() => onSelectSession(item.id)}
-            className={`inline-flex h-7 flex-none items-center gap-1.5 rounded-md px-2 text-[12.5px] transition-colors ${
-              selected
-                ? 'bg-muted font-medium text-foreground ring-1 ring-border/70'
-                : isHoldingBaton
-                  ? 'bg-brand/10 font-normal text-foreground hover:bg-brand/15'
-                  : !enabled
-                    ? 'font-normal text-muted-foreground/60 hover:bg-muted/60 hover:text-foreground'
-                    : 'font-normal text-muted-foreground hover:bg-muted/60 hover:text-foreground'
-            }`}
-          >
-            {isHoldingBaton ? (
-              <Loader2
-                size={12.5}
-                strokeWidth={1.7}
-                className="size-3 shrink-0 animate-spin text-status-running"
-                aria-label={`${item.label}运行中`}
-              />
-            ) : (
-              <Icon size={13} strokeWidth={1.55} className="shrink-0 opacity-85" />
-            )}
-            <span className="whitespace-nowrap">{item.label}</span>
-            {item.id === 'review' && circuitOpen && !isHoldingBaton ? (
-              <span
-                className="size-1.5 shrink-0 rounded-full bg-amber-500"
-                title={overview?.guard_status?.circuit_reason || '已熔断'}
-              />
-            ) : null}
-          </button>
-        )
-      })}
-    </div>
-  )
 }
 
 export function phaseLabelZh(phase: string): string {
@@ -987,6 +882,7 @@ export function AgentEvolutionPanel({
     return runs.filter((r) => r.status === runFilter)
   }, [runs, runFilter])
 
+  const isHubAgent = agentId === 'intelligence-hub'
   const stageIdx = baton?.active ? activeStageIndex(baton.active_phase) : -1
 
   const runAction = async (key: string, fn: () => Promise<void>, okMessage?: string) => {
@@ -1034,7 +930,14 @@ export function AgentEvolutionPanel({
             ) : (
               <Workflow size={13.5} className="shrink-0 text-brand-bright" />
             )}
-            <span className="truncate text-xs font-medium text-foreground">复盘状态机</span>
+            <span className="truncate text-xs font-medium text-foreground">
+              {isHubAgent ? '全局复盘状态机 · 中枢统管' : '复盘状态机'}
+            </span>
+            {!isHubAgent ? (
+              <span className="shrink-0 rounded-full border border-brand/35 bg-brand/10 px-1.5 py-0.5 text-[10px] font-medium text-brand-bright">
+                中枢统管
+              </span>
+            ) : null}
             {baton?.active ? (
               <span className="shrink-0 rounded-full bg-brand/15 px-1.5 py-0.5 text-[10px] font-medium text-brand-bright">
                 {phaseLabelZh(baton.active_phase || 'running')}
@@ -1081,6 +984,13 @@ export function AgentEvolutionPanel({
             </button>
           </div>
         </div>
+
+        {/* Unified Hub Governance Notice for Specialist Agents */}
+        {!isHubAgent ? (
+          <div className="rounded-lg border border-brand/25 bg-brand/6 px-2.5 py-1.5 text-[11px] leading-relaxed text-muted-foreground">
+            自动复盘与提案已统一收口至「智能中枢」治理，本角色摩擦信号自动汇总给中枢；此处保留历史记录与手动覆盖入口。
+          </div>
+        ) : null}
 
         {/* 4-stage visual state machine pipeline */}
         <div className="grid grid-cols-4 gap-1" aria-label="状态机阶段流水线">

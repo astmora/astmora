@@ -1,0 +1,2835 @@
+import { useQuery } from '@tanstack/react-query'
+import {
+  ArrowLeft,
+  ArrowUpRight,
+  Bell,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Circle,
+  Clipboard,
+  ClipboardCopy,
+  ClipboardPaste,
+  Columns2,
+  Command,
+  Copy,
+  Eye,
+  Grid2x2,
+  GripHorizontal,
+  Hand,
+  Keyboard,
+  Laptop,
+  Loader2,
+  Maximize2,
+  Minimize2,
+  Minus,
+  Monitor,
+  Moon,
+  MousePointerClick,
+  MoveDiagonal2,
+  PanelRight,
+  PanelRightClose,
+  PanelTopClose,
+  PanelTopOpen,
+  Pin,
+  PinOff,
+  Power,
+  RefreshCw,
+  RotateCw,
+  Send,
+  Settings,
+  SlidersHorizontal,
+  Smartphone,
+  Square,
+  Sun,
+  Volume1,
+  Volume2,
+  X,
+} from 'lucide-react'
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type MouseEvent as ReactMouseEvent,
+} from 'react'
+
+import {
+  AndroidPhoneWorkbench,
+  type PhoneWorkbenchTab,
+} from '@/components/android-phone-workbench'
+import {
+  VirtualScreenStage,
+  type VirtualScreenFitMode,
+  type VirtualScreenMeta,
+  type VirtualScreenStageHandle,
+  type VirtualScreenStats,
+  type VirtualScreenStatus,
+} from '@/components/virtual-screen-stage'
+import {
+  fetchControlDevices,
+  invokeControlDeviceAction,
+  invokeMoraLinkAssetAction,
+} from '@/components/workbench-virtual-screen-pane'
+import {
+  isPhoneAsset,
+  type DesktopControlState,
+  type DesktopDisplayInfo,
+  type MoraLinkScreenAsset,
+  type ScreenAssetSource,
+} from '@/lib/virtual-screen-store'
+import {
+  controlCurrentDesktopWindow,
+  desktopWebviewLabel,
+  invokeControlSessionAction,
+  isTauriBridgePresent,
+  openNativeRemoteControlWindow,
+  readDesktopClipboardText,
+  resizeCurrentRemoteControlWindow,
+  writeDesktopClipboardText,
+} from '@/server-base'
+
+const REMOTE_PREFS_STORAGE_KEY = 'astmora:remote-studio-prefs:v2'
+
+type VirtualDisplayMode = 'off' | 'extend' | 'exclusive'
+
+type HostVirtualDisplayStatus = {
+  supported: boolean
+  driverName?: string
+  driverInstalled?: boolean
+  driverReady?: boolean
+  needsAclRepair?: boolean
+  bundled?: boolean
+  detail?: string
+  mode: VirtualDisplayMode
+  count: number
+  active: boolean
+  assignedDisplays: string[]
+  virtualDisplays: string[]
+}
+
+const RESOLUTION_PRESETS: ReadonlyArray<{ label: string; width: number; height: number }> = [
+  { label: '4K', width: 3840, height: 2160 },
+  { label: '2K', width: 2560, height: 1440 },
+  { label: '2.5K 16:10', width: 2560, height: 1600 },
+  { label: '1080P', width: 1920, height: 1080 },
+  { label: '720P', width: 1280, height: 720 },
+]
+
+const SCALE_PRESETS: ReadonlyArray<{ label: string; value: number | null }> = [
+  { label: '自动', value: null },
+  { label: '100%', value: 100 },
+  { label: '125%', value: 125 },
+  { label: '150%', value: 150 },
+  { label: '200%', value: 200 },
+]
+
+function getLocalScreenResolution(): { width: number; height: number; scalePercent: number } {
+  if (typeof window === 'undefined' || !window.screen) {
+    return { width: 2560, height: 1440, scalePercent: 100 }
+  }
+  const dpr =
+    Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
+      ? window.devicePixelRatio
+      : 1
+  const width = Math.min(3840, Math.max(800, Math.round(window.screen.width * dpr) & ~1))
+  const height = Math.min(2160, Math.max(600, Math.round(window.screen.height * dpr) & ~1))
+  const scalePercent = Math.min(250, Math.max(100, Math.round(dpr * 100)))
+  return { width, height, scalePercent }
+}
+
+type PersistedRemotePrefs = {
+  liveFps: number
+  phoneBitrateMbps: number
+  desktopBitrateMbps: number
+  fitMode: VirtualScreenFitMode
+  matchLocalResolution: boolean
+}
+
+function loadPersistedRemotePrefs(): PersistedRemotePrefs {
+  // On plain Web tabs (especially mobile or browser windows), default matchLocalResolution=false
+  // so opening a remote session doesn't unexpectedly change the host monitor's resolution.
+  const defaultMatchLocal = isTauriBridgePresent()
+  const defaults: PersistedRemotePrefs = {
+    liveFps: 60,
+    phoneBitrateMbps: 12,
+    desktopBitrateMbps: 20,
+    fitMode: 'contain',
+    matchLocalResolution: defaultMatchLocal,
+  }
+  if (typeof window === 'undefined') return defaults
+  try {
+    const raw = window.localStorage.getItem(REMOTE_PREFS_STORAGE_KEY)
+    if (!raw) return defaults
+    const parsed = JSON.parse(raw) as Partial<PersistedRemotePrefs>
+    const fps = [30, 60, 90, 120].includes(Number(parsed.liveFps)) ? Number(parsed.liveFps) : 60
+    const phoneMbps = [4, 8, 12, 20, 32].includes(Number(parsed.phoneBitrateMbps))
+      ? Number(parsed.phoneBitrateMbps)
+      : 12
+    const desktopMbps = [8, 12, 20, 32, 50].includes(Number(parsed.desktopBitrateMbps))
+      ? Number(parsed.desktopBitrateMbps)
+      : 20
+    const fit: VirtualScreenFitMode =
+      parsed.fitMode === 'cover' || parsed.fitMode === 'stretch' || parsed.fitMode === 'contain'
+        ? parsed.fitMode
+        : 'contain'
+    const matchLocalResolution =
+      typeof parsed.matchLocalResolution === 'boolean'
+        ? parsed.matchLocalResolution
+        : defaultMatchLocal
+    return {
+      liveFps: fps,
+      phoneBitrateMbps: phoneMbps,
+      desktopBitrateMbps: desktopMbps,
+      fitMode: fit,
+      matchLocalResolution,
+    }
+  } catch {
+    return defaults
+  }
+}
+
+function formatTelemetryPill(stats: VirtualScreenStats, codec?: string) {
+  const backendLabel =
+    stats.backend === 'webcodecs'
+      ? 'WebCodecs'
+      : stats.backend === 'mse'
+        ? 'MSE'
+        : stats.backend === 'jpeg' || codec === 'jpeg'
+          ? 'JPEG'
+          : codec?.toUpperCase() || 'H264'
+  const bitrateDisplay =
+    stats.kbps >= 1000
+      ? `${(stats.kbps / 1000).toFixed(1)} Mbps`
+      : stats.kbps > 0
+        ? `${stats.kbps} kbps`
+        : ''
+  const isJpeg = stats.backend === 'jpeg' || codec === 'jpeg'
+  const isVfrIdle = stats.fps === 0 && !isJpeg
+  const fpsDisplay = isVfrIdle ? '静止省流' : `${stats.fps} FPS`
+  const toneClass =
+    isJpeg || (!isVfrIdle && stats.fps < 24)
+      ? 'border-amber-400/30 bg-amber-500/12 text-amber-200'
+      : isVfrIdle
+        ? 'border-sky-400/25 bg-sky-500/10 text-sky-200'
+        : 'border-emerald-400/25 bg-emerald-500/10 text-emerald-200'
+  return { backendLabel, bitrateDisplay, fpsDisplay, toneClass }
+}
+
+type InitialTargetParams = {
+  assetId: string
+  name: string
+  isPhone: boolean
+  platform: string
+  source: ScreenAssetSource
+  display: string
+  displayId: number
+}
+
+function parseInitialTarget(): InitialTargetParams {
+  if (typeof window === 'undefined') {
+    return {
+      assetId: '',
+      name: '',
+      isPhone: false,
+      platform: '',
+      source: 'control',
+      display: 'auto',
+      displayId: 0,
+    }
+  }
+  const sp = new URLSearchParams(window.location.search)
+  const assetId = (sp.get('assetId') || '').trim()
+  const name = (sp.get('name') || sp.get('title') || '').trim()
+  const platform = (sp.get('platform') || '').trim().toLowerCase()
+  const rawSource = (sp.get('source') || 'control').trim().toLowerCase()
+  const source: ScreenAssetSource =
+    rawSource === 'moralink'
+      ? 'moralink'
+      : rawSource === 'control_session'
+        ? 'control_session'
+        : 'control'
+  const isPhone =
+    sp.get('isPhone') === '1' ||
+    sp.get('isPhone') === 'true' ||
+    platform === 'android' ||
+    platform === 'harmonyos'
+  const display = (sp.get('display') || 'auto').trim() || 'auto'
+  const parsedDisplayId = Number.parseInt(sp.get('displayId') || '0', 10)
+  const displayId = Number.isFinite(parsedDisplayId) && parsedDisplayId > 0 ? parsedDisplayId : 0
+  return {
+    assetId,
+    name,
+    isPhone,
+    platform,
+    source,
+    display,
+    displayId,
+  }
+}
+
+export function RemoteControlWindowScreen() {
+  const rootRef = useRef<HTMLDivElement | null>(null)
+  const phoneAreaRef = useRef<HTMLDivElement | null>(null)
+  const stageRef = useRef<VirtualScreenStageHandle | null>(null)
+  const toastTimerRef = useRef<number | null>(null)
+
+  const [target, setTarget] = useState<InitialTargetParams>(parseInitialTarget)
+  const [interactive, setInteractive] = useState(true)
+  const [streamStatus, setStreamStatus] = useState<VirtualScreenStatus>('connecting')
+  const [meta, setMeta] = useState<VirtualScreenMeta | null>(null)
+  const [stats, setStats] = useState<VirtualScreenStats>({ fps: 0, kbps: 0, backend: 'none' })
+  const [displays, setDisplays] = useState<DesktopDisplayInfo[]>([])
+  const [controlState, setControlState] = useState<DesktopControlState | null>(null)
+
+  // Phone Studio state (reusing MoraLink's optimized phone window ergonomics)
+  const [phoneAreaSize, setPhoneAreaSize] = useState({ w: 0, h: 0 })
+  const [sideRailOpen, setSideRailOpen] = useState(false)
+  const [phoneWorkbenchOpen, setPhoneWorkbenchOpen] = useState(false)
+  const [phoneWorkbenchTab, setPhoneWorkbenchTab] = useState<PhoneWorkbenchTab>('apps')
+  const [phoneImeOpen, setPhoneImeOpen] = useState(false)
+  const [phoneImeText, setPhoneImeText] = useState('')
+  const [phoneScreenOff, setPhoneScreenOff] = useState(false)
+  const initialPrefsRef = useRef<PersistedRemotePrefs | null>(null)
+  if (!initialPrefsRef.current) {
+    initialPrefsRef.current = loadPersistedRemotePrefs()
+  }
+  const [liveFps, setLiveFps] = useState(initialPrefsRef.current.liveFps)
+  const [liveBitrateMbps, setLiveBitrateMbps] = useState(initialPrefsRef.current.phoneBitrateMbps)
+  const [desktopBitrateMbps, setDesktopBitrateMbps] = useState(
+    initialPrefsRef.current.desktopBitrateMbps,
+  )
+  const [desktopPopover, setDesktopPopover] = useState<
+    'none' | 'clipboard' | 'keys' | 'settings' | 'virtual'
+  >('none')
+  const [selectedScalePercent, setSelectedScalePercent] = useState<number | null>(null)
+  const [virtualStatus, setVirtualStatus] = useState<HostVirtualDisplayStatus | null>(null)
+  const [virtualLoading, setVirtualLoading] = useState(false)
+  const [virtualApplying, setVirtualApplying] = useState(false)
+  const [virtualDraftMode, setVirtualDraftMode] = useState<VirtualDisplayMode>('extend')
+  const [virtualDraftCount, setVirtualDraftCount] = useState(2)
+  const [virtualDraftRes, setVirtualDraftRes] = useState<'local' | '4k' | '2k' | '1080p'>('local')
+  const [fitMode, setFitMode] = useState<VirtualScreenFitMode>(initialPrefsRef.current.fitMode)
+  const [matchLocalResolution, setMatchLocalResolution] = useState(
+    initialPrefsRef.current.matchLocalResolution,
+  )
+  const [isFullscreen, setIsFullscreen] = useState(false)
+  const [fsHeaderVisible, setFsHeaderVisible] = useState(false)
+  const [desktopMinimalFloat, setDesktopMinimalFloat] = useState(false)
+  const isDesktopNative = useMemo(() => {
+    if (!isTauriBridgePresent()) return false
+    const label = desktopWebviewLabel()
+    return !label || label === 'main' || label.startsWith('remote-')
+  }, [])
+  const [alwaysOnTop, setAlwaysOnTop] = useState(false)
+  const [isMaximized, setIsMaximized] = useState(false)
+  const appliedRailWidthRef = useRef(0)
+  const appliedWorkbenchWidthRef = useRef(0)
+  const desktopHeaderRef = useRef<HTMLElement | null>(null)
+
+  // Desktop bar state
+  const [showTextBar, setShowTextBar] = useState(false)
+  const [textDraft, setTextDraft] = useState('')
+  const [clipboardManualDraft, setClipboardManualDraft] = useState('')
+  const [clipboardPulledText, setClipboardPulledText] = useState('')
+  const [touchRightClickMode, setTouchRightClickMode] = useState(false)
+  const [toast, setToast] = useState('')
+
+  // Persist stream tuning preferences across sessions.
+  useEffect(() => {
+    try {
+      const payload: PersistedRemotePrefs = {
+        liveFps,
+        phoneBitrateMbps: liveBitrateMbps,
+        desktopBitrateMbps,
+        fitMode,
+        matchLocalResolution,
+      }
+      window.localStorage.setItem(REMOTE_PREFS_STORAGE_KEY, JSON.stringify(payload))
+    } catch {
+      // Ignore storage errors.
+    }
+  }, [desktopBitrateMbps, fitMode, liveBitrateMbps, liveFps, matchLocalResolution])
+
+  // Close desktop header popovers on outside click or Escape.
+  useEffect(() => {
+    if (desktopPopover === 'none') return
+    const onPointerDown = (ev: MouseEvent) => {
+      if (desktopHeaderRef.current && !desktopHeaderRef.current.contains(ev.target as Node)) {
+        setDesktopPopover('none')
+      }
+    }
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        setDesktopPopover('none')
+      }
+    }
+    document.addEventListener('mousedown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [desktopPopover])
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg)
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current)
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast('')
+      toastTimerRef.current = null
+    }, 2200)
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current)
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    const onFs = () => {
+      const active = Boolean(document.fullscreenElement)
+      setIsFullscreen(active)
+      if (!active) setFsHeaderVisible(false)
+    }
+    document.addEventListener('fullscreenchange', onFs)
+    return () => document.removeEventListener('fullscreenchange', onFs)
+  }, [])
+
+  // Listen for target updates when refocusing an existing native window.
+  useEffect(() => {
+    const win = window as unknown as {
+      __TAURI__?: {
+        event?: {
+          listen?: (
+            event: string,
+            handler: (ev: { payload?: Record<string, unknown> }) => void,
+          ) => Promise<() => void>
+        }
+      }
+    }
+    const listen = win.__TAURI__?.event?.listen
+    if (typeof listen !== 'function') return
+    let unlisten: (() => void) | null = null
+    let cancelled = false
+    void listen('remote://switch-target', (ev) => {
+      const p = ev.payload
+      if (!p || typeof p !== 'object') return
+      const nextId = typeof p.assetId === 'string' && p.assetId.trim() ? p.assetId.trim() : ''
+      if (!nextId) return
+      setTarget((prev) => ({
+        assetId: nextId,
+        name: typeof p.name === 'string' && p.name.trim() ? p.name.trim() : prev.name,
+        isPhone: typeof p.isPhone === 'boolean' ? p.isPhone : prev.isPhone,
+        platform:
+          typeof p.platform === 'string' && p.platform.trim()
+            ? p.platform.trim().toLowerCase()
+            : prev.platform,
+        source:
+          p.source === 'moralink'
+            ? 'moralink'
+            : p.source === 'control_session'
+              ? 'control_session'
+              : p.source === 'control'
+                ? 'control'
+                : prev.source,
+        display: typeof p.display === 'string' && p.display.trim() ? p.display.trim() : prev.display,
+        displayId:
+          typeof p.displayId === 'number' && Number.isFinite(p.displayId) && p.displayId >= 0
+            ? Math.floor(p.displayId)
+            : prev.displayId,
+      }))
+    })
+      .then((fn) => {
+        if (cancelled) fn()
+        else unlisten = fn
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+      if (unlisten) unlisten()
+    }
+  }, [])
+
+  const devicesQuery = useQuery({
+    queryKey: ['remote-window-control-devices'],
+    queryFn: () => fetchControlDevices(false),
+    staleTime: 15_000,
+    retry: 1,
+  })
+
+  const matchedDevice = useMemo(() => {
+    if (!target.assetId) return null
+    return (devicesQuery.data ?? []).find((d) => d.id === target.assetId) ?? null
+  }, [devicesQuery.data, target.assetId])
+
+  const resolvedAsset = useMemo<MoraLinkScreenAsset | null>(() => {
+    if (!target.assetId) return null
+    const kind = matchedDevice?.kind || (target.isPhone ? 'phone' : 'desktop')
+    const hostPlatform =
+      matchedDevice?.host_platform || target.platform || (target.isPhone ? 'android' : '')
+    const name = matchedDevice?.name || target.name || target.assetId
+    const source: ScreenAssetSource = matchedDevice?.source ?? target.source
+    return {
+      id: target.assetId,
+      kind,
+      name,
+      alias: matchedDevice?.alias || name,
+      host_platform: hostPlatform || null,
+      online: true,
+      source,
+      is_local: matchedDevice?.is_local,
+      h264_supported: matchedDevice?.h264_supported ?? true,
+      actions: matchedDevice?.actions ?? [{ name: 'screen.capture' }],
+    }
+  }, [
+    matchedDevice?.actions,
+    matchedDevice?.alias,
+    matchedDevice?.h264_supported,
+    matchedDevice?.host_platform,
+    matchedDevice?.is_local,
+    matchedDevice?.kind,
+    matchedDevice?.name,
+    matchedDevice?.source,
+    target.assetId,
+    target.isPhone,
+    target.name,
+    target.platform,
+    target.source,
+  ])
+
+  const isPhone = resolvedAsset ? isPhoneAsset(resolvedAsset) : target.isPhone
+  const isFloatingPhone = isPhone && isDesktopNative
+  const displayTitle = target.name || resolvedAsset?.name || target.assetId || '远程控制'
+
+  // Sync native floating window transparency class on <html>.
+  useEffect(() => {
+    document.documentElement.classList.toggle('remote-floating-transparent', isFloatingPhone)
+    return () => {
+      document.documentElement.classList.remove('remote-floating-transparent')
+    }
+  }, [isFloatingPhone])
+
+  // Hydrate native always-on-top & maximize states on mount.
+  useEffect(() => {
+    if (!isDesktopNative) return
+    let cancelled = false
+    void controlCurrentDesktopWindow('is_always_on_top').then((res) => {
+      if (!cancelled && typeof res?.always_on_top === 'boolean') {
+        setAlwaysOnTop(res.always_on_top)
+      }
+    })
+    void controlCurrentDesktopWindow('is_maximized').then((res) => {
+      if (!cancelled && typeof res?.maximized === 'boolean') {
+        setIsMaximized(res.maximized)
+      }
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [isDesktopNative])
+
+  const handleResizeSeMouseDown = useCallback(
+    (event: ReactMouseEvent<HTMLElement>) => {
+      if (!isDesktopNative || event.button !== 0) return
+      event.preventDefault()
+      event.stopPropagation()
+      void controlCurrentDesktopWindow('start_resize_se')
+    },
+    [isDesktopNative],
+  )
+
+  const handleToggleAlwaysOnTop = useCallback(async () => {
+    if (!isDesktopNative) return
+    const res = await controlCurrentDesktopWindow('toggle_always_on_top')
+    const next = typeof res?.always_on_top === 'boolean' ? res.always_on_top : !alwaysOnTop
+    setAlwaysOnTop(next)
+    showToast(next ? '已开启悬浮置顶' : '已取消悬浮置顶')
+  }, [alwaysOnTop, isDesktopNative, showToast])
+
+  const handleToggleMaximize = useCallback(async () => {
+    if (!isDesktopNative) return
+    const res = await controlCurrentDesktopWindow('toggle_maximize')
+    if (typeof res?.maximized === 'boolean') {
+      setIsMaximized(res.maximized)
+    }
+  }, [isDesktopNative])
+
+  const handleMinimizeWindow = useCallback(() => {
+    void controlCurrentDesktopWindow('minimize')
+  }, [])
+
+  const handleCloseWindow = useCallback(() => {
+    void controlCurrentDesktopWindow('close')
+  }, [])
+
+  // Dynamically adjust native Tauri Phone window width when opening/closing the left-docked
+  // workbench (+338px, anchored on the right so the phone stays pixel-still) or summoning the
+  // right control rail (+28px, anchored on the left).
+  useEffect(() => {
+    if (!isPhone || !isDesktopNative) return
+    const targetWorkbench = phoneWorkbenchOpen ? 338 : 0
+    const targetRail = sideRailOpen ? 28 : 0
+    const wbDelta = targetWorkbench - appliedWorkbenchWidthRef.current
+    const railDelta = targetRail - appliedRailWidthRef.current
+    if (wbDelta === 0 && railDelta === 0) return
+    appliedWorkbenchWidthRef.current = targetWorkbench
+    appliedRailWidthRef.current = targetRail
+    void (async () => {
+      let curW = window.innerWidth
+      if (wbDelta !== 0) {
+        curW = Math.max(280, curW + wbDelta)
+        await resizeCurrentRemoteControlWindow(curW, true)
+      }
+      if (railDelta !== 0) {
+        curW = Math.max(280, curW + railDelta)
+        await resizeCurrentRemoteControlWindow(curW, false)
+      }
+    })()
+  }, [isDesktopNative, isPhone, phoneWorkbenchOpen, sideRailOpen])
+
+  useEffect(() => {
+    document.title = `${displayTitle} · Astmora 远控`
+  }, [displayTitle])
+
+  // Measure center stage area so Titanium Phone Chassis matches exact screen aspect ratio (MoraLink algorithm).
+  useEffect(() => {
+    if (!isPhone) return
+    const area = phoneAreaRef.current
+    if (!area) return
+    const measure = () => {
+      const r = area.getBoundingClientRect()
+      const w = Math.floor(r.width)
+      const h = Math.floor(r.height)
+      setPhoneAreaSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }))
+    }
+    measure()
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : null
+    ro?.observe(area)
+    window.addEventListener('resize', measure)
+    return () => {
+      ro?.disconnect()
+      window.removeEventListener('resize', measure)
+    }
+  }, [isPhone, phoneWorkbenchOpen, phoneImeOpen])
+
+  const remoteDims = useMemo(() => {
+    const w = meta?.screenWidth || meta?.imageWidth || (isPhone ? 1080 : 1920)
+    const h = meta?.screenHeight || meta?.imageHeight || (isPhone ? 2340 : 1080)
+    return { w, h }
+  }, [isPhone, meta?.imageHeight, meta?.imageWidth, meta?.screenHeight, meta?.screenWidth])
+
+  const phoneFrameSize = useMemo(() => {
+    if (!isPhone || phoneAreaSize.w <= 0 || phoneAreaSize.h <= 0) return null
+    const aspect =
+      remoteDims.w > 0 && remoteDims.h > 0 ? remoteDims.w / remoteDims.h : 9 / 19.5
+    const isLandscape = aspect > 1.05
+    const sideRailReserve = sideRailOpen ? 52 : 24
+    const maxW = Math.max(150, phoneAreaSize.w - sideRailReserve)
+    const maxH = Math.max(200, phoneAreaSize.h)
+    let w = maxW
+    let h = w / aspect
+    if (h > maxH) {
+      h = maxH
+      w = h * aspect
+    }
+    return {
+      width: Math.max(140, Math.round(w)),
+      height: Math.max(180, Math.round(h)),
+      isLandscape,
+    }
+  }, [isPhone, phoneAreaSize.h, phoneAreaSize.w, remoteDims.h, remoteDims.w, sideRailOpen])
+
+  const invokeDeviceAction = useCallback(
+    async (action: string, params: Record<string, unknown> = {}) => {
+      if (!resolvedAsset) return {}
+      if (resolvedAsset.source === 'moralink') {
+        return invokeMoraLinkAssetAction(resolvedAsset.id, action, params)
+      }
+      if (resolvedAsset.source === 'control_session') {
+        return invokeControlSessionAction(resolvedAsset.id, action, params)
+      }
+      return invokeControlDeviceAction(resolvedAsset.id, action, params)
+    },
+    [resolvedAsset],
+  )
+
+  const sendPhoneControl = useCallback(
+    (action: string) => {
+      if (!resolvedAsset) return
+      const isNamedKey =
+        action === 'back' ||
+        action === 'home' ||
+        action === 'recents' ||
+        action === 'volume_up' ||
+        action === 'volume_down' ||
+        action === 'power'
+      const payload: Record<string, unknown> = isNamedKey
+        ? {
+            operation: 'key',
+            key: action,
+            ...(target.displayId > 0 ? { displayId: target.displayId } : {}),
+          }
+        : {
+            operation: action,
+            ...(target.displayId > 0 ? { displayId: target.displayId } : {}),
+          }
+      const sent = stageRef.current?.sendInput(payload) ?? false
+      if (!sent) {
+        void invokeDeviceAction('ui.action', payload).catch((err) => {
+          showToast(err instanceof Error ? err.message : `指令 ${action} 发送失败`)
+        })
+      }
+      if (action === 'volume_up') showToast('音量 +')
+      else if (action === 'volume_down') showToast('音量 −')
+      else if (action === 'rotate') showToast('已切换屏幕方向')
+      else if (action === 'notifications') showToast('已下拉通知栏')
+      else if (action === 'quick_settings') showToast('已打开控制中心')
+      else if (action === 'power') showToast('已触发电源键')
+    },
+    [invokeDeviceAction, resolvedAsset, showToast, target.displayId],
+  )
+
+  const handleTogglePhoneScreenOff = useCallback(() => {
+    const next = !phoneScreenOff
+    setPhoneScreenOff(next)
+    const payload: Record<string, unknown> = { operation: next ? 'screen_off' : 'screen_on' }
+    const sent = stageRef.current?.sendInput(payload) ?? false
+    if (!sent) {
+      void invokeDeviceAction('ui.action', payload).catch(() => undefined)
+    }
+    showToast(next ? '已请求手机物理息屏（后台保持控机）' : '已点亮手机物理屏')
+  }, [invokeDeviceAction, phoneScreenOff, showToast])
+
+  const sendPhoneImeText = useCallback(
+    (text: string) => {
+      if (!text || !resolvedAsset) return
+      stageRef.current?.sendInput({
+        operation: 'type',
+        text,
+        submit: false,
+        ...(target.displayId > 0 ? { displayId: target.displayId } : {}),
+      })
+    },
+    [resolvedAsset, target.displayId],
+  )
+
+  const submitPhoneIme = useCallback(() => {
+    const text = phoneImeText.trim()
+    if (!text) return
+    stageRef.current?.sendInput({
+      operation: 'type',
+      text,
+      submit: true,
+      ...(target.displayId > 0 ? { displayId: target.displayId } : {}),
+    })
+    setPhoneImeText('')
+    showToast('已发送到手机')
+  }, [phoneImeText, showToast, target.displayId])
+
+  const togglePhoneWorkbenchTab = useCallback(
+    (tab: PhoneWorkbenchTab) => {
+      if (phoneWorkbenchOpen && phoneWorkbenchTab === tab) {
+        setPhoneWorkbenchOpen(false)
+      } else {
+        setPhoneWorkbenchTab(tab)
+        setPhoneWorkbenchOpen(true)
+      }
+    },
+    [phoneWorkbenchOpen, phoneWorkbenchTab],
+  )
+
+  const handleToggleFullscreen = useCallback(() => {
+    if (document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {})
+    } else {
+      rootRef.current?.requestFullscreen?.().catch(() => {})
+    }
+  }, [])
+
+  const openDisplayWindow = useCallback(
+    async (dispName: string) => {
+      if (!resolvedAsset) return
+      const shortDisp = dispName.replace(/^\\\\\.\\/, '')
+      if (isDesktopNative) {
+        const ok = await openNativeRemoteControlWindow({
+          assetId: resolvedAsset.id,
+          title: displayTitle,
+          isPhone: false,
+          platform: resolvedAsset.host_platform ?? target.platform ?? undefined,
+          source: resolvedAsset.source,
+          display: dispName,
+        })
+        if (ok) {
+          showToast(`已在新窗口打开 ${shortDisp}`)
+          return
+        }
+      }
+      const sp = new URLSearchParams()
+      sp.set('remote_window', '1')
+      sp.set('assetId', resolvedAsset.id)
+      sp.set('name', displayTitle)
+      sp.set('isPhone', '0')
+      if (resolvedAsset.host_platform) sp.set('platform', resolvedAsset.host_platform)
+      sp.set('source', resolvedAsset.source ?? 'control')
+      sp.set('display', dispName)
+      window.open(
+        `${window.location.origin}${window.location.pathname}?${sp.toString()}`,
+        '_blank',
+        'noopener,noreferrer,width=1280,height=780',
+      )
+      showToast(`已在新窗口打开 ${shortDisp}`)
+    },
+    [displayTitle, isDesktopNative, resolvedAsset, showToast, target.platform],
+  )
+
+  const refreshVirtualDisplayStatus = useCallback(async () => {
+    if (!resolvedAsset || isPhone || resolvedAsset.source === 'moralink') return
+    setVirtualLoading(true)
+    try {
+      const res = await invokeDeviceAction('display.virtual.status', {})
+      const vdRaw = (res as { virtualDisplay?: Partial<HostVirtualDisplayStatus> }).virtualDisplay
+      const nextDisplays = (res as { displays?: DesktopDisplayInfo[] }).displays
+      if (Array.isArray(nextDisplays)) {
+        setDisplays(nextDisplays)
+      }
+      if (vdRaw && typeof vdRaw === 'object') {
+        const normalized: HostVirtualDisplayStatus = {
+          supported: Boolean(vdRaw.supported),
+          driverName: vdRaw.driverName,
+          driverInstalled: vdRaw.driverInstalled,
+          driverReady: vdRaw.driverReady,
+          needsAclRepair: vdRaw.needsAclRepair,
+          bundled: vdRaw.bundled,
+          detail: vdRaw.detail,
+          mode:
+            vdRaw.mode === 'extend' || vdRaw.mode === 'exclusive' || vdRaw.mode === 'off'
+              ? vdRaw.mode
+              : 'off',
+          count: typeof vdRaw.count === 'number' ? vdRaw.count : 0,
+          active: Boolean(vdRaw.active),
+          assignedDisplays: Array.isArray(vdRaw.assignedDisplays) ? vdRaw.assignedDisplays : [],
+          virtualDisplays: Array.isArray(vdRaw.virtualDisplays) ? vdRaw.virtualDisplays : [],
+        }
+        setVirtualStatus(normalized)
+        if (normalized.active && normalized.mode !== 'off') {
+          setVirtualDraftMode(normalized.mode)
+          if (normalized.count >= 1 && normalized.count <= 4) {
+            setVirtualDraftCount(normalized.count)
+          }
+        }
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '读取虚拟屏状态失败')
+    } finally {
+      setVirtualLoading(false)
+    }
+  }, [invokeDeviceAction, isPhone, resolvedAsset, showToast])
+
+  useEffect(() => {
+    if (!isPhone && desktopPopover === 'virtual') {
+      void refreshVirtualDisplayStatus()
+    }
+  }, [desktopPopover, isPhone, refreshVirtualDisplayStatus])
+
+  const handleApplyVirtualDisplays = useCallback(
+    async (mode: VirtualDisplayMode, openMultiWindows: boolean) => {
+      if (!resolvedAsset || isPhone) return
+      setVirtualApplying(true)
+      try {
+        const local = getLocalScreenResolution()
+        const targetRes =
+          virtualDraftRes === '4k'
+            ? { width: 3840, height: 2160, scalePercent: selectedScalePercent ?? 150 }
+            : virtualDraftRes === '2k'
+              ? { width: 2560, height: 1440, scalePercent: selectedScalePercent ?? 125 }
+              : virtualDraftRes === '1080p'
+                ? { width: 1920, height: 1080, scalePercent: selectedScalePercent ?? 100 }
+                : {
+                    width: local.width,
+                    height: local.height,
+                    scalePercent: selectedScalePercent ?? local.scalePercent,
+                  }
+
+        const params: Record<string, unknown> =
+          mode === 'off'
+            ? { mode: 'off' }
+            : {
+                mode,
+                count: virtualDraftCount,
+                width: targetRes.width,
+                height: targetRes.height,
+                scale_percent: targetRes.scalePercent,
+              }
+
+        const res = await invokeDeviceAction('display.virtual.apply', params)
+        const vdRaw = (res as { virtualDisplay?: Partial<HostVirtualDisplayStatus> }).virtualDisplay
+        const nextDisplays = (res as { displays?: DesktopDisplayInfo[] }).displays
+        if (Array.isArray(nextDisplays)) {
+          setDisplays(nextDisplays)
+        }
+        const createdVirtuals = Array.isArray(vdRaw?.virtualDisplays)
+          ? vdRaw.virtualDisplays
+          : Array.isArray(nextDisplays)
+            ? nextDisplays.filter((d) => d.is_virtual).map((d) => d.name)
+            : []
+
+        if (vdRaw && typeof vdRaw === 'object') {
+          setVirtualStatus({
+            supported: Boolean(vdRaw.supported),
+            driverName: vdRaw.driverName,
+            driverInstalled: vdRaw.driverInstalled,
+            driverReady: vdRaw.driverReady,
+            needsAclRepair: vdRaw.needsAclRepair,
+            bundled: vdRaw.bundled,
+            detail: vdRaw.detail,
+            mode:
+              vdRaw.mode === 'extend' || vdRaw.mode === 'exclusive' || vdRaw.mode === 'off'
+                ? vdRaw.mode
+                : mode,
+            count:
+              typeof vdRaw.count === 'number'
+                ? vdRaw.count
+                : mode === 'off'
+                  ? 0
+                  : virtualDraftCount,
+            active: Boolean(vdRaw.active),
+            assignedDisplays: Array.isArray(vdRaw.assignedDisplays) ? vdRaw.assignedDisplays : [],
+            virtualDisplays: createdVirtuals,
+          })
+        }
+
+        setDesktopPopover('none')
+
+        if (mode === 'off') {
+          setTarget((prev) => ({ ...prev, display: 'auto' }))
+          window.setTimeout(() => stageRef.current?.reconnect(), 180)
+          showToast('已关闭虚拟屏并恢复物理显示器')
+          return
+        }
+
+        if (createdVirtuals.length > 0) {
+          const primaryVirt = createdVirtuals[0]
+          setTarget((prev) => ({ ...prev, display: primaryVirt }))
+          if (openMultiWindows) {
+            const extraTargets =
+              createdVirtuals.length > 1
+                ? createdVirtuals.slice(1)
+                : (Array.isArray(nextDisplays) ? nextDisplays : [])
+                    .filter((d) => d.name.toLowerCase() !== primaryVirt.toLowerCase())
+                    .map((d) => d.name)
+            for (const extraDisp of extraTargets) {
+              await openDisplayWindow(extraDisp)
+            }
+            if (extraTargets.length > 0) {
+              showToast(
+                `已启用 ${createdVirtuals.length} 块虚拟屏（${targetRes.width}×${targetRes.height}）并在独立窗口展开`,
+              )
+              return
+            }
+          }
+          showToast(
+            `已启用 ${createdVirtuals.length} 块${mode === 'exclusive' ? '独占' : '扩展'}虚拟屏（${targetRes.width}×${targetRes.height}）`,
+          )
+        } else {
+          window.setTimeout(() => stageRef.current?.reconnect(), 180)
+          showToast('虚拟屏配置已应用')
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '应用虚拟屏失败')
+      } finally {
+        setVirtualApplying(false)
+      }
+    },
+    [
+      invokeDeviceAction,
+      isPhone,
+      openDisplayWindow,
+      resolvedAsset,
+      selectedScalePercent,
+      showToast,
+      virtualDraftCount,
+      virtualDraftRes,
+    ],
+  )
+
+  const handleOpenAllOtherDisplays = useCallback(async () => {
+    if (!displays.length) return
+    const currentName =
+      typeof meta?.display === 'string' && meta.display.trim()
+        ? meta.display.trim()
+        : target.display !== 'auto'
+          ? target.display
+          : displays.find((d) => d.primary)?.name ?? displays[0]?.name ?? ''
+    const others = displays.filter((d) => d.name.toLowerCase() !== currentName.toLowerCase())
+    if (others.length === 0) {
+      showToast('当前仅有 1 块显示器，可先在「虚拟屏」创建多块虚拟屏')
+      return
+    }
+    for (const d of others) {
+      await openDisplayWindow(d.name)
+    }
+  }, [displays, meta?.display, openDisplayWindow, showToast, target.display])
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // PHONE STUDIO WINDOW (Frameless Transparent Floating Mode + Two-Section Right Rail)
+  // ═══════════════════════════════════════════════════════════════════════════
+  if (isPhone) {
+    const isLandscape = phoneFrameSize?.isLandscape ?? remoteDims.w > remoteDims.h
+    const railBtnCls = 'flex h-8 w-8 shrink-0 items-center justify-center rounded-xl transition active:scale-95'
+    const screenStyle = phoneFrameSize
+      ? { width: `${phoneFrameSize.width}px`, height: `${phoneFrameSize.height}px` }
+      : {
+          aspectRatio: `${remoteDims.w} / ${remoteDims.h}`,
+          height: '100%',
+          maxHeight: '100%',
+          maxWidth: '100%',
+        }
+    const railMaxHeightStyle = phoneFrameSize
+      ? { maxHeight: `${phoneFrameSize.height}px` }
+      : { maxHeight: '100%' }
+    const phoneTelemetry = formatTelemetryPill(stats, meta?.codec)
+    const floatingFpsText =
+      streamStatus !== 'live' ? '…' : stats.fps === 0 ? '静' : `${stats.fps}`
+    const floatingTelemetryTitle = `${displayTitle}${
+      target.displayId > 0 ? ` · 虚拟屏 #${target.displayId}` : ''
+    }${
+      streamStatus === 'live'
+        ? ` · ${remoteDims.w}×${remoteDims.h} · ${phoneTelemetry.fpsDisplay}${
+            phoneTelemetry.bitrateDisplay ? ` · ${phoneTelemetry.bitrateDisplay}` : ''
+          } · ${phoneTelemetry.backendLabel}`
+        : ''
+    } · 按住拖动移动悬浮窗`
+
+    return (
+      <div
+        ref={rootRef}
+        data-tauri-drag-region={isFloatingPhone ? 'deep' : undefined}
+        className={`flex h-screen w-screen flex-col overflow-hidden text-slate-100 select-none ${
+          isFloatingPhone ? 'bg-transparent' : 'bg-[#070a11]'
+        }`}
+      >
+        {/* Browser-only Studio Header (omitted in native floating Phone mode for true borderless chassis) */}
+        {!isFloatingPhone && (
+          <header className="relative z-30 flex h-11 shrink-0 items-center justify-between gap-2 border-b border-white/[0.08] bg-[#0b101b]/95 px-3 backdrop-blur-xl">
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-sky-500/15 text-sky-400 ring-1 ring-sky-400/25">
+                <Smartphone className="h-3.5 w-3.5" />
+              </span>
+              <span
+                className={`h-2 w-2 shrink-0 rounded-full ${
+                  streamStatus === 'live'
+                    ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.85)]'
+                    : streamStatus === 'connecting'
+                      ? 'animate-pulse bg-amber-400'
+                      : 'bg-red-500'
+                }`}
+              />
+              <span className="truncate text-xs font-semibold tracking-tight text-white">
+                {displayTitle}
+              </span>
+              {target.displayId > 0 && (
+                <span className="shrink-0 rounded-md border border-sky-400/30 bg-sky-500/15 px-1.5 py-0.5 font-mono text-[10px] text-sky-200">
+                  虚拟屏 #{target.displayId}
+                </span>
+              )}
+              {streamStatus === 'live' && (
+                <span
+                  title={`编码: ${meta?.source || meta?.codec || 'h264'} · 解码: ${phoneTelemetry.backendLabel}`}
+                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 font-mono text-[10px] ${phoneTelemetry.toneClass}`}
+                >
+                  <span className="hidden sm:inline">
+                    {remoteDims.w}×{remoteDims.h} ·
+                  </span>
+                  <span className="font-semibold">{phoneTelemetry.fpsDisplay}</span>
+                  {phoneTelemetry.bitrateDisplay && (
+                    <span className="hidden opacity-85 sm:inline">
+                      · {phoneTelemetry.bitrateDisplay}
+                    </span>
+                  )}
+                  <span className="hidden rounded bg-white/10 px-1 text-[9px] text-white/90 uppercase md:inline">
+                    {phoneTelemetry.backendLabel}
+                  </span>
+                </span>
+              )}
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setPhoneWorkbenchOpen((v) => !v)}
+                className={`inline-flex h-7 items-center gap-1.5 rounded-lg border px-2.5 text-[11px] font-medium transition ${
+                  phoneWorkbenchOpen
+                    ? 'border-sky-400/45 bg-sky-500/20 text-sky-200'
+                    : 'border-white/10 bg-white/[0.04] text-slate-200 hover:bg-white/10'
+                }`}
+                title={phoneWorkbenchOpen ? '收起左侧工作台' : '展开应用与控制工作台'}
+              >
+                {phoneWorkbenchOpen ? (
+                  <PanelRightClose className="h-3.5 w-3.5" />
+                ) : (
+                  <PanelRight className="h-3.5 w-3.5" />
+                )}
+                <span className="hidden sm:inline">工作台</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  if (streamStatus === 'live') {
+                    stageRef.current?.requestKeyframe()
+                  } else {
+                    stageRef.current?.reconnect()
+                  }
+                }}
+                className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-white/10 bg-white/[0.04] text-slate-300 transition hover:bg-white/10 hover:text-white"
+                title="刷新画面帧 / 重连"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+              </button>
+
+              <button
+                type="button"
+                onClick={handleToggleFullscreen}
+                className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-white/10 bg-white/[0.04] text-slate-300 transition hover:bg-white/10 hover:text-white"
+                title={isFullscreen ? '退出全屏' : '全屏'}
+              >
+                {isFullscreen ? (
+                  <Minimize2 className="h-3.5 w-3.5" />
+                ) : (
+                  <Maximize2 className="h-3.5 w-3.5" />
+                )}
+              </button>
+            </div>
+          </header>
+        )}
+
+        {/* Main Phone Studio Workspace (left-docked flush workbench + borderless phone + collapsible right rail) */}
+        <div
+          className={`relative flex min-h-0 flex-1 overflow-hidden ${
+            isFloatingPhone ? 'items-center gap-1.5 p-1.5' : ''
+          }`}
+        >
+          {resolvedAsset && (
+            <AndroidPhoneWorkbench
+              open={phoneWorkbenchOpen}
+              activeTab={phoneWorkbenchTab}
+              onTabChange={setPhoneWorkbenchTab}
+              onClose={() => setPhoneWorkbenchOpen(false)}
+              asset={resolvedAsset}
+              activeDisplayId={target.displayId}
+              onSelectDisplayId={(did) => setTarget((prev) => ({ ...prev, displayId: did }))}
+              status={streamStatus}
+              screenOff={phoneScreenOff}
+              onToggleScreenOff={handleTogglePhoneScreenOff}
+              onSendPhoneControl={sendPhoneControl}
+              onSendImeCommit={sendPhoneImeText}
+              liveFps={liveFps}
+              onSetLiveFps={(fps) => {
+                setLiveFps(fps)
+                showToast(`已切换目标帧率 ${fps} FPS`)
+              }}
+              liveBitrateMbps={liveBitrateMbps}
+              onSetLiveBitrate={(mbps) => {
+                setLiveBitrateMbps(mbps)
+                showToast(`已调整码率上限 ${mbps} Mbps`)
+              }}
+              fitMode={fitMode}
+              onSelectFitMode={setFitMode}
+              activeBackend={stats.backend}
+              onRefreshIdr={() => {
+                stageRef.current?.requestKeyframe()
+                showToast('已请求刷新关键帧')
+              }}
+              onResetInputs={() => {
+                stageRef.current?.resetInputs()
+                showToast('已重置触控状态')
+              }}
+              onReconnect={() => stageRef.current?.reconnect()}
+              onNotice={showToast}
+              floating={isFloatingPhone}
+              floatingHeightPx={phoneFrameSize?.height}
+            />
+          )}
+
+          <div
+            className={`relative flex h-full min-w-0 flex-1 flex-col items-center justify-center overflow-hidden ${
+              isFloatingPhone ? '' : 'px-3 py-3 sm:px-5 sm:py-3.5'
+            }`}
+          >
+            {/* Ambient studio backdrop (web browser mode only) */}
+            {!isFloatingPhone && (
+              <>
+                <div
+                  className="pointer-events-none absolute inset-0 opacity-45"
+                  style={{
+                    backgroundImage:
+                      'radial-gradient(rgba(148, 163, 184, 0.14) 1px, transparent 1px)',
+                    backgroundSize: '22px 22px',
+                  }}
+                />
+                <div
+                  className="pointer-events-none absolute top-1/2 left-1/2 h-[520px] w-[520px] -translate-x-1/2 -translate-y-1/2 rounded-full opacity-35 blur-3xl"
+                  style={{
+                    background:
+                      'radial-gradient(circle, rgba(56, 189, 248, 0.24) 0%, rgba(59, 130, 246, 0.08) 45%, transparent 72%)',
+                  }}
+                />
+              </>
+            )}
+
+            {/* Borderless Rounded Phone Screen + Collapsible Rounded Two-Section Right Rail */}
+            <div
+              ref={phoneAreaRef}
+              className={`relative z-10 flex min-h-0 w-full flex-1 items-center ${
+                isFloatingPhone ? 'justify-start' : 'justify-center'
+              }`}
+            >
+              <div
+                className={`flex max-h-full items-center ${
+                  sideRailOpen ? 'gap-2' : 'gap-1'
+                }`}
+              >
+                <div
+                  data-tauri-drag-region="false"
+                  data-no-drag="true"
+                  style={{
+                    ...screenStyle,
+                    clipPath: isLandscape ? 'inset(0 round 18px)' : 'inset(0 round 24px)',
+                    transform: 'translateZ(0)',
+                  }}
+                  className={`relative flex cursor-default overflow-hidden transition-[border-radius] duration-200 ${
+                    streamStatus === 'live' ? 'bg-transparent' : 'bg-[#0d111a]'
+                  } ${isLandscape ? 'rounded-[18px]' : 'rounded-[24px]'} ${
+                    isFloatingPhone
+                      ? 'ring-1 ring-white/15 ring-inset'
+                      : 'shadow-[0_24px_64px_-16px_rgba(0,0,0,0.88)] ring-1 ring-white/15'
+                  }`}
+                >
+                  {/* Unobtrusive Top-Center Notch Drag Pill (zero black border, sits between clock & status icons) */}
+                  {isFloatingPhone && (
+                    <div
+                      data-tauri-drag-region="deep"
+                      title={`${displayTitle} · 按住拖动移动悬浮窗`}
+                      className="group/drag absolute top-0 left-1/2 z-20 flex h-5 w-24 -translate-x-1/2 cursor-grab items-start justify-center pt-[5px] active:cursor-grabbing"
+                    >
+                      <div className="h-[4px] w-11 rounded-full bg-slate-900/35 ring-1 ring-white/35 backdrop-blur-sm opacity-45 transition-all group-hover/drag:w-14 group-hover/drag:bg-slate-900/65 group-hover/drag:opacity-100" />
+                    </div>
+                  )}
+
+                  {resolvedAsset ? (
+                    <VirtualScreenStage
+                      ref={stageRef}
+                      asset={resolvedAsset}
+                      display={target.display}
+                      displayId={target.displayId}
+                      fps={liveFps}
+                      quality={76}
+                      bitrateMbps={liveBitrateMbps}
+                      interactive={interactive}
+                      active
+                      compact={false}
+                      fitMode={fitMode === 'contain' ? 'cover' : fitMode}
+                      fillContainer
+                      onMetaChange={setMeta}
+                      onStatusChange={setStreamStatus}
+                      onStatsChange={setStats}
+                    />
+                  ) : (
+                    <div className="flex flex-1 items-center justify-center text-xs text-slate-400">
+                      未指定远程控制目标设备
+                    </div>
+                  )}
+
+                  {/* Floating Quick Chinese IME Overlay (triggered from right rail Keyboard icon, zero resting height) */}
+                  {phoneImeOpen && (
+                    <form
+                      data-tauri-drag-region="false"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onSubmit={(e) => {
+                        e.preventDefault()
+                        submitPhoneIme()
+                      }}
+                      className="absolute right-2 bottom-2 left-2 z-30 flex items-center gap-1.5 rounded-2xl border border-sky-400/35 bg-[#0d1320]/95 p-1.5 shadow-2xl backdrop-blur-xl"
+                    >
+                      <input
+                        value={phoneImeText}
+                        onChange={(e) => setPhoneImeText(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Escape') {
+                            e.preventDefault()
+                            setPhoneImeOpen(false)
+                          }
+                        }}
+                        placeholder="输入中文或文本，回车发送…"
+                        autoFocus
+                        className="h-8 min-w-0 flex-1 rounded-xl border border-white/10 bg-black/45 px-2.5 text-xs text-white placeholder:text-slate-500 outline-none focus:border-sky-400/60"
+                      />
+                      <button
+                        type="submit"
+                        disabled={!phoneImeText.trim()}
+                        className="inline-flex h-8 shrink-0 items-center gap-1 rounded-xl bg-sky-600 px-2.5 text-[11px] font-medium text-white transition hover:bg-sky-500 disabled:opacity-40"
+                      >
+                        <Send className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPhoneImeOpen(false)}
+                        className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl text-slate-400 hover:bg-white/10 hover:text-white"
+                        title="关闭输入框"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </form>
+                  )}
+
+                  {toast && (
+                    <div className="pointer-events-none absolute bottom-2.5 left-1/2 z-30 -translate-x-1/2 whitespace-nowrap rounded-full border border-white/15 bg-[#0c1220]/92 px-3 py-1 text-[11px] text-slate-100 shadow-lg backdrop-blur-md">
+                      {toast}
+                    </div>
+                  )}
+                </div>
+
+                {/* Collapsible Right Control Rail: Whisper-thin Edge Pill when collapsed, Two-Section Rounded Rail when summoned */}
+                {!sideRailOpen ? (
+                  <button
+                    type="button"
+                    onClick={() => setSideRailOpen(true)}
+                    title={`呼出侧边控制栏 · ${displayTitle}${
+                      streamStatus === 'live' ? ` · ${phoneTelemetry.fpsDisplay}` : ''
+                    }`}
+                    className="flex h-16 w-[18px] shrink-0 flex-col items-center justify-center gap-1.5 rounded-full border border-white/18 bg-[#0d1320]/75 text-slate-300/85 backdrop-blur-xl transition-all hover:w-[20px] hover:border-white/30 hover:bg-[#0d1320]/95 hover:text-white"
+                  >
+                    <span
+                      className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                        streamStatus === 'live'
+                          ? stats.fps > 0 && stats.fps < 24
+                            ? 'bg-amber-400'
+                            : 'bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.85)]'
+                          : streamStatus === 'connecting'
+                            ? 'animate-pulse bg-amber-400'
+                            : 'bg-red-500'
+                      }`}
+                    />
+                    <ChevronLeft className="h-3.5 w-3.5" />
+                  </button>
+                ) : (
+                  <div
+                    style={railMaxHeightStyle}
+                    className="flex w-[44px] shrink-0 flex-col items-center overflow-hidden rounded-2xl border border-white/15 bg-[#0d1320]/92 py-1 text-slate-300 backdrop-blur-xl"
+                  >
+                    {/* SECTION 1: Fixed Top Controls (always visible, never scrolls away) */}
+                    <div className="flex shrink-0 flex-col items-center gap-0.5 px-1">
+                      {isFloatingPhone ? (
+                        <>
+                          <div
+                            data-tauri-drag-region="deep"
+                            title={floatingTelemetryTitle}
+                            className="flex w-9 cursor-grab flex-col items-center justify-center gap-0.5 rounded-xl py-1.5 transition hover:bg-white/10 active:cursor-grabbing"
+                          >
+                            <div className="flex items-center gap-1">
+                              <span
+                                className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                  streamStatus === 'live'
+                                    ? stats.fps > 0 && stats.fps < 24
+                                      ? 'bg-amber-400'
+                                      : 'bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.85)]'
+                                    : streamStatus === 'connecting'
+                                      ? 'animate-pulse bg-amber-400'
+                                      : 'bg-red-500'
+                                }`}
+                              />
+                              <span className="font-mono text-[9.5px] leading-none font-semibold text-slate-100 tabular-nums">
+                                {floatingFpsText}
+                              </span>
+                            </div>
+                            <GripHorizontal className="h-3.5 w-3.5 text-slate-300/85" />
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPhoneWorkbenchOpen(false)
+                              setSideRailOpen(false)
+                            }}
+                            className={`${railBtnCls} text-slate-300 hover:bg-white/10 hover:text-white`}
+                            title="收起侧边控制栏"
+                          >
+                            <ChevronRight className="h-4 w-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleCloseWindow}
+                            className={`${railBtnCls} text-slate-300 hover:bg-rose-500/25 hover:text-rose-200`}
+                            title="关闭悬浮窗"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleToggleAlwaysOnTop()}
+                            className={`${railBtnCls} ${
+                              alwaysOnTop
+                                ? 'bg-sky-500/25 text-sky-300 ring-1 ring-sky-400/45'
+                                : 'text-slate-300 hover:bg-white/10 hover:text-white'
+                            }`}
+                            title={alwaysOnTop ? '取消悬浮置顶' : '开启悬浮置顶'}
+                          >
+                            {alwaysOnTop ? (
+                              <Pin className="h-3.5 w-3.5" />
+                            ) : (
+                              <PinOff className="h-3.5 w-3.5" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleMinimizeWindow}
+                            className={`${railBtnCls} text-slate-300 hover:bg-white/10 hover:text-white`}
+                            title="最小化"
+                          >
+                            <Minus className="h-3.5 w-3.5" />
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPhoneWorkbenchOpen(false)
+                              setSideRailOpen(false)
+                            }}
+                            className={`${railBtnCls} text-slate-300 hover:bg-white/10 hover:text-white`}
+                            title="收起侧边控制栏"
+                          >
+                            <ChevronRight className="h-4 w-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPhoneWorkbenchOpen((v) => !v)}
+                            className={`${railBtnCls} ${
+                              phoneWorkbenchOpen
+                                ? 'bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/45'
+                                : 'text-slate-300 hover:bg-white/10 hover:text-white'
+                            }`}
+                            title={phoneWorkbenchOpen ? '收起工作台' : '展开工作台'}
+                          >
+                            {phoneWorkbenchOpen ? (
+                              <PanelRightClose className="h-3.5 w-3.5" />
+                            ) : (
+                              <PanelRight className="h-3.5 w-3.5" />
+                            )}
+                          </button>
+                        </>
+                      )}
+                    </div>
+
+                    <div className="my-1 h-px w-6 shrink-0 bg-white/14" />
+
+                    {/* SECTION 2: Scrollable Phone Navigation, Tools & Hardware Controls */}
+                    <div
+                      data-tauri-drag-region="false"
+                      className="cap-scroll flex min-h-0 w-full flex-1 flex-col items-center gap-0.5 overflow-x-hidden overflow-y-auto px-1 py-0.5"
+                      title="滚轮可上下滚动查看更多功能按钮"
+                    >
+                      {target.displayId > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => togglePhoneWorkbenchTab('apps')}
+                          className="mb-0.5 inline-flex h-6 w-8 shrink-0 items-center justify-center rounded-lg border border-sky-400/35 bg-sky-500/18 font-mono text-[10px] font-semibold text-sky-200 transition hover:bg-sky-500/30"
+                          title={`当前虚拟屏 #${target.displayId} · 点击管理平行小窗`}
+                        >
+                          #{target.displayId}
+                        </button>
+                      )}
+
+                      {/* Android Navigation Keys */}
+                      <button
+                        type="button"
+                        onClick={() => sendPhoneControl('back')}
+                        className={`${railBtnCls} hover:bg-white/10 hover:text-white`}
+                        title="返回 (右键 / Esc)"
+                      >
+                        <ArrowLeft className="h-4 w-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => sendPhoneControl('home')}
+                        className={`${railBtnCls} hover:bg-white/10 hover:text-white`}
+                        title="回到桌面"
+                      >
+                        <Circle className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => sendPhoneControl('recents')}
+                        className={`${railBtnCls} hover:bg-white/10 hover:text-white`}
+                        title="多任务视图"
+                      >
+                        <Square className="h-3.5 w-3.5" />
+                      </button>
+
+                      <div className="my-0.5 h-px w-5 shrink-0 bg-white/10" />
+
+                      {/* Apps / IME / Settings Workbench */}
+                      <button
+                        type="button"
+                        onClick={() => togglePhoneWorkbenchTab('apps')}
+                        className={`${railBtnCls} ${
+                          phoneWorkbenchOpen && phoneWorkbenchTab === 'apps'
+                            ? 'bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/45'
+                            : 'hover:bg-white/10 hover:text-white'
+                        }`}
+                        title="应用面板 · 独立小窗启动 App"
+                      >
+                        <Grid2x2 className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPhoneImeOpen((v) => !v)}
+                        className={`${railBtnCls} ${
+                          phoneImeOpen
+                            ? 'bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/45'
+                            : 'hover:bg-white/10 hover:text-white'
+                        }`}
+                        title="快捷中文/文本输入"
+                      >
+                        <Keyboard className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => togglePhoneWorkbenchTab('settings')}
+                        className={`${railBtnCls} ${
+                          phoneWorkbenchOpen && phoneWorkbenchTab === 'settings'
+                            ? 'bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/45'
+                            : 'hover:bg-white/10 hover:text-white'
+                        }`}
+                        title="画质、帧率与连接设置"
+                      >
+                        <Settings className="h-3.5 w-3.5" />
+                      </button>
+
+                      <div className="my-0.5 h-px w-5 shrink-0 bg-white/10" />
+
+                      {/* Hardware & System Keys */}
+                      <button
+                        type="button"
+                        onClick={() => sendPhoneControl('volume_up')}
+                        className={`${railBtnCls} hover:bg-white/10 hover:text-white`}
+                        title="音量 +"
+                      >
+                        <Volume2 className="h-4 w-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => sendPhoneControl('volume_down')}
+                        className={`${railBtnCls} hover:bg-white/10 hover:text-white`}
+                        title="音量 −"
+                      >
+                        <Volume1 className="h-4 w-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleTogglePhoneScreenOff}
+                        className={`${railBtnCls} ${
+                          phoneScreenOff
+                            ? 'bg-amber-500/25 text-amber-300 ring-1 ring-amber-400/50'
+                            : 'hover:bg-white/10 hover:text-white'
+                        }`}
+                        title={phoneScreenOff ? '点亮手机物理屏' : '息屏省电控机'}
+                      >
+                        {phoneScreenOff ? (
+                          <Sun className="h-4 w-4" />
+                        ) : (
+                          <Moon className="h-4 w-4" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => sendPhoneControl('rotate')}
+                        className={`${railBtnCls} hover:bg-white/10 hover:text-white`}
+                        title="旋转屏幕"
+                      >
+                        <RotateCw className="h-4 w-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => sendPhoneControl('notifications')}
+                        className={`${railBtnCls} hover:bg-white/10 hover:text-white`}
+                        title="下拉通知栏"
+                      >
+                        <Bell className="h-4 w-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => sendPhoneControl('quick_settings')}
+                        className={`${railBtnCls} hover:bg-white/10 hover:text-white`}
+                        title="打开控制中心"
+                      >
+                        <SlidersHorizontal className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (streamStatus === 'live') {
+                            stageRef.current?.requestKeyframe()
+                            showToast('已请求刷新关键帧')
+                          } else {
+                            stageRef.current?.reconnect()
+                          }
+                        }}
+                        className={`${railBtnCls} hover:bg-white/10 hover:text-white`}
+                        title="刷新画面帧 / 重连"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => sendPhoneControl('power')}
+                        className={`${railBtnCls} text-rose-300/90 hover:bg-rose-500/20 hover:text-rose-200`}
+                        title="电源键（锁屏 / 唤醒）"
+                      >
+                        <Power className="h-4 w-4" />
+                      </button>
+                    </div>
+
+                    {/* Pinned Bottom Resize Corner Handle (always accessible when rail open) */}
+                    {isFloatingPhone && (
+                      <>
+                        <div className="my-1 h-px w-6 shrink-0 bg-white/12" />
+                        <div
+                          data-tauri-drag-region="false"
+                          onMouseDown={handleResizeSeMouseDown}
+                          title="按住拖拽缩放悬浮窗尺寸"
+                          className="flex h-7 w-8 shrink-0 cursor-nwse-resize items-center justify-center rounded-xl text-slate-400 transition hover:bg-white/10 hover:text-white"
+                        >
+                          <MoveDiagonal2 className="h-3.5 w-3.5" />
+                        </div>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // DESKTOP REMOTE CONTROL WINDOW
+  // ═══════════════════════════════════════════════════════════════════════════
+  const handlePushClipboard = async () => {
+    if (!resolvedAsset) return
+    const text = await readDesktopClipboardText()
+    if (text === null) {
+      setDesktopPopover('clipboard')
+      showToast('当前 HTTP 浏览器限制直接读取剪贴板，请在下方粘贴后发送')
+      return
+    }
+    if (!text) {
+      showToast('本机剪贴板为空')
+      return
+    }
+    try {
+      await invokeDeviceAction('clipboard.set', { text })
+      setDesktopPopover('none')
+      showToast('已同步到远端剪贴板')
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '发送剪贴板失败')
+    }
+  }
+
+  const handlePushManualClipboard = async () => {
+    if (!resolvedAsset) return
+    const text = clipboardManualDraft
+    if (!text) {
+      showToast('请先粘贴要发送的文本')
+      return
+    }
+    try {
+      await invokeDeviceAction('clipboard.set', { text })
+      setClipboardManualDraft('')
+      setDesktopPopover('none')
+      showToast('已推送到远端剪贴板')
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '发送剪贴板失败')
+    }
+  }
+
+  const handlePullClipboard = async () => {
+    if (!resolvedAsset) return
+    try {
+      const res = await invokeDeviceAction('clipboard.get', {})
+      const text = typeof res.text === 'string' ? res.text : ''
+      if (!text) {
+        showToast('远端剪贴板为空')
+        return
+      }
+      const ok = await writeDesktopClipboardText(text)
+      if (ok) {
+        setClipboardPulledText('')
+        setDesktopPopover('none')
+        showToast('已拉取远端剪贴板')
+      } else {
+        setClipboardPulledText(text)
+        setDesktopPopover('clipboard')
+        showToast('已读取远端内容，请在下方手动复制')
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '拉取剪贴板失败')
+    }
+  }
+
+  const handleSendDesktopText = (e: FormEvent) => {
+    e.preventDefault()
+    const text = textDraft.trim()
+    if (!text || !resolvedAsset) return
+    stageRef.current?.sendInput({ kind: 'text', text, submit: true })
+    setTextDraft('')
+  }
+
+  const sendDesktopKey = (key: string, label: string, isHotkey = false) => {
+    if (!interactive || !resolvedAsset) return
+    stageRef.current?.sendInput({ kind: isHotkey ? 'hotkey' : 'key', key })
+    setDesktopPopover('none')
+    showToast(`已发送 ${label}`)
+  }
+
+  const isHumanTakeover = Boolean(controlState?.human_takeover) || controlState?.owner === 'human'
+  const desktopTelemetry = formatTelemetryPill(stats, meta?.codec)
+  const desktopDims =
+    meta && meta.screenWidth > 0 && meta.screenHeight > 0
+      ? `${meta.screenWidth}×${meta.screenHeight}`
+      : ''
+  const hideDesktopHeader = isFullscreen || desktopMinimalFloat
+
+  const desktopHeaderContent = (
+    <header
+      ref={desktopHeaderRef}
+      data-tauri-drag-region={isDesktopNative && !isFullscreen ? 'deep' : undefined}
+      onMouseLeave={() => {
+        if (hideDesktopHeader && desktopPopover === 'none') {
+          setFsHeaderVisible(false)
+        }
+      }}
+      className={`z-30 flex h-10 shrink-0 items-center gap-1 border-b border-white/[0.08] bg-[#0b101b]/95 px-2 text-xs text-slate-100 backdrop-blur-xl transition-transform duration-200 sm:gap-1.5 sm:px-3 ${
+        hideDesktopHeader
+          ? `fixed top-0 right-0 left-0 shadow-2xl ${
+              fsHeaderVisible || desktopPopover !== 'none'
+                ? 'translate-y-0'
+                : '-translate-y-full pointer-events-none'
+            }`
+          : 'relative'
+      }`}
+    >
+      <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+        <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-sky-500/15 text-sky-400 ring-1 ring-sky-400/25">
+          <Laptop className="h-3.5 w-3.5" />
+        </span>
+        <span
+          className={`h-2 w-2 shrink-0 rounded-full ${
+            streamStatus === 'live'
+              ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]'
+              : streamStatus === 'connecting'
+                ? 'bg-amber-400 animate-pulse'
+                : streamStatus === 'error'
+                  ? 'bg-red-500'
+                  : 'bg-slate-500'
+          }`}
+        />
+        <span className="min-w-0 max-w-[150px] truncate font-semibold tracking-tight text-white">
+          {displayTitle}
+        </span>
+
+        {streamStatus === 'live' && (
+          <span
+            title={`编码: ${meta?.source || meta?.codec || 'h264'} · 解码: ${desktopTelemetry.backendLabel}`}
+            className={`hidden shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 font-mono text-[10px] tabular-nums sm:inline-flex ${desktopTelemetry.toneClass}`}
+          >
+            {desktopDims && <span className="hidden md:inline">{desktopDims} ·</span>}
+            <span className="font-semibold">{desktopTelemetry.fpsDisplay}</span>
+            {desktopTelemetry.bitrateDisplay && (
+              <span className="hidden opacity-85 sm:inline">· {desktopTelemetry.bitrateDisplay}</span>
+            )}
+            <span className="hidden rounded bg-white/10 px-1 text-[9px] text-white/90 uppercase lg:inline">
+              {desktopTelemetry.backendLabel}
+            </span>
+          </span>
+        )}
+
+        {displays.length > 1 && (
+          <div className="ml-0.5 flex min-w-0 items-center gap-0.5 overflow-x-auto rounded-lg border border-white/10 bg-white/[0.04] p-0.5 [scrollbar-width:none]">
+            {displays.map((disp, idx) => {
+              const currentMetaDisp = typeof meta?.display === 'string' ? meta.display : ''
+              const selected =
+                target.display === disp.name ||
+                (target.display === 'auto' &&
+                  (currentMetaDisp
+                    ? currentMetaDisp.toLowerCase() === disp.name.toLowerCase()
+                    : disp.primary))
+              const shortLabel = disp.is_virtual
+                ? `虚拟${idx + 1}`
+                : disp.primary
+                  ? '主屏'
+                  : disp.name.replace(/^\\\\\.\\/, '')
+              return (
+                <div
+                  key={disp.name}
+                  className={`inline-flex h-6 shrink-0 items-center rounded-md transition-colors ${
+                    selected
+                      ? 'bg-sky-500/25 text-sky-100 ring-1 ring-sky-400/40'
+                      : 'text-slate-400 hover:bg-white/10 hover:text-white'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    title={`切换到 ${disp.name}（${disp.width}×${disp.height}）`}
+                    onClick={() => setTarget((prev) => ({ ...prev, display: disp.name }))}
+                    className="inline-flex h-full items-center gap-1 px-1.5 text-[11px] font-medium sm:px-2"
+                  >
+                    <span>{shortLabel}</span>
+                    <span className="hidden font-mono text-[9px] opacity-65 xl:inline">
+                      {disp.width >= 3800
+                        ? '4K'
+                        : disp.width >= 2500
+                          ? '2K'
+                          : disp.width >= 1900
+                            ? '1080P'
+                            : `${disp.width}p`}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    title={`在独立窗口中打开 ${disp.name}（${disp.width}×${disp.height}）`}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      void openDisplayWindow(disp.name)
+                    }}
+                    className="hidden h-full items-center justify-center rounded-r-md px-1 text-slate-400 transition-colors hover:bg-white/15 hover:text-white sm:inline-flex"
+                  >
+                    <ArrowUpRight size={11} />
+                  </button>
+                </div>
+              )
+            })}
+            <button
+              type="button"
+              title="将所有其他显示器一键展开为独立窗口"
+              onClick={() => void handleOpenAllOtherDisplays()}
+              className="hidden h-6 shrink-0 items-center gap-1 rounded-md px-1.5 text-[10px] font-medium text-sky-300 transition-colors hover:bg-sky-500/20 hover:text-sky-100 sm:inline-flex"
+            >
+              <Columns2 size={11} />
+              <span className="hidden lg:inline">多窗</span>
+            </button>
+          </div>
+        )}
+      </div>
+
+      <div className="flex shrink-0 items-center gap-1">
+        {resolvedAsset && resolvedAsset.source !== 'moralink' && (
+          <button
+            type="button"
+            title="多虚拟屏管理（2K/4K 虚拟显示器 & 多窗口展开）"
+            onClick={() => setDesktopPopover((p) => (p === 'virtual' ? 'none' : 'virtual'))}
+            className={`hidden h-7 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium transition-colors sm:inline-flex ${
+              desktopPopover === 'virtual' ||
+              virtualStatus?.active ||
+              displays.some((d) => d.is_virtual)
+                ? 'border-violet-400/45 bg-violet-500/20 text-violet-100'
+                : 'border-white/10 bg-white/[0.04] text-slate-200 hover:bg-white/10'
+            }`}
+          >
+            <Monitor size={12} />
+            <span className="hidden md:inline">
+              {displays.filter((d) => d.is_virtual).length > 0
+                ? `虚拟屏 ×${displays.filter((d) => d.is_virtual).length}`
+                : '虚拟屏'}
+            </span>
+          </button>
+        )}
+
+        {resolvedAsset && (
+          <button
+            type="button"
+            title={isHumanTakeover ? '交还给 Agent' : '人工接管'}
+            onClick={() =>
+              stageRef.current?.sendControl(
+                isHumanTakeover ? 'resume_agent' : 'human_takeover',
+                undefined,
+                isHumanTakeover ? '' : '原生远控窗口接管',
+              )
+            }
+            className={`inline-flex h-7 items-center gap-1 rounded-lg border px-1.5 text-[11px] font-medium transition-colors sm:px-2 ${
+              isHumanTakeover
+                ? 'border-amber-400/45 bg-amber-500/20 text-amber-200'
+                : 'border-white/10 bg-white/[0.04] text-slate-200 hover:bg-white/10'
+            }`}
+          >
+            <Hand size={12} />
+            <span className="hidden sm:inline">{isHumanTakeover ? '交还' : '接管'}</span>
+          </button>
+        )}
+
+        <button
+          type="button"
+          title={interactive ? '切为只读观看' : '开启交互控制'}
+          onClick={() => setInteractive((v) => !v)}
+          className={`inline-flex h-7 items-center gap-1 rounded-lg border px-1.5 text-[11px] font-medium transition-colors sm:px-2 ${
+            interactive
+              ? 'border-sky-400/35 bg-sky-500/18 text-sky-100'
+              : 'border-white/10 bg-white/[0.04] text-slate-400 hover:bg-white/10 hover:text-white'
+          }`}
+        >
+          {interactive ? <MousePointerClick size={12} /> : <Eye size={12} />}
+          <span className="hidden sm:inline">{interactive ? '控制中' : '只读'}</span>
+        </button>
+
+        <div className="mx-0.5 hidden h-4 w-px bg-white/10 sm:block" />
+
+        {/* Clipboard menu (unambiguous push vs pull) */}
+        <button
+          type="button"
+          title="双向剪贴板同步"
+          onClick={() => setDesktopPopover((p) => (p === 'clipboard' ? 'none' : 'clipboard'))}
+          className={`hidden h-7 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium transition-colors sm:inline-flex ${
+            desktopPopover === 'clipboard'
+              ? 'border-sky-400/45 bg-sky-500/20 text-sky-100'
+              : 'border-white/10 bg-white/[0.04] text-slate-200 hover:bg-white/10'
+          }`}
+        >
+          <Clipboard size={12} />
+          <span className="hidden md:inline">剪贴板</span>
+          <ChevronDown size={11} className="opacity-70" />
+        </button>
+
+        {/* System Shortcuts menu (sends OS-intercepted combos cleanly) */}
+        <button
+          type="button"
+          title="发送常用系统快捷键（Win / Alt+Tab / 任务管理器等）"
+          onClick={() => setDesktopPopover((p) => (p === 'keys' ? 'none' : 'keys'))}
+          className={`hidden h-7 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium transition-colors sm:inline-flex ${
+            desktopPopover === 'keys'
+              ? 'border-sky-400/45 bg-sky-500/20 text-sky-100'
+              : 'border-white/10 bg-white/[0.04] text-slate-200 hover:bg-white/10'
+          }`}
+        >
+          <Command size={12} />
+          <span className="hidden lg:inline">快捷键</span>
+        </button>
+
+        <button
+          type="button"
+          title="显示/隐藏中文文本输入条"
+          onClick={() => setShowTextBar((v) => !v)}
+          className={`hidden h-7 w-7 items-center justify-center rounded-lg border transition-colors sm:inline-flex ${
+            showTextBar
+              ? 'border-sky-400/45 bg-sky-500/20 text-sky-100'
+              : 'border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/10 hover:text-white'
+          }`}
+        >
+          <Keyboard size={13} />
+        </button>
+
+        <button
+          type="button"
+          title="画质、帧率与缩放设置"
+          onClick={() => setDesktopPopover((p) => (p === 'settings' ? 'none' : 'settings'))}
+          className={`inline-flex h-7 w-7 items-center justify-center rounded-lg border transition-colors ${
+            desktopPopover === 'settings'
+              ? 'border-sky-400/45 bg-sky-500/20 text-sky-100'
+              : 'border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/10 hover:text-white'
+          }`}
+        >
+          <SlidersHorizontal size={13} />
+        </button>
+
+        <button
+          type="button"
+          title="刷新关键帧 / 重新连接"
+          onClick={() => {
+            if (streamStatus === 'live') {
+              stageRef.current?.requestKeyframe()
+              showToast('已请求刷新关键帧')
+            } else {
+              stageRef.current?.reconnect()
+            }
+          }}
+          className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-white/10 bg-white/[0.04] text-slate-300 transition-colors hover:bg-white/10 hover:text-white"
+        >
+          <RefreshCw size={12.5} />
+        </button>
+
+        {isDesktopNative && (
+          <button
+            type="button"
+            title={alwaysOnTop ? '取消置顶悬浮' : '置顶悬浮窗口'}
+            onClick={() => void handleToggleAlwaysOnTop()}
+            className={`inline-flex h-7 w-7 items-center justify-center rounded-lg border transition-colors ${
+              alwaysOnTop
+                ? 'border-sky-400/45 bg-sky-500/20 text-sky-200'
+                : 'border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/10 hover:text-white'
+            }`}
+          >
+            {alwaysOnTop ? <Pin size={12.5} /> : <PinOff size={12.5} />}
+          </button>
+        )}
+
+        {!isFullscreen && (
+          <button
+            type="button"
+            title={desktopMinimalFloat ? '恢复固定顶栏' : '无标题悬浮模式（自动隐藏顶栏）'}
+            onClick={() => {
+              setDesktopMinimalFloat((v) => {
+                const next = !v
+                if (next) setFsHeaderVisible(false)
+                showToast(next ? '已切换无标题悬浮（悬停顶部展开控制栏）' : '已恢复固定控制栏')
+                return next
+              })
+            }}
+            className={`hidden h-7 w-7 items-center justify-center rounded-lg border transition-colors sm:inline-flex ${
+              desktopMinimalFloat
+                ? 'border-sky-400/45 bg-sky-500/20 text-sky-200'
+                : 'border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/10 hover:text-white'
+            }`}
+          >
+            {desktopMinimalFloat ? <PanelTopOpen size={12.5} /> : <PanelTopClose size={12.5} />}
+          </button>
+        )}
+
+        <button
+          type="button"
+          title={isFullscreen ? '退出全屏' : '全屏'}
+          onClick={handleToggleFullscreen}
+          className={`inline-flex h-7 items-center justify-center gap-1 rounded-lg border transition-colors ${
+            isFullscreen
+              ? 'border-amber-400/40 bg-amber-500/20 px-2 text-[11px] font-medium text-amber-200 hover:bg-amber-500/30'
+              : 'w-7 border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/10 hover:text-white'
+          }`}
+        >
+          {isFullscreen ? (
+            <>
+              <Minimize2 size={12.5} />
+              <span className="hidden sm:inline">退出全屏</span>
+            </>
+          ) : (
+            <Maximize2 size={12.5} />
+          )}
+        </button>
+
+        {isDesktopNative && !isFullscreen && (
+          <>
+            <div className="mx-0.5 h-4 w-px bg-white/10" />
+            <button
+              type="button"
+              title="最小化"
+              onClick={handleMinimizeWindow}
+              className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-slate-300 transition-colors hover:bg-white/10 hover:text-white"
+            >
+              <Minus size={13} />
+            </button>
+            <button
+              type="button"
+              title={isMaximized ? '还原窗口' : '最大化'}
+              onClick={() => void handleToggleMaximize()}
+              className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-slate-300 transition-colors hover:bg-white/10 hover:text-white"
+            >
+              {isMaximized ? <Copy size={11.5} /> : <Square size={11.5} />}
+            </button>
+            <button
+              type="button"
+              title="关闭窗口"
+              onClick={handleCloseWindow}
+              className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-slate-300 transition-colors hover:bg-rose-500/80 hover:text-white"
+            >
+              <X size={13.5} />
+            </button>
+          </>
+        )}
+      </div>
+
+      {/* Popover: Clipboard Sync (with non-HTTPS HTTP fallback paste/copy box) */}
+      {desktopPopover === 'clipboard' && (
+        <div
+          data-tauri-drag-region="false"
+          data-no-drag="true"
+          onPointerDown={(e) => e.stopPropagation()}
+          className="absolute top-11 right-2 z-40 w-68 max-w-[calc(100vw-16px)] rounded-xl border border-white/12 bg-[#0d1320]/96 p-2 text-xs text-slate-200 shadow-2xl backdrop-blur-xl sm:right-24"
+        >
+          <button
+            type="button"
+            onClick={() => void handlePushClipboard()}
+            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-white/10"
+          >
+            <ClipboardPaste size={14} className="shrink-0 text-sky-400" />
+            <div>
+              <div className="font-medium text-white">推送到远端剪贴板</div>
+              <div className="text-[10px] text-slate-400">本机 → 远端主机</div>
+            </div>
+          </button>
+          <button
+            type="button"
+            onClick={() => void handlePullClipboard()}
+            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-white/10"
+          >
+            <ClipboardCopy size={14} className="shrink-0 text-emerald-400" />
+            <div>
+              <div className="font-medium text-white">拉取到本机剪贴板</div>
+              <div className="text-[10px] text-slate-400">远端主机 → 本机</div>
+            </div>
+          </button>
+
+          {!isDesktopNative && typeof window !== 'undefined' && !window.isSecureContext && (
+            <div className="mt-1.5 space-y-1.5 border-t border-white/10 pt-2">
+              <div className="text-[10px] text-slate-400">
+                局域网 HTTP 模式：手动粘贴后推送到远端
+              </div>
+              <textarea
+                rows={2}
+                value={clipboardManualDraft}
+                onChange={(e) => setClipboardManualDraft(e.target.value)}
+                placeholder="在此按 Ctrl+V 或长按粘贴…"
+                className="w-full resize-none rounded-lg border border-white/12 bg-black/45 px-2 py-1.5 text-[11px] text-white outline-none placeholder:text-slate-500 focus:border-sky-400/50"
+              />
+              <button
+                type="button"
+                disabled={!clipboardManualDraft}
+                onClick={() => void handlePushManualClipboard()}
+                className="h-7 w-full rounded-lg bg-sky-600 text-[11px] font-medium text-white transition hover:bg-sky-500 disabled:opacity-40"
+              >
+                发送到远端剪贴板
+              </button>
+            </div>
+          )}
+
+          {clipboardPulledText && (
+            <div className="mt-1.5 space-y-1 border-t border-white/10 pt-2">
+              <div className="flex items-center justify-between text-[10px] text-emerald-300">
+                <span>远端剪贴板内容（手动全选复制）</span>
+                <button
+                  type="button"
+                  onClick={() => setClipboardPulledText('')}
+                  className="text-slate-400 hover:text-white"
+                >
+                  清除
+                </button>
+              </div>
+              <textarea
+                readOnly
+                rows={2}
+                value={clipboardPulledText}
+                onFocus={(e) => e.currentTarget.select()}
+                className="w-full resize-none rounded-lg border border-emerald-500/30 bg-black/45 px-2 py-1.5 text-[11px] text-slate-100 outline-none"
+              />
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Popover: System Shortcuts */}
+      {desktopPopover === 'keys' && (
+        <div
+          data-tauri-drag-region="false"
+          data-no-drag="true"
+          onPointerDown={(e) => e.stopPropagation()}
+          className="absolute top-11 right-2 z-40 w-60 max-w-[calc(100vw-16px)] rounded-xl border border-white/12 bg-[#0d1320]/96 p-2.5 text-xs text-slate-200 shadow-2xl backdrop-blur-xl sm:right-16"
+        >
+          <div className="mb-2 flex items-center justify-between">
+            <span className="font-semibold text-white">系统快捷键</span>
+            <button
+              type="button"
+              onClick={() => setDesktopPopover('none')}
+              className="inline-flex size-5 items-center justify-center rounded text-slate-400 hover:bg-white/10 hover:text-white"
+            >
+              <X size={12} />
+            </button>
+          </div>
+          <div className="grid grid-cols-2 gap-1.5">
+            {(
+              [
+                ['Super_L', 'Win 键', false],
+                ['Escape', 'Esc', false],
+                ['alt+Tab', 'Alt + Tab', true],
+                ['ctrl+c', 'Ctrl + C', true],
+                ['ctrl+v', 'Ctrl + V', true],
+                ['ctrl+shift+Escape', '任务管理器', true],
+                ['ctrl+alt+Delete', 'Ctrl+Alt+Del', true],
+                ['alt+F4', 'Alt + F4', true],
+              ] as const
+            ).map(([keyCode, label, isHotkey]) => (
+              <button
+                key={keyCode}
+                type="button"
+                disabled={!interactive || !resolvedAsset}
+                onClick={() => sendDesktopKey(keyCode, label, isHotkey)}
+                className="h-7 rounded-lg border border-white/10 bg-white/[0.04] px-2 font-mono text-[11px] text-slate-200 transition-colors hover:bg-sky-500/20 hover:text-white disabled:opacity-40"
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Popover: Multi-Virtual-Display Manager */}
+      {desktopPopover === 'virtual' && (
+        <div
+          data-tauri-drag-region="false"
+          data-no-drag="true"
+          onPointerDown={(e) => e.stopPropagation()}
+          className="absolute top-11 right-2 z-40 max-h-[calc(100vh-56px)] w-80 max-w-[calc(100vw-16px)] overflow-y-auto rounded-2xl border border-white/12 bg-[#0d1320]/96 p-3 text-xs text-slate-200 shadow-2xl backdrop-blur-xl sm:right-32"
+        >
+          <div className="mb-2 flex items-center justify-between">
+            <div className="flex items-center gap-1.5">
+              <Monitor size={13} className="text-violet-400" />
+              <span className="font-semibold text-white">多虚拟屏与多窗口</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setDesktopPopover('none')}
+              className="inline-flex size-5 items-center justify-center rounded text-slate-400 hover:bg-white/10 hover:text-white"
+            >
+              <X size={12} />
+            </button>
+          </div>
+
+          <div className="mb-2.5 rounded-xl border border-white/10 bg-black/35 px-2.5 py-2 text-[11px]">
+            {virtualLoading ? (
+              <div className="flex items-center gap-1.5 text-slate-400">
+                <Loader2 size={12} className="animate-spin" />
+                <span>正在检测虚拟显示驱动状态…</span>
+              </div>
+            ) : virtualStatus ? (
+              <div className="space-y-0.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-400">
+                    驱动：{virtualStatus.driverName || 'Virtual Display'}
+                  </span>
+                  <span
+                    className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
+                      virtualStatus.driverReady
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : 'bg-amber-500/20 text-amber-300'
+                    }`}
+                  >
+                    {virtualStatus.driverReady ? '已就绪' : '不可用'}
+                  </span>
+                </div>
+                {virtualStatus.detail && (
+                  <div className="text-[10px] text-slate-400">{virtualStatus.detail}</div>
+                )}
+              </div>
+            ) : (
+              <div className="text-[10px] text-slate-400">
+                支持扩展/独占创建 1~4 块 2K/4K 虚拟屏，突破物理显示器 1080p 上限。
+              </div>
+            )}
+          </div>
+
+          <div className="mb-2.5">
+            <div className="mb-1 text-[10px] text-slate-400">虚拟屏模式</div>
+            <div className="grid grid-cols-3 gap-1">
+              {(
+                [
+                  ['off', '物理屏'],
+                  ['extend', '扩展虚拟屏'],
+                  ['exclusive', '独占虚拟屏'],
+                ] as const
+              ).map(([mode, label]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => setVirtualDraftMode(mode)}
+                  className={`h-7 rounded-lg text-[11px] font-medium transition-colors ${
+                    virtualDraftMode === mode
+                      ? 'bg-violet-500/25 text-violet-100 ring-1 ring-violet-400/50'
+                      : 'bg-white/[0.06] text-slate-300 hover:bg-white/12'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <div className="mt-1 text-[10px] text-slate-500">
+              {virtualDraftMode === 'off'
+                ? '卸载全部虚拟屏并恢复远端物理显示器布局。'
+                : virtualDraftMode === 'extend'
+                  ? '保留远端物理屏，额外扩展高分虚拟显示器（支持多窗独立打开）。'
+                  : '临时隐藏物理屏，仅保留高分虚拟屏（支持原生 2K/4K，断开/关闭后恢复）。'}
+            </div>
+          </div>
+
+          {virtualDraftMode !== 'off' && (
+            <>
+              <div className="mb-2.5">
+                <div className="mb-1 flex items-center justify-between text-[10px] text-slate-400">
+                  <span>虚拟屏数量</span>
+                  <span className="font-mono text-slate-500">{virtualDraftCount} 块</span>
+                </div>
+                <div className="grid grid-cols-4 gap-1">
+                  {[1, 2, 3, 4].map((cnt) => (
+                    <button
+                      key={cnt}
+                      type="button"
+                      onClick={() => setVirtualDraftCount(cnt)}
+                      className={`h-7 rounded-lg font-mono text-[11px] font-medium transition-colors ${
+                        virtualDraftCount === cnt
+                          ? 'bg-violet-500/25 text-violet-100 ring-1 ring-violet-400/50'
+                          : 'bg-white/[0.06] text-slate-300 hover:bg-white/12'
+                      }`}
+                    >
+                      {cnt} 屏
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="mb-3">
+                <div className="mb-1 text-[10px] text-slate-400">虚拟屏默认分辨率</div>
+                <div className="grid grid-cols-4 gap-1">
+                  {(
+                    [
+                      ['local', '本机'],
+                      ['2k', '2K'],
+                      ['4k', '4K'],
+                      ['1080p', '1080P'],
+                    ] as const
+                  ).map(([resKey, label]) => (
+                    <button
+                      key={resKey}
+                      type="button"
+                      onClick={() => setVirtualDraftRes(resKey)}
+                      className={`h-7 rounded-lg font-mono text-[11px] font-medium transition-colors ${
+                        virtualDraftRes === resKey
+                          ? 'bg-sky-500/25 text-sky-100 ring-1 ring-sky-400/50'
+                          : 'bg-white/[0.06] text-slate-300 hover:bg-white/12'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </>
+          )}
+
+          {virtualDraftMode === 'off' ? (
+            <button
+              type="button"
+              disabled={virtualApplying}
+              onClick={() => void handleApplyVirtualDisplays('off', false)}
+              className="flex h-8 w-full items-center justify-center gap-1.5 rounded-lg bg-white/10 text-[11px] font-medium text-white transition-colors hover:bg-white/18 disabled:opacity-40"
+            >
+              {virtualApplying && <Loader2 size={12} className="animate-spin" />}
+              <span>关闭虚拟屏并恢复物理屏</span>
+            </button>
+          ) : (
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                disabled={virtualApplying || virtualStatus?.driverReady === false}
+                onClick={() => void handleApplyVirtualDisplays(virtualDraftMode, false)}
+                className="flex h-8 items-center justify-center gap-1 rounded-lg border border-white/12 bg-white/[0.06] text-[11px] font-medium text-slate-100 transition-colors hover:bg-white/12 disabled:opacity-40"
+              >
+                {virtualApplying && <Loader2 size={12} className="animate-spin" />}
+                <span>仅应用</span>
+              </button>
+              <button
+                type="button"
+                disabled={virtualApplying || virtualStatus?.driverReady === false}
+                onClick={() => void handleApplyVirtualDisplays(virtualDraftMode, true)}
+                className="flex h-8 items-center justify-center gap-1 rounded-lg bg-violet-600 text-[11px] font-medium text-white transition-colors hover:bg-violet-500 disabled:opacity-40"
+              >
+                {virtualApplying ? <Loader2 size={12} className="animate-spin" /> : <Columns2 size={12} />}
+                <span>应用并多窗打开</span>
+              </button>
+            </div>
+          )}
+
+          {displays.length > 0 && (
+            <div className="mt-3 border-t border-white/10 pt-2.5">
+              <div className="mb-1.5 flex items-center justify-between text-[10px] text-slate-400">
+                <span>当前活动屏幕（{displays.length}）</span>
+                {displays.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDesktopPopover('none')
+                      void handleOpenAllOtherDisplays()
+                    }}
+                    className="text-sky-300 hover:text-sky-200"
+                  >
+                    全部多窗展开 ↗
+                  </button>
+                )}
+              </div>
+              <div className="space-y-1">
+                {displays.map((d) => (
+                  <div
+                    key={d.name}
+                    className="flex items-center justify-between rounded-lg border border-white/8 bg-white/[0.03] px-2 py-1"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTarget((prev) => ({ ...prev, display: d.name }))
+                        setDesktopPopover('none')
+                      }}
+                      className="flex min-w-0 flex-1 items-center gap-1.5 text-left hover:text-white"
+                    >
+                      <span className="truncate font-mono text-[11px] text-slate-200">
+                        {d.name.replace(/^\\\\\.\\/, '')}
+                      </span>
+                      {d.is_virtual && (
+                        <span className="rounded bg-violet-500/25 px-1 text-[9px] text-violet-200">
+                          虚拟
+                        </span>
+                      )}
+                      {d.primary && (
+                        <span className="rounded bg-sky-500/20 px-1 text-[9px] text-sky-200">
+                          主屏
+                        </span>
+                      )}
+                      <span className="ml-auto font-mono text-[10px] text-slate-400">
+                        {d.width}×{d.height}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      title="独立窗口打开"
+                      onClick={() => {
+                        setDesktopPopover('none')
+                        void openDisplayWindow(d.name)
+                      }}
+                      className="ml-1.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-slate-400 hover:bg-white/12 hover:text-white"
+                    >
+                      <ArrowUpRight size={12} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Popover: Stream Quality & Tuning */}
+      {desktopPopover === 'settings' && (
+        <div
+          data-tauri-drag-region="false"
+          data-no-drag="true"
+          onPointerDown={(e) => e.stopPropagation()}
+          className="absolute top-11 right-2 z-40 max-h-[calc(100vh-56px)] w-72 max-w-[calc(100vw-16px)] overflow-y-auto rounded-2xl border border-white/12 bg-[#0d1320]/96 p-3 text-xs text-slate-200 shadow-2xl backdrop-blur-xl sm:right-3"
+        >
+          <div className="mb-2.5 flex items-center justify-between">
+            <span className="font-semibold text-white">画质、分辨率与缩放</span>
+            <button
+              type="button"
+              onClick={() => setDesktopPopover('none')}
+              className="inline-flex size-5 items-center justify-center rounded text-slate-400 hover:bg-white/10 hover:text-white"
+            >
+              <X size={12} />
+            </button>
+          </div>
+
+          <div className="mb-3 rounded-xl border border-white/10 bg-black/35 px-2.5 py-2 font-mono text-[10px] text-slate-300">
+            <div>
+              实时：{desktopDims ? `${desktopDims} · ` : ''}
+              {desktopTelemetry.fpsDisplay}
+              {desktopTelemetry.bitrateDisplay ? ` · ${desktopTelemetry.bitrateDisplay}` : ''} ·{' '}
+              {desktopTelemetry.backendLabel}
+            </div>
+            {meta?.source && (
+              <div className="mt-0.5 truncate text-slate-400">管线：{meta.source}</div>
+            )}
+          </div>
+
+          <div className="mb-2.5">
+            <div className="mb-1 flex items-center justify-between text-[10px] text-slate-400">
+              <span>实时切换分辨率</span>
+              <span className="text-slate-500">免断线 · 关闭恢复</span>
+            </div>
+            <div className="grid grid-cols-3 gap-1">
+              <button
+                type="button"
+                onClick={() => {
+                  const local = getLocalScreenResolution()
+                  const scale = selectedScalePercent ?? local.scalePercent
+                  stageRef.current?.setResolution(local.width, local.height, scale)
+                  showToast(`正在切换至本机分辨率 ${local.width}×${local.height}…`)
+                }}
+                className="h-7 rounded-lg bg-sky-500/20 text-[11px] font-medium text-sky-200 ring-1 ring-sky-400/35 transition-colors hover:bg-sky-500/30"
+              >
+                本机
+              </button>
+              {RESOLUTION_PRESETS.map((preset) => {
+                const isCur =
+                  meta?.screenWidth === preset.width && meta?.screenHeight === preset.height
+                return (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    title={`${preset.width}×${preset.height}`}
+                    onClick={() => {
+                      stageRef.current?.setResolution(
+                        preset.width,
+                        preset.height,
+                        selectedScalePercent ?? undefined,
+                      )
+                      showToast(`正在切换分辨率 ${preset.width}×${preset.height}…`)
+                    }}
+                    className={`h-7 rounded-lg font-mono text-[11px] font-medium transition-colors ${
+                      isCur
+                        ? 'bg-emerald-500/25 text-emerald-200 ring-1 ring-emerald-400/50'
+                        : 'bg-white/[0.06] text-slate-300 hover:bg-white/12'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                )
+              })}
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedScalePercent(null)
+                stageRef.current?.restoreResolution()
+                showToast('正在恢复远端原始分辨率…')
+              }}
+              className="mt-1 h-6 w-full rounded-lg border border-white/10 bg-white/[0.03] text-[10px] text-slate-400 transition-colors hover:bg-white/10 hover:text-slate-200"
+            >
+              恢复远端原始分辨率与缩放
+            </button>
+          </div>
+
+          <div className="mb-2.5">
+            <div className="mb-1 text-[10px] text-slate-400">系统 DPI 缩放</div>
+            <div className="grid grid-cols-5 gap-1">
+              {SCALE_PRESETS.map((sc) => (
+                <button
+                  key={sc.label}
+                  type="button"
+                  onClick={() => {
+                    setSelectedScalePercent(sc.value)
+                    if (sc.value !== null && meta && meta.screenWidth > 0 && meta.screenHeight > 0) {
+                      stageRef.current?.setResolution(meta.screenWidth, meta.screenHeight, sc.value)
+                      showToast(`正在切换系统缩放 ${sc.label}…`)
+                    } else if (sc.value === null) {
+                      showToast('系统缩放已设为自动')
+                    }
+                  }}
+                  className={`h-7 rounded-lg font-mono text-[10px] font-medium transition-colors ${
+                    selectedScalePercent === sc.value
+                      ? 'bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/50'
+                      : 'bg-white/[0.06] text-slate-300 hover:bg-white/12'
+                  }`}
+                >
+                  {sc.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="mb-2.5">
+            <div className="mb-1 flex items-center justify-between text-[10px] text-slate-400">
+              <span>目标帧率</span>
+              <span>实时生效</span>
+            </div>
+            <div className="grid grid-cols-4 gap-1">
+              {[30, 60, 90, 120].map((v) => (
+                <button
+                  key={v}
+                  type="button"
+                  onClick={() => {
+                    setLiveFps(v)
+                    showToast(`目标帧率已切为 ${v} FPS`)
+                  }}
+                  className={`h-7 rounded-lg font-mono text-[11px] font-medium transition-colors ${
+                    liveFps === v
+                      ? 'bg-emerald-500/25 text-emerald-200 ring-1 ring-emerald-400/50'
+                      : 'bg-white/[0.06] text-slate-300 hover:bg-white/12'
+                  }`}
+                >
+                  {v}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="mb-2.5">
+            <div className="mb-1 flex items-center justify-between text-[10px] text-slate-400">
+              <span>码率上限 (Mbps)</span>
+              <span className="text-slate-500">高清推荐 ≥ 20M</span>
+            </div>
+            <div className="grid grid-cols-5 gap-1">
+              {[8, 12, 20, 32, 50].map((mbps) => (
+                <button
+                  key={mbps}
+                  type="button"
+                  onClick={() => {
+                    setDesktopBitrateMbps(mbps)
+                    showToast(`码率上限已切为 ${mbps} Mbps`)
+                  }}
+                  className={`h-7 rounded-lg font-mono text-[11px] font-medium transition-colors ${
+                    desktopBitrateMbps === mbps
+                      ? 'bg-emerald-500/25 text-emerald-200 ring-1 ring-emerald-400/50'
+                      : 'bg-white/[0.06] text-slate-300 hover:bg-white/12'
+                  }`}
+                >
+                  {mbps}M
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="mb-3">
+            <div className="mb-1 flex items-center justify-between text-[10px] text-slate-400">
+              <span>自适应本地分辨率</span>
+              <span className="font-mono text-[10px] text-slate-500">
+                {typeof window !== 'undefined' && window.screen
+                  ? `${Math.round(window.screen.width * (window.devicePixelRatio || 1))}×${Math.round(window.screen.height * (window.devicePixelRatio || 1))}`
+                  : ''}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                const next = !matchLocalResolution
+                setMatchLocalResolution(next)
+                showToast(
+                  next
+                    ? '已开启匹配本地分辨率（断开自动恢复）'
+                    : '已切回远端原始分辨率',
+                )
+              }}
+              className={`flex h-8 w-full items-center justify-between rounded-lg border px-2.5 text-[11px] font-medium transition-colors ${
+                matchLocalResolution
+                  ? 'border-sky-400/45 bg-sky-500/20 text-sky-200'
+                  : 'border-white/10 bg-white/[0.05] text-slate-300 hover:bg-white/10'
+              }`}
+            >
+              <span>匹配本机分辨率（断开恢复）</span>
+              <span className="font-mono text-[10px]">
+                {matchLocalResolution ? '已开启' : '已关闭'}
+              </span>
+            </button>
+          </div>
+
+          <div className="mb-3">
+            <div className="mb-1 text-[10px] text-slate-400">画面比例</div>
+            <div className="grid grid-cols-3 gap-1">
+              {(
+                [
+                  ['contain', '完整适应'],
+                  ['cover', '裁边满屏'],
+                  ['stretch', '拉伸铺满'],
+                ] as const
+              ).map(([mode, label]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => setFitMode(mode)}
+                  className={`h-7 rounded-lg text-[11px] font-medium transition-colors ${
+                    fitMode === mode
+                      ? 'bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/50'
+                      : 'bg-white/[0.06] text-slate-300 hover:bg-white/12'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-1.5 border-t border-white/10 pt-2.5">
+            <button
+              type="button"
+              onClick={() => {
+                stageRef.current?.requestKeyframe()
+                showToast('已请求刷新关键帧')
+              }}
+              className="h-7 rounded-lg border border-white/10 bg-white/[0.05] text-[11px] text-slate-200 hover:bg-white/10"
+            >
+              刷新关键帧
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                stageRef.current?.resetInputs()
+                showToast('已重置远端键鼠状态')
+              }}
+              className="h-7 rounded-lg border border-white/10 bg-white/[0.05] text-[11px] text-slate-200 hover:bg-white/10"
+            >
+              重置键鼠
+            </button>
+          </div>
+        </div>
+      )}
+    </header>
+  )
+
+  return (
+    <div
+      ref={rootRef}
+      className="relative flex h-screen w-screen flex-col overflow-hidden bg-[#070a11] text-slate-100 select-none"
+    >
+      {hideDesktopHeader && !fsHeaderVisible && desktopPopover === 'none' && (
+        <div
+          onMouseEnter={() => setFsHeaderVisible(true)}
+          className="fixed top-0 right-0 left-0 z-40 flex h-3.5 items-start justify-center"
+        >
+          <div
+            data-tauri-drag-region={isDesktopNative && !isFullscreen ? 'deep' : undefined}
+            onClick={() => setFsHeaderVisible(true)}
+            className="mt-0.5 flex h-1.5 w-16 cursor-grab items-center justify-center rounded-full bg-white/35 shadow transition-all hover:h-2 hover:w-20 hover:bg-white/65 active:cursor-grabbing"
+            title={isDesktopNative ? '悬停展开控制栏 · 拖拽移动窗口' : '悬停或点击展开控制栏'}
+          />
+        </div>
+      )}
+
+      {desktopHeaderContent}
+
+      <main
+        onPointerDown={() => {
+          if (desktopPopover !== 'none') setDesktopPopover('none')
+        }}
+        className="relative flex min-h-0 flex-1 flex-col bg-black"
+      >
+        {resolvedAsset ? (
+          <VirtualScreenStage
+            ref={stageRef}
+            asset={resolvedAsset}
+            display={target.display}
+            displayId={target.displayId}
+            fps={liveFps}
+            quality={82}
+            bitrateMbps={desktopBitrateMbps}
+            fitMode={fitMode}
+            matchLocalResolution={matchLocalResolution}
+            touchRightClickMode={touchRightClickMode}
+            interactive={interactive}
+            active
+            compact={false}
+            onMetaChange={setMeta}
+            onControlChange={(ctrl, nextDisplays) => {
+              setControlState(ctrl)
+              if (Array.isArray(nextDisplays)) {
+                setDisplays(nextDisplays)
+              }
+            }}
+            onStatusChange={setStreamStatus}
+            onStatsChange={setStats}
+            onNotice={showToast}
+          />
+        ) : (
+          <div className="flex flex-1 items-center justify-center text-xs text-slate-400">
+            未指定远程控制目标设备
+          </div>
+        )}
+
+        {toast && (
+          <div className="pointer-events-none absolute top-3 left-1/2 z-30 -translate-x-1/2 rounded-full border border-white/15 bg-[#0c1220]/92 px-3.5 py-1 text-[11px] text-slate-100 shadow-lg backdrop-blur-md">
+            {toast}
+          </div>
+        )}
+      </main>
+
+      {/* Mobile / Narrow Web Touch Control Bar */}
+      {!isFullscreen && (
+        <div className="flex h-10 shrink-0 items-center justify-between gap-1 border-t border-white/[0.08] bg-[#0b101b]/95 px-2 text-[11px] text-slate-200 sm:hidden">
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setTouchRightClickMode((v) => !v)}
+              className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2 font-medium transition-colors ${
+                touchRightClickMode
+                  ? 'border-amber-400/50 bg-amber-500/20 text-amber-200'
+                  : 'border-white/10 bg-white/[0.04] text-slate-300'
+              }`}
+            >
+              <span>{touchRightClickMode ? '右键模式' : '左键(长按右键)'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowTextBar((v) => !v)}
+              className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2 ${
+                showTextBar
+                  ? 'border-sky-400/45 bg-sky-500/20 text-sky-100'
+                  : 'border-white/10 bg-white/[0.04] text-slate-300'
+              }`}
+            >
+              <Keyboard size={12} />
+              <span>输入</span>
+            </button>
+          </div>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setDesktopPopover((p) => (p === 'keys' ? 'none' : 'keys'))}
+              className="inline-flex h-7 items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2 text-slate-300"
+            >
+              <Command size={12} />
+              <span>快捷键</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setDesktopPopover((p) => (p === 'clipboard' ? 'none' : 'clipboard'))}
+              className="inline-flex h-7 items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2 text-slate-300"
+            >
+              <Clipboard size={12} />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {showTextBar && (
+        <footer className="flex h-10 shrink-0 items-center gap-1.5 border-t border-white/[0.08] bg-[#0b101b]/95 px-3 backdrop-blur-xl">
+          <form onSubmit={handleSendDesktopText} className="flex min-w-0 flex-1 items-center gap-1.5">
+            <input
+              type="text"
+              value={textDraft}
+              onChange={(e) => setTextDraft(e.target.value)}
+              disabled={!interactive || !resolvedAsset}
+              placeholder="输入中文/文本并回车发送到远端焦点窗口…"
+              className="h-7 min-w-0 flex-1 rounded-lg border border-white/10 bg-black/40 px-2.5 text-xs text-white placeholder:text-slate-500 focus:border-sky-400/60 focus:outline-none disabled:opacity-40"
+            />
+            <button
+              type="submit"
+              disabled={!interactive || !resolvedAsset || !textDraft.trim()}
+              title="发送文本并回车"
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg bg-sky-600 px-2.5 text-[11px] font-medium text-white hover:bg-sky-500 disabled:opacity-40"
+            >
+              <Send size={11.5} />
+              <span>发送</span>
+            </button>
+          </form>
+
+          <div className="flex shrink-0 items-center gap-1">
+            <button
+              type="button"
+              disabled={!interactive || !resolvedAsset}
+              onClick={() => sendDesktopKey('Escape', 'Esc', false)}
+              className="inline-flex h-7 items-center rounded-lg border border-white/10 bg-white/[0.05] px-2 font-mono text-[11px] text-slate-200 hover:bg-white/12 disabled:opacity-40"
+            >
+              Esc
+            </button>
+            <button
+              type="button"
+              disabled={!interactive || !resolvedAsset}
+              onClick={() => sendDesktopKey('Super_L', 'Win 键', false)}
+              className="inline-flex h-7 items-center rounded-lg border border-white/10 bg-white/[0.05] px-2 font-mono text-[11px] text-slate-200 hover:bg-white/12 disabled:opacity-40"
+            >
+              Win
+            </button>
+          </div>
+        </footer>
+      )}
+    </div>
+  )
+}

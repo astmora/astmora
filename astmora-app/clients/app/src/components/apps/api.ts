@@ -31,6 +31,7 @@ export type AppItem = {
   accent_color: string
   os_hint: AppOsHint
   pinned: boolean
+  pin_to_sidebar: boolean
   sort_order: number
   launch_count: number
   last_launched_at: string
@@ -84,6 +85,7 @@ export type UpsertAppItemInput = {
   accent_color?: string
   os_hint?: AppOsHint
   pinned?: boolean
+  pin_to_sidebar?: boolean
   sort_order?: number
 }
 
@@ -330,7 +332,10 @@ export async function createAppItem(input: UpsertAppItemInput): Promise<AppItem>
   return res.item
 }
 
-export async function updateAppItem(id: string, input: UpsertAppItemInput): Promise<AppItem> {
+export async function updateAppItem(
+  id: string,
+  input: Partial<UpsertAppItemInput>,
+): Promise<AppItem> {
   const res = await readJson<{ ok: boolean; item: AppItem }>(
     apiUrl(`/api/apps/items/${encodeURIComponent(id)}`),
     {

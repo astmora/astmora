@@ -80,6 +80,7 @@ function riskPriority(risk: SecurityApprovalRequest['risk']): number {
 
 function formatSessionBadge(agentId: string, sessionId: string): string {
   const clean = sessionId.trim()
+  if (agentId === 'remote-control' || clean.startsWith('cross-group:')) return '跨组远程控制'
   if (!clean || clean === 'main' || clean === `user:${agentId}`) return '主会话'
   if (clean.startsWith('fork:')) return `分支 · ${clean.slice(5, 13)}`
   return clean
@@ -381,7 +382,9 @@ export function GlobalDecisionCenter() {
                   <span className="rounded border border-border bg-muted px-1.5 py-0.5 text-[11px] font-normal text-foreground">
                     {activeItem.kind === 'choice' && activeItem.card.agent_name
                       ? activeItem.card.agent_name
-                      : agentNameById.get(activeItem.agentId) || activeItem.agentId || '智能体'}
+                      : activeItem.agentId === 'remote-control'
+                        ? '远程控制授权'
+                        : agentNameById.get(activeItem.agentId) || activeItem.agentId || '智能体'}
                   </span>
                   <span className="rounded bg-muted/70 px-1.5 py-0.5 font-mono text-[10.5px] font-normal text-muted-foreground">
                     {formatSessionBadge(activeItem.agentId, activeItem.sessionId)}

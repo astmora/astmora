@@ -4,6 +4,16 @@ export const APPS_WEB_RENDER_MODE_KEY = 'astmora.apps.webRenderMode.v1'
 export type AppsWebRenderMode = 'cdp' | 'iframe'
 export type CdpTabSyncAction = 'activate' | 'open_new' | 'navigate_in_place'
 
+export type CdpStreamPrefs = {
+  format?: 'jpeg' | 'png'
+  quality?: number
+  maxDpr: number
+}
+
+const REMOTE_CDP_STREAM_QUALITY = 78
+const REMOTE_CDP_MAX_DPR = 1.5
+const LOCAL_CDP_MAX_DPR = 3
+
 const SPECIAL_KEY_MAP: Record<string, string> = {
   Enter: 'enter',
   Escape: 'escape',
@@ -37,9 +47,87 @@ export function appendBrowserAgentQuery(path: string, agentId = APPS_BROWSER_AGE
   return `${path}${sep}agent_id=${encodeURIComponent(agentId)}`
 }
 
+export function resolveCdpStreamPrefs(isRemoteHost: boolean): CdpStreamPrefs {
+  if (isRemoteHost) {
+    return {
+      format: 'jpeg',
+      quality: REMOTE_CDP_STREAM_QUALITY,
+      maxDpr: REMOTE_CDP_MAX_DPR,
+    }
+  }
+  return { maxDpr: LOCAL_CDP_MAX_DPR }
+}
+
+export function appendCdpStreamPrefsQuery(path: string, isRemoteHost: boolean): string {
+  const prefs = resolveCdpStreamPrefs(isRemoteHost)
+  if (!prefs.format) return path
+  const sep = path.includes('?') ? '&' : '?'
+  const qualityPart = prefs.quality ? `&quality=${prefs.quality}` : ''
+  return `${path}${sep}format=${prefs.format}${qualityPart}`
+}
+
+export function computeCdpStreamReconnectDelayMs(attempt: number): number {
+  const step = Math.max(0, Math.min(6, Math.floor(attempt)))
+  return Math.min(8000, 600 * 2 ** step)
+}
+
+function isLoopbackHostname(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase()
+  return h === 'localhost' || h === '127.0.0.1' || h === '0.0.0.0' || h === '[::1]' || h === '::1'
+}
+
+/**
+ * When Desktop Native WebView is connected to a remote host ("接入主机模式"), rewrites
+ * remote-host loopback URLs (`http://localhost:5173/...`, `http://127.0.0.1:3000/...`) through
+ * the host's `/api/preview/proxy/{port}/...` endpoint so they render natively at 60fps without
+ * falling back to CDP screencast streaming. Skips rewriting if the target port matches the
+ * local Mesh loopback tunnel (`serverBaseUrl`) or already targets `/api/preview/proxy/`.
+ */
+export function rewriteRemoteHostLocalUrl(
+  rawUrl: string,
+  opts: {
+    isRemoteHost: boolean
+    serverBaseUrl?: string
+    apiUrlBuilder: (path: string) => string
+  },
+): string {
+  if (!opts.isRemoteHost || !rawUrl) return rawUrl
+  let parsed: URL
+  try {
+    parsed = new URL(rawUrl)
+  } catch {
+    return rawUrl
+  }
+  if (parsed.protocol !== 'http:') return rawUrl
+  if (!isLoopbackHostname(parsed.hostname)) return rawUrl
+  if (parsed.pathname.startsWith('/api/preview/proxy/')) return rawUrl
+
+  const port = Number(parsed.port)
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) return rawUrl
+
+  if (opts.serverBaseUrl) {
+    try {
+      const serverParsed = new URL(opts.serverBaseUrl)
+      if (isLoopbackHostname(serverParsed.hostname) && Number(serverParsed.port) === port) {
+        return rawUrl
+      }
+    } catch {
+      // Ignore malformed serverBaseUrl.
+    }
+  }
+
+  const trimmedPath = parsed.pathname.replace(/^\/+/, '')
+  const proxyPath = trimmedPath
+    ? `/api/preview/proxy/${port}/${trimmedPath}${parsed.search}`
+    : `/api/preview/proxy/${port}${parsed.search}`
+  const built = opts.apiUrlBuilder(proxyPath)
+  return parsed.hash ? `${built}${parsed.hash}` : built
+}
+
 export function computeCdpViewportSize(
   rect: { width: number; height: number },
   rawDpr = 1,
+  maxDpr = LOCAL_CDP_MAX_DPR,
 ): { width: number; height: number; dpr: number } | null {
   if (
     !Number.isFinite(rect.width) ||
@@ -52,7 +140,8 @@ export function computeCdpViewportSize(
   const width = Math.max(320, Math.min(2560, Math.round(rect.width)))
   const height = Math.max(240, Math.min(2400, Math.round(rect.height)))
   const dprCandidate = Number.isFinite(rawDpr) && rawDpr > 0 ? rawDpr : 1
-  const dpr = Math.min(3, Math.max(1, Number(dprCandidate.toFixed(2))))
+  const dprCap = Number.isFinite(maxDpr) && maxDpr >= 1 ? Math.min(LOCAL_CDP_MAX_DPR, maxDpr) : LOCAL_CDP_MAX_DPR
+  const dpr = Math.min(dprCap, Math.max(1, Number(dprCandidate.toFixed(2))))
   return { width, height, dpr }
 }
 

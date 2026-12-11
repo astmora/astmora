@@ -1,33 +1,83 @@
-import { useQuery } from '@tanstack/react-query'
-import { Link, useRouterState } from '@tanstack/react-router'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { Link, useNavigate, useRouterState } from '@tanstack/react-router'
 import {
+  AppWindow,
+  ArrowDown,
+  ArrowUp,
   BookOpen,
+  Check,
+  ExternalLink,
+  EyeOff,
   Folder,
-  FolderKanban,
+  Globe,
   Home,
-  Kanban,
   KeyRound,
   LayoutGrid,
   MessageSquare,
   Monitor,
+  MonitorPlay,
   Moon,
+  Pencil,
+  Plus,
+  Power,
   Puzzle,
+  RotateCcw,
   Search,
   Settings,
+  Settings2,
+  SquarePlus,
   Sun,
+  Trash2,
   Users,
 } from 'lucide-react'
-import { useEffect } from 'react'
+import { useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from 'react'
 
-import { computeGroupUnreadSummary, fetchRuntimeOverview, listAgents, listGroups, listServiceNotices } from '@/api'
+import { computeGroupUnreadSummary, listAgents, listGroups, listServiceNotices } from '@/api'
+import {
+  appFaviconUrl,
+  APPS_QUERY_KEY,
+  DEFAULT_APP_PREFS,
+  fetchAppsState,
+  getTauriInvoke,
+  launchLocalDesktopApp,
+  openExternalUrl,
+  resolveWebAppUrl,
+  updateAppItem,
+  type AppItem,
+  type UpsertAppItemInput,
+} from '@/components/apps/api'
+import { LUCIDE_ICON_MAP } from '@/components/apps/app-icon'
+import { AppItemModal } from '@/components/apps/app-item-modal'
 import { openCommandMenu } from '@/components/command-menu'
 import { HostSpaceSwitcher } from '@/components/host-space-switcher'
 import { useStatusBarVisible } from '@/lib/status-bar'
 import { AstmoraLogo } from '@/components/icons/astmora-icons'
-import { fetchPlugins } from '@/components/plugins/api'
+import {
+  fetchPlugins,
+  removePlugin,
+  updateUnifiedPluginConfig,
+  type PluginRecord,
+} from '@/components/plugins/api'
+import { NavPluginModal } from '@/components/plugins/nav-plugin-modal'
 import { Sidebar, SidebarTrigger, useSidebar } from '@/components/ui/sidebar'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
-import { computeSystemHealth } from '@/lib/work-issues'
+import { isLegacyDevicesRoutePath } from '@/lib/settings-tabs'
+import {
+  activateSidebarEmbedInstance,
+  applySidebarNavOrder,
+  buildSidebarNavItems,
+  dropSidebarEmbedInstance,
+  HIDEABLE_BUILTIN_NAV_META,
+  makeSidebarEntryKey,
+  moveSidebarNavItemOrder,
+  restoreAllSidebarBuiltins,
+  toggleSidebarBuiltinHidden,
+  useSidebarEmbedPoolState,
+  useSidebarNavPrefs,
+  type HideableBuiltinNavId,
+  type SidebarPluginNavItem,
+} from '@/lib/sidebar-nav'
+import { createWorkspaceTab } from '@/lib/workspace-tabs-store'
 import { SPACE_SWITCHED_EVENT } from '@/server-base'
 import { WORKBENCH_THEMES, nextCycleTheme, useTheme, type Theme } from '@/theme'
 
@@ -47,7 +97,16 @@ export function ensureMessagesRoster() {
 }
 
 export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean } = {}) {
+  const navigate = useNavigate()
+  const queryClient = useQueryClient()
   const path = useRouterState({ select: (state) => state.location.pathname })
+  const activeExtId = useRouterState({
+    select: (state) => {
+      if (!state.location.pathname.startsWith('/ext')) return ''
+      const search = state.location.search as { id?: unknown }
+      return typeof search.id === 'string' ? search.id.trim() : ''
+    },
+  })
   const activeAgent = useRouterState({
     select: (state) => {
       if (state.location.pathname !== '/') return ''
@@ -94,19 +153,288 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
     refetchInterval: 20_000,
     retry: false,
   })
+  type SidebarContextMenuState =
+    | { kind: 'ext'; item: SidebarPluginNavItem; index: number; x: number; y: number }
+    | {
+        kind: 'builtin'
+        label: string
+        to: '/home' | '/apps' | '/remote-control' | '/' | '/contacts' | '/files' | '/world' | '/library' | '/plugins' | '/credentials' | '/settings'
+        search?: Record<string, unknown>
+        hideableId?: HideableBuiltinNavId
+        x: number
+        y: number
+      }
+    | { kind: 'rail'; x: number; y: number }
+
+  const [contextMenu, setContextMenu] = useState<SidebarContextMenuState | null>(null)
+  const [confirmingRemoveId, setConfirmingRemoveId] = useState('')
+  const [navModalOpen, setNavModalOpen] = useState(false)
+  const [editingNavPlugin, setEditingNavPlugin] = useState<PluginRecord | null>(null)
+  const [editingAppItem, setEditingAppItem] = useState<AppItem | null>(null)
+  const [appModalOpen, setAppModalOpen] = useState(false)
+
+  const sidebarPrefs = useSidebarNavPrefs()
+  const embedPoolState = useSidebarEmbedPoolState()
+
+  useEffect(() => {
+    if (!contextMenu) {
+      setConfirmingRemoveId('')
+      return
+    }
+    const close = () => setContextMenu(null)
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setContextMenu(null)
+    }
+    window.addEventListener('pointerdown', close)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('pointerdown', close)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [contextMenu])
+
   const pluginsSummaryQuery = useQuery({
     queryKey: ['plugins'],
     queryFn: fetchPlugins,
     staleTime: 15_000,
     retry: false,
   })
-  const runtimeOverviewQuery = useQuery({
-    queryKey: ['runtime-overview'],
-    queryFn: fetchRuntimeOverview,
-    staleTime: 10_000,
-    refetchInterval: 20_000,
+  const appsStateQuery = useQuery({
+    queryKey: APPS_QUERY_KEY,
+    queryFn: fetchAppsState,
+    staleTime: 15_000,
     retry: false,
   })
+
+  const rawSidebarNavItems = useMemo(
+    () =>
+      buildSidebarNavItems(
+        pluginsSummaryQuery.data?.plugins ?? [],
+        appsStateQuery.data?.items ?? [],
+      ),
+    [appsStateQuery.data?.items, pluginsSummaryQuery.data?.plugins],
+  )
+  const sidebarNavItems = useMemo(
+    () => applySidebarNavOrder(rawSidebarNavItems, sidebarPrefs.order),
+    [rawSidebarNavItems, sidebarPrefs.order],
+  )
+  const hiddenBuiltinSet = useMemo(
+    () => new Set<HideableBuiltinNavId>(sidebarPrefs.hiddenBuiltins),
+    [sidebarPrefs.hiddenBuiltins],
+  )
+  const appsNetworkMode = appsStateQuery.data?.prefs?.network_mode ?? DEFAULT_APP_PREFS.network_mode
+
+  const clampMenuPos = (e: ReactMouseEvent, width: number, height: number) => ({
+    x: Math.max(8, Math.min(e.clientX, window.innerWidth - width - 8)),
+    y: Math.max(8, Math.min(e.clientY, window.innerHeight - height - 8)),
+  })
+
+  const openRailContextMenu = (e: ReactMouseEvent) => {
+    e.preventDefault()
+    e.stopPropagation()
+    const pos = clampMenuPos(e, 224, 340)
+    setContextMenu({ kind: 'rail', ...pos })
+  }
+
+  const openBuiltinContextMenu = (
+    e: ReactMouseEvent,
+    cfg: {
+      label: string
+      to: '/home' | '/apps' | '/remote-control' | '/' | '/contacts' | '/files' | '/world' | '/library' | '/plugins' | '/credentials' | '/settings'
+      search?: Record<string, unknown>
+      hideableId?: HideableBuiltinNavId
+    },
+  ) => {
+    e.preventDefault()
+    e.stopPropagation()
+    const pos = clampMenuPos(e, 212, 220)
+    setContextMenu({ kind: 'builtin', ...cfg, ...pos })
+  }
+
+  const openInNewWorkspaceTab = (
+    to: '/home' | '/apps' | '/remote-control' | '/ext' | '/' | '/contacts' | '/files' | '/world' | '/library' | '/plugins' | '/credentials' | '/settings',
+    search?: Record<string, unknown>,
+  ) => {
+    createWorkspaceTab(to)
+    void navigate({ to, search: (search ?? {}) as never })
+  }
+
+  const openSidebarNavItem = (
+    item: SidebarPluginNavItem,
+    opts: { forceExternal?: boolean; newTab?: boolean } = {},
+  ) => {
+    if (isMobile) setOpenMobile(false)
+    if (item.source === 'app' && item.appKind === 'local' && item.rawTarget) {
+      void launchLocalDesktopApp(item.rawTarget).catch(() => {})
+      return
+    }
+    if (item.source === 'app' && item.appKind === 'agent' && item.rawTarget) {
+      if (opts.newTab) createWorkspaceTab('/')
+      void navigate({ to: '/', search: { agent: item.rawTarget.trim(), window: '' } })
+      return
+    }
+    if (item.source === 'app' && item.appKind === 'route' && item.rawTarget) {
+      const targetPath = item.rawTarget.trim()
+      if (targetPath === '/files') {
+        if (opts.newTab) createWorkspaceTab('/files')
+        void navigate({ to: '/files', search: { path: '', client: fileClient } })
+      } else if (targetPath === '/world') {
+        if (opts.newTab) createWorkspaceTab('/world')
+        void navigate({ to: '/world' })
+      } else if (targetPath === '/library') {
+        if (opts.newTab) createWorkspaceTab('/library')
+        void navigate({ to: '/library' })
+      } else if (targetPath === '/plugins') {
+        if (opts.newTab) createWorkspaceTab('/plugins')
+        void navigate({ to: '/plugins', search: {} })
+      } else if (targetPath === '/credentials') {
+        if (opts.newTab) createWorkspaceTab('/credentials')
+        void navigate({ to: '/credentials' })
+      } else if (isLegacyDevicesRoutePath(targetPath)) {
+        if (opts.newTab) createWorkspaceTab('/settings')
+        void navigate({ to: '/settings', search: { tab: 'devices' } })
+      } else if (targetPath === '/settings') {
+        if (opts.newTab) createWorkspaceTab('/settings')
+        void navigate({ to: '/settings' })
+      } else {
+        if (opts.newTab) createWorkspaceTab('/home')
+        void navigate({ to: '/home' })
+      }
+      return
+    }
+    if (item.uiKind === 'html') {
+      if (opts.newTab) {
+        createWorkspaceTab('/ext')
+      }
+      void navigate({ to: '/ext', search: { id: item.entryKey } })
+      return
+    }
+    if (opts.forceExternal || item.openMode === 'external') {
+      const resolved = resolveWebAppUrl(
+        { target: item.url, lan_url: item.lanUrl },
+        appsNetworkMode,
+      )
+      if (resolved.url) {
+        void openExternalUrl(resolved.url).catch(() => {})
+      }
+      return
+    }
+    if (opts.newTab) {
+      createWorkspaceTab('/ext')
+    }
+    void navigate({ to: '/ext', search: { id: item.entryKey } })
+  }
+
+  const closeNativeTabById = (tabId: string) => {
+    const invoke = getTauriInvoke()
+    if (!invoke) return
+    void invoke('desktop_panel_browser', { action: 'close', tabId }).catch(() => {})
+  }
+
+  const handleReloadEmbedItem = (item: SidebarPluginNavItem) => {
+    setContextMenu(null)
+    if (item.uiKind === 'html') {
+      void queryClient.invalidateQueries({ queryKey: ['plugin-ui-bundle', item.sourceId] })
+      return
+    }
+    dropSidebarEmbedInstance(item.entryKey, closeNativeTabById)
+    if (item.url && item.openMode === 'embed') {
+      const resolved = resolveWebAppUrl(
+        { target: item.url, lan_url: item.lanUrl },
+        appsNetworkMode,
+      )
+      if (activeExtId === item.entryKey && resolved.url) {
+        activateSidebarEmbedInstance(
+          {
+            entryKey: item.entryKey,
+            title: item.title,
+            url: resolved.url,
+            viaLan: resolved.viaLan,
+          },
+          closeNativeTabById,
+        )
+      }
+    }
+  }
+
+  const handleEditSidebarNavItem = (item: SidebarPluginNavItem) => {
+    setContextMenu(null)
+    if (item.source === 'plugin') {
+      const rec = (pluginsSummaryQuery.data?.plugins ?? []).find(
+        (p) => p.manifest.id === item.sourceId,
+      )
+      if (rec && rec.manifest.origin === 'custom') {
+        setEditingNavPlugin(rec)
+        setNavModalOpen(true)
+        return
+      }
+      void navigate({
+        to: '/plugins',
+        search: { tab: 'plugins', plugin: item.sourceId },
+      })
+      return
+    }
+    const appRec = (appsStateQuery.data?.items ?? []).find((a) => a.id === item.sourceId) ?? null
+    if (appRec) {
+      setEditingAppItem(appRec)
+      setAppModalOpen(true)
+      return
+    }
+    void navigate({ to: '/apps', search: {} })
+  }
+
+  const handleHideFromSidebar = async (item: SidebarPluginNavItem) => {
+    setContextMenu(null)
+    try {
+      if (item.source === 'plugin') {
+        await updateUnifiedPluginConfig(item.sourceId, {
+          values: { nav_show_in_sidebar: false },
+        })
+        await queryClient.invalidateQueries({ queryKey: ['plugins'] })
+      } else {
+        await updateAppItem(item.sourceId, { pin_to_sidebar: false })
+        await queryClient.invalidateQueries({ queryKey: APPS_QUERY_KEY })
+      }
+    } catch {
+      // Ignore transient hide failures; user can retry from plugin/app settings.
+    }
+  }
+
+  const handleDisablePluginFromSidebar = async (item: SidebarPluginNavItem) => {
+    setContextMenu(null)
+    if (item.source !== 'plugin') return
+    try {
+      await updateUnifiedPluginConfig(item.sourceId, { enabled: false, values: {} })
+      dropSidebarEmbedInstance(item.entryKey, closeNativeTabById)
+      await queryClient.invalidateQueries({ queryKey: ['plugins'] })
+    } catch {
+      // Ignore transient failure
+    }
+  }
+
+  const handleRemovePluginFromSidebar = async (item: SidebarPluginNavItem) => {
+    setContextMenu(null)
+    if (item.source !== 'plugin') return
+    try {
+      await removePlugin(item.sourceId)
+      dropSidebarEmbedInstance(item.entryKey, closeNativeTabById)
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['plugins'] }),
+        queryClient.invalidateQueries({ queryKey: ['capability-catalog'] }),
+      ])
+      if (activeExtId === item.entryKey) {
+        void navigate({ to: '/home' })
+      }
+    } catch {
+      // Ignore transient failure
+    }
+  }
+
+  const handleSaveEditedApp = async (input: UpsertAppItemInput, editingId?: string) => {
+    if (!editingId) return
+    await updateAppItem(editingId, input)
+    await queryClient.invalidateQueries({ queryKey: APPS_QUERY_KEY })
+  }
 
   const anyRunning = (agents.data ?? []).some((a) => a.status === 'running')
   const noticeUnread = serviceNotices.data?.unreadCount ?? 0
@@ -115,11 +443,11 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
 
   const homeActive = path === '/home' || path.startsWith('/home/')
   const appsActive = path === '/apps' || path.startsWith('/apps/')
+  const remoteControlActive = path === '/remote-control' || path.startsWith('/remote-control/')
   const messagesActive = path === '/'
   const contactsActive = path.startsWith('/contacts')
   const filesActive = path.startsWith('/files')
-  const kanbanActive = path === '/kanban' || path.startsWith('/kanban/')
-  const projectsActive = path.startsWith('/projects')
+  const worldActive = path === '/world' || path.startsWith('/world/')
   const credentialsActive = path.startsWith('/credentials')
   const libraryActive = path.startsWith('/library')
   const pluginsActive = path.startsWith('/plugins')
@@ -130,22 +458,49 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
   const pluginsLabel = pluginsSummary
     ? `插件与能力（${pluginsSummary.enabled}/${pluginsSummary.total} 已启用）`
     : '插件与能力'
-  const runtimeOverview = runtimeOverviewQuery.data
-  const runtimeHealth = computeSystemHealth(runtimeOverview)
-  const kanbanLabel = runtimeOverview
-    ? `全局看板 · ${runtimeHealth.label}（${runtimeHealth.detail}）`
-    : '全局看板 · 跨项目流转与运行态势'
-  const kanbanDot =
-    runtimeHealth.level === 'running' || runtimeHealth.level === 'draining'
-      ? ('running' as const)
-      : undefined
-  const kanbanBadge =
-    runtimeHealth.level === 'stalled' || runtimeHealth.level === 'degraded'
-      ? Math.max(1, runtimeOverview?.autonomy.queued_issues.length ?? 1)
-      : undefined
 
   const ThemeIcon = theme === 'light' ? Sun : theme === 'system' ? Monitor : Moon
   const themeTooltip = themeLabel(theme)
+
+  const sidebarModals = (
+    <>
+      <NavPluginModal
+        open={navModalOpen}
+        editingPlugin={editingNavPlugin}
+        onClose={() => {
+          setNavModalOpen(false)
+          setEditingNavPlugin(null)
+        }}
+        onCreated={(plugin) => {
+          setNavModalOpen(false)
+          setEditingNavPlugin(null)
+          if (
+            plugin.status.nav_entry?.open_mode === 'embed' &&
+            plugin.status.nav_entry?.show_in_sidebar
+          ) {
+            void navigate({
+              to: '/ext',
+              search: { id: makeSidebarEntryKey('plugin', plugin.manifest.id) },
+            })
+          }
+        }}
+        onSaved={() => {
+          setNavModalOpen(false)
+          setEditingNavPlugin(null)
+        }}
+      />
+      <AppItemModal
+        open={appModalOpen}
+        onOpenChange={(open) => {
+          setAppModalOpen(open)
+          if (!open) setEditingAppItem(null)
+        }}
+        groups={appsStateQuery.data?.groups ?? []}
+        editingItem={editingAppItem}
+        onSubmit={handleSaveEditedApp}
+      />
+    </>
+  )
 
   if (isMobile) {
     return (
@@ -218,6 +573,14 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
             label="应用"
             onClick={() => setOpenMobile(false)}
           />
+          <MobileNavRow
+            to="/remote-control"
+            search={{}}
+            active={remoteControlActive}
+            icon={MonitorPlay}
+            label="远程控制"
+            onClick={() => setOpenMobile(false)}
+          />
 
           <div className="my-1.5 h-px bg-sidebar-border/70" aria-hidden />
 
@@ -230,21 +593,12 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
             onClick={() => setOpenMobile(false)}
           />
           <MobileNavRow
-            to="/kanban"
+            to="/world"
             search={{}}
-            active={kanbanActive}
-            icon={Kanban}
-            label="全局看板"
-            dot={kanbanDot}
-            badge={kanbanBadge}
-            onClick={() => setOpenMobile(false)}
-          />
-          <MobileNavRow
-            to="/projects"
-            search={{}}
-            active={projectsActive}
-            icon={FolderKanban}
-            label="项目管理"
+            active={worldActive}
+            icon={Globe}
+            label="数字世界"
+            dot={anyRunning ? 'running' : undefined}
             onClick={() => setOpenMobile(false)}
           />
           <MobileNavRow
@@ -275,6 +629,59 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
             label="凭证管理"
             onClick={() => setOpenMobile(false)}
           />
+
+          <div className="my-1.5 h-px bg-sidebar-border/70" aria-hidden />
+          <div className="flex items-center justify-between px-2 pt-1 pb-0.5 text-[11px] font-medium text-muted-foreground">
+            <span>导航应用</span>
+            <button
+              type="button"
+              onClick={() => {
+                setOpenMobile(false)
+                setEditingNavPlugin(null)
+                setNavModalOpen(true)
+              }}
+              className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[11px] text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
+            >
+              <Plus size={11} />
+              <span>新增</span>
+            </button>
+          </div>
+          {sidebarNavItems.map((item) => {
+            const active = activeExtId === item.entryKey
+            return (
+              <div key={item.entryKey} className="flex items-center gap-1">
+                <button
+                  type="button"
+                  aria-current={active ? 'page' : undefined}
+                  onClick={() => openSidebarNavItem(item)}
+                  className={`flex h-9 min-w-0 flex-1 items-center gap-2.5 rounded-md px-2 text-left text-[13.5px] font-normal transition-colors ${
+                    active
+                      ? 'bg-sidebar-accent text-foreground'
+                      : 'text-muted-foreground hover:bg-sidebar-accent/60 hover:text-foreground'
+                  }`}
+                >
+                  <SidebarNavItemGlyph item={item} size={16} />
+                  <span className="min-w-0 flex-1 truncate">{item.title}</span>
+                  {item.badge && item.badge > 0 ? (
+                    <span className="inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-destructive px-1 text-[10px] leading-none font-medium text-white tabular-nums">
+                      {item.badge > 99 ? '99+' : item.badge}
+                    </span>
+                  ) : null}
+                </button>
+                <button
+                  type="button"
+                  aria-label={`编辑 ${item.title}`}
+                  onClick={() => {
+                    setOpenMobile(false)
+                    handleEditSidebarNavItem(item)
+                  }}
+                  className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
+                >
+                  <Pencil size={13} />
+                </button>
+              </div>
+            )
+          })}
         </nav>
 
         <div className="flex h-11 shrink-0 items-center gap-1 border-t border-sidebar-border px-2.5">
@@ -301,13 +708,22 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
             <ThemeIcon size={15} strokeWidth={1.5} />
           </button>
         </div>
+        {sidebarModals}
       </Sidebar>
     )
   }
 
+  const hasVisibleWorkGroup =
+    !hiddenBuiltinSet.has('files') ||
+    !hiddenBuiltinSet.has('world') ||
+    !hiddenBuiltinSet.has('library')
+
   return (
     <Sidebar variant="sidebar" collapsible="offcanvas">
-      <div className="flex h-full flex-col items-center py-1.5">
+      <div
+        className="flex h-full flex-col items-center py-1.5"
+        onContextMenu={openRailContextMenu}
+      >
         {!hideBrandLogo && (
           <div className="flex h-10 shrink-0 items-center justify-center">
             <Link
@@ -324,12 +740,15 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
 
         {!statusBarVisible && <HostSpaceSwitcher variant="rail" />}
 
-        <nav aria-label="功能导航" className="mt-1 flex flex-col items-center gap-1.5">
+        <nav aria-label="功能导航" className="mt-1 flex shrink-0 flex-col items-center gap-1.5">
           <RailLink
             to="/home"
             active={homeActive}
             icon={Home}
             label="首页 · 个人中枢"
+            onContextMenu={(e) =>
+              openBuiltinContextMenu(e, { label: '首页', to: '/home' })
+            }
           />
           <RailLink
             to="/"
@@ -346,51 +765,104 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
             dot={anyRunning ? 'running' : undefined}
             badge={totalMessagesUnread}
             onClick={() => ensureMessagesRoster()}
+            onContextMenu={(e) =>
+              openBuiltinContextMenu(e, {
+                label: '消息',
+                to: '/',
+                search: { agent: activeAgent || lastDesktopAgent, window: '' },
+              })
+            }
           />
-          <RailLink
-            to="/contacts"
-            search={{ agent: '' }}
-            active={contactsActive}
-            icon={Users}
-            label="通讯录"
-          />
+          {!hiddenBuiltinSet.has('contacts') && (
+            <RailLink
+              to="/contacts"
+              search={{ agent: '' }}
+              active={contactsActive}
+              icon={Users}
+              label="通讯录"
+              onContextMenu={(e) =>
+                openBuiltinContextMenu(e, {
+                  label: '通讯录',
+                  to: '/contacts',
+                  search: { agent: '' },
+                  hideableId: 'contacts',
+                })
+              }
+            />
+          )}
           <RailLink
             to="/apps"
             search={{}}
             active={appsActive}
             icon={LayoutGrid}
             label="应用 · 常用软件与网页"
+            onContextMenu={(e) =>
+              openBuiltinContextMenu(e, { label: '应用', to: '/apps', search: {} })
+            }
+          />
+          <RailLink
+            to="/remote-control"
+            search={{}}
+            active={remoteControlActive}
+            icon={MonitorPlay}
+            label="远程控制 · 邀请码直连控机"
+            onContextMenu={(e) =>
+              openBuiltinContextMenu(e, { label: '远程控制', to: '/remote-control', search: {} })
+            }
           />
 
-          <div className="my-0.5 h-px w-5 bg-sidebar-border/80" aria-hidden />
+          {hasVisibleWorkGroup && (
+            <div className="my-0.5 h-px w-5 bg-sidebar-border/80" aria-hidden />
+          )}
 
-          <RailLink
-            to="/files"
-            search={{ path: '', client: fileClient }}
-            active={filesActive}
-            icon={Folder}
-            label="文件管理"
-          />
-          <RailLink
-            to="/kanban"
-            active={kanbanActive}
-            icon={Kanban}
-            label={kanbanLabel}
-            dot={kanbanDot}
-            badge={kanbanBadge}
-          />
-          <RailLink
-            to="/projects"
-            active={projectsActive}
-            icon={FolderKanban}
-            label="项目管理 · 项目空间与规划"
-          />
-          <RailLink
-            to="/library"
-            active={libraryActive}
-            icon={BookOpen}
-            label="资料库 · 记忆、文档与媒体"
-          />
+          {!hiddenBuiltinSet.has('files') && (
+            <RailLink
+              to="/files"
+              search={{ path: '', client: fileClient }}
+              active={filesActive}
+              icon={Folder}
+              label="文件管理"
+              onContextMenu={(e) =>
+                openBuiltinContextMenu(e, {
+                  label: '文件管理',
+                  to: '/files',
+                  search: { path: '', client: fileClient },
+                  hideableId: 'files',
+                })
+              }
+            />
+          )}
+          {!hiddenBuiltinSet.has('world') && (
+            <RailLink
+              to="/world"
+              active={worldActive}
+              icon={Globe}
+              label="数字世界 · 3D 智能体办公空间"
+              dot={anyRunning ? 'running' : undefined}
+              onContextMenu={(e) =>
+                openBuiltinContextMenu(e, {
+                  label: '数字世界',
+                  to: '/world',
+                  hideableId: 'world',
+                })
+              }
+            />
+          )}
+          {!hiddenBuiltinSet.has('library') && (
+            <RailLink
+              to="/library"
+              active={libraryActive}
+              icon={BookOpen}
+              label="资料库 · 记忆、文档与媒体"
+              onContextMenu={(e) =>
+                openBuiltinContextMenu(e, {
+                  label: '资料库',
+                  to: '/library',
+                  hideableId: 'library',
+                })
+              }
+            />
+          )}
 
           <div className="my-0.5 h-px w-5 bg-sidebar-border/80" aria-hidden />
 
@@ -401,16 +873,105 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
             label={pluginsLabel}
             dot={pluginsOnline ? 'online' : undefined}
             badge={pluginsSummary?.attention_total}
+            onContextMenu={(e) =>
+              openBuiltinContextMenu(e, { label: '插件与能力', to: '/plugins' })
+            }
           />
-          <RailLink
-            to="/credentials"
-            active={credentialsActive}
-            icon={KeyRound}
-            label="凭证管理"
-          />
+          {!hiddenBuiltinSet.has('credentials') && (
+            <RailLink
+              to="/credentials"
+              active={credentialsActive}
+              icon={KeyRound}
+              label="凭证管理"
+              onContextMenu={(e) =>
+                openBuiltinContextMenu(e, {
+                  label: '凭证管理',
+                  to: '/credentials',
+                  hideableId: 'credentials',
+                })
+              }
+            />
+          )}
         </nav>
 
-        <div className="mt-auto flex flex-col items-center gap-1.5 pb-1.5">
+        {/* Extensible Navigation Plugin / Pinned Apps Slot */}
+        <div className="my-1.5 h-px w-5 shrink-0 bg-sidebar-border/80" aria-hidden />
+        <div
+          aria-label="导航插件与应用扩展"
+          className="no-scrollbar flex min-h-0 w-full flex-1 flex-col items-center gap-1.5 overflow-y-auto py-0.5"
+        >
+          {sidebarNavItems.map((item, idx) => {
+            const active = activeExtId === item.entryKey
+            const tooltipText =
+              item.source === 'plugin'
+                ? `${item.title} · 导航插件（右键可编辑/管理）`
+                : `${item.title} · 固定应用（右键可编辑/管理）`
+            return (
+              <Tooltip key={item.entryKey}>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    aria-label={tooltipText}
+                    aria-current={active ? 'page' : undefined}
+                    onClick={() => openSidebarNavItem(item)}
+                    onContextMenu={(e) => {
+                      e.preventDefault()
+                      e.stopPropagation()
+                      const pos = clampMenuPos(e, 204, 320)
+                      setConfirmingRemoveId('')
+                      setContextMenu({ kind: 'ext', item, index: idx, ...pos })
+                    }}
+                    className={`relative inline-flex size-9 shrink-0 items-center justify-center rounded-lg transition-colors ${
+                      active
+                        ? 'bg-sidebar-accent text-foreground'
+                        : 'text-muted-foreground hover:bg-sidebar-accent/60 hover:text-foreground'
+                    }`}
+                  >
+                    <SidebarNavItemGlyph item={item} size={18} />
+                    {active ? (
+                      <span
+                        className="absolute -start-1.5 h-4 w-[2.5px] rounded-full bg-foreground"
+                        aria-hidden
+                      />
+                    ) : null}
+                    {item.badge && item.badge > 0 ? (
+                      <span className="absolute -end-0.5 -top-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-destructive px-1 text-[10px] leading-none font-medium text-white tabular-nums">
+                        {item.badge > 99 ? '99+' : item.badge}
+                      </span>
+                    ) : item.dot === 'warning' ? (
+                      <span className="absolute end-1.5 top-1.5 size-1.5 rounded-full bg-amber-500" />
+                    ) : null}
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent side="right" sideOffset={8}>
+                  {tooltipText}
+                </TooltipContent>
+              </Tooltip>
+            )
+          })}
+
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                aria-label="添加导航插件"
+                onClick={() => {
+                  setEditingNavPlugin(null)
+                  setNavModalOpen(true)
+                }}
+                onContextMenu={openRailContextMenu}
+                className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg border border-dashed border-sidebar-border/80 text-muted-foreground/75 transition-colors hover:border-sidebar-border hover:bg-sidebar-accent/60 hover:text-foreground"
+              >
+                <Plus size={14} strokeWidth={1.75} />
+              </button>
+            </TooltipTrigger>
+            <TooltipContent side="right" sideOffset={8}>
+              新建导航插件（右键导航栏空白处可自定义导航）
+            </TooltipContent>
+          </Tooltip>
+        </div>
+
+        <div className="mt-1 flex shrink-0 flex-col items-center gap-1.5 pb-1.5">
           <Tooltip>
             <TooltipTrigger asChild>
               <button
@@ -448,10 +1009,429 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
             active={settingsActive}
             icon={Settings}
             label="设置"
+            onContextMenu={(e) =>
+              openBuiltinContextMenu(e, { label: '设置', to: '/settings' })
+            }
           />
         </div>
       </div>
+
+      {/* Unified Right-Click Context Menus */}
+      {contextMenu?.kind === 'ext' && (() => {
+        const { item, index } = contextMenu
+        const pluginRec =
+          item.source === 'plugin'
+            ? (pluginsSummaryQuery.data?.plugins ?? []).find((p) => p.manifest.id === item.sourceId)
+            : undefined
+        const isAliveEmbed = embedPoolState.instances.some((inst) => inst.entryKey === item.entryKey)
+        const canMoveUp = index > 0
+        const canMoveDown = index < sidebarNavItems.length - 1
+        const canRemove = Boolean(pluginRec?.manifest.removable)
+
+        return (
+          <div
+            style={{ left: contextMenu.x, top: contextMenu.y }}
+            onPointerDown={(e) => e.stopPropagation()}
+            onContextMenu={(e) => e.preventDefault()}
+            className="fixed z-50 w-52 rounded-lg border border-border bg-popover p-1 text-[12px] text-popover-foreground shadow-xl"
+          >
+            <div className="truncate px-2.5 py-1 text-[11px] font-medium text-muted-foreground">
+              {item.title}
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setContextMenu(null)
+                openSidebarNavItem(item)
+              }}
+              className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-accent"
+            >
+              <AppWindow size={13} className="text-muted-foreground" />
+              <span>打开</span>
+            </button>
+            {item.openMode === 'embed' && item.url && (
+              <button
+                type="button"
+                onClick={() => {
+                  setContextMenu(null)
+                  openSidebarNavItem(item, { newTab: true })
+                }}
+                className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-accent"
+              >
+                <SquarePlus size={13} className="text-muted-foreground" />
+                <span>在新标签页打开</span>
+              </button>
+            )}
+            {item.uiKind !== 'html' && item.url && (
+              <button
+                type="button"
+                onClick={() => {
+                  setContextMenu(null)
+                  openSidebarNavItem(item, { forceExternal: true })
+                }}
+                className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-accent"
+              >
+                <ExternalLink size={13} className="text-muted-foreground" />
+                <span>外部浏览器打开</span>
+              </button>
+            )}
+            {isAliveEmbed && (
+              <button
+                type="button"
+                onClick={() => handleReloadEmbedItem(item)}
+                className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-accent"
+              >
+                <RotateCcw size={13} className="text-muted-foreground" />
+                <span>重载应用实例</span>
+              </button>
+            )}
+
+            <div className="my-1 h-px bg-border" />
+
+            <button
+              type="button"
+              onClick={() => handleEditSidebarNavItem(item)}
+              className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-accent"
+            >
+              <Pencil size={13} className="text-muted-foreground" />
+              <span>
+                {item.source === 'plugin'
+                  ? pluginRec?.manifest.origin === 'custom'
+                    ? '编辑导航插件…'
+                    : '配置插件参数…'
+                  : '编辑应用…'}
+              </span>
+            </button>
+            {item.source === 'plugin' && (
+              <button
+                type="button"
+                onClick={() => {
+                  setContextMenu(null)
+                  void navigate({
+                    to: '/plugins',
+                    search: { tab: 'plugins', plugin: item.sourceId },
+                  })
+                }}
+                className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-accent"
+              >
+                <Settings2 size={13} className="text-muted-foreground" />
+                <span>查看插件详情</span>
+              </button>
+            )}
+
+            {sidebarNavItems.length > 1 && (
+              <>
+                <button
+                  type="button"
+                  disabled={!canMoveUp}
+                  onClick={() => {
+                    moveSidebarNavItemOrder(sidebarNavItems, item.entryKey, -1)
+                    setContextMenu(null)
+                  }}
+                  className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-accent disabled:pointer-events-none disabled:opacity-40"
+                >
+                  <ArrowUp size={13} className="text-muted-foreground" />
+                  <span>上移一位</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!canMoveDown}
+                  onClick={() => {
+                    moveSidebarNavItemOrder(sidebarNavItems, item.entryKey, 1)
+                    setContextMenu(null)
+                  }}
+                  className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-accent disabled:pointer-events-none disabled:opacity-40"
+                >
+                  <ArrowDown size={13} className="text-muted-foreground" />
+                  <span>下移一位</span>
+                </button>
+              </>
+            )}
+
+            <div className="my-1 h-px bg-border" />
+
+            <button
+              type="button"
+              onClick={() => void handleHideFromSidebar(item)}
+              className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-muted-foreground hover:bg-accent hover:text-foreground"
+            >
+              <EyeOff size={13} />
+              <span>从左侧导航隐藏</span>
+            </button>
+            {item.source === 'plugin' && (
+              <button
+                type="button"
+                onClick={() => void handleDisablePluginFromSidebar(item)}
+                className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-muted-foreground hover:bg-accent hover:text-foreground"
+              >
+                <Power size={13} />
+                <span>停用此插件</span>
+              </button>
+            )}
+            {canRemove &&
+              (confirmingRemoveId === item.sourceId ? (
+                <button
+                  type="button"
+                  onClick={() => void handleRemovePluginFromSidebar(item)}
+                  className="flex w-full items-center gap-2 rounded-md bg-destructive/15 px-2.5 py-1.5 text-left font-medium text-destructive hover:bg-destructive/20"
+                >
+                  <Trash2 size={13} />
+                  <span>再次点击确认卸载</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmingRemoveId(item.sourceId)}
+                  className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-destructive hover:bg-destructive/12"
+                >
+                  <Trash2 size={13} />
+                  <span>卸载插件</span>
+                </button>
+              ))}
+          </div>
+        )
+      })()}
+
+      {contextMenu?.kind === 'builtin' && (
+        <div
+          style={{ left: contextMenu.x, top: contextMenu.y }}
+          onPointerDown={(e) => e.stopPropagation()}
+          onContextMenu={(e) => e.preventDefault()}
+          className="fixed z-50 w-48 rounded-lg border border-border bg-popover p-1 text-[12px] text-popover-foreground shadow-xl"
+        >
+          <div className="truncate px-2.5 py-1 text-[11px] font-medium text-muted-foreground">
+            {contextMenu.label}
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              const target = contextMenu
+              setContextMenu(null)
+              openInNewWorkspaceTab(target.to, target.search)
+            }}
+            className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-accent"
+          >
+            <SquarePlus size={13} className="text-muted-foreground" />
+            <span>在新标签页打开</span>
+          </button>
+          {contextMenu.hideableId && (
+            <button
+              type="button"
+              onClick={() => {
+                toggleSidebarBuiltinHidden(contextMenu.hideableId!)
+                setContextMenu(null)
+              }}
+              className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-muted-foreground hover:bg-accent hover:text-foreground"
+            >
+              <EyeOff size={13} />
+              <span>从导航栏隐藏</span>
+            </button>
+          )}
+          <div className="my-1 h-px bg-border" />
+          <button
+            type="button"
+            onClick={() => {
+              setContextMenu(null)
+              setEditingNavPlugin(null)
+              setNavModalOpen(true)
+            }}
+            className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-accent"
+          >
+            <Plus size={13} className="text-muted-foreground" />
+            <span>新建导航插件…</span>
+          </button>
+          {sidebarPrefs.hiddenBuiltins.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                restoreAllSidebarBuiltins()
+                setContextMenu(null)
+              }}
+              className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-muted-foreground hover:bg-accent hover:text-foreground"
+            >
+              <RotateCcw size={13} />
+              <span>恢复全部隐藏项（{sidebarPrefs.hiddenBuiltins.length}）</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {contextMenu?.kind === 'rail' && (
+        <div
+          style={{ left: contextMenu.x, top: contextMenu.y }}
+          onPointerDown={(e) => e.stopPropagation()}
+          onContextMenu={(e) => e.preventDefault()}
+          className="fixed z-50 w-56 rounded-lg border border-border bg-popover p-1 text-[12px] text-popover-foreground shadow-xl"
+        >
+          <div className="px-2.5 py-1 text-[11px] font-medium text-muted-foreground">
+            导航栏扩展与自定义
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setContextMenu(null)
+              setEditingNavPlugin(null)
+              setNavModalOpen(true)
+            }}
+            className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left font-medium hover:bg-accent"
+          >
+            <Plus size={13} className="text-muted-foreground" />
+            <span>新建导航插件…</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setContextMenu(null)
+              void navigate({ to: '/apps', search: {} })
+            }}
+            className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-accent"
+          >
+            <LayoutGrid size={13} className="text-muted-foreground" />
+            <span>从「应用」固定外部链接</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setContextMenu(null)
+              void navigate({ to: '/plugins', search: { tab: 'plugins' } })
+            }}
+            className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-accent"
+          >
+            <Puzzle size={13} className="text-muted-foreground" />
+            <span>管理插件与能力</span>
+          </button>
+
+          <div className="my-1 h-px bg-border" />
+          <div className="px-2.5 py-1 text-[11px] text-muted-foreground">
+            内置导航显示开关
+          </div>
+          {HIDEABLE_BUILTIN_NAV_META.map((entry) => {
+            const visible = !hiddenBuiltinSet.has(entry.id)
+            return (
+              <button
+                key={entry.id}
+                type="button"
+                onClick={() => toggleSidebarBuiltinHidden(entry.id)}
+                className="flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-accent"
+              >
+                <span className={visible ? 'text-foreground' : 'text-muted-foreground'}>
+                  {entry.label}
+                </span>
+                <span
+                  className={`inline-flex size-4 items-center justify-center rounded ${
+                    visible ? 'text-foreground' : 'text-transparent'
+                  }`}
+                >
+                  <Check size={12.5} />
+                </span>
+              </button>
+            )
+          })}
+          {sidebarPrefs.hiddenBuiltins.length > 0 && (
+            <>
+              <div className="my-1 h-px bg-border" />
+              <button
+                type="button"
+                onClick={() => {
+                  restoreAllSidebarBuiltins()
+                  setContextMenu(null)
+                }}
+                className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-muted-foreground hover:bg-accent hover:text-foreground"
+              >
+                <RotateCcw size={13} />
+                <span>恢复默认导航栏</span>
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
+      {sidebarModals}
     </Sidebar>
+  )
+}
+
+function SidebarNavItemGlyph({
+  item,
+  size = 18,
+}: {
+  item: SidebarPluginNavItem
+  size?: number
+}) {
+  const [imgFailed, setImgFailed] = useState(false)
+  const imageSrc = (() => {
+    if (item.iconKind === 'image' && item.iconValue.trim()) {
+      return item.iconValue.trim()
+    }
+    if ((item.iconKind === 'auto' || item.iconKind === 'favicon') && item.url) {
+      return appFaviconUrl(item.url || item.lanUrl)
+    }
+    return ''
+  })()
+
+  useEffect(() => {
+    setImgFailed(false)
+  }, [imageSrc])
+
+  if (imageSrc && !imgFailed) {
+    return (
+      <img
+        src={imageSrc}
+        alt=""
+        loading="lazy"
+        draggable={false}
+        onError={() => setImgFailed(true)}
+        style={{ width: size, height: size }}
+        className="shrink-0 rounded-[4px] object-contain"
+      />
+    )
+  }
+
+  if (item.iconKind === 'text' && item.iconValue.trim()) {
+    return (
+      <span
+        className="inline-flex shrink-0 items-center justify-center text-[13px] leading-none font-semibold select-none"
+        style={item.accentColor ? { color: item.accentColor } : undefined}
+      >
+        {item.iconValue.trim().slice(0, 2)}
+      </span>
+    )
+  }
+
+  const lucideKey =
+    item.iconKind === 'lucide' && item.iconValue.trim()
+      ? item.iconValue.trim()
+      : item.iconValue.trim() && LUCIDE_ICON_MAP[item.iconValue.trim()]
+        ? item.iconValue.trim()
+        : ''
+  const LucideComp = lucideKey ? LUCIDE_ICON_MAP[lucideKey] : undefined
+  if (LucideComp) {
+    return (
+      <LucideComp
+        size={size}
+        strokeWidth={1.65}
+        className="shrink-0"
+        style={item.accentColor ? { color: item.accentColor } : undefined}
+      />
+    )
+  }
+
+  const initial = (item.title.trim() || 'A').slice(0, 1).toUpperCase()
+  return (
+    <span
+      className="inline-flex size-5 shrink-0 items-center justify-center rounded-md border border-border/80 bg-muted/60 text-[11px] font-semibold text-foreground select-none"
+      style={
+        item.accentColor
+          ? {
+              backgroundColor: `${item.accentColor}1c`,
+              borderColor: `${item.accentColor}40`,
+              color: item.accentColor,
+            }
+          : undefined
+      }
+    >
+      {initial}
+    </span>
   )
 }
 
@@ -464,8 +1444,9 @@ function RailLink({
   dot,
   badge,
   onClick,
+  onContextMenu,
 }: {
-  to: '/home' | '/apps' | '/' | '/contacts' | '/files' | '/kanban' | '/projects' | '/library' | '/plugins' | '/credentials' | '/settings'
+  to: '/home' | '/apps' | '/remote-control' | '/' | '/contacts' | '/files' | '/world' | '/library' | '/plugins' | '/credentials' | '/settings'
   search?: Record<string, unknown>
   active: boolean
   icon: typeof MessageSquare
@@ -473,6 +1454,7 @@ function RailLink({
   dot?: 'online' | 'running'
   badge?: number
   onClick?: () => void
+  onContextMenu?: (event: ReactMouseEvent) => void
 }) {
   return (
     <Tooltip>
@@ -481,6 +1463,7 @@ function RailLink({
           to={to}
           search={search as never}
           onClick={onClick}
+          onContextMenu={onContextMenu}
           aria-label={label}
           aria-current={active ? 'page' : undefined}
           className={`relative inline-flex size-9 items-center justify-center rounded-lg transition-colors ${
@@ -526,7 +1509,7 @@ function MobileNavRow({
   badge,
   onClick,
 }: {
-  to: '/home' | '/apps' | '/' | '/contacts' | '/files' | '/kanban' | '/projects' | '/library' | '/plugins' | '/credentials'
+  to: '/home' | '/apps' | '/remote-control' | '/' | '/contacts' | '/files' | '/world' | '/library' | '/plugins' | '/credentials'
   search: Record<string, unknown>
   active: boolean
   icon: typeof MessageSquare

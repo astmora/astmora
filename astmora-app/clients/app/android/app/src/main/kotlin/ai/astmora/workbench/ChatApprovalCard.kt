@@ -364,14 +364,22 @@ internal fun ChatApprovalCardItem(
             )
         }
 
+        val isRemoteControl = request.category.equals("remote_control", ignoreCase = true) ||
+            request.source.equals("mesh_control", ignoreCase = true)
         val actionSpecs = buildList {
             if ("allow_once" in allowedSet) add(Triple("allow_once", "允许本次", colors.statusOnline))
             if ("downgrade" in allowedSet) {
                 add(Triple("downgrade", request.downgradeLabel.ifBlank { "降级为安全执行" }, colors.brandBright))
             }
-            if ("allow_session" in allowedSet) add(Triple("allow_session", "本会话放行", colors.brandBright))
-            if ("allow_project" in allowedSet) add(Triple("allow_project", "本项目永久", projectColor))
-            if ("deny" in allowedSet) add(Triple("deny", "拒绝执行", colors.destructive))
+            if ("allow_session" in allowedSet) {
+                add(Triple("allow_session", if (isRemoteControl) "本次会话允许" else "本会话放行", colors.brandBright))
+            }
+            if ("allow_project" in allowedSet) {
+                add(Triple("allow_project", if (isRemoteControl) "永久信任设备" else "本项目永久", projectColor))
+            }
+            if ("deny" in allowedSet) {
+                add(Triple("deny", if (isRemoteControl) "拒绝请求" else "拒绝执行", colors.destructive))
+            }
         }
         actionSpecs.chunked(2).forEachIndexed { idx, rowSpecs ->
             Spacer(modifier = Modifier.height(if (idx == 0) 10.dp else 6.dp))

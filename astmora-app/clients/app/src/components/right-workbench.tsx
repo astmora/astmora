@@ -2,7 +2,7 @@ import {
   FolderTree,
   GitBranch,
   Globe,
-  ListTree,
+  LayoutDashboard,
   Loader2,
   Maximize2,
   Minimize2,
@@ -10,7 +10,6 @@ import {
   PanelRightClose,
   Sparkles,
   SquareTerminal,
-  Workflow,
 } from 'lucide-react'
 import {
   useEffect,
@@ -22,7 +21,6 @@ import {
 } from 'react'
 
 import { AssistantPanel } from '@/components/assistant-panel'
-import { AgentEvolutionPanel, type TriadOverview } from '@/components/triad-panel'
 import { WorkbenchBrowserPane } from '@/components/workbench-browser-pane'
 import { WorkbenchChangesPane, type ChangesSection } from '@/components/workbench-changes-pane'
 import { WorkbenchFilesPane, type WorkbenchFileMutation } from '@/components/workbench-files-pane'
@@ -38,7 +36,6 @@ export type ProcessBadge = {
 export type RightWorkbenchTab =
   | 'assistant'
   | 'process'
-  | 'evolution'
   | 'changes'
   | 'terminal'
   | 'browser'
@@ -82,8 +79,7 @@ function writeWorkbenchWidth(value: number) {
 }
 
 const BASE_TAB_ITEMS: Array<{ id: RightWorkbenchTab; label: string }> = [
-  { id: 'process', label: '过程' },
-  { id: 'evolution', label: '复盘' },
+  { id: 'process', label: '面板' },
   { id: 'changes', label: '变更' },
   { id: 'terminal', label: '终端' },
   { id: 'browser', label: '浏览器' },
@@ -100,7 +96,7 @@ export function RightWorkbench({
   activeFilePath,
   tab,
   onTabChange,
-  runsCount,
+  runsCount: _runsCount = 0,
   liveRun,
   processBody,
   changesCount = 0,
@@ -121,9 +117,6 @@ export function RightWorkbench({
   onInsertContext,
   mobileSheet = false,
   processBadge,
-  triadOverview,
-  triadLoading = false,
-  onRefreshTriad,
 }: {
   agentId: string
   sessionId?: string
@@ -133,7 +126,7 @@ export function RightWorkbench({
   activeFilePath?: string
   tab: RightWorkbenchTab
   onTabChange: (next: RightWorkbenchTab) => void
-  runsCount: number
+  runsCount?: number
   liveRun: boolean
   processBody: ReactNode
   changesCount?: number
@@ -154,9 +147,6 @@ export function RightWorkbench({
   onInsertContext?: (text: string, files?: File[]) => void
   mobileSheet?: boolean
   processBadge?: ProcessBadge
-  triadOverview?: TriadOverview | null
-  triadLoading?: boolean
-  onRefreshTriad?: () => void
 }) {
   const effectiveTab: RightWorkbenchTab =
     tab === 'assistant' && !showAssistantTab ? 'process' : tab
@@ -285,13 +275,7 @@ export function RightWorkbench({
                   liveRun ? (
                     <Loader2 size={13.5} strokeWidth={1.6} className="animate-spin text-status-running" />
                   ) : (
-                    <ListTree size={13.5} strokeWidth={1.6} />
-                  )
-                ) : item.id === 'evolution' ? (
-                  triadOverview?.baton?.active ? (
-                    <Loader2 size={13.5} strokeWidth={1.6} className="animate-spin text-status-running" />
-                  ) : (
-                    <Workflow size={13.5} strokeWidth={1.6} />
+                    <LayoutDashboard size={13.5} strokeWidth={1.6} />
                   )
                 ) : item.id === 'changes' ? (
                   <GitBranch size={13.5} strokeWidth={1.6} />
@@ -305,15 +289,6 @@ export function RightWorkbench({
                   <FolderTree size={13.5} strokeWidth={1.6} />
                 )}
                 <span>{item.label}</span>
-                {item.id === 'evolution' &&
-                !triadOverview?.baton?.active &&
-                triadOverview?.guard_status?.circuit_open ? (
-                  <span
-                    className="size-1.5 shrink-0 rounded-full bg-amber-500"
-                    title={triadOverview.guard_status.circuit_reason || '已熔断'}
-                    aria-hidden
-                  />
-                ) : null}
                 {item.id === 'process' &&
                 processBadge?.label &&
                 (effectiveTab !== 'process' ||
@@ -327,10 +302,6 @@ export function RightWorkbench({
                     }`}
                   >
                     {processBadge.label}
-                  </span>
-                ) : item.id === 'process' && runsCount > 1 ? (
-                  <span className="rounded bg-background/70 px-1 text-[10px] text-muted-foreground tabular-nums">
-                    {runsCount}
                   </span>
                 ) : item.id === 'changes' && changesCount > 0 ? (
                   <span className="rounded bg-brand/15 px-1 text-[10px] text-brand-bright tabular-nums">
@@ -397,18 +368,6 @@ export function RightWorkbench({
       <div className={effectiveTab === 'process' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
         {processBody}
       </div>
-
-      {visited.has('evolution') && (
-        <div className={effectiveTab === 'evolution' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
-          <AgentEvolutionPanel
-            agentId={agentId}
-            sessionId={sessionId}
-            overview={triadOverview}
-            loading={triadLoading}
-            onRefresh={() => onRefreshTriad?.()}
-          />
-        </div>
-      )}
 
       {visited.has('changes') && (
         <div className={effectiveTab === 'changes' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>

@@ -1,0 +1,1379 @@
+import {
+  Activity,
+  AlertTriangle,
+  ArrowRight,
+  Check,
+  CheckCircle2,
+  Copy,
+  Globe,
+  Loader2,
+  Network,
+  Plus,
+  Power,
+  RefreshCw,
+  Router,
+  Shield,
+  ShieldCheck,
+  Terminal,
+  Trash2,
+  Wifi,
+  WifiOff,
+  Zap,
+} from 'lucide-react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+
+import {
+  ApiHttpError,
+  createMeshJumpRule,
+  deleteMeshJumpRule,
+  fetchMeshNetworkStatus,
+  isDeviceControlAllowedInContext,
+  pingMeshNode,
+  probeMeshNetworkTarget,
+  updateMeshExitNetwork,
+  updateMeshJumpRule,
+  writeDesktopClipboardText,
+  type ExitNetworkPatch,
+  type JumpRuleKind,
+  type MeshNetworkStatusView,
+  type MeshPingReport,
+} from '@/server-base'
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
+}
+
+function formatPingBadge(report: MeshPingReport): { direct: boolean; label: string } {
+  if (typeof report.path_kind === 'object' && 'Direct' in report.path_kind) {
+    return { direct: true, label: `直连 ${report.rtt_ms}ms` }
+  }
+  return { direct: false, label: `中继 ${report.rtt_ms}ms` }
+}
+
+function displayProxyHost(boundAddr: string): string {
+  return boundAddr.startsWith('0.0.0.0:') ? `127.0.0.1:${boundAddr.slice('0.0.0.0:'.length)}` : boundAddr
+}
+
+const TCP_PRESETS: ReadonlyArray<{ label: string; port: number }> = [
+  { label: 'RDP 3389', port: 3389 },
+  { label: 'SSH 22', port: 22 },
+  { label: 'HTTP 80', port: 80 },
+  { label: 'HTTPS 443', port: 443 },
+  { label: 'MySQL 3306', port: 3306 },
+]
+
+export function NetworkManagementPanel() {
+  const controlAllowed = isDeviceControlAllowedInContext()
+  const [forbiddenByServer, setForbiddenByServer] = useState(false)
+  const [status, setStatus] = useState<MeshNetworkStatusView | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [saving, setSaving] = useState(false)
+  const [notice, setNotice] = useState('')
+  const [error, setError] = useState('')
+  const [copiedKey, setCopiedKey] = useState('')
+
+  // Proxy port / bind draft
+  const [proxyPortDraft, setProxyPortDraft] = useState('10890')
+  const [proxyLanShare, setProxyLanShare] = useState(false)
+
+  // Advertised subnet input
+  const [manualSubnetInput, setManualSubnetInput] = useState('')
+
+  // Custom bypass rules editor
+  const [excludeText, setExcludeText] = useState('')
+  const [excludeDirty, setExcludeDirty] = useState(false)
+
+  // Per-node live ping readings
+  const [pings, setPings] = useState<Record<string, MeshPingReport>>({})
+  const [pingingNodeId, setPingingNodeId] = useState('')
+
+  // Jump rule creation form
+  const [jumpFormOpen, setJumpFormOpen] = useState(false)
+  const [jumpKind, setJumpKind] = useState<JumpRuleKind>('tcp_forward')
+  const [jumpNodeId, setJumpNodeId] = useState('')
+  const [jumpName, setJumpName] = useState('')
+  const [jumpLocalPort, setJumpLocalPort] = useState('')
+  const [jumpLanShare, setJumpLanShare] = useState(false)
+  const [jumpRemoteHost, setJumpRemoteHost] = useState('127.0.0.1')
+  const [jumpRemotePort, setJumpRemotePort] = useState('3389')
+  const [probingJump, setProbingJump] = useState(false)
+  const [probeSummary, setProbeSummary] = useState('')
+  const [busyJumpId, setBusyJumpId] = useState('')
+
+  const showNotice = useCallback((msg: string) => {
+    setNotice(msg)
+    setError('')
+    window.setTimeout(() => {
+      setNotice((cur) => (cur === msg ? '' : cur))
+    }, 3200)
+  }, [])
+
+  const copyValue = useCallback(
+    async (key: string, value: string, label?: string) => {
+      const ok = await writeDesktopClipboardText(value)
+      if (ok) {
+        setCopiedKey(key)
+        window.setTimeout(() => {
+          setCopiedKey((cur) => (cur === key ? '' : cur))
+        }, 1600)
+        if (label) showNotice(`已复制 ${label}`)
+      }
+    },
+    [showNotice],
+  )
+
+  const syncFormFromStatus = useCallback(
+    (next: MeshNetworkStatusView, forceResetText = false) => {
+      setStatus(next)
+      setProxyPortDraft(String(next.config.exit_proxy_port || 10890))
+      setProxyLanShare(next.config.exit_proxy_bind === '0.0.0.0')
+      if (forceResetText || !excludeDirty) {
+        setExcludeText((next.config.exclude_routes ?? []).join('\n'))
+        setExcludeDirty(false)
+      }
+      if (!jumpNodeId && next.available_exit_nodes.length > 0) {
+        const preferred =
+          next.available_exit_nodes.find((n) => n.online) ?? next.available_exit_nodes[0]
+        if (preferred) setJumpNodeId(preferred.node_id)
+      }
+    },
+    [excludeDirty, jumpNodeId],
+  )
+
+  const refreshStatus = useCallback(
+    async (silent = false) => {
+      if (!controlAllowed) {
+        setLoading(false)
+        return
+      }
+      if (!silent) setLoading(true)
+      try {
+        const next = await fetchMeshNetworkStatus()
+        setForbiddenByServer(false)
+        syncFormFromStatus(next)
+      } catch (caught) {
+        if (caught instanceof ApiHttpError && caught.status === 403) {
+          setForbiddenByServer(true)
+        } else if (!silent) {
+          setError(caught instanceof Error ? caught.message : String(caught))
+        }
+      } finally {
+        if (!silent) setLoading(false)
+      }
+    },
+    [controlAllowed, syncFormFromStatus],
+  )
+
+  useEffect(() => {
+    void refreshStatus(false)
+    const timer = window.setInterval(() => {
+      void refreshStatus(true)
+    }, 8000)
+    return () => window.clearInterval(timer)
+  }, [refreshStatus])
+
+  const applyExitPatch = useCallback(
+    async (patch: ExitNetworkPatch, successMsg: string, forceResetText = false) => {
+      setSaving(true)
+      setError('')
+      try {
+        const next = await updateMeshExitNetwork(patch)
+        syncFormFromStatus(next, forceResetText)
+        showNotice(successMsg)
+      } catch (caught) {
+        setError(caught instanceof Error ? caught.message : String(caught))
+      } finally {
+        setSaving(false)
+      }
+    },
+    [showNotice, syncFormFromStatus],
+  )
+
+  const handleToggleAdvertiseSubnet = async (cidr: string) => {
+    if (!status) return
+    const cur = status.config.advertise_routes ?? []
+    const exists = cur.includes(cidr)
+    const nextRoutes = exists ? cur.filter((item) => item !== cidr) : [...cur, cidr]
+    await applyExitPatch(
+      { advertise_routes: nextRoutes },
+      exists ? `已停止宣告子网 ${cidr}` : `已宣告本机子网 ${cidr}`,
+    )
+  }
+
+  const handleAddManualSubnet = async () => {
+    if (!status) return
+    const trimmed = manualSubnetInput.trim()
+    if (!trimmed) return
+    const cur = status.config.advertise_routes ?? []
+    if (cur.includes(trimmed)) {
+      setManualSubnetInput('')
+      return
+    }
+    setSaving(true)
+    setError('')
+    try {
+      const next = await updateMeshExitNetwork({ advertise_routes: [...cur, trimmed] })
+      syncFormFromStatus(next)
+      setManualSubnetInput('')
+      showNotice(`已宣告本机子网 ${trimmed}`)
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const handleSaveProxyEndpoint = async () => {
+    const parsedPort = Number.parseInt(proxyPortDraft.trim(), 10)
+    const port = Number.isFinite(parsedPort) && parsedPort >= 0 && parsedPort <= 65535 ? parsedPort : 10890
+    await applyExitPatch(
+      {
+        exit_proxy_port: port,
+        exit_proxy_bind: proxyLanShare ? '0.0.0.0' : '127.0.0.1',
+      },
+      `已更新本地代理监听配置（${proxyLanShare ? '0.0.0.0' : '127.0.0.1'}:${port || '自动'}）`,
+    )
+  }
+
+  const handleSaveExcludeRules = async () => {
+    const lines = excludeText
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0)
+    await applyExitPatch({ exclude_routes: lines }, '已保存并应用自定义直连分流规则', true)
+  }
+
+  const handlePingNode = async (nodeId: string) => {
+    setPingingNodeId(nodeId)
+    try {
+      const report = await pingMeshNode(nodeId)
+      setPings((prev) => ({ ...prev, [nodeId]: report }))
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : '测速失败')
+    } finally {
+      setPingingNodeId('')
+    }
+  }
+
+  const handleProbeJumpTarget = async () => {
+    if (!jumpNodeId) {
+      setError('请先选择跳板节点')
+      return
+    }
+    const port = Number.parseInt(jumpRemotePort.trim(), 10)
+    if (!jumpRemoteHost.trim() || !Number.isFinite(port) || port < 1 || port > 65535) {
+      setError('请填写有效的远端目标地址与端口（1~65535）')
+      return
+    }
+    setProbingJump(true)
+    setProbeSummary('')
+    setError('')
+    try {
+      const res = await probeMeshNetworkTarget({
+        jump_node_id: jumpNodeId,
+        host: jumpRemoteHost.trim(),
+        port,
+        purpose: 'jump',
+      })
+      setProbeSummary(
+        `连通成功 · ${res.rtt_ms} ms${res.resolved_addr ? `（${res.resolved_addr}）` : ''}`,
+      )
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : '连通性探测失败')
+    } finally {
+      setProbingJump(false)
+    }
+  }
+
+  const handleCreateJumpRule = async () => {
+    if (!jumpNodeId) {
+      setError('请选择一个跳板节点')
+      return
+    }
+    const localPortNum = jumpLocalPort.trim()
+      ? Number.parseInt(jumpLocalPort.trim(), 10)
+      : 0
+    if (!Number.isFinite(localPortNum) || localPortNum < 0 || localPortNum > 65535) {
+      setError('本地端口需为 0~65535（留空或 0 表示自动分配）')
+      return
+    }
+    let remotePortNum: number | undefined
+    if (jumpKind === 'tcp_forward') {
+      const p = Number.parseInt(jumpRemotePort.trim(), 10)
+      if (!jumpRemoteHost.trim() || !Number.isFinite(p) || p < 1 || p > 65535) {
+        setError('TCP 端口转发必须填写有效的远端地址与端口（1~65535）')
+        return
+      }
+      remotePortNum = p
+    }
+    setSaving(true)
+    setError('')
+    try {
+      const matched = status?.available_exit_nodes.find((n) => n.node_id === jumpNodeId)
+      const next = await createMeshJumpRule({
+        name: jumpName.trim() || undefined,
+        kind: jumpKind,
+        jump_node_id: jumpNodeId,
+        jump_node_name: matched?.name,
+        local_bind: jumpLanShare ? '0.0.0.0' : '127.0.0.1',
+        local_port: localPortNum,
+        remote_host: jumpKind === 'tcp_forward' ? jumpRemoteHost.trim() : undefined,
+        remote_port: remotePortNum,
+        enabled: true,
+      })
+      syncFormFromStatus(next)
+      setJumpFormOpen(false)
+      setJumpName('')
+      setJumpLocalPort('')
+      setProbeSummary('')
+      showNotice(jumpKind === 'tcp_forward' ? '已创建并启动 TCP 端口转发' : '已创建并启动定向跳板代理')
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const handleToggleJumpRule = async (id: string, enabled: boolean) => {
+    setBusyJumpId(id)
+    setError('')
+    try {
+      const next = await updateMeshJumpRule(id, { enabled })
+      syncFormFromStatus(next)
+      showNotice(enabled ? '已启动跳板规则' : '已暂停跳板规则')
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setBusyJumpId('')
+    }
+  }
+
+  const handleDeleteJumpRule = async (id: string) => {
+    setBusyJumpId(id)
+    setError('')
+    try {
+      const next = await deleteMeshJumpRule(id)
+      syncFormFromStatus(next)
+      showNotice('已删除跳板规则')
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setBusyJumpId('')
+    }
+  }
+
+  const cfg = status?.config
+  const onlineCandidates = useMemo(
+    () => (status?.available_exit_nodes ?? []).filter((n) => n.online),
+    [status?.available_exit_nodes],
+  )
+  const onlineExitServers = useMemo(
+    () => onlineCandidates.filter((n) => n.advertise_exit),
+    [onlineCandidates],
+  )
+  const activeRemoteSubnets = useMemo(
+    () => (status?.active_subnet_routes ?? []).filter((r) => r.active),
+    [status?.active_subnet_routes],
+  )
+  const advertisedRoutes = cfg?.advertise_routes ?? []
+  const proxyHostPort = status?.proxy_addr ? displayProxyHost(status.proxy_addr) : null
+  const socksUrl = proxyHostPort ? `socks5h://${proxyHostPort}` : ''
+  const httpUrl = proxyHostPort ? `http://${proxyHostPort}` : ''
+  const exportCmd = proxyHostPort
+    ? `export HTTP_PROXY=http://${proxyHostPort} HTTPS_PROXY=http://${proxyHostPort} ALL_PROXY=socks5h://${proxyHostPort}`
+    : ''
+
+  if (!controlAllowed || forbiddenByServer) {
+    return (
+      <div className="flex items-start gap-2.5 rounded-xl border border-border bg-muted/30 px-4 py-3 text-xs text-muted-foreground">
+        <Shield size={15} className="mt-0.5 shrink-0 text-amber-500" />
+        <div className="space-y-0.5">
+          <p className="font-medium text-foreground">当前浏览器上下文无权管理网络出口与跳板</p>
+          <p>请在本机原生桌面端，或通过局域网同源 / 已登录 Web 访问口令的页面进行网络管理。</p>
+        </div>
+      </div>
+    )
+  }
+
+  return (
+    <div className="space-y-5">
+      {/* Top Status Banner */}
+      <section
+        className={`rounded-xl border p-4 transition-colors ${
+          status?.proxy_active
+            ? 'border-emerald-500/35 bg-emerald-500/[0.04]'
+            : 'border-border bg-card'
+        }`}
+      >
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex min-w-0 items-start gap-3">
+            <div
+              className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border ${
+                status?.proxy_active
+                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-500'
+                  : 'border-border bg-muted/50 text-muted-foreground'
+              }`}
+            >
+              <Router size={18} />
+            </div>
+            <div className="min-w-0 space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-sm font-semibold text-foreground">
+                  {status?.proxy_active && status.effective_exit_node_name
+                    ? `出口代理在线 · 当前出口：${status.effective_exit_node_name}`
+                    : status?.proxy_active
+                      ? '本地混合代理在线（内网子网跳板就绪）'
+                      : '出口代理未启用'}
+                </h2>
+                {status?.mesh_ready ? (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10.5px] font-medium text-emerald-600 dark:text-emerald-400">
+                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                    Mesh 已就绪
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10.5px] font-medium text-amber-600 dark:text-amber-400">
+                    Mesh 未连接
+                  </span>
+                )}
+                {cfg?.advertise_exit && (
+                  <span className="rounded-full bg-violet-500/15 px-2 py-0.5 text-[10.5px] font-medium text-violet-600 dark:text-violet-300">
+                    本机正在提供出口
+                  </span>
+                )}
+                {activeRemoteSubnets.length > 0 && (
+                  <span className="rounded-full bg-sky-500/15 px-2 py-0.5 text-[10.5px] font-medium text-sky-600 dark:text-sky-300">
+                    已接入 {activeRemoteSubnets.length} 条远端子网
+                  </span>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3 text-[11px] text-muted-foreground">
+                <span>免 root / 免 TUN，单端口同时支持 SOCKS5（远端防污染解析）与 HTTP/HTTPS 代理</span>
+                {status?.proxy_active && (
+                  <span className="font-mono text-foreground/80">
+                    活跃 {status.proxy_traffic.active_connections} · ↑
+                    {formatBytes(status.proxy_traffic.bytes_tx)} / ↓
+                    {formatBytes(status.proxy_traffic.bytes_rx)}
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={loading || saving}
+            onClick={() => void refreshStatus(false)}
+            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-border bg-background px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-muted disabled:opacity-50"
+          >
+            <RefreshCw size={13} className={loading ? 'animate-spin' : ''} />
+            刷新状态
+          </button>
+        </div>
+
+        {status?.proxy_active && proxyHostPort && (
+          <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-border/60 pt-3">
+            <span className="text-[11px] text-muted-foreground">本地代理地址：</span>
+            <button
+              type="button"
+              onClick={() => void copyValue('socks', socksUrl, 'SOCKS5 地址')}
+              className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-border bg-background px-2.5 font-mono text-[11px] text-foreground transition-colors hover:bg-muted"
+            >
+              {copiedKey === 'socks' ? (
+                <Check size={12} className="text-emerald-500" />
+              ) : (
+                <Copy size={12} className="text-muted-foreground" />
+              )}
+              {socksUrl}
+            </button>
+            <button
+              type="button"
+              onClick={() => void copyValue('http', httpUrl, 'HTTP 代理地址')}
+              className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-border bg-background px-2.5 font-mono text-[11px] text-foreground transition-colors hover:bg-muted"
+            >
+              {copiedKey === 'http' ? (
+                <Check size={12} className="text-emerald-500" />
+              ) : (
+                <Copy size={12} className="text-muted-foreground" />
+              )}
+              {httpUrl}
+            </button>
+            <button
+              type="button"
+              onClick={() => void copyValue('env', exportCmd, '终端环境变量命令')}
+              className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-border bg-background px-2.5 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            >
+              {copiedKey === 'env' ? (
+                <Check size={12} className="text-emerald-500" />
+              ) : (
+                <Terminal size={12} />
+              )}
+              复制终端 export 命令
+            </button>
+          </div>
+        )}
+      </section>
+
+      {notice && (
+        <div className="flex items-center gap-2 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
+          <CheckCircle2 size={14} className="shrink-0" />
+          <span>{notice}</span>
+        </div>
+      )}
+
+      {(error || status?.last_error) && (
+        <div className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+          <AlertTriangle size={14} className="mt-0.5 shrink-0" />
+          <span>{[error, status?.last_error].filter(Boolean).join(' · ')}</span>
+        </div>
+      )}
+
+      {/* Card 1: This Host as Exit Node & Subnet Router */}
+      <section className="space-y-3.5 rounded-xl border border-border bg-card p-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="space-y-0.5">
+            <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+              <ShieldCheck size={15} className="text-brand" />
+              本机作为出口节点与内网跳板（Exit &amp; Subnet Server）
+            </h3>
+            <p className="text-xs text-muted-foreground">
+              开启后，同账号或同 Mesh 分组的可信设备可通过本机加密 QUIC 隧道出网，或访问本机宣告的局域网段。
+            </p>
+          </div>
+
+          <button
+            type="button"
+            disabled={saving || !cfg}
+            onClick={() =>
+              void applyExitPatch(
+                { advertise_exit: !cfg?.advertise_exit },
+                !cfg?.advertise_exit ? '已开启本机出口服务并向 Mesh 全网通告' : '已关闭本机出口服务',
+              )
+            }
+            className={`inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-xs font-medium transition-colors disabled:opacity-50 ${
+              cfg?.advertise_exit
+                ? 'bg-emerald-600 text-white hover:bg-emerald-500'
+                : 'border border-border bg-background text-foreground hover:bg-muted'
+            }`}
+          >
+            <Power size={13} />
+            {cfg?.advertise_exit ? '出口服务已开启（点击关闭）' : '开启本机作为出口'}
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/70 bg-muted/25 px-3 py-2 text-xs">
+          <div>
+            <div className="font-medium text-foreground">允许可信设备经本机跳板访问内网（Jump LAN）</div>
+            <div className="text-[11px] text-muted-foreground">
+              仅限同账号 / 同 Mesh 分组设备，允许其建立端口转发或定向代理访问本机及所在局域网。
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={saving || !cfg}
+            onClick={() =>
+              void applyExitPatch(
+                { allow_jump_lan: !cfg?.allow_jump_lan },
+                !cfg?.allow_jump_lan ? '已允许可信设备经本机内网跳板' : '已关闭本机内网跳板转发',
+              )
+            }
+            className={`h-7 rounded-lg px-2.5 text-[11px] font-medium transition-colors ${
+              cfg?.allow_jump_lan
+                ? 'bg-brand text-brand-foreground'
+                : 'border border-border bg-background text-muted-foreground hover:text-foreground'
+            }`}
+          >
+            {cfg?.allow_jump_lan ? '已允许' : '已关闭'}
+          </button>
+        </div>
+
+        {/* Advertise Local Subnets */}
+        <div className="space-y-2 rounded-lg border border-border/70 bg-muted/20 p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-xs font-medium text-foreground">宣告本机局域网网段（子网跳板）</div>
+              <div className="text-[11px] text-muted-foreground">
+                其他设备开启本地代理后，访问以下网段会自动经本机转发，无需逐个配置端口映射。
+              </div>
+            </div>
+            {(status?.inbound_traffic.total_connections ?? 0) > 0 && (
+              <span className="rounded-md bg-muted px-2 py-0.5 font-mono text-[10.5px] text-muted-foreground">
+                入站服务：活跃 {status?.inbound_traffic.active_connections} · 累计{' '}
+                {formatBytes(
+                  (status?.inbound_traffic.bytes_tx ?? 0) +
+                    (status?.inbound_traffic.bytes_rx ?? 0),
+                )}
+              </span>
+            )}
+          </div>
+
+          {(status?.local_physical_subnets.length ?? 0) > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] text-muted-foreground">检测到本机网段：</span>
+              {status!.local_physical_subnets.map((cidr) => {
+                const active = advertisedRoutes.includes(cidr)
+                return (
+                  <button
+                    key={cidr}
+                    type="button"
+                    disabled={saving}
+                    onClick={() => void handleToggleAdvertiseSubnet(cidr)}
+                    className={`inline-flex h-6 items-center gap-1 rounded-md border px-2 font-mono text-[11px] transition-colors ${
+                      active
+                        ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                        : 'border-border bg-background text-muted-foreground hover:border-brand/50 hover:text-foreground'
+                    }`}
+                  >
+                    {active ? <Check size={11} /> : <Plus size={11} />}
+                    {cidr}
+                  </button>
+                )
+              })}
+            </div>
+          )}
+
+          {advertisedRoutes.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] text-muted-foreground">已宣告：</span>
+              {advertisedRoutes.map((cidr) => (
+                <span
+                  key={cidr}
+                  className="inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 font-mono text-[11px] text-emerald-700 dark:text-emerald-300"
+                >
+                  {cidr}
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => void handleToggleAdvertiseSubnet(cidr)}
+                    className="ml-0.5 opacity-70 hover:opacity-100"
+                    title="取消宣告"
+                  >
+                    ×
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2 pt-0.5">
+            <input
+              type="text"
+              value={manualSubnetInput}
+              onChange={(e) => setManualSubnetInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  void handleAddManualSubnet()
+                }
+              }}
+              placeholder="手动输入 IPv4 网段，如 192.168.2.0/24"
+              className="h-7 min-w-[220px] flex-1 rounded-lg border border-border bg-background px-2.5 font-mono text-xs text-foreground placeholder:text-muted-foreground focus:border-brand focus:outline-none"
+            />
+            <button
+              type="button"
+              disabled={saving || !manualSubnetInput.trim()}
+              onClick={() => void handleAddManualSubnet()}
+              className="inline-flex h-7 items-center gap-1 rounded-lg border border-border bg-background px-2.5 text-xs font-medium text-foreground hover:bg-muted disabled:opacity-40"
+            >
+              <Plus size={12} />
+              宣告网段
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {/* Card 2: Exit Proxy Client & Target Exit Node Selection */}
+      <section className="space-y-4 rounded-xl border border-border bg-card p-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="space-y-0.5">
+            <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+              <Zap size={15} className="text-brand" />
+              出口代理与目标出口节点（Exit Client）
+            </h3>
+            <p className="text-xs text-muted-foreground">
+              开启本机 SOCKS5 / HTTP 混合代理，选择首选出口节点（支持掉线自动故障切换与远端子网直通）。
+            </p>
+          </div>
+
+          <button
+            type="button"
+            disabled={saving || !cfg}
+            onClick={() =>
+              void applyExitPatch(
+                { exit_proxy_enabled: !cfg?.exit_proxy_enabled },
+                !cfg?.exit_proxy_enabled ? '已启动本地出口/子网混合代理' : '已关闭本地混合代理',
+              )
+            }
+            className={`inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-xs font-medium transition-colors disabled:opacity-50 ${
+              cfg?.exit_proxy_enabled
+                ? 'bg-emerald-600 text-white hover:bg-emerald-500'
+                : 'border border-border bg-background text-foreground hover:bg-muted'
+            }`}
+          >
+            <Globe size={13} />
+            {cfg?.exit_proxy_enabled ? '本地代理已开启（点击关闭）' : '开启本地混合代理'}
+          </button>
+        </div>
+
+        {/* Local Proxy Bind Settings */}
+        <div className="grid gap-2.5 sm:grid-cols-2">
+          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border/70 bg-muted/20 px-3 py-2 text-xs">
+            <span className="text-muted-foreground">本地端口</span>
+            <input
+              type="number"
+              min={0}
+              max={65535}
+              value={proxyPortDraft}
+              onChange={(e) => setProxyPortDraft(e.target.value)}
+              className="h-7 w-24 rounded-md border border-border bg-background px-2 font-mono text-xs text-foreground focus:border-brand focus:outline-none"
+            />
+            <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-muted-foreground">
+              <input
+                type="checkbox"
+                checked={proxyLanShare}
+                onChange={(e) => setProxyLanShare(e.target.checked)}
+                className="rounded border-border"
+              />
+              局域网共享 (0.0.0.0)
+            </label>
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => void handleSaveProxyEndpoint()}
+              className="ml-auto h-7 rounded-md border border-border bg-background px-2.5 text-[11px] font-medium text-foreground hover:bg-muted disabled:opacity-40"
+            >
+              应用
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/70 bg-muted/20 px-3 py-2 text-xs">
+            <div className="flex items-center gap-3">
+              <label className="inline-flex cursor-pointer items-center gap-1.5 text-foreground">
+                <input
+                  type="checkbox"
+                  checked={Boolean(cfg?.auto_select_exit)}
+                  disabled={saving || !cfg}
+                  onChange={() =>
+                    void applyExitPatch(
+                      { auto_select_exit: !cfg?.auto_select_exit },
+                      !cfg?.auto_select_exit ? '已开启自动故障切换' : '已关闭自动故障切换',
+                    )
+                  }
+                />
+                <span>自动故障切换</span>
+              </label>
+              <label className="inline-flex cursor-pointer items-center gap-1.5 text-foreground">
+                <input
+                  type="checkbox"
+                  checked={Boolean(cfg?.accept_routes)}
+                  disabled={saving || !cfg}
+                  onChange={() =>
+                    void applyExitPatch(
+                      { accept_routes: !cfg?.accept_routes },
+                      !cfg?.accept_routes ? '已启用远端子网自动接入' : '已关闭远端子网接入',
+                    )
+                  }
+                />
+                <span>接入远端子网</span>
+              </label>
+            </div>
+            {cfg?.exit_node_id && (
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() =>
+                  void applyExitPatch({ exit_node_id: null }, '已清除固定首选出口，恢复自动选择')
+                }
+                className="text-[11px] text-muted-foreground hover:text-foreground"
+              >
+                清除固定出口
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Available Exit Nodes Grid */}
+        <div className="space-y-2">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-medium text-foreground">
+              Mesh 节点与出口状态（已开启出口 {onlineExitServers.length} / 在线{' '}
+              {onlineCandidates.length} / 总计 {status?.available_exit_nodes.length ?? 0}）
+            </span>
+          </div>
+
+          {!status || status.available_exit_nodes.length === 0 ? (
+            <div className="rounded-lg border border-dashed border-border px-4 py-5 text-center text-xs text-muted-foreground">
+              当前没有其他同账号或同分组的 Mesh 节点。请先在「设备管理」加入同一 Mesh 分组。
+            </div>
+          ) : (
+            <div className="grid gap-2 sm:grid-cols-2">
+              {status.available_exit_nodes.map((node) => {
+                const isPinned = cfg?.exit_node_id === node.node_id
+                const pingInfo = pings[node.node_id] ? formatPingBadge(pings[node.node_id]) : null
+                return (
+                  <div
+                    key={node.node_id}
+                    className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2.5 transition-all ${
+                      node.active
+                        ? 'border-emerald-500/55 bg-emerald-500/[0.08] ring-1 ring-emerald-500/25'
+                        : isPinned
+                          ? 'border-brand/55 bg-brand/[0.05]'
+                          : 'border-border/80 bg-background hover:border-brand/40'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() =>
+                        void applyExitPatch(
+                          {
+                            exit_node_id: node.node_id,
+                            ...(node.advertise_exit && !cfg?.exit_proxy_enabled
+                              ? { exit_proxy_enabled: true }
+                              : {}),
+                          },
+                          node.advertise_exit
+                            ? `已选择出口节点：${node.name}`
+                            : `已设为首选节点：${node.name}（请先在该机开启「作为出口节点」）`,
+                        )
+                      }
+                      className="min-w-0 flex-1 text-left"
+                    >
+                      <div className="flex items-center gap-1.5">
+                        {node.online ? (
+                          <Wifi size={13} className="shrink-0 text-emerald-500" />
+                        ) : (
+                          <WifiOff size={13} className="shrink-0 text-muted-foreground" />
+                        )}
+                        <span className="truncate text-xs font-semibold text-foreground">
+                          {node.name}
+                        </span>
+                        <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                          {node.os || 'mesh'}
+                        </span>
+                        {node.active && (
+                          <span className="rounded-full bg-emerald-600 px-1.5 py-0.5 text-[10px] font-medium text-white">
+                            出口使用中
+                          </span>
+                        )}
+                        {!node.active && isPinned && (
+                          <span className="rounded-full bg-muted px-1.5 py-0.5 text-[10px] text-foreground">
+                            首选
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+                        <span
+                          className={
+                            node.advertise_exit
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-muted-foreground'
+                          }
+                        >
+                          {node.advertise_exit ? '出口就绪' : '未开启出口'}
+                        </span>
+                        {node.advertise_routes.length > 0 && (
+                          <>
+                            <span>·</span>
+                            <span className="font-mono text-[10.5px] text-sky-600 dark:text-sky-400">
+                              子网 {node.advertise_routes.join(', ')}
+                            </span>
+                          </>
+                        )}
+                        {pingInfo && (
+                          <>
+                            <span>·</span>
+                            <span
+                              className={`font-mono text-[10.5px] ${
+                                pingInfo.direct
+                                  ? 'text-emerald-600 dark:text-emerald-400'
+                                  : 'text-sky-600 dark:text-sky-400'
+                              }`}
+                            >
+                              {pingInfo.label}
+                            </span>
+                          </>
+                        )}
+                      </div>
+                    </button>
+
+                    {node.online && (
+                      <button
+                        type="button"
+                        disabled={pingingNodeId === node.node_id}
+                        onClick={() => void handlePingNode(node.node_id)}
+                        title="探测当前直连/中继延迟"
+                        className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-border bg-muted/40 px-2 text-[10.5px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-50"
+                      >
+                        {pingingNodeId === node.node_id ? (
+                          <Loader2 size={11} className="animate-spin" />
+                        ) : (
+                          <Activity size={11} />
+                        )}
+                        测速
+                      </button>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Active Remote Subnet Routes */}
+        {(status?.active_subnet_routes.length ?? 0) > 0 && (
+          <div className="space-y-1.5 border-t border-border/60 pt-3">
+            <div className="text-xs font-medium text-foreground">发现的远端内网子网（经本地代理自动路由）</div>
+            <div className="flex flex-wrap gap-1.5">
+              {status!.active_subnet_routes.map((route) => (
+                <span
+                  key={`${route.node_id}-${route.cidr}`}
+                  className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-1 font-mono text-[11px] ${
+                    route.active
+                      ? 'border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-300'
+                      : 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                  }`}
+                >
+                  <span>{route.cidr}</span>
+                  <ArrowRight size={10} className="opacity-60" />
+                  <span className="font-sans">{route.node_name}</span>
+                  {route.skipped_local_conflict && (
+                    <span className="font-sans text-[10px]">（与本机网段冲突已跳过）</span>
+                  )}
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* Card 3: Split Routing & Bypass Policy */}
+      <section className="space-y-3.5 rounded-xl border border-border bg-card p-4">
+        <div className="space-y-0.5">
+          <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+            <Network size={15} className="text-brand" />
+            智能分流与直连绕行策略（Bypass Policy）
+          </h3>
+          <p className="text-xs text-muted-foreground">
+            与 MoraLink 一致的分流逻辑：本地局域网、中国大陆 IP（6,217 条 geoip:cn）及自定义规则本地直连，海外域名交由出口节点远端解析防 DNS 污染。
+          </p>
+        </div>
+
+        <div className="grid gap-2.5 sm:grid-cols-2">
+          <div className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-muted/20 px-3 py-2.5">
+            <div>
+              <div className="text-xs font-medium text-foreground">绕行本地局域网与私网</div>
+              <div className="text-[11px] text-muted-foreground">
+                192.168/16、10/8、172.16/12 本地直连（远端已宣告子网仍优先走跳板）
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={saving || !cfg}
+              onClick={() =>
+                void applyExitPatch(
+                  { bypass_lan: !cfg?.bypass_lan },
+                  !cfg?.bypass_lan ? '已开启本地局域网直连绕行' : '已关闭本地局域网绕行',
+                )
+              }
+              className={`h-7 shrink-0 rounded-lg px-2.5 text-[11px] font-medium transition-colors ${
+                cfg?.bypass_lan
+                  ? 'bg-brand text-brand-foreground'
+                  : 'border border-border bg-background text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              {cfg?.bypass_lan ? '已开启' : '已关闭'}
+            </button>
+          </div>
+
+          <div className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-muted/20 px-3 py-2.5">
+            <div>
+              <div className="text-xs font-medium text-foreground">绕行中国大陆 IP（geoip:cn）</div>
+              <div className="text-[11px] text-muted-foreground">
+                国内网站与 IP 本地直连，海外域名自动交由出口节点解析出网
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={saving || !cfg}
+              onClick={() =>
+                void applyExitPatch(
+                  { bypass_china_ips: !cfg?.bypass_china_ips },
+                  !cfg?.bypass_china_ips
+                    ? '已开启中国大陆 IP 分流直连'
+                    : '已关闭大陆分流（全部公网流量走出口）',
+                )
+              }
+              className={`h-7 shrink-0 rounded-lg px-2.5 text-[11px] font-medium transition-colors ${
+                cfg?.bypass_china_ips
+                  ? 'bg-brand text-brand-foreground'
+                  : 'border border-border bg-background text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              {cfg?.bypass_china_ips ? '已开启' : '已关闭'}
+            </button>
+          </div>
+        </div>
+
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <label htmlFor="mesh-exit-exclude-rules" className="font-medium text-foreground">
+              自定义直连排除规则（每行一条）
+            </label>
+            <span className="text-[11px] text-muted-foreground">
+              支持 CIDR、<code className="font-mono">IP-CIDR,x,DIRECT</code>、
+              <code className="font-mono">DOMAIN-SUFFIX,x,DIRECT</code>、<code className="font-mono">ip:x</code>
+            </span>
+          </div>
+          <textarea
+            id="mesh-exit-exclude-rules"
+            rows={4}
+            value={excludeText}
+            onChange={(e) => {
+              setExcludeText(e.target.value)
+              setExcludeDirty(true)
+            }}
+            placeholder={
+              '# 示例（# 开头为注释）：\n203.0.114.0/24\nIP-CIDR,198.51.101.0/24,DIRECT\nDOMAIN-SUFFIX,corp.example.com,DIRECT'
+            }
+            className="w-full rounded-lg border border-border bg-background p-2.5 font-mono text-xs text-foreground placeholder:text-muted-foreground focus:border-brand focus:outline-none"
+          />
+          <div className="flex justify-end">
+            <button
+              type="button"
+              disabled={saving || !excludeDirty}
+              onClick={() => void handleSaveExcludeRules()}
+              className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-brand px-3 text-xs font-medium text-brand-foreground hover:opacity-90 disabled:opacity-40"
+            >
+              {saving && <Loader2 size={12} className="animate-spin" />}
+              保存分流规则
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {/* Card 4: Dedicated Jump Rules & TCP Port Forwards */}
+      <section className="space-y-3.5 rounded-xl border border-border bg-card p-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="space-y-0.5">
+            <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+              <ArrowRight size={15} className="text-brand" />
+              内网跳板与端口转发（Jump Forwards）
+            </h3>
+            <p className="text-xs text-muted-foreground">
+              经由任意在线 Mesh 节点将远端内网端口（RDP / SSH / 数据库 / 后台）映射到本地，或为指定节点开出独立内网 SOCKS5/HTTP 跳板代理。
+            </p>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              setJumpFormOpen((v) => !v)
+              setProbeSummary('')
+            }}
+            className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-brand px-3 text-xs font-medium text-brand-foreground transition-opacity hover:opacity-90"
+          >
+            <Plus size={13} />
+            {jumpFormOpen ? '收起表单' : '新建跳板'}
+          </button>
+        </div>
+
+        {/* Inline Creation Form */}
+        {jumpFormOpen && (
+          <div className="space-y-3 rounded-xl border border-border bg-muted/25 p-3.5 text-xs">
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setJumpKind('tcp_forward')}
+                className={`rounded-lg border px-3 py-2 text-left transition-colors ${
+                  jumpKind === 'tcp_forward'
+                    ? 'border-brand bg-brand/10 text-foreground'
+                    : 'border-border bg-background text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                <div className="font-semibold">TCP 端口转发</div>
+                <div className="mt-0.5 text-[11px] opacity-80">
+                  映射指定内网 IP:Port 到本机端口（RDP/SSH/DB）
+                </div>
+              </button>
+              <button
+                type="button"
+                onClick={() => setJumpKind('proxy')}
+                className={`rounded-lg border px-3 py-2 text-left transition-colors ${
+                  jumpKind === 'proxy'
+                    ? 'border-brand bg-brand/10 text-foreground'
+                    : 'border-border bg-background text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                <div className="font-semibold">定向节点 SOCKS5 / HTTP 代理</div>
+                <div className="mt-0.5 text-[11px] opacity-80">
+                  所有请求直通该节点局域网，不受全局出口分流限制
+                </div>
+              </button>
+            </div>
+
+            <div className="grid gap-2.5 sm:grid-cols-2">
+              <div className="space-y-1">
+                <label className="text-[11px] font-medium text-muted-foreground">跳板节点</label>
+                <select
+                  value={jumpNodeId}
+                  onChange={(e) => setJumpNodeId(e.target.value)}
+                  className="h-8 w-full rounded-lg border border-border bg-background px-2.5 text-xs text-foreground focus:border-brand focus:outline-none"
+                >
+                  <option value="">请选择跳板节点…</option>
+                  {(status?.available_exit_nodes ?? []).map((n) => (
+                    <option key={n.node_id} value={n.node_id}>
+                      {n.name}（{n.online ? '在线' : '离线'} · {n.os || 'mesh'}）
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-[11px] font-medium text-muted-foreground">备注名称（可选）</label>
+                <input
+                  type="text"
+                  value={jumpName}
+                  onChange={(e) => setJumpName(e.target.value)}
+                  placeholder={jumpKind === 'tcp_forward' ? '例如：公司 Windows RDP' : '例如：公司内网跳板代理'}
+                  className="h-8 w-full rounded-lg border border-border bg-background px-2.5 text-xs text-foreground placeholder:text-muted-foreground focus:border-brand focus:outline-none"
+                />
+              </div>
+            </div>
+
+            {jumpKind === 'tcp_forward' && (
+              <div className="space-y-2">
+                <div className="grid gap-2.5 sm:grid-cols-[1fr_120px]">
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-muted-foreground">
+                      远端目标主机（跳板机视角，如 127.0.0.1 或 192.168.2.50）
+                    </label>
+                    <input
+                      type="text"
+                      value={jumpRemoteHost}
+                      onChange={(e) => setJumpRemoteHost(e.target.value)}
+                      placeholder="192.168.2.50"
+                      className="h-8 w-full rounded-lg border border-border bg-background px-2.5 font-mono text-xs text-foreground focus:border-brand focus:outline-none"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-muted-foreground">远端端口</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={65535}
+                      value={jumpRemotePort}
+                      onChange={(e) => setJumpRemotePort(e.target.value)}
+                      className="h-8 w-full rounded-lg border border-border bg-background px-2.5 font-mono text-xs text-foreground focus:border-brand focus:outline-none"
+                    />
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] text-muted-foreground">常用端口：</span>
+                  {TCP_PRESETS.map((preset) => (
+                    <button
+                      key={preset.port}
+                      type="button"
+                      onClick={() => setJumpRemotePort(String(preset.port))}
+                      className="h-6 rounded-md border border-border bg-background px-2 font-mono text-[10.5px] text-muted-foreground hover:border-brand/50 hover:text-foreground"
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    disabled={probingJump || !jumpNodeId}
+                    onClick={() => void handleProbeJumpTarget()}
+                    className="ml-auto inline-flex h-6 items-center gap-1 rounded-md border border-border bg-background px-2 text-[11px] font-medium text-foreground hover:bg-muted disabled:opacity-40"
+                  >
+                    {probingJump ? <Loader2 size={11} className="animate-spin" /> : <Activity size={11} />}
+                    测试连通性
+                  </button>
+                </div>
+                {probeSummary && (
+                  <div className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                    {probeSummary}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2.5">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <span className="text-[11px] text-muted-foreground">本地监听端口</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={65535}
+                  value={jumpLocalPort}
+                  onChange={(e) => setJumpLocalPort(e.target.value)}
+                  placeholder="留空自动分配"
+                  className="h-7 w-28 rounded-md border border-border bg-background px-2 font-mono text-xs text-foreground focus:border-brand focus:outline-none"
+                />
+                <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-muted-foreground">
+                  <input
+                    type="checkbox"
+                    checked={jumpLanShare}
+                    onChange={(e) => setJumpLanShare(e.target.checked)}
+                  />
+                  局域网共享 (0.0.0.0)
+                </label>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setJumpFormOpen(false)}
+                  className="h-7 rounded-lg border border-border bg-background px-2.5 text-xs text-muted-foreground hover:text-foreground"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  disabled={saving || !jumpNodeId}
+                  onClick={() => void handleCreateJumpRule()}
+                  className="inline-flex h-7 items-center gap-1 rounded-lg bg-brand px-3 text-xs font-medium text-brand-foreground hover:opacity-90 disabled:opacity-40"
+                >
+                  {saving && <Loader2 size={12} className="animate-spin" />}
+                  创建并启动
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Saved Jump Rules List */}
+        {(status?.jump_rules.length ?? 0) === 0 ? (
+          <div className="rounded-lg border border-dashed border-border px-4 py-5 text-center text-xs text-muted-foreground">
+            暂未配置跳板转发规则。点击右上角「新建跳板」即可把任意在线节点的内网服务映射到本地端口，或创建专属内网代理。
+          </div>
+        ) : (
+          <div className="space-y-2">
+            {status!.jump_rules.map((rule) => {
+              const displayLocal = rule.bound_addr
+                ? displayProxyHost(rule.bound_addr)
+                : `${rule.local_bind}:${rule.local_port || 'auto'}`
+              const copyTarget =
+                rule.kind === 'proxy' ? `socks5h://${displayLocal}` : displayLocal
+              const busy = busyJumpId === rule.id
+              return (
+                <div
+                  key={rule.id}
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border/80 bg-background px-3 py-2.5"
+                >
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                          rule.kind === 'proxy'
+                            ? 'bg-violet-500/15 text-violet-600 dark:text-violet-300'
+                            : 'bg-sky-500/15 text-sky-600 dark:text-sky-300'
+                        }`}
+                      >
+                        {rule.kind === 'proxy' ? 'SOCKS5/HTTP' : 'TCP 转发'}
+                      </span>
+                      <span className="truncate text-xs font-semibold text-foreground">
+                        {rule.name}
+                      </span>
+                      <span
+                        className={`inline-flex items-center gap-1 text-[10.5px] ${
+                          rule.active
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-muted-foreground'
+                        }`}
+                      >
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            rule.active ? 'bg-emerald-500' : 'bg-muted-foreground/50'
+                          }`}
+                        />
+                        {rule.active ? '监听中' : rule.enabled ? '等待 Mesh' : '已暂停'}
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-muted-foreground">
+                      <span className="text-foreground">{displayLocal}</span>
+                      <ArrowRight size={11} />
+                      <span className={rule.jump_node_online ? 'text-emerald-600 dark:text-emerald-400' : ''}>
+                        {rule.jump_node_name}
+                      </span>
+                      {rule.kind === 'tcp_forward' ? (
+                        <>
+                          <ArrowRight size={11} />
+                          <span className="text-foreground">
+                            {rule.remote_host}:{rule.remote_port}
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          <ArrowRight size={11} />
+                          <span className="font-sans">任意目标（跳板机内网/公网）</span>
+                        </>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-3 text-[10.5px] text-muted-foreground">
+                      <span className="font-mono">
+                        活跃 {rule.traffic.active_connections} · 累计 {rule.traffic.total_connections} 次 · ↑
+                        {formatBytes(rule.traffic.bytes_tx)} / ↓{formatBytes(rule.traffic.bytes_rx)}
+                      </span>
+                      {(rule.start_error || rule.traffic.last_error) && (
+                        <span className="text-amber-600 dark:text-amber-400">
+                          {rule.start_error || rule.traffic.last_error}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {rule.bound_addr && (
+                      <button
+                        type="button"
+                        onClick={() => void copyValue(`jmp-${rule.id}`, copyTarget, '本地连接地址')}
+                        className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-muted/40 px-2 text-[11px] text-foreground hover:bg-muted"
+                        title={`复制 ${copyTarget}`}
+                      >
+                        {copiedKey === `jmp-${rule.id}` ? (
+                          <Check size={12} className="text-emerald-500" />
+                        ) : (
+                          <Copy size={12} />
+                        )}
+                        复制
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleToggleJumpRule(rule.id, !rule.enabled)}
+                      className={`h-7 rounded-md px-2.5 text-[11px] font-medium transition-colors disabled:opacity-40 ${
+                        rule.enabled
+                          ? 'border border-border bg-background text-foreground hover:bg-muted'
+                          : 'bg-emerald-600 text-white hover:bg-emerald-500'
+                      }`}
+                    >
+                      {rule.enabled ? '暂停' : '启动'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleDeleteJumpRule(rule.id)}
+                      title="删除规则"
+                      className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-border bg-background text-muted-foreground transition-colors hover:border-destructive/40 hover:bg-destructive/10 hover:text-destructive disabled:opacity-40"
+                    >
+                      <Trash2 size={12.5} />
+                    </button>
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </section>
+    </div>
+  )
+}

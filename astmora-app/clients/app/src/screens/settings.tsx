@@ -8,6 +8,7 @@ import {
   MessagesSquare,
   Monitor,
   MonitorSmartphone,
+  Network,
   Puzzle,
   Server,
   Shield,
@@ -23,6 +24,7 @@ import { DeviceHostsHub } from '@/components/device-hosts-hub'
 import { DeviceManager } from '@/components/device-manager'
 import { LlmProviderManager } from '@/components/llm-provider-manager'
 import { ModelGroupsCard } from '@/components/model-groups-card'
+import { NetworkManagementPanel } from '@/components/network-management-panel'
 import { PhoneBar } from '@/components/phone-bar'
 import { fetchPlugins } from '@/components/plugins/api'
 import { SecurityPolicyManager } from '@/components/security-policy-manager'
@@ -53,6 +55,12 @@ const SETTINGS_TABS: Array<{
     label: SETTINGS_TAB_LABELS.devices,
     desc: '多设备添加与切换接入、算力分享、在线终端与工作客户端',
     icon: MonitorSmartphone,
+  },
+  {
+    id: 'network',
+    label: SETTINGS_TAB_LABELS.network,
+    desc: '出口节点、智能分流代理、子网跳板与端口转发',
+    icon: Network,
   },
   {
     id: 'host',
@@ -132,6 +140,7 @@ export function Settings() {
   const currentMeta = SETTINGS_TABS.find((item) => item.id === activeTab) ?? SETTINGS_TABS[0]
   const wideLayout =
     activeTab === 'devices' ||
+    activeTab === 'network' ||
     activeTab === 'models' ||
     activeTab === 'advanced' ||
     activeTab === 'channels'
@@ -264,6 +273,8 @@ export function Settings() {
                   <ClientManager />
                 </div>
               )}
+
+              {activeTab === 'network' && <NetworkManagementPanel />}
 
               {activeTab === 'host' && (
                 <div className="space-y-6">

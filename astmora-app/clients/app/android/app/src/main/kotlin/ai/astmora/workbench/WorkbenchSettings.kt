@@ -75,13 +75,13 @@ import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.TimeZone
 
 private enum class UpdateState { Idle, Checking, Current, Available, Downloading, Sent, Error }
 
 internal enum class SettingsSubPage {
     Home,
     Server,
+    Network,
     Channels,
     ConfigCenter,
     Plugins,
@@ -106,6 +106,8 @@ internal fun SettingsScreen(
     var activeServerName by remember { mutableStateOf("") }
     var overlayRunning by remember { mutableStateOf(AstmoraOverlayService.running()) }
     var accessibilityEnabled by remember { mutableStateOf(AstmoraAccessibilityService.enabled(context)) }
+    var networkBadge by remember { mutableStateOf("TUN / 代理") }
+    var networkActive by remember { mutableStateOf(false) }
 
     fun refreshHomeMeta() {
         val active = ServerEndpointStore.activeHostSpace(context)
@@ -115,7 +117,34 @@ internal fun SettingsScreen(
         accessibilityEnabled = AstmoraAccessibilityService.enabled(context)
     }
 
-    LaunchedEffect(serverConfigRevision, subPage) { refreshHomeMeta() }
+    LaunchedEffect(serverConfigRevision, subPage) {
+        refreshHomeMeta()
+        if (subPage == SettingsSubPage.Home) {
+            val baseUrl = resolveNetworkManagementTarget(context).baseUrl
+            if (baseUrl.isNotBlank()) {
+                val meshSnap = LocalMeshClient.fetchStatus(baseUrl).getOrNull()
+                val netSnap = MeshNetworkClient.fetchNetworkStatus(baseUrl).getOrNull()
+                when {
+                    meshSnap?.tun?.running == true -> {
+                        networkBadge = "TUN 运行中"
+                        networkActive = true
+                    }
+                    netSnap?.proxyActive == true -> {
+                        networkBadge = "代理在线"
+                        networkActive = true
+                    }
+                    meshSnap?.status == "ready" -> {
+                        networkBadge = "Mesh 就绪"
+                        networkActive = true
+                    }
+                    else -> {
+                        networkBadge = "TUN / 代理"
+                        networkActive = false
+                    }
+                }
+            }
+        }
+    }
     OnResumeEffect { refreshHomeMeta() }
 
     BackHandler(enabled = subPage != SettingsSubPage.Home) {
@@ -165,11 +194,20 @@ internal fun SettingsScreen(
                             Column(modifier = Modifier.fillMaxWidth()) {
                                 SettingsNavRow(
                                     icon = R.drawable.ic_lucide_server,
-                                    title = "主机切换",
-                                    subtitle = activeServerName,
+                                    title = "设备与远程操控",
+                                    subtitle = "$activeServerName · 主机切换 / 远控 / 组网 / 多端",
                                     badge = "$endpointCount 台主机",
                                     active = endpointCount > 0,
                                     onClick = { openSubPage(SettingsSubPage.Server) },
+                                )
+                                CopilotDivider(colors)
+                                SettingsNavRow(
+                                    icon = R.drawable.ic_lucide_globe,
+                                    title = "网络管理",
+                                    subtitle = "虚拟网卡 (TUN)、出口代理、子网路由与内网跳板",
+                                    badge = networkBadge,
+                                    active = networkActive,
+                                    onClick = { openSubPage(SettingsSubPage.Network) },
                                 )
                                 CopilotDivider(colors)
                                 SettingsNavRow(
@@ -234,8 +272,8 @@ internal fun SettingsScreen(
                                 CopilotDivider(colors)
                                 SettingsNavRow(
                                     icon = R.drawable.ic_lucide_monitor_smartphone,
-                                    title = "本机权限与操控设备",
-                                    subtitle = "无障碍识屏手势与已连接工作端管理",
+                                    title = "本机权限与无障碍",
+                                    subtitle = "无障碍识屏手势与本机远控权限",
                                     badge = if (accessibilityEnabled) "无障碍已开" else "待开启",
                                     active = accessibilityEnabled,
                                     onClick = { openSubPage(SettingsSubPage.Devices) },
@@ -251,22 +289,68 @@ internal fun SettingsScreen(
             }
 
             SettingsSubPage.Server -> SettingsSubScreen(
-                title = "主机切换",
-                subtitle = "自动发现局域网 / Mesh 主机，一键切换",
+                title = "设备与远程操控",
+                subtitle = "Mesh 账号分组、扫码加入、主机切换与远程操控",
                 onBack = { openSubPage(SettingsSubPage.Home) },
             ) {
-                HostSwitcherCard(
-                    context = context,
-                    serverConfigRevision = serverConfigRevision,
-                    onHostsChanged = onServerConfigChanged,
-                )
-                LocalRootServerCard(
-                    context = context,
-                    onEndpointsChanged = onServerConfigChanged,
-                )
+                var advancedExpanded by remember { mutableStateOf(false) }
                 MeshSettingsCard(
                     context = context,
                     onEndpointsChanged = onServerConfigChanged,
+                    showPeerList = false,
+                )
+                CardShell {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { advancedExpanded = !advancedExpanded }
+                            .padding(horizontal = 15.dp, vertical = 12.dp),
+                    ) {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(
+                                text = "高级：局域网主机列表与本机内核",
+                                color = colors.foreground,
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = "本地/局域网主机发现与 KernelSU chroot 服务端",
+                                color = colors.mutedForeground,
+                                fontSize = 11.5.sp,
+                            )
+                        }
+                        Text(
+                            text = if (advancedExpanded) "收起" else "展开",
+                            color = colors.mutedForeground,
+                            fontSize = 12.sp,
+                        )
+                    }
+                }
+                if (advancedExpanded) {
+                    HostSwitcherCard(
+                        context = context,
+                        serverConfigRevision = serverConfigRevision,
+                        onHostsChanged = onServerConfigChanged,
+                    )
+                    LocalRootServerCard(
+                        context = context,
+                        onEndpointsChanged = onServerConfigChanged,
+                    )
+                }
+            }
+
+            SettingsSubPage.Network -> SettingsSubScreen(
+                title = "网络管理",
+                subtitle = "虚拟网卡 (TUN)、出口代理、子网路由与内网跳板",
+                onBack = { openSubPage(SettingsSubPage.Home) },
+            ) {
+                NetworkManagementPanel(
+                    context = context,
+                    serverConfigRevision = serverConfigRevision,
                 )
             }
 
@@ -326,12 +410,21 @@ internal fun SettingsScreen(
             }
 
             SettingsSubPage.Devices -> SettingsSubScreen(
-                title = "本机权限与操控设备",
-                subtitle = "无障碍服务与多端协同设备",
+                title = "本机权限与无障碍",
+                subtitle = "无障碍识屏手势与本机远控权限",
                 onBack = { openSubPage(SettingsSubPage.Home) },
             ) {
                 AccessibilityControlCard(context)
-                DeviceManager(context, serverConfigRevision)
+                CardShell {
+                    SettingsNavRow(
+                        icon = R.drawable.ic_lucide_server,
+                        title = "设备与远程操控列表",
+                        subtitle = "已合并主机切换、局域网发现、Mesh 组网、远程操控与多端设备",
+                        badge = "前往",
+                        active = true,
+                        onClick = { openSubPage(SettingsSubPage.Server) },
+                    )
+                }
             }
         }
     }
@@ -822,6 +915,30 @@ private fun LocalRootServerCard(
                     }
                     if (cur.rootfsReady) {
                         TextButton(
+                            label = if (busyAction == "upgrade") "更新内核中…" else "更新内核",
+                            enabled = busyAction.isEmpty(),
+                        ) {
+                            scope.launch {
+                                busyAction = "upgrade"
+                                actionFeedback = "正在检查并更新本机 chroot 内核…"
+                                LocalRootServerController.upgradeBinaryFromReleases(
+                                    context = context,
+                                    onStatus = { msg -> actionFeedback = msg },
+                                ).fold(
+                                    onSuccess = { (ver, nextStatus) ->
+                                        status = nextStatus
+                                        actionFeedback = "本机内核已升级到 $ver 并重启完成"
+                                        onEndpointsChanged()
+                                        Toast.makeText(context, "本机内核已升级到 $ver", Toast.LENGTH_SHORT).show()
+                                    },
+                                    onFailure = { err ->
+                                        actionFeedback = err.message ?: "更新本机内核失败"
+                                    },
+                                )
+                                busyAction = ""
+                            }
+                        }
+                        TextButton(
                             label = if (busyAction == "bootstrap") "安装 CLI 中…" else "安装基础 CLI",
                             enabled = busyAction.isEmpty(),
                         ) {
@@ -997,6 +1114,12 @@ internal suspend fun redeemHostPairingInput(
             parsedPair.name to updated
         }
     }
+    if (parseAstmoraMeshGroupInput(clean) != null) {
+        val localBase = LocalMeshClient.resolveLocalBaseUrl()
+        return LocalMeshClient.joinMeshGroup(localBase, clean).map { group ->
+            group.name to ServerEndpointStore.endpoints(context)
+        }
+    }
     if (isAstmoraMeshPairUri(clean)) {
         val meshName = extractMeshPairParam(clean, "name")
         val meshNodeId = extractMeshPairParam(clean, "node")
@@ -1082,12 +1205,13 @@ internal fun PairUriImportDialog(
         uriDraft = clean
         errorMessage = ""
         val validScan = parseAstmoraPairingUri(clean) != null ||
+            parseAstmoraMeshGroupInput(clean) != null ||
             isAstmoraMeshPairUri(clean) ||
             (target != null && target.baseUrl.isNotBlank() && clean.isNotEmpty() && clean.none { it.isWhitespace() })
         if (validScan) {
             submitPairing(clean)
         } else {
-            errorMessage = "未识别为有效的 astmora://pair?... 或 astmora://mesh-pair?... 链接"
+            errorMessage = "未识别为有效的分组邀请二维码（MG-... / astmora://mesh-group?...）或主机配对链接"
         }
     }
 
@@ -2376,261 +2500,6 @@ private fun UpdateCard(context: Context, serverConfigRevision: Int) {
     }
 }
 
-@Composable
-private fun DeviceManager(context: Context, serverConfigRevision: Int) {
-    val colors = LocalWorkbenchColors.current
-    val scope = rememberCoroutineScope()
-    var devices by remember { mutableStateOf<List<RegisteredDevice>>(emptyList()) }
-    var loading by remember { mutableStateOf(true) }
-    var error by remember { mutableStateOf("") }
-    var editingId by remember { mutableStateOf("") }
-    var draft by remember { mutableStateOf("") }
-    var saving by remember { mutableStateOf(false) }
-    val mine = WorkbenchApi.deviceId(context)
-
-    suspend fun reload() {
-        WorkbenchApi.devices(context).fold(
-            onSuccess = { rows ->
-                devices = rows
-                error = ""
-            },
-            onFailure = { error = it.message ?: "设备没有读到" },
-        )
-        loading = false
-    }
-
-    LaunchedEffect(serverConfigRevision) {
-        loading = true
-        reload()
-    }
-
-    CardShell {
-        Column(
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 15.dp, vertical = 10.dp),
-            ) {
-                Text(
-                    text = "已连接设备 (${devices.size})",
-                    color = colors.foreground,
-                    fontSize = 13.5.sp,
-                    fontWeight = FontWeight.Medium,
-                )
-                TextButton(label = if (loading) "刷新中" else "刷新", enabled = !loading) {
-                    loading = true
-                    scope.launch { reload() }
-                }
-            }
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(1.dp)
-                    .background(colors.border.copy(alpha = 0.58f)),
-            )
-            if (loading && devices.isEmpty()) {
-                Column(modifier = Modifier.padding(10.dp)) {
-                    ShimmerSkeletonRows(count = 3, chatMode = false)
-                }
-            }
-            if (error.isNotBlank()) EmptyText(error, colors.destructive)
-            if (!loading && error.isBlank() && devices.isEmpty()) {
-                EmptyText("还没有设备。这个页面连上之后，当前设备会出现在这里。", colors.mutedForeground)
-            }
-            devices.forEachIndexed { index, device ->
-                DeviceRow(
-                    device = device,
-                    mine = device.id == mine,
-                    editing = editingId == device.id,
-                    showDivider = index < devices.lastIndex,
-                    draft = draft,
-                    saving = saving,
-                    onDraft = { draft = it },
-                    onEdit = {
-                        editingId = device.id
-                        draft = device.name
-                    },
-                    onCancel = { editingId = "" },
-                    onSave = {
-                        val name = draft.trim()
-                        if (name.isBlank()) return@DeviceRow
-                        saving = true
-                        scope.launch {
-                            WorkbenchApi.renameDevice(device.id, name).fold(
-                                onSuccess = {
-                                    editingId = ""
-                                    error = ""
-                                    reload()
-                                },
-                                onFailure = { error = it.message ?: "名字没有改成" },
-                            )
-                            saving = false
-                        }
-                    },
-                    onForget = {
-                        scope.launch {
-                            WorkbenchApi.forgetDevice(device.id).fold(
-                                onSuccess = { reload() },
-                                onFailure = { error = it.message ?: "没有忘掉" },
-                            )
-                        }
-                    },
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun DeviceRow(
-    device: RegisteredDevice,
-    mine: Boolean,
-    editing: Boolean,
-    showDivider: Boolean,
-    draft: String,
-    saving: Boolean,
-    onDraft: (String) -> Unit,
-    onEdit: () -> Unit,
-    onCancel: () -> Unit,
-    onSave: () -> Unit,
-    onForget: () -> Unit,
-) {
-    val colors = LocalWorkbenchColors.current
-    val lightTheme = colors.background.luminance() > 0.5f
-    val statusOnline = colors.statusOnline
-    val statusOffline = colors.mutedForeground
-    val secondary = buildString {
-        append(deviceKindLabel(device.kind).ifBlank { device.kind })
-        if (mine) append(" · 本机")
-    }
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 76.dp),
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 15.dp, vertical = 12.dp),
-        ) {
-            Box {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(colors.muted),
-                ) {
-                    Icon(
-                        painter = painterResource(R.drawable.ic_lucide_monitor_smartphone),
-                        contentDescription = null,
-                        tint = colors.mutedForeground.copy(alpha = if (device.online) 1f else 0.58f),
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .size(12.dp)
-                        .clip(CircleShape)
-                        .background(if (device.online) statusOnline else statusOffline.copy(alpha = 0.72f))
-                        .border(2.dp, colors.card, CircleShape),
-                )
-            }
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(horizontal = 12.dp),
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (editing) {
-                        BasicTextField(
-                            value = draft,
-                            onValueChange = onDraft,
-                            textStyle = TextStyle(color = colors.foreground, fontSize = 14.sp),
-                            cursorBrush = SolidColor(colors.brandBright),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(32.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(colors.background)
-                                .border(1.dp, colors.border, RoundedCornerShape(8.dp))
-                                .padding(horizontal = 8.dp, vertical = 7.dp),
-                        )
-                    } else {
-                        Text(
-                            text = device.name.ifBlank {
-                                deviceKindLabel(device.kind).ifBlank { device.kind }
-                            },
-                            color = colors.foreground,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.weight(1f),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-                Text(
-                    text = secondary,
-                    color = colors.mutedForeground,
-                    fontSize = 12.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(top = 3.dp),
-                )
-                Text(
-                    text = if (device.online) {
-                        if (device.connections > 1) "在线 · ${device.connections} 个连接" else "在线"
-                    } else {
-                        "离线 · ${seen(device.lastSeen)}"
-                    },
-                    color = if (device.online) statusOnline else statusOffline,
-                    fontSize = 12.sp,
-                    lineHeight = 17.sp,
-                    fontWeight = if (device.online) FontWeight.Medium else FontWeight.Normal,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(top = 2.dp),
-                )
-            }
-            if (editing) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    SmallButton("保存", enabled = !saving && draft.trim().isNotBlank(), onClick = onSave)
-                    TextButton("取消", onClick = onCancel)
-                }
-            } else {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    TextButton("改名", onClick = onEdit)
-                    if (!device.online) {
-                        TextButton("忘记", color = colors.destructive, onClick = onForget)
-                    }
-                }
-            }
-        }
-        if (showDivider) {
-            Box(
-                modifier = Modifier
-                    .padding(start = 67.dp, end = 15.dp)
-                    .fillMaxWidth()
-                    .height(1.dp)
-                    .background(colors.border.copy(alpha = 0.58f)),
-            )
-        }
-    }
-}
-
 internal fun deviceKindLabel(kind: String): String = when (kind) {
     "web" -> "网页"
     "android" -> "手机"
@@ -2641,24 +2510,4 @@ internal fun deviceKindLabel(kind: String): String = when (kind) {
 private fun formatSize(bytes: Long): String {
     val megabytes = Math.max(1.0, bytes / 1024.0 / 1024.0)
     return "${Math.round(megabytes)} MB"
-}
-
-private fun seen(value: String): String {
-    if (value.isBlank()) return "时间不明"
-    return try {
-        val parser = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.getDefault())
-        parser.timeZone = TimeZone.getTimeZone("UTC")
-        val date: Date? = parser.parse(value.substringBefore('.').trimEnd('Z'))
-        if (date == null) return "时间不明"
-        val now = Date()
-        val sameDay = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(now) ==
-            SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(date)
-        if (sameDay) {
-            SimpleDateFormat("HH:mm", Locale.getDefault()).format(date)
-        } else {
-            SimpleDateFormat("M/d HH:mm", Locale.getDefault()).format(date)
-        }
-    } catch (_: Exception) {
-        "时间不明"
-    }
 }

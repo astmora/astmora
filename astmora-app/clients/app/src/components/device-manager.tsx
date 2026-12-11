@@ -1,12 +1,13 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { ChevronDown, ChevronRight, FolderOpen, Globe, Layers, Monitor, Smartphone } from 'lucide-react'
+import { ChevronDown, ChevronRight, FolderOpen, Globe, Layers, Monitor, MonitorPlay, Smartphone } from 'lucide-react'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from 'react'
 import { createPortal } from 'react-dom'
 
 import { watchEvents } from '@/api'
 import { forgetClient, isMoraLinkClient, listClients, type WorkClient } from '@/client'
 import { openDesktop, readDesktopTarget, writeDesktopTarget, type DesktopKind, type DesktopTarget } from '@/desktop-link'
+import { openVirtualScreenPip } from '@/lib/virtual-screen-store'
 import { cleanDisplayPath } from '@/lib/utils'
 import {
   browserPlaceholder,
@@ -420,6 +421,26 @@ function DeviceRow({
         </p>
       </div>
       <div className="flex shrink-0 items-center gap-1.5">
+        {device.online && device.control && !editing && (
+          <button
+            type="button"
+            className="inline-flex h-7 items-center gap-1 rounded-md bg-foreground px-2.5 text-xs font-medium text-background transition-opacity hover:opacity-90"
+            onClick={() =>
+              openVirtualScreenPip({
+                assetId: device.id,
+                name: device.name,
+                platform: group === 'phone' ? 'android' : undefined,
+                source: 'control',
+                display: group === 'phone' ? undefined : 'auto',
+                displayId: group === 'phone' ? 0 : undefined,
+                isPhone: group === 'phone',
+              })
+            }
+          >
+            <MonitorPlay size={12} />
+            <span>远程操控</span>
+          </button>
+        )}
         {editing ? (
           <>
             <button

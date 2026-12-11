@@ -1,8 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate } from '@tanstack/react-router'
 import { useTabRouteSearch } from '@/lib/tab-route-context'
-import { Check, ChevronDown, ChevronLeft, ChevronRight, Copy, GitBranch, MessageSquare, Pencil, Plus, Search, Sparkles, X } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { Check, ChevronDown, ChevronLeft, ChevronRight, Copy, MessageSquare, Pencil, Plus, Search, Sparkles, X } from 'lucide-react'
+import { useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from 'react'
 
 import { PaneHeader } from '@/components/pane-header'
 import {
@@ -10,6 +10,13 @@ import {
   DeviceEngineSelector,
   type AgentEngineKind,
 } from '@/components/agent-creator'
+import { AgentAvatarPicker } from '@/components/agent-avatar-picker'
+import {
+  AgentContextMenu,
+  AgentRenameDialog,
+  AgentRetireDialog,
+  AgentTriggerDialog,
+} from '@/components/agent-context-menu'
 import { PhoneBar } from '@/components/phone-bar'
 import { AgentPluginSelector } from '@/components/plugins/agent-plugin-selector'
 import { SidebarTrigger } from '@/components/ui/sidebar'
@@ -26,12 +33,17 @@ import {
   loadAgentDocument,
   loadEmpowermentCatalog,
   loadJournal,
+  retireAgent,
   saveAgentEmpowerment,
+  saveAgentTrigger,
   sendChat,
+  stopChat,
   type Agent,
+  type AgentTriggerMode,
   type CapabilityBlueprint,
   type EmpowermentCatalog,
   type JournalEntry,
+  type RetireSummary,
 } from '../api'
 import { isRemotePeerClient, listClients } from '../client'
 import { getTriadOverview, updateTriadConfig } from '@/components/triad-panel'
@@ -73,6 +85,8 @@ export function Contacts() {
   return <ContactList />
 }
 
+type ContactMenuState = { agent: Agent; x: number; y: number }
+
 function ContactList() {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
@@ -81,6 +95,13 @@ function ContactList() {
   const [creating, setCreating] = useState(false)
   const [spawningBp, setSpawningBp] = useState('')
   const [spawnError, setSpawnError] = useState('')
+  const [menu, setMenu] = useState<ContactMenuState | null>(null)
+  const [renameTarget, setRenameTarget] = useState<Agent | null>(null)
+  const [triggerTarget, setTriggerTarget] = useState<Agent | null>(null)
+  const [retireTarget, setRetireTarget] = useState<Agent | null>(null)
+  const [retireSummary, setRetireSummary] = useState<RetireSummary | null>(null)
+  const [actionError, setActionError] = useState('')
+  const [actionNotice, setActionNotice] = useState('')
   const agents = useQuery({ queryKey: ['agents'], queryFn: listAgents })
   const clientsQuery = useQuery({ queryKey: ['clients'], queryFn: listClients, staleTime: 15_000 })
   const deviceNameById = useMemo(() => {
@@ -99,6 +120,20 @@ function ContactList() {
     staleTime: 30_000,
   })
   const blueprints = catalog.data?.blueprints ?? []
+
+  useEffect(() => {
+    if (!menu) return
+    const close = () => setMenu(null)
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setMenu(null)
+    }
+    window.addEventListener('pointerdown', close)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('pointerdown', close)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [menu])
 
   const categoryCounts = useMemo(() => {
     const counts = new Map<string, number>()
@@ -169,6 +204,95 @@ function ContactList() {
     } finally {
       setSpawningBp('')
     }
+  }
+
+  const clampMenuPos = (event: ReactMouseEvent, width: number, height: number) => ({
+    x: Math.max(8, Math.min(event.clientX, window.innerWidth - width - 8)),
+    y: Math.max(8, Math.min(event.clientY, window.innerHeight - height - 8)),
+  })
+
+  function openContactMenu(event: ReactMouseEvent, agent: Agent) {
+    event.preventDefault()
+    event.stopPropagation()
+    setActionError('')
+    setMenu({ agent, ...clampMenuPos(event, 208, 292) })
+  }
+
+  function flashNotice(text: string) {
+    setActionNotice(text)
+    window.setTimeout(() => setActionNotice(''), 1600)
+  }
+
+  function openProfile(agentId: string) {
+    hapticLight()
+    void navigate({ to: '/contacts', search: { agent: agentId } })
+  }
+
+  function openChat(agentId: string) {
+    hapticLight()
+    void navigate({ to: '/', search: { agent: agentId, window: '' } })
+  }
+
+  async function copyAgentId(agentId: string) {
+    const wrote = await writeClipboard(agentId)
+    flashNotice(wrote ? `已复制 ID：${agentId}` : '复制失败')
+  }
+
+  function stopTargetSession(agent: Agent) {
+    const running = agent.windows.find((item) => item.status === 'running')
+    stopMutation.mutate({ agentId: agent.id, session: running?.id || 'main' })
+  }
+
+  const renameMutation = useMutation({
+    mutationFn: (input: { agentId: string; nickname: string }) =>
+      saveAgentEmpowerment(input.agentId, { nickname: input.nickname }),
+    onSuccess: () => {
+      setRenameTarget(null)
+      setActionError('')
+      flashNotice('昵称已保存')
+      void queryClient.invalidateQueries({ queryKey: ['agents'] })
+    },
+    onError: (err) => setActionError(err instanceof Error ? err.message : '昵称没有保存'),
+  })
+
+  const triggerMutation = useMutation({
+    mutationFn: (input: { agentId: string; trigger: AgentTriggerMode }) =>
+      saveAgentTrigger(input.agentId, input.trigger),
+    onSuccess: () => {
+      setTriggerTarget(null)
+      setActionError('')
+      flashNotice('触发模式已保存')
+      void queryClient.invalidateQueries({ queryKey: ['agents'] })
+    },
+    onError: (err) => setActionError(err instanceof Error ? err.message : '触发模式没有保存'),
+  })
+
+  const stopMutation = useMutation({
+    mutationFn: (input: { agentId: string; session: string }) => stopChat(input.agentId, input.session),
+    onSuccess: () => {
+      setActionError('')
+      flashNotice('已停止当前会话')
+      void queryClient.invalidateQueries({ queryKey: ['agents'] })
+    },
+    onError: (err) => setActionError(err instanceof Error ? err.message : '会话没有停下来'),
+  })
+
+  const retireMutation = useMutation({
+    mutationFn: (agentId: string) => retireAgent(agentId),
+    onSuccess: (summary) => {
+      setActionError('')
+      setRetireSummary(summary)
+      void queryClient.invalidateQueries({ queryKey: ['agents'] })
+      queryClient.removeQueries({ queryKey: ['agent-document', summary.retiredAgentId] })
+      queryClient.removeQueries({ queryKey: ['agent-definition', summary.retiredAgentId] })
+    },
+    onError: (err) => setActionError(err instanceof Error ? err.message : '退役失败'),
+  })
+
+  function closeRetireDialog() {
+    setRetireTarget(null)
+    setRetireSummary(null)
+    setActionError('')
   }
 
   function startGuidedCreation() {
@@ -315,6 +439,7 @@ function ContactList() {
                   return (
                     <li
                       key={item.id}
+                      onContextMenu={(event) => openContactMenu(event, item)}
                       className="flex flex-col overflow-hidden rounded-xl border border-border bg-card transition-colors hover:border-border-accent"
                     >
                       <button
@@ -499,6 +624,66 @@ function ContactList() {
           )}
         </div>
       </div>
+      {menu && (
+        <AgentContextMenu
+          agent={menu.agent}
+          x={menu.x}
+          y={menu.y}
+          onClose={() => setMenu(null)}
+          onOpenChat={() => openChat(menu.agent.id)}
+          onOpenProfile={() => openProfile(menu.agent.id)}
+          onCopyId={() => void copyAgentId(menu.agent.id)}
+          onRename={() => setRenameTarget(menu.agent)}
+          onTrigger={() => setTriggerTarget(menu.agent)}
+          onStop={() => stopTargetSession(menu.agent)}
+          onRetire={() => {
+            setRetireSummary(null)
+            setRetireTarget(menu.agent)
+          }}
+        />
+      )}
+      {renameTarget && (
+        <AgentRenameDialog
+          agent={renameTarget}
+          busy={renameMutation.isPending}
+          error={actionError}
+          onClose={() => {
+            setRenameTarget(null)
+            setActionError('')
+          }}
+          onSubmit={(nickname) => renameMutation.mutate({ agentId: renameTarget.id, nickname })}
+        />
+      )}
+      {triggerTarget && (
+        <AgentTriggerDialog
+          agent={triggerTarget}
+          busy={triggerMutation.isPending}
+          error={actionError}
+          onClose={() => {
+            setTriggerTarget(null)
+            setActionError('')
+          }}
+          onSubmit={(trigger) => triggerMutation.mutate({ agentId: triggerTarget.id, trigger })}
+        />
+      )}
+      {retireTarget && (
+        <AgentRetireDialog
+          agent={retireTarget}
+          busy={retireMutation.isPending}
+          error={actionError}
+          summary={retireSummary}
+          onClose={closeRetireDialog}
+          onConfirm={(agentId) => retireMutation.mutate(agentId)}
+        />
+      )}
+      {(actionNotice || actionError) && !renameTarget && !triggerTarget && !retireTarget && (
+        <div
+          role="status"
+          className="fixed bottom-6 left-1/2 z-40 -translate-x-1/2 rounded-md border border-border bg-popover px-3 py-1.5 text-xs text-popover-foreground shadow-lg"
+        >
+          {actionError || actionNotice}
+        </div>
+      )}
       {creating && (
         <CreateOwnerModal
           onClose={() => setCreating(false)}
@@ -715,6 +900,16 @@ function ContactProfile({ agentId }: { agentId: string }) {
           </button>
         }
       />
+      <div className="shrink-0 border-b border-border bg-muted/20 px-4 py-3 md:px-6">
+        <div className="mx-auto flex w-full max-w-5xl items-center justify-between gap-4">
+          <AgentAvatarPicker
+            agentId={agentId}
+            name={title}
+            avatarUrl={listed?.avatarUrl}
+            size={48}
+          />
+        </div>
+      </div>
       <div className="shrink-0 border-b border-border px-3 md:px-6">
         <div role="tablist" aria-label="智能体资料" className="mx-auto flex w-full max-w-5xl gap-1 overflow-x-auto">
           {tabs.map((item) => {
@@ -2063,28 +2258,12 @@ function EmpowerPanel({ agentId, listed }: { agentId: string; listed: Agent | nu
                   className="size-4 accent-foreground"
                 />
                 <span>
-                  <span className="font-medium text-foreground">自动复盘状态机</span>
+                  <span className="font-medium text-foreground">中枢统一复盘</span>
                   <span className="ml-1.5 text-[11px] text-muted-foreground">
-                    开启后由智能体内置状态机按提案 → 把关 → 实作 → 终审自动复盘优化
+                    开启后由智能中枢统一汇总本角色摩擦信号并提出改进提案
                   </span>
                 </span>
               </label>
-              <Link
-                to="/"
-                search={{ agent: agentId, window: '' }}
-                onClick={() => {
-                  try {
-                    localStorage.setItem('astmora-workbench-tab', 'evolution')
-                    localStorage.setItem('astmora-run-process', '1')
-                  } catch {
-                    // ignore storage errors
-                  }
-                }}
-                className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2.5 py-1 text-[11.5px] font-medium text-foreground transition-colors hover:bg-muted"
-              >
-                <GitBranch size={12} className="text-brand-bright" />
-                <span>打开复盘状态机 →</span>
-              </Link>
             </div>
           )}
 

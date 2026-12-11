@@ -43,6 +43,12 @@ import { BrowserAnnotator } from '@/components/browser-annotator'
 import { BrowserGhostHud } from '@/components/browser-ghost-hud'
 import { BrowserPasswordPopover } from '@/components/browser-password-popover'
 import {
+  appendCdpStreamPrefsQuery,
+  computeCdpStreamReconnectDelayMs,
+  resolveCdpStreamPrefs,
+  rewriteRemoteHostLocalUrl,
+} from '@/lib/apps-cdp-browser'
+import {
   mergeActionTrail,
   type BrowserAgentActionEvent,
 } from '@/lib/browser-collab'
@@ -50,7 +56,13 @@ import {
   getWorkbenchNativeWorkspace,
   saveWorkbenchNativeWorkspace,
 } from '@/lib/workbench-browser-store'
-import { apiUrl, isTauriDesktop, websocketUrl } from '@/server-base'
+import {
+  activeRuntimeBaseUrl,
+  activeSpaceSummary,
+  apiUrl,
+  isTauriDesktop,
+  websocketUrl,
+} from '@/server-base'
 
 const DEFAULT_BROWSER_AGENT_ID = 'intelligence-hub'
 
@@ -259,10 +271,12 @@ const RECENT_URLS_KEY = 'astmora-browser-recent-urls'
 // native view collapsed before its causing element is surfaced for troubleshooting.
 const OVERLAY_POLL_MS = 500
 const OVERLAY_STUCK_MS = 8000
-// Native-bridge WebSocket: after this many consecutive failed attempts (or this long without an
-// OPEN connection) we fall back to managed (CDP) mode instead of reconnecting silently forever.
-const NATIVE_BRIDGE_MAX_ATTEMPTS = 4
-const NATIVE_BRIDGE_GIVE_UP_MS = 6000
+// Native-bridge WebSocket: on initial connect, after this many failed attempts / duration without
+// ever reaching OPEN, fall back to managed (CDP) mode for the current session (without overwriting
+// the saved Desktop native preference). Once connected, transient WAN/Mesh blips keep reconnecting
+// silently so Desktop stays on 60fps native WebView.
+const NATIVE_BRIDGE_MAX_ATTEMPTS = 6
+const NATIVE_BRIDGE_GIVE_UP_MS = 15000
 const NATIVE_STREAM_INTERVAL_MS = 350
 const NATIVE_STREAM_MAX_WIDTH = 1440
 
@@ -364,7 +378,13 @@ function encodeFsPreviewUrl(localPath: string): string {
 function resolveNativeBrowserUrl(raw: string): string {
   const normalized = normalizeBrowserAddress(raw)
   if (!normalized) return ''
-  if (/^https?:\/\//i.test(normalized)) return normalized
+  if (/^https?:\/\//i.test(normalized)) {
+    return rewriteRemoteHostLocalUrl(normalized, {
+      isRemoteHost: activeSpaceSummary().isRemote,
+      serverBaseUrl: activeRuntimeBaseUrl(),
+      apiUrlBuilder: (path) => new URL(apiUrl(path), window.location.origin).toString(),
+    })
+  }
   if (normalized.startsWith('/api/')) {
     return new URL(apiUrl(normalized), window.location.origin).toString()
   }
@@ -611,16 +631,12 @@ export function WorkbenchBrowserPane({
   const inNativeMode = hasDesktopShell && preferNativeWebview
   const [nativeFallbackNotice, setNativeFallbackNotice] = useState('')
   const pendingManagedHandoffRef = useRef(false)
-  // Native bridge gave up -> reuse the existing desktop mode switch (no second mode system).
+  // Native bridge gave up -> fall back to managed (CDP) mode for this session only,
+  // preserving the user's persisted Desktop native preference across reloads/host switches.
   const fallbackToManagedMode = useCallback(() => {
     pendingManagedHandoffRef.current = true
     setPreferNativeWebview(false)
-    try {
-      localStorage.setItem(NATIVE_PREF_KEY, '0')
-    } catch {
-      // Ignore storage errors.
-    }
-    setNativeFallbackNotice('原生视图连接失败，已切换为托管模式')
+    setNativeFallbackNotice('原生视图桥接暂未就绪，已临时切换为托管模式')
   }, [])
   const [statusErrorExpanded, setStatusErrorExpanded] = useState(false)
 
@@ -1483,6 +1499,7 @@ export function WorkbenchBrowserPane({
     // Consecutive failed attempts since the last successful open (see fallbackToManagedMode).
     let attempts = 0
     let failSince = 0
+    let hasEverOpened = false
     // Live frame streaming to remote viewers (Android / Web `/api/browser/stream`) on demand.
     let streamActive = false
     let streamTimer: number | null = null
@@ -1613,6 +1630,7 @@ export function WorkbenchBrowserPane({
         if (disposed) return
         attempts = 0
         failSince = 0
+        hasEverOpened = true
         pushStateSnapshot(ws)
       }
       ws.onmessage = (event) => {
@@ -1809,22 +1827,40 @@ export function WorkbenchBrowserPane({
         clearStreamTimer()
         if (disposed) return
         if (failSince === 0) failSince = Date.now()
-        // Bridge never came up (several reconnects / several seconds): degrade to managed (CDP)
-        // mode with a visible hint instead of reconnecting silently forever while nothing works.
+        // Only fall back to managed (CDP) mode if initial bridge handshake never succeeded.
+        // Once opened, transient remote/Mesh drops silently reconnect with capped backoff so
+        // Desktop keeps 60fps native WebView rendering.
         if (
-          attempts >= NATIVE_BRIDGE_MAX_ATTEMPTS ||
-          Date.now() - failSince >= NATIVE_BRIDGE_GIVE_UP_MS
+          !hasEverOpened &&
+          (attempts >= NATIVE_BRIDGE_MAX_ATTEMPTS ||
+            Date.now() - failSince >= NATIVE_BRIDGE_GIVE_UP_MS)
         ) {
           fallbackToManagedMode()
           return
         }
-        reconnectTimer = window.setTimeout(connect, 2000)
+        const delay = hasEverOpened ? computeCdpStreamReconnectDelayMs(attempts) : 2000
+        reconnectTimer = window.setTimeout(connect, delay)
       }
     }
+
+    const handleOnline = () => {
+      if (disposed) return
+      const cur = nativeBridgeWsRef.current
+      if (!cur || cur.readyState === WebSocket.CLOSED) {
+        if (reconnectTimer !== null) {
+          window.clearTimeout(reconnectTimer)
+          reconnectTimer = null
+        }
+        attempts = 0
+        connect()
+      }
+    }
+    window.addEventListener('online', handleOnline)
 
     connect()
     return () => {
       disposed = true
+      window.removeEventListener('online', handleOnline)
       streamActive = false
       clearStreamTimer()
       nudgeNativeStreamRef.current = () => {}
@@ -2093,15 +2129,29 @@ export function WorkbenchBrowserPane({
       const width = Math.max(320, Math.min(2560, Math.round(rect.width)))
       const height = Math.max(240, Math.min(2400, Math.round(rect.height)))
       if (rect.width < 100 || rect.height < 100) return
-      // Match the display's exact physical pixel ratio 1:1 (avoids fractional 1.5x downsampling blur on 1x screens).
-      const dpr = Math.min(3, Math.max(1, Number((window.devicePixelRatio || 1).toFixed(2))))
-      const key = `${activeTab?.id ?? ''}:${width}x${height}@${dpr}`
+      // Match the display's exact physical pixel ratio locally, and cap DPR + use JPEG on remote hosts
+      // so cross-NAT/Mesh streaming stays responsive instead of saturating WAN upload with multi-MB PNGs.
+      const streamPrefs = resolveCdpStreamPrefs(activeSpaceSummary().isRemote)
+      const dpr = Math.min(
+        streamPrefs.maxDpr,
+        Math.max(1, Number((window.devicePixelRatio || 1).toFixed(2))),
+      )
+      const key = `${activeTab?.id ?? ''}:${width}x${height}@${dpr}:${streamPrefs.format ?? 'png'}`
       if (!force && lastAutoResizeRef.current === key) return
       lastAutoResizeRef.current = key
 
       const ws = streamRef.current
       if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'resize', width, height, dpr, mobile: false }))
+        ws.send(
+          JSON.stringify({
+            type: 'resize',
+            width,
+            height,
+            dpr,
+            mobile: false,
+            ...(streamPrefs.format ? { format: streamPrefs.format, quality: streamPrefs.quality } : {}),
+          }),
+        )
       } else if (activeTab?.id) {
         void fetch(browserApiUrl('/api/browser/resize', agentKey), {
           method: 'POST',
@@ -2514,7 +2564,11 @@ export function WorkbenchBrowserPane({
 
     let disposed = false
     setStreamStatus('connecting')
-    const ws = new WebSocket(browserWsUrl('/api/browser/stream', agentKey))
+    const streamPath = appendCdpStreamPrefsQuery(
+      '/api/browser/stream',
+      activeSpaceSummary().isRemote,
+    )
+    const ws = new WebSocket(browserWsUrl(streamPath, agentKey))
     ws.binaryType = 'arraybuffer'
     streamRef.current = ws
 
@@ -2638,26 +2692,36 @@ export function WorkbenchBrowserPane({
     ws.onclose = () => {
       if (disposed) return
       if (streamRef.current === ws) streamRef.current = null
-      if (streamRetryRef.current < 5) {
-        const delay = Math.min(8000, 600 * 2 ** streamRetryRef.current)
-        streamRetryRef.current += 1
-        setStreamStatus('connecting')
-        streamRetryTimerRef.current = window.setTimeout(() => {
-          streamRetryTimerRef.current = null
-          setStreamReconnectSeq((s) => s + 1)
-        }, delay)
-      } else {
-        setStreamStatus((prev) => (prev === 'error' ? 'error' : 'idle'))
-      }
+      const delay = computeCdpStreamReconnectDelayMs(streamRetryRef.current)
+      streamRetryRef.current = Math.min(streamRetryRef.current + 1, 12)
+      setStreamStatus('connecting')
+      streamRetryTimerRef.current = window.setTimeout(() => {
+        streamRetryTimerRef.current = null
+        setStreamReconnectSeq((s) => s + 1)
+      }, delay)
     }
 
     ws.onerror = () => {
       if (disposed) return
-      setStreamStatus('error')
+      setStreamStatus('connecting')
     }
+
+    const handleOnline = () => {
+      if (disposed) return
+      if (!streamRef.current || streamRef.current.readyState === WebSocket.CLOSED) {
+        if (streamRetryTimerRef.current !== null) {
+          window.clearTimeout(streamRetryTimerRef.current)
+          streamRetryTimerRef.current = null
+        }
+        streamRetryRef.current = 0
+        setStreamReconnectSeq((s) => s + 1)
+      }
+    }
+    window.addEventListener('online', handleOnline)
 
     return () => {
       disposed = true
+      window.removeEventListener('online', handleOnline)
       if (streamRetryTimerRef.current !== null) {
         window.clearTimeout(streamRetryTimerRef.current)
         streamRetryTimerRef.current = null

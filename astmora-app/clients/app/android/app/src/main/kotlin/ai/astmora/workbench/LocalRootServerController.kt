@@ -1,5 +1,6 @@
 package ai.astmora.workbench
 
+import android.content.Context
 import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -9,8 +10,13 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.longOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.InputStream
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
@@ -329,6 +335,141 @@ object LocalRootServerController {
         }
         Result.success("基础 CLI 工具链已安装")
     }
+
+    /**
+     * Downloads the latest `android-chroot-arm64` `astmora-server` binary from the configured
+     * Astmora Release Center, verifies SHA-256, and atomically hot-swaps + restarts the local
+     * KernelSU Debian chroot daemon without touching `/root/.astmora` or rootfs packages.
+     */
+    suspend fun upgradeBinaryFromReleases(
+        context: Context,
+        onStatus: (String) -> Unit = {},
+    ): Result<Pair<String, LocalRootServerStatus>> = withContext(Dispatchers.IO) {
+        val releasesBase = BuildConfig.RELEASES_BASE_URL.trim().trimEnd('/')
+        if (releasesBase.isBlank()) {
+            return@withContext Result.failure(
+                IllegalStateException("未配置发布中心地址（RELEASES_BASE_URL），请通过 ADB deploy-adb.sh --binary-only 更新"),
+            )
+        }
+        val http = OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(120, TimeUnit.SECONDS)
+            .build()
+        val cacheFile = File(context.cacheDir, "astmora-server-arm64.update.tmp")
+        suspend fun reportStatus(msg: String) {
+            withContext(Dispatchers.Main.immediate) { onStatus(msg) }
+        }
+        try {
+            reportStatus("正在查询发布中心最新内核版本…")
+            val manifestUrl =
+                "$releasesBase/api/v1/apps/astmora/latest?channel=stable&platform=android-chroot-arm64"
+            val manifestReq = Request.Builder().url(manifestUrl).get().build()
+            val (versionName, downloadUrl, expectedSha256, expectedSize) = http.newCall(manifestReq)
+                .execute()
+                .use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        throw IllegalStateException("查询内核版本失败 (HTTP ${resp.code})")
+                    }
+                    val obj = localRootJson.parseToJsonElement(raw) as? JsonObject
+                        ?: throw IllegalStateException("内核版本清单解析失败")
+                    val ver = obj.jsonStr("version_name").ifBlank { "latest" }
+                    val dlRaw = obj.jsonStr("download_url")
+                    val dlUrl = when {
+                        dlRaw.startsWith("http://") || dlRaw.startsWith("https://") -> dlRaw
+                        dlRaw.startsWith("/") -> "$releasesBase$dlRaw"
+                        else -> throw IllegalStateException("内核下载地址无效")
+                    }
+                    val sha = obj.jsonStr("sha256").lowercase()
+                    val size = (obj["size_bytes"] as? JsonPrimitive)?.longOrNull ?: 0L
+                    Quadruple(ver, dlUrl, sha, size)
+                }
+
+            reportStatus("正在下载内核 $versionName…")
+            val dlReq = Request.Builder().url(downloadUrl).get().build()
+            val actualSha256 = http.newCall(dlReq).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    throw IllegalStateException("下载内核失败 (HTTP ${resp.code})")
+                }
+                val body = resp.body ?: throw IllegalStateException("下载响应体为空")
+                val total = body.contentLength().takeIf { it > 0L } ?: expectedSize
+                val digest = MessageDigest.getInstance("SHA-256")
+                var written = 0L
+                var lastPct = -1
+                cacheFile.outputStream().use { out ->
+                    body.byteStream().use { input ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                            digest.update(buf, 0, n)
+                            written += n
+                            if (total > 0L) {
+                                val pct = ((written * 100L) / total).toInt().coerceIn(0, 100)
+                                if (pct != lastPct && pct % 10 == 0) {
+                                    lastPct = pct
+                                    reportStatus("正在下载内核 $versionName ($pct%)…")
+                                }
+                            }
+                        }
+                    }
+                }
+                digest.digest().joinToString("") { "%02x".format(it) }
+            }
+
+            if (expectedSha256.isNotBlank() && actualSha256 != expectedSha256) {
+                throw IllegalStateException("内核文件 SHA-256 校验失败，已中止更新")
+            }
+
+            reportStatus("正在替换 chroot 内核并重启…")
+            val safePath = cacheFile.absolutePath.replace("'", "'\\''")
+            val script = """
+                ${ctlLookupSnippet()}
+                if [ -z "${'$'}CTL" ]; then
+                  echo "$SENTINEL_NO_MODULE"
+                  exit 0
+                fi
+                DST="/data/adb/astmora/rootfs/usr/local/bin/astmora-server"
+                if [ ! -d "/data/adb/astmora/rootfs/usr/local/bin" ]; then
+                  mkdir -p "/data/adb/astmora/rootfs/usr/local/bin"
+                fi
+                "${'$'}CTL" stop || true
+                cp -f '$safePath' "${'$'}DST.new"
+                chmod 0755 "${'$'}DST.new"
+                mv -f "${'$'}DST.new" "${'$'}DST"
+                "${'$'}CTL" start
+                RC=${'$'}?
+                "${'$'}CTL" status --json || true
+                exit ${'$'}RC
+            """.trimIndent()
+            val res = execWithSu(script, timeoutSeconds = 40L)
+            if (!res.rootGranted) {
+                return@withContext Result.failure(
+                    IllegalStateException(friendlyRootError(res.stderr)),
+                )
+            }
+            if (res.timedOut) {
+                return@withContext Result.failure(IllegalStateException("重启本机内核超时"))
+            }
+            if (res.stdout.contains(SENTINEL_NO_MODULE)) {
+                return@withContext Result.failure(IllegalStateException("未检测到 KernelSU 模块 astmora_chroot"))
+            }
+            val parsedStatus = parseLocalRootStatusJson(res.stdout, rootAvailable = true)
+            if (res.exitCode != 0) {
+                val detail = (res.stderr.ifBlank { res.stdout }).trim().takeLast(320)
+                    .ifBlank { "替换并重启内核失败 (exit=${res.exitCode})" }
+                return@withContext Result.failure(IllegalStateException(detail))
+            }
+            Result.success(versionName to parsedStatus)
+        } catch (t: Throwable) {
+            Result.failure(t)
+        } finally {
+            runCatching { cacheFile.delete() }
+        }
+    }
+
+    private data class Quadruple<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
     private suspend fun runCtlStatusAction(
         subcommand: String,

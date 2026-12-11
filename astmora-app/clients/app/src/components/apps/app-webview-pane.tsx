@@ -3,6 +3,7 @@ import {
   ChevronRight,
   ExternalLink,
   Globe,
+  Home,
   Maximize2,
   Minimize2,
   RotateCw,
@@ -11,7 +12,7 @@ import {
   Wifi,
   X,
 } from 'lucide-react'
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 
 import { AppAgentDrawer } from '@/components/apps/app-agent-drawer'
 import {
@@ -28,6 +29,7 @@ import {
 import {
   APPS_BROWSER_AGENT_ID,
   readAppsWebRenderMode,
+  rewriteRemoteHostLocalUrl,
   writeAppsWebRenderMode,
   type AppsWebRenderMode,
 } from '@/lib/apps-cdp-browser'
@@ -37,9 +39,11 @@ import {
   type AppsDesktopRenderMode,
   type BrowserTabLease,
 } from '@/lib/browser-collab'
+import { toggleGlobalCopilotDrawer, useGlobalUiDockState } from '@/lib/global-ui-dock'
+import { registerPageContextOverride } from '@/lib/page-context'
 import { isPanelActionFailure, panelFailureHint } from '@/lib/panel-action'
 import type { OpenWebAppTab } from '@/lib/apps-tabs-store'
-import { apiUrl } from '@/server-base'
+import { activeRuntimeBaseUrl, activeSpaceSummary, apiUrl } from '@/server-base'
 
 export type { OpenWebAppTab }
 
@@ -85,6 +89,13 @@ export function AppWebviewPane({
   onUpdateTab,
   onOpenNewTab,
   onCloseTab,
+  chromeMode = 'browser',
+  appTitle,
+  appIcon,
+  homeUrl,
+  leadingChrome,
+  trailingChrome,
+  showCloseButton = true,
 }: {
   tab: OpenWebAppTab
   hidden: boolean
@@ -100,6 +111,13 @@ export function AppWebviewPane({
   ) => void
   onOpenNewTab: (url: string, title?: string) => void
   onCloseTab: (tabId: string) => void
+  chromeMode?: 'browser' | 'app'
+  appTitle?: string
+  appIcon?: ReactNode
+  homeUrl?: string
+  leadingChrome?: ReactNode
+  trailingChrome?: ReactNode
+  showCloseButton?: boolean
 }) {
   const tauriInvoke = getTauriInvoke()
   const isNative = tauriInvoke !== null
@@ -109,8 +127,10 @@ export function AppWebviewPane({
   const forceNavigateRef = useRef(false)
   const needsShowOnBoundsRef = useRef(false)
   const nativeFsActiveRef = useRef(false)
+  const wasShowingNativeRef = useRef(false)
 
   const [isFullscreen, setIsFullscreen] = useState(false)
+  const [addressExpanded, setAddressExpanded] = useState(false)
 
   const [addressDraft, setAddressDraft] = useState(tab.url)
   const [navSeq, setNavSeq] = useState(0)
@@ -129,6 +149,7 @@ export function AppWebviewPane({
   const [desktopRenderMode, setDesktopRenderMode] = useState<AppsDesktopRenderMode>(() =>
     readAppsDesktopRenderMode(),
   )
+  const { copilotOpen } = useGlobalUiDockState()
   const [agentDrawerOpen, setAgentDrawerOpen] = useState(false)
   const [activeLease, setActiveLease] = useState<BrowserTabLease | null>(null)
   const [cdpNavSeq, setCdpNavSeq] = useState(0)
@@ -136,6 +157,17 @@ export function AppWebviewPane({
   const [cdpFallbackHint, setCdpFallbackHint] = useState('')
   const cdpStageRef = useRef<AppCdpStageHandle | null>(null)
   const inCdpMode = isNative ? desktopRenderMode === 'cdp' : webRenderMode === 'cdp'
+
+  const handleSwitchToCdp = useCallback(() => {
+    if (isNative) {
+      writeAppsDesktopRenderMode('cdp')
+      setDesktopRenderMode('cdp')
+    } else {
+      setCdpFallbackHint('')
+      writeAppsWebRenderMode('cdp')
+      setWebRenderMode('cdp')
+    }
+  }, [isNative])
 
   useEffect(() => {
     setAddressDraft(tab.url)
@@ -170,17 +202,37 @@ export function AppWebviewPane({
     !overlayBlocked &&
     /^https?:\/\//i.test(tab.url)
 
+  // Register active embedded web app context into global PageContext for AI Copilot & statusbar
   useEffect(() => {
     if (hidden) return
-    const onKeyDown = (e: globalThis.KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'a') {
-        e.preventDefault()
-        setAgentDrawerOpen((v) => !v)
-      }
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [hidden])
+    const displayTitle = appTitle?.trim() || tab.title || '内嵌应用'
+    return registerPageContextOverride(`embedded-webview:${tab.tabId}`, {
+      title: displayTitle,
+      subtitle: tab.viaLan ? '内网直连应用' : '工作台内嵌应用',
+      embedded: {
+        tabId: tab.tabId,
+        cdpTabId: tab.cdpTabId,
+        title: displayTitle,
+        url: tab.url,
+        viaLan: tab.viaLan,
+        inCdpMode,
+        activeLease,
+        onSwitchToCdp: handleSwitchToCdp,
+        onLeaseChange: setActiveLease,
+      },
+    })
+  }, [
+    activeLease,
+    appTitle,
+    handleSwitchToCdp,
+    hidden,
+    inCdpMode,
+    tab.cdpTabId,
+    tab.tabId,
+    tab.title,
+    tab.url,
+    tab.viaLan,
+  ])
 
   useEffect(() => {
     if (!inCdpMode || hidden) {
@@ -231,7 +283,10 @@ export function AppWebviewPane({
     if (!tauriInvoke) return
     if (!shouldShowNative) {
       needsShowOnBoundsRef.current = false
-      void tauriInvoke('desktop_panel_browser', { action: 'hide' }).catch(() => {})
+      if (wasShowingNativeRef.current) {
+        wasShowingNativeRef.current = false
+        void tauriInvoke('desktop_panel_browser', { action: 'hide' }).catch(() => {})
+      }
       return
     }
     let cancelled = false
@@ -245,16 +300,23 @@ export function AppWebviewPane({
       needsShowOnBoundsRef.current = false
       const action = forceNavigateRef.current ? 'navigate' : 'show'
       forceNavigateRef.current = false
+      wasShowingNativeRef.current = true
+      const nativeUrl = rewriteRemoteHostLocalUrl(tab.url, {
+        isRemoteHost: activeSpaceSummary().isRemote,
+        serverBaseUrl: activeRuntimeBaseUrl(),
+        apiUrlBuilder: (path) => new URL(apiUrl(path), window.location.origin).toString(),
+      })
       void tauriInvoke('desktop_panel_browser', {
         action,
         tabId: tab.tabId,
-        url: tab.url,
+        url: nativeUrl,
         bounds,
       })
         .then((result: unknown) => {
           if (cancelled) return
           // Resolve-channel failure: `ok: false` must not be treated as success.
           if (isPanelActionFailure(result)) {
+            wasShowingNativeRef.current = false
             setNativeError(panelFailureHint(result, '原生内嵌视图打开失败，请尝试外部打开'))
             return
           }
@@ -262,6 +324,7 @@ export function AppWebviewPane({
         })
         .catch((err: unknown) => {
           if (!cancelled) {
+            wasShowingNativeRef.current = false
             setNativeError(typeof err === 'string' ? err : '原生内嵌视图打开失败，请尝试外部打开')
           }
         })
@@ -345,7 +408,10 @@ export function AppWebviewPane({
     if (!tauriInvoke) return
     return () => {
       needsShowOnBoundsRef.current = false
-      void tauriInvoke('desktop_panel_browser', { action: 'hide' }).catch(() => {})
+      if (wasShowingNativeRef.current) {
+        wasShowingNativeRef.current = false
+        void tauriInvoke('desktop_panel_browser', { action: 'hide' }).catch(() => {})
+      }
     }
   }, [tauriInvoke])
 
@@ -565,17 +631,6 @@ export function AppWebviewPane({
       .catch(() => {})
   }
 
-  const handleSwitchToCdp = () => {
-    if (isNative) {
-      writeAppsDesktopRenderMode('cdp')
-      setDesktopRenderMode('cdp')
-    } else {
-      setCdpFallbackHint('')
-      writeAppsWebRenderMode('cdp')
-      setWebRenderMode('cdp')
-    }
-  }
-
   const handleCloseCurrentTab = () => {
     if (activeLease && (!activeLease.target_tab_id || activeLease.target_tab_id === tab.cdpTabId)) {
       void fetch(apiUrl(`/api/browser/leases/${encodeURIComponent(activeLease.lease_id)}`), {
@@ -606,6 +661,35 @@ export function AppWebviewPane({
     }
   }
 
+  const isAppChrome = chromeMode === 'app'
+  const cleanHomeUrl = homeUrl?.trim() || ''
+  const awayFromHome = Boolean(
+    cleanHomeUrl && tab.url.replace(/\/+$/, '') !== cleanHomeUrl.replace(/\/+$/, ''),
+  )
+  const displayHost = (() => {
+    try {
+      const parsed = new URL(tab.url)
+      return parsed.host + (parsed.pathname && parsed.pathname !== '/' ? parsed.pathname : '')
+    } catch {
+      return tab.url
+    }
+  })()
+
+  const handleGoHome = () => {
+    if (!cleanHomeUrl) return
+    setAddressDraft(cleanHomeUrl)
+    setAddressExpanded(false)
+    onUpdateTab(tab.tabId, { url: cleanHomeUrl })
+    if (inCdpMode) {
+      setCdpNavSeq((n) => n + 1)
+    } else if (isNative) {
+      forceNavigateRef.current = true
+      setNavSeq((n) => n + 1)
+    } else {
+      setIframeReloadSeq((n) => n + 1)
+    }
+  }
+
   return (
     <div
       ref={paneRef}
@@ -615,61 +699,170 @@ export function AppWebviewPane({
           : 'flex min-h-0 flex-1 flex-col bg-background'
       }
     >
-      {/* Slim built-in browser toolbar */}
-      <div className="relative flex h-10 shrink-0 items-center gap-1.5 border-b border-border bg-[var(--panel)]/85 px-3">
-        <div className="flex items-center gap-0.5">
-          {(isNative || inCdpMode) && (
-            <>
-              <button
-                type="button"
-                disabled={isNative ? !canGoBack : false}
-                onClick={handleBack}
-                title="后退"
-                className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:pointer-events-none disabled:opacity-35"
-              >
-                <ChevronLeft size={15} />
-              </button>
-              <button
-                type="button"
-                disabled={isNative ? !canGoForward : false}
-                onClick={handleForward}
-                title="前进"
-                className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:pointer-events-none disabled:opacity-35"
-              >
-                <ChevronRight size={15} />
-              </button>
-            </>
-          )}
-          <button
-            type="button"
-            onClick={handleReload}
-            title={nativeLoading ? '停止加载' : '刷新'}
-            className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-          >
-            {nativeLoading ? <X size={14} /> : <RotateCw size={14} />}
-          </button>
-        </div>
+      {/* Slim built-in browser / native-app toolbar */}
+      <div
+        className={`relative flex shrink-0 items-center gap-1.5 border-b border-border bg-[var(--panel)]/90 px-3 ${
+          isAppChrome ? 'h-11' : 'h-10'
+        }`}
+      >
+        {leadingChrome}
 
-        <form onSubmit={handleSubmitAddress} className="flex min-w-0 flex-1 items-center">
-          <div className="flex h-7 w-full items-center gap-1.5 rounded-md border border-border/80 bg-background/85 px-2.5 focus-within:border-border-accent">
-            {tab.viaLan ? (
-              <span className="inline-flex shrink-0 items-center gap-1 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10.5px] font-medium text-emerald-500">
-                <Wifi size={11} />
-                内网
+        {isAppChrome ? (
+          <>
+            <div className="flex min-w-0 items-center gap-2">
+              {appIcon}
+              <span className="max-w-[180px] truncate text-[13.5px] font-medium text-foreground">
+                {appTitle || tab.title}
               </span>
+              {tab.viaLan && (
+                <span className="inline-flex shrink-0 items-center gap-1 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10.5px] font-medium text-emerald-500">
+                  <Wifi size={10.5} />
+                  内网
+                </span>
+              )}
+            </div>
+
+            {addressExpanded ? (
+              <form
+                onSubmit={(e) => {
+                  handleSubmitAddress(e)
+                  setAddressExpanded(false)
+                }}
+                className="mx-1 flex min-w-0 flex-1 items-center"
+              >
+                <div className="flex h-7 w-full items-center gap-1.5 rounded-md border border-border-accent bg-background px-2.5">
+                  <Globe size={12.5} className="shrink-0 text-muted-foreground/70" />
+                  <input
+                    autoFocus
+                    type="text"
+                    value={addressDraft}
+                    onChange={(e) => setAddressDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        setAddressDraft(tab.url)
+                        setAddressExpanded(false)
+                      }
+                    }}
+                    onBlur={() => setAddressExpanded(false)}
+                    spellCheck={false}
+                    aria-label="应用网址"
+                    className="min-w-0 flex-1 bg-transparent font-mono text-[12px] text-foreground outline-none"
+                  />
+                </div>
+              </form>
             ) : (
-              <Globe size={13} className="shrink-0 text-muted-foreground/70" />
+              <button
+                type="button"
+                onClick={() => setAddressExpanded(true)}
+                title={`${tab.url}（点击编辑或复制地址）`}
+                className="hidden min-w-0 max-w-[260px] items-center gap-1 rounded-md px-2 py-1 text-[11.5px] text-muted-foreground/85 transition-colors hover:bg-accent/70 hover:text-foreground md:inline-flex"
+              >
+                <span className="truncate font-mono">{displayHost}</span>
+              </button>
             )}
-            <input
-              type="text"
-              value={addressDraft}
-              onChange={(e) => setAddressDraft(e.target.value)}
-              spellCheck={false}
-              aria-label="应用网址"
-              className="min-w-0 flex-1 bg-transparent font-mono text-[12px] text-foreground outline-none placeholder:text-muted-foreground"
-            />
-          </div>
-        </form>
+
+            {!addressExpanded && <div className="min-w-0 flex-1" />}
+
+            <div className="flex items-center gap-0.5">
+              {(isNative || inCdpMode) && (
+                <>
+                  <button
+                    type="button"
+                    disabled={isNative ? !canGoBack : false}
+                    onClick={handleBack}
+                    title="后退"
+                    className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:pointer-events-none disabled:opacity-35"
+                  >
+                    <ChevronLeft size={15} />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isNative ? !canGoForward : false}
+                    onClick={handleForward}
+                    title="前进"
+                    className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:pointer-events-none disabled:opacity-35"
+                  >
+                    <ChevronRight size={15} />
+                  </button>
+                </>
+              )}
+              {awayFromHome && (
+                <button
+                  type="button"
+                  onClick={handleGoHome}
+                  title="回到应用首页"
+                  className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                >
+                  <Home size={13.5} />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleReload}
+                title={nativeLoading ? '停止加载' : '刷新'}
+                className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              >
+                {nativeLoading ? <X size={14} /> : <RotateCw size={14} />}
+              </button>
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="flex items-center gap-0.5">
+              {(isNative || inCdpMode) && (
+                <>
+                  <button
+                    type="button"
+                    disabled={isNative ? !canGoBack : false}
+                    onClick={handleBack}
+                    title="后退"
+                    className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:pointer-events-none disabled:opacity-35"
+                  >
+                    <ChevronLeft size={15} />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isNative ? !canGoForward : false}
+                    onClick={handleForward}
+                    title="前进"
+                    className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:pointer-events-none disabled:opacity-35"
+                  >
+                    <ChevronRight size={15} />
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={handleReload}
+                title={nativeLoading ? '停止加载' : '刷新'}
+                className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              >
+                {nativeLoading ? <X size={14} /> : <RotateCw size={14} />}
+              </button>
+            </div>
+
+            <form onSubmit={handleSubmitAddress} className="flex min-w-0 flex-1 items-center">
+              <div className="flex h-7 w-full items-center gap-1.5 rounded-md border border-border/80 bg-background/85 px-2.5 focus-within:border-border-accent">
+                {tab.viaLan ? (
+                  <span className="inline-flex shrink-0 items-center gap-1 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10.5px] font-medium text-emerald-500">
+                    <Wifi size={11} />
+                    内网
+                  </span>
+                ) : (
+                  <Globe size={13} className="shrink-0 text-muted-foreground/70" />
+                )}
+                <input
+                  type="text"
+                  value={addressDraft}
+                  onChange={(e) => setAddressDraft(e.target.value)}
+                  spellCheck={false}
+                  aria-label="应用网址"
+                  className="min-w-0 flex-1 bg-transparent font-mono text-[12px] text-foreground outline-none placeholder:text-muted-foreground"
+                />
+              </div>
+            </form>
+          </>
+        )}
 
         {inCdpMode && (
           <BrowserPasswordPopover
@@ -682,11 +875,11 @@ export function AppWebviewPane({
 
         <button
           type="button"
-          onClick={() => setAgentDrawerOpen((v) => !v)}
+          onClick={() => toggleGlobalCopilotDrawer()}
           aria-label="问 Agent 协作"
-          title="呼出侧边 Agent 协作抽屉（Ctrl+Shift+A）"
+          title="呼出右侧 AI 副驾驶协作抽屉（Ctrl+J / Ctrl+Shift+A）"
           className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border px-2 text-[11.5px] font-medium transition-colors ${
-            agentDrawerOpen || activeLease
+            copilotOpen || activeLease
               ? 'border-violet-500/45 bg-violet-500/12 text-violet-500 hover:bg-violet-500/20'
               : 'border-border/80 bg-background/70 text-muted-foreground hover:bg-accent hover:text-foreground'
           }`}
@@ -782,14 +975,18 @@ export function AppWebviewPane({
           <span className="hidden sm:inline">外部打开</span>
         </button>
 
-        <button
-          type="button"
-          onClick={handleCloseCurrentTab}
-          title="关闭应用标签"
-          className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-        >
-          <X size={14} />
-        </button>
+        {trailingChrome}
+
+        {showCloseButton && (
+          <button
+            type="button"
+            onClick={handleCloseCurrentTab}
+            title="关闭应用标签"
+            className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+          >
+            <X size={14} />
+          </button>
+        )}
 
         {isNative && desktopRenderMode === 'native' && nativeLoading && (
           <div className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] overflow-hidden bg-transparent">
@@ -915,7 +1112,7 @@ export function AppWebviewPane({
           )}
         </div>
 
-        {agentDrawerOpen && (
+        {agentDrawerOpen && !copilotOpen && (
           <AppAgentDrawer
             tab={tab}
             inCdpMode={inCdpMode}

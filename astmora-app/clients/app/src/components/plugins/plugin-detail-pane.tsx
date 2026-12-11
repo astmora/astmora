@@ -1,6 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useNavigate } from '@tanstack/react-router'
 import {
   AlertTriangle,
+  AppWindow,
   ArrowDownToLine,
   ArrowUpCircle,
   BookOpen,
@@ -8,6 +10,8 @@ import {
   ExternalLink,
   FileCode2,
   History,
+  PanelLeft,
+  Pencil,
   RefreshCw,
   ShieldCheck,
   Trash2,
@@ -15,6 +19,8 @@ import {
 } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 
+import { openExternalUrl } from '@/components/apps/api'
+import { AppTileIcon } from '@/components/apps/app-icon'
 import {
   fetchPluginMarket,
   fetchPluginDetail,
@@ -28,6 +34,7 @@ import {
   type PluginRecord,
 } from '@/components/plugins/api'
 import { MarkdownDocSection } from '@/components/markdown-doc'
+import { NavPluginModal } from '@/components/plugins/nav-plugin-modal'
 import {
   DomainIconBadge,
   originPillClass,
@@ -36,6 +43,7 @@ import {
   ToggleSwitch,
 } from '@/components/plugins/plugin-visuals'
 import { categoryLabel } from '@/lib/categories'
+import { inferPluginIconSpec, makeSidebarEntryKey } from '@/lib/sidebar-nav'
 
 /** Lenient semver-ish comparison: numeric dot segments, then string tail. */
 function compareVersions(a: string, b: string): number {
@@ -80,8 +88,10 @@ export function PluginDetailPane({
   onBack?: () => void
   onDeleted: () => void
 }) {
+  const navigate = useNavigate()
   const queryClient = useQueryClient()
   const { manifest, status } = record
+  const navEntry = status.nav_entry
   const hasConfig = manifest.config_schema.length > 0
   const unsupported = !status.enabled && !status.quick_enable_supported
 
@@ -95,6 +105,7 @@ export function PluginDetailPane({
   const [notice, setNotice] = useState('')
   const [confirmingRemove, setConfirmingRemove] = useState(false)
   const [confirmingUninstall, setConfirmingUninstall] = useState(false)
+  const [editingNavModal, setEditingNavModal] = useState(false)
 
   // Market lifecycle data (upgrade / rollback / uninstall) for market plugins.
   const marketQuery = useQuery({
@@ -136,7 +147,7 @@ export function PluginDetailPane({
   const detailQuery = useQuery({
     queryKey: ['plugin-detail', manifest.id],
     queryFn: () => fetchPluginDetail(manifest.id),
-    enabled: Boolean(manifest.has_skill_doc),
+    enabled: Boolean(manifest.has_skill_doc || manifest.has_bundled_ui),
     staleTime: 30_000,
   })
 
@@ -161,10 +172,15 @@ export function PluginDetailPane({
       }),
     onSuccess: async (res) => {
       setError('')
+      const isNavOnly = !manifest.has_skill_doc && Boolean(res.plugin.status.nav_entry)
       setNotice(
         res.plugin.status.enabled
-          ? '插件已启用，已挂载该插件的智能体即可调用'
-          : '插件已停用，不会注入智能体上下文',
+          ? isNavOnly
+            ? '导航插件已启用，左侧导航栏入口已生效'
+            : '插件已启用，已挂载该插件的智能体即可调用'
+          : isNavOnly
+            ? '导航插件已停用，左侧导航栏入口已隐藏'
+            : '插件已停用，不会注入智能体上下文',
       )
       await invalidateAll()
     },
@@ -173,6 +189,34 @@ export function PluginDetailPane({
       setError(err.message)
     },
   })
+
+  const toggleSidebarVisibilityMutation = useMutation({
+    mutationFn: (nextShow: boolean) =>
+      updateUnifiedPluginConfig(manifest.id, {
+        values: { nav_show_in_sidebar: nextShow },
+      }),
+    onSuccess: async (_res, nextShow) => {
+      setError('')
+      setNotice(nextShow ? '已固定显示在左侧导航栏' : '已从左侧导航栏隐藏（仍可通过此处打开）')
+      await invalidateAll()
+    },
+    onError: (err: Error) => {
+      setNotice('')
+      setError(err.message)
+    },
+  })
+
+  const openNavApp = () => {
+    if (!navEntry) return
+    if (navEntry.open_mode === 'external') {
+      void openExternalUrl(navEntry.url).catch(() => {})
+      return
+    }
+    void navigate({
+      to: '/ext',
+      search: { id: makeSidebarEntryKey('plugin', manifest.id) },
+    })
+  }
 
   const saveConfigMutation = useMutation({
     mutationFn: () => {
@@ -272,11 +316,15 @@ export function PluginDetailPane({
 
   const busy =
     toggleMutation.isPending ||
+    toggleSidebarVisibilityMutation.isPending ||
     saveConfigMutation.isPending ||
     refreshMutation.isPending ||
     removeMutation.isPending ||
     installVersionMutation.isPending ||
     uninstallMutation.isPending
+
+  const navIconSpec = navEntry ? inferPluginIconSpec(navEntry.icon) : null
+  const canVisualEditNav = Boolean(navEntry && manifest.origin === 'custom')
 
   const tools = manifest.tools ?? []
   const scripts = manifest.scripts ?? []
@@ -297,7 +345,22 @@ export function PluginDetailPane({
               <ChevronLeft size={16} />
             </button>
           )}
-          <DomainIconBadge category={manifest.category} origin={manifest.origin} size="sm" />
+          {navEntry && navIconSpec ? (
+            <AppTileIcon
+              size="sm"
+              item={{
+                title: navEntry.title || manifest.name,
+                kind: 'web',
+                target: navEntry.url,
+                lan_url: navEntry.lan_url || '',
+                icon_kind: navIconSpec.iconKind,
+                icon_value: navIconSpec.iconValue,
+                accent_color: navEntry.accent_color || '',
+              }}
+            />
+          ) : (
+            <DomainIconBadge category={manifest.category} origin={manifest.origin} size="sm" />
+          )}
           <div className="flex min-w-0 items-center gap-2">
             <h3 className="truncate text-sm font-medium text-foreground">{manifest.name}</h3>
             {manifest.name !== manifest.id && (
@@ -309,6 +372,32 @@ export function PluginDetailPane({
         </div>
 
         <div className="flex shrink-0 items-center gap-2">
+          {navEntry && status.enabled && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={openNavApp}
+              className="inline-flex h-7 items-center gap-1 rounded-md bg-foreground px-2.5 text-xs font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-50"
+            >
+              {navEntry.open_mode === 'external' ? (
+                <ExternalLink size={12} />
+              ) : (
+                <AppWindow size={12} />
+              )}
+              <span>{navEntry.open_mode === 'external' ? '外部打开' : '打开应用'}</span>
+            </button>
+          )}
+          {canVisualEditNav && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => setEditingNavModal(true)}
+              className="inline-flex h-7 items-center gap-1 rounded-md border border-border px-2.5 text-xs text-foreground transition-colors hover:bg-muted disabled:opacity-50"
+            >
+              <Pencil size={11.5} />
+              <span>编辑</span>
+            </button>
+          )}
           {hasConfig && !unsupported && (
             <button
               type="button"
@@ -487,7 +576,91 @@ export function PluginDetailPane({
               </div>
             )}
 
-            {(status.external_links?.length ?? 0) > 0 && (
+            {navEntry && (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border/80 bg-muted/30 px-3 py-2.5 text-xs">
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center gap-1.5 font-medium text-foreground">
+                    <PanelLeft size={13} className="shrink-0 text-muted-foreground" />
+                    <span>导航应用入口</span>
+                    {navEntry.html_entry ? (
+                      <span className="rounded bg-emerald-500/12 px-1.5 py-0.5 text-[10.5px] font-medium text-emerald-700 dark:text-emerald-300">
+                        HTML 沙箱应用
+                      </span>
+                    ) : (
+                      <span className="rounded bg-background px-1.5 py-0.5 text-[10.5px] font-normal text-muted-foreground ring-1 ring-border">
+                        {navEntry.open_mode === 'external'
+                          ? '外部浏览器'
+                          : navEntry.app_chrome
+                            ? '内嵌纯净应用'
+                            : '内嵌浏览器'}
+                      </span>
+                    )}
+                    {navEntry.lan_url && (
+                      <span className="rounded bg-emerald-500/12 px-1.5 py-0.5 text-[10.5px] font-normal text-emerald-600 dark:text-emerald-300">
+                        支持内网直连
+                      </span>
+                    )}
+                  </div>
+                  <p className="truncate font-mono text-[11px] text-muted-foreground">
+                    {navEntry.html_entry || navEntry.url}
+                  </p>
+                  {navEntry.html_entry && (navEntry.bridge_scopes?.length ?? 0) > 0 && (
+                    <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                      <span className="text-[10.5px] text-muted-foreground">已授权桥接权限：</span>
+                      {(navEntry.bridge_scopes ?? []).map((scope) => (
+                        <span
+                          key={scope}
+                          className="rounded border border-border/80 bg-background/80 px-1.5 py-0.5 font-mono text-[10px] text-foreground"
+                        >
+                          {scope}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+                <div className="flex shrink-0 items-center gap-2">
+                  {canVisualEditNav && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => setEditingNavModal(true)}
+                      className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-background px-2.5 text-[11.5px] text-foreground transition-colors hover:bg-muted disabled:opacity-50"
+                    >
+                      <Pencil size={11.5} className="text-muted-foreground" />
+                      <span>编辑</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      toggleSidebarVisibilityMutation.mutate(!navEntry.show_in_sidebar)
+                    }
+                    className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-background px-2.5 text-[11.5px] text-foreground transition-colors hover:bg-muted disabled:opacity-50"
+                  >
+                    <PanelLeft size={11.5} className="text-muted-foreground" />
+                    <span>{navEntry.show_in_sidebar ? '从侧栏隐藏' : '固定到侧栏'}</span>
+                  </button>
+                  {status.enabled && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={openNavApp}
+                      className="inline-flex h-7 items-center gap-1 rounded-md border border-border-accent bg-background px-2.5 text-[11.5px] font-medium text-foreground transition-colors hover:bg-muted disabled:opacity-50"
+                    >
+                      {navEntry.open_mode === 'external' ? (
+                        <ExternalLink size={11.5} />
+                      ) : (
+                        <AppWindow size={11.5} />
+                      )}
+                      <span>立即进入</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {(status.external_links?.length ?? 0) > 0 && !navEntry && (
               <div className="flex flex-wrap gap-2">
                 {(status.external_links ?? []).map((link) => (
                   <a
@@ -646,6 +819,16 @@ export function PluginDetailPane({
           )}
         </div>
       </div>
+      <NavPluginModal
+        open={editingNavModal}
+        editingPlugin={detailQuery.data ?? record}
+        onClose={() => setEditingNavModal(false)}
+        onSaved={() => {
+          setEditingNavModal(false)
+          setError('')
+          setNotice('导航插件配置已更新并同步至左侧导航栏')
+        }}
+      />
     </article>
   )
 }

@@ -41,6 +41,10 @@ function tauriGlobals(): TauriGlobals | null {
  */
 const DESKTOP_CONTROL_WEBVIEW_LABELS = new Set(['main'])
 
+function isAuthorizedDesktopLabel(label: string): boolean {
+  return DESKTOP_CONTROL_WEBVIEW_LABELS.has(label) || label.startsWith('remote-')
+}
+
 let desktopCommandsDenied = false
 
 /** 桥是否存在（不保证命令被授权）。 */
@@ -77,7 +81,7 @@ export function desktopBridgeState(): DesktopBridgeState {
   const label = desktopWebviewLabel()
   // 老版本外壳没有 metadata 时退回「有桥即视为可用」，仍由运行时 ACL 探测兜底。
   if (!label) return 'authorized'
-  return DESKTOP_CONTROL_WEBVIEW_LABELS.has(label) ? 'authorized' : 'restricted'
+  return isAuthorizedDesktopLabel(label) ? 'authorized' : 'restricted'
 }
 
 /** 当前上下文是否被授权调用桌面控制命令。 */
@@ -128,14 +132,31 @@ export function isWebBrowserContext(): boolean {
 }
 
 /**
+ * 当前上下文是否允许向服务端发起设备控制 / Mesh 节点管理类请求。
+ *
+ * 服务端 `web_access.rs::is_trusted_web_control_allowed` 已放开本机/内网/MoraLink 同源浏览器
+ * 以及通过 Web 访问口令认证的远程会话，仅拒绝跨站 CSRF、DNS 重绑定和未认证公网来源。
+ * 因此前端仅对以下上下文短路零请求：
+ * - 受限 Tauri 面板浏览器子 webview（`desktopBridgeState() === 'restricted'`）；
+ * - 无真实浏览器 `http:`/`https:` 页面的 SSR / 裸 Node 环境。
+ */
+export function isDeviceControlAllowedInContext(): boolean {
+  if (desktopBridgeState() === 'restricted') return false
+  if (isTauriDesktopAuthorized()) return true
+  if (typeof window === 'undefined') return false
+  const proto = window.location?.protocol
+  return proto === 'http:' || proto === 'https:'
+}
+
+/**
  * 设备控制类 API 在浏览器上下文的统一降级文案（与 403 语义保持一致，
  * 不暴露服务端内部路由细节）。
  */
 export const DEVICE_CONTROL_WEB_ONLY_HINT =
-  '设备控制仅限宿主机器本机或原生桌面端查看，当前浏览器上下文已自动跳过该请求'
+  '设备控制仅限宿主机器本机、内网同源浏览器或原生桌面端查看，当前上下文已自动跳过该请求'
 
 function assertDesktopControlContext(caller: string): void {
-  if (isWebBrowserContext()) {
+  if (!isDeviceControlAllowedInContext()) {
     // 与服务端 403 的中文语义保持一致（见 listPairedDevices 的 403 分支）。
     throw new ApiHttpError(403, `${caller}：${DEVICE_CONTROL_WEB_ONLY_HINT}`)
   }
@@ -259,14 +280,14 @@ export function activeRuntimeBaseUrl(): string {
     if (profile.mode === 'local') {
       const local = normalizeBase(profile.localUrl)
       if (local) return local
-      const envBase = normalizeBase(import.meta.env.VITE_API_BASE_URL)
+      const envBase = normalizeBase(import.meta.env?.VITE_API_BASE_URL)
       if (envBase) return envBase
       return isTauriBridgePresent() ? DEFAULT_LOCAL_URL : ''
     }
     const server = normalizeBase(profile.serverUrl)
     if (server) return server
   }
-  const envBase = normalizeBase(import.meta.env.VITE_API_BASE_URL)
+  const envBase = normalizeBase(import.meta.env?.VITE_API_BASE_URL)
   if (envBase) return envBase
   // Embedded Tauri desktop builds load from tauri://localhost or http://tauri.localhost
   // (no Vite /api proxy), so default directly to the local runtime before profile hydration.
@@ -280,7 +301,7 @@ export function localRuntimeBaseUrl(): string {
   const profile = getConnectionProfile()
   const local = normalizeBase(profile?.localUrl)
   if (local) return local
-  const envBase = normalizeBase(import.meta.env.VITE_API_BASE_URL)
+  const envBase = normalizeBase(import.meta.env?.VITE_API_BASE_URL)
   if (envBase) return envBase
   if (isTauriBridgePresent()) return DEFAULT_LOCAL_URL
   return ''
@@ -324,6 +345,17 @@ export function websocketUrl(path: string): string {
   return url.toString()
 }
 
+export function localWebsocketUrl(path: string): string {
+  const localBase = localRuntimeBaseUrl()
+  if (localBase) {
+    const url = new URL(path, localBase.replace(/^http/, 'ws'))
+    url.protocol = url.protocol === 'https:' ? 'wss' : 'ws'
+    return url.toString()
+  }
+  const protocol = location.protocol === 'https:' ? 'wss' : 'ws'
+  return new URL(`${protocol}://${location.host}${path}`).toString()
+}
+
 export type DesktopConnectionState = {
   mode: ConnectionMode
   active_base_url: string
@@ -362,6 +394,193 @@ async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Prom
     }
     throw caught
   }
+}
+
+export async function openNativeRemoteControlWindow(opts: {
+  assetId: string
+  title?: string
+  isPhone?: boolean
+  platform?: string
+  source?: string
+  display?: string
+  displayId?: number
+}): Promise<boolean> {
+  if (!isTauriDesktop() || !opts.assetId.trim()) return false
+  try {
+    await tauriInvoke<string>('open_remote_control_window', {
+      assetId: opts.assetId,
+      title: opts.title ?? null,
+      isPhone: opts.isPhone ?? false,
+      platform: opts.platform ?? null,
+      source: opts.source ?? null,
+      display: opts.display ?? null,
+      displayId: typeof opts.displayId === 'number' ? opts.displayId : null,
+    })
+    return true
+  } catch {
+    return false
+  }
+}
+
+function rawTauriInvoke<T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T> | null {
+  if (typeof window === 'undefined') return null
+  const win = window as unknown as {
+    __TAURI__?: { core?: { invoke?: (c: string, a?: Record<string, unknown>) => Promise<T> } }
+    __TAURI_INTERNALS__?: { invoke?: (c: string, a?: Record<string, unknown>) => Promise<T> }
+  }
+  const invoke = win.__TAURI__?.core?.invoke ?? win.__TAURI_INTERNALS__?.invoke
+  if (typeof invoke !== 'function') return null
+  return invoke(cmd, args)
+}
+
+export async function resizeCurrentRemoteControlWindow(
+  width: number,
+  anchorRight = false,
+): Promise<boolean> {
+  if (!isTauriBridgePresent() || !Number.isFinite(width) || width < 280) return false
+  const label = desktopWebviewLabel()
+  if (label && !isAuthorizedDesktopLabel(label)) return false
+  try {
+    const call = rawTauriInvoke<void>('resize_remote_control_window', {
+      width: Math.round(width),
+      anchorRight,
+    })
+    if (!call) return false
+    await call
+    return true
+  } catch {
+    return false
+  }
+}
+
+export async function controlCurrentDesktopWindow(
+  action:
+    | 'minimize'
+    | 'toggle_maximize'
+    | 'is_maximized'
+    | 'start_dragging'
+    | 'start_resize_se'
+    | 'pin'
+    | 'unpin'
+    | 'toggle_always_on_top'
+    | 'is_always_on_top'
+    | 'close',
+): Promise<Record<string, unknown> | null> {
+  if (!isTauriBridgePresent()) return null
+  const label = desktopWebviewLabel()
+  if (label && !isAuthorizedDesktopLabel(label)) return null
+  try {
+    const call = rawTauriInvoke<Record<string, unknown>>('desktop_window_control', { action })
+    if (call) {
+      return await call
+    }
+  } catch {
+    // Fall back to core Tauri window plugin commands below so window controls stay resilient.
+  }
+  try {
+    if (action === 'start_dragging') {
+      await rawTauriInvoke<void>('plugin:window|start_dragging')
+      return { ok: true }
+    }
+    if (action === 'start_resize_se') {
+      await rawTauriInvoke<void>('plugin:window|start_resize_dragging', { value: 'SouthEast' })
+      return { ok: true }
+    }
+    if (action === 'minimize') {
+      await rawTauriInvoke<void>('plugin:window|minimize')
+      return { ok: true }
+    }
+    if (action === 'close') {
+      await rawTauriInvoke<void>('plugin:window|close')
+      return { ok: true }
+    }
+    if (action === 'toggle_maximize') {
+      await rawTauriInvoke<void>('plugin:window|toggle_maximize')
+      const maximized = Boolean(await rawTauriInvoke<boolean>('plugin:window|is_maximized'))
+      return { ok: true, maximized }
+    }
+    if (action === 'is_maximized') {
+      const maximized = Boolean(await rawTauriInvoke<boolean>('plugin:window|is_maximized'))
+      return { maximized }
+    }
+    if (action === 'pin' || action === 'unpin') {
+      const value = action === 'pin'
+      await rawTauriInvoke<void>('plugin:window|set_always_on_top', { value })
+      return { ok: true, always_on_top: value }
+    }
+    if (action === 'toggle_always_on_top') {
+      const cur = Boolean(await rawTauriInvoke<boolean>('plugin:window|is_always_on_top'))
+      const next = !cur
+      await rawTauriInvoke<void>('plugin:window|set_always_on_top', { value: next })
+      return { ok: true, always_on_top: next }
+    }
+    if (action === 'is_always_on_top') {
+      const pinned = Boolean(await rawTauriInvoke<boolean>('plugin:window|is_always_on_top'))
+      return { always_on_top: pinned }
+    }
+  } catch {
+    return null
+  }
+  return null
+}
+
+export async function readDesktopClipboardText(): Promise<string | null> {
+  if (isTauriDesktop()) {
+    try {
+      const text = await tauriInvoke<string | null>('read_clipboard_text')
+      if (typeof text === 'string') return text
+    } catch {
+      // Fall back to Web Clipboard API below.
+    }
+  }
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.readText) {
+      return await navigator.clipboard.readText()
+    }
+  } catch {
+    // Ignore permission errors.
+  }
+  return null
+}
+
+export async function writeDesktopClipboardText(text: string): Promise<boolean> {
+  if (isTauriDesktop()) {
+    try {
+      await tauriInvoke<void>('write_clipboard_text', { text })
+      return true
+    } catch {
+      // Fall back to Web Clipboard API below.
+    }
+  }
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {
+    // Fall back to legacy execCommand copy for non-HTTPS LAN HTTP contexts.
+  }
+  if (typeof document !== 'undefined' && document.body) {
+    try {
+      const ta = document.createElement('textarea')
+      ta.value = text
+      ta.setAttribute('readonly', '')
+      ta.style.position = 'fixed'
+      ta.style.top = '-9999px'
+      ta.style.left = '-9999px'
+      ta.style.opacity = '0'
+      document.body.appendChild(ta)
+      ta.focus()
+      ta.select()
+      ta.setSelectionRange(0, text.length)
+      const copied = document.execCommand('copy')
+      document.body.removeChild(ta)
+      if (copied) return true
+    } catch {
+      // Ignore legacy clipboard fallback errors.
+    }
+  }
+  return false
 }
 
 export async function hydrateDesktopConnectionProfile(timeoutMs = 600): Promise<void> {
@@ -518,6 +737,21 @@ export type DaemonInfoView = {
   mesh_relay_url?: string | null
 }
 
+export type MeshTunStatusView = {
+  enabled: boolean
+  running: boolean
+  interface_name: string
+  mesh_ip?: string | null
+  cidr: string
+  mtu: number
+  peer_count: number
+  tx_packets: number
+  rx_packets: number
+  tx_bytes: number
+  rx_bytes: number
+  last_error?: string | null
+}
+
 export type MeshStatusView = {
   node_id: string
   device_name: string
@@ -527,6 +761,8 @@ export type MeshStatusView = {
   auth_mode?: 'anonymous' | 'account' | 'none'
   status: string
   relay_url?: string | null
+  mesh_ip?: string | null
+  tun?: MeshTunStatusView | null
   last_error?: string | null
   active_tunnels: Array<{
     node_id: string
@@ -540,6 +776,9 @@ export type MeshNodeSummary = {
   node_id: string
   account_id: string
   name: string
+  mesh_ip?: string | null
+  direct_addrs?: string[]
+  relay_url?: string | null
   os: string
   arch: string
   online: boolean
@@ -549,8 +788,116 @@ export type MeshNodeSummary = {
     full_disk?: boolean
     acp_agents?: string[]
   }
-  relation: 'self' | 'peer' | 'group_peer'
+  relation: 'self' | 'mesh_group' | 'peer' | 'group_peer'
   scopes: string[]
+  mesh_group_ids?: string[]
+}
+
+export type MeshGroupRole = 'owner' | 'admin' | 'member'
+
+export type MeshGroupMemberView = {
+  group_id: string
+  node_id: string
+  account_id: string
+  device_name?: string
+  name?: string
+  mesh_ip?: string | null
+  direct_addrs?: string[]
+  relay_url?: string | null
+  os: string
+  arch: string
+  role: MeshGroupRole
+  online: boolean
+  joined_at: string
+  last_seen_at: string
+}
+
+export type MeshGroupInviteView = {
+  id: string
+  group_id: string
+  code?: string | null
+  code_sealed?: string | null
+  invite_uri?: string | null
+  qr_svg?: string | null
+  max_uses?: number | null
+  used_count: number
+  expires_at?: string | null
+  created_at: string
+  revoked_at?: string | null
+}
+
+export type MeshGroupView = {
+  id: string
+  name: string
+  description: string
+  is_account_default: boolean
+  owner_node_id: string
+  owner_account_id: string
+  my_role: MeshGroupRole
+  member_count: number
+  online_count: number
+  members: MeshGroupMemberView[]
+  active_invite?: MeshGroupInviteView | null
+  created_at: string
+  updated_at: string
+}
+
+export type ControlInviteKind = 'one_time' | 'permanent'
+
+export type ControlInviteView = {
+  id: string
+  host_node_id: string
+  kind: ControlInviteKind
+  code?: string | null
+  code_sealed?: string | null
+  version: number
+  enabled: boolean
+  used_count: number
+  last_used_at?: string | null
+  created_at: string
+}
+
+export type ControlInvitesResponse = {
+  one_time?: ControlInviteView | null
+  permanent?: ControlInviteView | null
+}
+
+export type OutboundControlSessionView = {
+  session_id: string
+  host_node_id: string
+  host_name: string
+  host_os: string
+  host_arch: string
+  invite_kind: ControlInviteKind
+  created_at: string
+}
+
+export type InboundControlSessionView = {
+  session_id: string
+  controller_node_id: string
+  controller_name: string
+  invite_kind: ControlInviteKind
+  invite_version: number
+  connected_at: string
+  active_streams: number
+}
+
+export type HubControlSessionView = {
+  session_id: string
+  host_node_id: string
+  controller_node_id: string
+  controller_name: string
+  invite_kind: ControlInviteKind
+  invite_version: number
+  status: string
+  created_at: string
+  expires_at: string
+}
+
+export type ControlSessionsListResponse = {
+  inbound: InboundControlSessionView[]
+  outbound: OutboundControlSessionView[]
+  hub_sessions: HubControlSessionView[]
 }
 
 export type MeshGrantView = {
@@ -1354,6 +1701,28 @@ export async function fetchMeshStatus(): Promise<MeshStatusView> {
   return (await response.json()) as MeshStatusView
 }
 
+export async function setMeshTunEnabled(
+  enabled: boolean,
+  interfaceName?: string,
+): Promise<MeshTunStatusView> {
+  assertDesktopControlContext(enabled ? '开启虚拟网卡 (TUN)' : '关闭虚拟网卡 (TUN)')
+  const response = await fetch(localApiUrl('/api/mesh/tun'), {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify({
+      enabled,
+      ...(interfaceName?.trim() ? { interface_name: interfaceName.trim() } : {}),
+    }),
+  })
+  if (!response.ok) {
+    throw await readDaemonError(
+      response,
+      enabled ? '开启虚拟网卡 (TUN) 失败' : '关闭虚拟网卡 (TUN) 失败',
+    )
+  }
+  return (await response.json()) as MeshTunStatusView
+}
+
 export async function connectMeshAnonymous(input?: {
   hub_url?: string
   device_name?: string
@@ -1407,6 +1776,236 @@ export async function logoutMeshHub(): Promise<MeshStatusView> {
     throw await readDaemonError(response, '退出 Hub 登录失败')
   }
   return (await response.json()) as MeshStatusView
+}
+
+export async function unbindMeshHubAccount(): Promise<MeshStatusView> {
+  const response = await fetch(localApiUrl('/api/mesh/hub/unbind'), {
+    method: 'POST',
+    headers: { accept: 'application/json' },
+  })
+  if (!response.ok) {
+    throw await readDaemonError(response, '解绑账号失败')
+  }
+  return (await response.json()) as MeshStatusView
+}
+
+// ----------------------------------------------------------------------------
+// Multi-Group Device Mesh API
+// ----------------------------------------------------------------------------
+
+export async function listMeshGroups(): Promise<MeshGroupView[]> {
+  assertDesktopControlContext('读取 Mesh 分组列表')
+  const response = await fetch(localApiUrl('/api/mesh/groups'), {
+    headers: { accept: 'application/json' },
+    cache: 'no-store',
+  })
+  if (!response.ok) {
+    throw await readDaemonError(response, '读取 Mesh 分组列表失败')
+  }
+  const data = (await response.json()) as { groups?: MeshGroupView[] }
+  return data.groups ?? []
+}
+
+export async function updateMeshGroup(
+  groupId: string,
+  input: { name?: string; description?: string },
+): Promise<MeshGroupView> {
+  const response = await fetch(localApiUrl(`/api/mesh/groups/${encodeURIComponent(groupId)}`), {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify(input),
+  })
+  if (!response.ok) {
+    throw await readDaemonError(response, '更新 Mesh 分组失败')
+  }
+  return (await response.json()) as MeshGroupView
+}
+
+export async function createMeshGroupInvite(
+  groupId: string,
+  input?: { max_uses?: number; ttl_secs?: number; revoke_existing?: boolean },
+): Promise<MeshGroupInviteView> {
+  const response = await fetch(
+    localApiUrl(`/api/mesh/groups/${encodeURIComponent(groupId)}/invites`),
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify(input ?? { revoke_existing: true }),
+    },
+  )
+  if (!response.ok) {
+    throw await readDaemonError(response, '生成 Mesh 分组邀请码失败')
+  }
+  return (await response.json()) as MeshGroupInviteView
+}
+
+export async function revokeMeshGroupInvite(groupId: string, inviteId: string): Promise<void> {
+  const response = await fetch(
+    localApiUrl(
+      `/api/mesh/groups/${encodeURIComponent(groupId)}/invites/${encodeURIComponent(inviteId)}`,
+    ),
+    {
+      method: 'DELETE',
+      headers: { accept: 'application/json' },
+    },
+  )
+  if (!response.ok) {
+    throw await readDaemonError(response, '撤销分组邀请码失败')
+  }
+}
+
+export async function joinMeshGroupByCode(code: string): Promise<MeshGroupView> {
+  const response = await fetch(localApiUrl('/api/mesh/groups/join'), {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify({ code: code.trim() }),
+  })
+  if (!response.ok) {
+    throw await readDaemonError(response, '加入 Mesh 分组失败')
+  }
+  return (await response.json()) as MeshGroupView
+}
+
+export async function updateMeshGroupMemberRole(
+  groupId: string,
+  nodeId: string,
+  role: MeshGroupRole,
+): Promise<MeshGroupMemberView> {
+  const response = await fetch(
+    localApiUrl(
+      `/api/mesh/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(nodeId)}`,
+    ),
+    {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ role }),
+    },
+  )
+  if (!response.ok) {
+    throw await readDaemonError(response, '调整分组成员角色失败')
+  }
+  return (await response.json()) as MeshGroupMemberView
+}
+
+export async function removeMeshGroupMember(groupId: string, nodeId: string): Promise<void> {
+  const response = await fetch(
+    localApiUrl(
+      `/api/mesh/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(nodeId)}`,
+    ),
+    {
+      method: 'DELETE',
+      headers: { accept: 'application/json' },
+    },
+  )
+  if (!response.ok) {
+    throw await readDaemonError(response, '移除或退出 Mesh 分组失败')
+  }
+}
+
+// ----------------------------------------------------------------------------
+// Standalone Remote Control (Dual Invite Codes + Zero Mesh Discovery)
+// ----------------------------------------------------------------------------
+
+export async function getControlInvites(): Promise<ControlInvitesResponse> {
+  const response = await fetch(localApiUrl('/api/control/invites'), {
+    headers: { accept: 'application/json' },
+    cache: 'no-store',
+  })
+  if (!response.ok) {
+    throw await readDaemonError(response, '读取远控邀请码失败')
+  }
+  return (await response.json()) as ControlInvitesResponse
+}
+
+export async function refreshControlInvite(kind: ControlInviteKind): Promise<ControlInviteView> {
+  const response = await fetch(localApiUrl('/api/control/invites/refresh'), {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify({ kind }),
+  })
+  if (!response.ok) {
+    throw await readDaemonError(response, '刷新远控邀请码失败')
+  }
+  return (await response.json()) as ControlInviteView
+}
+
+export async function setControlInviteEnabled(
+  kind: ControlInviteKind,
+  enabled: boolean,
+): Promise<ControlInviteView> {
+  const response = await fetch(localApiUrl('/api/control/invites'), {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify({ kind, enabled }),
+  })
+  if (!response.ok) {
+    throw await readDaemonError(response, '更新远控邀请码状态失败')
+  }
+  return (await response.json()) as ControlInviteView
+}
+
+export async function connectControlByCode(code: string): Promise<OutboundControlSessionView> {
+  const response = await fetch(localApiUrl('/api/control/connect-code'), {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify({ code: code.trim() }),
+  })
+  if (!response.ok) {
+    throw await readDaemonError(response, '远控邀请码连接失败')
+  }
+  const data = (await response.json()) as { session: OutboundControlSessionView }
+  return data.session
+}
+
+export async function listControlSessions(): Promise<ControlSessionsListResponse> {
+  const response = await fetch(localApiUrl('/api/control/sessions'), {
+    headers: { accept: 'application/json' },
+    cache: 'no-store',
+  })
+  if (!response.ok) {
+    throw await readDaemonError(response, '读取远控会话列表失败')
+  }
+  return (await response.json()) as ControlSessionsListResponse
+}
+
+export async function closeControlSession(sessionId: string): Promise<void> {
+  const response = await fetch(
+    localApiUrl(`/api/control/sessions/${encodeURIComponent(sessionId)}`),
+    {
+      method: 'DELETE',
+      headers: { accept: 'application/json' },
+    },
+  )
+  if (!response.ok) {
+    throw await readDaemonError(response, '断开远控会话失败')
+  }
+}
+
+export async function invokeControlSessionAction(
+  sessionId: string,
+  action: string,
+  params: Record<string, unknown> = {},
+): Promise<Record<string, unknown>> {
+  const response = await fetch(
+    localApiUrl(`/api/control/sessions/${encodeURIComponent(sessionId)}/invoke`),
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ action, params, ai: false }),
+    },
+  )
+  const body = (await response.json().catch(() => null)) as {
+    result?: Record<string, unknown>
+    error?: string
+  } | null
+  if (!response.ok) {
+    throw new Error(body?.error || `执行远控指令 ${action} 失败`)
+  }
+  return body?.result ?? {}
+}
+
+export function controlEventsSseUrl(): string {
+  return localApiUrl('/api/control/events')
 }
 
 export async function listMeshNodes(): Promise<MeshNodeSummary[]> {
@@ -1766,4 +2365,227 @@ export async function switchToSavedHost(
   }
   notifySpaceSwitched()
   return targetUrl
+}
+
+// ============================================================================
+// Mesh Network Management (Exit Node, Subnet Router & Jump Port Forwards)
+// ============================================================================
+
+export type MeshTrafficSnapshot = {
+  active_connections: number
+  total_connections: number
+  bytes_tx: number
+  bytes_rx: number
+  last_error?: string | null
+}
+
+export type ExitNetworkConfig = {
+  advertise_exit: boolean
+  advertise_routes: string[]
+  accept_routes: boolean
+  allow_jump_lan: boolean
+  exit_proxy_enabled: boolean
+  exit_proxy_bind: string
+  exit_proxy_port: number
+  exit_node_id?: string | null
+  auto_select_exit: boolean
+  bypass_lan: boolean
+  bypass_china_ips: boolean
+  exclude_routes: string[]
+}
+
+export type ExitNetworkPatch = {
+  advertise_exit?: boolean
+  advertise_routes?: string[]
+  accept_routes?: boolean
+  allow_jump_lan?: boolean
+  exit_proxy_enabled?: boolean
+  exit_proxy_bind?: string
+  exit_proxy_port?: number
+  exit_node_id?: string | null
+  auto_select_exit?: boolean
+  bypass_lan?: boolean
+  bypass_china_ips?: boolean
+  exclude_routes?: string[]
+}
+
+export type ExitNodeCandidateView = {
+  node_id: string
+  name: string
+  os: string
+  arch: string
+  online: boolean
+  advertise_exit: boolean
+  allow_jump_lan: boolean
+  advertise_routes: string[]
+  active: boolean
+}
+
+export type ActiveSubnetRouteView = {
+  cidr: string
+  node_id: string
+  node_name: string
+  active: boolean
+  skipped_local_conflict: boolean
+}
+
+export type JumpRuleKind = 'tcp_forward' | 'proxy'
+
+export type MeshJumpRuleView = {
+  id: string
+  name: string
+  kind: JumpRuleKind
+  jump_node_id: string
+  jump_node_name: string
+  local_bind: string
+  local_port: number
+  remote_host?: string | null
+  remote_port?: number | null
+  enabled: boolean
+  created_at: string
+  jump_node_online: boolean
+  active: boolean
+  bound_addr?: string | null
+  traffic: MeshTrafficSnapshot
+  start_error?: string | null
+}
+
+export type MeshNetworkStatusView = {
+  ok: boolean
+  mesh_ready: boolean
+  self_node_id: string
+  config: ExitNetworkConfig
+  effective_exit_node_id?: string | null
+  effective_exit_node_name?: string | null
+  proxy_active: boolean
+  proxy_addr?: string | null
+  proxy_traffic: MeshTrafficSnapshot
+  inbound_traffic: MeshTrafficSnapshot
+  local_physical_subnets: string[]
+  available_exit_nodes: ExitNodeCandidateView[]
+  active_subnet_routes: ActiveSubnetRouteView[]
+  jump_rules: MeshJumpRuleView[]
+  last_error?: string | null
+}
+
+export type CreateJumpRuleInput = {
+  name?: string
+  kind: JumpRuleKind
+  jump_node_id: string
+  jump_node_name?: string
+  local_bind?: string
+  local_port?: number
+  remote_host?: string
+  remote_port?: number
+  enabled?: boolean
+}
+
+export type UpdateJumpRuleInput = {
+  name?: string
+  jump_node_id?: string
+  jump_node_name?: string
+  local_bind?: string
+  local_port?: number
+  remote_host?: string
+  remote_port?: number
+  enabled?: boolean
+}
+
+export type MeshNetworkProbeResult = {
+  ok: boolean
+  rtt_ms: number
+  resolved_addr?: string | null
+}
+
+export async function fetchMeshNetworkStatus(): Promise<MeshNetworkStatusView> {
+  assertDesktopControlContext('读取网络管理状态')
+  const response = await fetch(localApiUrl('/api/mesh/network/status'), {
+    headers: { accept: 'application/json' },
+    cache: 'no-store',
+  })
+  if (!response.ok) {
+    throw await readDaemonError(response, '读取网络管理状态失败')
+  }
+  return (await response.json()) as MeshNetworkStatusView
+}
+
+export async function updateMeshExitNetwork(
+  patch: ExitNetworkPatch,
+): Promise<MeshNetworkStatusView> {
+  assertDesktopControlContext('更新出口网络配置')
+  const response = await fetch(localApiUrl('/api/mesh/network/exit'), {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify(patch),
+  })
+  if (!response.ok) {
+    throw await readDaemonError(response, '更新出口网络配置失败')
+  }
+  return (await response.json()) as MeshNetworkStatusView
+}
+
+export async function createMeshJumpRule(
+  input: CreateJumpRuleInput,
+): Promise<MeshNetworkStatusView> {
+  assertDesktopControlContext('创建内网跳板规则')
+  const response = await fetch(localApiUrl('/api/mesh/network/jump'), {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify(input),
+  })
+  if (!response.ok) {
+    throw await readDaemonError(response, '创建跳板规则失败')
+  }
+  return (await response.json()) as MeshNetworkStatusView
+}
+
+export async function updateMeshJumpRule(
+  id: string,
+  input: UpdateJumpRuleInput,
+): Promise<MeshNetworkStatusView> {
+  assertDesktopControlContext('更新内网跳板规则')
+  const response = await fetch(localApiUrl(`/api/mesh/network/jump/${encodeURIComponent(id)}`), {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify(input),
+  })
+  if (!response.ok) {
+    throw await readDaemonError(response, '更新跳板规则失败')
+  }
+  return (await response.json()) as MeshNetworkStatusView
+}
+
+export async function deleteMeshJumpRule(id: string): Promise<MeshNetworkStatusView> {
+  assertDesktopControlContext('删除内网跳板规则')
+  const response = await fetch(localApiUrl(`/api/mesh/network/jump/${encodeURIComponent(id)}`), {
+    method: 'DELETE',
+    headers: { accept: 'application/json' },
+  })
+  if (!response.ok) {
+    throw await readDaemonError(response, '删除跳板规则失败')
+  }
+  return (await response.json()) as MeshNetworkStatusView
+}
+
+export async function probeMeshNetworkTarget(input: {
+  jump_node_id: string
+  host: string
+  port: number
+  purpose?: 'jump' | 'exit'
+}): Promise<MeshNetworkProbeResult> {
+  assertDesktopControlContext('探测跳板连通性')
+  const response = await fetch(localApiUrl('/api/mesh/network/probe'), {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify({
+      jump_node_id: input.jump_node_id,
+      host: input.host.trim(),
+      port: input.port,
+      purpose: input.purpose ?? 'jump',
+    }),
+  })
+  if (!response.ok) {
+    throw await readDaemonError(response, '跳板连通性测试失败')
+  }
+  return (await response.json()) as MeshNetworkProbeResult
 }

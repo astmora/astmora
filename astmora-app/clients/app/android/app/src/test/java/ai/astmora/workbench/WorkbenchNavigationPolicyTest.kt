@@ -17,7 +17,7 @@ class WorkbenchNavigationPolicyTest {
 
     @Test
     fun selectingASectionAlwaysLandsOnThatSection() {
-        val state = WorkbenchNavState(section = WorkbenchSection.Issues)
+        val state = WorkbenchNavState(section = WorkbenchSection.Contacts)
         for (target in WorkbenchSection.entries) {
             val next = reduceNav(state, WorkbenchNavAction.SelectSection(target))
             assertEquals("点击『$target』必须落在『$target』页", target, next.section)
@@ -28,18 +28,18 @@ class WorkbenchNavigationPolicyTest {
     fun repeatedClicksOnTheSameTabNeverDrift() {
         var state = WorkbenchNavState(section = WorkbenchSection.Messages)
         repeat(5) {
-            state = reduceNav(state, WorkbenchNavAction.SelectSection(WorkbenchSection.Issues))
+            state = reduceNav(state, WorkbenchNavAction.SelectSection(WorkbenchSection.Contacts))
         }
-        assertEquals(WorkbenchSection.Issues, state.section)
+        assertEquals(WorkbenchSection.Contacts, state.section)
     }
 
     @Test
     fun switchingCoreSectionsResetsTheReturnStack() {
         val opened = reduceNav(
-            WorkbenchNavState(section = WorkbenchSection.Issues),
-            WorkbenchNavAction.OpenOverlayFrom(WorkbenchSection.Issues),
+            WorkbenchNavState(section = WorkbenchSection.Contacts),
+            WorkbenchNavAction.OpenOverlayFrom(WorkbenchSection.Contacts),
         )
-        assertEquals(WorkbenchSection.Issues, opened.returnSection)
+        assertEquals(WorkbenchSection.Contacts, opened.returnSection)
         val switched = reduceNav(opened, WorkbenchNavAction.SelectSection(WorkbenchSection.Files))
         assertEquals(WorkbenchSection.Files, switched.section)
         assertNull("核心页切换必须重置详情回退来源栈", switched.returnSection)
@@ -48,8 +48,8 @@ class WorkbenchNavigationPolicyTest {
     @Test
     fun openingChatFromAnotherSectionResetsTheReturnStack() {
         val opened = reduceNav(
-            WorkbenchNavState(section = WorkbenchSection.Issues),
-            WorkbenchNavAction.OpenOverlayFrom(WorkbenchSection.Issues),
+            WorkbenchNavState(section = WorkbenchSection.Contacts),
+            WorkbenchNavAction.OpenOverlayFrom(WorkbenchSection.Contacts),
         )
         val afterChat = reduceNav(opened, WorkbenchNavAction.OpenAgent("agent-1"))
         assertEquals(WorkbenchSection.Messages, afterChat.section)
@@ -62,13 +62,13 @@ class WorkbenchNavigationPolicyTest {
     @Test
     fun overlayBackReturnsToTheOriginatingCoreSection() {
         val state = reduceNav(
-            WorkbenchNavState(section = WorkbenchSection.Issues),
-            WorkbenchNavAction.OpenOverlayFrom(WorkbenchSection.Issues),
+            WorkbenchNavState(section = WorkbenchSection.Contacts),
+            WorkbenchNavAction.OpenOverlayFrom(WorkbenchSection.Contacts),
         )
         assertEquals(WorkbenchSection.Messages, state.section) // 浮层宿主在消息页
-        assertEquals(WorkbenchSection.Issues, state.returnSection)
+        assertEquals(WorkbenchSection.Contacts, state.returnSection)
         val back = reduceNav(state, WorkbenchNavAction.ReturnToSource)
-        assertEquals("从服务通知 Back 应回『问题』列表", WorkbenchSection.Issues, back.section)
+        assertEquals("从服务通知 Back 应回『问题』列表", WorkbenchSection.Contacts, back.section)
         assertNull(back.returnSection)
         assertFalse(back.chatOpen)
     }

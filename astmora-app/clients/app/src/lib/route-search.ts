@@ -1,7 +1,6 @@
 import { parseSettingsTab, type SettingsTab } from './settings-tabs.ts'
 
 export type PluginWorkspaceTab = 'plugins' | 'market' | 'blueprints' | 'mcp'
-export type KanbanMode = 'topology' | 'board' | 'list' | 'runtime'
 
 export type MessagesRouteSearch = {
   agent: string
@@ -18,6 +17,8 @@ export type PluginsRouteSearch = {
   tab?: PluginWorkspaceTab
   agent?: string
   name?: string
+  plugin?: string
+  create?: 'nav' | 'skill' | 'external'
 }
 
 export type SettingsRouteSearch = {
@@ -35,30 +36,21 @@ export type AppsRouteSearch = {
   group?: string
 }
 
-export type ProjectsRouteSearch = {
-  workspace?: string
-  project?: string
-  view?: string
-  task?: string
-  section?: string
-}
-
-export type KanbanRouteSearch = {
-  mode?: KanbanMode
-  project?: string
-  task?: string
+export type ExtRouteSearch = {
+  id?: string
 }
 
 export type RouteSearchMap = {
   '/': MessagesRouteSearch
   '/home': Record<string, never>
   '/apps': AppsRouteSearch
+  '/ext': ExtRouteSearch
   '/contacts': ContactsRouteSearch
   '/credentials': Record<string, never>
   '/plugins': PluginsRouteSearch
   '/library': Record<string, never>
-  '/kanban': KanbanRouteSearch
-  '/projects': ProjectsRouteSearch
+  '/world': Record<string, never>
+  '/remote-control': Record<string, never>
   '/settings': SettingsRouteSearch
   '/files': FilesRouteSearch
 }
@@ -139,11 +131,26 @@ export function validatePluginsSearch(search: Record<string, unknown>): PluginsR
   const tab = parsePluginTab(search.tab)
   const agent = parseSkillAgent(search.agent)
   const name = parseSkillQueryName(search.name)
+  const plugin =
+    typeof search.plugin === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(search.plugin.trim())
+      ? search.plugin.trim()
+      : ''
+  const create =
+    search.create === 'nav' || search.create === 'skill' || search.create === 'external'
+      ? search.create
+      : undefined
   return {
     ...(tab ? { tab } : {}),
     ...(agent ? { agent } : {}),
     ...(name ? { name } : {}),
+    ...(plugin ? { plugin } : {}),
+    ...(create ? { create } : {}),
   }
+}
+
+export function validateExtSearch(search: Record<string, unknown>): ExtRouteSearch {
+  const id = typeof search.id === 'string' ? search.id.trim() : ''
+  return id && /^(plugin|app):[A-Za-z0-9._-]{1,128}$/.test(id) ? { id } : {}
 }
 
 export function validateSettingsSearch(search: Record<string, unknown>): SettingsRouteSearch {
@@ -174,46 +181,18 @@ export function validateAppsSearch(search: Record<string, unknown>): AppsRouteSe
   }
 }
 
-export function validateProjectsSearch(search: Record<string, unknown>): ProjectsRouteSearch {
-  return {
-    ...(typeof search.workspace === 'string' && search.workspace
-      ? { workspace: search.workspace }
-      : {}),
-    ...(typeof search.project === 'string' && search.project ? { project: search.project } : {}),
-    ...(typeof search.view === 'string' && search.view ? { view: search.view } : {}),
-    ...(typeof search.task === 'string' && search.task ? { task: search.task } : {}),
-    ...(typeof search.section === 'string' && search.section ? { section: search.section } : {}),
-  }
-}
-
-export function validateKanbanSearch(search: Record<string, unknown>): KanbanRouteSearch {
-  const mode =
-    search.mode === 'topology' ||
-    search.mode === 'board' ||
-    search.mode === 'list' ||
-    search.mode === 'runtime'
-      ? search.mode
-      : undefined
-  const project = typeof search.project === 'string' ? search.project.trim() : ''
-  const task = typeof search.task === 'string' ? search.task.trim() : ''
-  return {
-    ...(mode ? { mode } : {}),
-    ...(project ? { project } : {}),
-    ...(task ? { task } : {}),
-  }
-}
-
 export function resolveKeepAliveRouteKey(pathname: string): KeepAliveRouteKey | null {
   const trimmed = pathname.trim()
   if (trimmed === '' || trimmed === '/') return '/'
   if (trimmed === '/home' || trimmed.startsWith('/home/')) return '/home'
   if (trimmed === '/apps' || trimmed.startsWith('/apps/')) return '/apps'
+  if (trimmed === '/ext' || trimmed.startsWith('/ext/')) return '/ext'
   if (trimmed === '/contacts' || trimmed.startsWith('/contacts/')) return '/contacts'
   if (trimmed === '/credentials' || trimmed.startsWith('/credentials/')) return '/credentials'
   if (trimmed === '/plugins' || trimmed.startsWith('/plugins/')) return '/plugins'
   if (trimmed === '/library' || trimmed.startsWith('/library/')) return '/library'
-  if (trimmed === '/kanban' || trimmed.startsWith('/kanban/')) return '/kanban'
-  if (trimmed === '/projects' || trimmed.startsWith('/projects/')) return '/projects'
+  if (trimmed === '/world' || trimmed.startsWith('/world/')) return '/world'
+  if (trimmed === '/remote-control' || trimmed.startsWith('/remote-control/')) return '/remote-control'
   if (trimmed === '/settings' || trimmed.startsWith('/settings/')) return '/settings'
   if (trimmed === '/files' || trimmed.startsWith('/files/')) return '/files'
   return null
@@ -238,10 +217,8 @@ export function validateRouteSearchForKey<K extends KeepAliveRouteKey>(
       return validateFilesSearch(record) as RouteSearchMap[K]
     case '/apps':
       return validateAppsSearch(record) as RouteSearchMap[K]
-    case '/kanban':
-      return validateKanbanSearch(record) as RouteSearchMap[K]
-    case '/projects':
-      return validateProjectsSearch(record) as RouteSearchMap[K]
+    case '/ext':
+      return validateExtSearch(record) as RouteSearchMap[K]
     default:
       return {} as RouteSearchMap[K]
   }

@@ -15,6 +15,7 @@ import {
   Monitor,
   MoreHorizontal,
   Palette,
+  PanelLeft,
   Pencil,
   Pin,
   PinOff,
@@ -401,12 +402,8 @@ export function AppsScreen() {
         const path = item.target.trim() || '/home'
         if (path === '/files') {
           void navigate({ to: '/files', search: { path: '', client: '' } })
-        } else if (path === '/kanban') {
-          void navigate({ to: '/kanban', search: {} })
         } else if (path === '/contacts') {
           void navigate({ to: '/contacts', search: { agent: '' } })
-        } else if (path === '/projects') {
-          void navigate({ to: '/projects', search: {} })
         } else if (path === '/plugins') {
           void navigate({ to: '/plugins', search: {} })
         } else if (path === '/library') {
@@ -512,6 +509,17 @@ export function AppsScreen() {
         pinned: !item.pinned,
       })
       showToast(item.pinned ? `已取消置顶：${item.title}` : `已置顶到顶部常用栏：${item.title}`)
+      await refreshState()
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '操作失败', true)
+    }
+  }
+
+  const handleToggleSidebarPin = async (item: AppItem) => {
+    try {
+      const next = !item.pin_to_sidebar
+      await updateAppItem(item.id, { pin_to_sidebar: next })
+      showToast(next ? `已将「${item.title}」固定到左侧导航栏` : `已从左侧导航栏移除「${item.title}」`)
       await refreshState()
     } catch (err) {
       showToast(err instanceof Error ? err.message : '操作失败', true)
@@ -1686,6 +1694,19 @@ export function AppsScreen() {
                 <span>置顶到常用栏</span>
               </>
             )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              const target = contextMenu.item
+              setContextMenu(null)
+              void handleToggleSidebarPin(target)
+            }}
+            className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-accent"
+          >
+            <PanelLeft size={13} className="text-muted-foreground" />
+            <span>{contextMenu.item.pin_to_sidebar ? '取消固定左侧导航栏' : '固定到左侧导航栏'}</span>
           </button>
 
           <div className="my-1 h-px bg-border" />

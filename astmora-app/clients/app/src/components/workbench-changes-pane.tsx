@@ -19,10 +19,11 @@ import {
   discardWorktree,
   getCheckpointDiff,
   getWorktreeDiff,
-  listCheckpoints,
+  listCheckpointsState,
   listWorktrees,
   mergeWorktree,
   rewindCheckpoint,
+  undoLastRewind,
   type CheckpointSummary,
   type GitDiffFile,
   type WorktreeRecord,
@@ -153,7 +154,7 @@ export function WorkbenchChangesPane({
 
   const checkpointsQuery = useQuery({
     queryKey: ['checkpoints', agentId, sessionId],
-    queryFn: () => listCheckpoints(agentId, sessionId),
+    queryFn: () => listCheckpointsState(agentId, sessionId),
     enabled: Boolean(agentId && sessionId) && visible,
     staleTime: 8_000,
   })
@@ -162,7 +163,8 @@ export function WorkbenchChangesPane({
   const openWorktreesCount = worktrees.filter(
     (w) => w.status === 'active' || w.status === 'ready_for_review',
   ).length
-  const checkpoints = checkpointsQuery.data ?? []
+  const checkpoints = checkpointsQuery.data?.checkpoints ?? []
+  const rewindUndo = checkpointsQuery.data?.rewindUndo ?? null
 
   async function refreshAll() {
     setError('')
@@ -273,12 +275,34 @@ export function WorkbenchChangesPane({
           (report.deleted_files.length > 0
             ? `，删除 ${report.deleted_files.length} 个新建文件`
             : '') +
-          (report.chat_rewound ? '（对话已同步退回）' : ''),
+          (report.chat_rewound ? '（对话已同步退回）' : '') +
+          (report.undo_available ? ' · 已自动保留回滚前备份' : ''),
       )
       await queryClient.invalidateQueries({ queryKey: ['checkpoints', agentId, sessionId] })
       onRewound?.()
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : '回滚快照失败')
+    } finally {
+      setBusyKey('')
+    }
+  }
+
+  async function handleUndoRewind() {
+    setBusyKey('undo-rewind')
+    setError('')
+    setNotice('')
+    try {
+      const report = await undoLastRewind(agentId, sessionId)
+      const restoredLabel = `还原 ${report.restored_files.length} 个文件`
+      const deletedLabel =
+        report.deleted_files.length > 0 ? `，清理 ${report.deleted_files.length} 个文件` : ''
+      setNotice(
+        `已恢复回滚前的文件改动：${restoredLabel}${deletedLabel}，恢复 ${report.restored_checkpoints} 个回合快照`,
+      )
+      await queryClient.invalidateQueries({ queryKey: ['checkpoints', agentId, sessionId] })
+      onRewound?.()
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : '恢复回滚前文件失败')
     } finally {
       setBusyKey('')
     }
@@ -505,15 +529,38 @@ export function WorkbenchChangesPane({
             <Loader2 size={13} className="animate-spin" />
             <span>正在加载回合快照…</span>
           </div>
-        ) : checkpoints.length === 0 ? (
-          <div className="rounded-lg border border-dashed border-border p-3 text-xs leading-5 text-muted-foreground">
-            <p className="font-medium text-foreground/90">当前窗口暂无回合文件快照</p>
-            <p className="mt-1">
-              当智能体使用文件编辑或终端改动代码并完成回合后，每轮会自动记录前后差异快照，支持在此审阅 Diff 并一键回滚文件。
-            </p>
-          </div>
         ) : (
-          checkpoints.map((cp) => {
+          <>
+            {rewindUndo && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border-accent bg-card px-2.5 py-2 text-[11px]">
+                <div className="min-w-0 flex-1">
+                  <p className="font-medium text-foreground">
+                    上次已回滚，已自动保留回滚前备份
+                  </p>
+                  <p className="mt-0.5 text-[10.5px] text-muted-foreground tabular-nums">
+                    涉及 {rewindUndo.file_count} 个文件 · {rewindUndo.checkpoint_count} 个回合快照
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={busyKey === 'undo-rewind'}
+                  onClick={() => void handleUndoRewind()}
+                  className="inline-flex h-6 shrink-0 items-center gap-1 rounded border border-border-accent bg-secondary/70 px-2 text-[11px] font-medium text-foreground transition-colors hover:bg-muted disabled:opacity-40"
+                >
+                  <RotateCcw size={11} />
+                  <span>{busyKey === 'undo-rewind' ? '正在恢复…' : '恢复回滚前文件'}</span>
+                </button>
+              </div>
+            )}
+            {checkpoints.length === 0 ? (
+              <div className="rounded-lg border border-dashed border-border p-3 text-xs leading-5 text-muted-foreground">
+                <p className="font-medium text-foreground/90">当前窗口暂无回合文件快照</p>
+                <p className="mt-1">
+                  当智能体使用文件编辑或终端改动代码并完成回合后，每轮会自动记录前后差异快照，支持在此审阅 Diff 并一键回滚文件。
+                </p>
+              </div>
+            ) : (
+              checkpoints.map((cp) => {
             const expanded = expandedCpId === cp.id
             const confirming = confirmRewindId === cp.id
             const isBusy = busyKey === `rewind:${cp.id}`
@@ -615,7 +662,9 @@ export function WorkbenchChangesPane({
                 )}
               </div>
             )
-          })
+              })
+            )}
+          </>
         )}
       </div>
     </div>

@@ -1,10 +1,12 @@
 import { useQuery } from '@tanstack/react-query'
 import {
+  ExternalLink,
   Eye,
   Hand,
   Laptop,
   Loader2,
   Maximize2,
+  Minimize2,
   Minus,
   MousePointerClick,
   PanelRight,
@@ -26,9 +28,10 @@ import { fetchMoraLinkStatus } from '@/components/moralink-plugin-card'
 import {
   VirtualScreenStage,
   type VirtualScreenStageHandle,
+  type VirtualScreenStats,
   type VirtualScreenStatus,
 } from '@/components/virtual-screen-stage'
-import { fetchMoraLinkAssets } from '@/components/workbench-virtual-screen-pane'
+import { fetchScreenDevices } from '@/components/workbench-virtual-screen-pane'
 import {
   DESKTOP_STATUSBAR_HEIGHT_PX,
   useStatusBarVisible,
@@ -38,16 +41,23 @@ import {
   clampPipSize,
   closeVirtualScreenPip,
   dockVirtualScreenToWorkbench,
+  ensureVirtualScreenPipOrientation,
   isPhoneAsset,
   isScreenCapableAsset,
+  openVirtualScreenPip,
+  resolvePipSizeForKind,
   setVirtualScreenPipGeometry,
   setVirtualScreenPipMinimized,
+  setVirtualScreenPipPosition,
   setVirtualScreenTarget,
   updateVirtualScreenPrefs,
   useVirtualScreenState,
   type AndroidVirtualSession,
   type DesktopControlState,
+  type DesktopDisplayInfo,
+  type MoraLinkScreenAsset,
 } from '@/lib/virtual-screen-store'
+import { isTauriDesktop } from '@/server-base'
 
 export function GlobalVirtualScreenPip() {
   const state = useVirtualScreenState()
@@ -59,9 +69,12 @@ export function GlobalVirtualScreenPip() {
     h: typeof window !== 'undefined' ? window.innerHeight : 800,
   }))
   const [streamStatus, setStreamStatus] = useState<VirtualScreenStatus>('idle')
+  const [stats, setStats] = useState<VirtualScreenStats>({ fps: 0, kbps: 0, backend: 'none' })
   const [controlState, setControlState] = useState<DesktopControlState | null>(null)
+  const [displays, setDisplays] = useState<DesktopDisplayInfo[]>([])
   const [virtualSessions, setVirtualSessions] = useState<AndroidVirtualSession[]>([])
   const [textDraft, setTextDraft] = useState('')
+  const [expanded, setExpanded] = useState(false)
 
   useEffect(() => {
     if (!state.pipOpen || typeof window === 'undefined') return
@@ -79,33 +92,82 @@ export function GlobalVirtualScreenPip() {
     retry: false,
   })
 
+  const mlEnabled = statusQuery.data?.supported !== false && Boolean(statusQuery.data?.enabled)
+
   const assetsQuery = useQuery({
-    queryKey: ['moralink-screen-assets'],
-    queryFn: () => fetchMoraLinkAssets(false),
-    enabled: state.pipOpen && statusQuery.data?.supported !== false && Boolean(statusQuery.data?.enabled),
+    queryKey: ['control-screen-assets', mlEnabled],
+    queryFn: () => fetchScreenDevices(false, mlEnabled),
+    enabled: state.pipOpen,
     staleTime: 8_000,
     retry: false,
   })
 
   const screenAssets = useMemo(
-    () => (assetsQuery.data?.assets ?? []).filter(isScreenCapableAsset),
-    [assetsQuery.data?.assets],
+    () => (assetsQuery.data ?? []).filter(isScreenCapableAsset),
+    [assetsQuery.data],
   )
 
-  const activeAsset = useMemo(() => {
-    if (screenAssets.length === 0) return null
-    return screenAssets.find((a) => a.id === state.assetId) ?? screenAssets[0]
-  }, [screenAssets, state.assetId])
+  const activeAsset = useMemo<MoraLinkScreenAsset | null>(() => {
+    const matched = screenAssets.find((a) => a.id === state.assetId)
+    if (matched) return matched
+    if (state.assetHint && state.assetHint.id === state.assetId) {
+      const hint = state.assetHint
+      return {
+        id: hint.id,
+        kind: hint.isPhone ? 'phone' : 'desktop',
+        name: hint.name || hint.id,
+        alias: hint.name || hint.id,
+        host_platform: hint.platform ?? (hint.isPhone ? 'android' : null),
+        online: true,
+        source: hint.source ?? 'control',
+        h264_supported: true,
+        actions: [{ name: 'screen.capture' }],
+      }
+    }
+    return screenAssets[0] ?? null
+  }, [screenAssets, state.assetHint, state.assetId])
+
+  const isPhone = isPhoneAsset(activeAsset)
+
+  // Self-heal mismatched orientation (e.g. legacy localStorage carrying a 280x500 Phone size onto a Desktop).
+  useEffect(() => {
+    if (!state.pipOpen || !activeAsset) return
+    ensureVirtualScreenPipOrientation(isPhone)
+  }, [activeAsset, isPhone, state.pipOpen])
+
+  useEffect(() => {
+    if (!state.pipOpen) {
+      setExpanded(false)
+      setDisplays([])
+    }
+  }, [state.pipOpen])
 
   if (!state.pipOpen) return null
 
-  const isPhone = isPhoneAsset(activeAsset)
-  const bottomInset = statusBarVisible && viewport.w >= 768 ? DESKTOP_STATUSBAR_HEIGHT_PX : 0
+  const isMobileViewport = viewport.w < 640
+  const bottomInset = statusBarVisible && viewport.w >= 768 ? DESKTOP_STATUSBAR_HEIGHT_PX : isMobileViewport ? 60 : 0
+  const effectivePreferredSize = resolvePipSizeForKind(state.pipSize, isPhone)
   const fallbackPos = {
-    x: Math.max(12, viewport.w - state.pipSize.width - 20),
-    y: Math.max(12, viewport.h - state.pipSize.height - 20 - bottomInset),
+    x: Math.max(12, viewport.w - effectivePreferredSize.width - 20),
+    y: Math.max(12, viewport.h - effectivePreferredSize.height - 20 - bottomInset),
   }
-  const rect = clampPipRect(state.pipPosition ?? fallbackPos, state.pipSize, viewport.w, viewport.h)
+  const baseRect = clampPipRect(state.pipPosition ?? fallbackPos, effectivePreferredSize, viewport.w, viewport.h - bottomInset)
+  const rect =
+    expanded || isMobileViewport
+      ? (() => {
+          const marginX = isMobileViewport ? 8 : Math.max(20, Math.round(viewport.w * 0.04))
+          const marginY = isMobileViewport ? 8 : Math.max(20, Math.round(viewport.h * 0.04))
+          const width = Math.max(240, viewport.w - marginX * 2)
+          const height = Math.max(220, viewport.h - marginY * 2 - bottomInset)
+          return {
+            position: { x: marginX, y: marginY },
+            size: { width, height },
+          }
+        })()
+      : baseRect
+  const isNarrowPip = rect.size.width < 380
+  const isCompactStream = rect.size.width < 520
+  const desktopNative = isTauriDesktop()
 
   const targetLabel = isPhone
     ? state.displayId > 0
@@ -166,7 +228,8 @@ export function GlobalVirtualScreenPip() {
   }
 
   const startHeaderDrag = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if ((e.target as HTMLElement).closest('button')) return
+    if (expanded || isMobileViewport) return
+    if ((e.target as HTMLElement).closest('button, select')) return
     e.preventDefault()
     const handle = e.currentTarget
     const startX = e.clientX
@@ -185,7 +248,8 @@ export function GlobalVirtualScreenPip() {
         window.innerWidth,
         window.innerHeight,
       )
-      setVirtualScreenPipGeometry(next.position, next.size)
+      // Update position only so dragging never locks or overwrites Desktop/Phone saved sizes.
+      setVirtualScreenPipPosition(next.position)
     }
     const onUp = () => {
       handle.removeEventListener('pointermove', onMove)
@@ -198,6 +262,7 @@ export function GlobalVirtualScreenPip() {
   }
 
   const startCornerResize = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (expanded || isMobileViewport) return
     e.preventDefault()
     e.stopPropagation()
     const handle = e.currentTarget
@@ -220,7 +285,7 @@ export function GlobalVirtualScreenPip() {
         window.innerHeight - originPos.y,
       )
       const clamped = clampPipRect(originPos, sized, window.innerWidth, window.innerHeight)
-      setVirtualScreenPipGeometry(clamped.position, clamped.size)
+      setVirtualScreenPipGeometry(clamped.position, clamped.size, isPhone)
     }
     const onUp = () => {
       handle.removeEventListener('pointermove', onMove)
@@ -257,35 +322,62 @@ export function GlobalVirtualScreenPip() {
       }}
       className="fixed z-40 flex flex-col overflow-hidden rounded-xl border border-border/90 bg-zinc-950 shadow-2xl ring-1 ring-black/20"
     >
-      {/* Draggable Header Bar */}
+      {/* Draggable Header Bar — right action cluster stays shrink-0 so Close (X) is never clipped */}
       <div
         onPointerDown={startHeaderDrag}
-        className="flex h-8 shrink-0 cursor-move items-center gap-1.5 border-b border-zinc-800 bg-zinc-900/95 px-2 text-zinc-100 select-none"
+        className={`flex h-9 shrink-0 items-center justify-between gap-1.5 border-b border-zinc-800 bg-zinc-900/95 px-2 text-zinc-100 select-none ${
+          expanded || isMobileViewport ? '' : 'cursor-move'
+        }`}
       >
-        <span
-          className={`size-2 shrink-0 rounded-full ${
-            streamStatus === 'live'
-              ? 'bg-emerald-500'
-              : streamStatus === 'connecting'
-                ? 'bg-amber-400 animate-pulse'
-                : streamStatus === 'error'
-                  ? 'bg-red-500'
-                  : 'bg-zinc-500'
-          }`}
-        />
-        {isPhone ? (
-          <Smartphone size={12.5} className="shrink-0 text-zinc-400" />
-        ) : (
-          <Laptop size={12.5} className="shrink-0 text-zinc-400" />
-        )}
-        <span className="min-w-0 truncate text-xs font-medium">
-          {activeAsset?.name ?? (state.assetId || '虚拟屏')}
-        </span>
-        <span className="shrink-0 rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">
-          {targetLabel}
-        </span>
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+          <span
+            className={`size-2 shrink-0 rounded-full ${
+              streamStatus === 'live'
+                ? 'bg-emerald-500'
+                : streamStatus === 'connecting'
+                  ? 'bg-amber-400 animate-pulse'
+                  : streamStatus === 'error'
+                    ? 'bg-red-500'
+                    : 'bg-zinc-500'
+            }`}
+          />
+          {isPhone ? (
+            <Smartphone size={12.5} className="shrink-0 text-zinc-400" />
+          ) : (
+            <Laptop size={12.5} className="shrink-0 text-zinc-400" />
+          )}
+          <span className="min-w-0 truncate text-xs font-medium">
+            {activeAsset?.name ?? (state.assetId || '虚拟屏')}
+          </span>
+          {!isNarrowPip && (
+            !isPhone && displays.length > 1 ? (
+              <select
+                aria-label="切换远端显示器"
+                value={state.display}
+                onChange={(e) => setVirtualScreenTarget({ display: e.target.value })}
+                className="h-5 max-w-[96px] shrink-0 rounded border border-zinc-700 bg-zinc-800 px-1 font-mono text-[10px] text-zinc-200 outline-none"
+              >
+                <option value="auto">主屏</option>
+                {displays.map((d, idx) => (
+                  <option key={d.name} value={d.name}>
+                    {d.is_virtual ? `虚拟${idx + 1}` : d.primary ? '主屏' : d.name.replace(/^\\\\\.\\/, '')}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <span className="shrink-0 rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">
+                {targetLabel}
+              </span>
+            )
+          )}
+          {!isNarrowPip && streamStatus === 'live' && (
+            <span className="shrink-0 rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300 tabular-nums">
+              {stats.fps > 0 ? `${stats.fps}fps` : '静止'}
+            </span>
+          )}
+        </div>
 
-        <div className="ml-auto flex shrink-0 items-center gap-0.5">
+        <div className="flex shrink-0 items-center gap-0.5">
           {!isPhone && activeAsset && (
             <button
               type="button"
@@ -297,14 +389,14 @@ export function GlobalVirtualScreenPip() {
                   isHumanTakeover ? '' : '小窗人工接管',
                 )
               }
-              className={`inline-flex h-5.5 items-center gap-1 rounded px-1.5 text-[10px] font-medium ${
+              className={`inline-flex h-6 items-center gap-1 rounded px-1.5 text-[10px] font-medium ${
                 isHumanTakeover
                   ? 'bg-amber-500/20 text-amber-300'
                   : 'bg-zinc-800 text-zinc-300 hover:bg-zinc-700'
               }`}
             >
               <Hand size={10.5} />
-              <span>{isHumanTakeover ? '交还' : '接管'}</span>
+              {!isNarrowPip && <span>{isHumanTakeover ? '交还' : '接管'}</span>}
             </button>
           )}
 
@@ -321,6 +413,38 @@ export function GlobalVirtualScreenPip() {
             {state.interactive ? <MousePointerClick size={12} /> : <Eye size={12} />}
           </button>
 
+          {activeAsset && (
+            <button
+              type="button"
+              title={desktopNative ? '弹出为原生独立窗口' : '在新标签页打开全功能远控'}
+              onClick={() =>
+                openVirtualScreenPip({
+                  assetId: activeAsset.id,
+                  name: activeAsset.name || activeAsset.alias,
+                  platform: activeAsset.host_platform ?? undefined,
+                  source: activeAsset.source,
+                  display: state.display,
+                  displayId: state.displayId,
+                  isPhone,
+                })
+              }
+              className="inline-flex size-6 items-center justify-center rounded text-zinc-300 hover:bg-zinc-800 hover:text-white"
+            >
+              <ExternalLink size={12} />
+            </button>
+          )}
+
+          {!isMobileViewport && (
+            <button
+              type="button"
+              title={expanded ? '还原小窗尺寸' : '页内放大'}
+              onClick={() => setExpanded((v) => !v)}
+              className="inline-flex size-6 items-center justify-center rounded text-zinc-300 hover:bg-zinc-800 hover:text-white"
+            >
+              {expanded ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
+            </button>
+          )}
+
           <button
             type="button"
             title="收起为胶囊"
@@ -330,22 +454,24 @@ export function GlobalVirtualScreenPip() {
             <Minus size={12.5} />
           </button>
 
-          <button
-            type="button"
-            title="收回至右侧工作台"
-            onClick={() => dockVirtualScreenToWorkbench()}
-            className="inline-flex size-6 items-center justify-center rounded text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
-          >
-            <PanelRight size={12.5} />
-          </button>
+          {viewport.w >= 768 && (
+            <button
+              type="button"
+              title="收回至右侧工作台"
+              onClick={() => dockVirtualScreenToWorkbench()}
+              className="inline-flex size-6 items-center justify-center rounded text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+            >
+              <PanelRight size={12.5} />
+            </button>
+          )}
 
           <button
             type="button"
             title="关闭小窗"
             onClick={() => closeVirtualScreenPip()}
-            className="inline-flex size-6 items-center justify-center rounded text-zinc-400 hover:bg-red-500/20 hover:text-red-300"
+            className="inline-flex size-6 items-center justify-center rounded text-zinc-300 hover:bg-red-500/25 hover:text-red-200"
           >
-            <X size={12.5} />
+            <X size={13} />
           </button>
         </div>
       </div>
@@ -359,12 +485,19 @@ export function GlobalVirtualScreenPip() {
           displayId={state.displayId}
           fps={state.fps}
           quality={state.quality}
+          bitrateMbps={isPhone ? 8 : 16}
           interactive={state.interactive}
           active={state.pipOpen && !state.pipMinimized}
-          compact
-          onControlChange={(ctrl) => setControlState(ctrl)}
+          compact={isCompactStream}
+          onControlChange={(ctrl, nextDisplays) => {
+            setControlState(ctrl)
+            if (Array.isArray(nextDisplays)) {
+              setDisplays(nextDisplays)
+            }
+          }}
           onVirtualSessionsChange={setVirtualSessions}
           onStatusChange={setStreamStatus}
+          onStatsChange={setStats}
         />
       ) : (
         <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-4 text-center text-xs text-zinc-400">
@@ -374,7 +507,7 @@ export function GlobalVirtualScreenPip() {
               <span>正在连接虚拟屏设备…</span>
             </>
           ) : (
-            <span>未检测到在线屏幕设备，请检查 MoraLink 连接</span>
+            <span>未检测到在线屏幕设备，请检查设备连接状态</span>
           )}
         </div>
       )}
@@ -454,12 +587,14 @@ export function GlobalVirtualScreenPip() {
         )}
       </div>
 
-      {/* Bottom-right resize handle */}
-      <div
-        onPointerDown={startCornerResize}
-        title="拖拽调整小窗大小"
-        className="absolute right-0 bottom-0 z-10 size-4 cursor-nwse-resize touch-none after:absolute after:right-1 after:bottom-1 after:size-2 after:border-r-2 after:border-b-2 after:border-zinc-500"
-      />
+      {/* Bottom-right resize handle (hidden in expanded/mobile mode) */}
+      {!expanded && !isMobileViewport && (
+        <div
+          onPointerDown={startCornerResize}
+          title="拖拽调整小窗大小"
+          className="absolute right-0 bottom-0 z-10 size-4 cursor-nwse-resize touch-none after:absolute after:right-1 after:bottom-1 after:size-2 after:border-r-2 after:border-b-2 after:border-zinc-500"
+        />
+      )}
     </section>
   )
 }

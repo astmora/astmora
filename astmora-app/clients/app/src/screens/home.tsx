@@ -555,12 +555,8 @@ export function Home() {
       void navigate({ to: '/files', search: { path: '', client: '' } })
     } else if (item.target === '/contacts') {
       void navigate({ to: '/contacts', search: { agent: '' } })
-    } else if (item.target === '/kanban') {
-      void navigate({ to: '/kanban', search: {} })
     } else if (item.target === '/') {
       void navigate({ to: '/', search: { agent: '', window: '' } })
-    } else if (item.target === '/projects') {
-      void navigate({ to: '/projects', search: {} })
     } else if (isLegacyDevicesRoutePath(item.target)) {
       void navigate({ to: '/settings', search: { tab: 'devices' } })
     } else if (item.target === '/settings') {
@@ -822,7 +818,7 @@ export function Home() {
 
               <button
                 type="button"
-                onClick={() => void navigate({ to: '/projects', search: {} })}
+                onClick={() => void navigate({ to: '/apps', search: {} })}
                 className="home-sub-card flex flex-col justify-between p-3.5 text-left"
               >
                 <div className="flex items-center justify-between">
@@ -1371,7 +1367,7 @@ export function Home() {
                     }
                     onNavigate={(path) =>
                       path === '/projects'
-                        ? void navigate({ to: '/projects', search: {} })
+                        ? void navigate({ to: '/apps', search: {} })
                         : path === '/devices'
                           ? void navigate({ to: '/settings', search: { tab: 'devices' } })
                           : void navigate({ to: path })

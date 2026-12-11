@@ -3,18 +3,15 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 
 import {
+  buildFlatWindowTabs,
+  classifySystemInjectedMessage,
   formatCompactSessionLabel,
   isGroupChatWindow,
   isHubMindWindow,
   isSystemCreatedWindow,
-  partitionSessionWindows,
 } from './src/lib/chat-chrome.ts'
 
 const triadSource = readFileSync(new URL('./src/components/triad-panel.tsx', import.meta.url), 'utf8')
-const activitySource = readFileSync(
-  new URL('./src/components/live-activity-strip.tsx', import.meta.url),
-  'utf8',
-)
 const messagesSource = readFileSync(new URL('./src/screens/messages.tsx', import.meta.url), 'utf8')
 
 test('formatCompactSessionLabel extracts #N badges from issue prefixes cleanly', () => {
@@ -139,50 +136,6 @@ test('classifies group, system-created, and archived windows into separate bucke
     isSystemCreatedWindow({ id: 'bg-hub-mind-1', title: '后台巡检' }, 'proj-astmora'),
     true,
   )
-
-  const open = [
-    { id: 'main', title: '', status: 'active', updatedAt: '2026-12-08T01:00:00Z' },
-    { id: 'chat-manual-old', title: '较早会话', status: 'active', updatedAt: '2026-12-07T10:00:00Z' },
-    { id: 'chat-manual-new', title: '最新自建会话', status: 'active', updatedAt: '2026-12-08T02:00:00Z' },
-    { id: 'chat-sys-idle', title: '[Plan Deduction] 计划推演', status: 'active', updatedAt: '2026-12-08T01:30:00Z' },
-    { id: 'chat-sys-run', title: '[Task #1 · server] 运行中任务', status: 'running', updatedAt: '2026-12-07T09:00:00Z' },
-    { id: 'group-lgrp_old', title: '群聊接待主窗口 · 较早群', status: 'active', updatedAt: '2026-12-07T08:00:00Z' },
-    { id: 'group-lgrp_new', title: '对外群聊 · 最新群', status: 'active', updatedAt: '2026-12-08T02:10:00Z' },
-    { id: 'wecom-group-run', title: '企业微信 · group:wrLive', status: 'running', updatedAt: '2026-12-06T08:00:00Z' },
-  ]
-  const archived = [
-    { id: 'chat-old-1', title: '[Issue #70] 较早归档', status: 'closed', closedAt: '2026-12-06T00:00:00Z' },
-    { id: 'chat-old-2', title: '[Issue #71] 最新归档', status: 'closed', closedAt: '2026-12-07T12:00:00Z' },
-  ]
-
-  const resArchived = partitionSessionWindows(open, archived, 'chat-old-2', 'proj-astmora')
-  assert.equal(resArchived.mainWindow?.id, 'main')
-  assert.deepEqual(resArchived.userWindows.map((w) => w.id), ['chat-manual-new', 'chat-manual-old'])
-  assert.deepEqual(resArchived.manualWindows.map((w) => w.id), ['main', 'chat-manual-new', 'chat-manual-old'])
-  // Running items first, then newest updatedAt descending
-  assert.deepEqual(resArchived.activeSystemWindows.map((w) => w.id), ['chat-sys-run', 'chat-sys-idle'])
-  assert.deepEqual(resArchived.groupWindows.map((w) => w.id), [
-    'wecom-group-run',
-    'group-lgrp_new',
-    'group-lgrp_old',
-  ])
-  assert.deepEqual(resArchived.archivedList.map((w) => w.id), ['chat-old-2', 'chat-old-1'])
-  assert.equal(resArchived.activeArchivedWindow?.id, 'chat-old-2')
-  assert.equal(resArchived.activeMainChild, null)
-  assert.equal(resArchived.activeGroupWindow, null)
-  assert.equal(resArchived.activeUserWindow, null)
-
-  const resGroup = partitionSessionWindows(open, archived, 'group-lgrp_new', 'proj-astmora')
-  assert.equal(resGroup.activeGroupWindow?.id, 'group-lgrp_new')
-  assert.equal(resGroup.activeMainChild, null)
-  assert.equal(resGroup.activeUserWindow, null)
-  assert.equal(resGroup.activeArchivedWindow, null)
-
-  const resUser = partitionSessionWindows(open, archived, 'chat-manual-old', 'proj-astmora')
-  assert.equal(resUser.activeUserWindow?.id, 'chat-manual-old')
-  assert.equal(resUser.activeGroupWindow, null)
-  assert.equal(resUser.activeMainChild, null)
-  assert.equal(resUser.activeArchivedWindow, null)
 })
 
 test('TriadWindowHeaderBar defaults drawer closed and caps drawer height while preserving actions', () => {
@@ -194,15 +147,8 @@ test('TriadWindowHeaderBar defaults drawer closed and caps drawer height while p
   assert.match(triadSource, /触发接力/)
 })
 
-test('LiveActivityStrip defaults multi-item drawer collapsed and avoids wrapping activity rows', () => {
-  assert.match(activitySource, /const \[expanded, setExpanded\] = useState\(false\)/)
-  assert.doesNotMatch(activitySource, /flex-wrap/)
-  assert.match(activitySource, /<span>查看<\/span>/)
-  assert.match(activitySource, /<span>\{stopping \? '停止中' : '停止'\}<\/span>/)
-  assert.match(activitySource, /aria-expanded=\{expanded\}/)
-})
-
-test('messages screen uses 4-slot category dropdown switchers in main -> group -> user -> archived order', () => {
+test('messages screen tiles open top-level windows flat and folds children under their parent tab', () => {
+  assert.match(messagesSource, /buildFlatWindowTabs\(/)
   assert.match(messagesSource, /formatCompactSessionLabel\(/)
   assert.match(messagesSource, /data-session=/)
 
@@ -210,25 +156,15 @@ test('messages screen uses 4-slot category dropdown switchers in main -> group -
   const barEnd = messagesSource.indexOf('aria-label="助理档案与提醒"', barStart)
   assert.ok(barStart !== -1 && barEnd > barStart)
   const barRegion = messagesSource.slice(barStart, barEnd)
-  const mainPos = barRegion.indexOf('aria-label="主会话与系统窗口"')
-  const groupPos = barRegion.indexOf('aria-label="群聊窗口"')
-  const userPos = barRegion.indexOf('aria-label="用户会话"')
+  const flatTabsPos = barRegion.indexOf('tabs.map((tab)')
   const archivedPos = barRegion.indexOf('aria-label="归档窗口"')
   const plusPos = barRegion.indexOf('aria-label="新建会话"')
-  assert.ok(
-    mainPos !== -1 &&
-      groupPos > mainPos &&
-      userPos > groupPos &&
-      archivedPos > userPos &&
-      plusPos > archivedPos,
-  )
-  // Main dropdown no longer embeds an archived segmented sub-tab or "活跃窗口" header
-  const mainMenuRegion = barRegion.slice(mainPos, groupPos)
-  assert.doesNotMatch(mainMenuRegion, /归档窗口/)
-  assert.doesNotMatch(mainMenuRegion, /活跃窗口/)
-  // Main session pill and dropdown display the agent nickname (mainSessionLabel) rather than hardcoded 主会话
-  assert.match(mainMenuRegion, /\{mainSessionLabel\}/)
-  assert.doesNotMatch(mainMenuRegion, />主会话</)
+  assert.ok(flatTabsPos !== -1 && archivedPos > flatTabsPos && plusPos > archivedPos)
+  assert.doesNotMatch(barRegion, /aria-label="主会话与系统窗口"/)
+  assert.match(barRegion, /aria-label="子窗口列表"/)
+  assert.match(barRegion, /text: mainSessionLabel/)
+  assert.match(barRegion, /\{parentCompact\.text\}/)
+  assert.doesNotMatch(barRegion, />主会话</)
 })
 
 test('desktop titlebar tab titles prioritize agent nickname via cleanAgentName', () => {
@@ -244,19 +180,7 @@ test('shell no longer renders the top RemoteSpaceBanner strip', () => {
   assert.doesNotMatch(shellSource, /<RemoteSpaceBanner\s*\/>/)
 })
 
-test('TriadHeaderStrip renders independent window tabs matching regular session tabs', () => {
-  const stripStart = triadSource.indexOf('export function TriadHeaderStrip')
-  const stripEnd = triadSource.indexOf('function phaseLabelZh')
-  assert.ok(stripStart !== -1 && stripEnd > stripStart)
-  const stripSource = triadSource.slice(stripStart, stripEnd)
-
-  assert.match(stripSource, /className="flex shrink-0 items-center gap-1"/)
-  assert.doesNotMatch(stripSource, /bg-muted\/40 p-0\.5/)
-  assert.match(stripSource, /inline-flex h-7 flex-none items-center gap-1\.5 rounded-md px-2 text-\[12\.5px\]/)
-  assert.match(stripSource, /bg-muted font-medium text-foreground ring-1 ring-border\/70/)
-})
-
-test('per-agent Evolution state machine lives in RightWorkbench without group-chat shell', () => {
+test('RightWorkbench no longer exposes per-agent Evolution tab (unified in Hub)', () => {
   const workbenchSource = readFileSync(
     new URL('./src/components/right-workbench.tsx', import.meta.url),
     'utf8',
@@ -265,45 +189,162 @@ test('per-agent Evolution state machine lives in RightWorkbench without group-ch
     new URL('./src/components/group-chat-pane.tsx', import.meta.url),
     'utf8',
   )
-  assert.match(workbenchSource, /'evolution'/)
-  assert.match(workbenchSource, /<AgentEvolutionPanel/)
-  assert.match(triadSource, /export function AgentEvolutionPanel/)
+  assert.doesNotMatch(workbenchSource, /'evolution'/)
+  assert.doesNotMatch(workbenchSource, /<AgentEvolutionPanel/)
+  assert.doesNotMatch(messagesSource, /打开复盘状态机/)
   assert.doesNotMatch(messagesSource, /TriadGroupJumpButton/)
   assert.doesNotMatch(groupPaneSource, /StateMachineThreadFeed/)
   assert.doesNotMatch(groupPaneSource, /新建状态机协作群/)
 })
 
-test('hub fixed brain windows get 常驻脑 badges, pin in canonical order, and hide close X button', () => {
-  assert.equal(isHubMindWindow({ id: 'mind-tactical' }), true)
-  assert.equal(isHubMindWindow({ id: 'mind-ops' }), true)
-  assert.equal(isHubMindWindow({ id: 'mind-strategy' }), true)
+test('hub fixed back brain window stays pinned and hides close X button', () => {
+  assert.equal(isHubMindWindow({ id: 'brain-ops' }), true)
+  assert.equal(isHubMindWindow({ id: 'brain-research' }), false)
+  assert.equal(isHubMindWindow({ id: 'brain-dispatch' }), false)
+  assert.equal(isHubMindWindow({ id: 'brain-action' }), false)
+  assert.equal(isHubMindWindow({ id: 'brain-forge' }), false)
   assert.equal(isHubMindWindow({ id: 'main' }), false)
   assert.equal(isHubMindWindow({ id: 'chat-123' }), false)
 
-  assert.deepEqual(formatCompactSessionLabel('统筹调度脑 · 短期计划与工单派发'), {
-    badge: '常驻脑',
-    text: '统筹调度脑 · 短期计划与工单派发',
-    full: '统筹调度脑 · 短期计划与工单派发',
-  })
+  assert.equal(
+    classifySystemInjectedMessage('[主脑调度指令 · `dir_1`]\n标题：测试\n目标：调研')?.badge,
+    '主脑指令',
+  )
+  assert.equal(
+    classifySystemInjectedMessage('[事件 · 执行脑回报汇总]\n以下 1 项待汇报')?.badge,
+    '执行脑汇报',
+  )
 
-  const open = [
-    { id: 'main', title: '主会话', status: 'active', updatedAt: '2026-12-08T01:00:00Z' },
-    { id: 'chat-manual', title: '手动会话', status: 'active', updatedAt: '2026-12-08T03:00:00Z' },
-    { id: 'chat-sys', title: '[Task #9] 普通后台任务', status: 'running', updatedAt: '2026-12-08T05:00:00Z' },
-    { id: 'mind-strategy', title: '战略反思脑 · 深度复盘与长期探索', status: 'active', updatedAt: '2026-12-08T02:00:00Z' },
-    { id: 'mind-ops', title: '守门自愈脑 · 审批代决与故障自愈', status: 'active', updatedAt: '2026-12-08T02:30:00Z' },
-    { id: 'mind-tactical', title: '统筹调度脑 · 短期计划与工单派发', status: 'active', updatedAt: '2026-12-08T01:30:00Z' },
-  ]
-  const part = partitionSessionWindows(open, [], 'mind-ops', 'intelligence-hub')
-  assert.deepEqual(part.userWindows.map((w) => w.id), ['chat-manual'])
-  assert.deepEqual(part.activeSystemWindows.map((w) => w.id), [
-    'mind-tactical',
-    'mind-ops',
-    'mind-strategy',
-    'chat-sys',
-  ])
-  assert.equal(part.activeMainChild?.item.id, 'mind-ops')
   assert.match(messagesSource, /!isHubMindWindow\(item\) && closing !== item\.id/)
+})
+
+test('buildFlatWindowTabs tiles top-level windows (incl. brain-ops) flat and folds child windows under their parent tab', () => {
+  const open = [
+    { id: 'main', title: '主会话', status: 'active', updatedAt: '2026-12-11T01:00:00Z' },
+    {
+      id: 'chat-a',
+      title: '前端研发会话',
+      status: 'active',
+      updatedAt: '2026-12-11T03:00:00Z',
+    },
+    {
+      id: 'group-1',
+      title: '群聊接待主窗口 · 开发群',
+      status: 'running',
+      updatedAt: '2026-12-11T02:00:00Z',
+    },
+    {
+      id: 'wecom-group-2',
+      title: '企业微信 · group:ops',
+      status: 'active',
+      updatedAt: '2026-12-11T02:30:00Z',
+    },
+    {
+      id: 'brain-ops',
+      title: '后台',
+      status: 'active',
+      parentSessionId: 'main',
+      sessionKind: 'background',
+      updatedAt: '2026-12-11T01:30:00Z',
+    },
+    {
+      id: 'bg-evolve-proposer-1',
+      title: 'Autonomy Evolution Proposer',
+      status: 'running',
+      parentSessionId: 'main',
+      sessionKind: 'background',
+      updatedAt: '2026-12-11T04:15:00Z',
+    },
+    {
+      id: 'fork-back',
+      title: '后台并发调研分支',
+      status: 'running',
+      parentSessionId: 'brain-ops',
+      sessionKind: 'fork',
+      updatedAt: '2026-12-11T04:12:00Z',
+    },
+    {
+      id: 'fork-main',
+      title: '调研主会话上下文',
+      status: 'running',
+      parentSessionId: 'main',
+      sessionKind: 'fork',
+      updatedAt: '2026-12-11T04:00:00Z',
+    },
+    {
+      id: 'fork-chat-1',
+      title: '前端子分支 1',
+      status: 'active',
+      parentSessionId: 'chat-a',
+      sessionKind: 'fork',
+      updatedAt: '2026-12-11T04:10:00Z',
+    },
+    {
+      id: 'fork-chat-nested',
+      title: '嵌套孙分支',
+      status: 'running',
+      parentSessionId: 'fork-chat-1',
+      sessionKind: 'fork',
+      updatedAt: '2026-12-11T04:20:00Z',
+    },
+    {
+      id: 'fork-group-1',
+      title: '群聊分叉诊断',
+      status: 'active',
+      parentSessionId: 'group-1',
+      sessionKind: 'fork',
+      updatedAt: '2026-12-11T04:05:00Z',
+    },
+    {
+      id: 'fork-orphan',
+      title: '父已关闭的孤立分支',
+      status: 'active',
+      parentSessionId: 'closed-parent',
+      sessionKind: 'fork',
+      updatedAt: '2026-12-11T01:40:00Z',
+    },
+  ]
+  const archived = [
+    { id: 'closed-parent', title: '已关闭父会话', status: 'closed', closedAt: '2026-12-11T01:00:00Z' },
+  ]
+
+  const res = buildFlatWindowTabs(open, archived, 'fork-chat-nested', 'intelligence-hub')
+
+  // `main` first, fixed `brain-ops` (`后台`) second even with legacy parentSessionId, then running/newest top-level tabs.
+  assert.deepEqual(
+    res.tabs.map((t) => t.window.id),
+    ['main', 'brain-ops', 'group-1', 'chat-a', 'wecom-group-2', 'fork-orphan'],
+  )
+  assert.equal(res.tabs[0].isMain, true)
+  assert.equal(res.tabs[0].isBackBrain, false)
+  assert.deepEqual(
+    res.tabs[0].children.map((c) => `${c.item.id}@${c.depth}`),
+    ['fork-main@1'],
+  )
+  assert.equal(res.tabs[0].runningChildCount, 1)
+
+  assert.equal(res.tabs[1].isBackBrain, true)
+  assert.deepEqual(
+    res.tabs[1].children.map((c) => `${c.item.id}@${c.depth}`),
+    ['bg-evolve-proposer-1@1', 'fork-back@1'],
+  )
+  assert.equal(res.tabs[1].runningChildCount, 2)
+
+  const groupTab = res.tabs.find((t) => t.window.id === 'group-1')
+  assert.deepEqual(
+    groupTab?.children.map((c) => `${c.item.id}@${c.depth}`),
+    ['fork-group-1@1'],
+  )
+
+  const chatTab = res.tabs.find((t) => t.window.id === 'chat-a')
+  assert.deepEqual(
+    chatTab?.children.map((c) => `${c.item.id}@${c.depth}`),
+    ['fork-chat-1@1', 'fork-chat-nested@2'],
+  )
+  assert.equal(chatTab?.activeChild?.item.id, 'fork-chat-nested')
+  assert.equal(chatTab?.runningChildCount, 1)
+  assert.equal(res.archivedList.length, 1)
+  assert.equal(res.activeArchivedWindow, null)
 })
 
 test('mobile chat header exposes direct new-session button, displays active session title, and allows optional-title creation while busy', () => {
@@ -337,4 +378,22 @@ test('mobile chat header exposes direct new-session button, displays active sess
   assert.match(apiSource, /explicitTitle \|\|\s*goalText \|\|/)
   assert.match(apiSource, /fallbackSessionTitle/)
   assert.match(apiSource, /\.\.\.\(cleanTitle \? \{ title: cleanTitle \} : \{\}\)/)
+})
+
+test('messages screen no longer renders the top LiveActivityStrip banner', () => {
+  assert.doesNotMatch(messagesSource, /<LiveActivityStrip\b/)
+})
+
+test('HubBrainsFloatingPill scopes forks and brains to activeSessionId so blank windows do not show main tasks', () => {
+  const pillSource = readFileSync(
+    new URL('./src/components/home/hub-brains-pill.tsx', import.meta.url),
+    'utf8',
+  )
+  assert.match(pillSource, /function forkBelongsToSession/)
+  assert.match(pillSource, /isMainSession\s*=\s*!normalizedSession/)
+  assert.match(pillSource, /isBackBrainSession\s*=\s*normalizedSession === 'brain-ops'/)
+  assert.match(pillSource, /parent_session_id/)
+  assert.match(pillSource, /const scopedForks = allForks\.filter/)
+  assert.match(pillSource, /const scopedBrains = isMainSession \|\| isBackBrainSession \? allBrains : \[\]/)
+  assert.doesNotMatch(pillSource, /data\?\.active_count/)
 })

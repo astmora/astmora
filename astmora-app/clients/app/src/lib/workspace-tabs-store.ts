@@ -104,6 +104,12 @@ export function defaultRouteDisplayInfo(
   }
   if (pathname.startsWith('/home')) return { title: '首页' }
   if (pathname.startsWith('/apps')) return { title: '应用' }
+  if (pathname.startsWith('/remote-control')) return { title: '远程控制' }
+  if (pathname.startsWith('/ext')) {
+    const rawId = typeof search.id === 'string' ? search.id.trim() : ''
+    const label = rawId.includes(':') ? rawId.slice(rawId.indexOf(':') + 1) : rawId
+    return { title: label || '导航应用' }
+  }
   if (pathname.startsWith('/contacts')) return { title: '通讯录' }
   if (pathname.startsWith('/files')) {
     const p = typeof search.path === 'string' ? search.path.trim() : ''
@@ -116,6 +122,7 @@ export function defaultRouteDisplayInfo(
     if (mode === 'runtime') return { title: '全局看板 · 全局态势' }
     return { title: '全局看板' }
   }
+  if (pathname.startsWith('/world')) return { title: '数字世界' }
   if (pathname.startsWith('/projects')) return { title: '项目管理' }
   if (pathname.startsWith('/library')) return { title: '资料库' }
   if (pathname.startsWith('/plugins')) return { title: '插件与能力' }

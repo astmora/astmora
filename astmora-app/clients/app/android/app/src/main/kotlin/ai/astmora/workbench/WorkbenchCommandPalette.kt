@@ -298,7 +298,6 @@ internal enum class PaletteDestination {
     Plugins,
     Contacts,
     Files,
-    Issues,
     Settings,
 }
 
@@ -339,7 +338,6 @@ internal fun CommandPaletteDialog(
             Triple(PaletteDestination.Plugins, "插件与官方市场", "安装插件、角色模板与 MCP 服务"),
             Triple(PaletteDestination.Contacts, "通讯录", "管理智能体成员、记忆与插件配置"),
             Triple(PaletteDestination.Files, "工作区文件", "浏览、编辑与上传本机或远端文件"),
-            Triple(PaletteDestination.Issues, "问题与优化", "工作台任务看板与关联追踪"),
             Triple(PaletteDestination.Settings, "设置与配置中心", "服务器节点、渠道密钥、外观与悬浮球"),
         ).filter { (_, title, desc) ->
             needle.isEmpty() ||
@@ -490,7 +488,6 @@ internal fun CommandPaletteDialog(
                             PaletteDestination.Plugins -> R.drawable.ic_lucide_sparkles
                             PaletteDestination.Contacts -> R.drawable.ic_lucide_users
                             PaletteDestination.Files -> R.drawable.ic_lucide_folder
-                            PaletteDestination.Issues -> R.drawable.ic_lucide_circle_dot
                             PaletteDestination.Settings -> R.drawable.ic_lucide_settings
                         }
                         Row(

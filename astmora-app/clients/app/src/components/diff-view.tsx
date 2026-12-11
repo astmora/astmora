@@ -162,7 +162,7 @@ export function DiffBlock({
   )
 }
 
-function CodeBlock({
+export function CodeBlock({
   path,
   language,
   code,

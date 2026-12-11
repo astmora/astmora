@@ -34,6 +34,20 @@ export type PluginManifest = {
   scripts?: string[]
   has_skill_doc?: boolean
   has_remote_service?: boolean
+  has_bundled_ui?: boolean
+}
+
+export type PluginNavEntry = {
+  url: string
+  html_entry?: string
+  bridge_scopes?: string[]
+  lan_url?: string
+  title?: string
+  icon?: string
+  open_mode: 'embed' | 'external'
+  show_in_sidebar: boolean
+  app_chrome: boolean
+  accent_color?: string
 }
 
 export type PluginStatusSnapshot = {
@@ -49,6 +63,7 @@ export type PluginStatusSnapshot = {
   attention_count: number
   quick_enable_supported: boolean
   external_links?: { label: string; url: string }[]
+  nav_entry?: PluginNavEntry
   config_values: Record<string, unknown>
   error?: string
 }
@@ -57,6 +72,16 @@ export type PluginRecord = {
   manifest: PluginManifest
   status: PluginStatusSnapshot
   skill_body?: string
+  html_body?: string
+}
+
+export type BundledPluginUiResponse = {
+  ok: boolean
+  plugin_id: string
+  entry: string
+  html: string
+  sha256: string
+  bridge_scopes: string[]
 }
 
 export type PluginSummaryStats = {
@@ -137,6 +162,8 @@ export type UpsertSkillPluginPayload = {
   tools: string[]
   body: string
   config_schema?: PluginConfigField[]
+  nav_entry?: PluginNavEntry
+  html_body?: string
 }
 
 export async function fetchPlugins(): Promise<PluginsListResponse> {
@@ -162,6 +189,20 @@ export async function fetchPluginDetail(id: string): Promise<PluginRecord> {
     throw new Error(payload?.error || '读取插件详情失败')
   }
   return payload.plugin
+}
+
+export async function fetchPluginUiBundle(id: string): Promise<BundledPluginUiResponse> {
+  const response = await fetch(apiUrl(`/api/plugins/${encodeURIComponent(id)}/ui`), {
+    headers: { accept: 'application/json' },
+    cache: 'no-store',
+  })
+  const payload = (await response.json().catch(() => null)) as
+    | (BundledPluginUiResponse & { error?: string })
+    | null
+  if (!response.ok || !payload?.ok || typeof payload.html !== 'string') {
+    throw new Error(payload?.error || '无法加载 HTML 插件界面')
+  }
+  return payload
 }
 
 export async function updateUnifiedPluginConfig(

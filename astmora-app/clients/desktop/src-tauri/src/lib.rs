@@ -15,6 +15,7 @@ mod pet;
 #[cfg(target_os = "linux")]
 mod pet_niri;
 mod platform;
+mod remote_window;
 mod screenshot;
 mod single_instance;
 mod tray;
@@ -164,7 +165,7 @@ fn desktop_focus_main_window(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn desktop_window_control(
+async fn desktop_window_control(
     window: tauri::Window,
     action: String,
 ) -> Result<serde_json::Value, String> {
@@ -190,6 +191,35 @@ fn desktop_window_control(
             window.start_dragging().map_err(|error| error.to_string())?;
             Ok(serde_json::json!({ "ok": true }))
         }
+        "start_resize_se" => {
+            window
+                .start_resize_dragging(tauri_runtime::ResizeDirection::SouthEast)
+                .map_err(|error| error.to_string())?;
+            Ok(serde_json::json!({ "ok": true }))
+        }
+        "pin" => {
+            window
+                .set_always_on_top(true)
+                .map_err(|error| error.to_string())?;
+            Ok(serde_json::json!({ "ok": true, "always_on_top": true }))
+        }
+        "unpin" => {
+            window
+                .set_always_on_top(false)
+                .map_err(|error| error.to_string())?;
+            Ok(serde_json::json!({ "ok": true, "always_on_top": false }))
+        }
+        "toggle_always_on_top" => {
+            let next = !window.is_always_on_top().unwrap_or(false);
+            window
+                .set_always_on_top(next)
+                .map_err(|error| error.to_string())?;
+            Ok(serde_json::json!({ "ok": true, "always_on_top": next }))
+        }
+        "is_always_on_top" => {
+            let pinned = window.is_always_on_top().unwrap_or(false);
+            Ok(serde_json::json!({ "always_on_top": pinned }))
+        }
         "close" => {
             window.close().map_err(|error| error.to_string())?;
             Ok(serde_json::json!({ "ok": true }))
@@ -206,7 +236,7 @@ fn fallback_backend_base_url() -> String {
         .to_string()
 }
 
-fn percent_encode_query(input: &str) -> String {
+pub(crate) fn percent_encode_query(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for byte in input.bytes() {
         match byte {
@@ -467,6 +497,8 @@ pub fn run() {
             desktop_notify,
             desktop_focus_main_window,
             desktop_window_control,
+            remote_window::open_remote_control_window,
+            remote_window::resize_remote_control_window,
             desktop_capture_screenshot_region,
             desktop_read_clipboard_image,
             tray::desktop_quit_app,

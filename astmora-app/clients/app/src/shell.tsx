@@ -10,10 +10,13 @@ import { GlobalVirtualScreenPip } from '@/components/global-virtual-screen-pip'
 import { AppSidebar } from '@/components/layout/app-sidebar'
 import { DesktopStatusBar } from '@/components/layout/desktop-statusbar'
 import { DESKTOP_TITLEBAR_HEIGHT_PX, DesktopTitlebar } from '@/components/layout/desktop-titlebar'
+import { GlobalCopilotDrawer } from '@/components/layout/global-copilot-drawer'
 import { MobileTabBar } from '@/components/mobile-tab-bar'
 import { SidebarInset, SidebarProvider } from '@/components/ui/sidebar'
 import { DesktopUpdateController } from '@/components/update-manager'
+import { syncRoutePageContext } from '@/lib/page-context'
 import { DESKTOP_STATUSBAR_HEIGHT_PX, useStatusBarVisible } from '@/lib/status-bar'
+import { useWorkspaceTabsState } from '@/lib/workspace-tabs-store'
 import { registerWebBackHandler } from './interaction'
 import { fetchDesktopConnectionState } from './server-base'
 
@@ -44,8 +47,14 @@ export function Shell({ children }: { children: ReactNode }) {
   const location = useRouterState({ select: (state) => state.location })
   const locationRef = useRef(location)
   locationRef.current = location
+  const tabsState = useWorkspaceTabsState()
+  const activeWorkspaceTab = tabsState.tabs.find((t) => t.id === tabsState.activeId)
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(readSidebarOpen)
   const statusBarVisible = useStatusBarVisible()
+
+  useEffect(() => {
+    syncRoutePageContext(location.pathname, location.search, activeWorkspaceTab?.title)
+  }, [activeWorkspaceTab?.title, location.pathname, location.search])
 
   const handleSidebarOpenChange = (next: boolean) => {
     setSidebarOpen(next)
@@ -68,48 +77,6 @@ export function Shell({ children }: { children: ReactNode }) {
         const agent = typeof query.agent === 'string' ? query.agent : ''
         const windowId = typeof query.window === 'string' ? query.window : ''
         if (!agent && !windowId) return false
-        void navigate({ to: '/', search: { agent: '', window: '' } })
-        return true
-      }
-      if (pathname.startsWith('/kanban')) {
-        const task = typeof query.task === 'string' ? query.task : ''
-        const project = typeof query.project === 'string' ? query.project : ''
-        const mode = typeof query.mode === 'string' ? query.mode : ''
-        if (task) {
-          void navigate({
-            to: '/kanban',
-            search: {
-              ...(mode ? { mode: mode as 'topology' | 'board' | 'list' | 'runtime' } : {}),
-              ...(project ? { project } : {}),
-            },
-          })
-          return true
-        }
-        if (project || mode) {
-          void navigate({ to: '/kanban', search: {} })
-          return true
-        }
-        void navigate({ to: '/', search: { agent: '', window: '' } })
-        return true
-      }
-      if (pathname.startsWith('/projects')) {
-        const task = typeof query.task === 'string' ? query.task : ''
-        const project = typeof query.project === 'string' ? query.project : ''
-        const section = typeof query.section === 'string' ? query.section : ''
-        if (task) {
-          void navigate({
-            to: '/projects',
-            search: {
-              ...(project ? { project } : {}),
-              ...(section ? { section } : {}),
-            },
-          })
-          return true
-        }
-        if (project || section) {
-          void navigate({ to: '/projects', search: {} })
-          return true
-        }
         void navigate({ to: '/', search: { agent: '', window: '' } })
         return true
       }
@@ -207,7 +174,10 @@ export function Shell({ children }: { children: ReactNode }) {
       >
         <AppSidebar hideBrandLogo={true} />
         <SidebarInset className="min-h-0 overflow-hidden bg-background">
-          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">{children}</div>
+          <div className="flex min-h-0 flex-1 overflow-hidden">
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden">{children}</div>
+            <GlobalCopilotDrawer />
+          </div>
           <MobileTabBar />
         </SidebarInset>
         <CommandMenu />

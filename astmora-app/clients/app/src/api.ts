@@ -1,4 +1,5 @@
 import { deviceId, suggestedDeviceName } from './device'
+import { setAgentAvatarUrl, syncAgentAvatars } from './lib/agent-avatars'
 import type { GitDiffFile, GitDiffHunk, GitDiffLine } from './lib/git-diff'
 import { buildAroundSeqWindow } from './lib/group-chat-search'
 import { randomUuid } from './lib/random-id'
@@ -68,6 +69,8 @@ export type AgentWindow = {
   acpModel?: string
   model?: string
   windowType?: string
+  parentSessionId?: string
+  sessionKind?: string
   taskRef?: { ownerAgentId: string; taskId: string }
   goal: WindowGoal | null
   tasks: WindowTask[]
@@ -209,6 +212,7 @@ export type Agent = {
   id: string
   name: string
   nickname: string
+  avatarUrl?: string
   status: string
   workspace: string
   category: string
@@ -255,6 +259,8 @@ export type JournalEntry = {
   detail: string
   /** Tool rows only. False when the call was rejected. */
   ok?: boolean
+  /** Assistant rows only. True when this message also invoked tool calls (intermediate round, not a closing reply). */
+  hasToolCalls?: boolean
   /** Set when this row is a window-inbox receipt, so the chat can skip it. */
   stop: string
   deviceId: string
@@ -438,12 +444,6 @@ function normalizeSessionForNext(agentId: string, session?: string): string {
   return trimmed
 }
 
-const HUB_MIND_DEFAULT_TITLES: Record<string, string> = {
-  'mind-tactical': '统筹调度脑 · 短期计划与工单派发',
-  'mind-ops': '守门自愈脑 · 审批代决与故障自愈',
-  'mind-strategy': '战略反思脑 · 深度复盘与长期探索',
-}
-
 function asSessionWindow(value: unknown): AgentWindow | null {
   if (!value || typeof value !== 'object') return null
   const row = value as Row
@@ -457,7 +457,7 @@ function asSessionWindow(value: unknown): AgentWindow | null {
     engine && engine.type === 'acp' && typeof engine.agent_id === 'string' ? engine.agent_id : ''
   const explicitTitle = typeof row.title === 'string' ? row.title.trim() : ''
   const goalText = typeof row.goal === 'string' ? row.goal.trim() : ''
-  const mindDefaultTitle = HUB_MIND_DEFAULT_TITLES[id] ?? ''
+  const isBackBrain = id === 'brain-ops'
   const fallbackSessionTitle = id.startsWith('chat-')
     ? `会话 ${id.slice(5, 11)}`
     : id.startsWith('fork-')
@@ -466,13 +466,14 @@ function asSessionWindow(value: unknown): AgentWindow | null {
   const title =
     id === 'main'
       ? '主会话'
-      : explicitTitle ||
-        goalText ||
-        mindDefaultTitle ||
-        (typeof row.capability === 'string' && row.capability ? `[${row.capability}] ${id}` : '') ||
-        fallbackSessionTitle
-  const windowType = mindDefaultTitle
-    ? '常驻脑'
+      : isBackBrain
+        ? '后台'
+        : explicitTitle ||
+          goalText ||
+          (typeof row.capability === 'string' && row.capability ? `[${row.capability}] ${id}` : '') ||
+          fallbackSessionTitle
+  const windowType = isBackBrain
+    ? '后台'
     : kind === 'fork'
       ? '子窗'
       : kind === 'background'
@@ -501,6 +502,12 @@ function asSessionWindow(value: unknown): AgentWindow | null {
     acpModel: typeof row.acp_model === 'string' ? row.acp_model : '',
     model: typeof row.model === 'string' ? row.model : '',
     windowType,
+    parentSessionId: isBackBrain
+      ? undefined
+      : typeof row.parent_session_id === 'string' && row.parent_session_id.trim()
+        ? row.parent_session_id.trim()
+        : undefined,
+    sessionKind: kind || undefined,
     goal: goalText ? { text: goalText, status: status === 'closed' ? 'done' : 'active', expected: '' } : null,
     tasks: [],
     branches: [],
@@ -580,10 +587,12 @@ function asAgent(value: unknown): Agent | null {
             : [],
         }
       : null
+  const rawAvatarUrl = typeof row.avatar_url === 'string' ? row.avatar_url.trim() : ''
   return {
     id,
     name: typeof row.name === 'string' ? row.name : '',
     nickname: typeof row.nickname === 'string' ? row.nickname.trim() : '',
+    ...(rawAvatarUrl ? { avatarUrl: apiUrl(rawAvatarUrl) } : {}),
     status: typeof row.status === 'string' ? row.status : 'idle',
     workspace: typeof row.workspace === 'string' ? row.workspace : '',
     category: typeof row.category === 'string' ? row.category : row.is_hub === true ? 'hub' : 'specialist',
@@ -756,9 +765,73 @@ export async function listAgents(): Promise<Agent[]> {
       ? ((body as Row).agents as unknown[])
       : null
   if (!rawList) throw new Error('名单没有读到')
-  return rawList
-    .map(asAgent)
-    .filter((item): item is Agent => item !== null && !isGovernanceAgentId(item.id))
+  const allParsed = rawList.map(asAgent).filter((item): item is Agent => item !== null)
+  syncAgentAvatars(allParsed)
+  return allParsed.filter((item) => !isGovernanceAgentId(item.id))
+}
+
+export async function uploadAgentAvatar(
+  agentId: string,
+  file: File,
+): Promise<{ avatarUrl: string }> {
+  const form = new FormData()
+  form.append('file', file, file.name || 'avatar.png')
+  const response = await fetch(apiUrl(`/api/agent/${encodeURIComponent(agentId)}/avatar`), {
+    method: 'POST',
+    body: form,
+  })
+  if (!response.ok) {
+    throw new Error(await readError(response, '上传智能体头像失败'))
+  }
+  const body = (await response.json()) as Row
+  const raw = typeof body.avatar_url === 'string' ? body.avatar_url.trim() : ''
+  const resolved = raw ? apiUrl(raw) : ''
+  setAgentAvatarUrl(agentId, resolved || null)
+  return { avatarUrl: resolved }
+}
+
+export async function deleteAgentAvatar(agentId: string): Promise<void> {
+  const response = await fetch(apiUrl(`/api/agent/${encodeURIComponent(agentId)}/avatar`), {
+    method: 'DELETE',
+    headers: jsonHeaders,
+  })
+  if (!response.ok) {
+    throw new Error(await readError(response, '恢复默认头像失败'))
+  }
+  setAgentAvatarUrl(agentId, null)
+}
+
+export type RetireSummary = {
+  ok: boolean
+  retiredAgentId: string
+  preservedDomains: string[]
+  cancelledSchedules: number
+  closedDirectLinks: number
+}
+
+/** `DELETE /api/agent/{id}` — drops `.data/agents/<id>/`; domains, experience cards and SQLite history stay. */
+export async function retireAgent(agentId: string): Promise<RetireSummary> {
+  const response = await fetch(apiUrl(`/api/agent/${encodeURIComponent(agentId)}`), {
+    method: 'DELETE',
+    headers: jsonHeaders,
+  })
+  if (response.status === 409) throw new Error('该智能体受系统保护，不能退役')
+  if (!response.ok) {
+    throw new Error(await readError(response, '退役失败'))
+  }
+  const body = (await response.json()) as Row
+  return {
+    ok: body.ok === true,
+    retiredAgentId:
+      typeof body.retired_agent_id === 'string' ? body.retired_agent_id : agentId,
+    preservedDomains: Array.isArray(body.preserved_domains)
+      ? body.preserved_domains.filter((item): item is string => typeof item === 'string')
+      : [],
+    cancelledSchedules:
+      typeof body.cancelled_schedules === 'number' ? body.cancelled_schedules : 0,
+    closedDirectLinks:
+      typeof body.closed_direct_links === 'number' ? body.closed_direct_links : 0,
+  }
 }
 
 /** Roster projection from `GET /api/agent/{id}`, including windows and session rows. */
@@ -834,6 +907,7 @@ export async function loadJournal(
         deviceKind: '',
       })
     } else if (role === 'assistant') {
+      const hasToolCalls = Array.isArray(row.tool_calls) && row.tool_calls.length > 0
       if (content.trim()) {
         entries.push({
           id: seq,
@@ -841,6 +915,7 @@ export async function loadJournal(
           text: content,
           at,
           detail: typeof row.thinking === 'string' ? row.thinking : '',
+          ...(hasToolCalls ? { hasToolCalls: true } : {}),
           stop: '',
           deviceId: '',
           deviceName: '',
@@ -1751,6 +1826,23 @@ export function saveCoordinator(agent: string, enabled: boolean) {
   return saveSetting(agent, 'coordinator', { enabled, wake: false })
 }
 
+export type AgentTriggerMode = 'event_only' | 'condition_probe' | 'proactive_pulse'
+
+/** `PUT /api/agent/{id}/trigger` — full three-valued trigger mode (broader than `saveCoordinator`). */
+export async function saveAgentTrigger(
+  agent: string,
+  trigger: AgentTriggerMode,
+): Promise<void> {
+  const response = await fetch(apiUrl(`/api/agent/${encodeURIComponent(agent)}/trigger`), {
+    method: 'PUT',
+    headers: { ...jsonHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify({ trigger }),
+  })
+  if (!response.ok) {
+    throw new Error(await readError(response, '触发模式没有保存'))
+  }
+}
+
 export async function saveWindowWorkClient(agent: string, windowId: string, client: string) {
   const sessionId = normalizeSessionForNext(agent, windowId)
   const trimmed = client.trim()
@@ -2399,18 +2491,134 @@ export async function listHubDecisions(params?: {
 
 export type HubAutonomyPolicy = {
   enabled: boolean
+  fixed_brain_windows?: boolean
+  hub_only_orchestration?: boolean
   sensor_interval_secs: number
-  self_heal_cooldown_secs: number
-  tactical_interval_secs: number
-  reflect_interval_secs: number
-  explore_interval_secs: number
+  self_heal_cooldown_secs?: number
+  tactical_interval_secs?: number
+  reflect_interval_secs?: number
+  explore_interval_secs?: number
   cycle_timeout_secs: number
   max_daily_cycles: number
   max_dirty_files_before_freeze?: number
-  allow_web_exploration: boolean
-  allow_self_evolution: boolean
-  allow_auto_circuit_reset: boolean
-  notify_digest: boolean
+  allow_web_exploration?: boolean
+  allow_self_evolution?: boolean
+  allow_auto_circuit_reset?: boolean
+  notify_digest?: boolean
+  research_model?: string | null
+  dispatch_model?: string | null
+  action_model?: string | null
+  forge_model?: string | null
+  ops_model?: string | null
+  brain_max_hot_entries?: number
+}
+
+export type HubBrainStatus = {
+  session_id: string
+  role: 'research' | 'dispatch' | 'action' | 'forge' | 'ops' | string | null
+  label: string
+  goal: string
+  exists: boolean
+  running: boolean
+  queued_count: number
+  active_directive: {
+    id: string
+    title: string
+    status: string
+    started_at?: string | null
+  } | null
+  engine: Record<string, unknown>
+  policy_model?: string | null
+  session_model?: string | null
+  entry_count: number
+}
+
+export type HubForkStatus = {
+  session_id: string
+  parent_session_id: string
+  role: 'research' | 'action' | 'forge' | 'general' | string | null
+  label: string
+  capability?: string | null
+  goal: string
+  status: 'running' | 'completed' | 'failed' | 'cancelled' | string
+  running: boolean
+  summary?: string | null
+  error?: string | null
+  started_at: string
+  finished_at?: string | null
+}
+
+export type HubBranchFact = {
+  key: string
+  value: string
+  durable: boolean
+}
+
+export type HubBranchMergeRecord = {
+  id: string
+  agent_id: string
+  parent_session_id: string
+  branch_session_id: string
+  role: string
+  status: 'done' | 'failed' | 'waiting_decision' | string
+  merge_mode: 'report' | 'silent' | string
+  summary: string
+  facts: HubBranchFact[]
+  artifacts: string[]
+  consolidated: boolean
+  consolidation_reason: string
+  created_at: string
+}
+
+export type HubSharedFactRecord = {
+  id: string
+  scope: string
+  fact_key: string
+  value: string
+  source_session_id: string
+  durable: boolean
+  updated_at: string
+}
+
+export type HubDirectiveRecord = {
+  id: string
+  target_brain: string
+  title: string
+  goal: string
+  priority: number
+  status: string
+  summary?: string | null
+  artifacts?: string[]
+  error?: string | null
+  source?: string | null
+  created_at: string
+  started_at?: string | null
+  finished_at?: string | null
+  updated_at: string
+}
+
+export type HubBrainsStatusResponse = {
+  brains: HubBrainStatus[]
+  forks?: HubForkStatus[]
+  recent_merges?: HubBranchMergeRecord[]
+  shared_facts?: HubSharedFactRecord[]
+  unconsolidated_merges?: number
+  active_count: number
+  active_directives: HubDirectiveRecord[]
+  pending_events_count: number
+}
+
+export type HubMainEventRecord = {
+  id: string
+  kind: string
+  source_brain: string
+  directive_id: string
+  title: string
+  summary: string
+  severity: string
+  status: string
+  created_at: string
+  digested_at?: string | null
 }
 
 export type HubAutonomyStatusResponse = {
@@ -2429,12 +2637,15 @@ export type HubAutonomyStatusResponse = {
     last_cycle_summary?: string | null
     last_cycle_at?: string | null
   }
-  active_run: {
+  active_run?: {
     mode: string
     session_id: string
     trigger_reason: string
     started_at: string
   } | null
+  brains?: HubBrainStatus[]
+  active_directives?: HubDirectiveRecord[]
+  pending_events_count?: number
   sensor: {
     llm_all_degraded: boolean
     llm_healthy_models: string[]
@@ -2486,7 +2697,15 @@ export async function updateHubAutonomy(
 }
 
 export async function pulseHubAutonomy(body?: {
-  mode?: 'self_heal' | 'tactical_plan' | 'self_reflect' | 'strategic_explore'
+  mode?:
+    | 'ops'
+    | 'dispatch'
+    | 'research'
+    | 'evolve'
+    | 'self_heal'
+    | 'tactical_plan'
+    | 'self_reflect'
+    | 'strategic_explore'
   force?: boolean
   wait?: boolean
   reason?: string
@@ -2498,6 +2717,79 @@ export async function pulseHubAutonomy(body?: {
   })
   if (!response.ok) throw new Error(await readError(response, '触发中枢自主脉冲失败'))
   return (await response.json()) as Record<string, unknown>
+}
+
+export async function getHubBrains(): Promise<HubBrainsStatusResponse> {
+  const response = await fetch(apiUrl('/api/hub/brains'), {
+    headers: jsonHeaders,
+    cache: 'no-store',
+  })
+  if (!response.ok) throw new Error(await readError(response, '读取中枢执行脑状态失败'))
+  return (await response.json()) as HubBrainsStatusResponse
+}
+
+export async function stopHubBrain(
+  brainId: string,
+  reason?: string,
+): Promise<Record<string, unknown>> {
+  const response = await fetch(apiUrl(`/api/hub/brains/${encodeURIComponent(brainId)}/stop`), {
+    method: 'POST',
+    headers: { ...jsonHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify(reason ? { reason } : {}),
+  })
+  if (!response.ok) throw new Error(await readError(response, '停止执行脑失败'))
+  return (await response.json()) as Record<string, unknown>
+}
+
+export async function listHubDirectives(params?: {
+  brain?: string
+  status?: string
+  limit?: number
+}): Promise<{ items: HubDirectiveRecord[]; total: number }> {
+  const qs = new URLSearchParams()
+  if (params?.brain) qs.set('brain', params.brain)
+  if (params?.status) qs.set('status', params.status)
+  if (typeof params?.limit === 'number') qs.set('limit', String(params.limit))
+  const suffix = qs.toString() ? `?${qs.toString()}` : ''
+  const response = await fetch(apiUrl(`/api/hub/directives${suffix}`), {
+    headers: jsonHeaders,
+    cache: 'no-store',
+  })
+  if (!response.ok) return { items: [], total: 0 }
+  return (await response.json()) as { items: HubDirectiveRecord[]; total: number }
+}
+
+export async function cancelHubDirective(
+  id: string,
+  reason?: string,
+): Promise<Record<string, unknown>> {
+  const response = await fetch(apiUrl(`/api/hub/directives/${encodeURIComponent(id)}/cancel`), {
+    method: 'POST',
+    headers: { ...jsonHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify(reason ? { reason } : {}),
+  })
+  if (!response.ok) throw new Error(await readError(response, '取消中枢指令失败'))
+  return (await response.json()) as Record<string, unknown>
+}
+
+export async function listHubInbox(params?: {
+  status?: string
+  includeSilent?: boolean
+  limit?: number
+}): Promise<{ items: HubMainEventRecord[]; total: number }> {
+  const qs = new URLSearchParams()
+  if (params?.status) qs.set('status', params.status)
+  if (typeof params?.includeSilent === 'boolean') {
+    qs.set('include_silent', String(params.includeSilent))
+  }
+  if (typeof params?.limit === 'number') qs.set('limit', String(params.limit))
+  const suffix = qs.toString() ? `?${qs.toString()}` : ''
+  const response = await fetch(apiUrl(`/api/hub/inbox${suffix}`), {
+    headers: jsonHeaders,
+    cache: 'no-store',
+  })
+  if (!response.ok) return { items: [], total: 0 }
+  return (await response.json()) as { items: HubMainEventRecord[]; total: number }
 }
 
 export type ReviewTicket = {
@@ -2892,6 +3184,8 @@ type WatchOptions = {
   onGroup?: (ev: GroupSignalEvent) => void
   /** Fired when Intelligence Hub gatekeeper policy or decision state updates. */
   onHubGatekeeper?: () => void
+  /** Fired when Intelligence Hub execution brains or directive bus state updates. */
+  onHubBrains?: (payload: HubBrainsStatusResponse) => void
 }
 
 function isResyncMessage(row: Record<string, unknown>): boolean {
@@ -2988,6 +3282,8 @@ export function watchEvents(
       let decisionPush: DecisionPushDetail | null = null
       let boardChanged = false
       let hubGatekeeperChanged = false
+      let hubBrainsChanged = false
+      let hubBrainsPayload: HubBrainsStatusResponse | undefined
       let browserOpen: BrowserOpenEvent | null = null
       let groupSignal: GroupSignalEvent | null = null
       try {
@@ -3085,6 +3381,11 @@ export function watchEvents(
             boardChanged = true
           } else if (row.type === 'hub_gatekeeper') {
             hubGatekeeperChanged = true
+          } else if (row.type === 'hub_brains') {
+            hubBrainsChanged = true
+            if (row.payload && typeof row.payload === 'object') {
+              hubBrainsPayload = row.payload as HubBrainsStatusResponse
+            }
           } else if (row.type === 'group') {
             groupSignal = {
               event: typeof row.event === 'string' ? row.event : 'updated',
@@ -3151,6 +3452,17 @@ export function watchEvents(
           window.dispatchEvent(new CustomEvent('astmora:hub-gatekeeper'))
         }
         options.onHubGatekeeper?.()
+        return
+      }
+      if (hubBrainsChanged) {
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('astmora:hub-brains', { detail: hubBrainsPayload ?? null }),
+          )
+        }
+        if (hubBrainsPayload) {
+          options.onHubBrains?.(hubBrainsPayload)
+        }
         return
       }
       if (approvalChanged) {
@@ -4962,6 +5274,21 @@ export type RewindReport = {
   deleted_files: string[]
   pre_turn_max_seq: number
   chat_rewound: boolean
+  undo_available?: boolean
+}
+
+export type RewindUndoSummary = {
+  rewound_checkpoint_id: string
+  created_at: string
+  checkpoint_count: number
+  file_count: number
+}
+
+export type UndoRewindReport = {
+  rewound_checkpoint_id: string
+  restored_checkpoints: number
+  restored_files: string[]
+  deleted_files: string[]
 }
 
 export async function listWorktrees(agentId?: string): Promise<WorktreeRecord[]> {
@@ -5018,18 +5345,32 @@ export async function discardWorktree(
   return body.result
 }
 
-export async function listCheckpoints(
+export async function listCheckpointsState(
   agentId: string,
   sessionId: string,
-): Promise<CheckpointSummary[]> {
+): Promise<{ checkpoints: CheckpointSummary[]; rewindUndo: RewindUndoSummary | null }> {
   const sid = normalizeSessionForNext(agentId, sessionId)
   const response = await fetch(
     apiUrl(`/api/agent/${encodeURIComponent(agentId)}/checkpoints?session_id=${encodeURIComponent(sid)}`),
     { headers: jsonHeaders, cache: 'no-store' },
   )
   if (!response.ok) throw new Error(await readError(response, '回合快照没有读到'))
-  const body = (await response.json()) as { checkpoints?: unknown }
-  return Array.isArray(body.checkpoints) ? (body.checkpoints as CheckpointSummary[]) : []
+  const body = (await response.json()) as {
+    checkpoints?: unknown
+    rewind_undo?: RewindUndoSummary | null
+  }
+  return {
+    checkpoints: Array.isArray(body.checkpoints) ? (body.checkpoints as CheckpointSummary[]) : [],
+    rewindUndo: body.rewind_undo ?? null,
+  }
+}
+
+export async function listCheckpoints(
+  agentId: string,
+  sessionId: string,
+): Promise<CheckpointSummary[]> {
+  const state = await listCheckpointsState(agentId, sessionId)
+  return state.checkpoints
 }
 
 export async function getCheckpointDiff(
@@ -5068,6 +5409,21 @@ export async function rewindCheckpoint(
   })
   if (!response.ok) throw new Error(await readError(response, '回滚回合快照失败'))
   const body = (await response.json()) as { report: RewindReport }
+  return body.report
+}
+
+export async function undoLastRewind(
+  agentId: string,
+  sessionId: string,
+): Promise<UndoRewindReport> {
+  const sid = normalizeSessionForNext(agentId, sessionId)
+  const response = await fetch(apiUrl(`/api/agent/${encodeURIComponent(agentId)}/rewind/undo`), {
+    method: 'POST',
+    headers: { ...jsonHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify({ session_id: sid }),
+  })
+  if (!response.ok) throw new Error(await readError(response, '恢复回滚前文件失败'))
+  const body = (await response.json()) as { report: UndoRewindReport }
   return body.report
 }
 
@@ -5145,6 +5501,14 @@ export function computeGroupUnreadSummary(data?: GroupListMeta): {
   return { loudUnread, totalUnread, hasMutedUnread }
 }
 
+export type GroupAvatarMemberMeta = {
+  id: string
+  name: string
+  kind?: string
+  agentId?: string
+  isSelf?: boolean
+}
+
 export type GroupListMeta = {
   groups: GroupView[]
   selfNodeId: string
@@ -5154,6 +5518,7 @@ export type GroupListMeta = {
   e2eeGroups: string[]
   pinnedGroups: string[]
   mutedGroups: string[]
+  groupAvatars: Record<string, GroupAvatarMemberMeta[]>
 }
 
 export type LocalGroupPolicy = {
@@ -5395,6 +5760,7 @@ export async function listGroups(scope?: 'mine' | 'public'): Promise<GroupListMe
       e2eeGroups: [],
       pinnedGroups: [],
       mutedGroups: [],
+      groupAvatars: {},
     }
   }
   if (!response.ok) throw new Error(await readError(response, '读取群聊列表失败'))
@@ -5403,6 +5769,28 @@ export async function listGroups(scope?: 'mine' | 'public'): Promise<GroupListMe
     body.read_seqs && typeof body.read_seqs === 'object'
       ? (body.read_seqs as Record<string, number>)
       : {}
+  const rawAvatars =
+    body.group_avatars && typeof body.group_avatars === 'object'
+      ? (body.group_avatars as Record<string, unknown>)
+      : {}
+  const groupAvatars: Record<string, GroupAvatarMemberMeta[]> = {}
+  for (const [gid, rawArr] of Object.entries(rawAvatars)) {
+    if (!Array.isArray(rawArr)) continue
+    const items: GroupAvatarMemberMeta[] = []
+    for (const entry of rawArr) {
+      if (!entry || typeof entry !== 'object') continue
+      const row = entry as Record<string, unknown>
+      const id = typeof row.id === 'string' ? row.id.trim() : ''
+      if (!id) continue
+      const name = typeof row.name === 'string' && row.name.trim() ? row.name.trim() : id
+      const agentId =
+        typeof row.agent_id === 'string' && row.agent_id.trim() ? row.agent_id.trim() : undefined
+      const kind = typeof row.kind === 'string' ? row.kind : undefined
+      const isSelf = row.is_self === true ? true : undefined
+      items.push({ id, name, kind, agentId, isSelf })
+    }
+    groupAvatars[gid] = items
+  }
   return {
     groups: Array.isArray(body.groups) ? (body.groups as GroupView[]) : [],
     selfNodeId: typeof body.self_node_id === 'string' ? body.self_node_id : '',
@@ -5412,6 +5800,7 @@ export async function listGroups(scope?: 'mine' | 'public'): Promise<GroupListMe
     e2eeGroups: Array.isArray(body.e2ee_groups) ? (body.e2ee_groups as string[]) : [],
     pinnedGroups: Array.isArray(body.pinned_groups) ? (body.pinned_groups as string[]) : [],
     mutedGroups: Array.isArray(body.muted_groups) ? (body.muted_groups as string[]) : [],
+    groupAvatars,
   }
 }
 

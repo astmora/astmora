@@ -478,6 +478,12 @@ body {
   overscroll-behavior: none;
 }
 
+html.remote-floating-transparent,
+html.remote-floating-transparent body,
+html.remote-floating-transparent #root {
+  background: transparent !important;
+}
+
 button {
   -webkit-tap-highlight-color: transparent;
   touch-action: manipulation;
@@ -1195,6 +1201,16 @@ button.native-ripple-button {
 
 .astmora-pixel-dot {
   animation: astmora-pixel-on 650ms ease-in-out infinite;
+}
+
+.astmora-ticker-roll {
+  animation: astmora-fade-up 210ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .astmora-ticker-roll {
+    animation: none;
+  }
 }
 
 .astmora-pop-in {

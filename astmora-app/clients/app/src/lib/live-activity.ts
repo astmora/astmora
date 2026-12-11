@@ -251,3 +251,55 @@ export function summarizeStepsActivity(
     latestToolPreview,
   }
 }
+
+const TOOL_LABELS: Record<string, string> = {
+  web_search: '正在联网搜索',
+  web_fetch: '正在读取网页',
+  phone: '正在操作手机',
+  knowledge_search: '正在检索资料库',
+  knowledge_read: '正在读取资料库',
+  knowledge_upsert: '正在更新记忆档案',
+  schedule: '正在设置定时提醒',
+  shell: '正在运行脚本命令',
+  bash: '正在运行终端命令',
+  apply_patch: '正在应用代码补丁',
+  glob: '正在匹配文件路径',
+  grep: '正在检索文件内容',
+  read: '正在读取文件',
+  read_file: '正在读取文件',
+  write: '正在写入文件',
+  write_file: '正在写入文件',
+  edit: '正在修改文件',
+  edit_file: '正在修改文件',
+  list: '正在查看目录',
+  search: '正在检索代码',
+  window_open: '正在派发子任务',
+  inbox: '正在同步任务进度',
+  reach_user: '正在整理交付消息',
+  browser_open: '正在打开浏览器',
+  browser_snapshot: '正在读取页面无障碍树',
+  browser_screenshot: '正在截取浏览器画面',
+  browser_click: '正在点击网页元素',
+  browser_fill: '正在填写网页表单',
+  browser_type: '正在输入网页文本',
+  browser_key: '正在发送网页按键',
+  browser_hover: '正在悬停网页元素',
+  browser_select: '正在选择下拉选项',
+  browser_upload: '正在上传工作区文件',
+  browser_scroll: '正在滚动网页',
+  browser_wait: '正在等待页面就绪',
+  browser_console: '正在检查浏览器控制台',
+  browser_network: '正在检查网络请求',
+  browser_evaluate: '正在执行页面脚本',
+  browser_tabs: '正在管理浏览器标签页',
+  browser_navigate: '正在导航浏览历史',
+  browser_resize: '正在调整浏览器视口',
+  browser_request_human: '正在等待人工接管浏览器',
+  pulse_rest: '正在整理巡检状态',
+}
+
+export function describeLiveTool(rawName?: string): string {
+  if (!rawName) return '后台处理中'
+  const cleaned = rawName.replace(/^system_/, '').trim().toLowerCase()
+  return TOOL_LABELS[cleaned] ?? `正在执行 ${cleaned}`
+}

@@ -3,12 +3,9 @@ import { useNavigate, useRouterState } from '@tanstack/react-router'
 import {
   Bell,
   BookOpen,
-  CircleDot,
   FileText,
   Folder,
-  FolderKanban,
   Home,
-  Kanban,
   KeyRound,
   Laptop,
   LayoutGrid,
@@ -25,8 +22,10 @@ import {
 import { useEffect, useState } from 'react'
 
 import { listAgents, SERVICE_NOTICES_ID } from '@/api'
-import { APPS_QUERY_KEY, fetchAppsState } from '@/components/apps/api'
+import { APPS_QUERY_KEY, fetchAppsState, openExternalUrl } from '@/components/apps/api'
 import { AppTileIcon } from '@/components/apps/app-icon'
+import { fetchPlugins } from '@/components/plugins/api'
+import { buildSidebarNavItems } from '@/lib/sidebar-nav'
 import {
   CommandDialog,
   CommandEmpty,
@@ -93,6 +92,16 @@ export function CommandMenu() {
     enabled: open,
     staleTime: 15_000,
     retry: false,
+  })
+  const pluginsState = useQuery({
+    queryKey: ['plugins'],
+    queryFn: fetchPlugins,
+    enabled: open,
+    staleTime: 15_000,
+    retry: false,
+  })
+  const pluginNavItems = buildSidebarNavItems(pluginsState.data?.plugins ?? [], [], {
+    includeHiddenPlugins: true,
   })
 
   useEffect(() => {
@@ -323,6 +332,44 @@ export function CommandMenu() {
           })}
         </CommandGroup>
         <CommandSeparator />
+        {pluginNavItems.length > 0 && (
+          <>
+            <CommandGroup heading="导航应用插件">
+              {pluginNavItems.map((nav) => (
+                <CommandItem
+                  key={nav.entryKey}
+                  value={`插件 导航 应用 plugin nav ${nav.title} ${nav.sourceId} ${nav.url} ${nav.subtitle ?? ''}`}
+                  onSelect={() => {
+                    setOpen(false)
+                    if (nav.openMode === 'external') {
+                      void openExternalUrl(nav.url).catch(() => {})
+                    } else {
+                      void navigate({ to: '/ext', search: { id: nav.entryKey } })
+                    }
+                  }}
+                >
+                  <AppTileIcon
+                    size="sm"
+                    item={{
+                      title: nav.title,
+                      kind: 'web',
+                      target: nav.url,
+                      lan_url: nav.lanUrl,
+                      icon_kind: nav.iconKind,
+                      icon_value: nav.iconValue,
+                      accent_color: nav.accentColor,
+                    }}
+                  />
+                  <span className="truncate font-normal">{nav.title}</span>
+                  <span className="ms-auto max-w-[44%] truncate text-xs text-muted-foreground">
+                    {nav.openMode === 'external' ? '外部打开' : '导航插件'}
+                  </span>
+                </CommandItem>
+              ))}
+            </CommandGroup>
+            <CommandSeparator />
+          </>
+        )}
         {(appsState.data?.items?.length ?? 0) > 0 && (
           <>
             <CommandGroup heading="常用应用与网页">
@@ -390,39 +437,6 @@ export function CommandMenu() {
           >
             <Folder size={16} strokeWidth={1.5} className="text-muted-foreground" />
             <span>文件管理</span>
-          </CommandItem>
-          <CommandItem
-            value="全局看板 跨项目 工单 流转 列表 board kanban issues"
-            onSelect={() => {
-              setOpen(false)
-              void navigate({ to: '/kanban', search: {} })
-            }}
-          >
-            <Kanban size={16} strokeWidth={1.5} className="text-muted-foreground" />
-            <span>全局看板</span>
-            <span className="ms-auto truncate text-xs text-muted-foreground">跨项目工单流转、列表与实时运行态</span>
-          </CommandItem>
-          <CommandItem
-            value="运行态驾驶舱 全局态势 泳道 自治 门禁 runtime autonomy"
-            onSelect={() => {
-              setOpen(false)
-              void navigate({ to: '/kanban', search: { mode: 'runtime' } })
-            }}
-          >
-            <CircleDot size={16} strokeWidth={1.5} className="text-muted-foreground" />
-            <span>运行态驾驶舱</span>
-            <span className="ms-auto truncate text-xs text-muted-foreground">自治泳道、防弯路门禁与全局运行态势</span>
-          </CommandItem>
-          <CommandItem
-            value="项目管理 项目 甘特图 任务 日程 todo projects gantt"
-            onSelect={() => {
-              setOpen(false)
-              void navigate({ to: '/projects', search: {} })
-            }}
-          >
-            <FolderKanban size={16} strokeWidth={1.5} className="text-muted-foreground" />
-            <span>项目管理</span>
-            <span className="ms-auto truncate text-xs text-muted-foreground">项目中心、甘特、日程与工作区</span>
           </CommandItem>
           <CommandItem
             value="资料库 记忆 知识库 文档 媒体 星图 library memory vault kb media"

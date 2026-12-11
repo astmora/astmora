@@ -9,14 +9,14 @@ export type WindowLike = {
   title?: string | null
   status?: string | null
   windowType?: string | null
+  parentSessionId?: string | null
+  sessionKind?: string | null
   taskRef?: unknown
   closedAt?: string | null
   updatedAt?: string | null
 }
 
-export const HUB_MIND_SESSION_IDS = ['mind-tactical', 'mind-ops', 'mind-strategy'] as const
-
-const HUB_MIND_TITLE_RE = /^(统筹调度脑|守门自愈脑|战略反思脑)(?:\s*[·•]\s*(.*))?$/
+export const HUB_MIND_SESSION_IDS = ['brain-ops'] as const
 
 const ISSUE_PREFIX_RE =
   /^\[(?:Issue|Task|工单|任务)\s*(#?\d+)(?:\s*[·•|/-][^\]]*)?\]\s*(?:\[[^\]]+\]\s*)*(.*)$/i
@@ -105,23 +105,12 @@ export function formatCompactSessionLabel(rawTitle: string, isMain = false): Com
       }
     }
   }
-  const mindMatch = HUB_MIND_TITLE_RE.exec(trimmed)
-  if (mindMatch) {
-    const [, brainName, restRaw] = mindMatch
-    const rest = (restRaw ?? '').trim()
-    return {
-      badge: '常驻脑',
-      text: rest ? `${brainName} · ${rest}` : brainName,
-      full: trimmed,
-    }
-  }
   return { text: trimmed, full: trimmed }
 }
 
 /** Identify the Intelligence Hub's permanent fixed-brain windows. */
 export function isHubMindWindow(item: WindowLike): boolean {
-  const id = item.id.trim()
-  return (HUB_MIND_SESSION_IDS as readonly string[]).includes(id)
+  return (HUB_MIND_SESSION_IDS as readonly string[]).includes(item.id.trim())
 }
 
 /** Identify group-chat reception / external group windows so they can be folded separately. */
@@ -196,9 +185,7 @@ function compareRunningThenNewest<T extends WindowLike>(a: T, b: T): number {
 }
 
 function hubMindOrder(item: WindowLike): number {
-  const idx = HUB_MIND_SESSION_IDS.indexOf(
-    item.id.trim() as (typeof HUB_MIND_SESSION_IDS)[number],
-  )
+  const idx = HUB_MIND_SESSION_IDS.indexOf(item.id.trim() as (typeof HUB_MIND_SESSION_IDS)[number])
   return idx === -1 ? Number.MAX_SAFE_INTEGER : idx
 }
 
@@ -215,6 +202,8 @@ export type SystemInjectedMessageMeta = {
 }
 
 const SYSTEM_INJECTED_RULES: ReadonlyArray<{ prefixes: readonly string[]; badge: string }> = [
+  { prefixes: ['[主脑调度指令'], badge: '主脑指令' },
+  { prefixes: ['[事件 · 执行脑回报汇总]'], badge: '执行脑汇报' },
   { prefixes: ['[Delegation Completed]'], badge: '后台委派回调' },
   { prefixes: ['[Background Fork Completed]'], badge: '后台子任务回调' },
   { prefixes: ['[Escalation from '], badge: '专家上报协商' },
@@ -272,89 +261,181 @@ export function classifySystemInjectedMessage(text: string): SystemInjectedMessa
   return null
 }
 
-export function partitionSessionWindows<T extends WindowLike>(
+export type WindowChildEntry<T extends WindowLike> = {
+  item: T
+  parentId: string
+  depth: number
+}
+
+export type FlatWindowTab<T extends WindowLike> = {
+  window: T
+  isMain: boolean
+  isBackBrain: boolean
+  children: WindowChildEntry<T>[]
+  activeChild: WindowChildEntry<T> | null
+  runningChildCount: number
+}
+
+/**
+ * Tile all top-level open windows flat in order (main first, fixed back brain `brain-ops` second,
+ * then running/newest), while folding child/fork windows under their respective `parentSessionId`
+ * parent tab (routing background evolution windows under `brain-ops` when present).
+ */
+export function buildFlatWindowTabs<T extends WindowLike>(
   openWindows: T[],
   archivedWindows: T[],
   activeSessionId: string,
   agentId = '',
 ): {
-  mainWindow: T | null
-  manualWindows: T[]
-  userWindows: T[]
-  activeSystemWindows: T[]
-  groupWindows: T[]
+  tabs: FlatWindowTab<T>[]
   archivedList: T[]
-  activeMainChild: { item: T; bucket: 'system_active' } | null
-  activeGroupWindow: T | null
-  activeUserWindow: T | null
   activeArchivedWindow: T | null
-  activeCollapsedWindow: { item: T; bucket: 'system_active' | 'group' | 'archived' } | null
 } {
+  const openById = new Map<string, T>()
   let mainWindow: T | null = null
-  const userWindows: T[] = []
-  const activeSystemWindows: T[] = []
-  const groupWindows: T[] = []
+  let backBrainWindow: T | null = null
   for (const item of openWindows) {
-    if (isMainSessionWindow(item, agentId)) {
-      if (!mainWindow) mainWindow = item
-    } else if (isGroupChatWindow(item, agentId)) {
-      groupWindows.push(item)
-    } else if (isSystemCreatedWindow(item, agentId)) {
-      activeSystemWindows.push(item)
-    } else {
-      userWindows.push(item)
+    const id = item.id.trim()
+    if (!id) continue
+    if (!openById.has(id)) {
+      openById.set(id, item)
+    }
+    if (!mainWindow && isMainSessionWindow(item, agentId)) {
+      mainWindow = item
+    }
+    if (!backBrainWindow && (HUB_MIND_SESSION_IDS as readonly string[]).includes(id)) {
+      backBrainWindow = item
     }
   }
-  activeSystemWindows.sort(compareSystemWindows)
-  groupWindows.sort(compareRunningThenNewest)
-  userWindows.sort(compareRunningThenNewest)
+  const mainId = mainWindow ? mainWindow.id.trim() : ''
+  const backBrainId = backBrainWindow ? backBrainWindow.id.trim() : ''
 
-  const archivedList = [...archivedWindows].sort(compareRunningThenNewest)
-  const manualWindows = mainWindow ? [mainWindow, ...userWindows] : [...userWindows]
+  const resolveDirectParentId = (item: T): string | null => {
+    const id = item.id.trim()
+    if (!id || isMainSessionWindow(item, agentId)) {
+      return null
+    }
+    if ((HUB_MIND_SESSION_IDS as readonly string[]).includes(id)) {
+      return null
+    }
+    const raw = item.parentSessionId?.trim() ?? ''
+    if (
+      backBrainId &&
+      backBrainId !== id &&
+      id.startsWith('bg-') &&
+      (!raw || raw === 'main' || (agentId && raw === `user:${agentId}`))
+    ) {
+      return backBrainId
+    }
+    if (raw) {
+      const candidate =
+        (raw === 'main' || (agentId && raw === `user:${agentId}`)) && mainId ? mainId : raw
+      if (candidate !== id && openById.has(candidate)) {
+        return candidate
+      }
+      return null
+    }
+    if (
+      item.sessionKind === 'fork' ||
+      id.startsWith('fork-') ||
+      id.startsWith('subagent-')
+    ) {
+      return mainId || null
+    }
+    return null
+  }
 
-  let activeMainChild: { item: T; bucket: 'system_active' } | null = null
-  let activeGroupWindow: T | null = null
-  let activeUserWindow: T | null = null
-  let activeArchivedWindow: T | null = null
-  let activeCollapsedWindow: { item: T; bucket: 'system_active' | 'group' | 'archived' } | null =
-    null
+  const directParentMap = new Map<string, string | null>()
+  for (const item of openWindows) {
+    const id = item.id.trim()
+    if (!id || directParentMap.has(id)) continue
+    directParentMap.set(id, resolveDirectParentId(item))
+  }
 
-  if (activeSessionId) {
-    const activeSys = activeSystemWindows.find((item) => item.id === activeSessionId)
-    if (activeSys) {
-      activeMainChild = { item: activeSys, bucket: 'system_active' }
-      activeCollapsedWindow = { item: activeSys, bucket: 'system_active' }
+  // Guard against malformed parent cycles so every window stays reachable.
+  for (const id of directParentMap.keys()) {
+    const visited = new Set<string>([id])
+    let cur = id
+    while (true) {
+      const parentId = directParentMap.get(cur) ?? null
+      if (!parentId) break
+      if (visited.has(parentId)) {
+        directParentMap.set(cur, null)
+        break
+      }
+      visited.add(parentId)
+      cur = parentId
+    }
+  }
+
+  const topLevelWindows: T[] = []
+  const childrenByParent = new Map<string, T[]>()
+  for (const item of openWindows) {
+    const id = item.id.trim()
+    if (!id) continue
+    const parentId = directParentMap.get(id) ?? null
+    if (!parentId) {
+      topLevelWindows.push(item)
     } else {
-      const groupHit = groupWindows.find((item) => item.id === activeSessionId)
-      if (groupHit) {
-        activeGroupWindow = groupHit
-        activeCollapsedWindow = { item: groupHit, bucket: 'group' }
+      const bucket = childrenByParent.get(parentId)
+      if (bucket) {
+        bucket.push(item)
       } else {
-        const userHit = userWindows.find((item) => item.id === activeSessionId)
-        if (userHit) {
-          activeUserWindow = userHit
-        } else {
-          const archivedHit = archivedList.find((item) => item.id === activeSessionId)
-          if (archivedHit) {
-            activeArchivedWindow = archivedHit
-            activeCollapsedWindow = { item: archivedHit, bucket: 'archived' }
-          }
-        }
+        childrenByParent.set(parentId, [item])
       }
     }
   }
 
+  const topLevelRank = (item: T): number => {
+    if (isMainSessionWindow(item, agentId)) return 0
+    if ((HUB_MIND_SESSION_IDS as readonly string[]).includes(item.id.trim())) return 1
+    return 2
+  }
+  topLevelWindows.sort((a, b) => {
+    const ra = topLevelRank(a)
+    const rb = topLevelRank(b)
+    if (ra !== rb) return ra - rb
+    return compareRunningThenNewest(a, b)
+  })
+  for (const siblings of childrenByParent.values()) {
+    siblings.sort(compareSystemWindows)
+  }
+
+  const collectChildren = (parentId: string, depth: number, out: WindowChildEntry<T>[]) => {
+    const kids = childrenByParent.get(parentId)
+    if (!kids) return
+    for (const kid of kids) {
+      out.push({ item: kid, parentId, depth })
+      collectChildren(kid.id.trim(), depth + 1, out)
+    }
+  }
+
+  const tabs: FlatWindowTab<T>[] = topLevelWindows.map((win) => {
+    const children: WindowChildEntry<T>[] = []
+    collectChildren(win.id.trim(), 1, children)
+    const activeChild = activeSessionId
+      ? (children.find((entry) => entry.item.id === activeSessionId) ?? null)
+      : null
+    const runningChildCount = children.filter((entry) => entry.item.status === 'running').length
+    const wid = win.id.trim()
+    return {
+      window: win,
+      isMain: isMainSessionWindow(win, agentId),
+      isBackBrain: (HUB_MIND_SESSION_IDS as readonly string[]).includes(wid),
+      children,
+      activeChild,
+      runningChildCount,
+    }
+  })
+
+  const archivedList = [...archivedWindows].sort(compareRunningThenNewest)
+  const activeArchivedWindow = activeSessionId
+    ? (archivedList.find((item) => item.id === activeSessionId) ?? null)
+    : null
+
   return {
-    mainWindow,
-    manualWindows,
-    userWindows,
-    activeSystemWindows,
-    groupWindows,
+    tabs,
     archivedList,
-    activeMainChild,
-    activeGroupWindow,
-    activeUserWindow,
     activeArchivedWindow,
-    activeCollapsedWindow,
   }
 }

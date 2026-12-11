@@ -28,7 +28,6 @@ test('resolveKeepAliveRouteKey classifies all keep-alive routes and excludes red
   assert.equal(resolveKeepAliveRouteKey('/home'), '/home')
   assert.equal(resolveKeepAliveRouteKey('/apps'), '/apps')
   assert.equal(resolveKeepAliveRouteKey('/files'), '/files')
-  assert.equal(resolveKeepAliveRouteKey('/projects'), '/projects')
   assert.equal(resolveKeepAliveRouteKey('/settings'), '/settings')
   assert.equal(resolveKeepAliveRouteKey('/contacts'), '/contacts')
   assert.equal(resolveKeepAliveRouteKey('/plugins'), '/plugins')
@@ -57,7 +56,7 @@ test('validateRouteSearchForKey preserves per-route sanitization and defaults', 
 
 test('upsertKeepAliveSlot preserves existing array order and evicts only oldest inactive slots', () => {
   let slots = []
-  const routes = ['/', '/home', '/apps', '/files', '/projects', '/settings', '/contacts']
+  const routes = ['/', '/home', '/apps', '/files', '/library', '/settings', '/contacts']
   routes.forEach((route, i) => {
     slots = upsertKeepAliveSlot(
       slots,
@@ -138,10 +137,10 @@ test('sidebar navigation inside one tab keeps prior route alive and rapid tab sw
   resetWorkspaceTabs('/apps', {})
   const tab1 = getWorkspaceTabsState().tabs[0]
 
-  // Navigate inside tab1 via sidebar: /apps -> /projects -> /apps
-  syncActiveTabLocation('/projects', { section: 'board' })
+  // Navigate inside tab1 via sidebar: /apps -> /library -> /apps
+  syncActiveTabLocation('/library', {})
   let state = getWorkspaceTabsState()
-  assert.equal(state.activeSlotKey, `${tab1.id}::/projects`)
+  assert.equal(state.activeSlotKey, `${tab1.id}::/library`)
   assert.equal(state.keepAliveSlots.length, 2)
   assert.ok(state.keepAliveSlots.some((s) => s.key === `${tab1.id}::/apps`))
 
@@ -187,7 +186,6 @@ test('all route screens read tab-scoped search and main mounts KeepAliveOutlet w
   for (const screenFile of [
     './src/screens/messages.tsx',
     './src/screens/files.tsx',
-    './src/screens/projects.tsx',
     './src/screens/settings.tsx',
     './src/screens/contacts.tsx',
     './src/screens/plugins.tsx',

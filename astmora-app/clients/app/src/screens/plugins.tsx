@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate } from '@tanstack/react-router'
 import { useTabRouteSearch } from '@/lib/tab-route-context'
 import {
+  AppWindow,
   Blocks,
   KeyRound,
   Plus,
@@ -16,6 +17,7 @@ import {
 import { useEffect, useMemo, useState } from 'react'
 
 import { listCapabilityCatalog } from '@/api'
+import { AppTileIcon } from '@/components/apps/app-icon'
 import { PhoneBar } from '@/components/phone-bar'
 import {
   fetchPluginMarket,
@@ -29,6 +31,7 @@ import {
   upsertSkillPlugin,
   type PluginOrigin,
 } from '@/components/plugins/api'
+import { NavPluginModal } from '@/components/plugins/nav-plugin-modal'
 import { PluginDetailPane } from '@/components/plugins/plugin-detail-pane'
 import { PluginMarketPane, type MarketSubTab } from '@/components/plugins/plugin-market-pane'
 import {
@@ -41,6 +44,7 @@ import { McpPane } from '@/components/skills/mcp-pane'
 import { Separator } from '@/components/ui/separator'
 import { SidebarTrigger, useSidebar } from '@/components/ui/sidebar'
 import { CANONICAL_CATEGORIES, categoryLabel, normalizeCategorySlug } from '@/lib/categories'
+import { inferPluginIconSpec, makeSidebarEntryKey } from '@/lib/sidebar-nav'
 
 export type PluginTab = 'plugins' | 'market' | 'blueprints' | 'mcp'
 
@@ -50,7 +54,12 @@ const INACTIVE_NAV_CLASS =
   'text-muted-foreground hover:bg-background/60 hover:text-foreground dark:hover:bg-muted/50'
 
 export function Plugins() {
-  const { tab: searchTab, agent: searchAgent = '' } = useTabRouteSearch('/plugins')
+  const {
+    tab: searchTab,
+    agent: searchAgent = '',
+    plugin: searchPluginId = '',
+    create: searchCreate,
+  } = useTabRouteSearch('/plugins')
   const navigate = useNavigate()
   const queryClient = useQueryClient()
   const { open: sidebarOpen } = useSidebar()
@@ -81,6 +90,7 @@ export function Plugins() {
   const [addingMarketSource, setAddingMarketSource] = useState(false)
 
   // Modals
+  const [addingNavPlugin, setAddingNavPlugin] = useState(false)
   const [addingExternal, setAddingExternal] = useState(false)
   const [externalUrl, setExternalUrl] = useState('')
   const [addingSkill, setAddingSkill] = useState(false)
@@ -163,6 +173,33 @@ export function Plugins() {
       filteredPlugins.find((p) => p.manifest.id === selectedPluginId) ?? filteredPlugins[0]
     )
   }, [filteredPlugins, selectedPluginId])
+
+  useEffect(() => {
+    if (searchPluginId) {
+      setOriginFilter('all')
+      setCategoryFilter('all')
+      setPluginSearch('')
+      setSelectedPluginId(searchPluginId)
+      setMobilePluginDetailOpen(true)
+    }
+  }, [searchPluginId])
+
+  useEffect(() => {
+    if (!searchCreate) return
+    setModalError('')
+    if (searchCreate === 'nav') setAddingNavPlugin(true)
+    else if (searchCreate === 'skill') setAddingSkill(true)
+    else if (searchCreate === 'external') setAddingExternal(true)
+    void navigate({
+      to: '/plugins',
+      search: {
+        ...(searchTab ? { tab: searchTab } : {}),
+        ...(searchAgent ? { agent: searchAgent } : {}),
+        ...(searchPluginId ? { plugin: searchPluginId } : {}),
+      },
+      replace: true,
+    })
+  }, [navigate, searchAgent, searchCreate, searchPluginId, searchTab])
 
   useEffect(() => {
     if (activePlugin && activePlugin.manifest.id !== selectedPluginId) {
@@ -522,6 +559,17 @@ export function Plugins() {
                         type="button"
                         onClick={() => {
                           setModalError('')
+                          setAddingNavPlugin(true)
+                        }}
+                        className="inline-flex h-7 items-center gap-1 rounded-md bg-foreground px-2.5 text-xs font-medium text-background transition-opacity hover:opacity-90"
+                      >
+                        <AppWindow size={12} />
+                        <span>新建导航插件</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setModalError('')
                           setAddingSkill(true)
                         }}
                         className="inline-flex h-7 items-center gap-1 rounded-md border border-border px-2.5 text-xs text-foreground transition-colors hover:bg-muted"
@@ -598,6 +646,18 @@ export function Plugins() {
                         </span>
                       </div>
                       <div className="flex shrink-0 items-center gap-1">
+                        <button
+                          type="button"
+                          title="新建导航应用插件（配置外部链接挂载到左侧导航栏）"
+                          onClick={() => {
+                            setModalError('')
+                            setAddingNavPlugin(true)
+                          }}
+                          className="inline-flex h-7 items-center gap-1 rounded-md bg-foreground px-2 text-[11.5px] font-medium text-background transition-opacity hover:opacity-90"
+                        >
+                          <Plus size={11.5} />
+                          <span>导航</span>
+                        </button>
                         <button
                           type="button"
                           title="新建自定义 Skill 插件"
@@ -728,6 +788,8 @@ export function Plugins() {
                         <ul className="space-y-0.5">
                           {filteredPlugins.map((rec) => {
                             const selected = activePlugin?.manifest.id === rec.manifest.id
+                            const navEntry = rec.status.nav_entry
+                            const navIcon = navEntry ? inferPluginIconSpec(navEntry.icon) : null
                             return (
                               <li key={rec.manifest.id}>
                                 <button
@@ -743,11 +805,26 @@ export function Plugins() {
                                       : 'text-foreground/90 hover:bg-muted/45'
                                   }`}
                                 >
-                                  <DomainIconBadge
-                                    category={rec.manifest.category}
-                                    origin={rec.manifest.origin}
-                                    size="sm"
-                                  />
+                                  {navEntry && navIcon ? (
+                                    <AppTileIcon
+                                      size="sm"
+                                      item={{
+                                        title: navEntry.title || rec.manifest.name,
+                                        kind: 'web',
+                                        target: navEntry.url,
+                                        lan_url: navEntry.lan_url || '',
+                                        icon_kind: navIcon.iconKind,
+                                        icon_value: navIcon.iconValue,
+                                        accent_color: navEntry.accent_color || '',
+                                      }}
+                                    />
+                                  ) : (
+                                    <DomainIconBadge
+                                      category={rec.manifest.category}
+                                      origin={rec.manifest.origin}
+                                      size="sm"
+                                    />
+                                  )}
                                   <div className="min-w-0 flex-1">
                                     <div className="flex items-center gap-1.5">
                                       <span
@@ -756,6 +833,11 @@ export function Plugins() {
                                       <span className="truncate text-[12.5px] font-medium text-foreground">
                                         {rec.manifest.name}
                                       </span>
+                                      {navEntry?.show_in_sidebar && rec.status.enabled && (
+                                        <span className="shrink-0 rounded bg-sky-500/12 px-1 py-0.5 text-[9.5px] font-medium text-sky-600 dark:text-sky-300">
+                                          侧栏
+                                        </span>
+                                      )}
                                     </div>
                                     <div className="mt-0.5 flex items-center gap-1.5 truncate text-[11px] text-muted-foreground">
                                       <span className="truncate">
@@ -905,6 +987,32 @@ export function Plugins() {
           )}
         </section>
       </div>
+
+      {/* Modal: Create Navigation App Plugin */}
+      <NavPluginModal
+        open={addingNavPlugin}
+        onClose={() => setAddingNavPlugin(false)}
+        onCreated={(plugin) => {
+          setAddingNavPlugin(false)
+          setSelectedPluginId(plugin.manifest.id)
+          setNoticeKind('success')
+          setNoticeRetry(null)
+          setNotice(
+            plugin.status.nav_entry?.show_in_sidebar
+              ? `已创建导航插件「${plugin.manifest.name}」并挂载至左侧导航栏，可直接点击侧栏图标进入。`
+              : `已创建导航插件「${plugin.manifest.name}」。`,
+          )
+          if (
+            plugin.status.nav_entry?.open_mode === 'embed' &&
+            plugin.status.nav_entry?.show_in_sidebar
+          ) {
+            void navigate({
+              to: '/ext',
+              search: { id: makeSidebarEntryKey('plugin', plugin.manifest.id) },
+            })
+          }
+        }}
+      />
 
       {/* Modal: Register External Service Plugin */}
       {addingExternal && (

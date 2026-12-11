@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 import {
+  describeLiveTool,
   formatCompletedToolSummary,
   formatLiveToolHeadline,
   formatLiveToolPreview,
@@ -88,4 +89,11 @@ test('foldLive + summarizeStepsActivity reconstructs counts and latest preview a
   assert.equal(summary.latestToolName, 'read_file')
   assert.ok(summary.latestToolPreview?.startsWith('read_file '))
   assert.ok(summary.latestToolPreview?.includes('groups.rs'))
+})
+
+test('describeLiveTool maps built-in tools and falls back cleanly', () => {
+  assert.equal(describeLiveTool('bash'), '正在运行终端命令')
+  assert.equal(describeLiveTool('system_read'), '正在读取文件')
+  assert.equal(describeLiveTool('custom_x'), '正在执行 custom_x')
+  assert.equal(describeLiveTool(), '后台处理中')
 })

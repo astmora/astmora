@@ -325,11 +325,77 @@ export function foldLive(current: Step[], event: RunEvent): Step[] {
 }
 
 /**
- * The streamed reply of the turn that is on now.
+ * Streamed reply prose for the active turn, split into completed pre-tool
+ * segments (`closedAnswers`) and the currently streaming round (`liveAnswer`).
  *
- * A tool round closes the prose that came before it: the server already wrote
- * that intermediate text into the journal next to the tool rows, so keeping it
- * here would glue the first round's transition sentence onto the final answer.
+ * Keeping pre-tool segments instead of discarding them on `tools_started`
+ * prevents body text from vanishing during tool execution on engines that only
+ * persist at turn end (e.g. ACP) or during the refresh window before `/history`
+ * catches up on API turns, while still allowing already-persisted rounds to be
+ * deduplicated cleanly against the journal.
+ */
+export type LiveAnswerState = {
+  /** Non-empty prose segments streamed before earlier tool calls in this turn. */
+  closedAnswers: string[]
+  /** Prose streaming in the latest round of this turn. */
+  liveAnswer: string
+}
+
+export function foldLiveAnswerState(
+  current: LiveAnswerState,
+  event: RunEvent,
+): LiveAnswerState {
+  const kind = event.event
+  if (kind === 'started') {
+    if (current.closedAnswers.length === 0 && current.liveAnswer === '') return current
+    return { closedAnswers: [], liveAnswer: '' }
+  }
+  if (kind === 'answer_delta') {
+    const delta = event.text ?? ''
+    if (!delta) return current
+    return {
+      closedAnswers: current.closedAnswers,
+      liveAnswer: current.liveAnswer + delta,
+    }
+  }
+  if (kind === 'tools_started' || kind === 'tool_call') {
+    if (!current.liveAnswer) return current
+    if (!current.liveAnswer.trim()) {
+      return { closedAnswers: current.closedAnswers, liveAnswer: '' }
+    }
+    return {
+      closedAnswers: [...current.closedAnswers, current.liveAnswer],
+      liveAnswer: '',
+    }
+  }
+  if (kind === 'finished') {
+    const content = event.content ?? ''
+    if (!content || current.liveAnswer) return current
+    // If the closing payload already subsumes/repeats the pre-tool segments
+    // (e.g. ACP emits one combined `content` at turn end), replace them so the
+    // final bubble does not show the same text twice before the journal lands.
+    if (current.closedAnswers.length > 0) {
+      const trimmedContent = content.trim()
+      const lastClosed = current.closedAnswers[current.closedAnswers.length - 1].trim()
+      const contentCompact = trimmedContent.replace(/\s+/g, '')
+      const closedCompact = current.closedAnswers
+        .map((segment) => segment.trim())
+        .join('')
+        .replace(/\s+/g, '')
+      if (
+        trimmedContent === lastClosed ||
+        (closedCompact.length > 0 && contentCompact.startsWith(closedCompact))
+      ) {
+        return { closedAnswers: [], liveAnswer: content }
+      }
+    }
+    return { closedAnswers: current.closedAnswers, liveAnswer: content }
+  }
+  return current
+}
+
+/**
+ * The streamed reply of the latest round of the turn that is on now.
  */
 export function foldLiveAnswer(current: string, event: RunEvent): string {
   const kind = event.event
@@ -343,10 +409,63 @@ export function foldLiveAnswer(current: string, event: RunEvent): string {
   return current
 }
 
+function normalizeProseForMatch(text: string): string {
+  return text.replace(/\r\n/g, '\n').trim()
+}
+
+export function joinLiveAnswerSegments(segments: readonly string[]): string {
+  let out = ''
+  for (const raw of segments) {
+    if (!raw || !raw.trim()) continue
+    if (!out) {
+      out = raw
+      continue
+    }
+    const left = out.replace(/\n+$/, '')
+    const right = raw.replace(/^\n+/, '')
+    out = `${left}\n\n${right}`
+  }
+  return out
+}
+
+/**
+ * Resolve the live prose bubble to render for an in-flight (or unlanded) turn.
+ * Any pre-tool segment already present in this turn's journal replies is
+ * omitted so it hands over seamlessly without disappearing or duplicating.
+ */
+export function resolveVisibleLiveAnswer(
+  slice: { closedAnswers: readonly string[]; liveAnswer: string },
+  turnJournalReplies: ReadonlyArray<{ text: string }>,
+): string {
+  const unlandedClosed: string[] = []
+  let journalCursor = 0
+  for (const segment of slice.closedAnswers) {
+    const needle = normalizeProseForMatch(segment)
+    if (!needle) continue
+    let matchedIndex = -1
+    for (let index = journalCursor; index < turnJournalReplies.length; index += 1) {
+      if (normalizeProseForMatch(turnJournalReplies[index].text) === needle) {
+        matchedIndex = index
+        break
+      }
+    }
+    if (matchedIndex >= 0) {
+      journalCursor = matchedIndex + 1
+    } else {
+      unlandedClosed.push(segment)
+    }
+  }
+  if (unlandedClosed.length === 0) return slice.liveAnswer
+  if (!slice.liveAnswer.trim()) return joinLiveAnswerSegments(unlandedClosed)
+  return joinLiveAnswerSegments([...unlandedClosed, slice.liveAnswer])
+}
+
 export type ResumedRun = {
   userEntryId: string
   assistantEntryId: string
-  /** Reply text that streamed before the closing assistant entry landed. */
+  /** Pre-tool prose segments streamed earlier in this turn. */
+  closedAnswers: string[]
+  /** Reply text that streamed in the latest round before the closing assistant entry landed. */
   liveAnswer: string
   steps: Step[]
   done: boolean
@@ -360,12 +479,12 @@ export type ResumedRun = {
  *
  * Once the server named the closing entry, only that exact entry counts: an
  * earlier round of the same turn writes its transition text into the journal as
- * a `theirs` line, and treating that as the closing reply would hide the final
- * answer for a moment.
+ * a `theirs` line (with `hasToolCalls: true`), and treating that as the closing
+ * reply would hide the final answer for a moment.
  */
 export function isResumedAnswerLanded(
   resumed: { done: boolean; assistantEntryId: string } | null | undefined,
-  lines: ReadonlyArray<{ id: string; side?: string }>,
+  lines: ReadonlyArray<{ id: string; side?: string; hasToolCalls?: boolean }>,
   windowRunning: boolean,
   anchor: number,
 ): boolean {
@@ -374,7 +493,7 @@ export function isResumedAnswerLanded(
     return lines.some((line) => line.id === resumed.assistantEntryId)
   }
   if (windowRunning || anchor < 0) return false
-  return lines.slice(anchor + 1).some((line) => line.side === 'theirs')
+  return lines.slice(anchor + 1).some((line) => line.side === 'theirs' && !line.hasToolCalls)
 }
 
 /**
@@ -422,7 +541,11 @@ export function foldResumedBatch(
         if (frames.length > RUN_FRAME_LIMIT) {
           frames.splice(0, frames.length - RUN_FRAME_LIMIT)
         }
-        let { userEntryId, assistantEntryId, liveAnswer, done, steps } = known
+        let { userEntryId, assistantEntryId, done, steps } = known
+        let answerState: LiveAnswerState = {
+          closedAnswers: known.closedAnswers,
+          liveAnswer: known.liveAnswer,
+        }
         for (const frame of incoming) {
           const ev = frame.event
           if (ev.event === 'finished') {
@@ -432,10 +555,18 @@ export function foldResumedBatch(
             done = true
           }
           steps = foldLive(steps, ev)
-          liveAnswer = foldLiveAnswer(liveAnswer, ev)
+          answerState = foldLiveAnswerState(answerState, ev)
         }
         next ??= { ...current }
-        next[key] = { userEntryId, assistantEntryId, liveAnswer, done, steps, frames }
+        next[key] = {
+          userEntryId,
+          assistantEntryId,
+          closedAnswers: answerState.closedAnswers,
+          liveAnswer: answerState.liveAnswer,
+          done,
+          steps,
+          frames,
+        }
         continue
       }
     }
@@ -493,11 +624,11 @@ export function runFromFrames(frames: RunFrame[]) {
   let steps: Step[] = []
   let userEntryId = ''
   let assistantEntryId = ''
-  let liveAnswer = ''
+  let answerState: LiveAnswerState = { closedAnswers: [], liveAnswer: '' }
   let done = false
   for (const row of frames.slice(start)) {
     const event = row.event
-    liveAnswer = foldLiveAnswer(liveAnswer, event)
+    answerState = foldLiveAnswerState(answerState, event)
     if (event.event === 'started') {
       userEntryId = event.user_entry_id ?? ''
       steps = [liveThinkingStep('live-think')]
@@ -510,5 +641,12 @@ export function runFromFrames(frames: RunFrame[]) {
     if (event.event === 'stopped' || event.event === 'error') done = true
     steps = foldLive(steps, event)
   }
-  return { userEntryId, assistantEntryId, liveAnswer, done, steps }
+  return {
+    userEntryId,
+    assistantEntryId,
+    closedAnswers: answerState.closedAnswers,
+    liveAnswer: answerState.liveAnswer,
+    done,
+    steps,
+  }
 }

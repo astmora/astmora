@@ -49,6 +49,7 @@ open class ComposeHostActivity : ComponentActivity() {
 
         ServerEndpointStore.init(this)
         WorkbenchCacheDb.init(this)
+        EmbeddedMeshEngine.init(this)
         WorkbenchApi.startBridge(this)
         AstmoraOverlayService.restoreIfEnabled(this)
         ensureAccessibilityWithRoot()

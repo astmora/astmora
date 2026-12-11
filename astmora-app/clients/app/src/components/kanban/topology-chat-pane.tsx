@@ -6,6 +6,7 @@ import {
   ExternalLink,
   GripHorizontal,
   Loader2,
+  MapPin,
   Maximize2,
   Minimize2,
   RefreshCw,
@@ -21,6 +22,7 @@ import {
   useState,
   type KeyboardEvent,
   type PointerEvent as ReactPointerEvent,
+  type ReactNode,
 } from 'react'
 
 import { loadJournal, sendChat, stopChat, type JournalEntry, type RunEvent } from '@/api'
@@ -28,6 +30,7 @@ import { ChatMarkdownBody } from '@/components/chat-markdown-body'
 import { VoiceCallDialog } from '@/components/voice-call-dialog'
 import { Face } from '@/face'
 import { classifySystemInjectedMessage } from '@/lib/chat-chrome'
+import { splitInjectedPageContext } from '@/lib/page-context'
 
 export type TopologyChatTargetOption = {
   key: string
@@ -35,6 +38,12 @@ export type TopologyChatTargetOption = {
   sessionId: string
   label: string
   badge?: string
+}
+
+export type TopologyChatBeforeSendResult = {
+  content: string
+  images?: Array<{ mime_type: string; data_base64: string }>
+  statusHint?: string
 }
 
 export function TopologyChatPane({
@@ -51,6 +60,11 @@ export function TopologyChatPane({
   prefillRequest = null,
   isExpanded = false,
   draggable = false,
+  variant = 'floating',
+  headerExtra = null,
+  quickPromptsOverride,
+  composerPlaceholder,
+  beforeSend,
   onSelectTarget,
   onOpenFullChat,
   onToggleExpand,
@@ -72,6 +86,14 @@ export function TopologyChatPane({
   prefillRequest?: { text: string; nonce: number } | null
   isExpanded?: boolean
   draggable?: boolean
+  variant?: 'floating' | 'docked'
+  headerExtra?: ReactNode
+  quickPromptsOverride?: string[]
+  composerPlaceholder?: string
+  beforeSend?: (
+    userText: string,
+    signal: AbortSignal,
+  ) => Promise<TopologyChatBeforeSendResult | void>
   onSelectTarget: (agentId: string, sessionId: string) => void
   onOpenFullChat: (agentId: string, sessionId: string) => void
   onToggleExpand?: () => void
@@ -158,16 +180,19 @@ export function TopologyChatPane({
   }, [visibleEntries.length, streamAnswer, pendingUserText, liveStatus, targetKey])
 
   const quickPrompts = useMemo(() => {
+    if (quickPromptsOverride && quickPromptsOverride.length > 0) {
+      return quickPromptsOverride
+    }
     const list: string[] = []
     if (selectedIssueId > 0) list.push(`分析 #${selectedIssueId}`)
     if (selectedProject) list.push(`汇报 ${selectedProject} 进度`)
     list.push('盘点当前阻塞', '给下步推进建议', '检查门禁与脏树')
     return list.slice(0, 4)
-  }, [selectedIssueId, selectedProject])
+  }, [quickPromptsOverride, selectedIssueId, selectedProject])
 
   const handleSend = async (textOverride?: string) => {
     const content = (textOverride ?? draft).trim()
-    if (!content || streaming) return
+    if (!content || streaming || !agentId) return
     const activeTargetKey = targetKey
     const controller = new AbortController()
     abortRef.current = controller
@@ -175,18 +200,33 @@ export function TopologyChatPane({
     setDraft('')
     setPendingUserText(content)
     setStreamAnswer('')
-    setLiveStatus('连接中…')
+    setLiveStatus(beforeSend ? '正在准备页面上下文…' : '连接中…')
     setStreamError('')
     setStreaming(true)
 
     try {
+      let outboundContent = content
+      let outboundImages: Array<{ mime_type: string; data_base64: string }> | undefined
+      if (beforeSend) {
+        const prepared = await beforeSend(content, controller.signal)
+        if (controller.signal.aborted || targetKeyRef.current !== activeTargetKey) return
+        if (prepared) {
+          outboundContent = prepared.content
+          outboundImages = prepared.images
+          if (prepared.statusHint) setLiveStatus(prepared.statusHint)
+        }
+      }
+      setLiveStatus('连接中…')
+
       await sendChat(
         agentId,
-        content,
+        outboundContent,
         sessionId,
         (event: RunEvent) => {
           if (targetKeyRef.current !== activeTargetKey) return
-          if (event.event === 'thinking') {
+          if (event.event === 'queued') {
+            setLiveStatus('已排队等待执行…')
+          } else if (event.event === 'thinking') {
             setLiveStatus('正在思考…')
           } else if (event.event === 'tools_started') {
             const toolName = event.calls?.[0]?.name || 'tool'
@@ -207,10 +247,14 @@ export function TopologyChatPane({
           }
         },
         controller.signal,
+        false,
+        false,
+        outboundImages,
       )
       if (targetKeyRef.current === activeTargetKey) {
         await Promise.allSettled([
           qc.invalidateQueries({ queryKey: ['topology-chat-journal', agentId, sessionId] }),
+          qc.invalidateQueries({ queryKey: ['journal', agentId, sessionId] }),
           qc.invalidateQueries({ queryKey: ['runtime-overview'] }),
           qc.invalidateQueries({ queryKey: ['work-issues'] }),
           qc.invalidateQueries({ queryKey: ['hub-autonomy'] }),
@@ -257,8 +301,12 @@ export function TopologyChatPane({
 
   return (
     <section
-      aria-label="中枢实时对话窗口"
-      className="cyber-float-chat flex h-full min-h-0 w-full flex-col overflow-hidden rounded-2xl border border-brand/40"
+      aria-label={variant === 'docked' ? '工作台侧边对话窗口' : '中枢实时对话窗口'}
+      className={
+        variant === 'docked'
+          ? 'flex h-full min-h-0 w-full flex-col overflow-hidden bg-background/95 backdrop-blur-sm'
+          : 'cyber-float-chat flex h-full min-h-0 w-full flex-col overflow-hidden rounded-2xl border border-brand/40'
+      }
     >
       {/* Header */}
       <div
@@ -333,8 +381,8 @@ export function TopologyChatPane({
         {onClose ? (
           <button
             type="button"
-            aria-label="收起中枢对话"
-            title="收起至悬浮球 (Esc)"
+            aria-label="收起对话"
+            title={variant === 'docked' ? '收起面板 (Ctrl+J)' : '收起至悬浮球 (Esc)'}
             onClick={onClose}
             className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-destructive/15 hover:text-destructive"
           >
@@ -342,6 +390,8 @@ export function TopologyChatPane({
           </button>
         ) : null}
       </div>
+
+      {headerExtra}
 
       {/* Scrollable Transcript */}
       <div
@@ -399,6 +449,39 @@ export function TopologyChatPane({
                       {isOpen ? (
                         <div className="mt-1.5 border-t border-border/60 pt-1.5 text-[11px] text-foreground/85 whitespace-pre-wrap break-words">
                           {entry.text}
+                        </div>
+                      ) : null}
+                    </div>
+                  </div>
+                )
+              }
+
+              const injectedPage = splitInjectedPageContext(entry.text)
+              if (injectedPage) {
+                const isOpen = Boolean(expandedSysIds[key])
+                return (
+                  <div key={key} className="flex flex-col items-end gap-1">
+                    <div className="max-w-[88%] rounded-[14px] border border-user-bubble-border bg-user-bubble px-3 py-2 text-[12.5px] leading-relaxed text-foreground shadow-2xs">
+                      <p className="whitespace-pre-wrap break-words">
+                        {injectedPage.userQuestion}
+                      </p>
+                      <div className="mt-1.5 flex items-center justify-between gap-2 border-t border-border/40 pt-1 text-[10px] text-muted-foreground">
+                        <span className="inline-flex min-w-0 items-center gap-1 truncate">
+                          <MapPin size={9.5} className="shrink-0 text-violet-500" />
+                          <span className="truncate">{injectedPage.pageTitle}</span>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => toggleSysCard(key)}
+                          className="inline-flex shrink-0 items-center gap-0.5 text-[10px] text-brand hover:underline"
+                        >
+                          {isOpen ? <ChevronDown size={10} /> : <ChevronRight size={10} />}
+                          <span>{isOpen ? '收起上下文' : '页面上下文'}</span>
+                        </button>
+                      </div>
+                      {isOpen ? (
+                        <div className="mt-1.5 max-h-40 overflow-y-auto rounded bg-background/70 p-2 font-mono text-[10px] leading-4 text-foreground/80 whitespace-pre-wrap break-words">
+                          {injectedPage.contextBlock}
                         </div>
                       ) : null}
                     </div>
@@ -482,7 +565,7 @@ export function TopologyChatPane({
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder={`给 ${agentLabel} 发指令…`}
+            placeholder={composerPlaceholder || `给 ${agentLabel} 发指令…`}
             className="max-h-24 min-h-[34px] flex-1 resize-none rounded-xl border border-border bg-background/90 px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground/75 outline-none focus:border-brand/60"
           />
           <button

@@ -1233,17 +1233,34 @@ export function GroupChatPane({
     [smAgents],
   )
   const groupAvatarMembers = useMemo<GroupAvatarMember[]>(() => {
-    if (groupAgents.length > 0) {
-      return groupAgents.map((ga) => ({
+    const out: GroupAvatarMember[] = []
+    const seenAgents = new Set<string>()
+    const seenNodes = new Set<string>()
+    for (const ga of groupAgents) {
+      if (out.length >= 9) break
+      if (seenAgents.has(ga.agent_id)) continue
+      seenAgents.add(ga.agent_id)
+      out.push({
         id: ga.agent_id,
+        agentId: ga.agent_id,
         name: groupAgentDisplayName(ga),
-      }))
+      })
     }
-    return members.map((m) => ({
-      id: m.node_id,
-      name: m.device_name || m.node_id,
-    }))
-  }, [groupAgents, members])
+    for (const m of members) {
+      if (out.length >= 9) break
+      if (seenNodes.has(m.node_id)) continue
+      seenNodes.add(m.node_id)
+      const isSelf =
+        (Boolean(effectiveSelfNodeId) && m.node_id === effectiveSelfNodeId) ||
+        m.node_id === 'local-host'
+      out.push({
+        id: m.node_id,
+        name: m.device_name || m.node_id,
+        isSelf,
+      })
+    }
+    return out
+  }, [groupAgents, members, effectiveSelfNodeId])
 
   const agentDisplayMap = useMemo(() => {
     const map = new Map<string, string>()

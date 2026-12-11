@@ -14,11 +14,31 @@ export type StepKind =
   | 'warning'
   | 'tool'
 
+export type StepRiskKind =
+  | 'delete'
+  | 'git_history'
+  | 'git_push'
+  | 'db_mutate'
+  | 'priv_esc'
+  | 'secret_read'
+  | 'remote_exec'
+  | 'pkg_install'
+  | 'process_kill'
+
+export type StepRiskSeverity = 'warn' | 'danger'
+
+export type StepRiskFlag = {
+  kind: StepRiskKind
+  label: string
+  severity: StepRiskSeverity
+}
+
 export type ParsedActivityStep = {
   kind: StepKind
   label: string
   detail: string
   badge?: string
+  risks?: StepRiskFlag[]
 }
 
 function unescapeSimpleString(raw: string, startAfterQuote: number): string {
@@ -262,6 +282,20 @@ function summarizeParsedToolArgs(
     }
   }
 
+  if (Array.isArray(args.steps) && args.steps.length > 0) {
+    const steps = args.steps as Array<{ title?: unknown; status?: unknown }>
+    const active =
+      steps.find((s) => s && s.status === 'in_progress' && typeof s.title === 'string') ??
+      steps.find((s) => s && typeof s.title === 'string')
+    const activeTitle = typeof active?.title === 'string' ? active.title.trim() : ''
+    const doneCount = steps.filter((s) => s && s.status === 'done').length
+    return {
+      kind: preferredTool?.kind ?? 'tool',
+      label: preferredTool?.label ?? '步骤',
+      detail: activeTitle ? `${activeTitle} (${doneCount}/${steps.length})` : `更新步骤 (${doneCount}/${steps.length})`,
+    }
+  }
+
   const action = firstStringField(args, ['action'])
   const fallbackLabel =
     preferredTool?.label ??
@@ -412,10 +446,163 @@ function classifyKnownTool(rawTool: string): { kind: StepKind; label: string } |
   ) {
     return { kind: 'agent', label: '协作' }
   }
+  if (norm === 'update_steps' || norm === 'todo_write' || norm === 'update_plan') {
+    return { kind: 'tool', label: '步骤' }
+  }
+  if (norm === 'window_attention') {
+    return { kind: 'tool', label: '目标' }
+  }
+  if (norm.startsWith('mcp_')) {
+    return { kind: 'tool', label: 'MCP' }
+  }
+  if (norm === 'manage_task') {
+    return { kind: 'tool', label: '任务' }
+  }
+  if (norm === 'ask_question') {
+    return { kind: 'tool', label: '提问' }
+  }
   return null
 }
 
-export function parseActivityCommand(
+const SECRET_PATH_RE =
+  /(?:^|[\s"'=/\\])(?:\.env(?:\.(?!example\b|sample\b|template\b|schema\b)[a-zA-Z0-9_-]+)?(?=$|[\s"'`:,)])|(?:~\/\.ssh\/id_|id_rsa\b|id_ed25519\b|credentials\.json\b|\.aws\/credentials\b|\.npmrc\b|server\.env\b))/i
+
+const SEARCH_COMMAND_PREFIX_RE = /^(?:rg|grep|git\s+grep|ack|fd)\b/i
+
+function stripLeadingCdPrefix(command: string): string {
+  const collapsed = command.replace(/\s+/g, ' ').trim()
+  const match = /^(?:cd\s+(?:"([^"]+)"|'([^']+)'|(\S+))\s*(?:&&|;)\s*)([\s\S]+)$/.exec(collapsed)
+  return match ? (match[4] ?? '').trim() : collapsed
+}
+
+/**
+ * Deterministic, non-blocking classifier for high-risk or notable shell/file actions.
+ * Skips pure search commands (`rg`, `grep`, `git grep`, `ack`, `fd`) and non-mutation steps.
+ */
+export function classifyCommandRisks(
+  command: string,
+  opts?: { kind?: StepKind; body?: string },
+): StepRiskFlag[] {
+  const kind = opts?.kind
+  if (kind === 'think' || kind === 'steer' || kind === 'warning') {
+    return []
+  }
+
+  const trimmed = command.trim()
+  if (!trimmed) {
+    return []
+  }
+
+  if (kind === 'search') {
+    return []
+  }
+
+  if (kind === 'read') {
+    return SECRET_PATH_RE.test(trimmed)
+      ? [{ kind: 'secret_read', label: '读密钥', severity: 'warn' }]
+      : []
+  }
+
+  const effectiveCmd = stripLeadingCdPrefix(trimmed)
+  if (SEARCH_COMMAND_PREFIX_RE.test(effectiveCmd)) {
+    return []
+  }
+
+  const flags: StepRiskFlag[] = []
+  const pushFlag = (flag: StepRiskFlag) => {
+    if (!flags.some((item) => item.kind === flag.kind)) {
+      flags.push(flag)
+    }
+  }
+
+  // 1. delete
+  if (
+    /\brm\s+(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive\b)|\bunlink\b|\bshred\b|\bfind\b[^\n]*\s-delete\b|\bgit\s+clean\b[^\n]*\s-[a-zA-Z]*f|\brmdir\b/.test(
+      trimmed,
+    )
+  ) {
+    pushFlag({ kind: 'delete', label: '删文件', severity: 'danger' })
+  }
+
+  // 2. git_history
+  if (
+    /\bgit\s+(?:reset\s+--hard\b|rebase\b|filter-(?:branch|repo)\b|checkout\s+--\s|restore\s+(?:\.|--worktree\b)|commit\b[^\n]*--amend\b)/.test(
+      trimmed,
+    ) ||
+    /\bgit\s+push\b[^\n]*\s(?:--force(?:-with-lease)?\b|-f\b)/.test(trimmed)
+  ) {
+    pushFlag({ kind: 'git_history', label: '改Git历史', severity: 'danger' })
+  }
+
+  // 3. db_mutate
+  if (
+    /\bDROP\s+(?:TABLE|DATABASE|SCHEMA)\b|\bTRUNCATE\s+TABLE\b|\bDELETE\s+FROM\b|\bALTER\s+TABLE\b|\bprisma\s+migrate\s+reset\b|\bredis-cli\b[^\n]*\bFLUSH(?:ALL|DB)\b/i.test(
+      trimmed,
+    )
+  ) {
+    pushFlag({ kind: 'db_mutate', label: '改数据库', severity: 'danger' })
+  }
+
+  // 4. priv_esc
+  if (
+    /\b(?:sudo|doas)\s+|\bsu\s+-|\bchmod\s+(?:-[a-zA-Z]+\s+)*(?:777|\+s|u\+s|47\d\d)\b|\bchown\s+-R\b/.test(
+      trimmed,
+    )
+  ) {
+    pushFlag({ kind: 'priv_esc', label: '提权', severity: 'danger' })
+  }
+
+  // 5. remote_exec
+  if (
+    /\b(?:curl|wget)\b[^\n|]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh)\b|\b(?:irm|iwr)\b[^\n|]*\|\s*(?:iex|Invoke-Expression)\b/i.test(
+      trimmed,
+    )
+  ) {
+    pushFlag({ kind: 'remote_exec', label: '远端脚本', severity: 'danger' })
+  }
+
+  // 6. git_push (only when non-force push is present; force push already maps to git_history)
+  const hasNonForcePush = trimmed
+    .split(/&&|\|\||;|\n/)
+    .some(
+      (part) =>
+        /\bgit\s+push\b/.test(part) &&
+        !/\bgit\s+push\b[^\n]*\s(?:--force(?:-with-lease)?\b|-f\b)/.test(part),
+    )
+  if (hasNonForcePush) {
+    pushFlag({ kind: 'git_push', label: '推送代码', severity: 'warn' })
+  }
+
+  // 7. secret_read
+  if (
+    SECRET_PATH_RE.test(trimmed) ||
+    /\bprintenv\b|\benv\s*\|\s*(?:grep|rg)\b[^\n]*(?:key|token|secret|pass)/i.test(trimmed)
+  ) {
+    pushFlag({ kind: 'secret_read', label: '读密钥', severity: 'warn' })
+  }
+
+  // 8. process_kill
+  if (
+    /\bkill\s+(?:-9|-KILL|-s\s+9)\b|\bkillall\b|\bpkill\b|\bsystemctl\s+(?:stop|restart|disable)\b/.test(
+      trimmed,
+    )
+  ) {
+    pushFlag({ kind: 'process_kill', label: '杀进程', severity: 'warn' })
+  }
+
+  // 9. pkg_install
+  if (
+    /\b(?:npm|pnpm|yarn)\s+(?:install|add)\s+(?:-g\b|--global\b|[a-zA-Z0-9_@][^\s;&|]*)|\bpip3?\s+install\b|\b(?:apt|apt-get|yum|dnf|brew)\s+install\b|\bcargo\s+install\b/.test(
+      trimmed,
+    )
+  ) {
+    pushFlag({ kind: 'pkg_install', label: '装依赖', severity: 'warn' })
+  }
+
+  return flags
+}
+
+function parseActivityCommandCore(
   rawCommand: string,
   opts: {
     thinking: boolean
@@ -423,16 +610,25 @@ export function parseActivityCommand(
     failed: boolean
     body?: string
   },
-): ParsedActivityStep {
+): { step: ParsedActivityStep; rawTarget: string } {
   const collapsed = rawCommand.replace(/\s+/g, ' ').trim()
   if (opts.thinking) {
-    return { kind: 'think', label: '思考', detail: collapsed || extractThinkingPreview(opts.body) }
+    return {
+      step: { kind: 'think', label: '思考', detail: collapsed || extractThinkingPreview(opts.body) },
+      rawTarget: '',
+    }
   }
   if (opts.tone === 'steer') {
-    return { kind: 'steer', label: '纠偏', detail: collapsed }
+    return {
+      step: { kind: 'steer', label: '纠偏', detail: collapsed },
+      rawTarget: '',
+    }
   }
   if (opts.tone === 'warning') {
-    return { kind: 'warning', label: opts.failed ? '熔断' : '预警', detail: collapsed }
+    return {
+      step: { kind: 'warning', label: opts.failed ? '熔断' : '预警', detail: collapsed },
+      rawTarget: '',
+    }
   }
 
   let rawTool = ''
@@ -465,7 +661,19 @@ export function parseActivityCommand(
       const preferred =
         (rawTool ? classifyKnownTool(rawTool) : null) ??
         (bodyHeader.toolName ? classifyKnownTool(bodyHeader.toolName) : null)
-      return summarizeParsedToolArgs(mergedArgs, preferred, rawTool || bodyHeader.toolName)
+      const step = summarizeParsedToolArgs(mergedArgs, preferred, rawTool || bodyHeader.toolName)
+      const rawTarget =
+        firstStringField(mergedArgs, [
+          'CommandLine',
+          'command',
+          'cmd',
+          'Path',
+          'path',
+          'file_path',
+          'TargetFile',
+          'AbsolutePath',
+        ]) || step.detail
+      return { step, rawTarget }
     }
   }
 
@@ -475,34 +683,80 @@ export function parseActivityCommand(
     if (known.kind === 'terminal') {
       const cleaned = cleanShellSummary(rawDetail)
       return {
-        kind: 'terminal',
-        label: '终端',
-        detail: cleaned.detail,
-        badge: cleaned.badge,
+        step: {
+          kind: 'terminal',
+          label: '终端',
+          detail: cleaned.detail,
+          badge: cleaned.badge,
+        },
+        rawTarget: rawDetail,
       }
     }
     return {
-      kind: known.kind,
-      label: known.label,
-      detail: rawDetail,
+      step: {
+        kind: known.kind,
+        label: known.label,
+        detail: rawDetail,
+      },
+      rawTarget: rawDetail,
     }
   }
 
   if (matchedMiddleDot && rawTool) {
+    const detail = rest || extractFallbackCommandFromBody(opts.body)
     return {
-      kind: 'tool',
-      label: rawTool,
-      detail: rest || extractFallbackCommandFromBody(opts.body),
+      step: {
+        kind: 'tool',
+        label: rawTool,
+        detail,
+      },
+      rawTarget: detail,
     }
   }
 
-  const cleaned = cleanShellSummary(collapsed || extractFallbackCommandFromBody(opts.body))
-  return {
-    kind: 'terminal',
-    label: '终端',
-    detail: cleaned.detail,
-    badge: cleaned.badge,
+  // Bare tool identifier (e.g. `update_steps`, `mcp_foo`, `window_attention`) should render as a
+  // tool step instead of falling through to a misleading `终端` label.
+  if (rawTool && (!rest || rawTool.includes('_')) && /^[a-zA-Z][\w.:-]{1,39}$/.test(rawTool)) {
+    const detail = rest || extractFallbackCommandFromBody(opts.body)
+    return {
+      step: {
+        kind: 'tool',
+        label: rawTool,
+        detail,
+      },
+      rawTarget: detail,
+    }
   }
+
+  const rawTerm = collapsed || extractFallbackCommandFromBody(opts.body)
+  const cleaned = cleanShellSummary(rawTerm)
+  return {
+    step: {
+      kind: 'terminal',
+      label: '终端',
+      detail: cleaned.detail,
+      badge: cleaned.badge,
+    },
+    rawTarget: rawTerm,
+  }
+}
+
+export function parseActivityCommand(
+  rawCommand: string,
+  opts: {
+    thinking: boolean
+    tone?: 'warning' | 'steer'
+    failed: boolean
+    body?: string
+  },
+): ParsedActivityStep {
+  const { step, rawTarget } = parseActivityCommandCore(rawCommand, opts)
+  const target = rawTarget || step.detail
+  const risks =
+    step.kind === 'terminal' || step.kind === 'read' || step.kind === 'tool'
+      ? classifyCommandRisks(target, { kind: step.kind })
+      : []
+  return risks.length > 0 ? { ...step, risks } : step
 }
 
 export interface ProcessFeedStepLike {
@@ -602,4 +856,280 @@ export function buildProcessFeedLayout<
   const hiddenHistoryRuns = Math.max(0, allHistory.length - historyRuns.length)
 
   return { latest, historyRuns, hiddenHistoryRuns }
+}
+
+export type TurnStepLike = {
+  title: string
+  summary?: string
+  body?: string
+  liveOutput?: string
+  failed?: boolean
+  tone?: 'warning' | 'steer'
+}
+
+export type TurnStepSummary = {
+  headline: string
+  totalSteps: number
+  toolCount: number
+  failedCount: number
+  riskCount: number
+  dangerCount: number
+}
+
+function isStepThinkingTitle(title: string): boolean {
+  const name = title.trim().toLowerCase()
+  return (
+    name === '正在思考' ||
+    name === '思考已完成' ||
+    name === '思考' ||
+    name === 'thinking' ||
+    name.startsWith('think')
+  )
+}
+
+function translateChineseStepPrefix(text: string): string {
+  const trimmed = text.trim()
+  const rules: Array<[RegExp, string]> = [
+    [/^(?:删除定时)\s*(.*)$/, 'schedule remove $1'],
+    [/^(?:列出定时)\s*(.*)$/, 'schedule list $1'],
+    [/^(?:已写入|写入)\s*(.*)$/, 'write $1'],
+    [/^(?:已读取|读取)\s*(.*)$/, 'read $1'],
+    [/^(?:已编辑|编辑|修改)\s*(.*)$/, 'edit $1'],
+    [/^(?:已执行|执行|终端)\s*(.*)$/, '$1'],
+    [/^(?:已搜索|搜索)\s*(.*)$/, 'search $1'],
+    [/^(?:列出)\s*(.*)$/, 'list $1'],
+    [/^(?:定时)\s*(.*)$/, 'schedule $1'],
+    [/^(?:正在处理|处理了一步)\s*(.*)$/, '$1'],
+  ]
+  for (const [pattern, replacement] of rules) {
+    if (pattern.test(trimmed)) {
+      return trimmed.replace(pattern, replacement).replace(/\s+/g, ' ').trim()
+    }
+  }
+  return trimmed
+}
+
+function stepCommandTextForSummary(step: TurnStepLike): string {
+  const rawSummary = (step.summary ?? '').trim()
+  const rawTitle = (step.title ?? '').trim()
+  if (rawSummary.startsWith('{')) return rawSummary
+  const translatedTitle = translateChineseStepPrefix(rawTitle)
+  const translatedSummary = rawSummary ? translateChineseStepPrefix(rawSummary) : ''
+  const titleHead = translatedTitle.split(/\s+/)[0] ?? ''
+  if (titleHead && classifyKnownTool(titleHead)) {
+    return [translatedTitle, translatedSummary].filter(Boolean).join(' ').trim()
+  }
+  if (translatedSummary) return translatedSummary
+  return translatedTitle
+}
+
+export function summarizeTurnSteps(
+  steps: readonly TurnStepLike[],
+  opts?: { live?: boolean },
+): TurnStepSummary {
+  if (steps.length === 0) {
+    return { headline: '', totalSteps: 0, toolCount: 0, failedCount: 0, riskCount: 0, dangerCount: 0 }
+  }
+
+  let thinkCount = 0
+  let toolCount = 0
+  let failedCount = 0
+  let riskCount = 0
+  let dangerCount = 0
+  const readPaths = new Set<string>()
+  let unnamedReadCount = 0
+  let searchCount = 0
+  const editPaths = new Set<string>()
+  let unnamedEditCount = 0
+  let terminalCount = 0
+  let webCount = 0
+  let agentCount = 0
+  let otherCount = 0
+
+  for (const step of steps) {
+    if (step.failed) failedCount += 1
+    if (isStepThinkingTitle(step.title)) {
+      thinkCount += 1
+      continue
+    }
+    toolCount += 1
+    const parsed = parseActivityCommand(stepCommandTextForSummary(step), {
+      thinking: false,
+      tone: step.tone,
+      failed: Boolean(step.failed),
+      body: step.body,
+    })
+    if (parsed.risks && parsed.risks.length > 0) {
+      riskCount += parsed.risks.length
+      dangerCount += parsed.risks.filter((r) => r.severity === 'danger').length
+    }
+    switch (parsed.kind) {
+      case 'think':
+        thinkCount += 1
+        toolCount -= 1
+        break
+      case 'read':
+        if (parsed.detail) readPaths.add(parsed.detail)
+        else unnamedReadCount += 1
+        break
+      case 'search':
+        searchCount += 1
+        break
+      case 'edit':
+      case 'write':
+        if (parsed.detail) editPaths.add(parsed.detail)
+        else unnamedEditCount += 1
+        break
+      case 'terminal':
+        terminalCount += 1
+        break
+      case 'web':
+      case 'browser':
+        webCount += 1
+        break
+      case 'agent':
+        agentCount += 1
+        break
+      default:
+        otherCount += 1
+        break
+    }
+  }
+
+  const readCount = readPaths.size + unnamedReadCount
+  const editCount = editPaths.size + unnamedEditCount
+
+  const phrases: string[] = []
+  if (readCount > 0) phrases.push(`已读取 ${readCount} 个文件`)
+  if (searchCount > 0) phrases.push(`已搜索 ${searchCount} 次`)
+  if (editCount > 0) phrases.push(`已编辑 ${editCount} 个文件`)
+  if (terminalCount > 0) phrases.push(`运行了 ${terminalCount} 条命令`)
+  if (webCount > 0) phrases.push(`查阅了 ${webCount} 个网页`)
+  if (agentCount > 0) phrases.push(`协作 ${agentCount} 次`)
+  if (otherCount > 0) phrases.push(`调用了 ${otherCount} 个工具`)
+
+  let headline = ''
+  if (phrases.length === 1) {
+    headline = phrases[0]
+  } else if (phrases.length === 2) {
+    headline = `${phrases[0]} 和 ${phrases[1]}`
+  } else if (phrases.length >= 3) {
+    headline = phrases.join('、')
+  } else if (thinkCount > 0) {
+    headline = opts?.live ? '正在思考' : '思考完成'
+  } else if (steps.length > 0) {
+    headline = opts?.live ? '处理中' : '处理完成'
+  }
+
+  return {
+    headline,
+    totalSteps: steps.length,
+    toolCount,
+    failedCount,
+    riskCount,
+    dangerCount,
+  }
+}
+
+export function formatTimelineStepVerb(
+  kind: StepKind,
+  opts?: { live?: boolean; failed?: boolean; fallbackLabel?: string },
+): string {
+  const live = Boolean(opts?.live)
+  switch (kind) {
+    case 'think':
+      return live ? '正在推理' : '推理'
+    case 'read':
+      return live ? '正在读取' : '读取了'
+    case 'search':
+      return live ? '正在搜索' : '搜索了'
+    case 'edit':
+      return live ? '正在编辑' : '编辑了'
+    case 'write':
+      return live ? '正在写入' : '写入了'
+    case 'terminal':
+      return live ? '正在运行' : '运行了'
+    case 'web':
+    case 'browser':
+      return live ? '正在查阅' : '查阅了'
+    case 'schedule':
+      return live ? '正在安排' : '安排了'
+    case 'memory':
+      return live ? '正在记忆' : '记住了'
+    case 'agent':
+      return live ? '正在协作' : '协作了'
+    case 'steer':
+      return '纠偏'
+    case 'warning':
+      return opts?.failed ? '熔断' : '预警'
+    case 'tool':
+    default:
+      return live ? '正在执行' : opts?.fallbackLabel?.trim() ? `${opts.fallbackLabel.trim()}了` : '调用了'
+  }
+}
+
+export type ProcessTimelineStepItem<T extends TurnStepLike = TurnStepLike> = {
+  step: T
+  stepIndex: number
+  isLive: boolean
+}
+
+export type ProcessTimelineBlock<T extends TurnStepLike = TurnStepLike> =
+  | {
+      kind: 'thinking'
+      step: T
+      stepIndex: number
+      isLive: boolean
+    }
+  | {
+      kind: 'tools'
+      items: Array<ProcessTimelineStepItem<T>>
+      summary: TurnStepSummary
+    }
+
+/**
+ * Partition chronological turn steps into a calm inline timeline:
+ * - Leading reasoning step(s) before the first tool call render directly as readable prose
+ *   under a `🧠 推理` header.
+ * - Tool steps (plus any interleaved thinking steps between tool calls) group under one
+ *   collapsible `🔧 已读取 X 个文件 和 已搜索 Y 次` timeline with a vertical left guide line.
+ */
+export function buildProcessTimelineBlocks<T extends TurnStepLike>(
+  steps: readonly T[],
+  opts?: { live?: boolean },
+): Array<ProcessTimelineBlock<T>> {
+  if (steps.length === 0) return []
+  const live = Boolean(opts?.live)
+  const lastIndex = steps.length - 1
+  const firstToolIdx = steps.findIndex((step) => !isStepThinkingTitle(step.title))
+  const blocks: Array<ProcessTimelineBlock<T>> = []
+
+  const leadingEnd = firstToolIdx === -1 ? steps.length : firstToolIdx
+  for (let i = 0; i < leadingEnd; i += 1) {
+    const step = steps[i]
+    const isLive = live && i === lastIndex && step.tone !== 'warning'
+    const hasBody = Boolean(step.body && step.body.trim().length > 0)
+    if (hasBody || isLive || leadingEnd === 1) {
+      blocks.push({ kind: 'thinking', step, stepIndex: i, isLive })
+    }
+  }
+
+  if (firstToolIdx !== -1) {
+    const tailSlice = steps.slice(firstToolIdx)
+    const items: Array<ProcessTimelineStepItem<T>> = tailSlice.map((step, offset) => {
+      const stepIndex = firstToolIdx + offset
+      return {
+        step,
+        stepIndex,
+        isLive: live && stepIndex === lastIndex && step.tone !== 'warning',
+      }
+    })
+    blocks.push({
+      kind: 'tools',
+      items,
+      summary: summarizeTurnSteps(tailSlice, { live }),
+    })
+  }
+
+  return blocks
 }

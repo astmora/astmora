@@ -420,38 +420,6 @@ class WorkbenchApiParsingTest {
         assertEquals(2, listing.items.size)
         assertEquals("directory", listing.items[0].kind)
         assertEquals(2048L, listing.items[1].size)
-
-        val issuesJson = """
-            {
-              "ok": true,
-              "tasks": [
-                {"id": "task_001", "seq": 12, "kind": "bug", "workflow_status": "open", "status": "active", "title": "修复语音弹窗", "description": "排查细节", "project_slug": "astmora", "handler": "coder", "note": "已接单排查实现", "duplicate_of": 1, "blocked_by": 0},
-                {"id": "task_invalid", "seq": 0, "kind": "bug", "workflow_status": "open", "title": "invalid"}
-              ]
-            }
-        """.trimIndent()
-        val issues = parseWorkIssuesListJson(issuesJson)
-        assertEquals(1, issues.size)
-        assertEquals(12, issues.single().id)
-        assertEquals("open", issues.single().status)
-        // 关联/备注字段是搜索 haystack 的数据前提，必须稳定解析（含 0 视为无关联）
-        assertEquals("已接单排查实现", issues.single().note)
-        assertEquals(1, issues.single().duplicateOf)
-        assertEquals(null, issues.single().blockedBy)
-
-        val detailJson = """
-            {
-              "task": {"id": "task_001", "seq": 12, "kind": "bug", "workflow_status": "fixed", "status": "active", "title": "修复语音弹窗", "description": "已完成", "project_slug": "astmora"},
-              "events": [
-                {"id": 101, "task_id": "task_001", "task_seq": 12, "actor": "coder", "verb": "fixed", "from_status": "open", "to_status": "fixed", "note": "验证通过", "created_at": "2026-11-22T04:10:00Z"}
-              ]
-            }
-        """.trimIndent()
-        val detail = parseWorkIssueDetailJson(detailJson)
-        assertNotNull(detail)
-        assertEquals("fixed", detail!!.item.status)
-        assertEquals(1, detail.events.size)
-        assertEquals("验证通过", detail.events.single().note)
     }
 
     @Test
@@ -991,9 +959,11 @@ class WorkbenchApiParsingTest {
         assertEquals("阿莫总控", parsed!!.nickname)
         assertEquals("阿莫总控", displayName(parsed))
         assertEquals("主会话", sessionLabel(parsed.id, "main", parsed.windowTitles))
-        assertEquals("统筹调度脑", sessionLabel(parsed.id, "mind-tactical", parsed.windowTitles))
-        assertEquals("守门自愈脑", sessionLabel(parsed.id, "mind-ops", parsed.windowTitles))
-        assertEquals("战略反思脑", sessionLabel(parsed.id, "mind-strategy", parsed.windowTitles))
+        assertEquals("情报调研脑", sessionLabel(parsed.id, "brain-research", parsed.windowTitles))
+        assertEquals("交付调度脑", sessionLabel(parsed.id, "brain-dispatch", parsed.windowTitles))
+        assertEquals("事务行动脑", sessionLabel(parsed.id, "brain-action", parsed.windowTitles))
+        assertEquals("能力锻造脑", sessionLabel(parsed.id, "brain-forge", parsed.windowTitles))
+        assertEquals("运维进化脑", sessionLabel(parsed.id, "brain-ops", parsed.windowTitles))
         assertEquals("个人微信 · Maxen", sessionLabel(parsed.id, "chat-c30c0f37", parsed.windowTitles))
         assertEquals("显式标题", sessionLabel(parsed.id, "chat-11223344", parsed.windowTitles))
         assertEquals("对象目标标题", sessionLabel(parsed.id, "fork-aabbccdd", parsed.windowTitles))

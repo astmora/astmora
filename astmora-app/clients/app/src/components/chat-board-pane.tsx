@@ -62,7 +62,16 @@ function formatClock(iso?: string): string {
   if (!iso) return ''
   const dt = new Date(iso)
   if (Number.isNaN(dt.getTime())) return ''
-  return dt.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
+  const now = new Date()
+  const time = dt.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
+  const sameDay =
+    dt.getFullYear() === now.getFullYear() &&
+    dt.getMonth() === now.getMonth() &&
+    dt.getDate() === now.getDate()
+  if (sameDay) return time
+  const mm = String(dt.getMonth() + 1).padStart(2, '0')
+  const dd = String(dt.getDate()).padStart(2, '0')
+  return `${mm}-${dd} ${time}`
 }
 
 function clampSplitRatio(value: number): number {
@@ -116,7 +125,7 @@ export function ProcessBoardSplit({
   board?: BoardSnapshot
   defaultContextOpen?: boolean
   onInspectWindow: (agentId: string, sessionId: string) => void
-  children: ReactNode
+  children?: ReactNode
 }) {
   const queryClient = useQueryClient()
   const [splitRatio, setSplitRatio] = useState<number | null>(readSplitRatio)
@@ -155,7 +164,13 @@ export function ProcessBoardSplit({
   })
 
   if (!agentId) {
-    return <div className="flex min-h-0 flex-1 flex-col">{children}</div>
+    return children ? (
+      <div className="flex min-h-0 flex-1 flex-col">{children}</div>
+    ) : (
+      <div className="flex min-h-0 flex-1 items-center justify-center p-4 text-xs text-muted-foreground/75">
+        暂无会话状态
+      </div>
+    )
   }
 
   const snap = boardQuery.data ?? board
@@ -320,13 +335,14 @@ export function ProcessBoardSplit({
     writeSplitRatio(next)
   }
 
+  const hasTrajectoryPane = Boolean(children)
   const hasTaskListItems =
     activeDags.length > 0 ||
     otherBusyWindows.length > 0 ||
     reversedStack.length > 0 ||
     schedules.length > 0 ||
     archivedDags.length > 0
-  const hasResizableTasks = hasTaskListItems
+  const hasResizableTasks = hasTrajectoryPane && hasTaskListItems
 
   const allTabCount =
     activeDags.length + stack.length + otherBusyWindows.length + schedules.length
@@ -374,8 +390,12 @@ export function ProcessBoardSplit({
         ref={topPaneRef}
         aria-label="会话状态面板"
         style={topPaneStyle}
-        className={`flex shrink-0 flex-col bg-panel/25 ${
-          hasResizableTasks ? 'overflow-hidden' : 'overflow-y-auto border-b border-border/75'
+        className={`flex flex-col bg-panel/25 ${
+          !hasTrajectoryPane
+            ? 'min-h-0 flex-1 overflow-hidden'
+            : hasResizableTasks
+              ? 'shrink-0 overflow-hidden'
+              : 'shrink-0 overflow-y-auto border-b border-border/75'
         }`}
       >
         {/* Layer 1: Fixed Header */}
@@ -406,20 +426,27 @@ export function ProcessBoardSplit({
             ) : null}
           </div>
 
-          <button
-            type="button"
-            title="刷新状态与上下文"
-            aria-label="刷新状态与上下文"
-            disabled={manualRefreshing}
-            onClick={() => void handleManualRefresh()}
-            className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted/70 hover:text-foreground disabled:opacity-50"
-          >
-            <RefreshCw
-              size={12}
-              strokeWidth={1.75}
-              className={manualRefreshing ? 'animate-spin' : ''}
-            />
-          </button>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {!hasTrajectoryPane && live && liveUsageText ? (
+              <span className="font-mono text-[10.5px] text-muted-foreground/85 tabular-nums">
+                {liveUsageText}
+              </span>
+            ) : null}
+            <button
+              type="button"
+              title="刷新状态与上下文"
+              aria-label="刷新状态与上下文"
+              disabled={manualRefreshing}
+              onClick={() => void handleManualRefresh()}
+              className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted/70 hover:text-foreground disabled:opacity-50"
+            >
+              <RefreshCw
+                size={12}
+                strokeWidth={1.75}
+                className={manualRefreshing ? 'animate-spin' : ''}
+              />
+            </button>
+          </div>
         </div>
 
         {/* Permanent Compact Context Telemetry Strip */}
@@ -500,10 +527,11 @@ export function ProcessBoardSplit({
                           type="button"
                           disabled={mutatingGoal}
                           onClick={() => void handleCompleteGoal()}
-                          className="inline-flex items-center gap-0.5 rounded-md bg-status-online/12 px-1.5 py-0.5 text-[10.5px] font-medium text-status-online transition-colors hover:bg-status-online/20 disabled:opacity-45"
+                          title="手动标记当前目标为已完成"
+                          className="inline-flex items-center gap-0.5 rounded-md border border-border/80 bg-background/80 px-1.5 py-0.5 text-[10.5px] font-medium text-muted-foreground transition-colors hover:border-status-online/50 hover:bg-status-online/12 hover:text-status-online disabled:opacity-45"
                         >
                           <Check size={10.5} strokeWidth={2.2} />
-                          <span>完成</span>
+                          <span>标记完成</span>
                         </button>
                       ) : null}
                       {!hasTaskListItems && (focus || stack.length > 0) ? (
@@ -750,6 +778,10 @@ export function ProcessBoardSplit({
                   )}
                 </div>
               </div>
+            ) : !hasTrajectoryPane && !activeGoalText ? (
+              <div className="flex min-h-0 flex-1 items-center justify-center px-4 py-8 text-center text-xs text-muted-foreground/75">
+                暂无进行中的目标、计划或定时任务
+              </div>
             ) : null}
           </section>
 
@@ -777,30 +809,32 @@ export function ProcessBoardSplit({
             </div>
           ) : null}
 
-      {/* Lower Pane: Execution Trajectory */}
-      <div className="flex min-h-0 flex-1 flex-col">
-        <div className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-border/50 bg-background px-3 text-[11px] text-muted-foreground">
-          <div className="flex min-w-0 items-center gap-1.5">
-            <span className="font-medium text-foreground/85">执行轨迹</span>
-            {live ? (
-              <span className="inline-flex items-center gap-1 rounded-full bg-status-running/12 px-1.5 py-px text-[10px] font-medium text-status-running">
-                <span className="size-1.5 animate-pulse rounded-full bg-status-running" />
-                <span>运行中</span>
-              </span>
-            ) : runsCount > 0 ? (
-              <span className="rounded-full bg-muted/75 px-1.5 py-px text-[10px] text-muted-foreground tabular-nums">
-                {runsCount} 轮
+      {/* Lower Pane: Execution Trajectory (legacy standalone mode) */}
+      {hasTrajectoryPane ? (
+        <div className="flex min-h-0 flex-1 flex-col">
+          <div className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-border/50 bg-background px-3 text-[11px] text-muted-foreground">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <span className="font-medium text-foreground/85">执行轨迹</span>
+              {live ? (
+                <span className="inline-flex items-center gap-1 rounded-full bg-status-running/12 px-1.5 py-px text-[10px] font-medium text-status-running">
+                  <span className="size-1.5 animate-pulse rounded-full bg-status-running" />
+                  <span>运行中</span>
+                </span>
+              ) : runsCount > 0 ? (
+                <span className="rounded-full bg-muted/75 px-1.5 py-px text-[10px] text-muted-foreground tabular-nums">
+                  {runsCount} 轮
+                </span>
+              ) : null}
+            </div>
+            {live && liveUsageText ? (
+              <span className="shrink-0 font-mono text-[10.5px] text-muted-foreground/85 tabular-nums">
+                {liveUsageText}
               </span>
             ) : null}
           </div>
-          {live && liveUsageText ? (
-            <span className="shrink-0 font-mono text-[10.5px] text-muted-foreground/85 tabular-nums">
-              {liveUsageText}
-            </span>
-          ) : null}
+          {children}
         </div>
-        {children}
-      </div>
+      ) : null}
     </div>
   )
 }

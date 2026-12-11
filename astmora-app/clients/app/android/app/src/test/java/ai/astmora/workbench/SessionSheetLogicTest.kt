@@ -21,9 +21,11 @@ class SessionSheetLogicTest {
             "chat-new",
             "chat-run",
             "chat-ret",
-            "mind-strategy",
-            "mind-ops",
-            "mind-tactical",
+            "brain-ops",
+            "brain-forge",
+            "brain-action",
+            "brain-dispatch",
+            "brain-research",
             "task-123456",
             "group-lgrp_abc",
             "wecom-group-xyz",
@@ -47,9 +49,11 @@ class SessionSheetLogicTest {
             "chat-new" to SessionWindowMeta(kind = "main", updatedAt = "2026-12-08T09:00:00Z", entryCount = 1, status = "active"),
             "chat-run" to SessionWindowMeta(kind = "main", updatedAt = "2026-12-06T08:00:00Z", entryCount = 8, status = "running"),
             "chat-ret" to SessionWindowMeta(kind = "main", updatedAt = "2026-12-08T10:00:00Z", entryCount = 12, status = "retired"),
-            "mind-strategy" to SessionWindowMeta(kind = "background", updatedAt = "2026-12-08T05:00:00Z", status = "active"),
-            "mind-ops" to SessionWindowMeta(kind = "background", updatedAt = "2026-12-08T06:00:00Z", status = "active"),
-            "mind-tactical" to SessionWindowMeta(kind = "background", updatedAt = "2026-12-08T04:00:00Z", status = "active"),
+            "brain-ops" to SessionWindowMeta(kind = "background", updatedAt = "2026-12-08T05:00:00Z", status = "active"),
+            "brain-forge" to SessionWindowMeta(kind = "background", updatedAt = "2026-12-08T05:30:00Z", status = "active"),
+            "brain-action" to SessionWindowMeta(kind = "background", updatedAt = "2026-12-08T06:00:00Z", status = "active"),
+            "brain-dispatch" to SessionWindowMeta(kind = "background", updatedAt = "2026-12-08T04:00:00Z", status = "active"),
+            "brain-research" to SessionWindowMeta(kind = "background", updatedAt = "2026-12-08T03:30:00Z", status = "active"),
             "task-123456" to SessionWindowMeta(kind = "fork", updatedAt = "2026-12-08T07:00:00Z", status = "active"),
             "group-lgrp_abc" to SessionWindowMeta(kind = "main", updatedAt = "2026-12-08T02:00:00Z", status = "active"),
             "wecom-group-xyz" to SessionWindowMeta(kind = "main", updatedAt = "2026-12-08T03:00:00Z", status = "active"),
@@ -65,7 +69,10 @@ class SessionSheetLogicTest {
         )
 
         assertEquals(listOf("main", "chat-run", "chat-new", "chat-old"), partitioned.userSessions)
-        assertEquals(listOf("mind-tactical", "mind-ops", "mind-strategy", "task-123456"), partitioned.systemSessions)
+        assertEquals(
+            listOf("brain-research", "brain-dispatch", "brain-action", "brain-forge", "brain-ops", "task-123456"),
+            partitioned.systemSessions,
+        )
         assertEquals(listOf("wecom-group-xyz", "group-lgrp_abc"), partitioned.groupSessions)
         assertEquals(listOf("chat-ret"), partitioned.retiredSessions)
         assertFalse(partitioned.systemSessions.contains("review"))
@@ -112,7 +119,7 @@ class SessionSheetLogicTest {
         assertEquals("企业微信会话", sessionLabel("hub", "wecom-user-1", emptyMap()))
 
         assertEquals("默认", sessionBadge("hub", "main", "主会话"))
-        assertEquals("常驻脑", sessionBadge("hub", "mind-tactical", "统筹调度脑"))
+        assertEquals("常驻脑", sessionBadge("hub", "brain-dispatch", "交付调度脑"))
         assertEquals("已归档", sessionBadge("hub", "chat-1", "旧", SessionWindowMeta(status = "retired")))
         assertEquals("群聊", sessionBadge("hub", "group-1", "群聊接待主窗口 · A"))
         assertEquals("分叉", sessionBadge("hub", "fork-1", "分支", SessionWindowMeta(kind = "fork")))

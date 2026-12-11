@@ -266,6 +266,49 @@ fun parseAstmoraPairingUri(raw: String): ParsedAstmoraPairingUri? {
 fun isAstmoraMeshPairUri(raw: String): Boolean =
     raw.trim().startsWith("astmora://mesh-pair?", ignoreCase = true)
 
+@Immutable
+data class ParsedMeshGroupInvite(
+    val code: String,
+    val hubUrl: String = "",
+)
+
+fun isAstmoraMeshGroupUri(raw: String): Boolean =
+    raw.trim().startsWith("astmora://mesh-group?", ignoreCase = true)
+
+/**
+ * Parses either an `astmora://mesh-group?code=MG-...&hub=...` QR deep-link
+ * or a bare `MG-...` fixed account-group invite code.
+ */
+fun parseAstmoraMeshGroupInput(raw: String): ParsedMeshGroupInvite? {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return null
+    if (isAstmoraMeshGroupUri(trimmed)) {
+        val query = trimmed.substring("astmora://mesh-group?".length)
+        var code = ""
+        var hub = ""
+        for (pair in query.split('&')) {
+            val eqIdx = pair.indexOf('=')
+            if (eqIdx <= 0) continue
+            val k = runCatching { URLDecoder.decode(pair.substring(0, eqIdx), "UTF-8") }
+                .getOrNull()?.lowercase(Locale.US) ?: continue
+            val v = runCatching { URLDecoder.decode(pair.substring(eqIdx + 1), "UTF-8") }
+                .getOrNull().orEmpty().trim()
+            if (v.isEmpty()) continue
+            when (k) {
+                "code", "invite" -> code = v.uppercase(Locale.US)
+                "hub", "hub_url" -> hub = v.trimEnd('/')
+            }
+        }
+        if (!code.startsWith("MG-") || code.length < 6) return null
+        return ParsedMeshGroupInvite(code = code, hubUrl = hub)
+    }
+    val upper = trimmed.uppercase(Locale.US)
+    if (upper.startsWith("MG-") && upper.length >= 6 && upper.none { it.isWhitespace() }) {
+        return ParsedMeshGroupInvite(code = upper, hubUrl = "")
+    }
+    return null
+}
+
 fun extractMeshPairParam(raw: String, key: String): String {
     val trimmed = raw.trim()
     if (!isAstmoraMeshPairUri(trimmed)) return ""

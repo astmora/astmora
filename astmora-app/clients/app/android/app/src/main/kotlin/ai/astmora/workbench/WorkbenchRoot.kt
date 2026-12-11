@@ -194,7 +194,7 @@ import java.util.UUID
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.math.roundToInt
 
-internal enum class WorkbenchSection { Messages, Contacts, Files, Issues, Settings }
+internal enum class WorkbenchSection { Messages, Contacts, Files, Settings }
 
 private data class MenuOption(val value: String, val label: String)
 
@@ -628,13 +628,6 @@ fun WorkbenchRoot(
                                 openAgent(agentId, "")
                             },
                         )
-                        WorkbenchSection.Issues -> IssuesScreen(
-                            agents = uiState.agents,
-                            onSendIssueToAgent = { agentId, message ->
-                                pendingPrefill = PendingComposerPrefill(agentId, message)
-                                openAgent(agentId, "")
-                            },
-                        )
                         WorkbenchSection.Settings -> SettingsScreen(
                             context = context,
                             themeMode = themeMode,
@@ -815,6 +808,8 @@ fun WorkbenchRoot(
                 )
             }
         }
+        RemoteFloatingOverlay()
+
         if (activeDecision != null) {
             val activeIdx = allDecisions.indexOfFirst { it.key == activeDecision.key }
             GlobalDecisionDialog(
@@ -883,10 +878,6 @@ fun WorkbenchRoot(
                     PaletteDestination.Files -> {
                         viewModel.closeChat()
                         viewModel.selectSection(WorkbenchSection.Files)
-                    }
-                    PaletteDestination.Issues -> {
-                        viewModel.closeChat()
-                        viewModel.selectSection(WorkbenchSection.Issues)
                     }
                     PaletteDestination.Settings -> {
                         viewModel.closeChat()
@@ -978,15 +969,19 @@ private fun GlobalDecisionDialog(
     val agentObj = remember(agents, entry.agentId) { agents.firstOrNull { it.id == entry.agentId } }
     val agentLabel = when {
         entry is GlobalDecisionEntry.Choice && entry.card.agentName.isNotBlank() -> entry.card.agentName
+        entry.agentId == "remote-control" -> "远程控制授权"
         agentObj != null -> displayName(agentObj)
         entry.agentId.isNotBlank() -> entry.agentId
         else -> "智能体"
     }
     val sessionLabel = when {
+        entry.agentId == "remote-control" || entry.sessionId.startsWith("cross-group:") -> "跨组远程控制"
         entry.sessionId.isBlank() || entry.sessionId == "main" || entry.sessionId == "user:${entry.agentId}" -> "主会话"
-        entry.sessionId == "mind-tactical" -> "统筹调度脑"
-        entry.sessionId == "mind-ops" -> "守门自愈脑"
-        entry.sessionId == "mind-strategy" -> "战略反思脑"
+        entry.sessionId == "brain-research" -> "情报调研脑"
+        entry.sessionId == "brain-dispatch" -> "交付调度脑"
+        entry.sessionId == "brain-action" -> "事务行动脑"
+        entry.sessionId == "brain-forge" -> "能力锻造脑"
+        entry.sessionId == "brain-ops" -> "运维进化脑"
         entry.sessionId.startsWith("fork:") -> "分支 · ${entry.sessionId.removePrefix("fork:").take(8)}"
         else -> entry.sessionId
     }
@@ -1176,6 +1171,12 @@ private fun MessagesScreen(
     var transcriptHits by remember { mutableStateOf<List<TranscriptSearchHit>>(emptyList()) }
     var refreshing by remember { mutableStateOf(false) }
 
+    LaunchedEffect(serverConfigRevision) {
+        if (healActiveMeshTunnelIfStale(context)) {
+            onServerConfigChanged()
+        }
+    }
+
     LaunchedEffect(query) {
         val needle = query.trim()
         if (needle.length < 2) {
@@ -1249,10 +1250,32 @@ private fun MessagesScreen(
     }
 
     val quickScanGroupQr = rememberQrScanner(
-        prompt = "扫描 Astmora 主机配对或群聊二维码",
+        prompt = "扫描 Astmora 账号分组、主机配对或群聊二维码",
         onScanned = { scanned ->
             val clean = scanned.trim()
             scope.launch {
+                if (parseAstmoraMeshGroupInput(clean) != null) {
+                    val localBase = LocalMeshClient.resolveLocalBaseUrl()
+                    LocalMeshClient.joinMeshGroup(localBase, clean).fold(
+                        onSuccess = { grp ->
+                            onServerConfigChanged()
+                            refreshTrigger += 1
+                            android.widget.Toast.makeText(
+                                context,
+                                "已扫码加入账号分组「${grp.name}」",
+                                android.widget.Toast.LENGTH_SHORT,
+                            ).show()
+                        },
+                        onFailure = { err ->
+                            android.widget.Toast.makeText(
+                                context,
+                                err.message ?: "分组二维码无效或加入失败",
+                                android.widget.Toast.LENGTH_SHORT,
+                            ).show()
+                        },
+                    )
+                    return@launch
+                }
                 if (parseAstmoraPairingUri(clean) != null || isAstmoraMeshPairUri(clean)) {
                     redeemHostPairingInput(context = context, rawInput = clean).fold(
                         onSuccess = { (hostName, _) ->
@@ -1480,13 +1503,25 @@ private fun MessagesScreen(
                                     ) {
                                         spaceMenuOpen = false
                                         if (!space.active) {
-                                            ServerEndpointStore.selectHostSpace(context, space.key)
-                                            onServerConfigChanged()
-                                            android.widget.Toast.makeText(
-                                                context,
-                                                "已切入空间：${space.name}",
-                                                android.widget.Toast.LENGTH_SHORT,
-                                            ).show()
+                                            scope.launch {
+                                                switchHostSpaceWithMeshHeal(context, space).fold(
+                                                    onSuccess = { msg ->
+                                                        onServerConfigChanged()
+                                                        android.widget.Toast.makeText(
+                                                            context,
+                                                            msg,
+                                                            android.widget.Toast.LENGTH_SHORT,
+                                                        ).show()
+                                                    },
+                                                    onFailure = { err ->
+                                                        android.widget.Toast.makeText(
+                                                            context,
+                                                            err.message ?: "切换主机失败",
+                                                            android.widget.Toast.LENGTH_LONG,
+                                                        ).show()
+                                                    },
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -5383,9 +5418,17 @@ private fun NewSessionDialog(
     }
 }
 
-private val ANDROID_HUB_MIND_IDS = listOf("mind-tactical", "mind-ops", "mind-strategy")
+private val ANDROID_HUB_MIND_IDS = listOf(
+    "brain-research",
+    "brain-dispatch",
+    "brain-action",
+    "brain-forge",
+    "brain-ops",
+)
 private val ANDROID_TRIAD_IDS = setOf("review", "guardian", "builder", "coach")
 private val ANDROID_SYSTEM_TITLE_SKIP_PREFIXES = listOf(
+    "[主脑调度指令",
+    "[事件 · 执行脑回报汇总]",
     "[Delegation Completed]",
     "[Background Fork Completed]",
     "[Scheduled ",
@@ -5588,9 +5631,11 @@ internal fun sessionLabel(
     if (title.isNotBlank()) return title
     return when {
         isMainSessionId(agentId, sessionId) -> "主会话"
-        sessionId == "mind-tactical" -> "统筹调度脑"
-        sessionId == "mind-ops" -> "守门自愈脑"
-        sessionId == "mind-strategy" -> "战略反思脑"
+        sessionId == "brain-research" -> "情报调研脑"
+        sessionId == "brain-dispatch" -> "交付调度脑"
+        sessionId == "brain-action" -> "事务行动脑"
+        sessionId == "brain-forge" -> "能力锻造脑"
+        sessionId == "brain-ops" -> "运维进化脑"
         sessionId == "auto:coordinator" -> "后台主控"
         sessionId == "review" -> "审校会话"
         sessionId == "guardian" -> "守门会话"
@@ -8989,15 +9034,6 @@ private fun WorkbenchTabBar(
             ) {
                 haptics.tick()
                 onSelect(WorkbenchSection.Files)
-            }
-            TabButton(
-                label = "问题",
-                icon = painterResource(R.drawable.ic_lucide_circle_dot),
-                selected = selected == WorkbenchSection.Issues,
-                modifier = Modifier.weight(1f),
-            ) {
-                haptics.tick()
-                onSelect(WorkbenchSection.Issues)
             }
             TabButton(
                 label = "设置",

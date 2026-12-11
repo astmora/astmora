@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import { useNavigate, useRouterState } from '@tanstack/react-router'
-import { Folder, FolderKanban, MessageSquare, Settings, Users } from 'lucide-react'
+import { Folder, LayoutGrid, MessageSquare, Settings, Users } from 'lucide-react'
 
 import { computeGroupUnreadSummary, listGroups, listServiceNotices } from '@/api'
 import { hapticLight } from '@/interaction'
@@ -9,7 +9,7 @@ const TABS = [
   { path: '/', label: '消息', icon: MessageSquare },
   { path: '/contacts', label: '通讯录', icon: Users },
   { path: '/files', label: '文件', icon: Folder },
-  { path: '/projects', label: '项目', icon: FolderKanban },
+  { path: '/apps', label: '应用', icon: LayoutGrid },
   { path: '/settings', label: '设置', icon: Settings },
 ] as const
 
@@ -60,8 +60,8 @@ export function MobileTabBar() {
                 hapticLight()
                 if (tab.path === '/') {
                   void navigate({ to: '/', search: { agent: '', window: '' } })
-                } else if (tab.path === '/projects') {
-                  void navigate({ to: '/projects', search: {} })
+                } else if (tab.path === '/apps') {
+                  void navigate({ to: '/apps', search: {} })
                 } else if (tab.path === '/files') {
                   void navigate({ to: '/files', search: { path: '', client: fileClient } })
                 } else if (tab.path === '/contacts') {

@@ -26,6 +26,7 @@ import {
   VirtualScreenStage,
   type VirtualScreenMeta,
   type VirtualScreenStageHandle,
+  type VirtualScreenStats,
   type VirtualScreenStatus,
 } from '@/components/virtual-screen-stage'
 import {
@@ -33,6 +34,7 @@ import {
   dockVirtualScreenToWorkbench,
   isPhoneAsset,
   isScreenCapableAsset,
+  mergeScreenAssets,
   openVirtualScreenPip,
   setVirtualScreenTarget,
   startVirtualScreen,
@@ -44,12 +46,30 @@ import {
   type DesktopDisplayInfo,
   type MoraLinkScreenAsset,
 } from '@/lib/virtual-screen-store'
+import { resolveEffectiveControlFps } from '@/lib/h264-stream'
 import { apiUrl } from '@/server-base'
 
 type AndroidAppItem = {
   pkg: string
   label: string
   system?: boolean
+}
+
+export async function fetchControlDevices(refresh = false): Promise<MoraLinkScreenAsset[]> {
+  const qs = refresh ? '?refresh=true' : ''
+  const response = await fetch(apiUrl(`/api/control/devices${qs}`), {
+    headers: { accept: 'application/json' },
+    cache: 'no-store',
+  })
+  if (!response.ok) {
+    return []
+  }
+  const body = (await response.json().catch(() => null)) as {
+    devices?: MoraLinkScreenAsset[]
+  } | null
+  return Array.isArray(body?.devices)
+    ? body.devices.map((d) => ({ ...d, source: 'control' as const }))
+    : []
 }
 
 export async function fetchMoraLinkAssets(refresh = false): Promise<{
@@ -65,7 +85,52 @@ export async function fetchMoraLinkAssets(refresh = false): Promise<{
     const body = (await response.json().catch(() => null)) as { error?: string } | null
     throw new Error(body?.error || '无法读取 MoraLink 设备列表')
   }
-  return (await response.json()) as { enabled: boolean; assets: MoraLinkScreenAsset[] }
+  const data = (await response.json()) as { enabled: boolean; assets: MoraLinkScreenAsset[] }
+  return {
+    enabled: data.enabled,
+    assets: (data.assets ?? []).map((a) => ({ ...a, source: 'moralink' as const })),
+  }
+}
+
+export async function fetchScreenDevices(
+  refresh = false,
+  includeMoraLink = true,
+): Promise<MoraLinkScreenAsset[]> {
+  const controlDevices = await fetchControlDevices(refresh).catch(() => [])
+  let moralinkAssets: MoraLinkScreenAsset[] = []
+  if (includeMoraLink) {
+    const ml = await fetchMoraLinkAssets(refresh).catch(() => null)
+    if (ml?.enabled && Array.isArray(ml.assets)) {
+      moralinkAssets = ml.assets
+    }
+  }
+  return mergeScreenAssets(controlDevices, moralinkAssets)
+}
+
+export async function invokeControlDeviceAction(
+  deviceId: string,
+  action: string,
+  params: Record<string, unknown> = {},
+): Promise<Record<string, unknown>> {
+  const response = await fetch(
+    apiUrl(`/api/control/devices/${encodeURIComponent(deviceId)}/invoke`),
+    {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json',
+      },
+      body: JSON.stringify({ action, params, ai: false }),
+    },
+  )
+  const body = (await response.json().catch(() => null)) as {
+    result?: Record<string, unknown>
+    error?: string
+  } | null
+  if (!response.ok) {
+    throw new Error(body?.error || `执行 ${action} 失败`)
+  }
+  return body?.result ?? {}
 }
 
 export async function invokeMoraLinkAssetAction(
@@ -92,6 +157,17 @@ export async function invokeMoraLinkAssetAction(
     throw new Error(body?.error || `执行 ${action} 失败`)
   }
   return body?.result ?? {}
+}
+
+export async function invokeScreenAssetAction(
+  asset: Pick<MoraLinkScreenAsset, 'id' | 'source'>,
+  action: string,
+  params: Record<string, unknown> = {},
+): Promise<Record<string, unknown>> {
+  if (asset.source === 'control') {
+    return invokeControlDeviceAction(asset.id, action, params)
+  }
+  return invokeMoraLinkAssetAction(asset.id, action, params)
 }
 
 function formatPlatformLabel(asset: MoraLinkScreenAsset): string {
@@ -128,6 +204,7 @@ export function WorkbenchVirtualScreenPane({
 
   const [streamStatus, setStreamStatus] = useState<VirtualScreenStatus>('idle')
   const [meta, setMeta] = useState<VirtualScreenMeta | null>(null)
+  const [stats, setStats] = useState<VirtualScreenStats>({ fps: 0, kbps: 0, backend: 'none' })
   const [controlState, setControlState] = useState<DesktopControlState | null>(null)
   const [displays, setDisplays] = useState<DesktopDisplayInfo[]>([])
   const [virtualSessions, setVirtualSessions] = useState<AndroidVirtualSession[]>([])
@@ -154,24 +231,27 @@ export function WorkbenchVirtualScreenPane({
   const mlEnabled = Boolean(statusQuery.data?.enabled)
 
   const assetsQuery = useQuery({
-    queryKey: ['moralink-screen-assets'],
-    queryFn: () => fetchMoraLinkAssets(false),
-    enabled: visible && mlSupported && mlEnabled,
+    queryKey: ['control-screen-assets', mlSupported && mlEnabled],
+    queryFn: () => fetchScreenDevices(false, mlSupported && mlEnabled),
+    enabled: visible,
     staleTime: 8_000,
     retry: false,
   })
 
   const screenAssets = useMemo(
-    () => (assetsQuery.data?.assets ?? []).filter(isScreenCapableAsset),
-    [assetsQuery.data?.assets],
+    () => (assetsQuery.data ?? []).filter(isScreenCapableAsset),
+    [assetsQuery.data],
   )
 
   useEffect(() => {
     if (screenAssets.length === 0) return
     if (state.assetId && screenAssets.some((a) => a.id === state.assetId)) return
+    const meshClientId = workClient.startsWith('mesh:') ? workClient.slice(5) : ''
     const mlClientId = workClient.startsWith('ml:') ? workClient.slice(3) : ''
     const chosen =
+      (meshClientId && screenAssets.find((a) => a.id === meshClientId)) ||
       (mlClientId && screenAssets.find((a) => a.id === mlClientId)) ||
+      screenAssets.find((a) => !isPhoneAsset(a) && !a.is_local) ||
       screenAssets.find((a) => !isPhoneAsset(a)) ||
       screenAssets[0]
     if (chosen) {
@@ -219,16 +299,26 @@ export function WorkbenchVirtualScreenPane({
   const handleRefreshAssets = useCallback(async () => {
     setActionNotice('')
     await statusQuery.refetch()
-    const fresh = await fetchMoraLinkAssets(true).catch((err: unknown) => {
+    const fresh = await fetchScreenDevices(true, mlSupported && mlEnabled).catch((err: unknown) => {
       setActionNotice(err instanceof Error ? err.message : '刷新设备失败')
       return null
     })
     if (fresh) {
-      queryClient.setQueryData(['moralink-screen-assets'], fresh)
+      queryClient.setQueryData(['control-screen-assets', mlSupported && mlEnabled], fresh)
     }
-  }, [queryClient, statusQuery])
+  }, [mlEnabled, mlSupported, queryClient, statusQuery])
+
+  const isNativeH264Asset = Boolean(
+    activeAsset?.source === 'control' && activeAsset.h264_supported && !isPhone,
+  )
 
   const cycleFps = () => {
+    if (isNativeH264Asset) {
+      const effective = resolveEffectiveControlFps(state.fps, true)
+      const next = effective < 20 ? 30 : effective < 45 ? 60 : 15
+      updateVirtualScreenPrefs({ fps: next })
+      return
+    }
     const next = state.fps <= 2 ? 5 : state.fps <= 5 ? 10 : 2
     updateVirtualScreenPrefs({ fps: next })
   }
@@ -270,7 +360,7 @@ export function WorkbenchVirtualScreenPane({
     setAppsLoading(true)
     setAppsError('')
     try {
-      const res = await invokeMoraLinkAssetAction(activeAsset.id, 'android.apps', {})
+      const res = await invokeScreenAssetAction(activeAsset, 'android.apps', {})
       const rawApps = Array.isArray(res.apps) ? res.apps : []
       const parsed: AndroidAppItem[] = rawApps
         .map((item): AndroidAppItem | null => {
@@ -295,7 +385,7 @@ export function WorkbenchVirtualScreenPane({
     setVirtualPending(true)
     setActionNotice('')
     try {
-      const res = await invokeMoraLinkAssetAction(activeAsset.id, 'virtual.open', {
+      const res = await invokeScreenAssetAction(activeAsset, 'virtual.open', {
         app: pkg,
         pip: true,
       })
@@ -325,7 +415,7 @@ export function WorkbenchVirtualScreenPane({
     setVirtualPending(true)
     setActionNotice('')
     try {
-      await invokeMoraLinkAssetAction(activeAsset.id, action, { displayId: did })
+      await invokeScreenAssetAction(activeAsset, action, { displayId: did })
       if (action === 'virtual.close' && state.displayId === did) {
         setVirtualScreenTarget({ displayId: 0 })
       }
@@ -382,25 +472,21 @@ export function WorkbenchVirtualScreenPane({
     )
   }
 
-  if (statusQuery.isLoading || (mlSupported && mlEnabled && assetsQuery.isLoading && screenAssets.length === 0)) {
+  if (assetsQuery.isLoading && screenAssets.length === 0) {
     return (
       <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 bg-background text-xs text-muted-foreground">
         <Loader2 className="size-5 animate-spin text-primary" />
-        <span>正在检测 MoraLink 在线设备…</span>
+        <span>正在检测在线可控设备…</span>
       </div>
     )
   }
 
-  if (!mlSupported || !mlEnabled || screenAssets.length === 0 || !activeAsset) {
-    const reason = !mlSupported
-      ? '本机尚未安装 MoraLink CLI，暂无法拉起跨端虚拟屏。'
-      : !mlEnabled
-        ? 'MoraLink 跨端互联插件尚未开启，请先启用并连接控制中心。'
-        : assetsQuery.isError
-          ? assetsQuery.error instanceof Error
-            ? assetsQuery.error.message
-            : '获取 MoraLink 设备列表失败'
-          : '当前没有支持屏幕控制且在线的 Windows / Linux / Android 设备。'
+  if (screenAssets.length === 0 || !activeAsset) {
+    const reason = assetsQuery.isError
+      ? assetsQuery.error instanceof Error
+        ? assetsQuery.error.message
+        : '获取可控设备列表失败'
+      : '当前没有支持屏幕控制且在线的设备。请确认节点已上线 Astmora Mesh。'
 
     return (
       <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 bg-background px-6 text-center">
@@ -421,10 +507,10 @@ export function WorkbenchVirtualScreenPane({
             刷新设备
           </button>
           <Link
-            to="/plugins"
+            to="/settings"
             className="inline-flex h-8 items-center gap-1.5 rounded-md bg-primary px-3 text-xs font-medium text-primary-foreground hover:bg-primary/90"
           >
-            前往插件配置
+            查看设备与组网
           </Link>
         </div>
       </div>
@@ -455,7 +541,8 @@ export function WorkbenchVirtualScreenPane({
           >
             {screenAssets.map((item) => (
               <option key={item.id} value={item.id}>
-                {item.name} ({formatPlatformLabel(item)})
+                {item.name} ({formatPlatformLabel(item)}
+                {item.is_local ? ' · 本机' : item.source === 'control' ? ' · Mesh' : ''})
               </option>
             ))}
           </select>
@@ -542,11 +629,27 @@ export function WorkbenchVirtualScreenPane({
 
         <button
           type="button"
-          title="切换刷新帧率 (2 / 5 / 10 fps)"
+          title={
+            isNativeH264Asset
+              ? '切换目标帧率 (15 / 30 / 60 fps)'
+              : '切换刷新帧率 (2 / 5 / 10 fps)'
+          }
           onClick={cycleFps}
-          className="inline-flex h-6.5 shrink-0 items-center rounded-md border border-border/70 bg-card px-1.5 font-mono text-[10.5px] text-muted-foreground tabular-nums hover:bg-muted hover:text-foreground"
+          className="inline-flex h-6.5 shrink-0 items-center gap-1 rounded-md border border-border/70 bg-card px-1.5 font-mono text-[10.5px] text-muted-foreground tabular-nums hover:bg-muted hover:text-foreground"
         >
-          {state.fps}fps
+          {meta?.codec && (
+            <span className="uppercase text-[9.5px] text-primary">{meta.codec}</span>
+          )}
+          {streamStatus === 'live' ? (
+            <span className="text-emerald-600 dark:text-emerald-400">
+              {stats.fps}fps
+              {stats.kbps > 0
+                ? ` · ${stats.kbps >= 1000 ? `${(stats.kbps / 1000).toFixed(1)}M` : `${stats.kbps}k`}`
+                : ''}
+            </span>
+          ) : (
+            <span>{isNativeH264Asset && state.fps < 15 ? 30 : state.fps}fps</span>
+          )}
         </button>
 
         {onInsertContext && (
@@ -563,10 +666,13 @@ export function WorkbenchVirtualScreenPane({
 
         <button
           type="button"
-          title="浮出为全局画中画小窗"
+          title="在独立窗口中打开远程控制"
           onClick={() =>
             openVirtualScreenPip({
               assetId: activeAsset.id,
+              name: activeAsset.name || activeAsset.alias,
+              platform: activeAsset.host_platform ?? undefined,
+              source: activeAsset.source,
               display: state.display,
               displayId: state.displayId,
               isPhone,
@@ -575,7 +681,7 @@ export function WorkbenchVirtualScreenPane({
           className="inline-flex h-6.5 shrink-0 items-center gap-1 rounded-md border border-border/70 bg-card px-2 text-[11px] font-medium text-foreground hover:bg-accent"
         >
           <PictureInPicture2 size={12} />
-          <span>小窗</span>
+          <span>独立窗</span>
         </button>
       </div>
 
@@ -800,6 +906,7 @@ export function WorkbenchVirtualScreenPane({
           }}
           onVirtualSessionsChange={setVirtualSessions}
           onStatusChange={setStreamStatus}
+          onStatsChange={setStats}
         />
       ) : (
         <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 bg-zinc-950/90 px-6 text-center">

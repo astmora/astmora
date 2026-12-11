@@ -8,6 +8,7 @@ export type Device = {
   kind: string
   name: string
   online: boolean
+  control: boolean
   connections: number
   lastSeen: string
   createdAt: string
@@ -151,6 +152,7 @@ function asDevice(value: unknown): Device | null {
     kind: typeof row.kind === 'string' ? row.kind : '',
     name: typeof row.name === 'string' ? row.name : '',
     online: row.online === true,
+    control: row.control === true,
     connections: typeof row.connections === 'number' ? row.connections : 0,
     lastSeen: typeof row.last_seen === 'string' ? row.last_seen : '',
     createdAt: typeof row.created_at === 'string' ? row.created_at : '',

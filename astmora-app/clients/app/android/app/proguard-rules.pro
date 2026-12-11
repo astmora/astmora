@@ -7,6 +7,8 @@
 -keep class ai.astmora.workbench.AstmoraOverlayService { *; }
 -keep class ai.astmora.workbench.OverlayMiniWindowLauncher { *; }
 -keep class ai.astmora.workbench.ChatScreenCaptureService { *; }
+-keep class ai.astmora.workbench.AstmoraVpnService { *; }
+-keep class ai.astmora.workbench.EmbeddedMeshNative { *; }
 -keep class com.google.android.accessibility.selecttospeak.SelectToSpeakService { *; }
 
 # Keep kotlinx.serialization serializers & companions

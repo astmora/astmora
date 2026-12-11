@@ -37,6 +37,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tauri = { version = "2", features = ["unstable", "tray-icon", "image-png"] }
+tauri-runtime = "2"
 tokio = { version = "1", features = ["fs", "io-util", "net", "sync", "time"] }
 tokio-tungstenite = "0.24"
 uuid = { version = "1", features = ["v4"] }

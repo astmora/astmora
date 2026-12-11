@@ -495,42 +495,6 @@ internal sealed interface WorkspaceFilePreview {
 }
 
 @Immutable
-data class WorkIssueItem(
-    val id: Int,
-    val kind: String,
-    val status: String,
-    val title: String,
-    val detail: String,
-    val project: String,
-    val source: String,
-    val windowId: String,
-    val handler: String,
-    val note: String,
-    val blockedBy: Int?,
-    val duplicateOf: Int?,
-    val createdAt: String,
-)
-
-@Immutable
-data class WorkIssueEventItem(
-    val id: Int,
-    val issueId: Int,
-    val actor: String,
-    val verb: String,
-    val fromStatus: String,
-    val toStatus: String,
-    val note: String,
-    val relatedId: Int?,
-    val createdAt: String,
-)
-
-@Immutable
-data class WorkIssueDetail(
-    val item: WorkIssueItem,
-    val events: List<WorkIssueEventItem>,
-)
-
-@Immutable
 data class ChatStreamEvent(
     val event: String = "",
     val content: String = "",
@@ -2468,93 +2432,6 @@ object WorkbenchApi {
         }
     }
 
-    suspend fun listWorkIssues(
-        status: String = "",
-        kind: String = "",
-        limit: Int = 100,
-    ): Result<List<WorkIssueItem>> = withContext(Dispatchers.IO) {
-        runCatching {
-            val qs = buildString {
-                append("limit=").append(limit)
-                if (status.isNotBlank()) append("&status=").append(android.net.Uri.encode(status))
-                if (kind.isNotBlank()) append("&kind=").append(android.net.Uri.encode(kind))
-            }
-            val (code, body) = request("/api/projects/tasks?$qs")
-            if (code !in 200..299) error(readError(body, "任务看板没有读到"))
-            parseWorkIssuesListJson(body)
-        }
-    }
-
-    suspend fun readWorkIssue(id: Int): Result<WorkIssueDetail> = withContext(Dispatchers.IO) {
-        runCatching {
-            val (code, body) = request("/api/projects/tasks/$id")
-            if (code !in 200..299) error(readError(body, "任务详情没有读到"))
-            parseWorkIssueDetailJson(body) ?: error("任务详情没有读到")
-        }
-    }
-
-    suspend fun createWorkIssue(
-        kind: String,
-        title: String,
-        detail: String,
-        project: String,
-    ): Result<WorkIssueItem> = withContext(Dispatchers.IO) {
-        runCatching {
-            val payload = buildJsonObject {
-                put("kind", kind)
-                put("title", title)
-                put("description", detail)
-                put("project", project)
-            }
-            val (code, body) = request("/api/projects/tasks", "POST", payload)
-            if (code !in 200..299) error(readError(body, "新建失败"))
-            parseWorkIssueJson(body) ?: error("新建失败")
-        }
-    }
-
-    suspend fun reviseWorkIssue(
-        id: Int,
-        title: String,
-        detail: String,
-        kind: String,
-        project: String,
-        handler: String,
-        status: String? = null,
-        note: String? = null,
-    ): Result<WorkIssueItem> = withContext(Dispatchers.IO) {
-        runCatching {
-            val payload = buildJsonObject {
-                put("title", title)
-                put("description", detail)
-                put("kind", kind)
-                put("handler", handler)
-                if (!status.isNullOrBlank()) put("workflow_status", status.trim())
-                if (note != null) put("note", note.trim())
-            }
-            val (code, body) = request("/api/projects/tasks/$id", "PUT", payload)
-            if (code !in 200..299) error(readError(body, "保存失败"))
-            parseWorkIssueJson(body) ?: error("保存失败")
-        }
-    }
-
-    suspend fun relateWorkIssue(
-        id: Int,
-        action: String,
-        relatedId: Int? = null,
-        note: String = "",
-    ): Result<WorkIssueItem> = withContext(Dispatchers.IO) {
-        runCatching {
-            val payload = buildJsonObject {
-                put("action", action)
-                if (relatedId != null && relatedId > 0) put("related_seq", relatedId)
-                if (note.isNotBlank()) put("note", note.trim())
-            }
-            val (code, body) = request("/api/projects/tasks/$id/relate", "POST", payload)
-            if (code !in 200..299) error(readError(body, "更新关联关系失败"))
-            parseWorkIssueJson(body) ?: error("更新关联关系失败")
-        }
-    }
-
     suspend fun update(currentCode: Long): Result<AppUpdate?> = withContext(Dispatchers.IO) {
         resolveAppUpdateWithFallback(
             fetchReleaseCenter = {
@@ -4299,11 +4176,6 @@ internal fun parseChoiceCardsJson(raw: String): List<ChoiceCardItem> {
     }
 }
 
-internal fun parseWorkIssueJson(raw: String): WorkIssueItem? =
-    parseJsonObject(raw)?.let { root ->
-        (root.obj("task") ?: root.obj("item") ?: root).let(::asWorkIssue)
-    }
-
 private fun JsonObject.strList(key: String): List<String> =
     arr(key).orEmpty().mapNotNull { el ->
         (el as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
@@ -4512,36 +4384,6 @@ internal fun parseBoardSnapshotJson(raw: String): BoardSnapshotData? {
     )
 }
 
-internal fun parseWorkIssuesListJson(raw: String): List<WorkIssueItem> {
-    val root = parseJsonObject(raw) ?: return emptyList()
-    val rows = root.arr("tasks") ?: root.arr("items") ?: return emptyList()
-    return rows.mapNotNull { el -> (el as? JsonObject)?.let(::asWorkIssue) }
-}
-
-internal fun parseWorkIssueDetailJson(raw: String): WorkIssueDetail? {
-    val root = parseJsonObject(raw) ?: return null
-    val item = (root.obj("task") ?: root.obj("item"))?.let(::asWorkIssue) ?: return null
-    val events = root.arr("events").orEmpty().mapNotNull { el ->
-        val row = el as? JsonObject ?: return@mapNotNull null
-        val id = row.int("id")
-        val issueId = row.int("task_seq").takeIf { it > 0 } ?: row.int("issue_id")
-        if (id <= 0 || issueId <= 0) return@mapNotNull null
-        val related = row.int("related_seq").takeIf { it > 0 } ?: row.int("related_id")
-        WorkIssueEventItem(
-            id = id,
-            issueId = issueId,
-            actor = row.str("actor"),
-            verb = row.str("verb"),
-            fromStatus = row.str("from_status"),
-            toStatus = row.str("to_status"),
-            note = row.str("note"),
-            relatedId = related.takeIf { it > 0 },
-            createdAt = row.str("created_at"),
-        )
-    }
-    return WorkIssueDetail(item = item, events = events)
-}
-
 internal fun extractDownloadPathsFromMessage(message: String): List<String> {
     if (message.isBlank()) return emptyList()
     val marker = "/api/files/download?path="
@@ -4735,28 +4577,6 @@ internal fun parseAgentForksJson(raw: String): List<AgentForkItem> {
             summary = row.str("summary"),
         )
     }
-}
-
-private fun asWorkIssue(row: JsonObject): WorkIssueItem? {
-    val id = row.int("seq").takeIf { it > 0 } ?: row.int("id")
-    if (id <= 0) return null
-    return WorkIssueItem(
-        id = id,
-        kind = row.str("kind"),
-        status = row.str("workflow_status").ifBlank { row.str("status") },
-        title = row.str("title"),
-        detail = row.str("description").ifBlank { row.str("detail") },
-        project = row.str("project_slug").ifBlank {
-            row.str("project_name").ifBlank { row.str("project") }
-        },
-        source = row.str("source"),
-        windowId = row.str("window_id"),
-        handler = row.str("handler"),
-        note = row.str("note"),
-        blockedBy = row.int("blocked_by").takeIf { it > 0 },
-        duplicateOf = row.int("duplicate_of").takeIf { it > 0 },
-        createdAt = row.str("created_at"),
-    )
 }
 
 internal fun parseInstalledPluginItem(row: JsonObject?): InstalledPluginItem? {

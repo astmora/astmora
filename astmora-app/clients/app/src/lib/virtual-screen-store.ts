@@ -5,6 +5,8 @@ export type MoraLinkActionSummary = {
   description?: string
 }
 
+export type ScreenAssetSource = 'control' | 'control_session' | 'moralink'
+
 export type MoraLinkScreenAsset = {
   id: string
   kind: string
@@ -13,6 +15,41 @@ export type MoraLinkScreenAsset = {
   host_platform?: string | null
   online: boolean
   actions: MoraLinkActionSummary[]
+  source?: ScreenAssetSource
+  is_local?: boolean
+  h264_supported?: boolean
+  relation?: string
+  requires_approval?: boolean
+  auth_mode?: string
+}
+
+export function mergeScreenAssets(
+  controlDevices: MoraLinkScreenAsset[],
+  moralinkAssets: MoraLinkScreenAsset[],
+): MoraLinkScreenAsset[] {
+  const merged: MoraLinkScreenAsset[] = []
+  const seenIds = new Set<string>()
+  const seenOnlineNames = new Set<string>()
+
+  for (const dev of controlDevices) {
+    const normalized: MoraLinkScreenAsset = { ...dev, source: 'control' }
+    merged.push(normalized)
+    seenIds.add(normalized.id)
+    if (normalized.online) {
+      const key = `${normalized.name.trim().toLowerCase()}|${(normalized.host_platform || '').trim().toLowerCase()}`
+      seenOnlineNames.add(key)
+    }
+  }
+
+  for (const asset of moralinkAssets) {
+    if (seenIds.has(asset.id)) continue
+    const key = `${asset.name.trim().toLowerCase()}|${(asset.host_platform || '').trim().toLowerCase()}`
+    if (seenOnlineNames.has(key)) continue
+    merged.push({ ...asset, source: asset.source ?? 'moralink' })
+    seenIds.add(asset.id)
+  }
+
+  return merged
 }
 
 export type DesktopDisplayInfo = {
@@ -52,8 +89,17 @@ export type PipSize = {
   height: number
 }
 
+export type VirtualScreenAssetHint = {
+  id: string
+  name?: string
+  platform?: string
+  source?: ScreenAssetSource
+  isPhone?: boolean
+}
+
 export type VirtualScreenState = {
   assetId: string
+  assetHint: VirtualScreenAssetHint | null
   display: string
   displayId: number
   streamEnabled: boolean
@@ -61,6 +107,8 @@ export type VirtualScreenState = {
   pipMinimized: boolean
   pipPosition: PipPosition | null
   pipSize: PipSize
+  desktopPipSize: PipSize
+  phonePipSize: PipSize
   fps: number
   quality: number
   interactive: boolean
@@ -70,12 +118,12 @@ export const VIRTUAL_SCREEN_STORAGE_KEY = 'astmora-virtual-screen-state'
 export const OPEN_WORKBENCH_VIRTUAL_SCREEN_EVENT = 'astmora:open-workbench-virtual-screen'
 
 const PIP_MIN_WIDTH = 240
-const PIP_MAX_WIDTH = 960
+const PIP_MAX_WIDTH = 1440
 const PIP_MIN_HEIGHT = 180
-const PIP_MAX_HEIGHT = 760
+const PIP_MAX_HEIGHT = 960
 const PIP_MARGIN = 12
-const DEFAULT_DESKTOP_PIP_SIZE: PipSize = { width: 460, height: 300 }
-const DEFAULT_PHONE_PIP_SIZE: PipSize = { width: 280, height: 500 }
+export const DEFAULT_DESKTOP_PIP_SIZE: PipSize = { width: 720, height: 450 }
+export const DEFAULT_PHONE_PIP_SIZE: PipSize = { width: 340, height: 620 }
 
 export function isScreenCapableAsset(asset: Pick<MoraLinkScreenAsset, 'online' | 'actions'> | null | undefined): boolean {
   if (!asset || !asset.online || !Array.isArray(asset.actions)) return false
@@ -97,6 +145,7 @@ export function mapClientPointToScreen(
   rect: { left: number; top: number; width: number; height: number },
   screenWidth: number,
   screenHeight: number,
+  fitMode: 'contain' | 'cover' | 'stretch' = 'stretch',
 ): { x: number; y: number } | null {
   if (
     !Number.isFinite(clientX) ||
@@ -114,10 +163,24 @@ export function mapClientPointToScreen(
   ) {
     return null
   }
-  const relX = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width))
-  const relY = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height))
   const maxX = Math.max(0, Math.round(screenWidth) - 1)
   const maxY = Math.max(0, Math.round(screenHeight) - 1)
+  let relX: number
+  let relY: number
+  if (fitMode === 'cover' || fitMode === 'contain') {
+    const scaleX = rect.width / screenWidth
+    const scaleY = rect.height / screenHeight
+    const scale = fitMode === 'cover' ? Math.max(scaleX, scaleY) : Math.min(scaleX, scaleY)
+    const renderedW = screenWidth * scale
+    const renderedH = screenHeight * scale
+    const offsetX = (rect.width - renderedW) / 2
+    const offsetY = (rect.height - renderedH) / 2
+    relX = Math.max(0, Math.min(1, (clientX - rect.left - offsetX) / renderedW))
+    relY = Math.max(0, Math.min(1, (clientY - rect.top - offsetY) / renderedH))
+  } else {
+    relX = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width))
+    relY = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height))
+  }
   return {
     x: Math.min(maxX, Math.max(0, Math.round(relX * maxX))),
     y: Math.min(maxY, Math.max(0, Math.round(relY * maxY))),
@@ -163,9 +226,60 @@ export function normalizeVirtualSession(raw: unknown): AndroidVirtualSession | n
   return { displayId, pkg, label, muted }
 }
 
+export function resolvePipSizeForKind(size: PipSize | null | undefined, isPhone: boolean): PipSize {
+  const fallback = isPhone ? DEFAULT_PHONE_PIP_SIZE : DEFAULT_DESKTOP_PIP_SIZE
+  if (!size || !Number.isFinite(size.width) || !Number.isFinite(size.height)) {
+    return { ...fallback }
+  }
+  const width = Math.min(PIP_MAX_WIDTH, Math.max(PIP_MIN_WIDTH, Math.round(size.width)))
+  const height = Math.min(PIP_MAX_HEIGHT, Math.max(PIP_MIN_HEIGHT, Math.round(size.height)))
+  // Auto-heal mismatched orientation (e.g. a Desktop inheriting a tall 280x500 Phone box, or a Phone inheriting a wide Desktop box).
+  if (!isPhone && width < height) {
+    return { ...DEFAULT_DESKTOP_PIP_SIZE }
+  }
+  if (isPhone && width > height) {
+    return { ...DEFAULT_PHONE_PIP_SIZE }
+  }
+  return { width, height }
+}
+
+export function buildRemoteControlWindowUrl(
+  opts: {
+    assetId: string
+    name?: string
+    isPhone?: boolean
+    platform?: string
+    source?: ScreenAssetSource
+    display?: string
+    displayId?: number
+  },
+  baseOrigin?: string,
+  basePath = '/',
+): string {
+  const sp = new URLSearchParams()
+  sp.set('remote_window', '1')
+  sp.set('assetId', opts.assetId.trim())
+  if (opts.name?.trim()) sp.set('name', opts.name.trim())
+  sp.set('isPhone', opts.isPhone ? '1' : '0')
+  if (opts.platform?.trim()) sp.set('platform', opts.platform.trim())
+  sp.set('source', opts.source ?? 'control')
+  if (opts.isPhone) {
+    if (typeof opts.displayId === 'number' && Number.isFinite(opts.displayId) && opts.displayId > 0) {
+      sp.set('displayId', String(Math.floor(opts.displayId)))
+    }
+  } else if (opts.display?.trim() && opts.display.trim() !== 'auto') {
+    sp.set('display', opts.display.trim())
+  }
+  const origin =
+    baseOrigin ?? (typeof window !== 'undefined' && window.location ? window.location.origin : '')
+  const cleanPath = basePath.startsWith('/') ? basePath : `/${basePath}`
+  return `${origin}${cleanPath}?${sp.toString()}`
+}
+
 function defaultState(): VirtualScreenState {
   return {
     assetId: '',
+    assetHint: null,
     display: 'auto',
     displayId: 0,
     streamEnabled: false,
@@ -173,6 +287,8 @@ function defaultState(): VirtualScreenState {
     pipMinimized: false,
     pipPosition: null,
     pipSize: { ...DEFAULT_DESKTOP_PIP_SIZE },
+    desktopPipSize: { ...DEFAULT_DESKTOP_PIP_SIZE },
+    phonePipSize: { ...DEFAULT_PHONE_PIP_SIZE },
     fps: 5,
     quality: 72,
     interactive: true,
@@ -189,7 +305,7 @@ function loadInitialState(): VirtualScreenState {
     if (!raw) return fallback
     const parsed = JSON.parse(raw) as Partial<VirtualScreenState> | null
     if (!parsed || typeof parsed !== 'object') return fallback
-    const pipSize =
+    const rawPipSize =
       parsed.pipSize &&
       typeof parsed.pipSize.width === 'number' &&
       typeof parsed.pipSize.height === 'number'
@@ -197,7 +313,16 @@ function loadInitialState(): VirtualScreenState {
             width: Math.min(PIP_MAX_WIDTH, Math.max(PIP_MIN_WIDTH, Math.round(parsed.pipSize.width))),
             height: Math.min(PIP_MAX_HEIGHT, Math.max(PIP_MIN_HEIGHT, Math.round(parsed.pipSize.height))),
           }
-        : fallback.pipSize
+        : null
+    const desktopPipSize = resolvePipSizeForKind(
+      parsed.desktopPipSize ?? (rawPipSize && rawPipSize.width >= rawPipSize.height ? rawPipSize : null),
+      false,
+    )
+    const phonePipSize = resolvePipSizeForKind(
+      parsed.phonePipSize ?? (rawPipSize && rawPipSize.width < rawPipSize.height ? rawPipSize : null),
+      true,
+    )
+    const pipSize = rawPipSize ?? desktopPipSize
     const pipPosition =
       parsed.pipPosition &&
       typeof parsed.pipPosition.x === 'number' &&
@@ -206,6 +331,7 @@ function loadInitialState(): VirtualScreenState {
         : null
     return {
       assetId: typeof parsed.assetId === 'string' ? parsed.assetId : '',
+      assetHint: null,
       display: typeof parsed.display === 'string' && parsed.display.trim() ? parsed.display : 'auto',
       displayId: typeof parsed.displayId === 'number' && parsed.displayId >= 0 ? Math.floor(parsed.displayId) : 0,
       streamEnabled: false,
@@ -213,7 +339,9 @@ function loadInitialState(): VirtualScreenState {
       pipMinimized: Boolean(parsed.pipMinimized),
       pipPosition,
       pipSize,
-      fps: typeof parsed.fps === 'number' ? Math.min(15, Math.max(1, Math.round(parsed.fps))) : 5,
+      desktopPipSize,
+      phonePipSize,
+      fps: typeof parsed.fps === 'number' ? Math.min(60, Math.max(1, Math.round(parsed.fps))) : 5,
       quality:
         typeof parsed.quality === 'number'
           ? Math.min(95, Math.max(30, Math.round(parsed.quality)))
@@ -226,16 +354,12 @@ function loadInitialState(): VirtualScreenState {
 }
 
 let storeState: VirtualScreenState = loadInitialState()
-let hasCustomPipSize = Boolean(
-  storeState.pipSize.width !== DEFAULT_DESKTOP_PIP_SIZE.width ||
-    storeState.pipSize.height !== DEFAULT_DESKTOP_PIP_SIZE.height,
-)
 const listeners = new Set<() => void>()
 
 function persistState(next: VirtualScreenState) {
   if (typeof window === 'undefined' || typeof localStorage === 'undefined') return
   try {
-    const { streamEnabled: _streamEnabled, ...persisted } = next
+    const { streamEnabled: _streamEnabled, assetHint: _assetHint, ...persisted } = next
     localStorage.setItem(VIRTUAL_SCREEN_STORAGE_KEY, JSON.stringify(persisted))
   } catch {
     // Ignore storage quota / privacy errors.
@@ -303,32 +427,54 @@ export function updateVirtualScreenPrefs(patch: {
 }) {
   updateState((prev) => ({
     ...prev,
-    ...(patch.fps !== undefined ? { fps: Math.min(15, Math.max(1, Math.round(patch.fps))) } : {}),
+    ...(patch.fps !== undefined ? { fps: Math.min(60, Math.max(1, Math.round(patch.fps))) } : {}),
     ...(patch.quality !== undefined ? { quality: Math.min(95, Math.max(30, Math.round(patch.quality))) } : {}),
     ...(patch.interactive !== undefined ? { interactive: patch.interactive } : {}),
   }))
 }
 
-export function openVirtualScreenPip(opts?: {
+function openInlineVirtualScreenPip(opts?: {
   assetId?: string
+  name?: string
+  platform?: string
+  source?: ScreenAssetSource
   display?: string
   displayId?: number
   isPhone?: boolean
 }) {
   updateState((prev) => {
-    const nextSize = !hasCustomPipSize
-      ? opts?.isPhone
-        ? { ...DEFAULT_PHONE_PIP_SIZE }
-        : { ...DEFAULT_DESKTOP_PIP_SIZE }
-      : prev.pipSize
+    const targetIsPhone =
+      typeof opts?.isPhone === 'boolean'
+        ? opts.isPhone
+        : opts?.platform
+          ? opts.platform.trim().toLowerCase() === 'android' ||
+            opts.platform.trim().toLowerCase() === 'harmonyos'
+          : prev.assetHint?.isPhone ?? false
+    const preferredSize = targetIsPhone ? prev.phonePipSize : prev.desktopPipSize
+    const nextSize = resolvePipSizeForKind(preferredSize, targetIsPhone)
     const vpW = typeof window !== 'undefined' ? window.innerWidth : 1280
     const vpH = typeof window !== 'undefined' ? window.innerHeight : 800
     const nextPos = prev.pipPosition
       ? clampPipRect(prev.pipPosition, nextSize, vpW, vpH).position
       : null
+    const nextAssetId = opts?.assetId ?? prev.assetId
+    const nextHint: VirtualScreenAssetHint | null = nextAssetId
+      ? {
+          id: nextAssetId,
+          name: opts?.name ?? (prev.assetHint?.id === nextAssetId ? prev.assetHint.name : undefined),
+          platform:
+            opts?.platform ??
+            (prev.assetHint?.id === nextAssetId ? prev.assetHint.platform : undefined),
+          source:
+            opts?.source ??
+            (prev.assetHint?.id === nextAssetId ? prev.assetHint.source : undefined),
+          isPhone: targetIsPhone,
+        }
+      : prev.assetHint
     return {
       ...prev,
       ...(opts?.assetId !== undefined ? { assetId: opts.assetId } : {}),
+      assetHint: nextHint,
       ...(opts?.display !== undefined ? { display: opts.display || 'auto' } : {}),
       ...(opts?.displayId !== undefined ? { displayId: Math.max(0, Math.floor(opts.displayId)) } : {}),
       streamEnabled: true,
@@ -336,8 +482,170 @@ export function openVirtualScreenPip(opts?: {
       pipMinimized: false,
       pipPosition: nextPos,
       pipSize: nextSize,
+      ...(targetIsPhone ? { phonePipSize: nextSize } : { desktopPipSize: nextSize }),
     }
   })
+}
+
+export function tryOpenWebRemoteWindow(opts: {
+  assetId: string
+  name?: string
+  isPhone?: boolean
+  platform?: string
+  source?: ScreenAssetSource
+  display?: string
+  displayId?: number
+}): boolean {
+  if (typeof window === 'undefined' || typeof window.open !== 'function' || !opts.assetId.trim()) {
+    return false
+  }
+  const proto = window.location?.protocol
+  if (proto !== 'http:' && proto !== 'https:') return false
+  const url = buildRemoteControlWindowUrl(opts)
+  const targetSuffix = opts.isPhone
+    ? `d${opts.displayId ?? 0}`
+    : (opts.display && opts.display !== 'auto' ? opts.display : 'auto').replace(/[^a-zA-Z0-9_-]/g, '_')
+  const safeId = opts.assetId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) || 'device'
+  const targetName = `astmora-remote-${safeId}-${targetSuffix}`
+  try {
+    // Do NOT pass 'noopener' for same-origin studio windows, because HTML spec requires
+    // window.open(..., 'noopener') to return null even on success (which would trigger PiP fallback).
+    const opened = window.open(url, targetName)
+    if (!opened) return false
+    try {
+      opened.focus()
+    } catch {
+      // Ignore focus restriction errors.
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
+function isTauriNativeWindowSupported(): boolean {
+  if (typeof window === 'undefined') return false
+  if (window.top && window.top !== window) return false
+  const win = window as unknown as {
+    __TAURI__?: { core?: { invoke?: unknown } }
+    __TAURI_INTERNALS__?: {
+      invoke?: unknown
+      metadata?: {
+        currentWindow?: { label?: unknown }
+        currentWebview?: { label?: unknown }
+      }
+    }
+  }
+  const hasInvoke =
+    typeof win.__TAURI__?.core?.invoke === 'function' ||
+    typeof win.__TAURI_INTERNALS__?.invoke === 'function'
+  if (!hasInvoke) return false
+  const meta = win.__TAURI_INTERNALS__?.metadata
+  const label =
+    (typeof meta?.currentWebview?.label === 'string' && meta.currentWebview.label) ||
+    (typeof meta?.currentWindow?.label === 'string' && meta.currentWindow.label) ||
+    ''
+  return !label || label === 'main' || label.startsWith('remote-')
+}
+
+async function tryOpenNativeRemoteWindow(opts: {
+  assetId: string
+  title?: string
+  isPhone?: boolean
+  platform?: string
+  source?: ScreenAssetSource
+  display?: string
+  displayId?: number
+}): Promise<boolean> {
+  if (!isTauriNativeWindowSupported() || !opts.assetId.trim()) return false
+  const win = window as unknown as {
+    __TAURI__?: { core?: { invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> } }
+    __TAURI_INTERNALS__?: { invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> }
+  }
+  const invoke = win.__TAURI__?.core?.invoke ?? win.__TAURI_INTERNALS__?.invoke
+  if (typeof invoke !== 'function') return false
+  try {
+    await invoke('open_remote_control_window', {
+      assetId: opts.assetId,
+      title: opts.title ?? null,
+      isPhone: opts.isPhone ?? false,
+      platform: opts.platform ?? null,
+      source: opts.source ?? null,
+      display: opts.display ?? null,
+      displayId: typeof opts.displayId === 'number' ? opts.displayId : null,
+    })
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function openVirtualScreenPip(opts?: {
+  assetId?: string
+  name?: string
+  platform?: string
+  source?: ScreenAssetSource
+  display?: string
+  displayId?: number
+  isPhone?: boolean
+  forceInlinePip?: boolean
+}) {
+  const targetAssetId = opts?.assetId ?? storeState.assetId
+  if (!opts?.forceInlinePip && targetAssetId && isTauriNativeWindowSupported()) {
+    updateState((prev) => ({
+      ...prev,
+      assetId: targetAssetId,
+      ...(opts?.display !== undefined ? { display: opts.display || 'auto' } : {}),
+      ...(opts?.displayId !== undefined ? { displayId: Math.max(0, Math.floor(opts.displayId)) } : {}),
+      pipOpen: false,
+      pipMinimized: false,
+    }))
+    void tryOpenNativeRemoteWindow({
+      assetId: targetAssetId,
+      title: opts?.name,
+      isPhone: opts?.isPhone,
+      platform: opts?.platform,
+      source: opts?.source,
+      display: opts?.display,
+      displayId: opts?.displayId,
+    }).then((opened) => {
+      if (!opened) {
+        openInlineVirtualScreenPip({
+          assetId: targetAssetId,
+          name: opts?.name,
+          platform: opts?.platform,
+          source: opts?.source,
+          display: opts?.display,
+          displayId: opts?.displayId,
+          isPhone: opts?.isPhone,
+        })
+      }
+    })
+    return
+  }
+  if (!opts?.forceInlinePip && targetAssetId) {
+    const openedWeb = tryOpenWebRemoteWindow({
+      assetId: targetAssetId,
+      name: opts?.name,
+      isPhone: opts?.isPhone,
+      platform: opts?.platform,
+      source: opts?.source,
+      display: opts?.display,
+      displayId: opts?.displayId,
+    })
+    if (openedWeb) {
+      updateState((prev) => ({
+        ...prev,
+        assetId: targetAssetId,
+        ...(opts?.display !== undefined ? { display: opts.display || 'auto' } : {}),
+        ...(opts?.displayId !== undefined ? { displayId: Math.max(0, Math.floor(opts.displayId)) } : {}),
+        pipOpen: false,
+        pipMinimized: false,
+      }))
+      return
+    }
+  }
+  openInlineVirtualScreenPip(opts)
 }
 
 export function setVirtualScreenPipMinimized(minimized: boolean) {
@@ -347,13 +655,40 @@ export function setVirtualScreenPipMinimized(minimized: boolean) {
   }))
 }
 
-export function setVirtualScreenPipGeometry(pos: PipPosition | null, size: PipSize) {
-  hasCustomPipSize = true
+export function setVirtualScreenPipPosition(pos: PipPosition | null) {
   updateState((prev) => ({
     ...prev,
     pipPosition: pos,
-    pipSize: size,
   }))
+}
+
+export function setVirtualScreenPipGeometry(pos: PipPosition | null, size: PipSize, isPhone?: boolean) {
+  updateState((prev) => {
+    const resolvedIsPhone = typeof isPhone === 'boolean' ? isPhone : size.width < size.height
+    return {
+      ...prev,
+      pipPosition: pos,
+      pipSize: size,
+      ...(resolvedIsPhone ? { phonePipSize: size } : { desktopPipSize: size }),
+    }
+  })
+}
+
+export function ensureVirtualScreenPipOrientation(isPhone: boolean) {
+  updateState((prev) => {
+    const mismatch = (!isPhone && prev.pipSize.width < prev.pipSize.height) || (isPhone && prev.pipSize.width > prev.pipSize.height)
+    if (!mismatch) return prev
+    const target = resolvePipSizeForKind(isPhone ? prev.phonePipSize : prev.desktopPipSize, isPhone)
+    const vpW = typeof window !== 'undefined' ? window.innerWidth : 1280
+    const vpH = typeof window !== 'undefined' ? window.innerHeight : 800
+    const nextPos = prev.pipPosition ? clampPipRect(prev.pipPosition, target, vpW, vpH).position : null
+    return {
+      ...prev,
+      pipSize: target,
+      pipPosition: nextPos,
+      ...(isPhone ? { phonePipSize: target } : { desktopPipSize: target }),
+    }
+  })
 }
 
 export function closeVirtualScreenPip() {

@@ -1,5 +1,6 @@
 export type SettingsTab =
   | 'devices'
+  | 'network'
   | 'host'
   | 'channels'
   | 'models'
@@ -11,6 +12,7 @@ export const DEFAULT_SETTINGS_TAB: SettingsTab = 'devices'
 
 export const SETTINGS_TAB_LABELS: Record<SettingsTab, string> = {
   devices: '设备管理',
+  network: '网络管理',
   host: '访问与存储',
   channels: '消息通道',
   models: '模型与引擎',
@@ -22,6 +24,7 @@ export const SETTINGS_TAB_LABELS: Record<SettingsTab, string> = {
 export function parseSettingsTab(value: unknown): SettingsTab | undefined {
   if (
     value === 'devices' ||
+    value === 'network' ||
     value === 'host' ||
     value === 'channels' ||
     value === 'models' ||

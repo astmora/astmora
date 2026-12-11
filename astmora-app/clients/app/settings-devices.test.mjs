@@ -16,6 +16,7 @@ const read = (rel) => readFileSync(new URL(rel, import.meta.url), 'utf8')
 test('settings tabs default to devices and parse all valid tabs', () => {
   assert.equal(DEFAULT_SETTINGS_TAB, 'devices')
   assert.equal(parseSettingsTab('devices'), 'devices')
+  assert.equal(parseSettingsTab('network'), 'network')
   assert.equal(parseSettingsTab('host'), 'host')
   assert.equal(parseSettingsTab('channels'), 'channels')
   assert.equal(parseSettingsTab('models'), 'models')
@@ -25,6 +26,7 @@ test('settings tabs default to devices and parse all valid tabs', () => {
   assert.equal(parseSettingsTab('unknown'), undefined)
   assert.equal(parseSettingsTab(undefined), undefined)
   assert.equal(SETTINGS_TAB_LABELS.devices, '设备管理')
+  assert.equal(SETTINGS_TAB_LABELS.network, '网络管理')
 })
 
 test('resolveSettingsTabTitle formats tab-specific desktop tab titles', () => {
