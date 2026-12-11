@@ -91,6 +91,21 @@ pub enum RuntimeEvent {
         fork_session_ids: Vec<String>,
         triggered_turn: bool,
     },
+    BranchMerged {
+        parent_session_id: String,
+        branch_session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        status: String,
+        merge_mode: String,
+        summary: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        artifacts: Vec<String>,
+        #[serde(default)]
+        consolidation_triggered: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        consolidation_reason: Option<String>,
+    },
     CompactScheduled {
         task_id: String,
         created_by: String,
@@ -325,7 +340,11 @@ impl RuntimeEvent {
             | Self::Usage { session_id, .. }
             | Self::TraceSpan { session_id, .. }
             | Self::Done { session_id, .. }
-            | Self::Error { session_id, .. } => Some(session_id.as_str()),
+            | Self::Error { session_id, .. }
+            | Self::BranchMerged {
+                branch_session_id: session_id,
+                ..
+            } => Some(session_id.as_str()),
             Self::ForkCallbackDelivered {
                 parent_session_id, ..
             } => Some(parent_session_id.as_str()),
@@ -362,6 +381,9 @@ impl RuntimeEvent {
                 parent_session_id, ..
             }
             | Self::SessionFinished {
+                parent_session_id, ..
+            }
+            | Self::BranchMerged {
                 parent_session_id, ..
             }
             | Self::ForkCallbackDelivered {

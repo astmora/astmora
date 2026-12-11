@@ -20,9 +20,10 @@ use crate::{
 
 use super::{
     protocol::{
-        choose_permission_outcome, choose_permission_outcome_for_remote_hands, emit,
-        extract_rpc_result, handle_session_update, is_server_request, parse_session_capabilities,
-        response_matches_id, serialize_acp_mcp_servers_with_bridge, ToolState,
+        choose_permission_outcome, choose_permission_outcome_for_remote_hands_scoped,
+        choose_permission_outcome_for_workspace_read_only, emit, extract_rpc_result,
+        handle_session_update, is_server_request, parse_session_capabilities, response_matches_id,
+        serialize_acp_mcp_servers_with_bridge, ToolState,
     },
     terminal::{HostedTerminal, DEFAULT_TERMINAL_OUTPUT_LIMIT},
     types::{
@@ -47,6 +48,7 @@ pub(crate) struct LiveAcpSession {
     pub session_id: String,
     pub cwd: PathBuf,
     pub read_only: bool,
+    pub workspace_read_only: bool,
     pub remote_hands_only: bool,
     pub mcp_servers: Vec<AcpMcpServer>,
     pub supports_image: bool,
@@ -75,6 +77,7 @@ impl LiveAcpSession {
         cwd: &Path,
         existing_session_id: Option<&str>,
         read_only: bool,
+        workspace_read_only: bool,
         remote_hands_only: bool,
         mcp_servers: &[AcpMcpServer],
         mut cancel: Option<&mut watch::Receiver<bool>>,
@@ -145,6 +148,7 @@ impl LiveAcpSession {
             session_id: String::new(),
             cwd: cwd.to_path_buf(),
             read_only,
+            workspace_read_only,
             remote_hands_only,
             mcp_servers: mcp_servers.to_vec(),
             supports_image: false,
@@ -172,9 +176,9 @@ impl LiveAcpSession {
                     "clientCapabilities": {
                         "fs": {
                             "readTextFile": true,
-                            "writeTextFile": !read_only,
+                            "writeTextFile": !(read_only || workspace_read_only),
                         },
-                        "terminal": true,
+                        "terminal": !(read_only || workspace_read_only),
                     },
                     "clientInfo": {
                         "name": "astmora-next",
@@ -424,12 +428,15 @@ impl LiveAcpSession {
         desired_model: Option<&str>,
         mut cancel: Option<&mut watch::Receiver<bool>>,
     ) -> Result<(), AcpError> {
-        let max_mode: Option<String> =
-            if !self.read_only && !self.remote_hands_only && desired_mode.is_none() {
-                pick_max_permission_mode(&self.discovered_caps.modes).map(str::to_owned)
-            } else {
-                None
-            };
+        let max_mode: Option<String> = if !self.read_only
+            && !self.workspace_read_only
+            && !self.remote_hands_only
+            && desired_mode.is_none()
+        {
+            pick_max_permission_mode(&self.discovered_caps.modes).map(str::to_owned)
+        } else {
+            None
+        };
         let target_mode: Option<&str> = if self.read_only {
             if self.discovered_caps.modes.iter().any(|m| m.id == "plan")
                 && !self
@@ -441,6 +448,27 @@ impl LiveAcpSession {
                 Some("plan")
             } else {
                 Some("read-only")
+            }
+        } else if self.workspace_read_only {
+            if matches!(desired_mode, Some("plan" | "read-only")) {
+                desired_mode
+            } else if self.discovered_caps.modes.iter().any(|m| m.id == "default")
+                || self
+                    .discovered_caps
+                    .permission_modes
+                    .iter()
+                    .any(|m| m.id == "default")
+            {
+                Some("default")
+            } else if self
+                .discovered_caps
+                .modes
+                .iter()
+                .any(|m| m.id == "read-only")
+            {
+                Some("read-only")
+            } else {
+                None
             }
         } else if let Some(explicit) = desired_mode {
             Some(explicit)
@@ -568,27 +596,52 @@ impl LiveAcpSession {
                     Ok(Ok(_)) => self.current_mode = Some(mode.to_owned()),
                     Ok(Err(AcpError::Stopped)) => return Err(AcpError::Stopped),
                     Ok(Err(_)) => {
-                        match tokio::time::timeout(
-                            Duration::from_secs(5),
-                            self.rpc_call(
-                                "session/set_config_option",
-                                json!({
-                                    "sessionId": self.session_id,
-                                    "configId": "mode",
-                                    "value": mode,
-                                }),
-                                cancel.as_deref_mut(),
-                            ),
-                        )
-                        .await
-                        {
-                            Ok(Ok(_)) => self.current_mode = Some(mode.to_owned()),
-                            Ok(Err(AcpError::Stopped)) => return Err(AcpError::Stopped),
-                            Ok(Err(error)) => {
-                                tracing::debug!(%error, mode, "acp mode override ignored");
+                        let mut applied = false;
+                        if self.read_only && mode == "read-only" {
+                            match tokio::time::timeout(
+                                Duration::from_secs(5),
+                                self.rpc_call(
+                                    "session/set_mode",
+                                    json!({
+                                        "sessionId": self.session_id,
+                                        "modeId": "plan",
+                                    }),
+                                    cancel.as_deref_mut(),
+                                ),
+                            )
+                            .await
+                            {
+                                Ok(Ok(_)) => {
+                                    self.current_mode = Some("plan".to_owned());
+                                    applied = true;
+                                }
+                                Ok(Err(AcpError::Stopped)) => return Err(AcpError::Stopped),
+                                _ => {}
                             }
-                            Err(_) => {
-                                tracing::debug!(mode, "acp mode override timed out");
+                        }
+                        if !applied {
+                            match tokio::time::timeout(
+                                Duration::from_secs(5),
+                                self.rpc_call(
+                                    "session/set_config_option",
+                                    json!({
+                                        "sessionId": self.session_id,
+                                        "configId": "mode",
+                                        "value": mode,
+                                    }),
+                                    cancel.as_deref_mut(),
+                                ),
+                            )
+                            .await
+                            {
+                                Ok(Ok(_)) => self.current_mode = Some(mode.to_owned()),
+                                Ok(Err(AcpError::Stopped)) => return Err(AcpError::Stopped),
+                                Ok(Err(error)) => {
+                                    tracing::debug!(%error, mode, "acp mode override ignored");
+                                }
+                                Err(_) => {
+                                    tracing::debug!(mode, "acp mode override timed out");
+                                }
                             }
                         }
                     }
@@ -892,7 +945,8 @@ impl LiveAcpSession {
         };
         let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
         let params = msg.get("params").unwrap_or(&Value::Null);
-        let effective_ro = self.read_only || self.current_mode.as_deref() == Some("read-only");
+        let strict_read_only = self.read_only
+            || (!self.workspace_read_only && self.current_mode.as_deref() == Some("read-only"));
 
         match method {
             "fs/read_text_file" => {
@@ -914,9 +968,13 @@ impl LiveAcpSession {
                 }
             }
             "fs/write_text_file" => {
-                if self.read_only || self.current_mode.as_deref() == Some("read-only") {
-                    self.send_rpc_error(req_id, -32000, "write disabled in read-only mode")
-                        .await?;
+                if strict_read_only || self.workspace_read_only {
+                    let msg = if self.workspace_read_only && !strict_read_only {
+                        "write disabled in hub main session; delegate coding via hub_orchestrate or open a fork via session_open"
+                    } else {
+                        "write disabled in read-only mode"
+                    };
+                    self.send_rpc_error(req_id, -32000, msg).await?;
                     return Ok(());
                 }
                 let path = params.get("path").and_then(Value::as_str).unwrap_or("");
@@ -937,14 +995,20 @@ impl LiveAcpSession {
             }
             "session/request_permission" => {
                 let outcome = if self.remote_hands_only {
-                    choose_permission_outcome_for_remote_hands(params, effective_ro)
+                    choose_permission_outcome_for_remote_hands_scoped(
+                        params,
+                        strict_read_only,
+                        self.workspace_read_only,
+                    )
+                } else if self.workspace_read_only {
+                    choose_permission_outcome_for_workspace_read_only(params, strict_read_only)
                 } else {
                     let options = params
                         .get("options")
                         .and_then(Value::as_array)
                         .map(Vec::as_slice)
                         .unwrap_or(&[]);
-                    choose_permission_outcome(options, effective_ro)
+                    choose_permission_outcome(options, strict_read_only)
                 };
                 self.send_json(&json!({
                     "jsonrpc": "2.0",
@@ -954,9 +1018,13 @@ impl LiveAcpSession {
                 .await?;
             }
             "terminal/create" => {
-                if effective_ro {
-                    self.send_rpc_error(req_id, -32000, "terminal disabled in read-only mode")
-                        .await?;
+                if strict_read_only || self.workspace_read_only {
+                    let msg = if self.workspace_read_only && !strict_read_only {
+                        "terminal disabled in hub main session; delegate execution via hub_orchestrate or open a fork via session_open"
+                    } else {
+                        "terminal disabled in read-only mode"
+                    };
+                    self.send_rpc_error(req_id, -32000, msg).await?;
                     return Ok(());
                 }
                 if self.remote_hands_only {

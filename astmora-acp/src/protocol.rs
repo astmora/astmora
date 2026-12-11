@@ -173,45 +173,133 @@ pub(crate) fn choose_permission_outcome(options: &[Value], read_only: bool) -> V
 }
 
 /// In Brain/Hands split mode (`remote_hands_only`), block all compute-host local file/shell tool
-/// permissions while allowing `astmora-core` MCP tools (subject to `read_only` for mutations).
+/// permissions while allowing `astmora-core` MCP tools (subject to `read_only` / `workspace_read_only`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn choose_permission_outcome_for_remote_hands(params: &Value, read_only: bool) -> Value {
+    choose_permission_outcome_for_remote_hands_scoped(params, read_only, false)
+}
+
+pub(crate) fn choose_permission_outcome_for_remote_hands_scoped(
+    params: &Value,
+    read_only: bool,
+    workspace_read_only: bool,
+) -> Value {
+    let (options, tool_call, _name_haystack, full_haystack, _kind) =
+        extract_permission_tool_context(params);
+
+    if !is_astmora_mcp_tool(&full_haystack) {
+        return choose_permission_outcome(options, true);
+    }
+
+    choose_permission_outcome_for_astmora_mcp(
+        options,
+        tool_call,
+        &full_haystack,
+        read_only,
+        workspace_read_only,
+    )
+}
+
+/// In Hub main session (`workspace_read_only`), block all local file writes/edits/deletes and
+/// shell execution while allowing local read-only inspection (`read_file`, `grep`, `glob`, etc.)
+/// and Astmora MCP orchestration tools (except mutating `hands_*` / workspace actions).
+pub(crate) fn choose_permission_outcome_for_workspace_read_only(
+    params: &Value,
+    read_only: bool,
+) -> Value {
+    let (options, tool_call, name_haystack, full_haystack, kind) =
+        extract_permission_tool_context(params);
+
+    if is_astmora_mcp_tool(&full_haystack) {
+        return choose_permission_outcome_for_astmora_mcp(
+            options,
+            tool_call,
+            &full_haystack,
+            read_only,
+            true,
+        );
+    }
+
+    if read_only {
+        return choose_permission_outcome(options, true);
+    }
+
+    if matches!(kind.as_str(), "edit" | "delete" | "move" | "execute")
+        || has_mutating_local_tool_token(&name_haystack)
+    {
+        return choose_permission_outcome(options, true);
+    }
+
+    if matches!(kind.as_str(), "read" | "search" | "think") {
+        return choose_permission_outcome(options, false);
+    }
+
+    if has_mutating_local_tool_token(&full_haystack) {
+        return choose_permission_outcome(options, true);
+    }
+
+    if has_readonly_local_tool_token(&full_haystack) {
+        return choose_permission_outcome(options, false);
+    }
+
+    choose_permission_outcome(options, true)
+}
+
+fn extract_permission_tool_context(params: &Value) -> (&[Value], &Value, String, String, String) {
     let options = params
         .get("options")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-
     let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
-    let mut haystack = String::new();
-    for key in ["name", "toolName", "serverName", "title", "toolCallId"] {
+
+    let mut name_haystack = String::new();
+    for key in ["name", "toolName", "serverName", "toolCallId"] {
         if let Some(s) = tool_call.get(key).and_then(Value::as_str) {
-            haystack.push(' ');
-            haystack.push_str(&s.to_ascii_lowercase());
+            name_haystack.push(' ');
+            name_haystack.push_str(&s.to_ascii_lowercase());
         }
     }
-    if haystack.trim().is_empty() {
-        haystack = tool_call.to_string().to_ascii_lowercase();
+
+    let mut full_haystack = name_haystack.clone();
+    if let Some(title) = tool_call.get("title").and_then(Value::as_str) {
+        full_haystack.push(' ');
+        full_haystack.push_str(&title.to_ascii_lowercase());
+    }
+    if full_haystack.trim().is_empty() {
+        full_haystack = tool_call.to_string().to_ascii_lowercase();
     }
 
-    let is_astmora_mcp = haystack.contains("hands_")
+    let kind = tool_call
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+
+    (options, tool_call, name_haystack, full_haystack, kind)
+}
+
+fn is_astmora_mcp_tool(haystack: &str) -> bool {
+    haystack.contains("hands_")
         || haystack.contains("mcp_call")
         || haystack.contains("memory_recall")
         || haystack.contains("memory_write")
         || haystack.contains("schedule")
         || haystack.contains("astmora-core")
-        || haystack.contains("astmora_core");
+        || haystack.contains("astmora_core")
+}
 
-    if !is_astmora_mcp {
-        return choose_permission_outcome(options, true);
-    }
-
+fn choose_permission_outcome_for_astmora_mcp(
+    options: &[Value],
+    tool_call: &Value,
+    haystack: &str,
+    read_only: bool,
+    workspace_read_only: bool,
+) -> Value {
     if read_only {
         if haystack.contains("mcp_call") {
-            let raw_action = tool_call
-                .pointer("/rawInput/action")
-                .or_else(|| tool_call.pointer("/arguments/action"))
-                .and_then(Value::as_str)
-                .map(|s| s.trim().to_ascii_lowercase());
+            let raw_action = extract_mcp_call_action(tool_call);
             let readonly_action = matches!(
                 raw_action.as_deref(),
                 Some(
@@ -228,22 +316,139 @@ pub(crate) fn choose_permission_outcome_for_remote_hands(params: &Value, read_on
                 return choose_permission_outcome(options, true);
             }
         }
-        let is_mutating = haystack.contains("hands_write")
-            || haystack.contains("hands_edit")
-            || haystack.contains("hands_apply_patch")
-            || haystack.contains("hands_bash")
-            || haystack.contains("__write")
-            || haystack.contains("__edit")
-            || haystack.contains("__apply_patch")
-            || haystack.contains("__bash")
+        if is_workspace_mutating_mcp_call(tool_call, haystack)
             || haystack.contains("memory_write")
-            || haystack.contains("schedule");
-        if is_mutating {
+            || haystack.contains("schedule")
+        {
             return choose_permission_outcome(options, true);
         }
+        return choose_permission_outcome(options, false);
+    }
+
+    if workspace_read_only && is_workspace_mutating_mcp_call(tool_call, haystack) {
+        return choose_permission_outcome(options, true);
     }
 
     choose_permission_outcome(options, false)
+}
+
+fn extract_mcp_call_action(tool_call: &Value) -> Option<String> {
+    tool_call
+        .pointer("/rawInput/action")
+        .or_else(|| tool_call.pointer("/arguments/action"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+}
+
+fn is_workspace_mutating_mcp_call(tool_call: &Value, haystack: &str) -> bool {
+    if haystack.contains("mcp_call") {
+        let raw_action = extract_mcp_call_action(tool_call);
+        if matches!(
+            raw_action.as_deref(),
+            Some("write" | "edit" | "apply_patch" | "bash")
+        ) {
+            return true;
+        }
+        if raw_action.as_deref() == Some("call_host") {
+            let target_tool = tool_call
+                .pointer("/rawInput/tool_name")
+                .or_else(|| tool_call.pointer("/arguments/tool_name"))
+                .or_else(|| tool_call.pointer("/rawInput/name"))
+                .or_else(|| tool_call.pointer("/arguments/name"))
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase());
+            if matches!(
+                target_tool.as_deref(),
+                Some(
+                    "write"
+                        | "edit"
+                        | "apply_patch"
+                        | "bash"
+                        | "hands_write"
+                        | "hands_edit"
+                        | "hands_apply_patch"
+                        | "hands_bash"
+                )
+            ) {
+                return true;
+            }
+        }
+    }
+    haystack.contains("hands_write")
+        || haystack.contains("hands_edit")
+        || haystack.contains("hands_apply_patch")
+        || haystack.contains("hands_bash")
+        || haystack.contains("__write")
+        || haystack.contains("__edit")
+        || haystack.contains("__apply_patch")
+        || haystack.contains("__bash")
+}
+
+fn contains_ascii_token(haystack_lower: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return false;
+    }
+    let bytes = haystack_lower.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = haystack_lower[start..].find(needle_lower) {
+        let pos = start + rel;
+        let before_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+        let after = pos + needle_lower.len();
+        let after_ok = after >= bytes.len() || !bytes[after].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = pos + needle_lower.len().max(1);
+    }
+    false
+}
+
+fn has_mutating_local_tool_token(haystack: &str) -> bool {
+    const MUTATING_TOKENS: &[&str] = &[
+        "edit_file",
+        "write_file",
+        "multi_replace",
+        "replace_file_content",
+        "apply_patch",
+        "run_command",
+        "command_status",
+        "send_command_input",
+        "bash",
+        "shell",
+        "terminal",
+        "execute",
+        "delete_file",
+        "remove_file",
+        "notebookedit",
+        "multiedit",
+        "write",
+        "edit",
+        "patch",
+        "delete",
+        "rm",
+    ];
+    MUTATING_TOKENS
+        .iter()
+        .any(|tok| contains_ascii_token(haystack, tok))
+}
+
+fn has_readonly_local_tool_token(haystack: &str) -> bool {
+    const READONLY_TOKENS: &[&str] = &[
+        "read_file",
+        "view_file",
+        "view_file_outline",
+        "view_code_item",
+        "glob",
+        "grep",
+        "grep_search",
+        "find_by_name",
+        "list_dir",
+        "search_files",
+        "read",
+    ];
+    READONLY_TOKENS
+        .iter()
+        .any(|tok| contains_ascii_token(haystack, tok))
 }
 
 pub(crate) fn parse_session_capabilities(value: &Value) -> CachedAgentCapabilities {

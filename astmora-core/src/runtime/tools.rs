@@ -86,6 +86,9 @@ pub fn classify_tool_safety(name: &str, arguments: &Value) -> ToolSafetyClass {
         "agent_foundry" if matches!(action.as_str(), "list" | "inspect") => {
             ToolSafetyClass::ReadOnlySpeculative
         }
+        "shared_memory" if matches!(action.as_str(), "get" | "list") => {
+            ToolSafetyClass::ReadOnlySpeculative
+        }
         "hub_orchestrate" if action == "list_direct_links" => ToolSafetyClass::ReadOnlySpeculative,
         "collab_send" if action == "list_peers" => ToolSafetyClass::ReadOnlySpeculative,
         "mcp_call" if matches!(action.as_str(), "" | "list_servers" | "list_tools") => {
@@ -204,13 +207,51 @@ impl ToolExecutionOutput {
     }
 }
 
-pub fn resolve_path(raw: &str, base_cwd: &Path) -> PathBuf {
-    let p = Path::new(raw.trim());
-    if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        base_cwd.join(p)
+/// If `base_cwd` sits inside `<workspace_root>/projects/<slug>` (or `_ai/...`) and a relative path
+/// explicitly starts with `projects/` or `_ai/`, infer `<workspace_root>` so sibling-project paths
+/// like `projects/other/file.py` resolve cleanly without failing against `projects/<slug>/projects/...`.
+fn infer_workspace_root_from_cwd(base_cwd: &Path) -> Option<PathBuf> {
+    let mut cur = base_cwd;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name().and_then(|n| n.to_str()) {
+            if name == "projects" || name == "_ai" {
+                return Some(parent.to_path_buf());
+            }
+        }
+        cur = parent;
     }
+    None
+}
+
+pub fn resolve_path(raw: &str, base_cwd: &Path) -> PathBuf {
+    let trimmed = raw.trim();
+    let p = Path::new(trimmed);
+    if p.is_absolute() {
+        return p.to_path_buf();
+    }
+    let primary = base_cwd.join(p);
+    if primary.exists() {
+        return primary;
+    }
+    // L4 cross-directory workspace fallback: when an agent's `base_cwd` is a project subdir
+    // (e.g. `<ws>/projects/test-mall`) and the caller passes a workspace-relative path such as
+    // `projects/other-proj/calc.py` or `_ai/guides/foo.md`, fall back to `<ws>/<raw>` whenever the
+    // target file or its parent directory exists there.
+    let normalized = trimmed.trim_start_matches("./");
+    if normalized.starts_with("projects/") || normalized.starts_with("_ai/") {
+        if let Some(ws_root) = infer_workspace_root_from_cwd(base_cwd) {
+            let candidate = ws_root.join(normalized);
+            if candidate.exists()
+                || candidate
+                    .parent()
+                    .map(|pp| pp.exists())
+                    .unwrap_or(false)
+            {
+                return candidate;
+            }
+        }
+    }
+    primary
 }
 
 /// 平台级路径歧义告警（任务 #4 / task_7edfbfa94e43）。
@@ -3821,5 +3862,26 @@ mod tests {
             "quoted string echo must pass even with read-only git guard: {}",
             allowed_echo.content
         );
+    }
+
+    #[test]
+    fn resolve_path_falls_back_to_workspace_root_for_sibling_projects() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let proj_a = tmp.path().join("projects").join("proj-a");
+        let proj_b = tmp.path().join("projects").join("proj-b");
+        std::fs::create_dir_all(&proj_a).expect("mkdir a");
+        std::fs::create_dir_all(&proj_b).expect("mkdir b");
+        let target = proj_b.join("calc.py");
+        std::fs::write(&target, "def add(a, b): return a + b\n").expect("write");
+
+        // Relative sibling project path from `projects/proj-a` resolves cleanly to `projects/proj-b/calc.py`
+        assert_eq!(resolve_path("projects/proj-b/calc.py", &proj_a), target);
+        // New file inside existing sibling project dir also resolves to workspace root
+        assert_eq!(
+            resolve_path("projects/proj-b/new_file.py", &proj_a),
+            proj_b.join("new_file.py")
+        );
+        // Regular relative file inside `proj-a` stays rooted in `proj-a`
+        assert_eq!(resolve_path("local.py", &proj_a), proj_a.join("local.py"));
     }
 }

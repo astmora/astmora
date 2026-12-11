@@ -320,7 +320,7 @@ impl Runtime {
                     },
                 );
                 // Route async collaboration callbacks via resolve_async_callback_session so Hub
-                // callbacks land in the calling mind brain (or `mind-tactical`) instead of `main`.
+                // callbacks land in the calling execution brain (or `brain-dispatch`) instead of `main`.
                 runtime.enqueue_parent_callback(
                     &caller_id,
                     &callback_sid_owned,

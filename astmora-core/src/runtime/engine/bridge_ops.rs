@@ -259,16 +259,49 @@ impl Runtime {
         };
 
         let is_mutating = matches!(canonical, "write" | "edit" | "apply_patch" | "bash");
+        let hub_brain = if agent.is_hub {
+            crate::domain::HubBrainRole::from_session_id(&session.id)
+        } else {
+            None
+        };
+        let hub_fork_role = if agent.is_hub && session.kind == SessionKind::Fork {
+            crate::domain::HubForkRole::from_capability(session.capability.as_deref())
+        } else {
+            None
+        };
+        let is_hub_readonly_workspace_session = agent.is_hub
+            && (session.kind == SessionKind::Main
+                || matches!(hub_brain, Some(crate::domain::HubBrainRole::Ops))
+                || hub_fork_role.is_some_and(crate::domain::HubForkRole::is_read_only));
+        let guard_mutating_hands = || -> Option<ToolExecutionOutput> {
+            if !is_mutating {
+                return None;
+            }
+            if is_hub_readonly_workspace_session {
+                let scope = if session.kind == SessionKind::Main {
+                    "intelligence-hub main session".to_owned()
+                } else {
+                    format!("read-only intelligence-hub session `{}`", session.id)
+                };
+                return Some(ToolExecutionOutput::err(format!(
+                    "`{tool_name}` denied in {scope}: delegate mutating work via `session_open` / `hub_orchestrate` / `hub_queue`"
+                )));
+            }
+            if read_only {
+                return Some(ToolExecutionOutput::err(format!(
+                    "`{tool_name}` denied: session or agent is in read-only mode"
+                )));
+            }
+            None
+        };
 
         match &ctx.hands_mode {
             McpHandsMode::None => Ok(ToolExecutionOutput::err(format!(
                 "`{tool_name}` is only available in Brain/Hands split ACP sessions"
             ))),
             McpHandsMode::RemoteDevice(device_id) => {
-                if is_mutating && read_only {
-                    return Ok(ToolExecutionOutput::err(format!(
-                        "`{tool_name}` denied: session or agent is in read-only mode"
-                    )));
+                if let Some(err) = guard_mutating_hands() {
+                    return Ok(err);
                 }
                 let base_cwd = self.resolve_session_cwd(agent, &session);
                 let tool_ctx = ToolContext {
@@ -286,10 +319,8 @@ impl Runtime {
                 })
             }
             McpHandsMode::LocalHost => {
-                if is_mutating && read_only {
-                    return Ok(ToolExecutionOutput::err(format!(
-                        "`{tool_name}` denied: session or agent is in read-only mode"
-                    )));
+                if let Some(err) = guard_mutating_hands() {
+                    return Ok(err);
                 }
                 let base_cwd = self.resolve_session_cwd(agent, &session);
                 let (_cancel_tx, mut cancel_rx) = watch::channel(false);

@@ -1,11 +1,16 @@
+use std::collections::HashSet;
+
 use chrono::Utc;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
-use crate::domain::{
-    AgentConfig, DagNodeStatus, DomainError, HotSession, RunEventRow, SessionEngine, SessionKind,
-    SessionStatus, HUB_AGENT_ID, MAIN_SESSION_ID,
+use crate::{
+    domain::{
+        AgentConfig, DagNodeStatus, DomainError, HotSession, RunEventRow, SessionEngine,
+        SessionKind, SessionStatus, HUB_AGENT_ID, MAIN_SESSION_ID,
+    },
+    llm::MessageRole,
 };
 
 use super::str_arg;
@@ -141,6 +146,10 @@ impl Runtime {
                     .get("background")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let inherit_context = args
+                    .get("inherit_context")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(caller_session.id == MAIN_SESSION_ID);
                 let task_id = str_arg(args, "task_id")
                     .map(ToOwned::to_owned)
                     .unwrap_or_else(|| {
@@ -230,8 +239,77 @@ impl Runtime {
                     }
                 }
 
+                let context_prefix = if inherit_context {
+                    let mut ctx_parts: Vec<String> = Vec::new();
+                    if let Some(summary) = caller_session
+                        .summary
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        ctx_parts.push(format!(
+                            "parent_summary: {}",
+                            compact_one_line(summary, 1200)
+                        ));
+                    }
+                    let recent: Vec<String> = caller_session
+                        .entries
+                        .iter()
+                        .filter(|e| {
+                            matches!(e.role, MessageRole::User | MessageRole::Assistant)
+                                && !e.content.trim().is_empty()
+                        })
+                        .rev()
+                        .take(4)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .map(|e| {
+                            let role = if e.role == MessageRole::User {
+                                "user"
+                            } else {
+                                "assistant"
+                            };
+                            format!("- [{role}] {}", compact_one_line(&e.content, 300))
+                        })
+                        .collect();
+                    if !recent.is_empty() {
+                        ctx_parts.push(format!("recent_exchanges:\n{}", recent.join("\n")));
+                    }
+                    let scope_parent =
+                        Self::resolve_shared_scope_parent(hub, caller_session);
+                    let mut fact_lines: Vec<String> = Vec::new();
+                    let mut seen_keys: HashSet<String> = HashSet::new();
+                    for scope in [
+                        Self::shared_memory_scope(&hub.id, &scope_parent, Some(&task_id)),
+                        Self::shared_memory_scope(&hub.id, &scope_parent, None),
+                    ] {
+                        if let Ok(facts) = self.shared_memory.list_facts(&scope, 15) {
+                            for f in facts {
+                                if seen_keys.insert(f.fact_key.clone()) {
+                                    fact_lines.push(format!(
+                                        "- `{}`: {}",
+                                        f.fact_key,
+                                        compact_one_line(&f.value, 240)
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    if !fact_lines.is_empty() {
+                        ctx_parts.push(format!("shared_facts:\n{}", fact_lines.join("\n")));
+                    }
+                    if ctx_parts.is_empty() {
+                        String::new()
+                    } else {
+                        format!("<hub_context>\n{}\n</hub_context>\n\n", ctx_parts.join("\n\n"))
+                    }
+                } else {
+                    String::new()
+                };
+
                 let delegated_prompt = format!(
-                    "[Delegated by {} · task_id={}]\n{}",
+                    "{context_prefix}[Delegated by {} · task_id={}]\n{}",
                     hub.id, task_id, task_text
                 );
 
@@ -602,6 +680,8 @@ impl Runtime {
                 acp_device: None,
                 acp_host_device: None,
                 acp_session_id: None,
+                acp_pending_sync_seqs: Vec::new(),
+                acp_synced_guide_hash: None,
                 acp_mode: None,
                 acp_model: None,
                 acp_usage: None,

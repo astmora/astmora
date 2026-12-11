@@ -22,38 +22,151 @@ pub const BUILDER_SESSION_ID: &str = "builder";
 /// Legacy alias preserved for backward-compatible session filtering & deserialization.
 pub const COACH_SESSION_ID: &str = "coach";
 pub const EVOLVE_SESSION_PREFIX: &str = "evolve-";
-pub const MIND_TACTICAL_SESSION_ID: &str = "mind-tactical";
-pub const MIND_OPS_SESSION_ID: &str = "mind-ops";
-pub const MIND_STRATEGY_SESSION_ID: &str = "mind-strategy";
-pub const HUB_MIND_SESSION_IDS: [&str; 3] = [
-    MIND_TACTICAL_SESSION_ID,
-    MIND_OPS_SESSION_ID,
-    MIND_STRATEGY_SESSION_ID,
+pub const BRAIN_OPS_SESSION_ID: &str = "brain-ops";
+pub const HUB_MIND_SESSION_IDS: [&str; 1] = [BRAIN_OPS_SESSION_ID];
+pub const RETIRED_HUB_MIND_SESSION_IDS: [&str; 7] = [
+    "mind-tactical",
+    "mind-ops",
+    "mind-strategy",
+    "brain-research",
+    "brain-dispatch",
+    "brain-action",
+    "brain-forge",
 ];
 
+/// Permanent single-responsibility execution brain role under the Intelligence Hub (`brain-ops`).
+/// All interactive execution roles now run as memory-shared context-forked branches (`HubForkRole`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HubBrainRole {
+    Ops,
+}
+
+impl HubBrainRole {
+    pub fn from_session_id(session_id: &str) -> Option<Self> {
+        match session_id.trim() {
+            BRAIN_OPS_SESSION_ID => Some(Self::Ops),
+            _ => None,
+        }
+    }
+
+    pub const fn session_id(self) -> &'static str {
+        match self {
+            Self::Ops => BRAIN_OPS_SESSION_ID,
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Ops => "后台",
+        }
+    }
+
+    pub const fn role_goal(self) -> &'static str {
+        match self {
+            Self::Ops => "后台 · 队列消费、并发分支、健康巡检与进化",
+        }
+    }
+}
+
+/// Dynamic memory-shared execution roles for Context Fork branches launched by `intelligence-hub`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HubForkRole {
+    Research,
+    Action,
+    Forge,
+    General,
+}
+
+impl HubForkRole {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "research" | "read" | "investigate" => Some(Self::Research),
+            "action" | "exec" | "act" => Some(Self::Action),
+            "forge" | "build" | "capability" => Some(Self::Forge),
+            "general" | "default" => Some(Self::General),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Research => "research",
+            Self::Action => "action",
+            Self::Forge => "forge",
+            Self::General => "general",
+        }
+    }
+
+    pub fn capability_tag(self) -> String {
+        format!("role:{}", self.as_str())
+    }
+
+    pub fn encode_capability(self, plugin_cap: Option<&str>) -> String {
+        match plugin_cap.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(cap) if !cap.starts_with("role:") => format!("role:{}+{cap}", self.as_str()),
+            _ => self.capability_tag(),
+        }
+    }
+
+    pub fn from_capability(cap: Option<&str>) -> Option<Self> {
+        let raw = cap?.trim();
+        let rest = raw.strip_prefix("role:")?;
+        let role = rest.split('+').next()?.trim();
+        Self::parse(role)
+    }
+
+    pub fn plugin_capability(cap: Option<&str>) -> Option<&str> {
+        let raw = cap?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        if let Some(rest) = raw.strip_prefix("role:") {
+            return rest
+                .split_once('+')
+                .map(|(_, pack)| pack.trim())
+                .filter(|s| !s.is_empty());
+        }
+        Some(raw)
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Research => "情报调研",
+            Self::Action => "事务行动",
+            Self::Forge => "能力锻造",
+            Self::General => "并行任务",
+        }
+    }
+
+    pub const fn default_timeout_secs(self) -> u64 {
+        match self {
+            Self::Research => 120,
+            Self::Forge => 180,
+            Self::Action | Self::General => 240,
+        }
+    }
+
+    pub const fn is_read_only(self) -> bool {
+        matches!(self, Self::Research | Self::Forge)
+    }
+}
+
 pub fn is_hub_mind_session_id(session_id: &str) -> bool {
-    matches!(
-        session_id.trim(),
-        MIND_TACTICAL_SESSION_ID | MIND_OPS_SESSION_ID | MIND_STRATEGY_SESSION_ID
-    )
+    HubBrainRole::from_session_id(session_id).is_some()
 }
 
 pub fn hub_mind_short_label(session_id: &str) -> &'static str {
-    match session_id.trim() {
-        MIND_TACTICAL_SESSION_ID => "统筹调度脑",
-        MIND_OPS_SESSION_ID => "守门自愈脑",
-        MIND_STRATEGY_SESSION_ID => "战略反思脑",
-        _ => "中枢常驻脑",
-    }
+    HubBrainRole::from_session_id(session_id)
+        .map(HubBrainRole::short_label)
+        .unwrap_or("中枢执行脑")
 }
 
 pub fn hub_mind_role_goal(session_id: &str) -> &'static str {
-    match session_id.trim() {
-        MIND_TACTICAL_SESSION_ID => "统筹调度脑 · 短期计划与工单派发",
-        MIND_OPS_SESSION_ID => "守门自愈脑 · 审批代决与故障自愈",
-        MIND_STRATEGY_SESSION_ID => "战略反思脑 · 深度复盘与长期探索",
-        _ => "中枢常驻脑 · 固定窗口",
-    }
+    HubBrainRole::from_session_id(session_id)
+        .map(HubBrainRole::role_goal)
+        .unwrap_or("中枢执行脑 · 固定窗口")
 }
 
 pub fn evolve_session_id(target_agent_id: &str) -> String {
@@ -267,6 +380,17 @@ pub struct HotSession {
     /// Persistent external ACP / Claude CLI session identifier used to resume multi-turn ACP windows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_session_id: Option<String>,
+    /// `SessionEntry::seq` values appended out-of-band (e.g. proactive companion messages,
+    /// non-turn schedule wakes, or deferred fork callbacks) while an external `acp_session_id`
+    /// was active and therefore not yet observed by that live ACP session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acp_pending_sync_seqs: Vec<i64>,
+    /// Short SHA-256 fingerprint of the latest live `(agent.name, GUIDE.md, Hub constitution)`
+    /// already synchronized into `acp_session_id`. When the hash changes (or is `None` on a legacy
+    /// resumed ACP session), `run_acp_session_turn` hot-injects `<system-guide-sync>` once so
+    /// already-open ACP sessions stay 100% equivalent to API turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_synced_guide_hash: Option<String>,
     /// Optional session-scoped ACP permission/execution mode override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_mode: Option<String>,
@@ -359,6 +483,8 @@ impl HotSession {
             acp_device: None,
             acp_host_device: None,
             acp_session_id: None,
+            acp_pending_sync_seqs: Vec::new(),
+            acp_synced_guide_hash: None,
             acp_mode: None,
             acp_model: None,
             acp_usage: None,
@@ -401,6 +527,8 @@ impl HotSession {
             acp_device: None,
             acp_host_device: None,
             acp_session_id: None,
+            acp_pending_sync_seqs: Vec::new(),
+            acp_synced_guide_hash: None,
             acp_mode: None,
             acp_model: None,
             acp_usage: None,
@@ -422,12 +550,9 @@ impl HotSession {
 
     pub fn new_hub_mind(agent_id: impl Into<String>, session_id: &str) -> Self {
         let now = Utc::now();
-        let canonical = match session_id.trim() {
-            MIND_TACTICAL_SESSION_ID => MIND_TACTICAL_SESSION_ID,
-            MIND_OPS_SESSION_ID => MIND_OPS_SESSION_ID,
-            MIND_STRATEGY_SESSION_ID => MIND_STRATEGY_SESSION_ID,
-            other => other,
-        };
+        let canonical = HubBrainRole::from_session_id(session_id)
+            .map(HubBrainRole::session_id)
+            .unwrap_or_else(|| session_id.trim());
         Self {
             id: canonical.to_owned(),
             agent_id: agent_id.into(),
@@ -438,10 +563,12 @@ impl HotSession {
             acp_device: None,
             acp_host_device: None,
             acp_session_id: None,
+            acp_pending_sync_seqs: Vec::new(),
+            acp_synced_guide_hash: None,
             acp_mode: None,
             acp_model: None,
             acp_usage: None,
-            parent_session_id: Some(MAIN_SESSION_ID.to_owned()),
+            parent_session_id: None,
             goal: Some(hub_mind_role_goal(canonical).to_owned()),
             cwd: None,
             capability: Some("hub_mind".to_owned()),
@@ -687,7 +814,24 @@ impl SessionStore {
         let path = self.paths.session_json_path(agent_id, session_id);
         if path.exists() {
             let raw = std::fs::read_to_string(&path)?;
-            return Ok(serde_json::from_str(&raw)?);
+            let mut session: HotSession = serde_json::from_str(&raw)?;
+            let mut migrated = false;
+            if session.parent_session_id.is_some() {
+                session.parent_session_id = None;
+                migrated = true;
+            }
+            if session
+                .goal
+                .as_deref()
+                .is_some_and(|g| g.starts_with("运维进化脑"))
+            {
+                session.goal = Some(hub_mind_role_goal(&session.id).to_owned());
+                migrated = true;
+            }
+            if migrated {
+                atomic_write_json(&path, &session)?;
+            }
+            return Ok(session);
         }
         let session = HotSession::new_triad(agent_id, session_id);
         atomic_write_json(&path, &session)?;
@@ -711,7 +855,24 @@ impl SessionStore {
         let path = self.paths.session_json_path(agent_id, session_id);
         if path.exists() {
             let raw = std::fs::read_to_string(&path)?;
-            return Ok(serde_json::from_str(&raw)?);
+            let mut session: HotSession = serde_json::from_str(&raw)?;
+            let mut migrated = false;
+            if session.parent_session_id.is_some() {
+                session.parent_session_id = None;
+                migrated = true;
+            }
+            if session
+                .goal
+                .as_deref()
+                .is_some_and(|g| g.starts_with("运维进化脑"))
+            {
+                session.goal = Some(hub_mind_role_goal(&session.id).to_owned());
+                migrated = true;
+            }
+            if migrated {
+                atomic_write_json(&path, &session)?;
+            }
+            return Ok(session);
         }
         let session = HotSession::new_hub_mind(agent_id, session_id);
         atomic_write_json(&path, &session)?;
@@ -749,6 +910,31 @@ impl SessionStore {
         session_id: &str,
         new_entries: Vec<SessionEntry>,
     ) -> Result<HotSession, DomainError> {
+        self.append_entries_internal(agent_id, session_id, new_entries, false)
+            .await
+    }
+
+    /// Append out-of-band entries (e.g. proactive companion messages, non-turn schedule wakes,
+    /// or deferred fork callbacks) that bypassed the active ACP loop. When an `acp_session_id`
+    /// is live, their `seq` values are queued in `acp_pending_sync_seqs` so the next resumed
+    /// ACP turn includes them as immediate prior context.
+    pub async fn append_out_of_band_entries(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+        new_entries: Vec<SessionEntry>,
+    ) -> Result<HotSession, DomainError> {
+        self.append_entries_internal(agent_id, session_id, new_entries, true)
+            .await
+    }
+
+    async fn append_entries_internal(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+        new_entries: Vec<SessionEntry>,
+        mark_acp_pending: bool,
+    ) -> Result<HotSession, DomainError> {
         validate_id(agent_id)?;
         validate_id(session_id)?;
         let lock = self.session_lock(agent_id, session_id);
@@ -764,9 +950,79 @@ impl SessionStore {
                 session_id: session_id.to_owned(),
             });
         };
+        if mark_acp_pending && session.acp_session_id.is_some() {
+            for entry in &new_entries {
+                if !session.acp_pending_sync_seqs.contains(&entry.seq) {
+                    session.acp_pending_sync_seqs.push(entry.seq);
+                }
+            }
+            session.acp_pending_sync_seqs.sort_unstable();
+        }
         session.entries.extend(new_entries);
         session.updated_at = Utc::now();
         atomic_write_json(&path, &session)?;
+        Ok(session)
+    }
+
+    /// Clear delivered out-of-band sequence markers after a resumed ACP turn succeeds,
+    /// preserving any newer out-of-band sequences appended concurrently mid-turn.
+    pub async fn clear_acp_pending_sync_seqs(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+        delivered_seqs: &[i64],
+    ) -> Result<HotSession, DomainError> {
+        validate_id(agent_id)?;
+        validate_id(session_id)?;
+        let lock = self.session_lock(agent_id, session_id);
+        let _guard = lock.lock().await;
+        let path = self.paths.session_json_path(agent_id, session_id);
+        if !path.exists() {
+            return Err(DomainError::SessionNotFound {
+                agent_id: agent_id.to_owned(),
+                session_id: session_id.to_owned(),
+            });
+        }
+        let mut session: HotSession = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+        if delivered_seqs.is_empty() || session.acp_pending_sync_seqs.is_empty() {
+            return Ok(session);
+        }
+        let before = session.acp_pending_sync_seqs.len();
+        session
+            .acp_pending_sync_seqs
+            .retain(|seq| !delivered_seqs.contains(seq));
+        if session.acp_pending_sync_seqs.len() != before {
+            session.updated_at = Utc::now();
+            atomic_write_json(&path, &session)?;
+        }
+        Ok(session)
+    }
+
+    /// Persist the latest `GUIDE.md` / persona / constitution hash already synchronized into the
+    /// live ACP session so subsequent turns skip redundant sync unless a file changes.
+    pub async fn set_acp_synced_guide_hash(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+        hash: Option<String>,
+    ) -> Result<HotSession, DomainError> {
+        validate_id(agent_id)?;
+        validate_id(session_id)?;
+        let lock = self.session_lock(agent_id, session_id);
+        let _guard = lock.lock().await;
+        let path = self.paths.session_json_path(agent_id, session_id);
+        if !path.exists() {
+            return Err(DomainError::SessionNotFound {
+                agent_id: agent_id.to_owned(),
+                session_id: session_id.to_owned(),
+            });
+        }
+        let mut session: HotSession = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+        if session.acp_synced_guide_hash != hash {
+            session.acp_synced_guide_hash = hash;
+            session.updated_at = Utc::now();
+            atomic_write_json(&path, &session)?;
+        }
         Ok(session)
     }
 
@@ -893,6 +1149,10 @@ impl SessionStore {
             session.engine = eng;
         }
         session.acp_session_id = acp_session_id;
+        if session.acp_session_id.is_none() {
+            session.acp_pending_sync_seqs.clear();
+            session.acp_synced_guide_hash = None;
+        }
         if let Some(usage) = acp_usage {
             session.acp_usage = usage;
         }
@@ -986,8 +1246,9 @@ impl SessionStore {
         let mut session: HotSession = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
         if max_entries == 0 {
             let removed = session.entries.len();
-            if removed > 0 {
+            if removed > 0 || !session.acp_pending_sync_seqs.is_empty() {
                 session.entries.clear();
+                session.acp_pending_sync_seqs.clear();
                 session.updated_at = Utc::now();
                 atomic_write_json(&path, &session)?;
             }
@@ -1011,6 +1272,9 @@ impl SessionStore {
             return Ok(0);
         }
         session.entries.drain(0..cut);
+        session
+            .acp_pending_sync_seqs
+            .retain(|seq| session.entries.iter().any(|e| e.seq == *seq));
         session.updated_at = Utc::now();
         atomic_write_json(&path, &session)?;
         Ok(cut)
@@ -1046,6 +1310,8 @@ impl SessionStore {
         if session.target_device != normalized {
             session.target_device = normalized;
             session.acp_session_id = None;
+            session.acp_pending_sync_seqs.clear();
+            session.acp_synced_guide_hash = None;
             session.acp_host_device = None;
             session.acp_usage = None;
         }
@@ -1085,6 +1351,8 @@ impl SessionStore {
             .or(session.target_device.as_deref());
         if effective_prev != normalized.as_deref() {
             session.acp_session_id = None;
+            session.acp_pending_sync_seqs.clear();
+            session.acp_synced_guide_hash = None;
             session.acp_host_device = None;
             session.acp_usage = None;
         }
@@ -1148,6 +1416,8 @@ impl SessionStore {
             session.summary = None;
         }
         session.acp_session_id = None;
+        session.acp_pending_sync_seqs.clear();
+        session.acp_synced_guide_hash = None;
         session.acp_usage = None;
         session.updated_at = Utc::now();
         atomic_write_json(&path, &session)?;
@@ -1260,6 +1530,9 @@ impl SessionStore {
         }
 
         session.entries.retain(|e| !remove_set.contains(&e.seq));
+        session
+            .acp_pending_sync_seqs
+            .retain(|seq| !remove_set.contains(seq));
         if let Some(summary) = new_summary {
             session.summary = Some(summary);
         }
@@ -1821,7 +2094,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let store = SessionStore::new(DataPaths::from_data_dir(dir.path()));
         store
-            .load_or_create_hub_mind("intelligence-hub", MIND_TACTICAL_SESSION_ID)
+            .load_or_create_hub_mind("intelligence-hub", BRAIN_OPS_SESSION_ID)
             .await
             .unwrap();
 
@@ -1856,7 +2129,7 @@ mod tests {
         store
             .append_entries(
                 "intelligence-hub",
-                MIND_TACTICAL_SESSION_ID,
+                BRAIN_OPS_SESSION_ID,
                 vec![
                     mk_role_entry(1, MessageRole::User, vec![], None),
                     mk_role_entry(2, MessageRole::Assistant, vec![tc1], None),
@@ -1875,12 +2148,12 @@ mod tests {
 
         // max_entries = 5 => target_start = 5 (Assistant seq=6), aligns forward to seq=9 (User).
         let removed = store
-            .trim_entries_on_user_boundary("intelligence-hub", MIND_TACTICAL_SESSION_ID, 5)
+            .trim_entries_on_user_boundary("intelligence-hub", BRAIN_OPS_SESSION_ID, 5)
             .await
             .unwrap();
         assert_eq!(removed, 8);
         let after = store
-            .get("intelligence-hub", MIND_TACTICAL_SESSION_ID)
+            .get("intelligence-hub", BRAIN_OPS_SESSION_ID)
             .await
             .unwrap();
         let seqs: Vec<i64> = after.entries.iter().map(|e| e.seq).collect();
@@ -1890,7 +2163,7 @@ mod tests {
         store
             .append_entries(
                 "intelligence-hub",
-                MIND_TACTICAL_SESSION_ID,
+                BRAIN_OPS_SESSION_ID,
                 vec![
                     mk_role_entry(11, MessageRole::User, vec![], None),
                     mk_role_entry(12, MessageRole::Assistant, vec![tc2], None),
@@ -1902,12 +2175,12 @@ mod tests {
             .await
             .unwrap();
         let removed2 = store
-            .trim_entries_on_user_boundary("intelligence-hub", MIND_TACTICAL_SESSION_ID, 3)
+            .trim_entries_on_user_boundary("intelligence-hub", BRAIN_OPS_SESSION_ID, 3)
             .await
             .unwrap();
         assert_eq!(removed2, 2); // drops Turn 3 (seq 9,10), keeps full Turn 4 (seq 11..=15)
         let after2 = store
-            .get("intelligence-hub", MIND_TACTICAL_SESSION_ID)
+            .get("intelligence-hub", BRAIN_OPS_SESSION_ID)
             .await
             .unwrap();
         let seqs2: Vec<i64> = after2.entries.iter().map(|e| e.seq).collect();
@@ -1935,13 +2208,13 @@ mod tests {
         store
             .append_entries(
                 "intelligence-hub",
-                MIND_OPS_SESSION_ID,
+                BRAIN_OPS_SESSION_ID,
                 vec![mk_entry(1, "persistent ops note")],
             )
             .await
             .unwrap();
         let reloaded = store
-            .load_or_create_hub_mind("intelligence-hub", MIND_OPS_SESSION_ID)
+            .load_or_create_hub_mind("intelligence-hub", BRAIN_OPS_SESSION_ID)
             .await
             .unwrap();
         assert_eq!(reloaded.entries.len(), 1);
@@ -1958,7 +2231,7 @@ mod tests {
             .unwrap();
         assert_eq!(cleaned, 1);
         assert!(paths
-            .session_json_path("intelligence-hub", MIND_OPS_SESSION_ID)
+            .session_json_path("intelligence-hub", BRAIN_OPS_SESSION_ID)
             .exists());
         assert!(!paths
             .session_json_path("intelligence-hub", "bg-orphan-1234")
@@ -2017,7 +2290,7 @@ mod tests {
         assert_eq!(main.summary_view().title, None);
 
         let mut mind = HotSession::new_main("intelligence-hub");
-        mind.id = MIND_TACTICAL_SESSION_ID.into();
+        mind.id = BRAIN_OPS_SESSION_ID.into();
         mind.entries = vec![mk_entry(1, "常驻脑用户消息")];
         assert_eq!(mind.summary_view().title, None);
     }

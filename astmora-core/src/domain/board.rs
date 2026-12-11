@@ -568,7 +568,10 @@ impl BoardStore {
                 "DELETE FROM window_attention
                  WHERE session_id LIKE 'bg-%'
                     OR session_id LIKE 'compact-%'
-                    OR session_id IN ('mind-tactical', 'mind-ops', 'mind-strategy')",
+                    OR session_id IN (
+                        'brain-ops', 'brain-research', 'brain-dispatch', 'brain-action', 'brain-forge',
+                        'mind-tactical', 'mind-ops', 'mind-strategy'
+                    )",
                 [],
             )
             .map_err(|e| DomainError::Storage(format!("clear ephemeral attentions: {e}")))?;
@@ -1144,6 +1147,7 @@ pub fn is_ephemeral_board_session_id(session_id: &str) -> bool {
     s.starts_with("bg-")
         || s.starts_with("compact-")
         || super::session::is_hub_mind_session_id(s)
+        || super::session::RETIRED_HUB_MIND_SESSION_IDS.contains(&s)
 }
 
 fn get_attention_locked(
@@ -1540,9 +1544,11 @@ mod tests {
 
     #[test]
     fn clear_attention_and_startup_cleanup_prune_idle_hub_mind_rows_without_touching_main() {
-        assert!(is_ephemeral_board_session_id("mind-tactical"));
-        assert!(is_ephemeral_board_session_id("mind-ops"));
-        assert!(is_ephemeral_board_session_id("mind-strategy"));
+        assert!(is_ephemeral_board_session_id("brain-research"));
+        assert!(is_ephemeral_board_session_id("brain-dispatch"));
+        assert!(is_ephemeral_board_session_id("brain-action"));
+        assert!(is_ephemeral_board_session_id("brain-forge"));
+        assert!(is_ephemeral_board_session_id("brain-ops"));
         assert!(!is_ephemeral_board_session_id("main"));
 
         let store = BoardStore::open_in_memory().unwrap();
@@ -1552,21 +1558,21 @@ mod tests {
         store
             .set_focus(
                 "intelligence-hub",
-                "mind-tactical",
-                "短期计划",
+                "brain-dispatch",
+                "交付调度",
                 None,
                 None,
                 None,
             )
             .unwrap();
         store
-            .set_focus("intelligence-hub", "mind-ops", "守门自愈", None, None, None)
+            .set_focus("intelligence-hub", "brain-ops", "运维进化", None, None, None)
             .unwrap();
         store
             .set_focus(
                 "intelligence-hub",
                 "mind-strategy",
-                "战略探索",
+                "旧战略脑残留",
                 None,
                 None,
                 None,
@@ -1574,17 +1580,17 @@ mod tests {
             .unwrap();
 
         store
-            .clear_attention("intelligence-hub", "mind-tactical")
+            .clear_attention("intelligence-hub", "brain-dispatch")
             .unwrap();
         assert!(store
-            .get_attention("intelligence-hub", "mind-tactical")
+            .get_attention("intelligence-hub", "brain-dispatch")
             .unwrap()
             .is_idle());
 
         let pruned = store.clear_ephemeral_attentions_on_startup().unwrap();
-        assert_eq!(pruned, 2); // mind-ops + mind-strategy
+        assert_eq!(pruned, 2); // brain-ops + legacy mind-strategy
         assert!(store
-            .get_attention("intelligence-hub", "mind-ops")
+            .get_attention("intelligence-hub", "brain-ops")
             .unwrap()
             .is_idle());
         assert!(store

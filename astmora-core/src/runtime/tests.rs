@@ -849,6 +849,8 @@ async fn startup_recovery_clears_stale_inflight_tasks_and_orphan_compact_files()
             acp_device: None,
             acp_host_device: None,
             acp_session_id: None,
+            acp_pending_sync_seqs: Vec::new(),
+            acp_synced_guide_hash: None,
             acp_mode: None,
             acp_model: None,
             acp_usage: None,
@@ -879,6 +881,8 @@ async fn startup_recovery_clears_stale_inflight_tasks_and_orphan_compact_files()
             acp_device: None,
             acp_host_device: None,
             acp_session_id: None,
+            acp_pending_sync_seqs: Vec::new(),
+            acp_synced_guide_hash: None,
             acp_mode: None,
             acp_model: None,
             acp_usage: None,
@@ -6630,6 +6634,7 @@ async fn wait_until_idle_waits_for_async_delegation_and_hub_callback() {
                             "action": "delegate",
                             "target_agent_id": "frontend-designer",
                             "background": true,
+                            "callback_session": "brain-ops",
                             "task": "Craft landing UI"
                         }),
                     }],
@@ -6758,14 +6763,14 @@ async fn wait_until_idle_waits_for_async_delegation_and_hub_callback() {
     assert_eq!(
         hub_main.entries.last().map(|e| e.content.as_str()),
         Some("DELEGATED_ASYNC"),
-        "background delegation callback must not pollute Hub main session"
+        "background delegation callback routed to brain-ops must not pollute Hub main session"
     );
-    let hub_tactical = sessions
-        .get(HUB_AGENT_ID, crate::domain::MIND_TACTICAL_SESSION_ID)
+    let hub_ops = sessions
+        .get(HUB_AGENT_ID, crate::domain::BRAIN_OPS_SESSION_ID)
         .await
         .unwrap();
     assert_eq!(
-        hub_tactical.entries.last().map(|e| e.content.as_str()),
+        hub_ops.entries.last().map(|e| e.content.as_str()),
         Some("HUB_SYNTHESIS_DONE")
     );
 }
@@ -16388,6 +16393,8 @@ async fn session_open_reuse_enforces_guardrails_and_falls_back_cleanly() {
             acp_device: None,
             acp_host_device: None,
             acp_session_id: None,
+            acp_pending_sync_seqs: Vec::new(),
+            acp_synced_guide_hash: None,
             acp_mode: None,
             acp_model: None,
             acp_usage: None,
@@ -16423,6 +16430,8 @@ async fn session_open_reuse_enforces_guardrails_and_falls_back_cleanly() {
             acp_device: None,
             acp_host_device: None,
             acp_session_id: None,
+            acp_pending_sync_seqs: Vec::new(),
+            acp_synced_guide_hash: None,
             acp_mode: None,
             acp_model: None,
             acp_usage: None,
@@ -16457,6 +16466,8 @@ async fn session_open_reuse_enforces_guardrails_and_falls_back_cleanly() {
             acp_device: None,
             acp_host_device: None,
             acp_session_id: None,
+            acp_pending_sync_seqs: Vec::new(),
+            acp_synced_guide_hash: None,
             acp_mode: None,
             acp_model: None,
             acp_usage: None,
@@ -16623,6 +16634,8 @@ async fn session_close_archive_preserves_warm_fork_for_reuse() {
                 acp_device: None,
                 acp_host_device: None,
                 acp_session_id: None,
+                acp_pending_sync_seqs: Vec::new(),
+            acp_synced_guide_hash: None,
                 acp_mode: None,
                 acp_model: None,
                 acp_usage: None,
@@ -17596,9 +17609,7 @@ async fn close_session_clears_non_main_window_attention() {
 
 #[tokio::test]
 async fn hub_mind_windows_bind_independent_api_models_without_leaking_to_acp() {
-    use crate::domain::{
-        MIND_OPS_SESSION_ID, MIND_STRATEGY_SESSION_ID, MIND_TACTICAL_SESSION_ID,
-    };
+    use crate::domain::{HotSession, HubForkRole, SessionKind, BRAIN_OPS_SESSION_ID};
 
     struct ModelRecordingLlm {
         seen_models: Arc<Mutex<Vec<String>>>,
@@ -17637,11 +17648,18 @@ async fn hub_mind_windows_bind_independent_api_models_without_leaking_to_acp() {
     hub_cfg.model = Some("default-api-model".into());
     runtime.agents().save(&hub_cfg).unwrap();
 
-    // Bind distinct API models to mind-tactical & mind-strategy; leave mind-ops unset (inherits default-api-model).
+    // Bind distinct API models to `main` & a Hub Fork; leave `brain-ops` unset (inherits default-api-model).
+    let mut fork = HotSession::new_main(HUB_AGENT_ID);
+    fork.id = "fork-strat-1".into();
+    fork.kind = SessionKind::Fork;
+    fork.parent_session_id = Some(MAIN_SESSION_ID.into());
+    fork.capability = Some(HubForkRole::Research.capability_tag());
+    runtime.sessions().create(&fork).await.unwrap();
+
     let tac = runtime
         .set_session_acp_config(
             HUB_AGENT_ID,
-            MIND_TACTICAL_SESSION_ID,
+            MAIN_SESSION_ID,
             SessionEngine::Api,
             None,
             Some(Some("tactical-fast-model".into())),
@@ -17655,7 +17673,7 @@ async fn hub_mind_windows_bind_independent_api_models_without_leaking_to_acp() {
     let strat = runtime
         .set_session_acp_config(
             HUB_AGENT_ID,
-            MIND_STRATEGY_SESSION_ID,
+            "fork-strat-1",
             SessionEngine::Api,
             None,
             Some(Some("strategy-reasoning-model".into())),
@@ -17668,15 +17686,11 @@ async fn hub_mind_windows_bind_independent_api_models_without_leaking_to_acp() {
 
     runtime
         .sessions()
-        .load_or_create_hub_mind(HUB_AGENT_ID, MIND_OPS_SESSION_ID)
+        .load_or_create_hub_mind(HUB_AGENT_ID, BRAIN_OPS_SESSION_ID)
         .await
         .unwrap();
 
-    for sid in [
-        MIND_TACTICAL_SESSION_ID,
-        MIND_STRATEGY_SESSION_ID,
-        MIND_OPS_SESSION_ID,
-    ] {
+    for sid in [MAIN_SESSION_ID, "fork-strat-1", BRAIN_OPS_SESSION_ID] {
         runtime
             .run_turn(
                 TurnRequest {
@@ -17706,22 +17720,22 @@ async fn hub_mind_windows_bind_independent_api_models_without_leaking_to_acp() {
     let list = runtime.sessions().list(HUB_AGENT_ID).unwrap();
     assert_eq!(
         list.iter()
-            .find(|s| s.id == MIND_TACTICAL_SESSION_ID)
+            .find(|s| s.id == MAIN_SESSION_ID)
             .and_then(|s| s.model.as_deref()),
         Some("tactical-fast-model")
     );
     assert_eq!(
         list.iter()
-            .find(|s| s.id == MIND_OPS_SESSION_ID)
+            .find(|s| s.id == BRAIN_OPS_SESSION_ID)
             .and_then(|s| s.model.as_deref()),
         None
     );
 
-    // Switching mind-tactical to ACP without acp_model MUST NOT leak session.model into acp_model.
+    // Switching `main` to ACP without acp_model MUST NOT leak session.model into acp_model.
     let acp_switched = runtime
         .set_session_acp_config(
             HUB_AGENT_ID,
-            MIND_TACTICAL_SESSION_ID,
+            MAIN_SESSION_ID,
             SessionEngine::Acp {
                 agent_id: "claude".into(),
             },
@@ -17736,8 +17750,8 @@ async fn hub_mind_windows_bind_independent_api_models_without_leaking_to_acp() {
 }
 
 #[tokio::test]
-async fn hub_background_delegation_defaults_callback_to_mind_tactical_keeping_main_clean() {
-    use crate::domain::{MIND_OPS_SESSION_ID, MIND_TACTICAL_SESSION_ID};
+async fn hub_background_delegation_defaults_callback_to_caller_or_main() {
+    use crate::domain::BRAIN_OPS_SESSION_ID;
 
     struct CallbackRoutingLlm {
         callback_sessions: Arc<Mutex<Vec<String>>>,
@@ -17830,7 +17844,7 @@ async fn hub_background_delegation_defaults_callback_to_mind_tactical_keeping_ma
     spec_cfg.is_hub = false;
     runtime.agents().create(spec_cfg).unwrap();
 
-    // 1. Delegated from `main` without explicit `callback_session` -> callback goes to `mind-tactical`.
+    // 1. Delegated from `main` without explicit `callback_session` -> callback goes back to `main`.
     runtime
         .run_turn(
             TurnRequest {
@@ -17848,18 +17862,18 @@ async fn hub_background_delegation_defaults_callback_to_mind_tactical_keeping_ma
         .await
         .expect("callback from main delegation must complete");
 
-    // 2. Delegated from `mind-ops` -> callback returns to `mind-ops`.
+    // 2. Delegated from `brain-ops` -> callback returns to `brain-ops`.
     runtime
         .sessions()
-        .load_or_create_hub_mind(HUB_AGENT_ID, MIND_OPS_SESSION_ID)
+        .load_or_create_hub_mind(HUB_AGENT_ID, BRAIN_OPS_SESSION_ID)
         .await
         .unwrap();
     runtime
         .run_turn(
             TurnRequest {
                 agent_id: HUB_AGENT_ID.into(),
-                session_id: MIND_OPS_SESSION_ID.into(),
-                message: "委派任务 from mind-ops".into(),
+                session_id: BRAIN_OPS_SESSION_ID.into(),
+                message: "委派任务 from brain-ops".into(),
                 images: vec![],
                 model_override: None,
             },
@@ -17869,15 +17883,12 @@ async fn hub_background_delegation_defaults_callback_to_mind_tactical_keeping_ma
         .unwrap();
     tokio::time::timeout(Duration::from_secs(3), callback_done.notified())
         .await
-        .expect("callback from mind-ops delegation must complete");
+        .expect("callback from brain-ops delegation must complete");
 
     let recorded = callback_sessions.lock().unwrap().clone();
     assert_eq!(
         recorded,
-        vec![
-            MIND_TACTICAL_SESSION_ID.to_owned(),
-            MIND_OPS_SESSION_ID.to_owned(),
-        ]
+        vec![MAIN_SESSION_ID.to_owned(), BRAIN_OPS_SESSION_ID.to_owned()]
     );
 
     let main_sess = runtime
@@ -17886,24 +17897,24 @@ async fn hub_background_delegation_defaults_callback_to_mind_tactical_keeping_ma
         .await
         .unwrap();
     assert!(
-        !main_sess
+        main_sess
             .entries
             .iter()
             .any(|e| e.content.contains("[Delegation Completed]")),
-        "main human session must remain free of background delegation callbacks"
+        "main session must receive callbacks triggered from main by default"
     );
 
-    let tactical_sess = runtime
+    let ops_sess = runtime
         .sessions()
-        .get(HUB_AGENT_ID, MIND_TACTICAL_SESSION_ID)
+        .get(HUB_AGENT_ID, BRAIN_OPS_SESSION_ID)
         .await
         .unwrap();
     assert!(
-        tactical_sess
+        ops_sess
             .entries
             .iter()
             .any(|e| e.content.contains("[Delegation Completed]")),
-        "mind-tactical must receive callbacks triggered from main"
+        "brain-ops must receive callbacks triggered from brain-ops"
     );
 }
 
@@ -18392,5 +18403,610 @@ async fn round_budget_85_percent_warning_injected_once_in_tool_loop() {
     assert_eq!(
         persisted_soft_warnings, 1,
         "session history must record exactly one 85% round budget warning per turn"
+    );
+}
+
+#[tokio::test]
+async fn attention_gate_exempts_consumer_main_ops_brain_and_hub_forks_while_standalone_enforces() {
+    use crate::domain::{HotSession, HubForkRole, SessionKind, BRAIN_OPS_SESSION_ID};
+    use crate::runtime::RuntimeMode;
+
+    struct FocusGateProbeLlm {
+        gate_hits: Arc<Mutex<Vec<(String, bool)>>>,
+    }
+
+    #[async_trait]
+    impl LlmClient for FocusGateProbeLlm {
+        async fn complete(
+            &self,
+            req: CompletionRequest,
+            _events: Option<EventSink>,
+            _cancel: Option<&mut watch::Receiver<bool>>,
+        ) -> Result<CompletionResponse, LlmError> {
+            let sid = req.window_id.clone().unwrap_or_default();
+            let last = req.messages.last().unwrap();
+            if last.role == MessageRole::Tool {
+                self.gate_hits
+                    .lock()
+                    .unwrap()
+                    .push((sid, last.content.contains("[Attention Gate]")));
+                return Ok(CompletionResponse {
+                    id: "done".into(),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    content: "probe ok".into(),
+                    ..Default::default()
+                });
+            }
+            if last.content.contains("call_write") {
+                return Ok(CompletionResponse {
+                    id: "tc-write".into(),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    tool_calls: vec![ToolCall {
+                        id: "c_write".into(),
+                        name: "write".into(),
+                        arguments: json!({"path": "action_probe.txt", "content": "ok"}),
+                    }],
+                    ..Default::default()
+                });
+            }
+            if last.content.contains("call_bash") {
+                return Ok(CompletionResponse {
+                    id: "tc-bash".into(),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    tool_calls: vec![ToolCall {
+                        id: "c_bash".into(),
+                        name: "bash".into(),
+                        arguments: json!({"command": "echo ops-diag"}),
+                    }],
+                    ..Default::default()
+                });
+            }
+            if last.content.contains("call_delegate") {
+                return Ok(CompletionResponse {
+                    id: "tc-del".into(),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    tool_calls: vec![ToolCall {
+                        id: "c_del".into(),
+                        name: "hub_orchestrate".into(),
+                        arguments: json!({
+                            "action": "delegate",
+                            "target_agent_id": "missing-spec",
+                            "task": "test gate"
+                        }),
+                    }],
+                    ..Default::default()
+                });
+            }
+            Ok(CompletionResponse {
+                id: "plain".into(),
+                model: req.model,
+                provider_id: "mock".into(),
+                content: "ok".into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    let tmp = tempdir().unwrap();
+    let gate_hits = Arc::new(Mutex::new(Vec::new()));
+    let (rt, _ws) = build_custom_runtime_for_test(
+        &tmp,
+        Arc::new(FocusGateProbeLlm {
+            gate_hits: gate_hits.clone(),
+        }),
+        CompactPolicy::default(),
+    );
+    rt.set_strict_attention_gate(true);
+    rt.set_runtime_mode(RuntimeMode::ConsumerApp);
+
+    // Pre-seed a deferred stack item on ConsumerApp Hub main to verify round_batch never nudges main.
+    rt.board()
+        .set_focus(HUB_AGENT_ID, MAIN_SESSION_ID, "stale A", None, None, None)
+        .unwrap();
+    rt.board()
+        .set_focus(HUB_AGENT_ID, MAIN_SESSION_ID, "stale B", None, None, None)
+        .unwrap();
+    let main_out = rt
+        .run_turn(
+            TurnRequest {
+                agent_id: HUB_AGENT_ID.into(),
+                session_id: MAIN_SESSION_ID.into(),
+                message: "hello consumer main".into(),
+                images: vec![],
+                model_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(main_out.content, "ok");
+
+    rt.sessions()
+        .load_or_create_hub_mind(HUB_AGENT_ID, BRAIN_OPS_SESSION_ID)
+        .await
+        .unwrap();
+    let mut fork_action = HotSession::new_main(HUB_AGENT_ID);
+    fork_action.id = "fork-gate-act".into();
+    fork_action.kind = SessionKind::Fork;
+    fork_action.parent_session_id = Some(MAIN_SESSION_ID.into());
+    fork_action.capability = Some(HubForkRole::Action.capability_tag());
+    rt.sessions().create(&fork_action).await.unwrap();
+
+    for (sid, prompt) in [
+        (BRAIN_OPS_SESSION_ID, "call_bash"),
+        ("fork-gate-act", "call_write"),
+    ] {
+        rt.run_turn(
+            TurnRequest {
+                agent_id: HUB_AGENT_ID.into(),
+                session_id: sid.into(),
+                message: prompt.into(),
+                images: vec![],
+                model_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    }
+
+    // Switching back to Standalone must still enforce [Attention Gate] on Hub main.
+    rt.board().clear_attention(HUB_AGENT_ID, MAIN_SESSION_ID).unwrap();
+    rt.set_runtime_mode(RuntimeMode::Standalone);
+    rt.run_turn(
+        TurnRequest {
+            agent_id: HUB_AGENT_ID.into(),
+            session_id: MAIN_SESSION_ID.into(),
+            message: "call_delegate".into(),
+            images: vec![],
+            model_override: None,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    let hits = gate_hits.lock().unwrap().clone();
+    assert_eq!(
+        hits,
+        vec![
+            (BRAIN_OPS_SESSION_ID.into(), false),
+            ("fork-gate-act".into(), false),
+            (MAIN_SESSION_ID.into(), true),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn context_fork_inherits_bounded_parent_history_and_shared_memory_facts() {
+    struct StaticDummyLlm;
+
+    #[async_trait]
+    impl LlmClient for StaticDummyLlm {
+        async fn complete(
+            &self,
+            req: CompletionRequest,
+            _events: Option<EventSink>,
+            _cancel: Option<&mut watch::Receiver<bool>>,
+        ) -> Result<CompletionResponse, LlmError> {
+            Ok(CompletionResponse {
+                id: "dummy".into(),
+                model: req.model,
+                provider_id: "mock".into(),
+                content: "ok".into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    let tmp = tempdir().unwrap();
+    let (runtime, _ws) =
+        build_custom_runtime_for_test(&tmp, Arc::new(StaticDummyLlm), CompactPolicy::default());
+
+    let global_scope =
+        crate::runtime::Runtime::shared_memory_scope(HUB_AGENT_ID, MAIN_SESSION_ID, None);
+    let task_scope = crate::runtime::Runtime::shared_memory_scope(
+        HUB_AGENT_ID,
+        MAIN_SESSION_ID,
+        Some("dag-42"),
+    );
+    runtime
+        .shared_memory()
+        .upsert_fact(&global_scope, "global_rule", "no-git-merge", MAIN_SESSION_ID, false)
+        .unwrap();
+    runtime
+        .shared_memory()
+        .upsert_fact(
+            &task_scope,
+            "target_file",
+            "server/src/api.rs:42",
+            MAIN_SESSION_ID,
+            true,
+        )
+        .unwrap();
+
+    let mut parent = HotSession::new_main(HUB_AGENT_ID);
+    parent.summary = Some("Prior summary about panel redesign".into());
+    parent.entries = vec![
+        SessionEntry {
+            seq: 1,
+            role: MessageRole::User,
+            content: "first question".into(),
+            thinking: None,
+            images: vec![],
+            tool_calls: vec![],
+            tool_call_id: None,
+            tool_name: None,
+            tool_path: None,
+            tool_paths: vec![],
+            responses_output: vec![],
+            created_at: Utc::now(),
+        },
+        SessionEntry {
+            seq: 2,
+            role: MessageRole::Assistant,
+            content: "first answer".into(),
+            thinking: None,
+            images: vec![],
+            tool_calls: vec![],
+            tool_call_id: None,
+            tool_name: None,
+            tool_path: None,
+            tool_paths: vec![],
+            responses_output: vec![],
+            created_at: Utc::now(),
+        },
+        SessionEntry {
+            seq: 3,
+            role: MessageRole::User,
+            content: "open research fork".into(),
+            thinking: None,
+            images: vec![],
+            tool_calls: vec![],
+            tool_call_id: None,
+            tool_name: None,
+            tool_path: None,
+            tool_paths: vec![],
+            responses_output: vec![],
+            created_at: Utc::now(),
+        },
+        SessionEntry {
+            seq: 4,
+            role: MessageRole::Assistant,
+            content: String::new(),
+            thinking: None,
+            images: vec![],
+            tool_calls: vec![ToolCall {
+                id: "tc_inflight_open".into(),
+                name: "session_open".into(),
+                arguments: json!({"role": "research", "goal": "inspect"}),
+            }],
+            tool_call_id: None,
+            tool_name: None,
+            tool_path: None,
+            tool_paths: vec![],
+            responses_output: vec![],
+            created_at: Utc::now(),
+        },
+    ];
+
+    let (inherited_summary, inherited_entries) =
+        runtime.build_inherited_context_snapshot(&parent, Some("dag-42"));
+    let summary_text = inherited_summary.expect("inherited summary must include parent + facts");
+    assert!(summary_text.contains("Prior summary about panel redesign"));
+    assert!(summary_text.contains("<shared_memory>"));
+    assert!(summary_text.contains("target_file"));
+    assert!(summary_text.contains("global_rule"));
+    assert_eq!(inherited_entries.len(), 3);
+    assert_eq!(inherited_entries[0].content, "first question");
+    assert_eq!(inherited_entries[1].content, "first answer");
+    assert_eq!(inherited_entries[2].content, "open research fork");
+    assert!(
+        !inherited_entries
+            .iter()
+            .any(|e| e.tool_calls.iter().any(|tc| tc.id == "tc_inflight_open")),
+        "dangling in-flight tool_call must be stripped before copying into Fork"
+    );
+}
+
+#[tokio::test]
+async fn branch_merge_silent_vs_report_and_conditional_memory_consolidation() {
+    use crate::domain::{BranchMergeMode, BranchMergeStatus};
+    use crate::memory::{MemoryKind, MemoryScope, MemoryTier, MemoryWriteOptions};
+    use crate::runtime::RuntimeMode;
+
+    struct ForkMergeLlm {
+        main_turns: Arc<Mutex<usize>>,
+    }
+
+    #[async_trait]
+    impl LlmClient for ForkMergeLlm {
+        async fn complete(
+            &self,
+            req: CompletionRequest,
+            _events: Option<EventSink>,
+            _cancel: Option<&mut watch::Receiver<bool>>,
+        ) -> Result<CompletionResponse, LlmError> {
+            let sid = req.window_id.clone().unwrap_or_default();
+            if sid == MAIN_SESSION_ID {
+                *self.main_turns.lock().unwrap() += 1;
+            }
+            let last = req.messages.last().unwrap();
+            if sid.starts_with("fork-") {
+                if last.content.contains("silent_ok") {
+                    return Ok(CompletionResponse {
+                        id: "fork-merge-silent".into(),
+                        model: req.model,
+                        provider_id: "mock".into(),
+                        tool_calls: vec![ToolCall {
+                            id: "tc_bm_silent".into(),
+                            name: "branch_merge".into(),
+                            arguments: json!({
+                                "summary": "found bug in api.rs",
+                                "status": "done",
+                                "merge_mode": "silent",
+                                "artifacts": ["src/api.rs"],
+                                "facts": [
+                                    { "key": "api_rule", "value": "use v2 endpoint", "durable": true },
+                                    { "key": "temp_anchor", "value": "line 42", "durable": false }
+                                ]
+                            }),
+                        }],
+                        ..Default::default()
+                    });
+                }
+                if last.content.contains("fail_branch") {
+                    return Ok(CompletionResponse {
+                        id: "fork-merge-fail".into(),
+                        model: req.model,
+                        provider_id: "mock".into(),
+                        tool_calls: vec![ToolCall {
+                            id: "tc_bm_fail".into(),
+                            name: "branch_merge".into(),
+                            arguments: json!({
+                                "summary": "build failed in cargo test",
+                                "status": "failed",
+                                "merge_mode": "silent"
+                            }),
+                        }],
+                        ..Default::default()
+                    });
+                }
+                return Ok(CompletionResponse {
+                    id: "fork-merge-generic".into(),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    tool_calls: vec![ToolCall {
+                        id: "tc_bm_gen".into(),
+                        name: "branch_merge".into(),
+                        arguments: json!({
+                            "summary": "step finished",
+                            "status": "done",
+                            "merge_mode": "silent"
+                        }),
+                    }],
+                    ..Default::default()
+                });
+            }
+
+            if last.role == MessageRole::Tool {
+                return Ok(CompletionResponse {
+                    id: "main-after-open".into(),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    content: "dispatched fork".into(),
+                    ..Default::default()
+                });
+            }
+            if last.content.contains("[Background Fork Completed]") {
+                return Ok(CompletionResponse {
+                    id: "main-cb".into(),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    content: "handled failed report".into(),
+                    ..Default::default()
+                });
+            }
+            if last.content.contains("run:") {
+                let goal = last.content.trim().to_owned();
+                return Ok(CompletionResponse {
+                    id: "main-open-fork".into(),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    tool_calls: vec![ToolCall {
+                        id: "tc_open".into(),
+                        name: "session_open".into(),
+                        arguments: json!({
+                            "role": "research",
+                            "background": true,
+                            "goal": goal
+                        }),
+                    }],
+                    ..Default::default()
+                });
+            }
+            Ok(CompletionResponse {
+                id: "ok".into(),
+                model: req.model,
+                provider_id: "mock".into(),
+                content: "ok".into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    let tmp = tempdir().unwrap();
+    let main_turns = Arc::new(Mutex::new(0usize));
+    let (runtime, _ws) = build_custom_runtime_for_test(
+        &tmp,
+        Arc::new(ForkMergeLlm {
+            main_turns: main_turns.clone(),
+        }),
+        CompactPolicy::default(),
+    );
+    runtime.set_runtime_mode(RuntimeMode::ConsumerApp);
+
+    // Seed old durable memory to verify supersede on overlap (Condition B).
+    let mem_scope = MemoryScope::Agent(HUB_AGENT_ID.to_owned());
+    runtime
+        .memory()
+        .write_memory_with_options(
+            &mem_scope,
+            MemoryKind::Fact,
+            "[api_rule] use v1 endpoint",
+            MemoryTier::Hot,
+            MemoryWriteOptions::default(),
+        )
+        .unwrap();
+
+    // 1. Silent merge #1: folds quietly with NO extra parent LLM callback turn; syncs durable fact.
+    runtime
+        .run_turn(
+            TurnRequest {
+                agent_id: HUB_AGENT_ID.into(),
+                session_id: MAIN_SESSION_ID.into(),
+                message: "run:silent_ok".into(),
+                images: vec![],
+                model_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(runtime.wait_until_idle(Some(Duration::from_secs(5))).await);
+    // In `run_turn`: 1 request before tool call + 1 request after `session_open` returns = 2 requests; NO 3rd callback turn!
+    assert_eq!(*main_turns.lock().unwrap(), 2);
+
+    let main_sess = runtime
+        .sessions()
+        .get(HUB_AGENT_ID, MAIN_SESSION_ID)
+        .await
+        .unwrap();
+    assert!(
+        main_sess
+            .entries
+            .iter()
+            .any(|e| e.content.contains("[Background Fork Completed]")),
+        "silent merge must fold takeaway directly into parent session history"
+    );
+
+    let scope_key = mem_scope.as_key();
+    let recalled = runtime
+        .memory()
+        .recall("api_rule", Some(&[scope_key]), 5)
+        .unwrap();
+    assert!(
+        recalled.iter().any(|r| r.content.contains("use v2 endpoint")),
+        "durable fact must write/supersede into MemoryStore: {recalled:?}"
+    );
+    assert!(
+        !recalled.iter().any(|r| r.content.contains("use v1 endpoint")),
+        "superseded v1 record must no longer be active: {recalled:?}"
+    );
+
+    assert_eq!(
+        runtime
+            .shared_memory()
+            .count_unconsolidated_merges(HUB_AGENT_ID, MAIN_SESSION_ID),
+        1
+    );
+    let base_scope =
+        crate::runtime::Runtime::shared_memory_scope(HUB_AGENT_ID, MAIN_SESSION_ID, None);
+    assert!(runtime
+        .shared_memory()
+        .get_fact(&base_scope, "temp_anchor")
+        .unwrap()
+        .is_some());
+
+    // 2. Next 3 merges (#2..#4) stay below unconsolidated threshold (5) -> ephemeral fact stays, no consolidation.
+    for i in 2..=4 {
+        runtime
+            .run_turn(
+                TurnRequest {
+                    agent_id: HUB_AGENT_ID.into(),
+                    session_id: MAIN_SESSION_ID.into(),
+                    message: format!("run:step_{i}"),
+                    images: vec![],
+                    model_override: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(runtime.wait_until_idle(Some(Duration::from_secs(5))).await);
+    }
+    assert_eq!(
+        runtime
+            .shared_memory()
+            .count_unconsolidated_merges(HUB_AGENT_ID, MAIN_SESSION_ID),
+        4
+    );
+    assert!(runtime
+        .shared_memory()
+        .get_fact(&base_scope, "temp_anchor")
+        .unwrap()
+        .is_some());
+
+    // 3. Failed branch (#5) forces `report` mode AND crosses threshold (5) -> triggers consolidation,
+    //    marks merges consolidated, prunes ephemeral `temp_anchor`, retains durable `api_rule`, and wakes `main`!
+    let turns_before_fail = *main_turns.lock().unwrap();
+    runtime
+        .run_turn(
+            TurnRequest {
+                agent_id: HUB_AGENT_ID.into(),
+                session_id: MAIN_SESSION_ID.into(),
+                message: "run:fail_branch".into(),
+                images: vec![],
+                model_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(runtime.wait_until_idle(Some(Duration::from_secs(5))).await);
+    assert_eq!(
+        *main_turns.lock().unwrap(),
+        turns_before_fail + 3,
+        "failed branch must override silent and trigger parent report turn"
+    );
+    assert_eq!(
+        runtime
+            .shared_memory()
+            .count_unconsolidated_merges(HUB_AGENT_ID, MAIN_SESSION_ID),
+        0
+    );
+    let merges = runtime
+        .shared_memory()
+        .list_merges(HUB_AGENT_ID, MAIN_SESSION_ID, 10)
+        .unwrap();
+    assert!(merges.iter().all(|m| m.consolidated));
+    assert_eq!(merges[0].status, BranchMergeStatus::Failed);
+    assert_eq!(merges[0].merge_mode, BranchMergeMode::Report);
+    assert!(
+        merges[0]
+            .consolidation_reason
+            .starts_with("unconsolidated_merges(5)"),
+        "expected unconsolidated_merges(5), got {:?}",
+        merges[0].consolidation_reason
+    );
+    assert!(
+        runtime
+            .shared_memory()
+            .get_fact(&base_scope, "temp_anchor")
+            .unwrap()
+            .is_none(),
+        "ephemeral facts must be pruned on consolidation"
+    );
+    assert!(
+        runtime
+            .shared_memory()
+            .get_fact(&base_scope, "api_rule")
+            .unwrap()
+            .is_some(),
+        "durable facts must survive consolidation"
     );
 }

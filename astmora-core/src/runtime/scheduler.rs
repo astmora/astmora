@@ -588,6 +588,8 @@ impl Runtime {
             acp_device: None,
             acp_host_device: None,
             acp_session_id: None,
+            acp_pending_sync_seqs: Vec::new(),
+            acp_synced_guide_hash: None,
             acp_mode: None,
             acp_model: None,
             acp_usage: None,
@@ -690,6 +692,8 @@ impl Runtime {
             acp_device: None,
             acp_host_device: None,
             acp_session_id: None,
+            acp_pending_sync_seqs: Vec::new(),
+            acp_synced_guide_hash: None,
             acp_mode: None,
             acp_model: None,
             acp_usage: None,
@@ -815,7 +819,7 @@ impl Runtime {
             created_at: now,
         })?;
         self.sessions
-            .append_entries(
+            .append_out_of_band_entries(
                 agent_id,
                 &session.id,
                 vec![SessionEntry {

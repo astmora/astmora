@@ -37,6 +37,169 @@ fn is_group_window_resident_tool(name: &str) -> bool {
     )
 }
 
+fn is_hub_decision_main_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "hub_briefing"
+            | "session_open"
+            | "session_status"
+            | "session_close"
+            | "shared_memory"
+            | "hub_orchestrate"
+            | "hub_queue"
+            | "brain_dispatch"
+            | "decision_resolve"
+            | "hub_companion"
+            | "schedule"
+            | "memory_recall"
+            | "memory_write"
+            | "ask_choice"
+    )
+}
+
+fn hub_brain_tool_allowed(role: crate::domain::HubBrainRole, name: &str) -> bool {
+    use crate::domain::HubBrainRole;
+    match role {
+        HubBrainRole::Ops => matches!(
+            name,
+            "read"
+                | "glob"
+                | "grep"
+                | "symbols"
+                | "bash"
+                | "shared_memory"
+                | "session_open"
+                | "session_status"
+                | "session_close"
+                | "hub_orchestrate"
+                | "hub_decide_choice"
+                | "hub_decide_approval"
+                | "hub_escalate_to_user"
+                | "hub_evolve"
+                | "hub_fitness"
+                | "hub_strategic_mind"
+                | "hub_manage_autonomy"
+                | "hub_trigger_evolution"
+                | "hub_patrol_sessions"
+                | "hub_queue"
+                | "directive_report"
+        ),
+    }
+}
+
+fn hub_fork_role_tool_allowed(role: crate::domain::HubForkRole, name: &str) -> bool {
+    use crate::domain::HubForkRole;
+    match role {
+        HubForkRole::Research => matches!(
+            name,
+            "read"
+                | "glob"
+                | "grep"
+                | "symbols"
+                | "web_search"
+                | "web_fetch"
+                | "memory_recall"
+                | "memory_deep_recall"
+                | "kb_tree"
+                | "kb_search"
+                | "kb_read_section"
+                | "kb_deep_research"
+                | "experience_recall"
+                | "shared_memory"
+                | "branch_merge"
+                | "session_done"
+        ),
+        HubForkRole::Forge => matches!(
+            name,
+            "read"
+                | "glob"
+                | "grep"
+                | "symbols"
+                | "agent_foundry"
+                | "capability_registry"
+                | "capability_forge"
+                | "hub_manage_plugins"
+                | "hub_manage_experts"
+                | "web_search"
+                | "web_fetch"
+                | "credential"
+                | "mcp_call"
+                | "shared_memory"
+                | "branch_merge"
+                | "session_done"
+        ),
+        HubForkRole::Action => matches!(
+            name,
+            "read"
+                | "glob"
+                | "grep"
+                | "symbols"
+                | "write"
+                | "edit"
+                | "apply_patch"
+                | "bash"
+                | "pty"
+                | "workbench_browser"
+                | "browser_control"
+                | "mcp_call"
+                | "credential"
+                | "schedule"
+                | "hub_manage_schedules"
+                | "hub_companion"
+                | "shared_memory"
+                | "branch_merge"
+                | "session_done"
+                | "activate_tools"
+        ),
+        // `General` forks are general-purpose workers, NOT governance principals: their tool
+        // surface must never exceed the decision main's authority. Explicitly deny governance /
+        // approval / autonomy control-plane tools while allowing ordinary work tools.
+        HubForkRole::General => {
+            // DENY-LIST (not allow-list): `General` forks are workers, not governance principals.
+            // Any NEW hub control-plane / dispatch / forging tool MUST be appended here, otherwise
+            // it silently leaks into General forks (the surface is `retain(!contains)` over the
+            // full tool table).
+            // `memory_write` / `collab_send` / `dag_board` / `window_attention` are main-session
+            // exclusives (durable memory writes, cross-agent messaging, main DAG board, main
+            // attention focus) and MUST stay denied for General forks even after `activate_tools`
+            // mounts the memory / orchestration groups.
+            const HUB_GOVERNANCE_CONTROL_TOOLS: &[&str] = &[
+                "hub_decide_choice",
+                "hub_decide_approval",
+                "hub_escalate_to_user",
+                "decision_resolve",
+                "hub_manage_autonomy",
+                "hub_trigger_evolution",
+                "hub_evolve",
+                "hub_manage_experts",
+                "hub_manage_plugins",
+                "hub_manage_projects",
+                "hub_manage_tasks",
+                "brain_dispatch",
+                "directive_report",
+                // --- control-plane tools that previously leaked into General forks ---
+                "hub_orchestrate",
+                "hub_queue",
+                "hub_task_create",
+                "hub_manage_schedules",
+                "hub_strategic_mind",
+                "hub_fitness",
+                "hub_patrol_sessions",
+                "hub_session_list",
+                "agent_foundry",
+                "capability_registry",
+                "capability_forge",
+                // --- main-session exclusive memory / collaboration / attention plane ---
+                "memory_write",
+                "collab_send",
+                "dag_board",
+                "window_attention",
+            ];
+            !HUB_GOVERNANCE_CONTROL_TOOLS.contains(&name)
+        }
+    }
+}
+
 /// Tool surface plus the derived per-session flags that `assemble()` reuses downstream.
 struct SessionToolPlan {
     tools: Vec<ToolDefinition>,
@@ -179,25 +342,106 @@ impl ContextManager {
         let mode = self.current_runtime_mode();
         let capability_plugin_enabled = self.current_capability_plugin_enabled();
         let network_disabled = self.is_network_disabled();
+        let hub_brain = if agent.is_hub {
+            crate::domain::HubBrainRole::from_session_id(&session.id)
+        } else {
+            None
+        };
+        let hub_fork_role = if agent.is_hub && session.kind == SessionKind::Fork {
+            crate::domain::HubForkRole::from_capability(session.capability.as_deref())
+        } else {
+            None
+        };
+        let is_hub_decision_main = agent.is_hub
+            && session.kind == SessionKind::Main
+            && session.id == crate::domain::MAIN_SESSION_ID
+            && mode == RuntimeMode::ConsumerApp;
+
         // Split each optional group into a Round-0 *baseline* fixture (derived only from static
         // agent/pack/network/credential-store state) and the live `include_*` (baseline OR
         // mid-session activation). The baseline drives the fixed prefix; activations are
         // appended strictly at the tail so the tool array stays KV-cache prefix invariant.
         let is_project_owner = agent.persona.eq_ignore_ascii_case("project_owner");
-        let base_orchestration = agent.is_hub || (is_full_surface && !is_lean_task);
-        let base_memory = agent.is_hub || (is_full_surface && !is_lean_task);
-        let base_web = !network_disabled
-            && (agent.is_hub || (is_full_surface && !is_lean_task) || cap_wants_web);
-        let base_browser = !network_disabled && cap_wants_browser;
-        let base_credential = has_saved_creds || cap_wants_cred;
-        let base_pty = (is_full_surface && !is_lean_task && allow_direct_exec) || cap_wants_pty;
+        let (
+            base_orchestration,
+            base_memory,
+            base_web,
+            base_browser,
+            base_credential,
+            base_pty,
+            has_mcp_baseline,
+        ) = if is_hub_decision_main {
+            (true, true, false, false, false, false, false)
+        } else if let Some(role) = hub_brain {
+            use crate::domain::HubBrainRole;
+            match role {
+                HubBrainRole::Ops => (true, false, false, false, false, false, false),
+            }
+        } else if let Some(fork_role) = hub_fork_role {
+            use crate::domain::HubForkRole;
+            match fork_role {
+                HubForkRole::Research => {
+                    (false, true, !network_disabled, false, false, false, false)
+                }
+                HubForkRole::Forge => (
+                    false,
+                    false,
+                    !network_disabled,
+                    false,
+                    true,
+                    false,
+                    !session_mcp_servers.is_empty(),
+                ),
+                HubForkRole::Action => (
+                    false,
+                    false,
+                    false,
+                    !network_disabled,
+                    true,
+                    true,
+                    !session_mcp_servers.is_empty(),
+                ),
+                HubForkRole::General => (
+                    false,
+                    true,
+                    !network_disabled,
+                    false,
+                    true,
+                    true,
+                    !session_mcp_servers.is_empty(),
+                ),
+            }
+        } else {
+            (
+                agent.is_hub || (is_full_surface && !is_lean_task),
+                agent.is_hub || (is_full_surface && !is_lean_task),
+                !network_disabled
+                    && (agent.is_hub || (is_full_surface && !is_lean_task) || cap_wants_web),
+                !network_disabled && cap_wants_browser,
+                has_saved_creds || cap_wants_cred,
+                (is_full_surface && !is_lean_task && allow_direct_exec) || cap_wants_pty,
+                !session_mcp_servers.is_empty(),
+            )
+        };
 
-        let include_orchestration_tools = base_orchestration || has_activated("orchestration");
-        let include_memory_tools = base_memory || has_activated("memory");
-        let include_web_tools = base_web || (!network_disabled && has_activated("web"));
-        let include_browser_tools = base_browser || (!network_disabled && has_activated("browser"));
-        let include_credential_tool = base_credential || has_activated("credential");
-        let include_pty_tool = base_pty || has_activated("pty");
+        let is_fixed_hub_surface = is_hub_decision_main
+            || hub_brain.is_some()
+            || matches!(
+                hub_fork_role,
+                Some(crate::domain::HubForkRole::Research | crate::domain::HubForkRole::Forge)
+            );
+        let include_orchestration_tools =
+            base_orchestration || (!is_fixed_hub_surface && has_activated("orchestration"));
+        let include_memory_tools =
+            base_memory || (!is_fixed_hub_surface && has_activated("memory"));
+        let include_web_tools =
+            base_web || (!is_fixed_hub_surface && !network_disabled && has_activated("web"));
+        let include_browser_tools =
+            base_browser || (!is_fixed_hub_surface && !network_disabled && has_activated("browser"));
+        let include_credential_tool =
+            base_credential || (!is_fixed_hub_surface && has_activated("credential"));
+        let include_pty_tool =
+            base_pty || (!is_fixed_hub_surface && has_activated("pty"));
 
         let extra_tools = if session.kind != SessionKind::Compact {
             self.extensions
@@ -216,24 +460,26 @@ impl ContextManager {
                     && (!in_group_session || !is_group_window_resident_tool(&t.name))
             });
 
-        let include_activate_tools =
-            !matches!(session.kind, SessionKind::Compact | SessionKind::Review)
-                && (is_project_owner
-                    || has_deferred_group_tools
-                    || (!network_disabled && (!include_web_tools || !include_browser_tools))
-                    || !include_credential_tool
-                    || !include_pty_tool
-                    || !include_memory_tools
-                    || !include_orchestration_tools
-                    || !session.activated_tool_groups.is_empty());
+        let include_activate_tools = !is_fixed_hub_surface
+            && !matches!(session.kind, SessionKind::Compact | SessionKind::Review)
+            && (is_project_owner
+                || has_deferred_group_tools
+                || (!network_disabled && (!include_web_tools || !include_browser_tools))
+                || !include_credential_tool
+                || !include_pty_tool
+                || !include_memory_tools
+                || !include_orchestration_tools
+                || !session.activated_tool_groups.is_empty());
 
         // Round-0 baseline profile: every flag is a static fixture, so the resulting prefix is
         // byte-identical regardless of how many groups get activated later in the session.
         let baseline_profile = ToolAssemblyProfile {
             kind: session.kind,
             is_hub: agent.is_hub,
+            hub_brain,
+            hub_fork_role,
             allow_fork,
-            has_mcp_servers: !session_mcp_servers.is_empty(),
+            has_mcp_servers: has_mcp_baseline,
             allow_direct_exec,
             mode,
             include_web_tools: base_web,
@@ -313,7 +559,7 @@ impl ContextManager {
             }
 
             // Activated groups: append strictly at the tail in activation order (never re-sort).
-            if session.kind != SessionKind::Review {
+            if session.kind != SessionKind::Review && !is_fixed_hub_surface {
                 let mut seen_groups: Vec<String> = Vec::new();
                 for raw in &session.activated_tool_groups {
                     let g = raw.trim().to_ascii_lowercase();
@@ -327,6 +573,8 @@ impl ContextManager {
                     let active_profile = ToolAssemblyProfile {
                         kind: session.kind,
                         is_hub: agent.is_hub,
+                        hub_brain,
+                        hub_fork_role,
                         allow_fork,
                         has_mcp_servers: false,
                         allow_direct_exec,
@@ -402,6 +650,15 @@ impl ContextManager {
                 }
             }
         }
+        if session.kind != SessionKind::Compact {
+            if is_hub_decision_main {
+                tools.retain(|t| is_hub_decision_main_tool(&t.name));
+            } else if let Some(role) = hub_brain {
+                tools.retain(|t| hub_brain_tool_allowed(role, &t.name));
+            } else if let Some(fork_role) = hub_fork_role {
+                tools.retain(|t| hub_fork_role_tool_allowed(fork_role, &t.name));
+            }
+        }
         SessionToolPlan {
             tools,
             remote_device,
@@ -470,8 +727,10 @@ impl ContextManager {
                     Some(pinned.clone()),
                 )
             } else {
+                let effective_cap =
+                    crate::domain::HubForkRole::plugin_capability(session.capability.as_deref());
                 let (mut rendered, ids, traces) = if session.kind != SessionKind::Main {
-                    if let Some(cap_spec) = session.capability.as_deref() {
+                    if let Some(cap_spec) = effective_cap {
                         self.capabilities
                             .render_window_plugin_for_model_with_paths(
                                 cap_spec,
@@ -490,7 +749,7 @@ impl ContextManager {
                 //     100% KV-cache invariant without re-reading disk on every tool iteration.
                 if session.kind != SessionKind::Compact {
                     let include_agent_plugins =
-                        session.kind == SessionKind::Main || session.capability.is_none();
+                        session.kind == SessionKind::Main || effective_cap.is_none();
                     let scoped = self.capabilities.render_scoped_skills_for_window(
                         self.memory.paths(),
                         agent,
@@ -846,5 +1105,118 @@ impl ContextManager {
             emergency_anchor: active_anchor,
             capability_snapshot: fresh_capability_snapshot,
         })
+    }
+}
+
+#[cfg(test)]
+mod decision_main_tool_tests {
+    use super::is_hub_decision_main_tool;
+
+    #[test]
+    fn hub_decision_main_whitelist_accepts_hub_companion_and_schedule() {
+        assert!(
+            is_hub_decision_main_tool("hub_companion"),
+            "`hub_companion` must be part of the hub decision-main tool whitelist"
+        );
+        assert!(
+            is_hub_decision_main_tool("schedule"),
+            "`schedule` must be part of the hub decision-main tool whitelist"
+        );
+    }
+
+    #[test]
+    fn hub_decision_main_whitelist_rejects_non_decision_tools() {
+        for name in [
+            "read",
+            "bash",
+            "write",
+            "edit",
+            "apply_patch",
+            "pty",
+            "web_search",
+            "hub_overview",
+            "hub_evolve",
+            "hub_fitness",
+            "browser_control",
+            "mcp_call",
+            "activate_tools",
+            "hub_companion_x",
+            "scheduled",
+        ] {
+            assert!(
+                !is_hub_decision_main_tool(name),
+                "`{name}` must NOT be treated as a hub decision-main tool"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod fork_role_tool_tests {
+    use super::hub_fork_role_tool_allowed;
+    use crate::domain::HubForkRole;
+
+    #[test]
+    fn general_fork_role_denies_governance_control_tools() {
+        for name in [
+            "hub_decide_choice",
+            "hub_decide_approval",
+            "hub_escalate_to_user",
+            "decision_resolve",
+            "hub_manage_autonomy",
+            "hub_trigger_evolution",
+            "hub_evolve",
+            "hub_manage_experts",
+            "hub_manage_plugins",
+            "hub_manage_projects",
+            "hub_manage_tasks",
+            "brain_dispatch",
+            "directive_report",
+            "hub_orchestrate",
+            "hub_queue",
+            "hub_task_create",
+            "hub_manage_schedules",
+            "hub_strategic_mind",
+            "hub_fitness",
+            "hub_patrol_sessions",
+            "hub_session_list",
+            "agent_foundry",
+            "capability_registry",
+            "capability_forge",
+            "memory_write",
+            "collab_send",
+            "dag_board",
+            "window_attention",
+        ] {
+            assert!(
+                !hub_fork_role_tool_allowed(HubForkRole::General, name),
+                "`{name}` must NOT be exposed to a General fork (governance / approval control plane)"
+            );
+        }
+    }
+
+    #[test]
+    fn general_fork_role_allows_ordinary_work_tools() {
+        for name in [
+            "read",
+            "glob",
+            "grep",
+            "symbols",
+            "write",
+            "edit",
+            "apply_patch",
+            "bash",
+            "pty",
+            "web_search",
+            "shared_memory",
+            "branch_merge",
+            "session_done",
+            "activate_tools",
+        ] {
+            assert!(
+                hub_fork_role_tool_allowed(HubForkRole::General, name),
+                "`{name}` must stay available to a General fork"
+            );
+        }
     }
 }

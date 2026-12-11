@@ -107,6 +107,9 @@ pub(crate) async fn run_claude_stream_json_turn(
             .arg("--strict-mcp-config")
             .arg("--settings")
             .arg(r#"{"disableAllHooks":true}"#);
+    } else if request.workspace_read_only && !request.read_only {
+        cmd.arg("--disallowedTools")
+            .arg("Write,Edit,MultiEdit,NotebookEdit,Bash");
     }
 
     if !request.mcp_servers.is_empty() {
@@ -545,6 +548,7 @@ mod tests {
             images: vec![],
             existing_session_id: None,
             read_only: false,
+            workspace_read_only: false,
             remote_hands_only: true,
             acp_mode: None,
             acp_model: None,
@@ -568,5 +572,66 @@ mod tests {
         assert!(lines
             .windows(2)
             .any(|w| w[0] == "--mcp-config" && w[1] == r#"{"mcpServers":{}}"#));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_workspace_read_only_disallows_local_edit_and_bash_tools() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let argv_log = dir.path().join("argv.txt");
+        let script = dir.path().join("mock-claude.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\ncat >/dev/null\nprintf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"s-2\",\"result\":\"OK\"}}'\n",
+                argv_log.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let spec = AcpAgentSpec {
+            id: "claude".into(),
+            name: "Claude".into(),
+            program: Some(script.clone()),
+            args: vec![],
+            env: HashMap::new(),
+            handshake_timeout: std::time::Duration::from_secs(5),
+            default_modes: vec![],
+            transport: crate::types::AcpTransport::ClaudeStreamJson,
+        };
+        let req = AcpTurnRequest {
+            agent_id: "intelligence-hub".into(),
+            window_id: "main".into(),
+            acp_agent: "claude".into(),
+            cwd: dir.path().to_path_buf(),
+            prompt: "hi".into(),
+            bootstrap_prompt: None,
+            images: vec![],
+            existing_session_id: None,
+            read_only: false,
+            workspace_read_only: true,
+            remote_hands_only: false,
+            acp_mode: None,
+            acp_model: None,
+            mcp_servers: vec![],
+        };
+
+        let out = run_claude_stream_json_turn(&script, &spec, &req, None, None)
+            .await
+            .unwrap();
+        assert_eq!(out.content, "OK");
+        let lines: Vec<String> = std::fs::read_to_string(&argv_log)
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert!(lines
+            .windows(2)
+            .any(|w| w[0] == "--disallowedTools" && w[1] == "Write,Edit,MultiEdit,NotebookEdit,Bash"));
     }
 }

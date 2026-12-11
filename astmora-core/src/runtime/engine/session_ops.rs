@@ -86,6 +86,22 @@ impl Runtime {
         self.checkpoints.list(agent_id, session_id)
     }
 
+    pub fn rewind_undo_summary(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+    ) -> Option<RewindUndoSummary> {
+        self.checkpoints.rewind_undo_summary(agent_id, session_id)
+    }
+
+    pub fn undo_last_rewind(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+    ) -> Result<UndoRewindReport, DomainError> {
+        self.checkpoints.undo_last_rewind(agent_id, session_id)
+    }
+
     /// Roll back workspace files (and optionally hot conversation entries) to before `checkpoint_id`
     /// (or the most recent checkpoint when `checkpoint_id` is `None`).
     pub async fn rewind_to_checkpoint(

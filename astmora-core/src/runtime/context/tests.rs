@@ -2040,4 +2040,329 @@ mod kv_prefix_invariance_tests {
             .collect();
         assert_eq!(tail_names, vec!["group_list", "group_task_create"]);
     }
+
+    struct HubBrainMatrixExtTools;
+    #[async_trait::async_trait]
+    impl ToolProvider for HubBrainMatrixExtTools {
+        fn id(&self) -> &str {
+            "hub-brain-matrix-ext"
+        }
+        async fn execute(
+            &self,
+            _ctx: &ToolContext,
+            _name: &str,
+            _arguments: &Value,
+        ) -> Option<ToolExecutionOutput> {
+            None
+        }
+        fn tools_for_session(
+            &self,
+            _agent: &AgentConfig,
+            _kind: SessionKind,
+        ) -> Vec<ToolDefinition> {
+            [
+                "hub_briefing",
+                "brain_dispatch",
+                "decision_resolve",
+                "directive_report",
+                "hub_overview",
+                "hub_queue",
+                "hub_manage_experts",
+                "hub_manage_plugins",
+                "hub_manage_schedules",
+                "hub_decide_choice",
+                "hub_decide_approval",
+                "hub_escalate_to_user",
+                "hub_evolve",
+                "hub_fitness",
+                "hub_strategic_mind",
+                "hub_manage_autonomy",
+                "hub_trigger_evolution",
+                "experience_recall",
+                "experience_write",
+                "browser_control",
+                "ask_choice",
+                "notify_user",
+            ]
+            .into_iter()
+            .map(|n| ToolDefinition {
+                name: n.to_owned(),
+                description: format!("ext {n}"),
+                parameters: json!({"type": "object", "properties": {}}),
+            })
+            .collect()
+        }
+    }
+
+    fn setup_hub_matrix_context(
+        tmp: &tempfile::TempDir,
+        mode: crate::runtime::RuntimeMode,
+    ) -> ContextManager {
+        let paths = DataPaths::from_data_dir(tmp.path().join(".data"));
+        let memory = MemoryStore::open(paths.clone()).unwrap();
+        std::fs::create_dir_all(paths.data_dir().join("hub")).unwrap();
+        std::fs::write(
+            paths.data_dir().join("hub").join("mcp_servers.json"),
+            serde_json::to_string(&serde_json::json!({
+                "device-mcp": {
+                    "id": "device-mcp",
+                    "transport": "stdio",
+                    "description": "device mcp fixture",
+                    "args": Vec::<String>::new(),
+                    "env_keys": Vec::<String>::new(),
+                    "enabled": true,
+                    "updated_at": Utc::now()
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let creds = CredentialStore::open_in_memory().unwrap();
+        let extensions = ExtensionRegistry::new();
+        extensions.register_tool_provider(Arc::new(HubBrainMatrixExtTools));
+        ContextManager::new(
+            memory,
+            CapabilityRegistry::new(tmp.path().join("caps")),
+            CompactPolicy::default(),
+            tmp.path(),
+        )
+        .with_extensions(extensions)
+        .with_credentials(creds)
+        .with_runtime_mode_handle(Arc::new(std::sync::RwLock::new(mode)))
+    }
+
+    #[test]
+    fn consumer_app_hub_main_exposes_decision_only_tools_and_decision_prompt() {
+        let tmp = tempdir().unwrap();
+        let mgr = setup_hub_matrix_context(&tmp, crate::runtime::RuntimeMode::ConsumerApp);
+        let hub = AgentConfig::default_hub();
+        let mut main_sess = HotSession::new_main(HUB_AGENT_ID);
+        main_sess.entries.push(entry(1, MessageRole::User, "hi"));
+
+        let assembled = mgr
+            .assemble(
+                &hub,
+                &main_sess,
+                AssembleOptions {
+                    allow_fork: true,
+                    tool_surface_override: Some(ToolSurfaceMode::Full),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut actual = names(&assembled.tools);
+        actual.sort();
+        assert_eq!(
+            actual,
+            vec![
+                "ask_choice",
+                "brain_dispatch",
+                "decision_resolve",
+                "hub_briefing",
+                "hub_orchestrate",
+                "hub_queue",
+                "memory_recall",
+                "memory_write",
+                "schedule",
+                "session_close",
+                "session_open",
+                "session_status",
+                "shared_memory",
+            ],
+            "ConsumerApp Hub main must expose the 13-tool decision & 1-hop dispatch surface (incl. `hub_companion`/`schedule` whitelist members; `hub_companion` arrives via server-side autonomy extension)"
+        );
+
+        let mut bridge_names: Vec<String> = mgr
+            .acp_bridge_tool_definitions(&hub, &main_sess, true)
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        bridge_names.sort();
+        assert_eq!(bridge_names, actual);
+
+        let sys_prompt = &assembled.messages[0].content;
+        assert!(sys_prompt.contains("智能中枢决策总枢"));
+        assert!(sys_prompt.contains("brain-ops"));
+        assert!(!sys_prompt.contains("hub_manage_projects"));
+
+        // Standalone Hub main keeps full management tools intact.
+        let standalone_mgr = setup_hub_matrix_context(&tmp, crate::runtime::RuntimeMode::Standalone);
+        let standalone_tools = standalone_mgr.session_tool_definitions(&hub, &main_sess, true);
+        let standalone_names = names(&standalone_tools);
+        assert!(standalone_names.contains(&"hub_orchestrate".to_owned()));
+        assert!(standalone_names.contains(&"read".to_owned()));
+    }
+
+    #[test]
+    fn ops_brain_and_hub_fork_roles_enforce_scoped_tool_surfaces() {
+        use crate::domain::{HubForkRole, BRAIN_OPS_SESSION_ID};
+        let tmp = tempdir().unwrap();
+        let mgr = setup_hub_matrix_context(&tmp, crate::runtime::RuntimeMode::ConsumerApp);
+        let hub = AgentConfig::default_hub();
+
+        let assert_sess_surface = |mut sess: HotSession, expected: &[&str], forbidden: &[&str]| {
+            let sid = sess.id.clone();
+            sess.entries.push(entry(1, MessageRole::User, "go"));
+            let api_names = names(&mgr.session_tool_definitions(&hub, &sess, true));
+            let bridge_names = names(&mgr.acp_bridge_tool_definitions(&hub, &sess, true));
+            assert_eq!(api_names, bridge_names, "{sid} API/ACP tool surfaces must match");
+            for exp in expected {
+                assert!(
+                    api_names.contains(&(*exp).to_owned()),
+                    "{sid} missing `{exp}` in {api_names:?}"
+                );
+            }
+            for forb in forbidden {
+                assert!(
+                    !api_names.contains(&(*forb).to_owned()),
+                    "{sid} must not expose `{forb}` in {api_names:?}"
+                );
+            }
+        };
+
+        assert_sess_surface(
+            HotSession::new_hub_mind(HUB_AGENT_ID, BRAIN_OPS_SESSION_ID),
+            &[
+                "read",
+                "glob",
+                "grep",
+                "symbols",
+                "bash",
+                "shared_memory",
+                "session_open",
+                "session_status",
+                "session_close",
+                "hub_orchestrate",
+                "hub_decide_choice",
+                "hub_decide_approval",
+                "hub_escalate_to_user",
+                "hub_evolve",
+                "hub_fitness",
+                "hub_strategic_mind",
+                "hub_manage_autonomy",
+                "hub_trigger_evolution",
+                "hub_patrol_sessions",
+                "hub_queue",
+                "directive_report",
+            ],
+            &[
+                "write",
+                "edit",
+                "apply_patch",
+                "pty",
+                "agent_foundry",
+                "capability_forge",
+                "workbench_browser",
+                "mcp_call",
+                "activate_tools",
+            ],
+        );
+
+        let make_hub_fork = |role: HubForkRole| {
+            let mut fork = HotSession::new_main(HUB_AGENT_ID);
+            fork.id = format!("fork-{}", role.as_str());
+            fork.kind = SessionKind::Fork;
+            fork.parent_session_id = Some("main".into());
+            fork.capability = Some(role.capability_tag());
+            fork
+        };
+
+        assert_sess_surface(
+            make_hub_fork(HubForkRole::Research),
+            &[
+                "read",
+                "glob",
+                "grep",
+                "symbols",
+                "web_search",
+                "web_fetch",
+                "memory_recall",
+                "experience_recall",
+                "shared_memory",
+                "branch_merge",
+                "session_done",
+            ],
+            &[
+                "write",
+                "edit",
+                "apply_patch",
+                "bash",
+                "pty",
+                "memory_write",
+                "hub_queue",
+                "hub_orchestrate",
+                "browser_control",
+                "mcp_call",
+                "activate_tools",
+            ],
+        );
+
+        assert_sess_surface(
+            make_hub_fork(HubForkRole::Action),
+            &[
+                "read",
+                "glob",
+                "grep",
+                "symbols",
+                "write",
+                "edit",
+                "apply_patch",
+                "bash",
+                "pty",
+                "workbench_browser",
+                "browser_control",
+                "mcp_call",
+                "credential",
+                "schedule",
+                "hub_manage_schedules",
+                "shared_memory",
+                "branch_merge",
+                "session_done",
+            ],
+            &[
+                "hub_queue",
+                "hub_orchestrate",
+                "agent_foundry",
+                "capability_forge",
+                "hub_evolve",
+                "web_search",
+                "memory_write",
+            ],
+        );
+
+        assert_sess_surface(
+            make_hub_fork(HubForkRole::Forge),
+            &[
+                "read",
+                "glob",
+                "grep",
+                "symbols",
+                "agent_foundry",
+                "capability_registry",
+                "capability_forge",
+                "hub_manage_plugins",
+                "hub_manage_experts",
+                "web_search",
+                "web_fetch",
+                "credential",
+                "mcp_call",
+                "shared_memory",
+                "branch_merge",
+                "session_done",
+            ],
+            &[
+                "write",
+                "edit",
+                "apply_patch",
+                "bash",
+                "pty",
+                "hub_queue",
+                "hub_orchestrate",
+                "hub_evolve",
+                "browser_control",
+                "schedule",
+                "activate_tools",
+            ],
+        );
+    }
 }

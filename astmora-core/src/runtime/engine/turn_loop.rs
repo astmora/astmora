@@ -258,10 +258,33 @@ impl Runtime {
                     &delta,
                 );
             }
+            let guide_active =
+                crate::runtime::guide::load_agent_guide(&self.workspace_root, &agent.id, true)
+                    .is_some();
+            let route_decision = if guide_active {
+                crate::runtime::guide::classify_context_route(&session, user_message)
+            } else {
+                None
+            };
+            let skip_recall_for_fast_path = route_decision
+                .as_ref()
+                .map(|d| d.skip_pre_turn_recall)
+                .unwrap_or(false);
+            if let Some(decision) = route_decision.as_ref() {
+                turn_board_notes = self.append_session_turn_note(
+                    &agent.id,
+                    &session.id,
+                    session.watermark_seq,
+                    user_seq,
+                    &decision.hint_xml,
+                );
+            }
+
             let mut mind_recall_ms: u64 = 0;
             let mut mind_hits: usize = 0;
-            if (matches!(session.kind, SessionKind::Main | SessionKind::Background)
-                || (session.kind == SessionKind::Fork && has_kb_provider))
+            if !skip_recall_for_fast_path
+                && (matches!(session.kind, SessionKind::Main | SessionKind::Background)
+                    || (session.kind == SessionKind::Fork && has_kb_provider))
                 && (!is_lean_task
                     || has_memory_activated
                     || !turn_hot_memory.trim().is_empty()

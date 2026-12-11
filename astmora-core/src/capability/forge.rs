@@ -1,10 +1,11 @@
 use std::{
-    collections::BTreeMap,
-    path::PathBuf,
+    collections::{BTreeMap, HashSet},
+    path::{Path, PathBuf},
 };
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
 
 use crate::domain::{atomic_write_bytes, atomic_write_json, validate_id, DataPaths, DomainError};
 
@@ -28,6 +29,49 @@ pub struct WriteScriptRequest {
     pub filename: String,
     pub content: String,
     pub executable: bool,
+}
+
+pub const ALLOWED_UI_BRIDGE_SCOPES: &[&str] = &[
+    "storage",
+    "agents:read",
+    "queues:read",
+    "queues:write",
+    "board:read",
+    "events:emit",
+];
+const MAX_UI_CONTENT_BYTES: usize = 1024 * 1024;
+const RESERVED_FORGE_PLUGIN_IDS: &[&str] = &[
+    "all",
+    "system",
+    "local",
+    "moralink",
+    "moralink-device",
+    "moralink-ops",
+    "wecom-aibot",
+    "session-compact",
+];
+
+#[derive(Clone, Debug)]
+pub struct WritePluginUiRequest {
+    pub plugin_id: String,
+    pub filename: String,
+    pub content: String,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub category: Option<String>,
+    pub icon: Option<String>,
+    pub accent_color: Option<String>,
+    pub show_in_sidebar: Option<bool>,
+    pub bridge_scopes: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct WrittenPluginUi {
+    pub plugin_id: String,
+    pub path: String,
+    pub entry: String,
+    pub bytes: usize,
+    pub bridge_scopes: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,6 +222,264 @@ pub fn write_script(
     Ok(dest)
 }
 
+/// Write an HTML/CSS/JS/SVG/JSON UI asset inside `plugins/<plugin_id>/ui/` and create or
+/// update `PLUGIN.yaml` so the plugin renders safely inside the workbench sandbox.
+pub fn write_plugin_ui(
+    registry: &CapabilityRegistry,
+    req: WritePluginUiRequest,
+) -> Result<WrittenPluginUi, DomainError> {
+    let plugin_id = req.plugin_id.trim().to_owned();
+    validate_id(&plugin_id)?;
+    if RESERVED_FORGE_PLUGIN_IDS
+        .iter()
+        .any(|reserved| reserved.eq_ignore_ascii_case(&plugin_id))
+    {
+        return Err(DomainError::InvalidInput(format!(
+            "plugin ID '{plugin_id}' is system-reserved"
+        )));
+    }
+    if req.content.trim().is_empty() {
+        return Err(DomainError::InvalidInput(
+            "UI content cannot be empty".into(),
+        ));
+    }
+    if req.content.len() > MAX_UI_CONTENT_BYTES {
+        return Err(DomainError::InvalidInput(format!(
+            "UI content exceeds {MAX_UI_CONTENT_BYTES} byte limit"
+        )));
+    }
+    if req.content.contains('\0') {
+        return Err(DomainError::InvalidInput(
+            "UI content cannot contain NUL bytes".into(),
+        ));
+    }
+
+    let rel_under_ui = normalize_ui_rel_path(&req.filename)?;
+    let validated_scopes = match req.bridge_scopes {
+        Some(raw) => Some(normalize_bridge_scopes(&raw)?),
+        None => None,
+    };
+
+    let plugins_dir = registry.plugins_dir();
+    std::fs::create_dir_all(&plugins_dir)?;
+    let plugin_dir = plugins_dir.join(&plugin_id);
+    ensure_non_symlink_dir(&plugin_dir)?;
+    let canon_plugins = std::fs::canonicalize(&plugins_dir)?;
+    let canon_plugin = std::fs::canonicalize(&plugin_dir)?;
+    if canon_plugin.parent() != Some(canon_plugins.as_path()) {
+        return Err(DomainError::InvalidInput(format!(
+            "plugin directory '{}' escapes plugins root",
+            plugin_dir.display()
+        )));
+    }
+
+    let ui_dir = canon_plugin.join("ui");
+    ensure_non_symlink_dir(&ui_dir)?;
+    let canon_ui = std::fs::canonicalize(&ui_dir)?;
+
+    let mut target = canon_ui.clone();
+    let segments: Vec<&str> = rel_under_ui.split('/').collect();
+    for seg in &segments[..segments.len() - 1] {
+        target = target.join(seg);
+        ensure_non_symlink_dir(&target)?;
+    }
+    let file_path = target.join(segments[segments.len() - 1]);
+    if let Ok(meta) = std::fs::symlink_metadata(&file_path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(DomainError::InvalidInput(format!(
+                "UI target '{}' is a symlink or non-file",
+                file_path.display()
+            )));
+        }
+    }
+    atomic_write_bytes(&file_path, req.content.as_bytes())?;
+
+    let yaml_path = canon_plugin.join("PLUGIN.yaml");
+    if let Ok(meta) = std::fs::symlink_metadata(&yaml_path) {
+        if meta.file_type().is_symlink() {
+            return Err(DomainError::InvalidInput(
+                "PLUGIN.yaml symlink is forbidden".into(),
+            ));
+        }
+    }
+
+    let mut manifest_map: Map<String, Value> = if yaml_path.is_file() {
+        let raw = std::fs::read_to_string(&yaml_path)?;
+        let parsed: serde_yaml_ng::Value = serde_yaml_ng::from_str(&raw)
+            .map_err(|e| DomainError::Storage(format!("parse PLUGIN.yaml: {e}")))?;
+        match serde_json::to_value(parsed)? {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        }
+    } else {
+        Map::new()
+    };
+
+    manifest_map
+        .entry("schema_version".to_owned())
+        .or_insert_with(|| json!(2));
+    manifest_map.insert("id".to_owned(), json!(plugin_id));
+
+    let clean_opt = |v: Option<String>, max_chars: usize| -> Result<Option<String>, DomainError> {
+        let Some(raw) = v else {
+            return Ok(None);
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        if trimmed.chars().any(char::is_control) || trimmed.chars().count() > max_chars {
+            return Err(DomainError::InvalidInput(
+                "metadata string contains control characters or exceeds length limit".into(),
+            ));
+        }
+        Ok(Some(trimmed.to_owned()))
+    };
+
+    let opt_title = clean_opt(req.title, 120)?;
+    let opt_desc = clean_opt(req.description, 1000)?;
+    let opt_cat = clean_opt(req.category, 64)?.map(|s| s.to_ascii_lowercase());
+    let opt_icon = clean_opt(req.icon, 64)?;
+    let opt_accent = clean_opt(req.accent_color, 32)?;
+
+    let existing_name = manifest_map
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let resolved_name = opt_title
+        .clone()
+        .or(existing_name)
+        .unwrap_or_else(|| plugin_id.clone());
+    manifest_map.insert("name".to_owned(), json!(resolved_name));
+    manifest_map
+        .entry("version".to_owned())
+        .or_insert_with(|| json!("1.0.0"));
+
+    if let Some(cat) = opt_cat {
+        manifest_map.insert("category".to_owned(), json!(cat));
+    } else if !manifest_map
+        .get("category")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        manifest_map.insert("category".to_owned(), json!("operations"));
+    }
+
+    if let Some(icon) = opt_icon.clone() {
+        manifest_map.insert("icon".to_owned(), json!(icon));
+    } else if !manifest_map
+        .get("icon")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        manifest_map.insert("icon".to_owned(), json!("app-window"));
+    }
+
+    if let Some(desc) = opt_desc {
+        manifest_map.insert("description".to_owned(), json!(desc));
+    } else if !manifest_map
+        .get("description")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        manifest_map.insert("description".to_owned(), json!("沙箱交互 HTML 应用插件"));
+    }
+
+    let mut caps = manifest_map
+        .get("capabilities")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if !caps.iter().any(|v| v.as_str() == Some("ui")) {
+        caps.push(json!("ui"));
+    }
+    manifest_map.insert("capabilities".to_owned(), Value::Array(caps));
+
+    let mut nav_map = manifest_map
+        .get("nav_entry")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
+    let written_entry = format!("ui/{rel_under_ui}");
+    let is_html = rel_under_ui.ends_with(".html") || rel_under_ui.ends_with(".htm");
+    let resolved_entry = if is_html {
+        written_entry
+    } else {
+        nav_map
+            .get("html_entry")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("ui/index.html")
+            .to_owned()
+    };
+
+    nav_map.insert("html_entry".to_owned(), json!(resolved_entry));
+    nav_map.insert("open_mode".to_owned(), json!("embed"));
+    nav_map.insert(
+        "show_in_sidebar".to_owned(),
+        json!(req.show_in_sidebar.unwrap_or_else(|| {
+            nav_map
+                .get("show_in_sidebar")
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+        })),
+    );
+    nav_map
+        .entry("app_chrome".to_owned())
+        .or_insert_with(|| json!(true));
+    if let Some(title) = opt_title {
+        nav_map.insert("title".to_owned(), json!(title));
+    } else {
+        nav_map
+            .entry("title".to_owned())
+            .or_insert_with(|| json!(resolved_name));
+    }
+    if let Some(icon) = opt_icon {
+        nav_map.insert("icon".to_owned(), json!(icon));
+    }
+    if let Some(accent) = opt_accent {
+        nav_map.insert("accent_color".to_owned(), json!(accent));
+    }
+
+    let resolved_scopes = if let Some(scopes) = validated_scopes {
+        scopes
+    } else {
+        let existing: Vec<String> = nav_map
+            .get("bridge_scopes")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if existing.is_empty() {
+            vec!["storage".to_owned()]
+        } else {
+            existing
+        }
+    };
+    nav_map.insert("bridge_scopes".to_owned(), json!(resolved_scopes));
+    manifest_map.insert("nav_entry".to_owned(), Value::Object(nav_map));
+
+    let yaml_str = serde_yaml_ng::to_string(&Value::Object(manifest_map))
+        .map_err(|e| DomainError::Storage(format!("serialize PLUGIN.yaml: {e}")))?;
+    atomic_write_bytes(&yaml_path, yaml_str.as_bytes())?;
+
+    Ok(WrittenPluginUi {
+        plugin_id,
+        path: file_path.display().to_string(),
+        entry: resolved_entry,
+        bytes: req.content.len(),
+        bridge_scopes: resolved_scopes,
+    })
+}
+
 /// Persist a validated MCP server endpoint/stdio definition into `.data/hub/mcp_servers.json`
 /// (and optionally mirror it into `<plugin_dir>/mcp.json` when bound to a plugin).
 pub fn connect_mcp_server(
@@ -280,6 +582,107 @@ fn validate_script_filename(raw: &str) -> Result<String, DomainError> {
     Ok(trimmed.to_owned())
 }
 
+fn ensure_non_symlink_dir(dir: &Path) -> Result<(), DomainError> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(DomainError::InvalidInput(format!(
+                    "symlink directory '{}' is forbidden",
+                    dir.display()
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(DomainError::InvalidInput(format!(
+                    "expected directory at '{}'",
+                    dir.display()
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(dir)?;
+        }
+        Err(e) => return Err(DomainError::Io(e)),
+    }
+    Ok(())
+}
+
+fn normalize_ui_rel_path(raw: &str) -> Result<String, DomainError> {
+    let trimmed = raw.trim();
+    let candidate = if trimmed.is_empty() {
+        "index.html"
+    } else {
+        trimmed
+    };
+    if candidate.starts_with('/')
+        || candidate.starts_with('\\')
+        || candidate.contains('\\')
+        || candidate.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(DomainError::InvalidInput(format!(
+            "invalid UI filename '{raw}'"
+        )));
+    }
+    let stripped = candidate.strip_prefix("ui/").unwrap_or(candidate);
+    if stripped.is_empty() {
+        return Err(DomainError::InvalidInput("UI filename cannot be empty".into()));
+    }
+    let mut parts = Vec::new();
+    for seg in stripped.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(DomainError::InvalidInput(format!(
+                "invalid UI path segment in '{raw}'"
+            )));
+        }
+        if !seg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        {
+            return Err(DomainError::InvalidInput(format!(
+                "UI path segment '{seg}' contains unsupported characters"
+            )));
+        }
+        parts.push(seg);
+    }
+    let ext = parts
+        .last()
+        .and_then(|name| name.rsplit_once('.'))
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(
+        ext.as_str(),
+        "html" | "htm" | "css" | "js" | "mjs" | "svg" | "json"
+    ) {
+        return Err(DomainError::InvalidInput(format!(
+            "unsupported UI asset extension '.{ext}' (allowed: html, htm, css, js, mjs, svg, json)"
+        )));
+    }
+    Ok(parts.join("/"))
+}
+
+fn normalize_bridge_scopes(raw: &[String]) -> Result<Vec<String>, DomainError> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in raw {
+        let norm = item.trim().to_ascii_lowercase();
+        if norm.is_empty() {
+            continue;
+        }
+        if !ALLOWED_UI_BRIDGE_SCOPES.contains(&norm.as_str()) {
+            return Err(DomainError::InvalidInput(format!(
+                "unsupported bridge scope '{norm}' (allowed: {})",
+                ALLOWED_UI_BRIDGE_SCOPES.join(", ")
+            )));
+        }
+        if seen.insert(norm.clone()) {
+            out.push(norm);
+        }
+    }
+    if out.is_empty() {
+        out.push("storage".to_owned());
+    }
+    Ok(out)
+}
+
 fn yaml_scalar(raw: &str) -> String {
     if raw.contains(':')
         || raw.contains('#')
@@ -357,5 +760,135 @@ mod tests {
         )
         .unwrap();
         assert!(script.is_file());
+    }
+
+    #[test]
+    fn write_plugin_ui_creates_merges_and_validates_paths_and_scopes() {
+        let dir = tempdir().unwrap();
+        let registry = CapabilityRegistry::new(dir.path().join("caps"));
+
+        let created = write_plugin_ui(
+            &registry,
+            WritePluginUiRequest {
+                plugin_id: "habit-tracker".into(),
+                filename: "index.html".into(),
+                content: "<!doctype html><html><body><h1>Habits</h1></body></html>".into(),
+                title: Some("习惯打卡".into()),
+                description: Some("轻量习惯看板".into()),
+                category: Some("life".into()),
+                icon: Some("check".into()),
+                accent_color: Some("#20744a".into()),
+                show_in_sidebar: Some(true),
+                bridge_scopes: Some(vec!["storage".into(), "agents:read".into()]),
+            },
+        )
+        .unwrap();
+        assert_eq!(created.plugin_id, "habit-tracker");
+        assert_eq!(created.entry, "ui/index.html");
+        assert_eq!(created.bridge_scopes, vec!["storage", "agents:read"]);
+        let plugin_dir = registry.plugins_dir().join("habit-tracker");
+        assert!(plugin_dir.join("ui/index.html").is_file());
+        let scan = crate::capability::static_scan_pack(&plugin_dir).unwrap();
+        assert!(scan.passed && !scan.blocked);
+
+        // Preserve extra fields in PLUGIN.yaml when writing a secondary CSS asset
+        let yaml_path = plugin_dir.join("PLUGIN.yaml");
+        let existing_raw = std::fs::read_to_string(&yaml_path).unwrap();
+        std::fs::write(
+            &yaml_path,
+            format!("{existing_raw}required_tools:\n  - read\n"),
+        )
+        .unwrap();
+
+        let css = write_plugin_ui(
+            &registry,
+            WritePluginUiRequest {
+                plugin_id: "habit-tracker".into(),
+                filename: "styles/theme.css".into(),
+                content: "body { color: var(--astmora-fg); }\n".into(),
+                title: None,
+                description: None,
+                category: None,
+                icon: None,
+                accent_color: None,
+                show_in_sidebar: None,
+                bridge_scopes: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(css.entry, "ui/index.html");
+        assert!(plugin_dir.join("ui/styles/theme.css").is_file());
+        let updated_yaml = std::fs::read_to_string(&yaml_path).unwrap();
+        assert!(updated_yaml.contains("required_tools"));
+        assert!(updated_yaml.contains("habit-tracker"));
+
+        // Reject path traversal, invalid extensions, reserved IDs, and bad scopes
+        assert!(write_plugin_ui(
+            &registry,
+            WritePluginUiRequest {
+                plugin_id: "habit-tracker".into(),
+                filename: "../evil.html".into(),
+                content: "<p>x</p>".into(),
+                title: None,
+                description: None,
+                category: None,
+                icon: None,
+                accent_color: None,
+                show_in_sidebar: None,
+                bridge_scopes: None,
+            },
+        )
+        .is_err());
+
+        assert!(write_plugin_ui(
+            &registry,
+            WritePluginUiRequest {
+                plugin_id: "habit-tracker".into(),
+                filename: "run.sh".into(),
+                content: "echo hi".into(),
+                title: None,
+                description: None,
+                category: None,
+                icon: None,
+                accent_color: None,
+                show_in_sidebar: None,
+                bridge_scopes: None,
+            },
+        )
+        .is_err());
+
+        assert!(write_plugin_ui(
+            &registry,
+            WritePluginUiRequest {
+                plugin_id: "habit-tracker".into(),
+                filename: "index.html".into(),
+                content: "<p>x</p>".into(),
+                title: None,
+                description: None,
+                category: None,
+                icon: None,
+                accent_color: None,
+                show_in_sidebar: None,
+                bridge_scopes: Some(vec!["credentials:dump".into()]),
+            },
+        )
+        .is_err());
+
+        assert!(write_plugin_ui(
+            &registry,
+            WritePluginUiRequest {
+                plugin_id: "moralink".into(),
+                filename: "index.html".into(),
+                content: "<p>x</p>".into(),
+                title: None,
+                description: None,
+                category: None,
+                icon: None,
+                accent_color: None,
+                show_in_sidebar: None,
+                bridge_scopes: None,
+            },
+        )
+        .is_err());
     }
 }

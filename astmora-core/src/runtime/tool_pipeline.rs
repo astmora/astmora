@@ -74,6 +74,115 @@ fn suggest_canonical_tool(tool_name: &str) -> Option<&'static str> {
 /// before finalization). They must never take part in error classification or JSON enrichment.
 const INJECTED_HINT_TAGS: [&str; 3] = ["experience-hints", "kb-hints", "memory-recall"];
 
+/// Max bytes of stdout/stderr tail embedded into the `exec_nonzero` recovery hint.
+/// Bounded hard so the hint never explodes context (existing tests cap all hints at 240 chars;
+/// 512 bytes is a deliberate tight budget that still holds a real error line, and it can be
+/// widened via `ASTMORA_EXEC_HINT_TAIL_BYTES` when richer envelopes are acceptable).
+const EXEC_HINT_TAIL_BYTES: usize = 512;
+
+fn exec_hint_tail_budget() -> usize {
+    std::env::var("ASTMORA_EXEC_HINT_TAIL_BYTES")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .unwrap_or(EXEC_HINT_TAIL_BYTES)
+        .clamp(64, 4096)
+}
+
+/// Keep the last `budget` bytes of `text`, snapping to a UTF-8 char boundary and (when
+/// truncation happened) to a leading line boundary so the excerpt starts at a clean line.
+fn tail_utf8(text: &str, budget: usize) -> &str {
+    if budget == 0 {
+        return "";
+    }
+    if text.len() <= budget {
+        return text;
+    }
+    let mut start = text.len() - budget;
+    while start > 0 && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    if start > 0 {
+        if let Some(nl) = text[..start].rfind('\n') {
+            if start - nl <= 128 {
+                start = nl + 1;
+            }
+        } else if start > 16 {
+            start -= 16;
+        }
+    }
+    text[start..].trim()
+}
+
+/// Compress whitespace runs to single spaces and clamp to `max_len` with a `…` marker.
+fn oneline_compact(text: &str, max_len: usize) -> String {
+    let mut compact: String = String::with_capacity(text.len().min(max_len.saturating_add(3)));
+    let mut in_ws = false;
+    for ch in text.trim().chars() {
+        if ch.is_whitespace() {
+            if !in_ws {
+                compact.push(' ');
+                in_ws = true;
+            }
+        } else {
+            compact.push(ch);
+            in_ws = false;
+        }
+    }
+    if compact.chars().count() > max_len {
+        let cut: String = compact.chars().take(max_len).collect();
+        return format!("{cut}…");
+    }
+    compact
+}
+
+/// Extract the actual stderr (preferred) or stdout tail from a failed `bash`/`pty` output
+/// envelope, plus its exit code, so the `exec_nonzero` recovery hint can carry the real root
+/// cause instead of a generic "inspect stderr" nudge. Works on both the production JSON
+/// envelope (`{"ok":false,"exit_code":..,"stdout":..,"stderr":..}`) and plain-text failures
+/// (`cmd failed\n[exit_code=1]`).
+fn extract_exec_failure_context(
+    tool_name: &str,
+    raw_body: &str,
+) -> Option<(Option<i64>, Option<String>, Option<String>)> {
+    if !matches!(tool_name, "bash" | "pty") {
+        return None;
+    }
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw_body) {
+        // A bare `{"ok":false,"exit_code":101}` envelope (no captured streams at all) still
+        // carries the exit-code fact, so `exit_code` alone qualifies as structured context.
+        if !map.contains_key("stdout")
+            && !map.contains_key("stderr")
+            && !map.contains_key("error")
+            && !map.contains_key("exit_code")
+        {
+            return None;
+        }
+        let exit_code = map
+            .get("exit_code")
+            .and_then(Value::as_i64)
+            .or_else(|| map.get("error").and_then(Value::as_str)
+                .and_then(|e| e.rsplit("[exit_code=").next()
+                    .and_then(|tail| tail.split(']').next())
+                    .and_then(|digits| digits.trim().parse::<i64>().ok())));
+        let stderr = map.get("stderr").and_then(Value::as_str).map(str::to_owned);
+        let stdout = map.get("stdout").and_then(Value::as_str).map(str::to_owned);
+        let has_payload = stderr.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || stdout.as_deref().is_some_and(|s| !s.trim().is_empty());
+        return if exit_code.is_some() || has_payload {
+            Some((exit_code, stderr, stdout))
+        } else {
+            None
+        };
+    }
+    // Plain-text failure: recover `[exit_code=N]` marker if present.
+    raw_body
+        .rsplit("[exit_code=")
+        .next()
+        .and_then(|tail| tail.split(']').next())
+        .and_then(|digits| digits.trim().parse::<i64>().ok())
+        .map(|code| (Some(code), None, None))
+}
+
 /// Split `content` into `(raw_body, trailing_suffix)`. `raw_body` is the body with every
 /// trailing injected hint block removed and right-trimmed; `trailing_suffix` keeps the original
 /// leading newlines plus ALL consecutive hint blocks verbatim (so callers can re-append them
@@ -222,6 +331,22 @@ pub fn classify_tool_error_code(tool_name: &str, ok: bool, content: &str) -> Opt
             return Some(ToolErrorCode::EditNotFound);
         }
     }
+    // Structured execution envelopes (bash/pty) carry machine facts (`exit_code`, `stdout`,
+    // `stderr`): text heuristics must not steal their classification — a shell's
+    // `bash: nosuchcmd: command not found` is an exec failure, NOT a harness `file_not_found`.
+    if matches!(tool_name, "bash" | "pty") {
+        let cleaned_json_candidate = cleaned.trim_start();
+        if cleaned_json_candidate.starts_with('{') {
+            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(cleaned_json_candidate) {
+                if map.contains_key("exit_code")
+                    || map.contains_key("stdout")
+                    || map.contains_key("stderr")
+                {
+                    return Some(ToolErrorCode::ExecNonzero);
+                }
+            }
+        }
+    }
     if lower.contains("missing required")
         || lower.contains("invalid parameter")
         || lower.contains("unknown parameter")
@@ -253,6 +378,18 @@ pub fn recovery_hint_for_error(
     tool_name: &str,
     _args: &Value,
     workspace_root: Option<&Path>,
+) -> String {
+    recovery_hint_for_error_with_body(code, tool_name, _args, workspace_root, "")
+}
+
+/// Same as [`recovery_hint_for_error`] but with access to the failed output's raw body, so
+/// `exec_nonzero` hints can inline the real command, exit code, and stderr/stdout tail.
+pub fn recovery_hint_for_error_with_body(
+    code: ToolErrorCode,
+    tool_name: &str,
+    _args: &Value,
+    workspace_root: Option<&Path>,
+    raw_body: &str,
 ) -> String {
     match code {
         ToolErrorCode::EditNotFound => {
@@ -308,10 +445,7 @@ pub fn recovery_hint_for_error(
             "Use `glob` or `grep` to confirm the exact file path before reading or editing."
                 .to_owned()
         }
-        ToolErrorCode::ExecNonzero => {
-            "Inspect stderr/stdout above (or read `full_output_path` if spilled), fix the root cause, and re-run only failing targets first."
-                .to_owned()
-        }
+        ToolErrorCode::ExecNonzero => exec_nonzero_recovery_hint(tool_name, raw_body, _args),
         ToolErrorCode::ToolError => {
             format!("Inspect `{tool_name}` error message and verify inputs before retrying.")
         }
@@ -332,6 +466,119 @@ pub fn recovery_hint_for_error(
     }
 }
 
+/// Pull the failed command summary for the `exec_nonzero` hint: prefer the harness tool-call
+/// args (`command`/`cmd`), falling back to a `command` field embedded in the output envelope.
+fn exec_hint_command_summary(args: &Value, raw_body: &str) -> Option<String> {
+    let from_args = args
+        .get("command")
+        .or_else(|| args.get("cmd"))
+        .and_then(Value::as_str);
+    let from_body = serde_json::from_str::<Value>(raw_body).ok().and_then(|v| {
+        v.get("command")
+            .or_else(|| v.get("cmd"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    });
+    let compact = oneline_compact(from_args.or(from_body.as_deref())?, 60);
+    if compact.is_empty() {
+        None
+    } else {
+        Some(format!("cmd={compact}"))
+    }
+}
+
+/// Hard ceiling for any recovery hint: the harness contract (see
+/// `enriches_all_major_error_codes_with_concise_actionable_hints`) requires every hint to stay
+/// within 240 chars so envelopes never bloat model context.
+const EXEC_HINT_MAX_CHARS: usize = 240;
+
+/// Clamp `s` to at most `max` BYTES, marking truncation with a trailing `…`.
+/// The real envelope contract is byte-based (tests assert `hint.len() <= 240` and
+/// `String::len()` counts bytes), so a char-counted budget could still yield 241+ bytes
+/// once multi-byte UTF-8 sneaks in (e.g. `…` = U+2026 = 3 bytes). Budget `max` as bytes,
+/// cut only at char boundaries, and always reserve the marker's own 3 bytes.
+fn clamp_chars(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_owned();
+    }
+    // Reserve 3 bytes for the trailing `…` so the final string respects `max` bytes.
+    let budget = max.saturating_sub(3);
+    let mut end = budget.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut cut = s[..end].to_owned();
+    cut.push('…');
+    cut
+}
+
+/// Compact whitespace, then keep the LAST `max_len` chars (prefixing `…`): for command output
+/// the root-cause line lives at the tail (e.g. the final `error[E0432]` line of a rustc dump),
+/// so head-anchored truncation would discard exactly the part we must surface.
+fn oneline_compact_tail(text: &str, max_len: usize) -> String {
+    let compact = oneline_compact(text, usize::MAX);
+    let count = compact.chars().count();
+    if count <= max_len {
+        return compact;
+    }
+    let kept: String = compact.chars().skip(count - max_len + 1).collect();
+    format!("…{kept}")
+}
+
+/// Build the `exec_nonzero` recovery hint with real root-cause context: failed command
+/// summary, exit code, and the tail of stderr/stdout (configurable via
+/// `ASTMORA_EXEC_HINT_TAIL_BYTES`). Falls back to a generic pointer-style hint when no
+/// structured context is available.
+fn exec_nonzero_recovery_hint(tool_name: &str, raw_body: &str, args: &Value) -> String {
+    let Some((exit_code, stderr, stdout)) = extract_exec_failure_context(tool_name, raw_body)
+    else {
+        return "Inspect stderr/stdout above (or read `full_output_path` if spilled), fix the root cause, and re-run only failing targets first."
+            .to_owned();
+    };
+    let mut parts: Vec<String> = Vec::with_capacity(3);
+    if let Some(cmd) = exec_hint_command_summary(args, raw_body) {
+        parts.push(cmd);
+    }
+    if let Some(code) = exit_code {
+        parts.push(format!("exit_code={code}"));
+    }
+    // Prefer stderr (root cause lives there); fall back to stdout only when stderr is empty.
+    let stderr_nonempty = stderr.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let stream = stderr
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or(stdout.as_deref().filter(|s| !s.trim().is_empty()));
+    let ctx = parts.join("; ");
+    let stream_name = if stderr_nonempty { "stderr" } else { "stdout" };
+    if let Some(text) = stream {
+        // Tail-anchored budget: keep the last lines of the stream, bounded both by the
+        // configurable byte budget and by the chars that still fit inside the 240-char hint.
+        let head_len = format!("Command failed ({ctx}; {stream_name} tail: ").chars().count();
+        let room = EXEC_HINT_MAX_CHARS
+            .saturating_sub(head_len)
+            .saturating_sub(2)
+            .saturating_sub(". Fix the root cause above; re-run only failing targets first.".chars().count());
+        let tail = tail_utf8(text, exec_hint_tail_budget());
+        if !tail.is_empty() {
+            let inline = oneline_compact_tail(tail, room.max(32));
+            return clamp_chars(
+                &format!(
+                    "Command failed ({ctx}; {stream_name} tail: {inline}). Fix the root cause above; re-run only failing targets first."
+                ),
+                EXEC_HINT_MAX_CHARS,
+            );
+        }
+    }
+    if ctx.is_empty() {
+        return "Command exited non-zero but produced no stdout/stderr; re-run with `2>&1` to capture the failure."
+            .to_owned();
+    }
+    clamp_chars(
+        &format!("Command failed ({ctx}). Fix the root cause above; re-run only failing targets first."),
+        EXEC_HINT_MAX_CHARS,
+    )
+}
+
 /// Attach canonical `error_code` and a concise actionable `recovery_hint` on failed tool outputs.
 pub fn enrich_tool_error_output(
     tool_name: &str,
@@ -345,14 +592,21 @@ pub fn enrich_tool_error_output(
     let code = classify_tool_error_code(tool_name, out.ok, &out.content)
         .unwrap_or(ToolErrorCode::ToolError);
     let code_str = code.as_str().to_owned();
-    let hint = recovery_hint_for_error(code, tool_name, args, workspace_root);
-    out.error_code = Some(code_str.clone());
 
     // Advisory hint blocks injected after the tool ran stay OUTSIDE the JSON envelope and are
     // re-appended verbatim, so the body remains a single parseable JSON object (no double
     // string-escaping of `JSON + <experience-hints>`).
     let content = out.content.clone();
     let (raw_body, trailing_hints) = split_trailing_hint_blocks(&content);
+
+    // Inline the real command/exit-code/stderr tail context into the `exec_nonzero` hint so
+    // the model sees the root cause directly in the envelope instead of a generic nudge.
+    let hint = if code == ToolErrorCode::ExecNonzero {
+        recovery_hint_for_error_with_body(code, tool_name, args, workspace_root, raw_body)
+    } else {
+        recovery_hint_for_error(code, tool_name, args, workspace_root)
+    };
+    out.error_code = Some(code_str.clone());
 
     if let Ok(mut parsed) = serde_json::from_str::<Value>(raw_body) {
         if let Some(obj) = parsed.as_object_mut() {
@@ -443,6 +697,153 @@ pub fn finalize_and_record_tool_output(
 mod tests {
     use super::*;
 
+    fn exec_out(content: String) -> ToolExecutionOutput {
+        ToolExecutionOutput {
+            ok: false,
+            content,
+            images: Vec::new(),
+            tool_path: None,
+            tool_paths: Vec::new(),
+            fork_done_summary: None,
+            compact_applied: None,
+            error_code: None,
+            spilled_path: None,
+        }
+    }
+
+    /// 工单验收①：必然失败命令的信封必须内联真实 stderr 文本与 exit_code，
+    /// 替换「Inspect stderr/stdout…」式泛化 recovery_hint。
+    #[test]
+    fn exec_nonzero_envelope_inlines_real_stderr_tail_and_exit_code() {
+        let content = r#"{"ok":false,"cwd":"/tmp/ws","exit_code":127,"stdout":"","stderr":"bash: line 1: nosuchcmd: command not found"}"#;
+        let mut out = exec_out(content.to_owned());
+        enrich_tool_error_output("bash", &json!({"command": "nosuchcmd"}), Some(Path::new("/tmp/ws")), &mut out);
+        assert_eq!(out.error_code.as_deref(), Some("exec_nonzero"));
+        let parsed: Value = serde_json::from_str(&out.content).expect("envelope stays one JSON object");
+        let hint = parsed["recovery_hint"].as_str().unwrap();
+        assert!(hint.contains("exit_code=127"), "hint={hint:?}");
+        assert!(
+            hint.contains("cmd=nosuchcmd"),
+            "hint must inline the failed command summary, got: {hint:?}"
+        );
+        assert!(
+            hint.contains("nosuchcmd: command not found"),
+            "hint must inline the real stderr root cause, got: {hint:?}"
+        );
+        assert!(hint.contains("stderr tail:"), "hint={hint:?}");
+        assert!(
+            !hint.contains("Inspect stderr/stdout above"),
+            "generic pointer hint must be replaced by root-cause context"
+        );
+        assert!(hint.len() <= 240, "hint={hint:?} len={}", hint.len());
+    }
+
+    /// 工单验收②：超长输出截断时必须保留 exit_code 与尾部内容，而非丢弃正文。
+    #[test]
+    fn exec_nonzero_overlong_stderr_is_truncated_but_keeps_exit_code_and_tail() {
+        let long_stderr = (0..200)
+            .map(|i| format!("line-{i:03} filler output"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let content = json!({
+            "ok": false,
+            "cwd": "/tmp/ws",
+            "exit_code": 2,
+            "stdout": "",
+            "stderr": format!("{long_stderr}\nerror[E0432]: unresolved import `crate::missing`"),
+        })
+        .to_string();
+        let mut out = exec_out(content);
+        enrich_tool_error_output("bash", &json!({"command": "cargo build"}), Some(Path::new("/tmp/ws")), &mut out);
+        assert_eq!(out.error_code.as_deref(), Some("exec_nonzero"));
+        let parsed: Value = serde_json::from_str(&out.content).unwrap();
+        let hint = parsed["recovery_hint"].as_str().unwrap();
+        assert!(hint.contains("exit_code=2"), "exit_code must survive truncation: {hint:?}");
+        assert!(
+            hint.contains("error[E0432]: unresolved import `crate::missing`"),
+            "the stderr TAIL (root cause) must be preserved, got: {hint:?}"
+        );
+        assert!(
+            !hint.contains("line-000"),
+            "head lines must be dropped when truncating: {hint:?}"
+        );
+        assert!(hint.len() <= 240, "hint={hint:?} len={}", hint.len());
+    }
+
+    /// 工单验收③：成功路径零额外开销——ok 输出不被改写、不注入 recovery_hint。
+    #[test]
+    fn ok_output_is_never_enriched_or_mutated() {
+        let original = r#"{"ok":true,"cwd":"/tmp/ws","exit_code":0,"stdout":"all green\n"}"#;
+        let mut out = ToolExecutionOutput {
+            ok: true,
+            content: original.to_owned(),
+            images: Vec::new(),
+            tool_path: None,
+            tool_paths: Vec::new(),
+            fork_done_summary: None,
+            compact_applied: None,
+            error_code: None,
+            spilled_path: None,
+        };
+        enrich_tool_error_output("bash", &json!({"command": "true"}), Some(Path::new("/tmp/ws")), &mut out);
+        assert!(out.error_code.is_none(), "ok path must stay error-code free");
+        assert_eq!(out.content, original, "ok path must not be mutated");
+        assert!(!out.content.contains("recovery_hint"));
+    }
+
+    /// 纯文本失败体（非 JSON）：`[exit_code=N]` 标记也要透传进 hint。
+    #[test]
+    fn plain_text_exec_failure_marker_propagates_exit_code_into_hint() {
+        let mut out = exec_out("/workspace/.astmora-dev/last_promote.log\n\n[exit_code=1]".to_owned());
+        enrich_tool_error_output("bash", &json!({}), Some(Path::new("/tmp/ws")), &mut out);
+        assert_eq!(out.error_code.as_deref(), Some("exec_nonzero"));
+        let parsed: Value = serde_json::from_str(&out.content).unwrap();
+        let hint = parsed["recovery_hint"].as_str().unwrap();
+        assert!(hint.contains("exit_code=1"), "hint={hint:?}");
+        assert!(hint.len() <= 240);
+    }
+
+    /// stderr 优先；stderr 空时回落 stdout 尾部并标注 stdout。
+    #[test]
+    fn exec_nonzero_prefers_stderr_and_falls_back_to_stdout_tail() {
+        let content = json!({
+            "ok": false, "cwd": "/tmp/ws", "exit_code": 3,
+            "stdout": "pytest: 12 failed, 34 passed in 8s",
+            "stderr": "",
+        })
+        .to_string();
+        let mut out = exec_out(content);
+        enrich_tool_error_output("bash", &json!({}), Some(Path::new("/tmp/ws")), &mut out);
+        let parsed: Value = serde_json::from_str(&out.content).unwrap();
+        let hint = parsed["recovery_hint"].as_str().unwrap();
+        assert!(hint.contains("exit_code=3"));
+        assert!(hint.contains("stdout tail:"), "hint={hint:?}");
+        assert!(hint.contains("12 failed"), "hint={hint:?}");
+    }
+
+    /// 截断长度可配置：`ASTMORA_EXEC_HINT_TAIL_BYTES` 提高字节预算时 hint 仍受 240 字符
+    /// 硬上限保护（信封不膨胀模型上下文）。
+    #[test]
+    fn exec_hint_tail_budget_is_clamped_and_never_exceeds_hint_ceiling() {
+        let raw = std::env::var("ASTMORA_EXEC_HINT_TAIL_BYTES").unwrap_or_default();
+        std::env::set_var("ASTMORA_EXEC_HINT_TAIL_BYTES", "4096");
+        let long = (0..300).map(|i| format!("line-{i:03} fill")).collect::<Vec<_>>().join("\n");
+        let content = json!({"ok": false, "exit_code": 9, "stdout": "", "stderr": format!("{long}\nerror[E0308]: mismatched types")}).to_string();
+        let mut out = exec_out(content);
+        enrich_tool_error_output("bash", &json!({"command": "cargo test"}), Some(Path::new("/tmp/ws")), &mut out);
+        let parsed: Value = serde_json::from_str(&out.content).unwrap();
+        let hint = parsed["recovery_hint"].as_str().unwrap();
+        assert!(hint.contains("exit_code=9"), "hint={hint:?}");
+        assert!(hint.contains("error[E0308]"), "tail root-cause must survive: {hint:?}");
+        assert!(!hint.contains("line-000"), "head must be dropped: {hint:?}");
+        assert!(hint.chars().count() <= 240, "hint chars={} > 240: {hint:?}", hint.chars().count());
+        if raw.is_empty() {
+            std::env::remove_var("ASTMORA_EXEC_HINT_TAIL_BYTES");
+        } else {
+            std::env::set_var("ASTMORA_EXEC_HINT_TAIL_BYTES", &raw);
+        }
+    }
+
     #[test]
     fn enriches_all_major_error_codes_with_concise_actionable_hints() {
         let cases = [
@@ -492,7 +893,7 @@ mod tests {
                 "bash",
                 "{\"ok\":false,\"exit_code\":101}",
                 "exec_nonzero",
-                "stderr",
+                "exit_code=101",
             ),
         ];
 

@@ -1,6 +1,9 @@
 use serde_json::json;
 
-use crate::{domain::SessionKind, llm::ToolDefinition};
+use crate::{
+    domain::{HubBrainRole, HubForkRole, SessionKind},
+    llm::ToolDefinition,
+};
 
 use super::engine::RuntimeMode;
 
@@ -56,6 +59,8 @@ impl ToolSurfaceMode {
 pub struct ToolAssemblyProfile {
     pub kind: SessionKind,
     pub is_hub: bool,
+    pub hub_brain: Option<HubBrainRole>,
+    pub hub_fork_role: Option<HubForkRole>,
     pub allow_fork: bool,
     pub has_mcp_servers: bool,
     pub allow_direct_exec: bool,
@@ -133,6 +138,8 @@ pub fn tool_definitions_for_session_with_options(
     tool_definitions_for_profile(&ToolAssemblyProfile {
         kind,
         is_hub,
+        hub_brain: None,
+        hub_fork_role: None,
         allow_fork,
         has_mcp_servers,
         allow_direct_exec,
@@ -173,31 +180,59 @@ pub fn tool_definitions_for_profile(p: &ToolAssemblyProfile) -> Vec<ToolDefiniti
             }
         }
         SessionKind::Fork => {
-            defs.push(def_write());
-            defs.push(def_edit());
-            defs.push(def_apply_patch());
-            defs.push(def_bash_with_credentials(p.bash_include_credentials));
-            defs.push(def_session_done());
-        }
-        SessionKind::Background => {
-            if !p.is_hub && p.allow_direct_exec {
+            let read_only_hub_fork = p.is_hub
+                && matches!(
+                    p.hub_fork_role,
+                    Some(HubForkRole::Research | HubForkRole::Forge)
+                );
+            if !read_only_hub_fork {
                 defs.push(def_write());
                 defs.push(def_edit());
                 defs.push(def_apply_patch());
+                defs.push(def_bash_with_credentials(p.bash_include_credentials));
             }
-            defs.push(def_bash_with_credentials(p.bash_include_credentials));
+            defs.push(def_session_done());
+            if p.is_hub {
+                defs.push(def_branch_merge());
+                if p.hub_fork_role == Some(HubForkRole::Action) {
+                    defs.push(def_schedule());
+                }
+            }
         }
+        SessionKind::Background => match (p.is_hub, p.hub_brain) {
+            (true, Some(HubBrainRole::Ops)) | (true, None) => {
+                defs.push(def_bash_with_credentials(p.bash_include_credentials));
+            }
+            (false, _) => {
+                if p.allow_direct_exec {
+                    defs.push(def_write());
+                    defs.push(def_edit());
+                    defs.push(def_apply_patch());
+                }
+                defs.push(def_bash_with_credentials(p.bash_include_credentials));
+            }
+        },
         SessionKind::Compact | SessionKind::Review => {}
     }
 
     // 2. Hub core governance tools when running as Hub.
     if p.is_hub && p.kind == SessionKind::Fork {
-        defs.push(def_capability_registry_for_mode(p.mode));
-        defs.push(def_capability_forge_for_mode(p.mode));
+        defs.push(def_shared_memory());
+        if matches!(
+            p.hub_fork_role,
+            None | Some(HubForkRole::Forge | HubForkRole::General)
+        ) {
+            defs.push(def_capability_registry_for_mode(p.mode));
+            defs.push(def_capability_forge_for_mode(p.mode));
+        }
+        if p.hub_fork_role == Some(HubForkRole::Forge) {
+            defs.push(def_agent_foundry());
+        }
     } else if p.is_hub
         && matches!(p.kind, SessionKind::Main | SessionKind::Background)
         && p.include_orchestration_tools
     {
+        defs.push(def_shared_memory());
         defs.push(def_capability_registry_for_mode(p.mode));
         defs.push(def_capability_forge_for_mode(p.mode));
         defs.push(def_agent_foundry());
@@ -291,7 +326,13 @@ pub fn append_optional_tool_group(
             SessionKind::Main if !p.is_hub && p.allow_direct_exec => {
                 push_if_missing_name(defs, def_pty());
             }
-            SessionKind::Fork => {
+            SessionKind::Fork
+                if !(p.is_hub
+                    && matches!(
+                        p.hub_fork_role,
+                        Some(HubForkRole::Research | HubForkRole::Forge)
+                    )) =>
+            {
                 push_if_missing_name(defs, def_pty());
             }
             SessionKind::Background if !p.is_hub && p.allow_direct_exec => {
@@ -1109,10 +1150,11 @@ fn def_schedule() -> ToolDefinition {
 pub(crate) fn def_session_open() -> ToolDefinition {
     ToolDefinition {
         name: "session_open".into(),
-        description: "Open an isolated single-capability Fork sub-session (QA, parallel independent work, or ACP engine). Background forks auto-callback on finish.".into(),
+        description: "Open an isolated Context Fork sub-session (inherits bounded parent context + shared working memory; merges back cleanly via `branch_merge`). Background forks auto-merge/callback on finish.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
+                "role": { "type": "string", "enum": ["research", "action", "forge", "general"], "description": "Optional Hub execution role profile (`research`: read-only 120s; `action`: workspace edit/bash/test 240s; `forge`: capability/MCP forge 180s; `general`: balanced 180s)." },
                 "capability": { "type": "string", "description": "Pack or subset (e.g. 'coding[webapp-qa]')." },
                 "goal": { "type": "string", "description": "Self-contained task spec with artifact paths." },
                 "engine": { "type": "string", "description": "'api' (default; MUST remain 'api' for parallel sub-windows and API error retries — only use 'acp:<agent_id>' when the user explicitly requests that external CLI engine)." },
@@ -1121,9 +1163,12 @@ pub(crate) fn def_session_open() -> ToolDefinition {
                 "cwd": { "type": "string" },
                 "model": { "type": "string" },
                 "background": { "type": "boolean", "description": "Run async in background (default false)." },
-                "callback": { "type": "boolean", "description": "Auto-callback parent on finish (default true)." },
+                "callback": { "type": "boolean", "description": "Auto-callback / auto-merge parent on finish (default true)." },
                 "keep_open": { "type": "boolean" },
                 "worktree": { "type": "boolean", "description": "Isolate this Fork inside its own git worktree branch (OS sandbox locked to worktree; auto-cleaned if unchanged)." },
+                "inherit_context": { "type": "boolean", "description": "Inherit parent bounded recent conversation turns, summary, and task shared memory facts into the Fork context (default true)." },
+                "merge_mode": { "type": "string", "enum": ["silent", "report"], "description": "How branch results merge back on completion: 'silent' folds into parent context + shared memory without interrupting idle chat; 'report' wakes parent only if an idle briefing is needed (default 'silent' for Hub background forks)." },
+                "timeout_secs": { "type": "integer", "minimum": 30, "maximum": 600, "description": "Execution budget in seconds before graceful timeout (defaults by role: research=120s, forge/general=180s, action=240s; max 600s)." },
                 "dag_id": { "type": "string", "description": "Optional Main-Session DAG ID to bind this execution window to." },
                 "dag_node_id": { "type": "string", "description": "Optional DAG node ID inside `dag_id` executed by this window." },
                 "reuse_session_id": { "type": "string", "description": "Optional archived/closed Fork `session_id` (discovered via `session_status`) to reopen and continue a recent related subtask. Enforces entry-count & TTL bounds and falls back cleanly to a fresh Fork if ineligible." }
@@ -1158,6 +1203,59 @@ fn def_session_done() -> ToolDefinition {
                 "summary": { "type": "string" }
             },
             "required": ["summary"]
+        }),
+    }
+}
+
+fn def_branch_merge() -> ToolDefinition {
+    ToolDefinition {
+        name: "branch_merge".into(),
+        description: "Squash-merge this context Fork back into the parent Hub session with structured summary, artifacts, shared facts, and status (closes the Fork cleanly).".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "summary": { "type": "string", "description": "Concise 2-6 sentence structured takeaway of what was discovered, changed, or verified." },
+                "status": { "type": "string", "enum": ["done", "failed", "waiting_decision"], "description": "Branch outcome status (default 'done')." },
+                "merge_mode": { "type": "string", "enum": ["silent", "report"], "description": "Override merge delivery: 'silent' folds quietly into parent context (0 extra LLM turns), 'report' triggers an idle parent briefing (forced on failure)." },
+                "artifacts": { "type": "array", "items": { "type": "string" }, "description": "Modified files, verified commands, endpoints, or output artifact paths." },
+                "facts": {
+                    "type": "array",
+                    "description": "Structured key/value facts to merge into Hub shared working memory.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "key": { "type": "string" },
+                            "value": { "type": "string" },
+                            "task_id": { "type": "string" },
+                            "confidence": { "type": "number" },
+                            "durable": { "type": "boolean", "description": "Set true for long-lived decisions/pitfalls that should be evaluated for persistent MemoryStore promotion." }
+                        },
+                        "required": ["key", "value"]
+                    }
+                },
+                "promote_memory": { "type": "boolean", "description": "Hint that one or more durable findings may justify persistent memory evaluation." }
+            },
+            "required": ["summary"]
+        }),
+    }
+}
+
+fn def_shared_memory() -> ToolDefinition {
+    ToolDefinition {
+        name: "shared_memory".into(),
+        description: "Read or write structured facts in Hub task-scoped shared working memory across `main`, active Forks, and `brain-ops`.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "action": { "type": "string", "enum": ["put", "get", "list", "delete"], "description": "Shared working memory operation." },
+                "key": { "type": "string", "description": "Fact key (required for put/get/delete), e.g. 'target_file_range' or 'root_cause'." },
+                "value": { "type": "string", "description": "Fact value (required for put)." },
+                "task_id": { "type": "string", "description": "Optional task or DAG ID scope (default 'global')." },
+                "confidence": { "type": "number", "description": "Confidence in 0.0..=1.0 (default 0.9)." },
+                "durable": { "type": "boolean", "description": "Mark as durable architectural fact/lesson retained across ephemeral pruning (default false)." },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Max entries returned by 'list' (default 30)." }
+            },
+            "required": ["action"]
         }),
     }
 }
@@ -1320,23 +1418,29 @@ fn def_capability_forge_for_mode(mode: RuntimeMode) -> ToolDefinition {
 fn def_capability_forge() -> ToolDefinition {
     ToolDefinition {
         name: "capability_forge".into(),
-        description: "Hub meta-tool: forge standard `SKILL.md` documents, write executable deterministic scripts (`scripts/`), and register declarative MCP server bridges (`connect_mcp`).".into(),
+        description: "Hub meta-tool: forge standard `SKILL.md` documents, write executable deterministic scripts (`scripts/`), generate sandboxed HTML sidebar UI plugins (`write_ui`), and register declarative MCP server bridges (`connect_mcp`).".into(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["write_skill", "write_script", "connect_mcp"],
+                    "enum": ["write_skill", "write_script", "write_ui", "connect_mcp"],
                     "description": "Forge operation."
                 },
-                "plugin_id": { "type": "string", "description": "Target plugin ID (omit in `write_skill` to write a global shared skill)." },
+                "plugin_id": { "type": "string", "description": "Target plugin ID (omit in `write_skill` to write a global shared skill; required for `write_ui`)." },
                 "skill_id": { "type": "string", "description": "Target skill ID." },
                 "name": { "type": "string", "description": "Display name for `SKILL.md` frontmatter." },
-                "description": { "type": "string", "description": "One-line description for `SKILL.md` or MCP server." },
+                "title": { "type": "string", "description": "Sidebar & app header display title for `write_ui`." },
+                "category": { "type": "string", "description": "Plugin category slug for `write_ui` (e.g. engineering, operations, office, life)." },
+                "icon": { "type": "string", "description": "Icon name or emoji for `write_ui` (e.g. folder-kanban, app-window)." },
+                "accent_color": { "type": "string", "description": "Hex accent color for `write_ui` (e.g. #20744a)." },
+                "show_in_sidebar": { "type": "boolean", "description": "Whether to pin `write_ui` plugin in left sidebar (default true)." },
+                "bridge_scopes": { "type": "array", "items": { "type": "string" }, "description": "Granted `window.astmora` bridge scopes for `write_ui` (`storage`, `agents:read`, `queues:read`, `queues:write`, `board:read`, `events:emit`)." },
+                "description": { "type": "string", "description": "One-line description for `SKILL.md`, `write_ui`, or MCP server." },
                 "tools": { "type": "array", "items": { "type": "string" }, "description": "Tool names referenced by this skill." },
                 "body": { "type": "string", "description": "Markdown body for `SKILL.md`." },
-                "filename": { "type": "string", "description": "Script filename for `write_script` (e.g. 'probe.py', 'verify.sh')." },
-                "content": { "type": "string", "description": "Full script source code for `write_script`." },
+                "filename": { "type": "string", "description": "Script filename for `write_script` (e.g. 'probe.py') or UI asset path under `ui/` for `write_ui` (default 'index.html')." },
+                "content": { "type": "string", "description": "Full script source code for `write_script` or HTML/CSS/JS source for `write_ui`." },
                 "mcp_id": { "type": "string", "description": "Unique MCP server ID for `connect_mcp`." },
                 "transport": { "type": "string", "enum": ["stdio", "http"], "description": "MCP transport for `connect_mcp`." },
                 "command": { "type": "string", "description": "Executable command for stdio MCP server." },
@@ -1419,7 +1523,8 @@ fn def_hub_orchestrate() -> ToolDefinition {
                 "task": { "type": "string", "description": "Self-contained delegation objective and context for `delegate`." },
                 "session_mode": { "type": "string", "enum": ["main", "isolated"], "description": "Run delegation on target's `main` session (default) or an ephemeral `isolated` background session." },
                 "background": { "type": "boolean", "description": "Run delegation asynchronously and route completion callback to `callback_session` (default false)." },
-                "callback_session": { "type": "string", "enum": ["mind-tactical", "mind-ops", "mind-strategy", "main"], "description": "Target hub session to receive async delegation callback. Defaults to the calling hub mind session, or `mind-tactical` when called from `main` so human dialogue stays uncluttered; pass `main` only if an explicit foreground follow-up in the user chat is required." },
+                "callback_session": { "type": "string", "enum": ["main", "brain-ops"], "description": "Target hub session to receive async delegation callback. Defaults to the caller session (`main` or `brain-ops`); specify `brain-ops` for silent ops telemetry." },
+                "inherit_context": { "type": "boolean", "description": "Prepend bounded Hub parent context and shared working memory facts to the delegated task (default true when called from Hub main)." },
                 "capability": { "type": "string", "description": "Optional single capability mounted when `session_mode='isolated'`." },
                 "model": { "type": "string", "description": "Optional model override for the delegated turn." },
                 "dag_id": { "type": "string", "description": "Optional Main-Session DAG ID to bind this delegated window to." },
@@ -1579,6 +1684,8 @@ mod kv_prefix_invariance_tests {
         ToolAssemblyProfile {
             kind: SessionKind::Main,
             is_hub: false,
+            hub_brain: None,
+            hub_fork_role: None,
             allow_fork: true,
             has_mcp_servers: has_mcp,
             allow_direct_exec: true,

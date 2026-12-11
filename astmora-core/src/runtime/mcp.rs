@@ -1336,7 +1336,8 @@ pub fn resolve_session_mcp_servers(
         Ok(v) => v,
         Err(_) => return Vec::new(),
     };
-    let window_cap = session.capability.as_deref().and_then(parse_capability_id);
+    let window_cap = crate::domain::HubForkRole::plugin_capability(session.capability.as_deref())
+        .and_then(parse_capability_id);
     let mut resolved: Vec<McpServerSpec> = specs
         .into_iter()
         .filter(|s| s.enabled)

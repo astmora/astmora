@@ -80,6 +80,36 @@ pub struct RewindReport {
     pub deleted_files: Vec<String>,
     pub pre_turn_max_seq: i64,
     pub chat_rewound: bool,
+    #[serde(default)]
+    pub undo_available: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RewindUndoSnapshot {
+    pub rewound_checkpoint_id: String,
+    pub created_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_root: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_rewind_tree: Option<String>,
+    pub files: Vec<FileSnapshot>,
+    pub popped_checkpoints: Vec<TurnCheckpoint>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RewindUndoSummary {
+    pub rewound_checkpoint_id: String,
+    pub created_at: DateTime<Utc>,
+    pub checkpoint_count: usize,
+    pub file_count: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct UndoRewindReport {
+    pub rewound_checkpoint_id: String,
+    pub restored_checkpoints: usize,
+    pub restored_files: Vec<String>,
+    pub deleted_files: Vec<String>,
 }
 
 #[derive(Default)]
@@ -142,6 +172,11 @@ impl CheckpointStore {
         self.root_dir
             .join(safe_agent)
             .join(format!("{safe_sid}.json"))
+    }
+
+    fn undo_file_path(&self, agent_id: &str, session_id: &str) -> PathBuf {
+        self.file_path(agent_id, session_id)
+            .with_extension("rewind_undo.json")
     }
 
     /// Begin capturing file mutations for an upcoming user turn.
@@ -361,6 +396,10 @@ impl CheckpointStore {
             list.drain(0..excess);
         }
         let _ = self.save_unlocked(agent_id, session_id, &list);
+        let undo_path = self.undo_file_path(agent_id, session_id);
+        if undo_path.exists() {
+            let _ = std::fs::remove_file(&undo_path);
+        }
         Some(summary)
     }
 
@@ -416,6 +455,36 @@ impl CheckpointStore {
         let to_rollback: Vec<TurnCheckpoint> = list.drain(target_idx..).collect();
         let rolled_back_checkpoints = to_rollback.len();
 
+        // Capture pre-rewind workspace state before touching disk so the user can undo the rewind.
+        let scratch = self.root_dir.join("_shadow_tmp");
+        let pre_rewind_tree = target_git_root
+            .as_deref()
+            .filter(|root| root.is_dir())
+            .and_then(|git_root| super::git::capture_shadow_tree(git_root, &scratch).ok());
+        let mut pre_rewind_files = Vec::new();
+        let mut seen_undo_paths = HashSet::new();
+        for cp in &to_rollback {
+            for snap in &cp.files {
+                if seen_undo_paths.insert(snap.path.clone()) {
+                    pre_rewind_files.push(FileSnapshot {
+                        path: snap.path.clone(),
+                        display_path: snap.display_path.clone(),
+                        before_bytes: read_capped_bytes(&snap.path),
+                    });
+                }
+            }
+        }
+        let undo_snapshot = RewindUndoSnapshot {
+            rewound_checkpoint_id: target_id.clone(),
+            created_at: Utc::now(),
+            git_root: target_git_root.clone(),
+            pre_rewind_tree,
+            files: pre_rewind_files,
+            popped_checkpoints: to_rollback.clone(),
+        };
+        let undo_available =
+            atomic_write_json(&self.undo_file_path(agent_id, session_id), &undo_snapshot).is_ok();
+
         let mut restored_files = Vec::new();
         let mut deleted_files = Vec::new();
         let mut seen_restored = HashSet::new();
@@ -427,7 +496,6 @@ impl CheckpointStore {
             (target_git_root.as_deref(), target_before_tree.as_deref())
         {
             if git_root.is_dir() {
-                let scratch = self.root_dir.join("_shadow_tmp");
                 if let Ok((restored, deleted)) =
                     super::git::restore_shadow_tree(git_root, &scratch, before_tree)
                 {
@@ -471,6 +539,116 @@ impl CheckpointStore {
             deleted_files,
             pre_turn_max_seq,
             chat_rewound: false,
+            undo_available,
+        })
+    }
+
+    /// Return metadata for the reversible rewind backup if one exists for `(agent_id, session_id)`.
+    pub fn rewind_undo_summary(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+    ) -> Option<RewindUndoSummary> {
+        let _lock = self
+            .store_lock
+            .lock()
+            .expect("checkpoint store lock poisoned");
+        let path = self.undo_file_path(agent_id, session_id);
+        let raw = std::fs::read_to_string(path).ok()?;
+        let undo: RewindUndoSnapshot = serde_json::from_str(&raw).ok()?;
+        let file_count = if !undo.files.is_empty() {
+            undo.files.len()
+        } else {
+            undo.popped_checkpoints
+                .iter()
+                .flat_map(|cp| cp.files.iter().map(|f| f.display_path.as_str()))
+                .collect::<HashSet<_>>()
+                .len()
+        };
+        Some(RewindUndoSummary {
+            rewound_checkpoint_id: undo.rewound_checkpoint_id,
+            created_at: undo.created_at,
+            checkpoint_count: undo.popped_checkpoints.len(),
+            file_count,
+        })
+    }
+
+    /// Restore workspace files and popped checkpoints from the most recent `rewind` backup.
+    pub fn undo_last_rewind(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+    ) -> Result<UndoRewindReport, DomainError> {
+        let _lock = self
+            .store_lock
+            .lock()
+            .expect("checkpoint store lock poisoned");
+        let undo_path = self.undo_file_path(agent_id, session_id);
+        let raw = std::fs::read_to_string(&undo_path)
+            .map_err(|_| DomainError::InvalidInput("当前会话没有可恢复的回滚备份".into()))?;
+        let undo: RewindUndoSnapshot = serde_json::from_str(&raw).map_err(|e| {
+            DomainError::InvalidInput(format!("回滚备份已损坏，无法恢复: {e}"))
+        })?;
+
+        let mut restored_files = Vec::new();
+        let mut deleted_files = Vec::new();
+        let mut seen_restored = HashSet::new();
+        let mut seen_deleted = HashSet::new();
+
+        let mut used_shadow_tree = false;
+        if let (Some(git_root), Some(pre_rewind_tree)) =
+            (undo.git_root.as_deref(), undo.pre_rewind_tree.as_deref())
+        {
+            if git_root.is_dir() {
+                let scratch = self.root_dir.join("_shadow_tmp");
+                if let Ok((restored, deleted)) =
+                    super::git::restore_shadow_tree(git_root, &scratch, pre_rewind_tree)
+                {
+                    restored_files = restored;
+                    deleted_files = deleted;
+                    used_shadow_tree = true;
+                }
+            }
+        }
+
+        if !used_shadow_tree {
+            for snap in &undo.files {
+                match &snap.before_bytes {
+                    Some(bytes) => {
+                        atomic_write_bytes(&snap.path, bytes)?;
+                        if seen_restored.insert(snap.display_path.clone()) {
+                            restored_files.push(snap.display_path.clone());
+                        }
+                    }
+                    None => {
+                        if snap.path.exists() {
+                            let _ = std::fs::remove_file(&snap.path);
+                        }
+                        if seen_deleted.insert(snap.display_path.clone()) {
+                            deleted_files.push(snap.display_path.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        let restored_checkpoints = undo.popped_checkpoints.len();
+        let mut list = self.load_unlocked(agent_id, session_id);
+        list.extend(undo.popped_checkpoints);
+        if list.len() > MAX_CHECKPOINTS_PER_SESSION {
+            let excess = list.len() - MAX_CHECKPOINTS_PER_SESSION;
+            list.drain(0..excess);
+        }
+        self.save_unlocked(agent_id, session_id, &list)?;
+        if undo_path.exists() {
+            let _ = std::fs::remove_file(&undo_path);
+        }
+
+        Ok(UndoRewindReport {
+            rewound_checkpoint_id: undo.rewound_checkpoint_id,
+            restored_checkpoints,
+            restored_files,
+            deleted_files,
         })
     }
 
@@ -850,5 +1028,127 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&cached.stdout).trim(), "staged.txt");
+    }
+
+    #[test]
+    fn rewind_saves_undo_backup_and_undo_last_rewind_restores_non_git_files_and_checkpoints() {
+        let tmp = tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let file_a = ws.join("a.txt");
+        let file_b = ws.join("new_file.txt");
+        std::fs::write(&file_a, "v0").unwrap();
+
+        let store = CheckpointStore::new(tmp.path().join(".data"));
+        assert!(store.rewind_undo_summary("hub", "main").is_none());
+
+        store.begin_turn("hub", "main", "api", "edit and add", 0, &ws, false);
+        store.record_before_write("hub", "main", None, &file_a);
+        std::fs::write(&file_a, "v1").unwrap();
+        store.record_before_write("hub", "main", None, &file_b);
+        std::fs::write(&file_b, "created").unwrap();
+        let cp = store.finish_turn("hub", "main").expect("cp");
+
+        let report = store.rewind("hub", "main", Some(&cp.id)).unwrap();
+        assert!(report.undo_available);
+        assert_eq!(std::fs::read_to_string(&file_a).unwrap(), "v0");
+        assert!(!file_b.exists());
+        assert!(store.list("hub", "main").is_empty());
+
+        let summary = store
+            .rewind_undo_summary("hub", "main")
+            .expect("undo summary should be present");
+        assert_eq!(summary.rewound_checkpoint_id, cp.id);
+        assert_eq!(summary.checkpoint_count, 1);
+        assert_eq!(summary.file_count, 2);
+
+        let undo_report = store.undo_last_rewind("hub", "main").unwrap();
+        assert_eq!(undo_report.rewound_checkpoint_id, cp.id);
+        assert_eq!(undo_report.restored_checkpoints, 1);
+        assert_eq!(std::fs::read_to_string(&file_a).unwrap(), "v1");
+        assert_eq!(std::fs::read_to_string(&file_b).unwrap(), "created");
+        assert_eq!(store.list("hub", "main").len(), 1);
+        assert!(store.rewind_undo_summary("hub", "main").is_none());
+        assert!(store.undo_last_rewind("hub", "main").is_err());
+    }
+
+    #[test]
+    fn shadow_git_tree_rewind_can_be_undone_losslessly_and_clears_on_new_turn() {
+        let tmp = tempdir().unwrap();
+        let ws = tmp.path().join("repo");
+        std::fs::create_dir_all(&ws).unwrap();
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["config", "user.email", "t@t.local"])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["config", "user.name", "Test"])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
+        let tracked = ws.join("app.rs");
+        let staged_only = ws.join("staged.txt");
+        std::fs::write(&tracked, "fn run() -> i32 { 1 }\n").unwrap();
+        std::fs::write(&staged_only, "v1\n").unwrap();
+        Command::new("git")
+            .args(["add", "."])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-q", "-m", "init"])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
+
+        std::fs::write(&staged_only, "v2-staged\n").unwrap();
+        Command::new("git")
+            .args(["add", "staged.txt"])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
+
+        let store = CheckpointStore::new(tmp.path().join(".data"));
+        store.begin_turn("hub", "main", "api", "bash edit", 1, &ws, false);
+        std::fs::write(&tracked, "fn run() -> i32 { 99 }\n").unwrap();
+        let generated = ws.join("gen.txt");
+        std::fs::write(&generated, "generated\n").unwrap();
+        let cp = store.finish_turn("hub", "main").expect("cp");
+
+        let report = store.rewind("hub", "main", Some(&cp.id)).unwrap();
+        assert!(report.undo_available);
+        assert_eq!(
+            std::fs::read_to_string(&tracked).unwrap(),
+            "fn run() -> i32 { 1 }\n"
+        );
+        assert!(!generated.exists());
+
+        let undo_report = store.undo_last_rewind("hub", "main").unwrap();
+        assert_eq!(undo_report.restored_checkpoints, 1);
+        assert_eq!(
+            std::fs::read_to_string(&tracked).unwrap(),
+            "fn run() -> i32 { 99 }\n"
+        );
+        assert_eq!(std::fs::read_to_string(&generated).unwrap(), "generated\n");
+        let cached = Command::new("git")
+            .args(["diff", "--cached", "--name-only"])
+            .current_dir(&ws)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&cached.stdout).trim(), "staged.txt");
+
+        // Rewind again, then save a new turn -> stale undo backup must be cleared automatically.
+        let _ = store.rewind("hub", "main", Some(&cp.id)).unwrap();
+        assert!(store.rewind_undo_summary("hub", "main").is_some());
+        store.begin_turn("hub", "main", "api", "new turn", 2, &ws, false);
+        std::fs::write(&tracked, "fn run() -> i32 { 2 }\n").unwrap();
+        let _ = store.finish_turn("hub", "main").expect("new cp");
+        assert!(store.rewind_undo_summary("hub", "main").is_none());
     }
 }

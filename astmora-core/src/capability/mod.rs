@@ -11,8 +11,9 @@ pub use blueprint::{
     save_blueprint, AgentBlueprint, BlueprintSummary,
 };
 pub use forge::{
-    connect_mcp_server, list_mcp_servers, write_script, write_skill, McpServerSpec, McpTransport,
-    WriteScriptRequest, WriteSkillRequest,
+    connect_mcp_server, list_mcp_servers, write_plugin_ui, write_script, write_skill,
+    McpServerSpec, McpTransport, WritePluginUiRequest, WriteScriptRequest, WriteSkillRequest,
+    WrittenPluginUi,
 };
 pub use model_target::CanonicalModelTarget;
 pub use registry::{

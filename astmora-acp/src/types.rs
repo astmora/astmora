@@ -190,6 +190,10 @@ pub struct AcpTurnRequest {
     pub existing_session_id: Option<String>,
     #[serde(default)]
     pub read_only: bool,
+    /// True when local workspace mutations & shell execution must be blocked (e.g. `intelligence-hub`
+    /// main session), while local read-only file inspection and Astmora MCP orchestration tools stay enabled.
+    #[serde(default)]
+    pub workspace_read_only: bool,
     /// True when the ACP compute host differs from the target Hands device ("脑手分离").
     /// Built-in file and terminal tools on the compute host stay off. The ACP client
     /// executes `fs/*` and `terminal/*` on the hands host.

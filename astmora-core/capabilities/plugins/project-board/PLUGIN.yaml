@@ -1,0 +1,46 @@
+schema_version: 2
+id: project-board
+name: 项目看板
+version: 1.0.0
+category: engineering
+tags:
+  - project
+  - kanban
+  - board
+  - pm
+  - tasks
+license: MIT
+authors:
+  - astmora-official
+icon: folder-kanban
+description: 轻量级 AI 协同项目看板（自带沙箱 HTML 界面与 Agent 脚本）：支持多项目、五列看板拖拽、清单检查项、评论、乐观锁并发同步及一键派发任务至智能体调度队列。
+capabilities:
+  - ui
+  - prompt
+  - tools
+required_tools:
+  - read
+  - bash
+permissions:
+  network_domains:
+    - "127.0.0.1"
+    - "localhost"
+  filesystem_write: workspace_only
+  exec_scripts: true
+nav_entry:
+  url: ""
+  html_entry: ui/index.html
+  title: 项目看板
+  icon: folder-kanban
+  open_mode: embed
+  show_in_sidebar: true
+  app_chrome: true
+  accent_color: "#20744a"
+  bridge_scopes:
+    - storage
+    - agents:read
+    - queues:read
+    - queues:write
+    - board:read
+compatibility:
+  min_core_version: 0.1.0

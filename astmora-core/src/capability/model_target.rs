@@ -63,6 +63,7 @@ impl CanonicalModelTarget {
             "claude-code" | "claude_code" | "claudecode" => "claude",
             "codex-acp" | "codex_acp" => "codex",
             "minimax-code" | "minimax_code" | "minimaxcode" => "mcode",
+            "grok-build" | "grok_build" | "grokbuild" | "grok-cli" | "grok_cli" => "grok",
             _ => raw_agent,
         };
         let vendor = slugify_segment(canonical_agent);
@@ -453,5 +454,11 @@ mod tests {
         );
         assert_eq!(mcode_inline.vendor, "mcode");
         assert_eq!(mcode_inline.exact_model, "minimax-m3.1-flash");
+
+        let grok = CanonicalModelTarget::from_acp("grok-build", Some("grok-4.7-build-fast"));
+        assert_eq!(grok.engine, "acp");
+        assert_eq!(grok.vendor, "grok");
+        assert_eq!(grok.exact_model, "grok-4.7-build-fast");
+        assert_eq!(grok.exact_file_stem(), "acp--grok--grok-4.7-build-fast");
     }
 }

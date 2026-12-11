@@ -394,11 +394,13 @@ pub fn static_scan_pack(pack_dir: &Path) -> Result<StaticScanReport, DomainError
         let Ok(bytes) = std::fs::read(path) else {
             continue;
         };
-        let is_script = rel.starts_with("scripts/")
-            || rel.contains("/scripts/")
-            || rel.ends_with(".sh")
-            || rel.ends_with(".py")
-            || rel.ends_with(".js");
+        let is_ui_asset = rel.starts_with("ui/") || rel.contains("/ui/");
+        let is_script = !is_ui_asset
+            && (rel.starts_with("scripts/")
+                || rel.contains("/scripts/")
+                || rel.ends_with(".sh")
+                || rel.ends_with(".py")
+                || rel.ends_with(".js"));
 
         // Block opaque binary blobs inside scripts or root.
         if bytes.starts_with(b"\x7fELF")
@@ -1140,5 +1142,58 @@ mcp_servers:
             .iter()
             .any(|f| f.rule == "mcp_env_key_assignment"));
         assert!(rep_bad.findings.iter().any(|f| f.rule == "embedded_secret"));
+    }
+
+    #[test]
+    fn ui_assets_skip_script_exec_rule_but_still_block_embedded_secrets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pack = tmp.path().join("html-ui-plugin");
+        let ui_dir = pack.join("ui");
+        std::fs::create_dir_all(&ui_dir).unwrap();
+        std::fs::write(
+            pack.join("PLUGIN.yaml"),
+            r#"
+schema_version: 2
+id: html-ui-plugin
+name: HTML UI Plugin
+version: 1.0.0
+capabilities:
+  - ui
+permissions:
+  exec_scripts: false
+nav_entry:
+  html_entry: ui/index.html
+  open_mode: embed
+  show_in_sidebar: true
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ui_dir.join("index.html"),
+            "<!doctype html><html><body><script src=\"./app.js\"></script></body></html>",
+        )
+        .unwrap();
+        std::fs::write(
+            ui_dir.join("app.js"),
+            "console.log('hello sandbox');\n",
+        )
+        .unwrap();
+
+        let clean = static_scan_pack(&pack).unwrap();
+        assert!(clean.passed, "expected clean UI plugin to pass: {:?}", clean.findings);
+        assert!(!clean.blocked);
+        assert!(!clean
+            .findings
+            .iter()
+            .any(|f| f.rule == "undeclared_script_execution"));
+
+        std::fs::write(
+            ui_dir.join("app.js"),
+            "const leak = 'sk-live-secret12345678901234567890';\n",
+        )
+        .unwrap();
+        let dirty = static_scan_pack(&pack).unwrap();
+        assert!(dirty.blocked);
+        assert!(dirty.findings.iter().any(|f| f.rule == "embedded_secret"));
     }
 }

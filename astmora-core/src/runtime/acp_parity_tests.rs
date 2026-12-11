@@ -793,3 +793,633 @@ fn resolve_turn_engine_honors_per_session_chat_engine_switches() {
         }
     );
 }
+
+struct MockRemoteAcp {
+    requests: Arc<std::sync::Mutex<Vec<crate::llm::AcpTurnRequest>>>,
+    fail_next: Arc<std::sync::atomic::AtomicBool>,
+    counter: std::sync::atomic::AtomicUsize,
+}
+
+impl MockRemoteAcp {
+    fn new() -> Self {
+        Self {
+            requests: Arc::new(std::sync::Mutex::new(Vec::new())),
+            fail_next: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            counter: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait]
+impl crate::runtime::extensions::RemoteAcpExecutor for MockRemoteAcp {
+    fn list_agents(&self, _device_id: &str) -> Vec<crate::llm::AcpAgentInfo> {
+        vec![crate::llm::AcpAgentInfo {
+            id: "claude".into(),
+            name: "Claude".into(),
+            available: true,
+            modes: vec![],
+            models: vec![],
+            current_mode: None,
+            current_model: None,
+        }]
+    }
+
+    async fn probe_agent(
+        &self,
+        device_id: &str,
+        acp_agent: &str,
+    ) -> Option<crate::llm::AcpAgentInfo> {
+        self.list_agents(device_id)
+            .into_iter()
+            .find(|a| a.id == acp_agent)
+    }
+
+    async fn run_turn(
+        &self,
+        _device_id: &str,
+        request: crate::llm::AcpTurnRequest,
+        _events: Option<tokio::sync::mpsc::UnboundedSender<crate::llm::AcpEvent>>,
+        _cancel: Option<&mut tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<crate::llm::AcpTurnOutcome, crate::llm::AcpError> {
+        self.requests.lock().unwrap().push(request);
+        if self
+            .fail_next
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(crate::llm::AcpError::Protocol("simulated ACP outage".into()));
+        }
+        let n = self
+            .counter
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        Ok(crate::llm::AcpTurnOutcome {
+            session_id: "acp-sync-sid-1".into(),
+            content: format!("ACP_REPLY_{n}"),
+            thinking: String::new(),
+            stop_reason: "end_turn".into(),
+            reused_session: n > 1,
+            usage: Some(crate::llm::AcpUsage {
+                used_tokens: Some(1200),
+                context_size: Some(200_000),
+            }),
+            current_mode: None,
+            current_model: Some("claude-sonnet-4".into()),
+        })
+    }
+
+    async fn close_window(&self, _device_id: &str, _agent_id: &str, _window_id: &str) {}
+}
+
+#[tokio::test]
+async fn proactive_out_of_band_messages_sync_into_resumed_acp_turns_and_survive_failure() {
+    let tmp = tempdir().unwrap();
+    let runtime = runtime_with_hub_and_plain_agent(tmp.path()).await;
+    let mock_acp = Arc::new(MockRemoteAcp::new());
+    runtime.set_remote_acp_executor(Some(mock_acp.clone()));
+
+    let mut hub = runtime.agents().get(HUB_AGENT_ID).unwrap();
+    hub.engine = crate::domain::SessionEngine::Acp {
+        agent_id: "claude".into(),
+    };
+    hub.device_id = Some("dev-mock".into());
+    runtime.agents().save(&hub).unwrap();
+
+    // Turn 1 establishes the live ACP session ID.
+    runtime
+        .run_turn(
+            crate::runtime::TurnRequest {
+                agent_id: HUB_AGENT_ID.into(),
+                session_id: MAIN_SESSION_ID.into(),
+                message: "你好".into(),
+                images: vec![],
+                model_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Deliver a proactive companion message directly into main (bypassing ACP).
+    let proactive_seq = runtime
+        .deliver_proactive_assistant_message(
+            HUB_AGENT_ID,
+            MAIN_SESSION_ID,
+            "早安：1. Nabe 缺陷卡收口 / 2. 补体验官",
+        )
+        .await
+        .unwrap();
+    let hot_after_proactive = runtime
+        .sessions()
+        .get(HUB_AGENT_ID, MAIN_SESSION_ID)
+        .await
+        .unwrap();
+    assert_eq!(hot_after_proactive.acp_pending_sync_seqs, vec![proactive_seq]);
+
+    // Turn 2 resumes the ACP session and must receive the out-of-band proactive message before user input.
+    runtime
+        .run_turn(
+            crate::runtime::TurnRequest {
+                agent_id: HUB_AGENT_ID.into(),
+                session_id: MAIN_SESSION_ID.into(),
+                message: "你 处理吧".into(),
+                images: vec![],
+                model_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    {
+        let reqs = mock_acp.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[1].existing_session_id.as_deref(), Some("acp-sync-sid-1"));
+        let p2 = &reqs[1].prompt;
+        let oob_idx = p2
+            .find("## Out-of-Band Session Messages Since Your Last Turn")
+            .expect("missing out-of-band section");
+        let msg_idx = p2.find("Nabe 缺陷卡收口").expect("missing proactive text");
+        let user_idx = p2.find("## User Message\n你 处理吧").expect("missing user message");
+        assert!(oob_idx < msg_idx && msg_idx < user_idx, "unexpected prompt order: {p2}");
+    }
+    let hot_after_t2 = runtime
+        .sessions()
+        .get(HUB_AGENT_ID, MAIN_SESSION_ID)
+        .await
+        .unwrap();
+    assert!(
+        hot_after_t2.acp_pending_sync_seqs.is_empty(),
+        "pending seqs must clear after resumed turn succeeds: {:?}",
+        hot_after_t2.acp_pending_sync_seqs
+    );
+
+    // Turn 3 must NOT re-send already-synced out-of-band messages.
+    runtime
+        .run_turn(
+            crate::runtime::TurnRequest {
+                agent_id: HUB_AGENT_ID.into(),
+                session_id: MAIN_SESSION_ID.into(),
+                message: "继续".into(),
+                images: vec![],
+                model_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    {
+        let reqs = mock_acp.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert!(!reqs[2].prompt.contains("Nabe 缺陷卡收口"));
+        assert!(!reqs[2].prompt.contains("Out-of-Band Session Messages"));
+    }
+
+    // Failed ACP turn must preserve pending seqs so the retry delivers them.
+    let retry_seq = runtime
+        .deliver_proactive_assistant_message(
+            HUB_AGENT_ID,
+            MAIN_SESSION_ID,
+            "第二条提醒：需要复核失败重试",
+        )
+        .await
+        .unwrap();
+    mock_acp
+        .fail_next
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let err = runtime
+        .run_turn(
+            crate::runtime::TurnRequest {
+                agent_id: HUB_AGENT_ID.into(),
+                session_id: MAIN_SESSION_ID.into(),
+                message: "收到".into(),
+                images: vec![],
+                model_override: None,
+            },
+            None,
+        )
+        .await;
+    assert!(err.is_err());
+    let hot_after_fail = runtime
+        .sessions()
+        .get(HUB_AGENT_ID, MAIN_SESSION_ID)
+        .await
+        .unwrap();
+    assert_eq!(hot_after_fail.acp_pending_sync_seqs, vec![retry_seq]);
+
+    runtime
+        .run_turn(
+            crate::runtime::TurnRequest {
+                agent_id: HUB_AGENT_ID.into(),
+                session_id: MAIN_SESSION_ID.into(),
+                message: "重试一下".into(),
+                images: vec![],
+                model_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    {
+        let reqs = mock_acp.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 5);
+        assert!(reqs[4].prompt.contains("第二条提醒：需要复核失败重试"));
+    }
+    let hot_after_retry = runtime
+        .sessions()
+        .get(HUB_AGENT_ID, MAIN_SESSION_ID)
+        .await
+        .unwrap();
+    assert!(hot_after_retry.acp_pending_sync_seqs.is_empty());
+
+    // Concurrent-arrival safety: clearing delivered seq_a preserves newer seq_b.
+    let now = chrono::Utc::now();
+    let mk_oob = |seq: i64, text: &str| crate::domain::SessionEntry {
+        seq,
+        role: crate::llm::MessageRole::Assistant,
+        content: text.into(),
+        thinking: None,
+        images: vec![],
+        tool_calls: vec![],
+        tool_call_id: None,
+        tool_name: None,
+        tool_path: None,
+        tool_paths: vec![],
+        responses_output: vec![],
+        created_at: now,
+    };
+    runtime
+        .sessions()
+        .append_out_of_band_entries(
+            HUB_AGENT_ID,
+            MAIN_SESSION_ID,
+            vec![mk_oob(9001, "oob A"), mk_oob(9002, "oob B")],
+        )
+        .await
+        .unwrap();
+    let after_partial = runtime
+        .sessions()
+        .clear_acp_pending_sync_seqs(HUB_AGENT_ID, MAIN_SESSION_ID, &[9001])
+        .await
+        .unwrap();
+    assert_eq!(after_partial.acp_pending_sync_seqs, vec![9002]);
+}
+
+#[tokio::test]
+async fn hub_main_acp_enforces_workspace_read_only_while_specialist_and_hub_fork_stay_writable() {
+    let tmp = tempdir().unwrap();
+    let runtime = runtime_with_hub_and_plain_agent(tmp.path()).await;
+    runtime.configure_mcp_bridge("http://127.0.0.1:18100", "bridge-secret");
+    let mock_acp = Arc::new(MockRemoteAcp::new());
+    runtime.set_remote_acp_executor(Some(mock_acp.clone()));
+
+    for id in [HUB_AGENT_ID, PLAIN_AGENT_ID] {
+        let mut cfg = runtime.agents().get(id).unwrap();
+        cfg.engine = crate::domain::SessionEngine::Acp {
+            agent_id: "claude".into(),
+        };
+        cfg.device_id = Some("dev-mock".into());
+        runtime.agents().save(&cfg).unwrap();
+    }
+
+    // 1. Hub main: workspace_read_only = true, read_only = false (MCP stays writable), <hub-main-guard> present.
+    runtime
+        .run_turn(
+            crate::runtime::TurnRequest {
+                agent_id: HUB_AGENT_ID.into(),
+                session_id: MAIN_SESSION_ID.into(),
+                message: "检查进度".into(),
+                images: vec![],
+                model_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 2. Non-hub specialist main: workspace_read_only = false, no <hub-main-guard>.
+    runtime
+        .run_turn(
+            crate::runtime::TurnRequest {
+                agent_id: PLAIN_AGENT_ID.into(),
+                session_id: MAIN_SESSION_ID.into(),
+                message: "修个 bug".into(),
+                images: vec![],
+                model_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 3. Hub isolated Fork via `session_open` (run_acp_fork) AND follow-up turn (run_acp_session_turn):
+    // both must keep workspace_read_only = false!
+    let McpBridgeResponse::Ok(opened) = runtime
+        .handle_mcp_bridge_request_with_context(
+            HUB_AGENT_ID,
+            Some("bridge-secret"),
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "session_open",
+                    "arguments": {"goal": "run isolated check", "engine": "acp:claude", "keep_open": true}
+                }
+            }),
+            &McpBridgeContext::default(),
+        )
+        .await
+    else {
+        panic!("expected Ok from session_open");
+    };
+    assert_eq!(opened["result"]["isError"], false, "{opened}");
+    let fork_id = runtime
+        .list_forks(Some(HUB_AGENT_ID))
+        .into_iter()
+        .find(|f| f.keep_open)
+        .expect("kept-open fork")
+        .session_id;
+    runtime
+        .run_turn(
+            crate::runtime::TurnRequest {
+                agent_id: HUB_AGENT_ID.into(),
+                session_id: fork_id,
+                message: "follow-up in fork".into(),
+                images: vec![],
+                model_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let reqs = mock_acp.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 4);
+
+    let hub_main = &reqs[0];
+    assert!(hub_main.workspace_read_only);
+    assert!(!hub_main.read_only);
+    assert!(hub_main.prompt.contains("<hub-main-guard>"));
+    let Some((bridge_url, _)) = hub_main
+        .mcp_servers
+        .iter()
+        .find_map(crate::llm::AcpMcpServer::http_endpoint)
+    else {
+        panic!("expected astmora-core MCP server on hub_main");
+    };
+    assert!(
+        !bridge_url.contains("ro=1"),
+        "hub main bridge URL must stay writable for orchestration: {bridge_url}"
+    );
+
+    let specialist_main = &reqs[1];
+    assert!(!specialist_main.workspace_read_only);
+    assert!(!specialist_main.prompt.contains("<hub-main-guard>"));
+
+    let hub_fork_open = &reqs[2];
+    assert!(!hub_fork_open.workspace_read_only);
+
+    let hub_fork_followup = &reqs[3];
+    assert!(!hub_fork_followup.workspace_read_only);
+    assert!(!hub_fork_followup.prompt.contains("<hub-main-guard>"));
+}
+
+#[tokio::test]
+async fn bridge_denies_mutating_hands_tools_on_hub_main_while_keeping_orchestration_and_memory_writable() {
+    let tmp = tempdir().unwrap();
+    let runtime = runtime_with_hub_and_plain_agent(tmp.path()).await;
+    std::fs::write(tmp.path().join("sample.txt"), "hello world\n").unwrap();
+
+    let split_ctx = McpBridgeContext::from_query_str(Some("session=main&hands=local"));
+    assert!(!split_ctx.read_only);
+
+    // Mutating hands tools are denied on Hub main even when split-hands `ro` is false.
+    for (tool, args) in [
+        ("write", json!({"path": "blocked.txt", "content": "x"})),
+        (
+            "edit",
+            json!({"path": "sample.txt", "old_string": "hello", "new_string": "hi"}),
+        ),
+        ("bash", json!({"command": "echo nope"})),
+        (
+            "mcp_call",
+            json!({"action": "bash", "arguments": {"command": "echo nope"}}),
+        ),
+    ] {
+        let resp = runtime
+            .handle_mcp_bridge_request_with_context(
+                HUB_AGENT_ID,
+                None,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": args }
+                }),
+                &split_ctx,
+            )
+            .await;
+        let McpBridgeResponse::Ok(body) = resp else {
+            panic!("expected Ok envelope for {tool}");
+        };
+        assert_eq!(body["result"]["isError"], true, "{tool} must be denied: {body}");
+        let text = body["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            text.contains("denied in intelligence-hub main session"),
+            "unexpected error for {tool}: {text}"
+        );
+    }
+
+    // Read-only hands inspection, memory_write, and Hub orchestration remain allowed on Hub main.
+    for (tool, args) in [
+        (
+            "mcp_call",
+            json!({"action": "read", "arguments": {"path": "sample.txt", "raw": true}}),
+        ),
+        (
+            "memory_write",
+            json!({"kind": "fact", "content": "hub main preference note"}),
+        ),
+        ("agent_foundry", json!({"action": "list"})),
+    ] {
+        let resp = runtime
+            .handle_mcp_bridge_request_with_context(
+                HUB_AGENT_ID,
+                None,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": args }
+                }),
+                &split_ctx,
+            )
+            .await;
+        let McpBridgeResponse::Ok(body) = resp else {
+            panic!("expected Ok envelope for {tool}");
+        };
+        assert_eq!(body["result"]["isError"], false, "{tool} must succeed: {body}");
+    }
+
+    // Non-hub specialist main session is NOT restricted by the hub main guard.
+    let specialist_write = runtime
+        .handle_mcp_bridge_request_with_context(
+            PLAIN_AGENT_ID,
+            None,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "write",
+                    "arguments": { "path": "specialist.txt", "content": "ok" }
+                }
+            }),
+            &split_ctx,
+        )
+        .await;
+    let McpBridgeResponse::Ok(spec_body) = specialist_write else {
+        panic!("expected Ok envelope for specialist write");
+    };
+    assert_eq!(
+        spec_body["result"]["isError"], false,
+        "specialist main write must succeed: {spec_body}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("specialist.txt")).unwrap(),
+        "ok"
+    );
+}
+
+#[tokio::test]
+async fn hub_ops_brain_and_fork_roles_acp_enforce_workspace_read_only_appropriately() {
+    use crate::domain::{HotSession, HubForkRole, SessionEngine, SessionKind, BRAIN_OPS_SESSION_ID};
+
+    let tmp = tempdir().unwrap();
+    let runtime = runtime_with_hub_and_plain_agent(tmp.path()).await;
+    runtime.configure_mcp_bridge("http://127.0.0.1:18100", "bridge-secret");
+    let mock_acp = Arc::new(MockRemoteAcp::new());
+    runtime.set_remote_acp_executor(Some(mock_acp.clone()));
+
+    let mut cfg = runtime.agents().get(HUB_AGENT_ID).unwrap();
+    cfg.engine = SessionEngine::Acp {
+        agent_id: "claude".into(),
+    };
+    cfg.device_id = Some("dev-mock".into());
+    runtime.agents().save(&cfg).unwrap();
+
+    // 1. Permanent `brain-ops` session
+    runtime
+        .sessions()
+        .load_or_create_hub_mind(HUB_AGENT_ID, BRAIN_OPS_SESSION_ID)
+        .await
+        .unwrap();
+    runtime
+        .set_session_acp_config(
+            HUB_AGENT_ID,
+            BRAIN_OPS_SESSION_ID,
+            SessionEngine::Acp {
+                agent_id: "claude".into(),
+            },
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 2. Role-scoped Hub Fork sessions (`role:research`, `role:forge`, `role:action`)
+    let mut fork_sids = Vec::new();
+    for role in [
+        HubForkRole::Research,
+        HubForkRole::Forge,
+        HubForkRole::Action,
+    ] {
+        let sid = format!("fork-acp-{}", role.as_str());
+        let mut fork = HotSession::new_main(HUB_AGENT_ID);
+        fork.id = sid.clone();
+        fork.kind = SessionKind::Fork;
+        fork.parent_session_id = Some("main".into());
+        fork.capability = Some(role.capability_tag());
+        fork.engine = SessionEngine::Acp {
+            agent_id: "claude".into(),
+        };
+        fork.target_device = None;
+        fork.acp_device = None;
+        runtime.sessions().create(&fork).await.unwrap();
+        fork_sids.push(sid);
+    }
+
+    let mut run_sids = vec![BRAIN_OPS_SESSION_ID.to_owned()];
+    run_sids.extend(fork_sids.clone());
+    for sid in &run_sids {
+        runtime
+            .run_turn(
+                crate::runtime::TurnRequest {
+                    agent_id: HUB_AGENT_ID.into(),
+                    session_id: sid.clone(),
+                    message: format!("run {sid}"),
+                    images: vec![],
+                    model_override: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    let reqs = mock_acp.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 4);
+    assert!(reqs[0].workspace_read_only, "brain-ops must be read-only");
+    assert!(reqs[1].workspace_read_only, "role:research fork must be read-only");
+    assert!(reqs[2].workspace_read_only, "role:forge fork must be read-only");
+    assert!(!reqs[3].workspace_read_only, "role:action fork must allow writes");
+    drop(reqs);
+
+    // Hands bridge guard mirrors read-only brain/forks vs writable role:action fork.
+    for ro_sid in [BRAIN_OPS_SESSION_ID, fork_sids[0].as_str(), fork_sids[1].as_str()] {
+        let ro_ctx = McpBridgeContext::from_query_str(Some(&format!("session={ro_sid}&hands=local")));
+        let McpBridgeResponse::Ok(resp) = runtime
+            .handle_mcp_bridge_request_with_context(
+                HUB_AGENT_ID,
+                Some("bridge-secret"),
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 20,
+                    "method": "tools/call",
+                    "params": {"name": "write", "arguments": {"path": "blocked.txt", "content": "no"}}
+                }),
+                &ro_ctx,
+            )
+            .await
+        else {
+            panic!("expected Ok envelope for {ro_sid}");
+        };
+        assert_eq!(resp["result"]["isError"], true, "{ro_sid} write must be denied");
+    }
+
+    let action_sid = &fork_sids[2];
+    let action_ctx = McpBridgeContext::from_query_str(Some(&format!(
+        "session={action_sid}&hands=local"
+    )));
+    let McpBridgeResponse::Ok(action_resp) = runtime
+        .handle_mcp_bridge_request_with_context(
+            HUB_AGENT_ID,
+            Some("bridge-secret"),
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "tools/call",
+                "params": {"name": "write", "arguments": {"path": "action.txt", "content": "yes"}}
+            }),
+            &action_ctx,
+        )
+        .await
+    else {
+        panic!("expected Ok envelope for role:action fork");
+    };
+    assert_eq!(action_resp["result"]["isError"], false, "{action_resp}");
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("action.txt")).unwrap(),
+        "yes"
+    );
+}

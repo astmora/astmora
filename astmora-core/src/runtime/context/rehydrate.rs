@@ -37,6 +37,33 @@ impl ContextManager {
             }
             .to_owned(),
         );
+        let legacy_empty = agent
+            .system_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none();
+        if let Some(guide) = crate::runtime::guide::load_agent_guide(
+            &self.workspace_root,
+            &agent.id,
+            legacy_empty,
+        ) {
+            let heading = if guide.is_default {
+                "## Agent Work Guide (Default GUIDE.md)"
+            } else {
+                "## Agent Work Guide (GUIDE.md)"
+            };
+            sections.push(format!("{heading}\n{}", guide.content));
+        }
+        if agent.is_hub {
+            if let Some(constitution) =
+                crate::runtime::guide::load_hub_constitution(&self.workspace_root)
+            {
+                sections.push(format!(
+                    "## Companion Memory & Charter (陪伴记忆与宪章)\n{constitution}"
+                ));
+            }
+        }
         if let Some(cap_spec) = capability {
             let (cap_prompt, _, _) = self
                 .capabilities
@@ -108,6 +135,87 @@ impl ContextManager {
             Some(cb) => format!("{cb}\n\n## User Message\n{}", user_message.trim()),
             None => user_message.trim().to_owned(),
         }
+    }
+
+    /// Build the incremental prompt for a live resumed ACP session, also bridging any
+    /// out-of-band session entries (proactive companion replies, non-turn schedule wakes,
+    /// deferred fork callbacks) appended after the previous ACP turn.
+    pub fn build_acp_incremental_prompt_with_out_of_band(
+        user_message: &str,
+        flushed_callbacks: Option<&str>,
+        out_of_band_entries: &[&crate::domain::SessionEntry],
+    ) -> String {
+        if out_of_band_entries.is_empty() {
+            return Self::build_acp_incremental_prompt(user_message, flushed_callbacks);
+        }
+
+        const MAX_OOB_ENTRIES: usize = 12;
+        const MAX_OOB_CHARS: usize = 12_000;
+        const SINGLE_ENTRY_MAX_CHARS: usize = 4_000;
+
+        let mut sorted: Vec<&crate::domain::SessionEntry> = out_of_band_entries.to_vec();
+        sorted.sort_by_key(|e| e.seq);
+
+        let valid_blocks: Vec<String> = sorted
+            .into_iter()
+            .filter_map(|entry| {
+                let text = entry.content.trim();
+                if text.is_empty() {
+                    return None;
+                }
+                let label = match entry.role {
+                    MessageRole::Assistant => "[Assistant (delivered out-of-band to user)]",
+                    MessageRole::User => "[System / Out-of-Band Event]",
+                    MessageRole::System => "[System]",
+                    MessageRole::Tool => return None,
+                };
+                let body = if text.chars().count() > SINGLE_ENTRY_MAX_CHARS {
+                    let mut clipped: String = text.chars().take(SINGLE_ENTRY_MAX_CHARS).collect();
+                    clipped.push_str("\n[... truncated ...]");
+                    clipped
+                } else {
+                    text.to_owned()
+                };
+                Some(format!("{label}: {body}"))
+            })
+            .collect();
+
+        if valid_blocks.is_empty() {
+            return Self::build_acp_incremental_prompt(user_message, flushed_callbacks);
+        }
+
+        let mut kept_rev: Vec<&str> = Vec::new();
+        let mut total_chars = 0usize;
+        for block in valid_blocks.iter().rev() {
+            let block_chars = block.chars().count() + 2;
+            if kept_rev.len() >= MAX_OOB_ENTRIES
+                || (!kept_rev.is_empty() && total_chars + block_chars > MAX_OOB_CHARS)
+            {
+                break;
+            }
+            total_chars += block_chars;
+            kept_rev.push(block.as_str());
+        }
+        kept_rev.reverse();
+
+        let omitted = valid_blocks.len().saturating_sub(kept_rev.len());
+        let mut oob_section = String::from(
+            "## Out-of-Band Session Messages Since Your Last Turn\n\
+             The following messages were already appended to this session (and displayed to the user if marked Assistant) after your previous turn. Treat them as immediate prior context for the user message below:\n\n",
+        );
+        if omitted > 0 {
+            oob_section.push_str(&format!(
+                "[... {omitted} earlier out-of-band entries omitted ...]\n\n"
+            ));
+        }
+        oob_section.push_str(&kept_rev.join("\n\n"));
+
+        let mut sections = vec![oob_section];
+        if let Some(cb) = flushed_callbacks.map(str::trim).filter(|s| !s.is_empty()) {
+            sections.push(cb.to_owned());
+        }
+        sections.push(format!("## User Message\n{}", user_message.trim()));
+        sections.join("\n\n")
     }
 
     /// Build the full bootstrap / rehydration prompt used whenever a brand-new external ACP session
@@ -236,18 +344,42 @@ impl ContextManager {
             identity.push('\n');
             identity.push_str(&line);
         }
-        if let Some(custom) = agent
+        let legacy_custom = agent
             .system_prompt
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+            .filter(|s| !s.is_empty());
+        if let Some(guide) = crate::runtime::guide::load_agent_guide(
+            &self.workspace_root,
+            &agent.id,
+            legacy_custom.is_none(),
+        ) {
+            let heading = if guide.is_default {
+                "## Agent Work Guide (Default GUIDE.md)"
+            } else {
+                "## Agent Work Guide (GUIDE.md)"
+            };
+            identity.push_str(&format!("\n\n{heading}\n{}", guide.content));
+        } else if let Some(custom) = legacy_custom {
             identity.push_str(&format!("\n\n{custom}"));
+        }
+        if agent.is_hub {
+            if let Some(constitution) =
+                crate::runtime::guide::load_hub_constitution(&self.workspace_root)
+            {
+                identity.push_str(&format!(
+                    "\n\n## Companion Memory & Charter (陪伴记忆与宪章)\n{constitution}"
+                ));
+            }
         }
         if agent.is_hub {
             if session.kind == SessionKind::Main {
                 identity.push_str("\n\n");
-                identity.push_str(HUB_MAIN_SESSION_DISCIPLINE);
+                if self.current_runtime_mode() == RuntimeMode::ConsumerApp {
+                    identity.push_str(HUB_DECISION_MAIN_DISCIPLINE);
+                } else {
+                    identity.push_str(HUB_MAIN_SESSION_DISCIPLINE);
+                }
             }
             identity.push_str("\n\n");
             identity.push_str(ACP_HUB_ENGINE_ADAPTER_NOTE);
@@ -257,7 +389,9 @@ impl ContextManager {
         }
 
         let acp_target = CanonicalModelTarget::from_acp(acp_agent, None);
-        let (cap_prompt, mounted_capabilities, _) = if let Some(cap_spec) = session.capability.as_deref() {
+        let effective_cap =
+            crate::domain::HubForkRole::plugin_capability(session.capability.as_deref());
+        let (cap_prompt, mounted_capabilities, _) = if let Some(cap_spec) = effective_cap {
             self.capabilities
                 .render_window_plugin_for_model_with_paths(
                     cap_spec,
@@ -271,7 +405,7 @@ impl ContextManager {
 
         let disabled = self.current_disabled_plugins();
         let include_agent_plugins =
-            session.kind == SessionKind::Main || session.capability.is_none();
+            session.kind == SessionKind::Main || effective_cap.is_none();
         let scoped = self.capabilities.render_scoped_skills_for_window(
             self.memory.paths(),
             agent,

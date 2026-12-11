@@ -9,6 +9,7 @@ pub mod events;
 pub mod extensions;
 mod fork;
 pub mod git;
+pub mod guide;
 pub mod harness_eval;
 pub mod hooks;
 pub mod hub_ops;
@@ -46,7 +47,8 @@ mod tests;
 
 pub use board_ops::{BoardContextMode, BoardCounts, BoardSnapshot, WindowAttentionView};
 pub use checkpoint::{
-    CheckpointStore, CheckpointSummary, FileSnapshot, RewindReport, TurnCheckpoint,
+    CheckpointStore, CheckpointSummary, FileSnapshot, RewindReport, RewindUndoSummary,
+    TurnCheckpoint, UndoRewindReport,
 };
 pub use compact::{
     render_compact_prompt, CompactPolicy, SessionHealthReport, SESSION_COMPACT_CAPABILITY_ID,
@@ -78,6 +80,13 @@ pub use fork::{ForkRunRecord, ForkRunStatus};
 pub use git::{
     DiffFile, DiffHunk, DiffLine, DiffLineKind, GitCommitSummary, GitFileKind, GitFileStatus,
     GitRepoStatus, GitWorktreeListEntry,
+};
+pub use guide::{
+    agent_guide_path, append_evolution_clause, apply_guide_evolution_op,
+    build_live_guide_sync_bundle, classify_context_route, default_guide_path,
+    generate_default_guide_template, guides_dir, load_agent_guide, load_hub_constitution,
+    restore_guide_snapshot, write_agent_guide, GuideClauseOp, GuideEvolutionOutcome, LoadedGuide,
+    RouteChannel, RouteDecision, EVOLUTION_SECTION_HEADING, MAX_EVOLUTION_CLAUSES,
 };
 pub use harness_eval::{
     run_harness_eval, run_tier2_golden_eval, EvalSuiteScope, GoldenCaseSpec, GoldenManifest,

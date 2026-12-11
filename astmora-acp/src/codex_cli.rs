@@ -103,7 +103,7 @@ pub(crate) async fn run_codex_exec_json_turn(
 
     if reused_session.is_none() {
         cmd.arg("-C").arg(&request.cwd);
-        if request.remote_hands_only {
+        if request.remote_hands_only || request.read_only || request.workspace_read_only {
             cmd.arg("-s").arg("read-only");
         } else {
             match effective_mode {
@@ -118,7 +118,7 @@ pub(crate) async fn run_codex_exec_json_turn(
                 }
             }
         }
-    } else if request.remote_hands_only {
+    } else if request.remote_hands_only || request.read_only || request.workspace_read_only {
         cmd.arg("-c").arg("sandbox_mode=\"read-only\"");
     } else if matches!(
         effective_mode,
@@ -183,10 +183,16 @@ pub(crate) async fn run_codex_exec_json_turn(
         ));
         cmd.arg("-c")
             .arg(format!("mcp_servers.{key}.tool_timeout_sec=330"));
-        if request.read_only && server.name == "astmora-core" {
-            cmd.arg("-c").arg(format!(
-                "mcp_servers.{key}.disabled_tools=[\"hands_write\",\"hands_edit\",\"hands_apply_patch\",\"hands_bash\",\"write\",\"edit\",\"apply_patch\",\"bash\",\"memory_write\",\"schedule\"]"
-            ));
+        if server.name == "astmora-core" {
+            if request.read_only {
+                cmd.arg("-c").arg(format!(
+                    "mcp_servers.{key}.disabled_tools=[\"hands_write\",\"hands_edit\",\"hands_apply_patch\",\"hands_bash\",\"write\",\"edit\",\"apply_patch\",\"bash\",\"memory_write\",\"schedule\"]"
+                ));
+            } else if request.workspace_read_only {
+                cmd.arg("-c").arg(format!(
+                    "mcp_servers.{key}.disabled_tools=[\"hands_write\",\"hands_edit\",\"hands_apply_patch\",\"hands_bash\",\"write\",\"edit\",\"apply_patch\",\"bash\"]"
+                ));
+            }
         }
     }
 
@@ -1238,6 +1244,7 @@ mod tests {
             images: vec![],
             existing_session_id: None,
             read_only: false,
+            workspace_read_only: false,
             remote_hands_only: false,
             acp_mode: None,
             acp_model: None,
@@ -1297,6 +1304,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":100,"output_toke
             images: vec![],
             existing_session_id: None,
             read_only: false,
+            workspace_read_only: false,
             remote_hands_only: false,
             acp_mode: None,
             acp_model: Some("glm-5.3".into()),
@@ -1477,6 +1485,7 @@ command = "node"
             images: vec![],
             existing_session_id: None,
             read_only: false,
+            workspace_read_only: false,
             remote_hands_only: true,
             acp_mode: None,
             acp_model: None,
@@ -1514,5 +1523,97 @@ command = "node"
         let local_argv = std::fs::read_to_string(&argv_log).unwrap();
         assert!(!local_argv.contains("features.shell_tool=false"));
         assert!(!local_argv.contains("mcp_servers.cua_repl.enabled=false"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_exec_workspace_read_only_enforces_readonly_sandbox_while_keeping_memory_and_schedule() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let argv_log = dir.path().join("argv.txt");
+        let script = dir.path().join("mock-codex.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\ncat >/dev/null\nprintf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"thr-ro-1\"}}'\nprintf '%s\\n' '{{\"type\":\"turn.started\"}}'\nprintf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"OK\"}}}}'\nprintf '%s\\n' '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":10,\"output_tokens\":2}}}}'\n",
+                argv_log.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let spec = AcpAgentSpec {
+            id: "codex".into(),
+            name: "Codex".into(),
+            program: Some(script.clone()),
+            args: vec![],
+            env: std::collections::HashMap::new(),
+            handshake_timeout: std::time::Duration::from_secs(5),
+            default_modes: vec![],
+            transport: crate::types::AcpTransport::CodexExecJson,
+        };
+        let mcp = vec![AcpMcpServer::http(
+            "astmora-core",
+            "http://127.0.0.1:4321/api/mcp",
+            Some("tok".into()),
+        )];
+
+        let req_fresh = AcpTurnRequest {
+            agent_id: "intelligence-hub".into(),
+            window_id: "main".into(),
+            acp_agent: "codex".into(),
+            cwd: dir.path().to_path_buf(),
+            prompt: "hello".into(),
+            bootstrap_prompt: None,
+            images: vec![],
+            existing_session_id: None,
+            read_only: false,
+            workspace_read_only: true,
+            remote_hands_only: false,
+            acp_mode: Some("full-access".into()),
+            acp_model: None,
+            mcp_servers: mcp,
+        };
+        run_codex_exec_json_turn(&script, &spec, &req_fresh, None, None)
+            .await
+            .unwrap();
+        let fresh_lines: Vec<String> = std::fs::read_to_string(&argv_log)
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert!(fresh_lines.windows(2).any(|w| w[0] == "-s" && w[1] == "read-only"));
+        assert!(!fresh_lines
+            .iter()
+            .any(|l| l == "--dangerously-bypass-approvals-and-sandbox"));
+        let disabled_line = fresh_lines
+            .iter()
+            .find(|l| l.starts_with("mcp_servers.astmora_core.disabled_tools="))
+            .expect("expected disabled_tools for astmora-core");
+        assert!(disabled_line.contains("\"hands_write\""));
+        assert!(disabled_line.contains("\"bash\""));
+        assert!(!disabled_line.contains("memory_write"));
+        assert!(!disabled_line.contains("schedule"));
+
+        let mut req_resume = req_fresh;
+        req_resume.existing_session_id = Some("thr-ro-1".into());
+        run_codex_exec_json_turn(&script, &spec, &req_resume, None, None)
+            .await
+            .unwrap();
+        let resume_lines: Vec<String> = std::fs::read_to_string(&argv_log)
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert!(resume_lines.iter().any(|l| l == "resume"));
+        assert!(resume_lines
+            .iter()
+            .any(|l| l == "sandbox_mode=\"read-only\""));
+        assert!(!resume_lines
+            .iter()
+            .any(|l| l == "--dangerously-bypass-approvals-and-sandbox"));
     }
 }

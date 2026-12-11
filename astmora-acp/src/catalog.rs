@@ -82,6 +82,13 @@ impl AcpCatalog {
             opt("auto", "自动执行"),
             opt("bypassPermissions", "完全访问"),
         ];
+        let grok_modes = vec![
+            opt("plan", "规划(只读)"),
+            opt("ask", "问答"),
+            opt("default", "默认"),
+            opt("agent", "自动执行"),
+            opt("code", "代码"),
+        ];
 
         let (claude_program, claude_transport) = match resolve_env_or_path(
             "ASTMORA_ACP_CLAUDE_BIN",
@@ -154,6 +161,20 @@ impl AcpCatalog {
                 default_modes: mcode_modes,
                 transport: AcpTransport::AcpStdio,
             },
+            AcpAgentSpec {
+                id: "grok".into(),
+                name: "Grok Build".into(),
+                program: resolve_env_or_path("ASTMORA_ACP_GROK_BIN", &["grok"]),
+                args: with_prefix_and_suffix(
+                    &["agent", "--no-leader"],
+                    env_args("ASTMORA_ACP_GROK_ARGS"),
+                    &["stdio"],
+                ),
+                env: HashMap::new(),
+                handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+                default_modes: grok_modes,
+                transport: AcpTransport::AcpStdio,
+            },
         ];
 
         if let Some(config_path) = resolve_custom_acp_config_path() {
@@ -186,6 +207,7 @@ impl AcpCatalog {
             "claude-code" | "claude_code" | "claudecode" => "claude",
             "codex-acp" | "codex_acp" => "codex",
             "minimax-code" | "minimax_code" | "minimaxcode" => "mcode",
+            "grok-build" | "grok_build" | "grokbuild" | "grok-cli" | "grok_cli" => "grok",
             other => other,
         };
         self.specs
@@ -212,6 +234,13 @@ fn opt(id: &str, name: &str) -> AcpOptionItem {
 fn with_prefix(prefix: &[&str], extra: Vec<String>) -> Vec<String> {
     let mut out: Vec<String> = prefix.iter().map(|s| (*s).to_owned()).collect();
     out.extend(extra);
+    out
+}
+
+fn with_prefix_and_suffix(prefix: &[&str], extra: Vec<String>, suffix: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = prefix.iter().map(|s| (*s).to_owned()).collect();
+    out.extend(extra);
+    out.extend(suffix.iter().map(|s| (*s).to_owned()));
     out
 }
 
@@ -389,6 +418,7 @@ fn candidate_search_dirs() -> Vec<PathBuf> {
     if let Some(home) = home_dir() {
         dirs.push(home.join(".local").join("bin"));
         dirs.push(home.join(".cargo").join("bin"));
+        dirs.push(home.join(".grok").join("bin"));
         #[cfg(windows)]
         {
             dirs.push(home.join("scoop").join("shims"));

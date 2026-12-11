@@ -2,6 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::Path,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use chrono::{DateTime, Utc};
@@ -12,14 +13,17 @@ use uuid::Uuid;
 
 use crate::{
     domain::{
-        is_hub_mind_session_id, is_triad_session_id, validate_id, AgentConfig, DomainError,
-        HistoryRow, HotSession, NewHistoryEntry, NewKernelMetric, SessionEngine, SessionEntry,
-        SessionKind, SessionStatus, HUB_AGENT_ID, MAIN_SESSION_ID, MIND_TACTICAL_SESSION_ID,
+        is_hub_mind_session_id, is_triad_session_id, validate_id, AgentConfig, BranchFactInput,
+        BranchMergeMode, BranchMergeStatus, DomainError, HistoryRow, HotSession, HubBrainRole,
+        HubForkRole, NewBranchMerge, NewHistoryEntry, NewKernelMetric, SessionEngine,
+        SessionEntry, SessionKind, SessionStatus, HUB_AGENT_ID, MAIN_SESSION_ID,
+        RETIRED_HUB_MIND_SESSION_IDS,
     },
     llm::{
         AcpEvent, AcpMcpServer, AcpPromptBlock, AcpTurnRequest, ImageAttachment, MessageRole,
         TokenUsage,
     },
+    memory::{MemoryKind, MemoryScope, MemoryTier, MemoryWriteOptions},
 };
 
 use super::{
@@ -57,6 +61,8 @@ const DEFAULT_FORK_REUSE_MAX_ENTRIES: usize = 40;
 const DEFAULT_FORK_REUSE_TTL_HOURS: i64 = 24;
 const COLD_ARCHIVE_HYDRATE_TAIL_ROWS: usize = 8;
 const COLD_ARCHIVE_SUMMARY_MAX_CHARS: usize = 2400;
+const INHERITED_PARENT_MAX_ENTRIES: usize = 12;
+const INHERITED_PARENT_MAX_TOKENS: usize = 4000;
 
 fn fork_reuse_max_entries() -> usize {
     std::env::var("ASTMORA_FORK_REUSE_MAX_ENTRIES")
@@ -80,6 +86,7 @@ fn is_reusable_fork_sid(sid: &str) -> bool {
         || trimmed == MAIN_SESSION_ID
         || is_triad_session_id(trimmed)
         || is_hub_mind_session_id(trimmed)
+        || RETIRED_HUB_MIND_SESSION_IDS.contains(&trimmed)
         || trimmed.starts_with("bg-")
         || trimmed.starts_with("compact-")
         || validate_id(trimmed).is_err()
@@ -184,6 +191,17 @@ pub(super) struct PendingForkCallback {
     pub finished_at: DateTime<Utc>,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct ExplicitBranchMerge {
+    pub role: HubForkRole,
+    pub status: BranchMergeStatus,
+    pub merge_mode: Option<BranchMergeMode>,
+    pub summary: String,
+    pub artifacts: Vec<String>,
+    pub facts: Vec<BranchFactInput>,
+    pub promote_memory: bool,
+}
+
 type ParentKey = (String, String);
 
 #[derive(Default)]
@@ -191,6 +209,7 @@ struct ForkRegistryState {
     records: HashMap<String, ForkRunRecord>,
     pending_callbacks: HashMap<ParentKey, Vec<PendingForkCallback>>,
     active_callback_workers: HashSet<ParentKey>,
+    explicit_branch_merges: HashMap<String, ExplicitBranchMerge>,
 }
 
 /// Thread-safe registry tracking active/recent Fork sub-sessions and coalescing background
@@ -204,6 +223,33 @@ impl ForkRegistry {
     pub fn register_started(&self, record: ForkRunRecord) {
         let mut guard = self.inner.lock().expect("fork registry poisoned");
         guard.records.insert(record.session_id.clone(), record);
+    }
+
+    pub fn record_explicit_merge(&self, session_id: &str, merge: ExplicitBranchMerge) {
+        let mut guard = self.inner.lock().expect("fork registry poisoned");
+        guard
+            .explicit_branch_merges
+            .insert(session_id.to_owned(), merge);
+    }
+
+    pub fn take_explicit_merge(&self, session_id: &str) -> Option<ExplicitBranchMerge> {
+        let mut guard = self.inner.lock().expect("fork registry poisoned");
+        guard.explicit_branch_merges.remove(session_id)
+    }
+
+    pub fn has_other_running_forks(
+        &self,
+        agent_id: &str,
+        parent_session_id: &str,
+        exclude_branch_sid: &str,
+    ) -> bool {
+        let guard = self.inner.lock().expect("fork registry poisoned");
+        guard.records.values().any(|r| {
+            r.agent_id == agent_id
+                && r.parent_session_id == parent_session_id
+                && r.session_id != exclude_branch_sid
+                && r.status == ForkRunStatus::Running
+        })
     }
 
     pub fn mark_finished(
@@ -322,7 +368,7 @@ impl ForkRegistry {
 }
 
 /// Resolves the target session for async background delegation / collaboration
-/// callbacks so `intelligence-hub/main` stays dedicated to human dialogue.
+/// callbacks; Hub callbacks default back to the calling session (or `main`).
 pub(super) fn resolve_async_callback_session(
     agent_id: &str,
     caller_session_id: &str,
@@ -340,18 +386,43 @@ pub(super) fn resolve_async_callback_session(
     if is_hub_mind_session_id(caller) {
         caller.to_owned()
     } else {
-        MIND_TACTICAL_SESSION_ID.to_owned()
+        MAIN_SESSION_ID.to_owned()
     }
 }
 
-pub(super) fn format_fork_callback_message(batch: &[PendingForkCallback]) -> String {
+/// Exact-prefix guard for durable fact dedupe / supersede: only an existing memory record whose
+/// content carries the exact `[key] ` prefix may be deduped or superseded. A fuzzy top-N recall hit
+/// that merely shares semantics (or belongs to a neighbouring key) must never be touched.
+fn durable_fact_prefix_hit(key: &str, existing_content: &str) -> bool {
+    let expected_prefix = format!("[{key}] ");
+    existing_content.trim_start().starts_with(&expected_prefix)
+}
+
+/// Determine the callback headline guidance for the session that will consume the message:
+/// `main` is the decision hub itself (no `directive_report` tool), while other hub mind
+/// sessions (e.g. `brain-ops`) must route structured reports through `directive_report`.
+fn is_main_callback_target(target_session_id: &str) -> bool {
+    target_session_id.trim() == MAIN_SESSION_ID
+}
+
+pub(super) fn format_fork_callback_message_for(
+    target_session_id: &str,
+    batch: &[PendingForkCallback],
+) -> String {
     let all_delegations = !batch.is_empty() && batch.iter().all(|i| i.from_agent_id.is_some());
     let mut sections = Vec::with_capacity(batch.len() + 1);
     if all_delegations {
-        sections.push(format!(
-            "[Delegation Completed] 以下 {} 个后台专家委派任务已完成交付，请整合结论并推进后续编排；仅在达成重要里程碑或需主人拍板时通过 `hub_publish_user_notice`（L1/L2）简明汇报：",
-            batch.len()
-        ));
+        if is_main_callback_target(target_session_id) {
+            sections.push(format!(
+                "[Delegation Completed] 以下 {} 个后台专家委派任务已完成交付，请直接整合结论并推进后续编排，随后向主人简洁汇报交付要点或直接推进下一步动作：",
+                batch.len()
+            ));
+        } else {
+            sections.push(format!(
+                "[Delegation Completed] 以下 {} 个后台专家委派任务已完成交付，请整合结论并推进后续编排；仅在达成重要里程碑或需主人拍板时通过 `directive_report` 向主脑提交结构化汇报：",
+                batch.len()
+            ));
+        }
     } else {
         sections.push(format!(
             "[Background Fork Completed] 以下 {} 个后台能力子会话已完成执行，请整合结论（如需下一能力串线接力可基于返回的产物路径继续 `session_open`，否则直接向用户简洁汇报）：",
@@ -486,10 +557,6 @@ impl Runtime {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
-        let keep_open = args
-            .get("keep_open")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
         let isolate_worktree = args
             .get("worktree")
             .and_then(Value::as_bool)
@@ -502,12 +569,57 @@ impl Runtime {
             .get("callback")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        let capability = args
+        let raw_capability = args
             .get("capability")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
+        let explicit_role = args
+            .get("role")
+            .and_then(Value::as_str)
+            .and_then(HubForkRole::parse);
+        let capability = match (explicit_role, raw_capability.as_deref()) {
+            (Some(role), cap) => Some(role.encode_capability(cap)),
+            (None, Some(cap)) => Some(cap.to_owned()),
+            (None, None) => None,
+        };
+        let resolved_role = explicit_role
+            .or_else(|| HubForkRole::from_capability(capability.as_deref()));
+        let keep_open = args
+            .get("keep_open")
+            .and_then(Value::as_bool)
+            .unwrap_or(agent.is_hub && background && resolved_role.is_some());
+        let inherit_context = args
+            .get("inherit_context")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let explicit_merge_mode = args
+            .get("merge_mode")
+            .and_then(Value::as_str)
+            .map(BranchMergeMode::parse);
+        let default_merge_mode = explicit_merge_mode.unwrap_or_else(|| {
+            if agent.is_hub && background && resolved_role.is_some() {
+                BranchMergeMode::Silent
+            } else {
+                BranchMergeMode::Report
+            }
+        });
+        let timeout_secs = args
+            .get("timeout_secs")
+            .and_then(Value::as_u64)
+            .map(|s| s.clamp(30, 600))
+            .or_else(|| {
+                if agent.is_hub {
+                    Some(
+                        resolved_role
+                            .unwrap_or(HubForkRole::General)
+                            .default_timeout_secs(),
+                    )
+                } else {
+                    None
+                }
+            });
         let dag_id = args
             .get("dag_id")
             .and_then(Value::as_str)
@@ -544,6 +656,8 @@ impl Runtime {
                 capability.as_deref(),
                 background,
                 keep_open,
+                inherit_context,
+                dag_id.as_deref(),
                 reuse_session_id,
             )
             .await
@@ -677,6 +791,9 @@ impl Runtime {
                         trace_owned,
                         dag_id_owned,
                         dag_node_id_owned,
+                        resolved_role,
+                        default_merge_mode,
+                        timeout_secs,
                     )
                     .await;
             });
@@ -685,7 +802,11 @@ impl Runtime {
                 "ok": true,
                 "session_id": sid_owned,
                 "engine": engine_raw,
+                "role": resolved_role.map(HubForkRole::as_str),
                 "capability": capability,
+                "inherit_context": inherit_context,
+                "merge_mode": default_merge_mode.as_str(),
+                "timeout_secs": timeout_secs,
                 "dag_id": dag_id,
                 "dag_node_id": dag_node_id,
                 "worktree_id": worktree_record.as_ref().map(|w| &w.id),
@@ -700,57 +821,83 @@ impl Runtime {
                 "reused_from_session_id": reuse_resolution.from_sid(),
                 "reuse_rejected_reason": reuse_resolution.rejected_reason(),
                 "next_step": if callback {
-                    "Launch any remaining independent parallel forks in this batch, then end your turn cleanly without polling `session_status` or editing overlapping files. Auto-callback will resume you as soon as each fork finishes."
+                    "Launch any remaining independent parallel forks in this batch, then end your turn cleanly without polling `session_status` or editing overlapping files. Completed forks auto-merge/callback cleanly."
                 } else {
                     "Use `session_status` later to inspect this fork's progress."
                 },
                 "message": if callback {
-                    "Capability sub-session started in background; you can reply to the user now or open parallel capability windows, and its summary will automatically flow back when finished."
+                    "Context Fork started in background; you can reply to the user now or open parallel forks, and its merged takeaway will return automatically."
                 } else {
-                    "Capability sub-session started in background without auto-callback; use `session_status` to check progress."
+                    "Context Fork started in background without auto-callback; use `session_status` to check progress."
                 },
             }));
         }
 
         // Synchronous inline fork execution (blocks current main turn until finished).
         let is_acp = matches!(engine, SessionEngine::Acp { .. });
-        let outcome: Result<String, String> = match engine {
-            SessionEngine::Api => self
-                .run_session_loop(
-                    agent,
-                    child,
-                    &effective_goal,
-                    Vec::new(),
-                    model_override.as_deref(),
-                    events.clone(),
-                    cancel_rx,
-                    1,
-                    collab_trace.clone(),
-                )
-                .await
-                .map(|o| o.content)
-                .map_err(|e| e.to_string()),
-            SessionEngine::Acp { agent_id: acp_id } => {
-                self.run_acp_fork(
-                    agent,
-                    &child,
-                    &acp_id,
-                    capability.as_deref(),
-                    &cwd,
-                    &effective_goal,
-                    model_override.as_deref(),
-                    read_only,
-                    acp_mode.as_deref(),
-                    keep_open,
-                    events.clone(),
-                    cancel_rx,
-                )
-                .await
+        let sync_exec = async {
+            match engine {
+                SessionEngine::Api => self
+                    .run_session_loop(
+                        agent,
+                        child,
+                        &effective_goal,
+                        Vec::new(),
+                        model_override.as_deref(),
+                        events.clone(),
+                        cancel_rx,
+                        1,
+                        collab_trace.clone(),
+                    )
+                    .await
+                    .map(|o| o.content)
+                    .map_err(|e| e.to_string()),
+                SessionEngine::Acp { agent_id: acp_id } => {
+                    self.run_acp_fork(
+                        agent,
+                        &child,
+                        &acp_id,
+                        capability.as_deref(),
+                        &cwd,
+                        &effective_goal,
+                        model_override.as_deref(),
+                        read_only,
+                        acp_mode.as_deref(),
+                        keep_open,
+                        events.clone(),
+                        cancel_rx,
+                    )
+                    .await
+                }
             }
         };
+        let outcome: Result<String, String> = if let Some(secs) = timeout_secs {
+            match tokio::time::timeout(Duration::from_secs(secs), sync_exec).await {
+                Ok(res) => res,
+                Err(_) => Err(format!("fork timed out after {secs}s")),
+            }
+        } else {
+            sync_exec.await
+        };
+        // Timeout teardown: the dropped future never sent a cancel signal and the ACP child
+        // process may still be alive. `cancel_rx` here belongs to the PARENT turn, so we must
+        // NOT call `stop` (that would kill the parent session); instead force-close the
+        // residual ACP child window below even when `keep_open == true`.
+        let timed_out = timeout_secs.is_some()
+            && outcome.is_err()
+            && outcome
+                .as_ref()
+                .map(|e| e.contains("timed out"))
+                .unwrap_or(false);
 
         if keep_open {
-            let _ = self.sessions.mark_closed(&agent.id, &sid).await;
+            if is_acp && timed_out {
+                // Residual ACP child process guard: even keep-open sessions are torn down on timeout.
+                self.acp.close_window(&agent.id, &sid).await;
+                let _ = self.sessions.close_and_remove(&agent.id, &sid).await;
+            } else {
+                let _ = self.sessions.mark_closed(&agent.id, &sid).await;
+            }
         } else {
             if is_acp {
                 self.acp.close_window(&agent.id, &sid).await;
@@ -799,6 +946,19 @@ impl Runtime {
                     "session_finished",
                     &json!({ "ok": true, "background": false, "capability": capability, "summary": summary }),
                 );
+                let _ = self
+                    .finalize_fork_merge(
+                        agent,
+                        &parent.id,
+                        &sid,
+                        resolved_role.unwrap_or(HubForkRole::General),
+                        true,
+                        &summary,
+                        default_merge_mode,
+                        dag_id.as_deref(),
+                        events.as_ref(),
+                    )
+                    .await;
                 self.publish_event(
                     &agent.id,
                     &events,
@@ -814,7 +974,10 @@ impl Runtime {
                     "ok": true,
                     "session_id": sid,
                     "engine": engine_raw,
+                    "role": resolved_role.map(HubForkRole::as_str),
                     "capability": capability,
+                    "inherit_context": inherit_context,
+                    "merge_mode": default_merge_mode.as_str(),
                     "dag_id": dag_id,
                     "dag_node_id": dag_node_id,
                     "worktree_id": worktree_record.as_ref().map(|w| &w.id),
@@ -857,6 +1020,19 @@ impl Runtime {
                     "session_finished",
                     &json!({ "ok": false, "background": false, "error": err }),
                 );
+                let _ = self
+                    .finalize_fork_merge(
+                        agent,
+                        &parent.id,
+                        &sid,
+                        resolved_role.unwrap_or(HubForkRole::General),
+                        false,
+                        &err,
+                        default_merge_mode,
+                        dag_id.as_deref(),
+                        events.as_ref(),
+                    )
+                    .await;
                 self.publish_event(
                     &agent.id,
                     &events,
@@ -989,11 +1165,18 @@ impl Runtime {
         capability: Option<&str>,
         background: bool,
         keep_open: bool,
+        inherit_context: bool,
+        dag_id: Option<&str>,
         reuse_session_id: Option<&str>,
     ) -> Result<(HotSession, ReuseResolution, String), String> {
         let create_fresh = |resolution: ReuseResolution| async {
             let sid = format!("fork-{}", &Uuid::new_v4().simple().to_string()[..8]);
             let now = Utc::now();
+            let (inherited_summary, inherited_entries) = if inherit_context {
+                self.build_inherited_context_snapshot(parent, dag_id)
+            } else {
+                (None, Vec::new())
+            };
             let child = HotSession {
                 id: sid,
                 agent_id: agent.id.clone(),
@@ -1004,6 +1187,8 @@ impl Runtime {
                 acp_device: parent.acp_device.clone(),
                 acp_host_device: None,
                 acp_session_id: None,
+                acp_pending_sync_seqs: Vec::new(),
+                acp_synced_guide_hash: None,
                 acp_mode: acp_mode.map(ToOwned::to_owned),
                 acp_model: model_override.map(ToOwned::to_owned),
                 acp_usage: None,
@@ -1014,10 +1199,10 @@ impl Runtime {
                 background,
                 keep_open,
                 status: SessionStatus::Active,
-                summary: None,
+                summary: inherited_summary,
                 watermark_seq: 0,
                 activated_tool_groups: Vec::new(),
-                entries: Vec::new(),
+                entries: inherited_entries,
                 created_at: now,
                 updated_at: now,
             };
@@ -1165,6 +1350,8 @@ impl Runtime {
             acp_device: parent.acp_device.clone(),
             acp_host_device: None,
             acp_session_id: None,
+            acp_pending_sync_seqs: Vec::new(),
+            acp_synced_guide_hash: None,
             acp_mode: acp_mode.map(ToOwned::to_owned),
             acp_model: model_override.map(ToOwned::to_owned),
             acp_usage: None,
@@ -1221,49 +1408,80 @@ impl Runtime {
         collab_trace: super::engine::CollabTrace,
         dag_id: Option<String>,
         dag_node_id: Option<String>,
+        resolved_role: Option<HubForkRole>,
+        default_merge_mode: BranchMergeMode,
+        timeout_secs: Option<u64>,
     ) {
         let sid = child.id.clone();
         let is_acp = matches!(engine, SessionEngine::Acp { .. });
-        let outcome: Result<String, String> = match engine {
-            SessionEngine::Api => self
-                .run_session_loop(
-                    &agent,
-                    child,
-                    &goal,
-                    Vec::new(),
-                    model_override.as_deref(),
-                    None,
-                    &mut fork_cancel_rx,
-                    1,
-                    collab_trace,
-                )
-                .await
-                .map(|o| o.content)
-                .map_err(|e| e.to_string()),
-            SessionEngine::Acp { agent_id: acp_id } => {
-                self.run_acp_fork(
-                    &agent,
-                    &child,
-                    &acp_id,
-                    capability.as_deref(),
-                    &cwd,
-                    &goal,
-                    model_override.as_deref(),
-                    read_only,
-                    acp_mode.as_deref(),
-                    keep_open,
-                    None,
-                    &mut fork_cancel_rx,
-                )
-                .await
+        let bg_exec = async {
+            match engine {
+                SessionEngine::Api => self
+                    .run_session_loop(
+                        &agent,
+                        child,
+                        &goal,
+                        Vec::new(),
+                        model_override.as_deref(),
+                        None,
+                        &mut fork_cancel_rx,
+                        1,
+                        collab_trace,
+                    )
+                    .await
+                    .map(|o| o.content)
+                    .map_err(|e| e.to_string()),
+                SessionEngine::Acp { agent_id: acp_id } => {
+                    self.run_acp_fork(
+                        &agent,
+                        &child,
+                        &acp_id,
+                        capability.as_deref(),
+                        &cwd,
+                        &goal,
+                        model_override.as_deref(),
+                        read_only,
+                        acp_mode.as_deref(),
+                        keep_open,
+                        None,
+                        &mut fork_cancel_rx,
+                    )
+                    .await
+                }
             }
         };
+        let outcome: Result<String, String> = if let Some(secs) = timeout_secs {
+            match tokio::time::timeout(Duration::from_secs(secs), bg_exec).await {
+                Ok(res) => res,
+                Err(_) => Err(format!("background fork timed out after {secs}s")),
+            }
+        } else {
+            bg_exec.await
+        };
+        // Timeout teardown: signal cancellation to the (possibly still-running) fork turn,
+        // then force-close any residual ACP child process below even when `keep_open == true`.
+        let timed_out = timeout_secs.is_some()
+            && outcome.is_err()
+            && outcome
+                .as_ref()
+                .map(|e| e.contains("timed out"))
+                .unwrap_or(false);
 
+        if timed_out {
+            // The dropped future never observed the deadline; ask the engine to stop now.
+            self.stop(&agent.id, &sid);
+        }
         self.clear_cancel(&agent.id, &sid, fork_turn_id);
         let was_cancelled = *fork_cancel_rx.borrow();
 
         if keep_open {
-            let _ = self.sessions.mark_closed(&agent.id, &sid).await;
+            if is_acp && timed_out {
+                // Residual ACP child process guard: even keep-open sessions are torn down on timeout.
+                self.acp.close_window(&agent.id, &sid).await;
+                let _ = self.sessions.close_and_remove(&agent.id, &sid).await;
+            } else {
+                let _ = self.sessions.mark_closed(&agent.id, &sid).await;
+            }
         } else {
             if is_acp {
                 self.acp.close_window(&agent.id, &sid).await;
@@ -1371,6 +1589,20 @@ impl Runtime {
             }
         };
 
+        let effective_merge_mode = self
+            .finalize_fork_merge(
+                &agent,
+                &parent_session_id,
+                &sid,
+                resolved_role.unwrap_or(HubForkRole::General),
+                ok && !was_cancelled,
+                &summary_text,
+                default_merge_mode,
+                dag_id.as_deref(),
+                None,
+            )
+            .await;
+
         self.publish_event(
             &agent.id,
             &None,
@@ -1398,6 +1630,15 @@ impl Runtime {
             summary: summary_text,
             finished_at,
         };
+        if effective_merge_mode == BranchMergeMode::Silent && ok {
+            if let Err(err) = self
+                .inject_callback_batch_entry(&agent.id, &parent_session_id, &[item], None, true)
+                .await
+            {
+                tracing::warn!(%err, agent_id = %agent.id, %parent_session_id, "failed silent branch merge fold");
+            }
+            return;
+        }
         self.enqueue_parent_callback(&agent.id, &parent_session_id, item);
     }
 
@@ -1424,6 +1665,673 @@ impl Runtime {
         }
     }
 
+    pub(super) fn shared_memory_scope(
+        agent_id: &str,
+        parent_session_id: &str,
+        task_id: Option<&str>,
+    ) -> String {
+        if let Some(tid) = task_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("global"))
+        {
+            if tid.contains(':') {
+                tid.to_owned()
+            } else {
+                format!("{agent_id}:{tid}")
+            }
+        } else {
+            format!("{agent_id}:{parent_session_id}")
+        }
+    }
+
+    pub(super) fn resolve_shared_scope_parent(agent: &AgentConfig, session: &HotSession) -> String {
+        if agent.is_hub {
+            if session.kind == SessionKind::Fork {
+                match session.parent_session_id.as_deref() {
+                    Some(p) if is_hub_mind_session_id(p) => MAIN_SESSION_ID.to_owned(),
+                    Some(p) => p.to_owned(),
+                    None => MAIN_SESSION_ID.to_owned(),
+                }
+            } else if is_hub_mind_session_id(&session.id) {
+                MAIN_SESSION_ID.to_owned()
+            } else {
+                session.id.clone()
+            }
+        } else {
+            session
+                .parent_session_id
+                .as_deref()
+                .unwrap_or(&session.id)
+                .to_owned()
+        }
+    }
+
+    pub(super) fn build_inherited_context_snapshot(
+        &self,
+        parent: &HotSession,
+        task_id: Option<&str>,
+    ) -> (Option<String>, Vec<SessionEntry>) {
+        // Keep clean conversational turns only: drops raw Tool outputs and tool-call-only
+        // Assistant stubs (including parent-only tools or in-flight `session_open`).
+        let conversational: Vec<SessionEntry> = parent
+            .entries
+            .iter()
+            .filter(|e| {
+                (e.role == MessageRole::User
+                    && e.tool_call_id.is_none()
+                    && !e.content.trim().is_empty())
+                    || (e.role == MessageRole::Assistant && !e.content.trim().is_empty())
+            })
+            .cloned()
+            .map(|mut cloned| {
+                cloned.tool_calls.clear();
+                cloned.responses_output.clear();
+                cloned
+            })
+            .collect();
+
+        let tail_offset = conversational.len().saturating_sub(INHERITED_PARENT_MAX_ENTRIES);
+        let tail = &conversational[tail_offset..];
+        let aligned_start = tail
+            .iter()
+            .position(|e| e.role == MessageRole::User && e.tool_call_id.is_none())
+            .unwrap_or(0);
+
+        let mut inherited_entries: Vec<SessionEntry> = tail[aligned_start..].to_vec();
+
+        let estimate_entry_tokens = |e: &SessionEntry| -> usize { e.content.len() / 4 + 8 };
+
+        while inherited_entries
+            .iter()
+            .map(estimate_entry_tokens)
+            .sum::<usize>()
+            > INHERITED_PARENT_MAX_TOKENS
+            && inherited_entries.len() > 1
+        {
+            if let Some(next_user) = inherited_entries
+                .iter()
+                .enumerate()
+                .skip(1)
+                .find(|(_, e)| e.role == MessageRole::User && e.tool_call_id.is_none())
+                .map(|(idx, _)| idx)
+            {
+                inherited_entries.drain(..next_user);
+            } else {
+                break;
+            }
+        }
+        while inherited_entries
+            .iter()
+            .map(estimate_entry_tokens)
+            .sum::<usize>()
+            > INHERITED_PARENT_MAX_TOKENS
+            && !inherited_entries.is_empty()
+        {
+            inherited_entries.remove(0);
+        }
+
+        let mut summary_parts: Vec<String> = Vec::new();
+        if let Some(ps) = parent
+            .summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            summary_parts.push(truncate_cold_summary(ps, COLD_ARCHIVE_SUMMARY_MAX_CHARS));
+        }
+
+        let scope_parent =
+            if parent.agent_id == HUB_AGENT_ID && is_hub_mind_session_id(&parent.id) {
+                MAIN_SESSION_ID
+            } else {
+                parent.id.as_str()
+            };
+        let base_scope = Self::shared_memory_scope(&parent.agent_id, scope_parent, None);
+        let mut fact_lines: Vec<String> = Vec::new();
+        let mut seen_keys: HashSet<String> = HashSet::new();
+        if let Some(tid) = task_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("global"))
+        {
+            let task_scope = Self::shared_memory_scope(&parent.agent_id, scope_parent, Some(tid));
+            if let Ok(task_facts) = self.shared_memory.list_facts(&task_scope, 20) {
+                for f in task_facts {
+                    if seen_keys.insert(f.fact_key.clone()) {
+                        let tag = if f.durable { " [durable]" } else { "" };
+                        fact_lines.push(format!("- `{}`{}: {}", f.fact_key, tag, f.value));
+                    }
+                }
+            }
+        }
+        if let Ok(global_facts) = self.shared_memory.list_facts(&base_scope, 15) {
+            for f in global_facts {
+                if seen_keys.insert(f.fact_key.clone()) {
+                    let tag = if f.durable { " [durable]" } else { "" };
+                    fact_lines.push(format!("- `{}`{}: {}", f.fact_key, tag, f.value));
+                }
+            }
+        }
+        if !fact_lines.is_empty() {
+            summary_parts.push(format!(
+                "<shared_memory>\n{}\n</shared_memory>",
+                fact_lines.join("\n")
+            ));
+        }
+
+        let inherited_summary = if summary_parts.is_empty() {
+            None
+        } else {
+            Some(truncate_cold_summary(
+                &summary_parts.join("\n\n"),
+                COLD_ARCHIVE_SUMMARY_MAX_CHARS + 1200,
+            ))
+        };
+        (inherited_summary, inherited_entries)
+    }
+
+    pub(super) async fn exec_shared_memory(
+        &self,
+        agent: &AgentConfig,
+        session: &HotSession,
+        args: &Value,
+    ) -> ToolExecutionOutput {
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("list")
+            .trim()
+            .to_ascii_lowercase();
+        let parent_sid = Self::resolve_shared_scope_parent(agent, session);
+        let task_id = args.get("task_id").and_then(Value::as_str);
+        let scope = Self::shared_memory_scope(&agent.id, &parent_sid, task_id);
+
+        match action.as_str() {
+            "put" => {
+                let Some(key) = args
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return ToolExecutionOutput::err("missing required parameter: key");
+                };
+                let Some(value) = args
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return ToolExecutionOutput::err("missing required parameter: value");
+                };
+                let durable = args
+                    .get("durable")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                match self
+                    .shared_memory
+                    .upsert_fact(&scope, key, value, &session.id, durable)
+                {
+                    Ok(rec) => ToolExecutionOutput::ok_json(json!({
+                        "ok": true,
+                        "action": "put",
+                        "fact": rec,
+                    })),
+                    Err(e) => ToolExecutionOutput::err(e.to_string()),
+                }
+            }
+            "get" => {
+                let Some(key) = args
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return ToolExecutionOutput::err("missing required parameter: key");
+                };
+                match self.shared_memory.get_fact(&scope, key) {
+                    Ok(rec) => ToolExecutionOutput::ok_json(json!({
+                        "ok": true,
+                        "action": "get",
+                        "scope": scope,
+                        "fact": rec,
+                    })),
+                    Err(e) => ToolExecutionOutput::err(e.to_string()),
+                }
+            }
+            "list" => {
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .map(|n| n.clamp(1, 100) as usize)
+                    .unwrap_or(30);
+                match self.shared_memory.list_facts(&scope, limit) {
+                    Ok(facts) => ToolExecutionOutput::ok_json(json!({
+                        "ok": true,
+                        "action": "list",
+                        "scope": scope,
+                        "count": facts.len(),
+                        "facts": facts,
+                    })),
+                    Err(e) => ToolExecutionOutput::err(e.to_string()),
+                }
+            }
+            "delete" => {
+                let Some(key) = args
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return ToolExecutionOutput::err("missing required parameter: key");
+                };
+                match self.shared_memory.delete_fact(&scope, key) {
+                    Ok(deleted) => ToolExecutionOutput::ok_json(json!({
+                        "ok": true,
+                        "action": "delete",
+                        "scope": scope,
+                        "key": key,
+                        "deleted": deleted,
+                    })),
+                    Err(e) => ToolExecutionOutput::err(e.to_string()),
+                }
+            }
+            other => ToolExecutionOutput::err(format!(
+                "invalid shared_memory action '{other}' (expected put|get|list|delete)"
+            )),
+        }
+    }
+
+    pub(super) async fn exec_branch_merge(
+        &self,
+        agent: &AgentConfig,
+        session: &HotSession,
+        args: &Value,
+        events: Option<&mpsc::UnboundedSender<RuntimeEvent>>,
+    ) -> ToolExecutionOutput {
+        let Some(summary) = args
+            .get("summary")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+        else {
+            return ToolExecutionOutput::err("missing required parameter: summary");
+        };
+        let fork_role = HubForkRole::from_capability(session.capability.as_deref())
+            .unwrap_or(HubForkRole::General);
+        let status = args
+            .get("status")
+            .and_then(Value::as_str)
+            .map(BranchMergeStatus::parse)
+            .unwrap_or(BranchMergeStatus::Done);
+        let merge_mode = args
+            .get("merge_mode")
+            .and_then(Value::as_str)
+            .map(BranchMergeMode::parse);
+        let artifacts: Vec<String> = args
+            .get("artifacts")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let promote_memory = args
+            .get("promote_memory")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let parent_sid = Self::resolve_shared_scope_parent(agent, session);
+        let mut facts: Vec<BranchFactInput> = Vec::new();
+        if let Some(arr) = args.get("facts").and_then(Value::as_array) {
+            for item in arr {
+                let Some(key) = item
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let Some(value) = item
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let durable = item
+                    .get("durable")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let fact_task_id = item.get("task_id").and_then(Value::as_str);
+                let scope = Self::shared_memory_scope(&agent.id, &parent_sid, fact_task_id);
+                let _ = self
+                    .shared_memory
+                    .upsert_fact(&scope, key, value, &session.id, durable);
+                facts.push(BranchFactInput {
+                    key: key.to_owned(),
+                    value: value.to_owned(),
+                    durable,
+                });
+            }
+        }
+
+        self.forks.record_explicit_merge(
+            &session.id,
+            ExplicitBranchMerge {
+                role: fork_role,
+                status,
+                merge_mode,
+                summary: summary.clone(),
+                artifacts: artifacts.clone(),
+                facts: facts.clone(),
+                promote_memory,
+            },
+        );
+        let _ = self.complete_window_focus(&agent.id, &session.id, Some(&summary), events);
+
+        ToolExecutionOutput {
+            ok: true,
+            content: json!({
+                "ok": true,
+                "merged": true,
+                "role": fork_role.as_str(),
+                "status": status.as_str(),
+                "facts_merged": facts.len(),
+                "artifacts": artifacts,
+                "summary": summary,
+            })
+            .to_string(),
+            images: Vec::new(),
+            tool_path: None,
+            tool_paths: Vec::new(),
+            fork_done_summary: Some(summary),
+            compact_applied: None,
+            error_code: None,
+            spilled_path: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finalize_fork_merge(
+        &self,
+        agent: &AgentConfig,
+        parent_session_id: &str,
+        branch_session_id: &str,
+        default_role: HubForkRole,
+        ok: bool,
+        outcome_summary: &str,
+        default_merge_mode: BranchMergeMode,
+        dag_id: Option<&str>,
+        events: Option<&mpsc::UnboundedSender<RuntimeEvent>>,
+    ) -> BranchMergeMode {
+        let explicit = self.forks.take_explicit_merge(branch_session_id);
+        let role = explicit.as_ref().map(|e| e.role).unwrap_or(default_role);
+        let status = match explicit.as_ref() {
+            Some(_e) if !ok => BranchMergeStatus::Failed,
+            Some(e) => e.status,
+            None if ok => BranchMergeStatus::Done,
+            None => BranchMergeStatus::Failed,
+        };
+        let summary = explicit
+            .as_ref()
+            .map(|e| e.summary.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| outcome_summary.trim().to_owned());
+        let artifacts = explicit
+            .as_ref()
+            .map(|e| e.artifacts.clone())
+            .unwrap_or_default();
+        let facts = explicit
+            .as_ref()
+            .map(|e| e.facts.clone())
+            .unwrap_or_default();
+        let promote_memory = explicit.as_ref().is_some_and(|e| e.promote_memory);
+
+        let effective_merge_mode = if status == BranchMergeStatus::Failed {
+            BranchMergeMode::Report
+        } else {
+            explicit
+                .as_ref()
+                .and_then(|e| e.merge_mode)
+                .unwrap_or(default_merge_mode)
+        };
+
+        if !agent.is_hub {
+            return effective_merge_mode;
+        }
+
+        let (consolidation_triggered, consolidation_reason) = self
+            .evaluate_and_run_memory_consolidation(
+                agent,
+                parent_session_id,
+                branch_session_id,
+                role,
+                status,
+                effective_merge_mode,
+                &summary,
+                &artifacts,
+                &facts,
+                promote_memory,
+                dag_id,
+            )
+            .await;
+
+        let _ = self.archive.record_event(
+            &agent.id,
+            branch_session_id,
+            "branch_merged",
+            &json!({
+                "parent_session_id": parent_session_id,
+                "role": role.as_str(),
+                "status": status.as_str(),
+                "merge_mode": effective_merge_mode.as_str(),
+                "facts_count": facts.len(),
+                "artifacts_count": artifacts.len(),
+                "consolidation_triggered": consolidation_triggered,
+                "consolidation_reason": consolidation_reason,
+            }),
+        );
+        self.publish_event(
+            &agent.id,
+            &events.cloned(),
+            RuntimeEvent::BranchMerged {
+                parent_session_id: parent_session_id.to_owned(),
+                branch_session_id: branch_session_id.to_owned(),
+                role: Some(role.as_str().to_owned()),
+                status: status.as_str().to_owned(),
+                merge_mode: effective_merge_mode.as_str().to_owned(),
+                summary,
+                artifacts,
+                consolidation_triggered,
+                consolidation_reason,
+            },
+        );
+
+        effective_merge_mode
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn evaluate_and_run_memory_consolidation(
+        &self,
+        agent: &AgentConfig,
+        parent_session_id: &str,
+        branch_session_id: &str,
+        role: HubForkRole,
+        status: BranchMergeStatus,
+        merge_mode: BranchMergeMode,
+        summary: &str,
+        artifacts: &[String],
+        facts: &[BranchFactInput],
+        promote_memory: bool,
+        dag_id: Option<&str>,
+    ) -> (bool, Option<String>) {
+        // Condition B (0-token durable fact sync + conflict supersede).
+        let durable_candidates: Vec<&BranchFactInput> = if promote_memory {
+            facts.iter().take(8).collect()
+        } else {
+            facts.iter().filter(|f| f.durable).take(8).collect()
+        };
+        if !durable_candidates.is_empty() {
+            let mem_scope = MemoryScope::Agent(agent.id.clone());
+            let allowed_scopes = [mem_scope.as_key()];
+            for fact in durable_candidates {
+                let key = fact.key.trim();
+                let val = fact.value.trim();
+                if key.is_empty() || val.is_empty() {
+                    continue;
+                }
+                // Precision prefix guard: a fuzzy top-1 recall hit that merely shares semantics
+                // (or the value of a different fact) must NEVER be superseded. Only an existing
+                // record whose content carries the exact `[key] ` prefix may be deduped/superseded.
+                let prefixed_hit = self
+                    .memory
+                    .recall(key, Some(&allowed_scopes), 5)
+                    .ok()
+                    .and_then(|hits| {
+                        hits.into_iter()
+                            .find(|existing| durable_fact_prefix_hit(key, &existing.content))
+                    });
+                let content = format!("[{key}] {val}");
+                let (skip_write, existing_id) = match prefixed_hit {
+                    Some(existing) if existing.content.trim() == content.trim() => (true, None),
+                    Some(existing) => (false, Some(existing.id)),
+                    None => (false, None),
+                };
+                if skip_write {
+                    continue;
+                }
+                let opts = MemoryWriteOptions {
+                    pinned: Some(false),
+                    supersede_id: existing_id,
+                    origin: Some("branch_merge".to_owned()),
+                    ..Default::default()
+                };
+                let _ = self.memory.write_memory_with_options(
+                    &mem_scope,
+                    MemoryKind::Fact,
+                    &content,
+                    MemoryTier::Hot,
+                    opts,
+                );
+            }
+        }
+
+        let prior_unconsolidated = self
+            .shared_memory
+            .count_unconsolidated_merges(&agent.id, parent_session_id);
+        let next_unconsolidated = prior_unconsolidated + 1;
+
+        let _ = self.shared_memory.record_merge(NewBranchMerge {
+            agent_id: agent.id.clone(),
+            parent_session_id: parent_session_id.to_owned(),
+            branch_session_id: branch_session_id.to_owned(),
+            role: role.as_str().to_owned(),
+            status,
+            merge_mode,
+            summary: summary.to_owned(),
+            facts: facts.to_vec(),
+            artifacts: artifacts.to_vec(),
+        });
+
+        // Condition A (0-token threshold check before spawning heavy compaction).
+        let parent_tokens = if parent_session_id == MAIN_SESSION_ID {
+            self.sessions
+                .load_or_create_main(&agent.id)
+                .await
+                .map(|s| s.estimated_tokens())
+                .unwrap_or(0)
+        } else if agent.id == HUB_AGENT_ID && is_hub_mind_session_id(parent_session_id) {
+            self.sessions
+                .load_or_create_hub_mind(&agent.id, parent_session_id)
+                .await
+                .map(|s| s.estimated_tokens())
+                .unwrap_or(0)
+        } else {
+            self.sessions
+                .get(&agent.id, parent_session_id)
+                .await
+                .map(|s| s.estimated_tokens())
+                .unwrap_or(0)
+        };
+        let soft_threshold = self.compact_policy.soft_threshold_tokens().max(1);
+        let context_pressure =
+            parent_tokens.saturating_mul(100) >= soft_threshold.saturating_mul(75);
+        let merge_backlog = next_unconsolidated >= 5;
+
+        let reason = match (context_pressure, merge_backlog) {
+            (true, true) => Some(format!(
+                "context_75pct({parent_tokens}/{soft_threshold})+merges({next_unconsolidated})"
+            )),
+            (true, false) => Some(format!("context_75pct({parent_tokens}/{soft_threshold})")),
+            (false, true) => Some(format!("unconsolidated_merges({next_unconsolidated})")),
+            (false, false) => None,
+        };
+
+        let Some(reason) = reason else {
+            return (false, None);
+        };
+
+        let _ = self.shared_memory.mark_merges_consolidated(
+            &agent.id,
+            parent_session_id,
+            &reason,
+        );
+
+        if !self.forks.has_other_running_forks(
+            &agent.id,
+            parent_session_id,
+            branch_session_id,
+        ) {
+            let scope_parent =
+                if agent.id == HUB_AGENT_ID && is_hub_mind_session_id(parent_session_id) {
+                    MAIN_SESSION_ID
+                } else {
+                    parent_session_id
+                };
+            let shared_busy = scope_parent != parent_session_id
+                && self
+                    .forks
+                    .has_other_running_forks(&agent.id, scope_parent, branch_session_id);
+            if !shared_busy {
+                let base_scope = Self::shared_memory_scope(&agent.id, scope_parent, None);
+                let _ = self.shared_memory.prune_ephemeral_facts(&base_scope);
+                if let Some(tid) = dag_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("global"))
+                {
+                    let task_scope = Self::shared_memory_scope(&agent.id, scope_parent, Some(tid));
+                    let _ = self.shared_memory.prune_ephemeral_facts(&task_scope);
+                }
+            }
+        }
+
+        let rt = self.clone();
+        let aid = agent.id.clone();
+        let psid = parent_session_id.to_owned();
+        let reason_owned = reason.clone();
+        tokio::spawn(async move {
+            let _ = rt
+                .schedule_compact_task(
+                    &aid,
+                    &psid,
+                    "branch_merge",
+                    None,
+                    Some(&reason_owned),
+                    None,
+                )
+                .await;
+        });
+
+        (true, Some(reason))
+    }
+
     /// Persist any queued background fork completions straight into the parent session (hot JSON +
     /// SQLite archive) without starting a separate LLM turn. Returns the formatted callback text
     /// when callbacks were flushed so stateful ACP sessions can prepend it to the incremental turn.
@@ -1438,7 +2346,7 @@ impl Runtime {
             return Ok(None);
         }
         let formatted = self
-            .inject_callback_batch_entry(agent_id, parent_session_id, &batch, events)
+            .inject_callback_batch_entry(agent_id, parent_session_id, &batch, events, false)
             .await?;
         Ok(Some(formatted))
     }
@@ -1449,6 +2357,7 @@ impl Runtime {
         parent_session_id: &str,
         batch: &[PendingForkCallback],
         events: Option<&mpsc::UnboundedSender<RuntimeEvent>>,
+        mark_acp_pending: bool,
     ) -> Result<String, DomainError> {
         let session = if parent_session_id == MAIN_SESSION_ID {
             self.sessions.load_or_create_main(agent_id).await?
@@ -1459,7 +2368,7 @@ impl Runtime {
         } else {
             self.sessions.get(agent_id, parent_session_id).await?
         };
-        let message = format_fork_callback_message(batch);
+        let message = format_fork_callback_message_for(parent_session_id, batch);
         let now = Utc::now();
         let seq = self.archive.append(&NewHistoryEntry {
             agent_id,
@@ -1474,26 +2383,29 @@ impl Runtime {
             tool_path: None,
             created_at: now,
         })?;
-        self.sessions
-            .append_entries(
-                agent_id,
-                &session.id,
-                vec![SessionEntry {
-                    seq,
-                    role: MessageRole::User,
-                    content: message.clone(),
-                    thinking: None,
-                    images: Vec::new(),
-                    tool_calls: Vec::new(),
-                    tool_call_id: None,
-                    tool_name: None,
-                    tool_path: None,
-                    tool_paths: Vec::new(),
-                    responses_output: Vec::new(),
-                    created_at: now,
-                }],
-            )
-            .await?;
+        let callback_entries = vec![SessionEntry {
+            seq,
+            role: MessageRole::User,
+            content: message.clone(),
+            thinking: None,
+            images: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+            tool_path: None,
+            tool_paths: Vec::new(),
+            responses_output: Vec::new(),
+            created_at: now,
+        }];
+        if mark_acp_pending {
+            self.sessions
+                .append_out_of_band_entries(agent_id, &session.id, callback_entries)
+                .await?;
+        } else {
+            self.sessions
+                .append_entries(agent_id, &session.id, callback_entries)
+                .await?;
+        }
         let fork_ids: Vec<String> = batch.iter().map(|b| b.session_id.clone()).collect();
         let _ = self.archive.record_event(
             agent_id,
@@ -1552,7 +2464,7 @@ impl Runtime {
                 // A user turn is already queued behind us: fold the callback into hot session
                 // history directly and hand control straight to the waiting user turn!
                 if let Err(err) = self
-                    .inject_callback_batch_entry(&agent.id, &parent_session_id, &batch, None)
+                    .inject_callback_batch_entry(&agent.id, &parent_session_id, &batch, None, true)
                     .await
                 {
                     tracing::warn!(%err, %agent_id, %parent_session_id, "failed injecting queued fork callback");
@@ -1583,7 +2495,7 @@ impl Runtime {
             };
 
             let fork_ids: Vec<String> = batch.iter().map(|b| b.session_id.clone()).collect();
-            let callback_prompt = format_fork_callback_message(&batch);
+            let callback_prompt = format_fork_callback_message_for(&parent_session_id, &batch);
             let _ = self.archive.record_event(
                 &agent.id,
                 &parent_session_id,
@@ -1744,10 +2656,15 @@ impl Runtime {
             .context
             .build_acp_fork_prompt_for_session(agent, session, goal, capability)
             .unwrap_or_else(|_| goal.to_owned());
+        let hub_fork_read_only = agent.is_hub
+            && HubForkRole::from_capability(capability.or(session.capability.as_deref()))
+                .is_some_and(HubForkRole::is_read_only);
+        let effective_cap_for_mcp =
+            HubForkRole::plugin_capability(capability).or_else(|| HubForkRole::plugin_capability(session.capability.as_deref()));
         let mcp_servers = self.resolve_acp_mcp_servers_for_turn(
             &agent.id,
             session_id,
-            capability,
+            effective_cap_for_mcp,
             is_split_hands,
             hands_device.as_deref(),
             read_only,
@@ -1762,6 +2679,7 @@ impl Runtime {
             images: Vec::<AcpPromptBlock>::new(),
             existing_session_id: None,
             read_only,
+            workspace_read_only: hub_fork_read_only,
             remote_hands_only: is_split_hands,
             acp_mode: acp_mode.map(ToOwned::to_owned),
             acp_model: model_override.map(ToOwned::to_owned),
@@ -1950,9 +2868,43 @@ impl Runtime {
         } else {
             session.acp_session_id.clone()
         };
+        let delivered_pending_seqs = session.acp_pending_sync_seqs.clone();
+        let mut pending_entries: Vec<&SessionEntry> =
+            if existing_session_id.is_some() && !delivered_pending_seqs.is_empty() {
+                session
+                    .entries
+                    .iter()
+                    .filter(|e| e.seq != user_seq && delivered_pending_seqs.contains(&e.seq))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        pending_entries.sort_by_key(|e| e.seq);
 
-        let mut incremental_prompt =
-            ContextManager::build_acp_incremental_prompt(user_message, flushed_callbacks);
+        let mut incremental_prompt = ContextManager::build_acp_incremental_prompt_with_out_of_band(
+            user_message,
+            flushed_callbacks,
+            &pending_entries,
+        );
+        // API <-> ACP live parity: hot-sync updated `GUIDE.md`, agent display name, and Hub
+        // constitution (`COMPANION_MEMORY.md` + `VISION_ROADMAP.md` Charter) into already-open
+        // ACP sessions once per hash change (zero extra tokens on subsequent unchanged turns).
+        let live_guide_bundle =
+            crate::runtime::guide::build_live_guide_sync_bundle(agent, &self.workspace_root);
+        let live_guide_hash = live_guide_bundle.as_ref().map(|(h, _)| h.clone());
+        if let Some((ref hash, ref bundle_md)) = live_guide_bundle {
+            if existing_session_id.is_some()
+                && session.acp_synced_guide_hash.as_deref() != Some(hash.as_str())
+            {
+                incremental_prompt = format!(
+                    "<system-guide-sync hash=\"{hash}\">\n\
+                     以下为最新生效的智能体身份、工作指南（GUIDE.md）与宪章/陪伴记忆，从本轮起立即生效并覆盖此前旧设定：\n\n\
+                     {bundle_md}\n\
+                     </system-guide-sync>\n\n\
+                     {incremental_prompt}"
+                );
+            }
+        }
         let mut bootstrap_prompt = self.context.build_acp_bootstrap_prompt(
             agent,
             &session,
@@ -1981,9 +2933,24 @@ impl Runtime {
                 }
             }
         }
+        // API <-> ACP 0-Token Conditional Reasoning Chain parity (`<context-route-hint>` + fast-path recall skip)
+        let route_decision = if live_guide_bundle.is_some() {
+            crate::runtime::guide::classify_context_route(&session, user_message)
+        } else {
+            None
+        };
+        let skip_recall_for_fast_path = route_decision
+            .as_ref()
+            .map(|d| d.skip_pre_turn_recall)
+            .unwrap_or(false);
+        if let Some(ref decision) = route_decision {
+            incremental_prompt.push_str(&format!("\n\n{}", decision.hint_xml));
+            bootstrap_prompt.push_str(&format!("\n\n{}", decision.hint_xml));
+        }
         let mut mind_recall_ms: u64 = 0;
         let mut mind_hits: usize = 0;
-        if matches!(session.kind, SessionKind::Main | SessionKind::Background)
+        if !skip_recall_for_fast_path
+            && matches!(session.kind, SessionKind::Main | SessionKind::Background)
             && !user_message.trim().is_empty()
         {
             let (recall_opt, elapsed_ms, hits) = self
@@ -1995,6 +2962,29 @@ impl Runtime {
                 incremental_prompt.push_str(&format!("\n\n{recall_tail}"));
                 bootstrap_prompt.push_str(&format!("\n\n{recall_tail}"));
             }
+        }
+        let hub_brain = if agent.is_hub {
+            HubBrainRole::from_session_id(&session.id)
+        } else {
+            None
+        };
+        let hub_fork_role = if agent.is_hub && session.kind == SessionKind::Fork {
+            HubForkRole::from_capability(session.capability.as_deref())
+        } else {
+            None
+        };
+        let is_hub_main_session = agent.is_hub && session.kind == SessionKind::Main;
+        let workspace_read_only = is_hub_main_session
+            || matches!(hub_brain, Some(HubBrainRole::Ops))
+            || hub_fork_role.is_some_and(HubForkRole::is_read_only);
+        if is_hub_main_session {
+            incremental_prompt.push_str(
+                "\n\n<hub-main-guard>\n\
+                 You are running in intelligence-hub main session (local workspace write/shell disabled). \
+                 Read-only inspection and Astmora MCP orchestration are allowed; launch quick work via `session_open` \
+                 or delegate specialist tasks via `mcp_call(action=\"call_host\", tool_name=\"hub_orchestrate\"|\"hub_queue\")`.\n\
+                 </hub-main-guard>",
+            );
         }
         let acp_images: Vec<AcpPromptBlock> = user_images
             .into_iter()
@@ -2113,6 +3103,7 @@ impl Runtime {
             images: acp_images,
             existing_session_id,
             read_only: session_read_only,
+            workspace_read_only,
             remote_hands_only: is_split_hands,
             acp_mode: effective_mode,
             acp_model: effective_model,
@@ -2221,6 +3212,18 @@ impl Runtime {
             .sessions
             .set_acp_host_device(&agent.id, &session.id, target_device)
             .await;
+        if !delivered_pending_seqs.is_empty() {
+            let _ = self
+                .sessions
+                .clear_acp_pending_sync_seqs(&agent.id, &session.id, &delivered_pending_seqs)
+                .await;
+        }
+        if live_guide_hash.is_some() {
+            let _ = self
+                .sessions
+                .set_acp_synced_guide_hash(&agent.id, &session.id, live_guide_hash)
+                .await;
+        }
 
         let recorded_model = outcome
             .current_model
@@ -2838,22 +3841,39 @@ fn build_cold_hydrated_context(
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_async_callback_session;
-    use crate::domain::{HUB_AGENT_ID, MAIN_SESSION_ID, MIND_OPS_SESSION_ID, MIND_STRATEGY_SESSION_ID, MIND_TACTICAL_SESSION_ID};
+    use super::{
+        durable_fact_prefix_hit, format_fork_callback_message_for, resolve_async_callback_session,
+        PendingForkCallback,
+    };
+    use crate::domain::{BRAIN_OPS_SESSION_ID, HUB_AGENT_ID, MAIN_SESSION_ID};
+    use chrono::Utc;
+
+    fn delegation_callback() -> PendingForkCallback {
+        PendingForkCallback {
+            session_id: "bg-test".to_owned(),
+            engine: "internal".to_owned(),
+            capability: None,
+            from_agent_id: Some("proj-astmora".to_owned()),
+            goal: "收口 Core 层".to_owned(),
+            ok: true,
+            summary: "已完成".to_owned(),
+            finished_at: Utc::now(),
+        }
+    }
 
     #[test]
-    fn resolve_async_callback_session_routes_hub_away_from_main_by_default() {
+    fn resolve_async_callback_session_routes_hub_to_caller_or_main() {
         assert_eq!(
             resolve_async_callback_session(HUB_AGENT_ID, MAIN_SESSION_ID, None),
-            MIND_TACTICAL_SESSION_ID
+            MAIN_SESSION_ID
         );
         assert_eq!(
-            resolve_async_callback_session(HUB_AGENT_ID, MIND_OPS_SESSION_ID, None),
-            MIND_OPS_SESSION_ID
+            resolve_async_callback_session(HUB_AGENT_ID, BRAIN_OPS_SESSION_ID, None),
+            BRAIN_OPS_SESSION_ID
         );
         assert_eq!(
             resolve_async_callback_session(HUB_AGENT_ID, "bg-123", None),
-            MIND_TACTICAL_SESSION_ID
+            MAIN_SESSION_ID
         );
         assert_eq!(
             resolve_async_callback_session(HUB_AGENT_ID, MAIN_SESSION_ID, Some("main")),
@@ -2863,13 +3883,61 @@ mod tests {
             resolve_async_callback_session(
                 HUB_AGENT_ID,
                 MAIN_SESSION_ID,
-                Some(MIND_STRATEGY_SESSION_ID),
+                Some(BRAIN_OPS_SESSION_ID),
             ),
-            MIND_STRATEGY_SESSION_ID
+            BRAIN_OPS_SESSION_ID
+        );
+        assert_eq!(
+            resolve_async_callback_session(HUB_AGENT_ID, MAIN_SESSION_ID, Some("brain-dispatch")),
+            MAIN_SESSION_ID
         );
         assert_eq!(
             resolve_async_callback_session("proj-myo", "chat-1", None),
             MAIN_SESSION_ID
+        );
+    }
+
+    #[test]
+    fn durable_fact_prefix_guard_rejects_semantic_lookalikes() {
+        let key = "hub_queue_verify_spec";
+        // Exact `[key] ` prefix -> eligible for dedupe / supersede.
+        assert!(durable_fact_prefix_hit(
+            key,
+            "[hub_queue_verify_spec] verify_spec 必须用 tagged-enum"
+        ));
+        // Leading whitespace tolerated.
+        assert!(durable_fact_prefix_hit(key, "  [hub_queue_verify_spec] 旧值"));
+        // A different key that merely shares semantics must NEVER be superseded.
+        assert!(!durable_fact_prefix_hit(
+            key,
+            "[hub_queue_verify_spec_schema] 另一个 key 的旧记忆"
+        ));
+        // Fuzzy recall hits without the prefix must never be touched.
+        assert!(!durable_fact_prefix_hit(
+            key,
+            "hub_queue verify_spec 的 tagged-enum 契约要点（无前缀）"
+        ));
+        // Prefix without the trailing space separator is not the same key.
+        assert!(!durable_fact_prefix_hit(key, "[hub_queue_verify_specX] 相近 key"));
+        // Empty content / unrelated content.
+        assert!(!durable_fact_prefix_hit(key, ""));
+        assert!(!durable_fact_prefix_hit(key, "完全无关的记忆"));
+    }
+
+    #[test]
+    fn fork_callback_message_main_target_omits_directive_report() {
+        let batch = vec![delegation_callback()];
+        let main_msg = format_fork_callback_message_for(MAIN_SESSION_ID, &batch);
+        assert!(
+            !main_msg.contains("directive_report"),
+            "main 回调文案不得再指引 directive_report（主脑无该工具）: {main_msg}"
+        );
+        assert!(main_msg.contains("向主人"));
+
+        let ops_msg = format_fork_callback_message_for(BRAIN_OPS_SESSION_ID, &batch);
+        assert!(
+            ops_msg.contains("directive_report"),
+            "非 main（如 brain-ops）必须保留 directive_report 指引: {ops_msg}"
         );
     }
 }

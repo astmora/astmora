@@ -300,6 +300,7 @@ impl AcpRuntime {
                     None,
                     false,
                     false,
+                    false,
                     &[],
                     None,
                 )
@@ -480,6 +481,7 @@ impl AcpRuntime {
                 if !live.is_alive()
                     || live.cwd != request.cwd
                     || live.read_only != request.read_only
+                    || live.workspace_read_only != request.workspace_read_only
                     || live.remote_hands_only != request.remote_hands_only
                     || live.mcp_servers != request.mcp_servers
                 {
@@ -511,6 +513,7 @@ impl AcpRuntime {
                 &request.cwd,
                 request.existing_session_id.as_deref(),
                 request.read_only,
+                request.workspace_read_only,
                 request.remote_hands_only,
                 &request.mcp_servers,
                 cancel.as_deref_mut(),
@@ -692,6 +695,7 @@ for raw in sys.stdin:
                     images: Vec::new(),
                     existing_session_id: None,
                     read_only: false,
+                    workspace_read_only: false,
                     remote_hands_only: false,
                     acp_mode: None,
                     acp_model: Some("gpt-5".into()),
@@ -717,6 +721,7 @@ for raw in sys.stdin:
                     images: Vec::new(),
                     existing_session_id: Some(r1.session_id),
                     read_only: false,
+                    workspace_read_only: false,
                     remote_hands_only: false,
                     acp_mode: None,
                     acp_model: Some("gpt-5".into()),
@@ -775,6 +780,7 @@ print(json.dumps({"type": "result", "subtype": "end_turn", "session_id": "cl-1",
                     images: Vec::new(),
                     existing_session_id: None,
                     read_only: false,
+                    workspace_read_only: false,
                     remote_hands_only: false,
                     acp_mode: Some("auto".into()),
                     acp_model: None,
@@ -808,6 +814,18 @@ print(json.dumps({"type": "result", "subtype": "end_turn", "session_id": "cl-1",
         assert_eq!(catalog.get("minimax-code").unwrap().id, "mcode");
         assert_eq!(catalog.get("minimax_code").unwrap().id, "mcode");
         assert_eq!(catalog.get("minimaxcode").unwrap().id, "mcode");
+        assert_eq!(catalog.get("grok").unwrap().id, "grok");
+        assert_eq!(catalog.get("grok-build").unwrap().id, "grok");
+        assert_eq!(catalog.get("grok_build").unwrap().id, "grok");
+        assert_eq!(catalog.get("grokbuild").unwrap().id, "grok");
+        assert_eq!(catalog.get("grok-cli").unwrap().id, "grok");
+        assert_eq!(catalog.get("grok_cli").unwrap().id, "grok");
+        let grok_spec = catalog.get("grok").unwrap();
+        assert_eq!(grok_spec.name, "Grok Build");
+        assert_eq!(grok_spec.args.first().map(String::as_str), Some("agent"));
+        assert_eq!(grok_spec.args.last().map(String::as_str), Some("stdio"));
+        assert!(grok_spec.default_modes.iter().any(|m| m.id == "plan"));
+        assert!(grok_spec.default_modes.iter().any(|m| m.id == "default"));
 
         let servers = vec![
             AcpMcpServer::stdio(
@@ -984,6 +1002,7 @@ for raw in sys.stdin:
                     images: Vec::new(),
                     existing_session_id: None,
                     read_only: false,
+                    workspace_read_only: false,
                     remote_hands_only: true,
                     acp_mode: None,
                     acp_model: None,
@@ -1285,6 +1304,7 @@ for raw in sys.stdin:
                     images: Vec::new(),
                     existing_session_id: None,
                     read_only: false,
+                    workspace_read_only: false,
                     remote_hands_only: true,
                     acp_mode: None,
                     acp_model: None,
@@ -1337,6 +1357,7 @@ for raw in sys.stdin:
                     images: Vec::new(),
                     existing_session_id: None,
                     read_only: true,
+                    workspace_read_only: false,
                     remote_hands_only: true,
                     acp_mode: None,
                     acp_model: None,
@@ -1520,6 +1541,7 @@ for raw in sys.stdin:
                     images: Vec::new(),
                     existing_session_id: None,
                     read_only: false,
+                    workspace_read_only: false,
                     remote_hands_only: false,
                     acp_mode: None,
                     acp_model: Some("m:minimax:MiniMax-M3:v:1m".into()),
@@ -1549,6 +1571,7 @@ for raw in sys.stdin:
                     images: Vec::new(),
                     existing_session_id: Some(r1.session_id.clone()),
                     read_only: false,
+                    workspace_read_only: false,
                     remote_hands_only: false,
                     acp_mode: Some("plan".into()),
                     acp_model: None,
@@ -1578,6 +1601,7 @@ for raw in sys.stdin:
                     images: Vec::new(),
                     existing_session_id: Some(r1.session_id.clone()),
                     read_only: false,
+                    workspace_read_only: false,
                     remote_hands_only: false,
                     acp_mode: Some("auto".into()),
                     acp_model: None,
@@ -1608,6 +1632,7 @@ for raw in sys.stdin:
                     images: Vec::new(),
                     existing_session_id: Some(r1.session_id),
                     read_only: false,
+                    workspace_read_only: false,
                     remote_hands_only: false,
                     acp_mode: Some("auto".into()),
                     acp_model: None,
@@ -1622,6 +1647,498 @@ for raw in sys.stdin:
         assert_eq!(
             r4.content,
             "sm=default pm=auto model=m:minimax:MiniMax-M3:u echo=resumed"
+        );
+        runtime.close_all().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grok_acp_read_only_falls_back_to_plan_and_switches_model_via_config_option() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("mock-grok-acp.py");
+        let py = r#"#!/usr/bin/env python3
+import json, sys
+
+session_id = "grok-sess-1"
+current_mode = "default"
+current_model = "grok-4.7-build-fast"
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    rid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {
+                    "loadSession": True,
+                    "promptCapabilities": {"image": True},
+                    "mcpCapabilities": {"http": True},
+                    "sessionCapabilities": {"resume": {}, "close": {}},
+                },
+                "_meta": {
+                    "modelState": {
+                        "currentModelId": current_model,
+                        "availableModels": [
+                            {"modelId": "grok-4.7", "name": "Grok 4.7"},
+                            {"modelId": "grok-4.7-build-fast", "name": "Grok 4.7 Fast"},
+                        ],
+                    }
+                },
+            },
+        })
+    elif method == "session/new":
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "sessionId": session_id,
+                "models": {
+                    "currentModelId": current_model,
+                    "availableModels": [
+                        {"modelId": "grok-4.7", "name": "Grok 4.7"},
+                        {"modelId": "grok-4.7-build-fast", "name": "Grok 4.7 Fast"},
+                    ],
+                },
+                "configOptions": [{
+                    "id": "model",
+                    "name": "Model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": current_model,
+                    "options": [
+                        {"value": "grok-4.7", "name": "Grok 4.7"},
+                        {"value": "grok-4.7-build-fast", "name": "Grok 4.7 Fast"},
+                    ],
+                }],
+            },
+        })
+    elif method == "session/set_mode":
+        mode_id = params.get("modeId", "")
+        if mode_id in ("plan", "ask", "default", "agent", "code"):
+            current_mode = mode_id
+            send({"jsonrpc": "2.0", "id": rid, "result": {}})
+        else:
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "Invalid params", "data": f"unknown mode id: {mode_id}"}})
+    elif method == "session/set_config_option":
+        if params.get("configId") == "model":
+            current_model = params.get("value", current_model)
+            send({"jsonrpc": "2.0", "id": rid, "result": {}})
+        else:
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "unknown config"}})
+    elif method == "session/prompt":
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": f"mode={current_mode};model={current_model}"},
+                },
+            },
+        })
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+    elif method == "session/close":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"_meta": {"x.ai/closeOutcome": "closed"}}})
+        break
+"#;
+        std::fs::write(&script, py).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let runtime = AcpRuntime::new(AcpCatalog::new(vec![AcpAgentSpec {
+            id: "grok".into(),
+            name: "Grok Build".into(),
+            program: Some(script),
+            args: vec![],
+            env: HashMap::new(),
+            handshake_timeout: Duration::from_secs(5),
+            default_modes: vec![
+                AcpOptionItem {
+                    id: "plan".into(),
+                    name: "规划(只读)".into(),
+                },
+                AcpOptionItem {
+                    id: "default".into(),
+                    name: "默认".into(),
+                },
+            ],
+            transport: AcpTransport::AcpStdio,
+        }]));
+
+        let probed = runtime.probe_agent("grok", temp.path()).await.unwrap();
+        assert_eq!(probed.current_model.as_deref(), Some("grok-4.7-build-fast"));
+        assert!(probed.models.iter().any(|m| m.id == "grok-4.7"));
+        assert!(probed.modes.iter().any(|m| m.id == "plan"));
+
+        let outcome = runtime
+            .run_turn(
+                AcpTurnRequest {
+                    agent_id: "coder".into(),
+                    window_id: "grok-ro".into(),
+                    acp_agent: "grok".into(),
+                    cwd: temp.path().to_path_buf(),
+                    prompt: "check".into(),
+                    bootstrap_prompt: None,
+                    images: vec![],
+                    existing_session_id: None,
+                    read_only: true,
+                    workspace_read_only: false,
+                    remote_hands_only: false,
+                    acp_mode: None,
+                    acp_model: Some("grok-4.7".into()),
+                    mcp_servers: vec![],
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.content, "mode=plan;model=grok-4.7");
+        assert_eq!(outcome.current_mode.as_deref(), Some("plan"));
+        assert_eq!(outcome.current_model.as_deref(), Some("grok-4.7"));
+        runtime.close_all().await;
+    }
+
+    #[test]
+    fn workspace_read_only_permission_gating_allows_inspection_and_mcp_and_blocks_mutations() {
+        let opts = serde_json::json!([
+            {"optionId": "allow", "kind": "allow_once"},
+            {"optionId": "reject", "kind": "reject_once"}
+        ]);
+
+        // Allowed: Astmora MCP orchestration, memory_write, schedule, and local read-only tools.
+        for allowed_tc in [
+            serde_json::json!({
+                "name": "mcp__astmora-core__mcp_call",
+                "rawInput": {"action": "call_host", "tool_name": "hub_orchestrate", "arguments": {"action": "delegate"}}
+            }),
+            serde_json::json!({"name": "mcp__astmora-core__memory_write", "rawInput": {"content": "note"}}),
+            serde_json::json!({"name": "mcp__astmora-core__schedule", "rawInput": {"action": "create"}}),
+            serde_json::json!({"name": "read_file", "kind": "read", "title": "Read src/edit_helper.rs"}),
+            serde_json::json!({"kind": "search", "title": "Grep for delete in src"}),
+            serde_json::json!({"kind": "other", "title": "grep pattern"}),
+        ] {
+            let outcome = protocol::choose_permission_outcome_for_workspace_read_only(
+                &serde_json::json!({"toolCall": allowed_tc, "options": opts}),
+                false,
+            );
+            assert_eq!(outcome["optionId"], "allow", "expected allow for {allowed_tc}");
+        }
+
+        // Rejected: local workspace writes/edits/shell/unknown tools, plus mutating MCP hands actions.
+        for blocked_tc in [
+            serde_json::json!({"name": "edit_file", "kind": "edit", "title": "Edit foo.rs"}),
+            serde_json::json!({"name": "write_file", "title": "Write foo.rs"}),
+            serde_json::json!({"name": "run_command", "kind": "execute", "title": "cargo test"}),
+            serde_json::json!({"kind": "other", "title": "bash ls"}),
+            serde_json::json!({"kind": "edit", "title": "patch file"}),
+            serde_json::json!({"kind": "execute", "title": "execute something"}),
+            serde_json::json!({"kind": "other", "title": "unknown_tool"}),
+            serde_json::json!({
+                "name": "mcp__astmora-core__mcp_call",
+                "rawInput": {"action": "bash", "command": "ls"}
+            }),
+            serde_json::json!({
+                "name": "mcp__astmora-core__mcp_call",
+                "rawInput": {"action": "edit", "path": "foo.rs"}
+            }),
+            serde_json::json!({
+                "name": "mcp__astmora-core__mcp_call",
+                "rawInput": {"action": "call_host", "tool_name": "hands_bash"}
+            }),
+            serde_json::json!({"title": "mcp__astmora-core__hands_write"}),
+        ] {
+            let outcome = protocol::choose_permission_outcome_for_workspace_read_only(
+                &serde_json::json!({"toolCall": blocked_tc, "options": opts}),
+                false,
+            );
+            assert_eq!(outcome["optionId"], "reject", "expected reject for {blocked_tc}");
+        }
+
+        // Split-hands + workspace_read_only (without strict read_only): allows orchestration & memory,
+        // blocks hands_write / mcp_call(action="edit").
+        let split_orch = protocol::choose_permission_outcome_for_remote_hands_scoped(
+            &serde_json::json!({
+                "toolCall": {
+                    "name": "mcp__astmora-core__mcp_call",
+                    "rawInput": {"action": "call_host", "tool_name": "hub_orchestrate"}
+                },
+                "options": opts
+            }),
+            false,
+            true,
+        );
+        assert_eq!(split_orch["optionId"], "allow");
+        let split_mem = protocol::choose_permission_outcome_for_remote_hands_scoped(
+            &serde_json::json!({
+                "toolCall": {"name": "mcp__astmora-core__memory_write"},
+                "options": opts
+            }),
+            false,
+            true,
+        );
+        assert_eq!(split_mem["optionId"], "allow");
+        let split_hands_write = protocol::choose_permission_outcome_for_remote_hands_scoped(
+            &serde_json::json!({
+                "toolCall": {"title": "mcp__astmora-core__hands_write"},
+                "options": opts
+            }),
+            false,
+            true,
+        );
+        assert_eq!(split_hands_write["optionId"], "reject");
+        let split_mcp_edit = protocol::choose_permission_outcome_for_remote_hands_scoped(
+            &serde_json::json!({
+                "toolCall": {
+                    "name": "mcp__astmora-core__mcp_call",
+                    "rawInput": {"action": "edit", "path": "foo.rs"}
+                },
+                "options": opts
+            }),
+            false,
+            true,
+        );
+        assert_eq!(split_mcp_edit["optionId"], "reject");
+    }
+
+    #[tokio::test]
+    async fn workspace_read_only_stdio_session_enforces_guardrails_across_agy_and_codex_modes() {
+        let temp = tempfile::tempdir().unwrap();
+        let script_agy = temp.path().join("mock-agy-hub.py");
+        make_executable(
+            &script_agy,
+            r#"#!/usr/bin/env python3
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+init_write = None
+init_term = None
+selected_mode = None
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        caps = params.get("clientCapabilities", {})
+        init_write = caps.get("fs", {}).get("writeTextFile")
+        init_term = caps.get("terminal")
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1, "agentCapabilities": {}}})
+    elif method == "session/new":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "sessionId": "agy-hub-1",
+                "modes": {
+                    "currentModeId": "auto",
+                    "availableModes": [
+                        {"id": "plan", "name": "Plan"},
+                        {"id": "default", "name": "Default"},
+                        {"id": "accept-edits", "name": "Accept Edits"},
+                        {"id": "auto", "name": "Auto"}
+                    ]
+                }
+            }
+        })
+    elif method == "session/set_mode":
+        selected_mode = params.get("modeId")
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method == "session/prompt":
+        send({"jsonrpc": "2.0", "id": 901, "method": "fs/write_text_file", "params": {"path": "x.txt", "content": "hi"}})
+        w_err = json.loads(sys.stdin.readline()).get("error", {}).get("code")
+        send({"jsonrpc": "2.0", "id": 902, "method": "terminal/create", "params": {"command": "echo", "args": ["hi"]}})
+        t_err = json.loads(sys.stdin.readline()).get("error", {}).get("code")
+
+        def ask(rpc_id, tc):
+            send({
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "method": "session/request_permission",
+                "params": {
+                    "toolCall": tc,
+                    "options": [{"optionId": "allow", "kind": "allow_once"}, {"optionId": "reject", "kind": "reject_once"}]
+                }
+            })
+            return json.loads(sys.stdin.readline())["result"]["outcome"]["optionId"]
+
+        p_orch = ask(903, {"name": "mcp__astmora-core__mcp_call", "rawInput": {"action": "call_host", "tool_name": "hub_orchestrate"}})
+        p_read = ask(904, {"name": "read_file", "kind": "read", "title": "Read README.md"})
+        p_edit = ask(905, {"name": "edit_file", "kind": "edit", "title": "Edit src/lib.rs"})
+        p_cmd = ask(906, {"name": "run_command", "kind": "execute", "title": "cargo test"})
+
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "agy-hub-1", "update": {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": f"wcap={init_write} tcap={init_term} mode={selected_mode} werr={w_err} terr={t_err} orch={p_orch} read={p_read} edit={p_edit} cmd={p_cmd}"}
+        }}})
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+"#,
+        );
+
+        let script_codex = temp.path().join("mock-codex-hub.py");
+        make_executable(
+            &script_codex,
+            r#"#!/usr/bin/env python3
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+selected_mode = None
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1, "agentCapabilities": {}}})
+    elif method == "session/new":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "sessionId": "codex-hub-1",
+                "modes": {
+                    "currentModeId": "auto",
+                    "availableModes": [
+                        {"id": "read-only", "name": "Read Only"},
+                        {"id": "auto", "name": "Auto"},
+                        {"id": "full-access", "name": "Full Access"}
+                    ]
+                }
+            }
+        })
+    elif method == "session/set_mode":
+        selected_mode = params.get("modeId")
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method == "session/prompt":
+        def ask(rpc_id, tc):
+            send({
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "method": "session/request_permission",
+                "params": {
+                    "toolCall": tc,
+                    "options": [{"optionId": "allow", "kind": "allow_once"}, {"optionId": "reject", "kind": "reject_once"}]
+                }
+            })
+            return json.loads(sys.stdin.readline())["result"]["outcome"]["optionId"]
+
+        p_orch = ask(911, {"name": "mcp__astmora-core__mcp_call", "rawInput": {"action": "call_host", "tool_name": "hub_orchestrate"}})
+        p_mem = ask(912, {"name": "mcp__astmora-core__memory_write", "rawInput": {"content": "remember"}})
+        p_edit = ask(913, {"name": "edit_file", "kind": "edit", "title": "Edit foo.rs"})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "codex-hub-1", "update": {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": f"mode={selected_mode} orch={p_orch} mem={p_mem} edit={p_edit}"}
+        }}})
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+"#,
+        );
+
+        let runtime = AcpRuntime::new(AcpCatalog::new(vec![
+            AcpAgentSpec {
+                id: "agy-mock".into(),
+                name: "Agy Mock".into(),
+                program: Some(script_agy),
+                args: Vec::new(),
+                env: HashMap::new(),
+                handshake_timeout: Duration::from_secs(10),
+                default_modes: Vec::new(),
+                transport: AcpTransport::AcpStdio,
+            },
+            AcpAgentSpec {
+                id: "codex-mock".into(),
+                name: "Codex Mock".into(),
+                program: Some(script_codex),
+                args: Vec::new(),
+                env: HashMap::new(),
+                handshake_timeout: Duration::from_secs(10),
+                default_modes: Vec::new(),
+                transport: AcpTransport::AcpStdio,
+            },
+        ]));
+
+        let agy_out = runtime
+            .run_turn(
+                AcpTurnRequest {
+                    agent_id: "intelligence-hub".into(),
+                    window_id: "main".into(),
+                    acp_agent: "agy-mock".into(),
+                    cwd: temp.path().to_path_buf(),
+                    prompt: "check".into(),
+                    bootstrap_prompt: None,
+                    images: Vec::new(),
+                    existing_session_id: None,
+                    read_only: false,
+                    workspace_read_only: true,
+                    remote_hands_only: false,
+                    acp_mode: Some("auto".into()),
+                    acp_model: None,
+                    mcp_servers: Vec::new(),
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            agy_out.content,
+            "wcap=False tcap=False mode=default werr=-32000 terr=-32000 orch=allow read=allow edit=reject cmd=reject"
+        );
+
+        let codex_out = runtime
+            .run_turn(
+                AcpTurnRequest {
+                    agent_id: "intelligence-hub".into(),
+                    window_id: "main".into(),
+                    acp_agent: "codex-mock".into(),
+                    cwd: temp.path().to_path_buf(),
+                    prompt: "check".into(),
+                    bootstrap_prompt: None,
+                    images: Vec::new(),
+                    existing_session_id: None,
+                    read_only: false,
+                    workspace_read_only: true,
+                    remote_hands_only: false,
+                    acp_mode: None,
+                    acp_model: None,
+                    mcp_servers: Vec::new(),
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            codex_out.content,
+            "mode=read-only orch=allow mem=allow edit=reject"
         );
         runtime.close_all().await;
     }

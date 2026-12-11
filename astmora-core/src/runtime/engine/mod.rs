@@ -18,8 +18,8 @@ use crate::{
         AgentConfig, AgentStore, ArchiveStore, BoardStore, CollabStore, CredentialStore,
         DomainError, HotSession, HubTaskKind, HubTaskStatus, HubTaskStore, NewHistoryEntry,
         NewKernelMetric, ReviewTicketRecord, ScheduleStore, SessionEntry, SessionKind,
-        SessionStore, TelemetryPruneReport, TelemetryRetentionPolicy, TraceSpanKind,
-        TraceSpanStatus, HUB_AGENT_ID, MAIN_SESSION_ID,
+        SessionStore, SharedMemoryStore, TelemetryPruneReport, TelemetryRetentionPolicy,
+        TraceSpanKind, TraceSpanStatus, HUB_AGENT_ID, MAIN_SESSION_ID,
     },
     llm::{
         AcpRuntime, CompletionRequest, ImageAttachment, LlmClient, LlmHub, LlmStreamEvent,
@@ -31,7 +31,9 @@ use crate::{
 };
 
 use crate::runtime::{
-    checkpoint::{CheckpointStore, CheckpointSummary, RewindReport},
+    checkpoint::{
+        CheckpointStore, CheckpointSummary, RewindReport, RewindUndoSummary, UndoRewindReport,
+    },
     compact::CompactPolicy,
     context::{
         AssembleOptions, AssembledContext, ContextManager, EmergencyPrefixAnchor,
@@ -158,6 +160,7 @@ pub struct Runtime {
     pub(in crate::runtime) board: BoardStore,
     pub(in crate::runtime) schedules: ScheduleStore,
     pub(in crate::runtime) collab: CollabStore,
+    pub(in crate::runtime) shared_memory: SharedMemoryStore,
     pub(in crate::runtime) credentials: CredentialStore,
     pub(in crate::runtime) capabilities: CapabilityRegistry,
     pub(in crate::runtime) capability_search: crate::capability::CapabilitySearchIndex,
@@ -261,6 +264,8 @@ impl Runtime {
         let worktrees = crate::runtime::worktree::WorktreeManager::new(agents.paths().data_dir());
         let board = BoardStore::open(agents.paths().db_path())
             .unwrap_or_else(|_| BoardStore::open_in_memory().expect("in-memory board"));
+        let shared_memory = SharedMemoryStore::open(agents.paths().db_path())
+            .unwrap_or_else(|_| SharedMemoryStore::open_in_memory().expect("in-memory shared_memory"));
         let strict_attention_default = std::env::var("ASTMORA_STRICT_ATTENTION")
             .ok()
             .map(|v| {
@@ -293,6 +298,7 @@ impl Runtime {
             board,
             schedules,
             collab,
+            shared_memory: shared_memory.clone(),
             credentials: credentials.clone(),
             capabilities,
             context,
@@ -382,6 +388,8 @@ impl Runtime {
         let worktrees = crate::runtime::worktree::WorktreeManager::new(agents.paths().data_dir());
         let board = BoardStore::open(agents.paths().db_path())
             .unwrap_or_else(|_| BoardStore::open_in_memory().expect("in-memory board"));
+        let shared_memory = SharedMemoryStore::open(agents.paths().db_path())
+            .unwrap_or_else(|_| SharedMemoryStore::open_in_memory().expect("in-memory shared_memory"));
         Self {
             llm_client,
             acp,
@@ -394,6 +402,7 @@ impl Runtime {
             board,
             schedules,
             collab,
+            shared_memory,
             credentials: credentials.clone(),
             capabilities,
             context,
@@ -603,8 +612,25 @@ impl Runtime {
         &self.board
     }
 
+    pub fn shared_memory(&self) -> &SharedMemoryStore {
+        &self.shared_memory
+    }
+
     pub fn strict_attention_gate(&self) -> bool {
         self.strict_attention_gate.load(Ordering::Acquire)
+    }
+
+    pub(super) fn is_attention_gate_exempt(
+        &self,
+        agent: &AgentConfig,
+        session: &HotSession,
+    ) -> bool {
+        agent.is_hub
+            && (crate::domain::is_hub_mind_session_id(&session.id)
+                || session.kind == SessionKind::Fork
+                || (session.kind == SessionKind::Main
+                    && session.id == crate::domain::MAIN_SESSION_ID
+                    && self.runtime_mode() == RuntimeMode::ConsumerApp))
     }
 
     pub fn set_strict_attention_gate(&self, enabled: bool) {
@@ -756,6 +782,150 @@ impl Runtime {
         decision: ApprovalDecision,
     ) -> Result<bool, String> {
         self.approvals.resolve_checked(approval_id, decision)
+    }
+
+    /// Register a host-initiated interactive approval request (e.g. cross-group remote control
+    /// authorization) into the unified `ApprovalBroker` and immediately broadcast
+    /// `RuntimeEvent::ApprovalRequired` to all connected Desktop / Web / Android UI clients.
+    pub fn register_external_approval(
+        &self,
+        req: ApprovalRequest,
+    ) -> (
+        ApprovalRequest,
+        tokio::sync::oneshot::Receiver<ApprovalDecision>,
+    ) {
+        let (registered, rx) = self.approvals.create_review_request(req);
+        let _ = self.events_tx.send(BroadcastEvent {
+            agent_id: registered.agent_id.clone(),
+            event: RuntimeEvent::ApprovalRequired {
+                session_id: registered.session_id.clone(),
+                approval_id: registered.id.clone(),
+                tool_name: registered.tool_name.clone(),
+                risk: registered.risk,
+                reason: registered.reason.clone(),
+                summary: registered.summary.clone(),
+                approval_key: registered.approval_key.clone(),
+                source: registered.source.clone(),
+                category: registered.category.clone(),
+                title: registered.title.clone(),
+                flow: registered.flow.clone(),
+                stage_index: registered.stage_index,
+                stage_total: registered.stage_total,
+                stage_label: registered.stage_label.clone(),
+                details: registered.details.clone(),
+                allowed_decisions: registered.allowed_decisions.clone(),
+                downgrade_label: registered.downgrade_label.clone(),
+            },
+        });
+        (registered, rx)
+    }
+
+    /// Await the decision for an external interactive approval registered via
+    /// [`Self::register_external_approval`], broadcasting `RuntimeEvent::ApprovalResolved`
+    /// upon approval, denial, cancellation, or timeout so all client popups auto-dismiss.
+    pub async fn wait_external_approval(
+        &self,
+        registered: &ApprovalRequest,
+        rx: tokio::sync::oneshot::Receiver<ApprovalDecision>,
+        cancel_rx: &mut watch::Receiver<bool>,
+        timeout: Duration,
+    ) -> Result<ApprovalDecision, String> {
+        let outcome = self
+            .approvals
+            .wait_decision(&registered.id, rx, cancel_rx, timeout)
+            .await;
+        let (decision, reason) = match &outcome {
+            Ok(dec) => {
+                let r = match dec {
+                    ApprovalDecision::Deny { reason } | ApprovalDecision::Downgrade { reason } => {
+                        reason.clone()
+                    }
+                    _ => None,
+                };
+                (dec.clone(), r)
+            }
+            Err(err) => (
+                ApprovalDecision::Deny {
+                    reason: Some(err.clone()),
+                },
+                Some(err.clone()),
+            ),
+        };
+        let _ = self.events_tx.send(BroadcastEvent {
+            agent_id: registered.agent_id.clone(),
+            event: RuntimeEvent::ApprovalResolved {
+                session_id: registered.session_id.clone(),
+                approval_id: registered.id.clone(),
+                tool_name: registered.tool_name.clone(),
+                decision,
+                reason,
+            },
+        });
+        outcome
+    }
+
+    /// Persist and broadcast a proactive assistant message directly into an agent's session
+    /// (e.g. Shaniu companion greeting, weather care, or authorized job completion report in
+    /// `intelligence-hub/main`), immediately delivering `RuntimeEvent::Done` to connected
+    /// Astmora App / Web SSE clients and preserving full conversational continuity.
+    pub async fn deliver_proactive_assistant_message(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+        content: &str,
+    ) -> Result<i64, DomainError> {
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            return Err(DomainError::InvalidInput(
+                "proactive assistant message cannot be empty".into(),
+            ));
+        }
+        let session = if session_id == MAIN_SESSION_ID {
+            self.sessions.load_or_create_main(agent_id).await?
+        } else {
+            self.sessions.get(agent_id, session_id).await?
+        };
+        let now = Utc::now();
+        let seq = self.archive.append(&NewHistoryEntry {
+            agent_id,
+            session_id: &session.id,
+            session_kind: session.kind,
+            role: MessageRole::Assistant,
+            content: trimmed,
+            thinking: None,
+            tool_calls: &[],
+            tool_call_id: None,
+            tool_name: None,
+            tool_path: None,
+            created_at: now,
+        })?;
+        let entry = SessionEntry {
+            seq,
+            role: MessageRole::Assistant,
+            content: trimmed.to_owned(),
+            thinking: None,
+            images: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+            tool_path: None,
+            tool_paths: Vec::new(),
+            responses_output: Vec::new(),
+            created_at: now,
+        };
+        self.sessions
+            .append_out_of_band_entries(agent_id, &session.id, vec![entry])
+            .await?;
+        let _ = self.events_tx.send(BroadcastEvent {
+            agent_id: agent_id.to_owned(),
+            event: RuntimeEvent::Done {
+                agent_id: agent_id.to_owned(),
+                session_id: session.id.clone(),
+                assistant_seq: Some(seq),
+                content: trimmed.to_owned(),
+            },
+        });
+        Ok(seq)
     }
 
     /// List persisted platform review tickets (`review_tickets` table, newest first).

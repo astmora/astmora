@@ -6,7 +6,7 @@ const CRON_SEARCH_DAYS: i64 = 366 * 2;
 const DEFAULT_TZ_OFFSET_SECS: i32 = 8 * 3600; // Asia/Shanghai (+08:00)
 
 /// Default scheduler timezone: Asia/Shanghai (+08:00).
-pub(super) fn default_tz() -> FixedOffset {
+pub fn default_tz() -> FixedOffset {
     FixedOffset::east_opt(DEFAULT_TZ_OFFSET_SECS).expect("valid +08:00 offset")
 }
 
@@ -15,7 +15,7 @@ pub(super) fn default_tz() -> FixedOffset {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct ParsedCron {
+pub struct ParsedCron {
     minute: u64,
     hour: u64,
     dom: u64,
@@ -25,7 +25,7 @@ pub(super) struct ParsedCron {
     dow_any: bool,
 }
 
-pub(super) fn normalize_cron(raw: &str) -> Result<String, DomainError> {
+pub fn normalize_cron(raw: &str) -> Result<String, DomainError> {
     let fields: Vec<&str> = raw.split_whitespace().collect();
     if fields.len() != 5 {
         return Err(DomainError::InvalidInput(format!(
@@ -40,7 +40,7 @@ pub(super) fn normalize_cron(raw: &str) -> Result<String, DomainError> {
     Ok(norm)
 }
 
-pub(super) fn parse_cron(expr: &str) -> Result<ParsedCron, DomainError> {
+pub fn parse_cron(expr: &str) -> Result<ParsedCron, DomainError> {
     let fields: Vec<&str> = expr.split_whitespace().collect();
     if fields.len() != 5 {
         return Err(DomainError::InvalidInput(
@@ -136,7 +136,7 @@ fn parse_cron_num(raw: &str, min: u32, max: u32) -> Result<u32, DomainError> {
     Ok(n)
 }
 
-pub(super) fn next_after(cron: &ParsedCron, after_utc: DateTime<Utc>) -> Option<DateTime<Utc>> {
+pub fn next_after(cron: &ParsedCron, after_utc: DateTime<Utc>) -> Option<DateTime<Utc>> {
     let tz = default_tz();
     let local = after_utc.with_timezone(&tz);
     // Start strictly on the next whole minute.

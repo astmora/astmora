@@ -503,6 +503,20 @@ impl Runtime {
 
         match &result {
             Ok(outcome) => {
+                // Auto-clear leftover non-DAG window attention once a turn completes cleanly
+                // (covers both API turns after nudges/non-strict mode and ACP turns that have no
+                // `window_attention` tool), so completed goals never linger indefinitely in UI.
+                if let Ok(att) = self.board.get_attention(&agent.id, &session_id) {
+                    let linked_to_dag = att
+                        .current_focus
+                        .as_ref()
+                        .and_then(|f| f.dag_id.as_ref())
+                        .is_some();
+                    if !att.is_idle() && !linked_to_dag {
+                        let _ =
+                            self.clear_window_attention(&agent.id, &session_id, events.as_ref());
+                    }
+                }
                 // Hard anti-recursion guard: Triad governance, hub fixed brains & Compact sessions
                 // NEVER fire turn-complete hooks.
                 let is_internal_session = crate::domain::is_triad_session_id(&session_id)

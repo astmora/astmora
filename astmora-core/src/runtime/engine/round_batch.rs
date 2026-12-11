@@ -424,6 +424,7 @@ impl Runtime {
             }
         }
         if self.strict_attention_gate()
+            && !self.is_attention_gate_exempt(&state.agent, &state.session)
             && state.session.kind != SessionKind::Compact
             && *state.attention_nudges < 3
         {

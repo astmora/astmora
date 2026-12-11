@@ -5,8 +5,9 @@ use tokio::sync::mpsc;
 use crate::{
     capability::{
         connect_mcp_server, list_mcp_servers, normalize_blueprint_permission_mode, save_blueprint,
-        write_script, write_skill, AgentBlueprint, CapabilitySearchKind, CapabilitySearchRequest,
-        McpServerSpec, McpTransport, WriteScriptRequest, WriteSkillRequest,
+        write_plugin_ui, write_script, write_skill, AgentBlueprint, CapabilitySearchKind,
+        CapabilitySearchRequest, McpServerSpec, McpTransport, WritePluginUiRequest,
+        WriteScriptRequest, WriteSkillRequest,
     },
     domain::{AgentConfig, SessionEngine, MAIN_SESSION_ID},
 };
@@ -259,7 +260,7 @@ impl Runtime {
             .to_ascii_lowercase();
 
         if self.runtime_mode() == RuntimeMode::ConsumerApp
-            && matches!(action.as_str(), "write_skill" | "write_script")
+            && matches!(action.as_str(), "write_skill" | "write_script" | "write_ui")
         {
             return ToolExecutionOutput::err(format!(
                 "capability_forge action '{action}' is disabled in ConsumerApp mode"
@@ -359,6 +360,66 @@ impl Runtime {
                     Err(e) => ToolExecutionOutput::err(e.to_string()),
                 }
             }
+            "write_ui" => {
+                let Some(plugin_id) = str_arg(args, "plugin_id").or_else(|| str_arg(args, "id")) else {
+                    return ToolExecutionOutput::err("missing required parameter: plugin_id");
+                };
+                let Some(content) = args
+                    .get("content")
+                    .or_else(|| args.get("html"))
+                    .or_else(|| args.get("body"))
+                    .and_then(Value::as_str)
+                else {
+                    return ToolExecutionOutput::err("missing required parameter: content");
+                };
+                let filename = str_arg(args, "filename").unwrap_or("index.html");
+                let req = WritePluginUiRequest {
+                    plugin_id: plugin_id.to_owned(),
+                    filename: filename.to_owned(),
+                    content: content.to_owned(),
+                    title: str_arg(args, "title")
+                        .or_else(|| str_arg(args, "name"))
+                        .map(ToOwned::to_owned),
+                    description: str_arg(args, "description").map(ToOwned::to_owned),
+                    category: str_arg(args, "category").map(ToOwned::to_owned),
+                    icon: str_arg(args, "icon").map(ToOwned::to_owned),
+                    accent_color: str_arg(args, "accent_color").map(ToOwned::to_owned),
+                    show_in_sidebar: args.get("show_in_sidebar").and_then(Value::as_bool),
+                    bridge_scopes: opt_string_vec(args, "bridge_scopes"),
+                };
+                match write_plugin_ui(&self.capabilities, req) {
+                    Ok(written) => {
+                        let _ = self.archive.record_event(
+                            &agent.id,
+                            MAIN_SESSION_ID,
+                            "capability_forged",
+                            &json!({
+                                "action": "write_ui",
+                                "plugin_id": written.plugin_id,
+                                "entry": written.entry,
+                                "path": written.path,
+                            }),
+                        );
+                        self.publish_event(
+                            &agent.id,
+                            &events.cloned(),
+                            RuntimeEvent::CapabilityMutated {
+                                action: "write_ui".into(),
+                                capability_id: written.plugin_id.clone(),
+                            },
+                        );
+                        ToolExecutionOutput::ok_json(json!({
+                            "ok": true,
+                            "plugin_id": written.plugin_id,
+                            "path": written.path,
+                            "entry": written.entry,
+                            "bytes": written.bytes,
+                            "bridge_scopes": written.bridge_scopes,
+                        }))
+                    }
+                    Err(e) => ToolExecutionOutput::err(e.to_string()),
+                }
+            }
             "connect_mcp" => {
                 let Some(mcp_id) = str_arg(args, "mcp_id").or_else(|| str_arg(args, "id")) else {
                     return ToolExecutionOutput::err("missing required parameter: mcp_id");
@@ -412,7 +473,7 @@ impl Runtime {
                 }
             }
             other => ToolExecutionOutput::err(format!(
-                "invalid capability_forge action '{other}' (expected write_skill|write_script|connect_mcp)"
+                "invalid capability_forge action '{other}' (expected write_skill|write_script|write_ui|connect_mcp)"
             )),
         }
     }

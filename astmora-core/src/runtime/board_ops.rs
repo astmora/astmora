@@ -108,13 +108,27 @@ impl Runtime {
         let forks = self.list_forks(agent_clean);
         let mut windows_map: HashMap<(String, String), WindowAttentionView> = HashMap::new();
 
+        // Stale idle attention TTL: any non-running, non-DAG window whose attention has not been
+        // touched for over 2 hours (e.g. orphaned after a crash/restart or engine switch) is
+        // automatically pruned on snapshot read so finished goals never linger forever.
+        let stale_idle_cutoff = Utc::now() - chrono::Duration::hours(2);
+
         // 1. Always include each agent's Main window.
         for cfg in &agents_list {
             let key = (cfg.id.clone(), MAIN_SESSION_ID.to_owned());
-            let att = att_map
+            let mut att = att_map
                 .remove(&key)
                 .unwrap_or_else(|| WindowAttention::empty(&cfg.id, MAIN_SESSION_ID));
             let running = self.is_session_active(&cfg.id, MAIN_SESSION_ID);
+            let linked_to_dag = att
+                .current_focus
+                .as_ref()
+                .and_then(|f| f.dag_id.as_ref())
+                .is_some();
+            if !running && !att.is_idle() && !linked_to_dag && att.updated_at < stale_idle_cutoff {
+                let _ = self.board.clear_attention(&cfg.id, MAIN_SESSION_ID);
+                att = WindowAttention::empty(&cfg.id, MAIN_SESSION_ID);
+            }
             windows_map.insert(
                 key,
                 WindowAttentionView {
@@ -170,7 +184,15 @@ impl Runtime {
                 continue;
             }
             let running = self.is_session_active(&att.agent_id, &att.session_id);
-            if !running && crate::domain::is_ephemeral_board_session_id(&att.session_id) {
+            let linked_to_dag = att
+                .current_focus
+                .as_ref()
+                .and_then(|f| f.dag_id.as_ref())
+                .is_some();
+            if !running
+                && (crate::domain::is_ephemeral_board_session_id(&att.session_id)
+                    || (!linked_to_dag && att.updated_at < stale_idle_cutoff))
+            {
                 let _ = self.board.clear_attention(&att.agent_id, &att.session_id);
                 continue;
             }

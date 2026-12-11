@@ -3161,6 +3161,8 @@ mod tests {
         server.abort();
         quota_server.abort();
     }
+
+    #[test]
     fn sanitize_log_payload_scrubs_base64_and_truncates_oversized_bodies() {
         let big_b64 = "A".repeat(400);
         let with_images = json!({

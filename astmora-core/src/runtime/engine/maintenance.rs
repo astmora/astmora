@@ -447,7 +447,10 @@ impl Runtime {
                     &session,
                     AssembleOptions {
                         available_acp_agents: &available_acp,
-                        allow_fork: session.kind == SessionKind::Main,
+                        allow_fork: matches!(
+                            session.kind,
+                            SessionKind::Main | SessionKind::Background
+                        ),
                         context_tokens_override: model_context_tokens,
                         emergency_anchor: anchor,
                         user_turn_notes: (!board_notes.is_empty()).then_some(&board_notes),

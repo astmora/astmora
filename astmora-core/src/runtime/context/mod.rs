@@ -28,7 +28,8 @@ use crate::runtime::{
     prompt::{
         compile_system_prompt_with_surface, format_center_host_split_context_lines,
         format_remote_device_context_lines, render_agent_role_section,
-        ACP_AGENT_ENGINE_ADAPTER_NOTE, ACP_HUB_ENGINE_ADAPTER_NOTE, HUB_MAIN_SESSION_DISCIPLINE,
+        ACP_AGENT_ENGINE_ADAPTER_NOTE, ACP_HUB_ENGINE_ADAPTER_NOTE, HUB_DECISION_MAIN_DISCIPLINE,
+        HUB_MAIN_SESSION_DISCIPLINE,
     },
     prune::{
         estimate_message_image_tokens, estimate_message_text_tokens, estimate_text_tokens,

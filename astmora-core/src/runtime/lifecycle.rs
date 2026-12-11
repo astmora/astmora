@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::domain::{atomic_write_json, DomainError, HUB_AGENT_ID, MIND_OPS_SESSION_ID};
+use crate::domain::{atomic_write_json, DomainError, BRAIN_OPS_SESSION_ID, HUB_AGENT_ID};
 
 use super::{engine::Runtime, events::RuntimeEvent};
 
@@ -281,7 +281,7 @@ impl Runtime {
         let is_rollback = snap.status == "rolled_back" || snap.rollback_reason.is_some();
         let message = format_takeover_handoff_message(&snap, &self.lifecycle.slot, is_rollback);
 
-        self.inject_system_wake_entry(HUB_AGENT_ID, MIND_OPS_SESSION_ID, &message)
+        self.inject_system_wake_entry(HUB_AGENT_ID, BRAIN_OPS_SESSION_ID, &message)
             .await?;
 
         let event_type = if is_rollback {
@@ -291,7 +291,7 @@ impl Runtime {
         };
         let _ = self.archive.record_event(
             HUB_AGENT_ID,
-            MIND_OPS_SESSION_ID,
+            BRAIN_OPS_SESSION_ID,
             event_type,
             &json!({
                 "snapshot_id": snap.id,
@@ -346,7 +346,7 @@ impl Runtime {
         tokio::spawn(async move {
             let req = super::engine::TurnRequest {
                 agent_id: HUB_AGENT_ID.to_owned(),
-                session_id: MIND_OPS_SESSION_ID.to_owned(),
+                session_id: BRAIN_OPS_SESSION_ID.to_owned(),
                 message: format!("[Soul Takeover Resume · {}]\n{}", snap.id, resume_prompt),
                 images: Vec::new(),
                 model_override: None,

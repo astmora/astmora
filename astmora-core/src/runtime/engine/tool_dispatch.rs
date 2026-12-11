@@ -129,6 +129,7 @@ impl Runtime {
             crate::runtime::context::is_lean_surface_window(agent, session, self.tool_surface())
                 && session.kind == SessionKind::Main;
         if self.strict_attention_gate()
+            && !self.is_attention_gate_exempt(agent, session)
             && !is_lean_task
             && !matches!(session.kind, SessionKind::Compact | SessionKind::Review)
             && tool_requires_window_focus(&call.name, &effective_args)
@@ -520,7 +521,7 @@ impl Runtime {
             "schedule" => self.exec_schedule(agent, args, events.as_ref()),
             "mcp_call" => self.exec_mcp_call(agent, session, args, cancel_rx).await,
             "session_done" => {
-                if self.strict_attention_gate() {
+                if self.strict_attention_gate() && !self.is_attention_gate_exempt(agent, session) {
                     if let Ok(att) = self.board.get_attention(&agent.id, &session.id) {
                         if !att.deferred_stack.is_empty() {
                             let stack: Vec<&str> = att
@@ -562,6 +563,14 @@ impl Runtime {
                     spilled_path: None,
                 }
             }
+            "branch_merge" if session.kind == SessionKind::Fork => {
+                self.exec_branch_merge(agent, session, args, events.as_ref())
+                    .await
+            }
+            "branch_merge" => {
+                ToolExecutionOutput::err("branch_merge is only available inside Fork sub-sessions")
+            }
+            "shared_memory" => self.exec_shared_memory(agent, session, args).await,
             "session_close" => {
                 let Some(target_sid) = args
                     .get("session_id")

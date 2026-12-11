@@ -1,0 +1,1136 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>项目看板 · Astmora</title>
+  <style>
+    :root {
+      --bg: var(--astmora-bg, #ffffff);
+      --fg: var(--astmora-fg, #1a1a1e);
+      --panel: var(--astmora-panel, #f7f7f8);
+      --card: var(--astmora-card, #fbfbfc);
+      --muted: var(--astmora-muted, #f3f4f6);
+      --muted-fg: var(--astmora-muted-fg, #6c6d76);
+      --accent: var(--astmora-accent, #e8e9ed);
+      --brand: var(--astmora-brand, #20744a);
+      --brand-bright: var(--astmora-brand-bright, #239956);
+      --border: var(--astmora-border, #e8e9ed);
+      --border-accent: var(--astmora-border-accent, #d7d8df);
+      --destructive: var(--astmora-destructive, #b04138);
+      --running: var(--astmora-status-running, #268ae0);
+      --online: var(--astmora-status-online, #299f51);
+      --warning: var(--astmora-status-warning, #b7791f);
+      --code-bg: var(--astmora-code-bg, #f5f5f7);
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--fg);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      font-size: 13px;
+    }
+    button, input, select, textarea { font: inherit; color: inherit; }
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      background: var(--panel);
+      flex-shrink: 0;
+    }
+    .group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .btn {
+      height: 30px;
+      padding: 0 11px;
+      border-radius: 7px;
+      border: 1px solid var(--border-accent);
+      background: var(--card);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 12px;
+      transition: background 0.12s ease, opacity 0.12s ease;
+    }
+    .btn:hover { background: var(--accent); }
+    .btn.primary {
+      background: var(--brand);
+      border-color: var(--brand);
+      color: #fff;
+      font-weight: 500;
+    }
+    .btn.primary:hover { opacity: 0.92; }
+    .btn.danger { color: var(--destructive); border-color: color-mix(in srgb, var(--destructive) 40%, var(--border)); }
+    .btn.sm { height: 26px; padding: 0 9px; font-size: 11.5px; }
+    .input, .select {
+      height: 30px;
+      padding: 0 9px;
+      border-radius: 7px;
+      border: 1px solid var(--border-accent);
+      background: var(--bg);
+      font-size: 12px;
+      outline: none;
+    }
+    .input:focus, .select:focus, .textarea:focus { border-color: var(--brand); }
+    .textarea {
+      width: 100%;
+      padding: 8px 10px;
+      border-radius: 7px;
+      border: 1px solid var(--border-accent);
+      background: var(--bg);
+      resize: vertical;
+      min-height: 76px;
+      font-size: 12.5px;
+      outline: none;
+    }
+    .seg {
+      display: inline-flex;
+      border: 1px solid var(--border-accent);
+      border-radius: 7px;
+      background: var(--bg);
+      padding: 2px;
+    }
+    .seg button {
+      border: 0;
+      background: transparent;
+      padding: 3px 10px;
+      border-radius: 5px;
+      cursor: pointer;
+      font-size: 12px;
+      color: var(--muted-fg);
+    }
+    .seg button.active {
+      background: var(--accent);
+      color: var(--fg);
+      font-weight: 500;
+    }
+    .banner {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 7px 14px;
+      background: color-mix(in srgb, var(--warning) 14%, var(--bg));
+      border-bottom: 1px solid color-mix(in srgb, var(--warning) 35%, var(--border));
+      font-size: 12px;
+    }
+    .banner.show { display: flex; }
+    .quickbar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 14px;
+      border-bottom: 1px solid var(--border);
+      background: var(--bg);
+      flex-shrink: 0;
+      flex-wrap: wrap;
+    }
+    .queue-strip {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 14px;
+      border-bottom: 1px solid var(--border);
+      background: var(--card);
+      overflow-x: auto;
+      flex-shrink: 0;
+      font-size: 11.5px;
+    }
+    .job-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      white-space: nowrap;
+      cursor: pointer;
+    }
+    .dot { width: 7px; height: 7px; border-radius: 999px; display: inline-block; }
+    .dot.running { background: var(--running); }
+    .dot.queued { background: var(--warning); }
+    .dot.done { background: var(--online); }
+    .dot.failed { background: var(--destructive); }
+    .main {
+      flex: 1;
+      min-height: 0;
+      overflow: auto;
+      padding: 14px;
+    }
+    .board {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(235px, 1fr));
+      gap: 12px;
+      min-height: 100%;
+      align-items: start;
+    }
+    @media (max-width: 1120px) {
+      .board { grid-template-columns: repeat(5, 250px); }
+    }
+    .col {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      min-height: 220px;
+    }
+    .col.drag-over {
+      border-color: var(--brand);
+      background: color-mix(in srgb, var(--brand) 7%, var(--panel));
+    }
+    .col-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 2px 2px 4px;
+    }
+    .count {
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--muted-fg);
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 1px 7px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      transition: border-color 0.12s ease, transform 0.1s ease;
+    }
+    .card:hover { border-color: var(--border-accent); }
+    .card-title { font-weight: 500; font-size: 13px; line-height: 1.4; word-break: break-word; }
+    .meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 5px;
+      font-size: 11px;
+      color: var(--muted-fg);
+    }
+    .badge {
+      padding: 1px 6px;
+      border-radius: 5px;
+      font-size: 10.5px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--muted);
+    }
+    .prio-P0 { color: var(--destructive); border-color: color-mix(in srgb, var(--destructive) 40%, var(--border)); }
+    .prio-P1 { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 40%, var(--border)); }
+    .prio-P2 { color: var(--running); }
+    .prio-P3 { color: var(--muted-fg); }
+    .tag {
+      padding: 1px 6px;
+      border-radius: 5px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      font-size: 10.5px;
+    }
+    table.list {
+      width: 100%;
+      border-collapse: collapse;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+    }
+    table.list th, table.list td {
+      text-align: left;
+      padding: 9px 10px;
+      border-bottom: 1px solid var(--border);
+      font-size: 12.5px;
+    }
+    table.list th { background: var(--panel); color: var(--muted-fg); font-weight: 500; font-size: 11.5px; }
+    table.list tr:hover td { background: color-mix(in srgb, var(--accent) 45%, transparent); }
+    .drawer-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.35);
+      display: none;
+      justify-content: flex-end;
+      z-index: 40;
+    }
+    .drawer-backdrop.open { display: flex; }
+    .drawer {
+      width: min(500px, 95vw);
+      height: 100%;
+      background: var(--bg);
+      border-left: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      box-shadow: -8px 0 28px rgba(0, 0, 0, 0.16);
+    }
+    .drawer-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border);
+      background: var(--panel);
+    }
+    .drawer-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .field label { display: block; font-size: 11.5px; color: var(--muted-fg); margin-bottom: 4px; }
+    .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .box {
+      border: 1px solid var(--border);
+      background: var(--card);
+      border-radius: 8px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .check-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12.5px; }
+    .check-item label { display: flex; align-items: center; gap: 6px; margin: 0; cursor: pointer; color: var(--fg); }
+    .comment {
+      padding: 7px 9px;
+      border-radius: 6px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      font-size: 12px;
+    }
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(0,0,0,0.4);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 50;
+      padding: 16px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      width: min(420px, 100%);
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="group">
+      <select id="projectSelect" class="select" aria-label="当前项目"></select>
+      <button id="newProjectBtn" class="btn sm" type="button">+ 新建项目</button>
+      <button id="renameProjectBtn" class="btn sm" type="button">重命名</button>
+      <div class="seg" role="tablist" aria-label="视图切换">
+        <button id="viewBoardBtn" type="button" class="active">看板</button>
+        <button id="viewListBtn" type="button">列表</button>
+      </div>
+    </div>
+    <div class="group">
+      <input id="searchInput" class="input" style="width:170px" placeholder="搜索标题 / 标签…" />
+      <select id="prioFilter" class="select" aria-label="优先级筛选">
+        <option value="">全部优先级</option>
+        <option value="P0">P0 紧急</option>
+        <option value="P1">P1 高</option>
+        <option value="P2">P2 中</option>
+        <option value="P3">P3 低</option>
+      </select>
+      <select id="assigneeFilter" class="select" aria-label="负责人筛选">
+        <option value="">全部负责人</option>
+      </select>
+      <button id="syncBtn" class="btn sm" type="button">刷新队列</button>
+      <button id="exportBtn" class="btn sm" type="button">导出</button>
+      <button id="importBtn" class="btn sm" type="button">导入</button>
+      <input id="importFile" type="file" accept=".json,application/json" style="display:none" />
+    </div>
+  </header>
+
+  <div id="conflictBanner" class="banner" role="alert">
+    <span>检测到智能体或另一窗口已更新看板数据（版本冲突），请重新加载后再编辑。</span>
+    <button id="reloadStateBtn" class="btn sm primary" type="button">重新加载最新数据</button>
+  </div>
+
+  <form id="quickAddForm" class="quickbar">
+    <input id="quickTitle" class="input" style="flex:1;min-width:200px" placeholder="快速新增任务卡片…（回车直接创建）" required />
+    <select id="quickStatus" class="select">
+      <option value="backlog">待规划</option>
+      <option value="todo" selected>待执行</option>
+      <option value="in_progress">AI 执行中</option>
+      <option value="review">待验收</option>
+      <option value="done">已完成</option>
+    </select>
+    <select id="quickPrio" class="select">
+      <option value="P0">P0</option>
+      <option value="P1">P1</option>
+      <option value="P2" selected>P2</option>
+      <option value="P3">P3</option>
+    </select>
+    <select id="quickAssignee" class="select">
+      <option value="">未指派</option>
+    </select>
+    <button class="btn primary" type="submit">+ 添加卡片</button>
+  </form>
+
+  <div id="queueStrip" class="queue-strip" aria-live="polite">
+    <span style="color:var(--muted-fg)">队列动态：加载中…</span>
+  </div>
+
+  <main id="mainView" class="main"></main>
+
+  <!-- Card Detail Drawer -->
+  <div id="drawerBackdrop" class="drawer-backdrop">
+    <aside class="drawer" role="dialog" aria-label="任务详情">
+      <div class="drawer-head">
+        <div style="display:flex;align-items:center;gap:8px;min-width:0">
+          <span id="drawerIdBadge" class="badge"></span>
+          <strong style="font-size:13px">卡片详情</strong>
+        </div>
+        <div class="group">
+          <button id="deleteCardBtn" class="btn sm danger" type="button">删除</button>
+          <button id="closeDrawerBtn" class="btn sm" type="button">关闭</button>
+        </div>
+      </div>
+      <div class="drawer-body">
+        <div class="field">
+          <label>标题</label>
+          <input id="dTitle" class="input" style="width:100%" />
+        </div>
+        <div class="grid2">
+          <div class="field">
+            <label>状态</label>
+            <select id="dStatus" class="select" style="width:100%">
+              <option value="backlog">待规划</option>
+              <option value="todo">待执行</option>
+              <option value="in_progress">AI 执行中</option>
+              <option value="review">待验收</option>
+              <option value="done">已完成</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>优先级</label>
+            <select id="dPrio" class="select" style="width:100%">
+              <option value="P0">P0 紧急</option>
+              <option value="P1">P1 高</option>
+              <option value="P2">P2 中</option>
+              <option value="P3">P3 低</option>
+            </select>
+          </div>
+        </div>
+        <div class="grid2">
+          <div class="field">
+            <label>负责人 / 智能体</label>
+            <select id="dAssignee" class="select" style="width:100%"></select>
+          </div>
+          <div class="field">
+            <label>截止日期</label>
+            <input id="dDue" type="date" class="input" style="width:100%" />
+          </div>
+        </div>
+        <div class="field">
+          <label>标签（逗号分隔）</label>
+          <input id="dTags" class="input" style="width:100%" placeholder="frontend, bug, api" />
+        </div>
+        <div class="field">
+          <label>任务说明 / 验收标准</label>
+          <textarea id="dDesc" class="textarea" placeholder="补充上下文、代码路径或验收标准…"></textarea>
+        </div>
+        <div style="display:flex;justify-content:flex-end">
+          <button id="saveCardBtn" class="btn primary" type="button">保存修改</button>
+        </div>
+
+        <!-- Dispatch to AI Queue -->
+        <div class="box">
+          <div style="display:flex;align-items:center;justify-content:space-between">
+            <strong style="font-size:12.5px">派发给 AI 智能体执行</strong>
+            <span id="dJobStatus" class="badge">未派发</span>
+          </div>
+          <div class="grid2">
+            <select id="dispatchAgent" class="select"></select>
+            <select id="dispatchLane" class="select">
+              <option value="immediate">immediate（立即执行）</option>
+              <option value="long_term">long_term（后台长程）</option>
+            </select>
+          </div>
+          <input id="dispatchExtra" class="input" placeholder="附加执行指令（可选）…" />
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+            <span id="dJobSummary" style="font-size:11.5px;color:var(--muted-fg);flex:1"></span>
+            <button id="dispatchBtn" class="btn primary sm" type="button">派发到队列</button>
+          </div>
+        </div>
+
+        <!-- Checklist -->
+        <div class="box">
+          <div style="display:flex;align-items:center;justify-content:space-between">
+            <strong style="font-size:12.5px">子任务清单</strong>
+            <span id="dCheckStats" style="font-size:11px;color:var(--muted-fg)">0/0</span>
+          </div>
+          <div id="dChecklist" style="display:flex;flex-direction:column;gap:6px"></div>
+          <div style="display:flex;gap:6px">
+            <input id="newCheckInput" class="input" style="flex:1" placeholder="添加子任务检查项…" />
+            <button id="addCheckBtn" class="btn sm" type="button">添加</button>
+          </div>
+        </div>
+
+        <!-- Comments -->
+        <div class="box">
+          <strong style="font-size:12.5px">评论与进展记录</strong>
+          <div id="dComments" style="display:flex;flex-direction:column;gap:6px"></div>
+          <div style="display:flex;gap:6px">
+            <input id="newCommentInput" class="input" style="flex:1" placeholder="写一条进展备注…" />
+            <button id="addCommentBtn" class="btn sm" type="button">发送</button>
+          </div>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Project Modal -->
+  <div id="projModalBackdrop" class="modal-backdrop">
+    <form id="projModalForm" class="modal">
+      <strong id="projModalTitle" style="font-size:14px">新建项目</strong>
+      <div class="field">
+        <label>项目名称 *</label>
+        <input id="pmName" class="input" style="width:100%" required />
+      </div>
+      <div class="grid2">
+        <div class="field">
+          <label>项目标识（Key）</label>
+          <input id="pmKey" class="input" style="width:100%" placeholder="PM" maxlength="8" />
+        </div>
+        <div class="field">
+          <label>说明</label>
+          <input id="pmDesc" class="input" style="width:100%" placeholder="可选说明" />
+        </div>
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px">
+        <button id="pmCancelBtn" class="btn" type="button">取消</button>
+        <button class="btn primary" type="submit">保存</button>
+      </div>
+    </form>
+  </div>
+
+  <script>
+    const COLUMNS = [
+      { id: 'backlog', label: '待规划' },
+      { id: 'todo', label: '待执行' },
+      { id: 'in_progress', label: 'AI 执行中' },
+      { id: 'review', label: '待验收' },
+      { id: 'done', label: '已完成' },
+    ];
+    const STATUS_LABEL = Object.fromEntries(COLUMNS.map(c => [c.id, c.label]));
+
+    let appState = null;
+    let stateVersion = 0;
+    let viewMode = 'board';
+    let selectedCardId = '';
+    let agents = [];
+    let jobs = [];
+    let editingProjMode = 'create';
+
+    function uid(prefix) {
+      return prefix + '_' + Math.random().toString(36).slice(2, 10);
+    }
+
+    function nowIso() {
+      return new Date().toISOString();
+    }
+
+    function makeDefaultState() {
+      const now = nowIso();
+      return {
+        schema_version: 1,
+        activeProjectId: 'proj_default',
+        projects: [
+          { id: 'proj_default', name: '默认项目', key: 'PM', description: '个人与 AI 智能体协同任务看板', createdAt: now }
+        ],
+        cards: [
+          {
+            id: uid('card'),
+            projectId: 'proj_default',
+            title: '熟悉「项目看板」与 AI 调度协同',
+            description: '支持拖拽流转状态、向智能体派发队列任务，以及通过 board_cli.py 由 Agent 自动更新进展。',
+            status: 'todo',
+            priority: 'P1',
+            assignee: 'hub',
+            tags: ['guide'],
+            dueDate: '',
+            checklist: [
+              { id: uid('chk'), text: '创建第一张业务任务卡', done: false },
+              { id: uid('chk'), text: '尝试点击「派发到队列」由 Agent 执行', done: false }
+            ],
+            comments: [],
+            linkedJobId: '',
+            createdAt: now,
+            updatedAt: now
+          }
+        ]
+      };
+    }
+
+    function activeProject() {
+      if (!appState || !appState.projects.length) return null;
+      return appState.projects.find(p => p.id === appState.activeProjectId) || appState.projects[0];
+    }
+
+    function jobForCard(card) {
+      const extRef = 'project-board:' + card.projectId + ':' + card.id;
+      return jobs.find(j => (card.linkedJobId && j.id === card.linkedJobId) || j.external_ref === extRef) || null;
+    }
+
+    function syncCopilotContext() {
+      const proj = activeProject();
+      const card = selectedCardId ? appState.cards.find(c => c.id === selectedCardId) : null;
+      const details = {};
+      if (proj) {
+        details['当前项目'] = proj.name + ' (' + proj.key + ')';
+        details['项目卡片数'] = String(appState.cards.filter(c => c.projectId === proj.id).length);
+      }
+      if (card) {
+        details['当前聚焦卡片'] = card.title;
+        details['卡片状态'] = STATUS_LABEL[card.status] || card.status;
+      }
+      window.astmora.ui.setPageContext({
+        subtitle: proj ? '项目看板 · ' + proj.name : '项目看板',
+        details
+      }).catch(() => {});
+    }
+
+    async function loadState() {
+      document.getElementById('conflictBanner').classList.remove('show');
+      const entry = await window.astmora.storage.get('state');
+      if (entry && entry.value && Array.isArray(entry.value.projects)) {
+        appState = entry.value;
+        stateVersion = entry.version || 1;
+      } else {
+        appState = makeDefaultState();
+        const saved = await window.astmora.storage.set('state', appState, { expectedVersion: 0 });
+        stateVersion = saved.version;
+      }
+      if (!appState.projects.length) {
+        appState.projects = makeDefaultState().projects;
+      }
+      if (!appState.projects.some(p => p.id === appState.activeProjectId)) {
+        appState.activeProjectId = appState.projects[0].id;
+      }
+      renderAll();
+    }
+
+    async function persistState(toastMsg) {
+      try {
+        const res = await window.astmora.storage.set('state', appState, { expectedVersion: stateVersion });
+        stateVersion = res.version;
+        document.getElementById('conflictBanner').classList.remove('show');
+        if (toastMsg) window.astmora.ui.toast(toastMsg, 'success');
+      } catch (err) {
+        if (err && err.status === 409) {
+          document.getElementById('conflictBanner').classList.add('show');
+          window.astmora.ui.toast('看板数据已被并发修改，请先刷新再试', 'warning');
+          return false;
+        }
+        window.astmora.ui.toast(err.message || '保存失败', 'error');
+        return false;
+      }
+      return true;
+    }
+
+    async function refreshRuntimeMetadata() {
+      try {
+        agents = await window.astmora.agents.list();
+      } catch (_) {
+        agents = [];
+      }
+      try {
+        jobs = await window.astmora.queues.list({ limit: 80 });
+      } catch (_) {
+        jobs = [];
+      }
+      populateAgentSelects();
+      renderQueueStrip();
+      renderMain();
+      if (selectedCardId) renderDrawer();
+    }
+
+    function populateAgentSelects() {
+      const options = ['<option value="">未指派</option>']
+        .concat(agents.map(a => '<option value="' + esc(a.id) + '">' + esc(a.name || a.id) + ' (' + esc(a.id) + ')</option>'));
+      document.getElementById('quickAssignee').innerHTML = options.join('');
+      document.getElementById('dAssignee').innerHTML = options.join('');
+      document.getElementById('assigneeFilter').innerHTML = ['<option value="">全部负责人</option>']
+        .concat(agents.map(a => '<option value="' + esc(a.id) + '">' + esc(a.name || a.id) + '</option>')).join('');
+      const dispatchOpts = (agents.length ? agents : [{ id: 'hub', name: '智能中枢' }])
+        .map(a => '<option value="' + esc(a.id) + '">' + esc(a.name || a.id) + '</option>');
+      document.getElementById('dispatchAgent').innerHTML = dispatchOpts.join('');
+    }
+
+    function esc(s) {
+      return String(s || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function renderProjects() {
+      const sel = document.getElementById('projectSelect');
+      sel.innerHTML = appState.projects.map(p =>
+        '<option value="' + esc(p.id) + '"' + (p.id === appState.activeProjectId ? ' selected' : '') + '>' +
+        esc(p.key + ' · ' + p.name) + '</option>'
+      ).join('');
+    }
+
+    function filteredCards() {
+      const proj = activeProject();
+      if (!proj) return [];
+      const q = document.getElementById('searchInput').value.trim().toLowerCase();
+      const prio = document.getElementById('prioFilter').value;
+      const assignee = document.getElementById('assigneeFilter').value;
+      return appState.cards.filter(c => {
+        if (c.projectId !== proj.id) return false;
+        if (prio && c.priority !== prio) return false;
+        if (assignee && c.assignee !== assignee) return false;
+        if (q) {
+          const hay = (c.title + ' ' + (c.description || '') + ' ' + (c.tags || []).join(' ')).toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+    }
+
+    function renderQueueStrip() {
+      const strip = document.getElementById('queueStrip');
+      const linked = jobs.filter(j => String(j.external_ref || '').startsWith('project-board:')).slice(0, 8);
+      if (!linked.length) {
+        strip.innerHTML = '<span style="color:var(--muted-fg)">队列协同：暂无从看板派发的运行任务（可在卡片详情点击「派发到队列」）</span>';
+        return;
+      }
+      strip.innerHTML = '<span style="color:var(--muted-fg);flex-shrink:0">关联队列：</span>' + linked.map(j => {
+        const cls = j.status === 'running' || j.status === 'verifying' ? 'running'
+          : j.status === 'done' ? 'done'
+          : j.status === 'failed' ? 'failed' : 'queued';
+        return '<span class="job-pill" data-job-id="' + esc(j.id) + '" title="' + esc(j.title) + '">' +
+          '<span class="dot ' + cls + '"></span>' +
+          '<span>' + esc(j.title).slice(0, 26) + '</span>' +
+          '<span style="color:var(--muted-fg)">' + esc(j.status) + '</span>' +
+        '</span>';
+      }).join('');
+      strip.querySelectorAll('.job-pill').forEach(el => {
+        el.onclick = () => {
+          const jid = el.getAttribute('data-job-id');
+          const match = appState.cards.find(c => c.linkedJobId === jid);
+          if (match) openDrawer(match.id);
+        };
+      });
+    }
+
+    function renderMain() {
+      const main = document.getElementById('mainView');
+      const cards = filteredCards();
+      if (viewMode === 'list') {
+        const rows = cards.map(c => {
+          const j = jobForCard(c);
+          return '<tr data-card-id="' + esc(c.id) + '" style="cursor:pointer">' +
+            '<td><strong>' + esc(c.title) + '</strong></td>' +
+            '<td><select class="select inline-status" data-id="' + esc(c.id) + '">' +
+              COLUMNS.map(col => '<option value="' + col.id + '"' + (c.status === col.id ? ' selected' : '') + '>' + col.label + '</option>').join('') +
+            '</select></td>' +
+            '<td><span class="badge prio-' + esc(c.priority) + '">' + esc(c.priority) + '</span></td>' +
+            '<td>' + esc(c.assignee || '—') + '</td>' +
+            '<td>' + (j ? '<span class="badge">' + esc(j.status) + '</span>' : '—') + '</td>' +
+            '<td>' + esc(c.dueDate || '—') + '</td>' +
+          '</tr>';
+        }).join('');
+        main.innerHTML = '<table class="list"><thead><tr><th>任务标题</th><th>状态</th><th>优先级</th><th>负责人</th><th>关联队列</th><th>截止日期</th></tr></thead><tbody>' +
+          (rows || '<tr><td colspan="6" style="text-align:center;color:var(--muted-fg);padding:24px">暂无卡片</td></tr>') +
+          '</tbody></table>';
+        main.querySelectorAll('tr[data-card-id]').forEach(tr => {
+          tr.onclick = (e) => {
+            if (e.target.tagName === 'SELECT') return;
+            openDrawer(tr.getAttribute('data-card-id'));
+          };
+        });
+        main.querySelectorAll('.inline-status').forEach(sel => {
+          sel.onchange = async () => {
+            const c = appState.cards.find(x => x.id === sel.getAttribute('data-id'));
+            if (!c) return;
+            c.status = sel.value;
+            c.updatedAt = nowIso();
+            await persistState('状态已更新');
+            renderMain();
+          };
+        });
+        syncCopilotContext();
+        return;
+      }
+
+      main.innerHTML = '<div class="board">' + COLUMNS.map(col => {
+        const colCards = cards.filter(c => c.status === col.id);
+        const cardsHtml = colCards.map(c => {
+          const j = jobForCard(c);
+          const doneChecks = (c.checklist || []).filter(i => i.done).length;
+          const totalChecks = (c.checklist || []).length;
+          return '<article class="card" draggable="true" data-card-id="' + esc(c.id) + '">' +
+            '<div class="card-title">' + esc(c.title) + '</div>' +
+            '<div class="meta">' +
+              '<span class="badge prio-' + esc(c.priority) + '">' + esc(c.priority) + '</span>' +
+              (c.assignee ? '<span>@' + esc(c.assignee) + '</span>' : '') +
+              (totalChecks ? '<span>☑ ' + doneChecks + '/' + totalChecks + '</span>' : '') +
+              (j ? '<span class="badge">AI:' + esc(j.status) + '</span>' : '') +
+              (c.dueDate ? '<span>📅 ' + esc(c.dueDate) + '</span>' : '') +
+            '</div>' +
+            ((c.tags || []).length ? '<div class="meta">' + c.tags.map(t => '<span class="tag">' + esc(t) + '</span>').join('') + '</div>' : '') +
+          '</article>';
+        }).join('');
+        return '<section class="col" data-status="' + col.id + '">' +
+          '<div class="col-head"><span>' + col.label + '</span><span class="count">' + colCards.length + '</span></div>' +
+          (cardsHtml || '<div style="padding:14px 4px;text-align:center;color:var(--muted-fg);font-size:11.5px">拖拽卡片到此列</div>') +
+        '</section>';
+      }).join('') + '</div>';
+
+      main.querySelectorAll('.card').forEach(el => {
+        el.onclick = () => openDrawer(el.getAttribute('data-card-id'));
+        el.ondragstart = (ev) => {
+          ev.dataTransfer.setData('text/plain', el.getAttribute('data-card-id'));
+        };
+      });
+      main.querySelectorAll('.col').forEach(colEl => {
+        colEl.ondragover = (ev) => {
+          ev.preventDefault();
+          colEl.classList.add('drag-over');
+        };
+        colEl.ondragleave = () => colEl.classList.remove('drag-over');
+        colEl.ondrop = async (ev) => {
+          ev.preventDefault();
+          colEl.classList.remove('drag-over');
+          const cid = ev.dataTransfer.getData('text/plain');
+          const nextStatus = colEl.getAttribute('data-status');
+          const card = appState.cards.find(c => c.id === cid);
+          if (!card || !nextStatus || card.status === nextStatus) return;
+          card.status = nextStatus;
+          card.updatedAt = nowIso();
+          renderMain();
+          await persistState('已移动至「' + (STATUS_LABEL[nextStatus] || nextStatus) + '」');
+        };
+      });
+      syncCopilotContext();
+    }
+
+    function openDrawer(cardId) {
+      selectedCardId = cardId;
+      document.getElementById('drawerBackdrop').classList.add('open');
+      renderDrawer();
+      syncCopilotContext();
+    }
+
+    function closeDrawer() {
+      selectedCardId = '';
+      document.getElementById('drawerBackdrop').classList.remove('open');
+      syncCopilotContext();
+    }
+
+    function renderDrawer() {
+      const card = appState.cards.find(c => c.id === selectedCardId);
+      if (!card) return;
+      document.getElementById('drawerIdBadge').textContent = card.id;
+      document.getElementById('dTitle').value = card.title;
+      document.getElementById('dStatus').value = card.status;
+      document.getElementById('dPrio').value = card.priority || 'P2';
+      document.getElementById('dAssignee').value = card.assignee || '';
+      document.getElementById('dDue').value = card.dueDate || '';
+      document.getElementById('dTags').value = (card.tags || []).join(', ');
+      document.getElementById('dDesc').value = card.description || '';
+      if (card.assignee && Array.from(document.getElementById('dispatchAgent').options).some(o => o.value === card.assignee)) {
+        document.getElementById('dispatchAgent').value = card.assignee;
+      }
+
+      const job = jobForCard(card);
+      document.getElementById('dJobStatus').textContent = job ? ('队列: ' + job.status) : '未派发';
+      document.getElementById('dJobSummary').textContent = job
+        ? (job.result_summary || job.last_error || ('Job ID: ' + job.id))
+        : '派发后将自动进入 Astmora 队列执行并关联进度';
+
+      const checks = card.checklist || [];
+      document.getElementById('dCheckStats').textContent = checks.filter(i => i.done).length + '/' + checks.length;
+      document.getElementById('dChecklist').innerHTML = checks.map((chk, idx) =>
+        '<div class="check-item">' +
+          '<label><input type="checkbox" data-chk-idx="' + idx + '"' + (chk.done ? ' checked' : '') + ' />' +
+          '<span style="' + (chk.done ? 'text-decoration:line-through;color:var(--muted-fg)' : '') + '">' + esc(chk.text) + '</span></label>' +
+          '<button type="button" class="btn sm" data-del-chk="' + idx + '">×</button>' +
+        '</div>'
+      ).join('') || '<span style="font-size:11.5px;color:var(--muted-fg)">暂无检查项</span>';
+
+      document.querySelectorAll('[data-chk-idx]').forEach(cb => {
+        cb.onchange = async () => {
+          const idx = Number(cb.getAttribute('data-chk-idx'));
+          card.checklist[idx].done = cb.checked;
+          card.updatedAt = nowIso();
+          renderDrawer();
+          renderMain();
+          await persistState();
+        };
+      });
+      document.querySelectorAll('[data-del-chk]').forEach(btn => {
+        btn.onclick = async () => {
+          const idx = Number(btn.getAttribute('data-del-chk'));
+          card.checklist.splice(idx, 1);
+          card.updatedAt = nowIso();
+          renderDrawer();
+          renderMain();
+          await persistState();
+        };
+      });
+
+      const comments = card.comments || [];
+      document.getElementById('dComments').innerHTML = comments.map(c =>
+        '<div class="comment"><div style="display:flex;justify-content:space-between;color:var(--muted-fg);font-size:11px;margin-bottom:3px">' +
+        '<span>' + esc(c.author || 'user') + '</span><span>' + esc((c.createdAt || '').slice(0, 16).replace('T', ' ')) + '</span></div>' +
+        '<div>' + esc(c.text) + '</div></div>'
+      ).join('') || '<span style="font-size:11.5px;color:var(--muted-fg)">暂无评论</span>';
+    }
+
+    function renderAll() {
+      renderProjects();
+      renderQueueStrip();
+      renderMain();
+      if (selectedCardId) renderDrawer();
+    }
+
+    // Event bindings
+    document.getElementById('projectSelect').onchange = async (e) => {
+      appState.activeProjectId = e.target.value;
+      closeDrawer();
+      renderAll();
+      await persistState();
+    };
+    document.getElementById('viewBoardBtn').onclick = () => {
+      viewMode = 'board';
+      document.getElementById('viewBoardBtn').classList.add('active');
+      document.getElementById('viewListBtn').classList.remove('active');
+      renderMain();
+    };
+    document.getElementById('viewListBtn').onclick = () => {
+      viewMode = 'list';
+      document.getElementById('viewListBtn').classList.add('active');
+      document.getElementById('viewBoardBtn').classList.remove('active');
+      renderMain();
+    };
+    ['searchInput', 'prioFilter', 'assigneeFilter'].forEach(id => {
+      document.getElementById(id).oninput = renderMain;
+      document.getElementById(id).onchange = renderMain;
+    });
+
+    document.getElementById('quickAddForm').onsubmit = async (e) => {
+      e.preventDefault();
+      const title = document.getElementById('quickTitle').value.trim();
+      const proj = activeProject();
+      if (!title || !proj) return;
+      const now = nowIso();
+      appState.cards.unshift({
+        id: uid('card'),
+        projectId: proj.id,
+        title,
+        description: '',
+        status: document.getElementById('quickStatus').value,
+        priority: document.getElementById('quickPrio').value,
+        assignee: document.getElementById('quickAssignee').value,
+        tags: [],
+        dueDate: '',
+        checklist: [],
+        comments: [],
+        linkedJobId: '',
+        createdAt: now,
+        updatedAt: now
+      });
+      document.getElementById('quickTitle').value = '';
+      renderMain();
+      await persistState('卡片已添加');
+    };
+
+    document.getElementById('closeDrawerBtn').onclick = closeDrawer;
+    document.getElementById('drawerBackdrop').onclick = (e) => {
+      if (e.target.id === 'drawerBackdrop') closeDrawer();
+    };
+    document.getElementById('saveCardBtn').onclick = async () => {
+      const card = appState.cards.find(c => c.id === selectedCardId);
+      if (!card) return;
+      const nextTitle = document.getElementById('dTitle').value.trim();
+      if (!nextTitle) return window.astmora.ui.toast('标题不能为空', 'warning');
+      card.title = nextTitle;
+      card.status = document.getElementById('dStatus').value;
+      card.priority = document.getElementById('dPrio').value;
+      card.assignee = document.getElementById('dAssignee').value;
+      card.dueDate = document.getElementById('dDue').value;
+      card.tags = document.getElementById('dTags').value.split(',').map(s => s.trim()).filter(Boolean);
+      card.description = document.getElementById('dDesc').value;
+      card.updatedAt = nowIso();
+      renderMain();
+      renderDrawer();
+      await persistState('卡片已保存');
+    };
+    document.getElementById('deleteCardBtn').onclick = async () => {
+      appState.cards = appState.cards.filter(c => c.id !== selectedCardId);
+      closeDrawer();
+      renderMain();
+      await persistState('卡片已删除');
+    };
+    document.getElementById('addCheckBtn').onclick = async () => {
+      const card = appState.cards.find(c => c.id === selectedCardId);
+      const inp = document.getElementById('newCheckInput');
+      const text = inp.value.trim();
+      if (!card || !text) return;
+      card.checklist = card.checklist || [];
+      card.checklist.push({ id: uid('chk'), text, done: false });
+      card.updatedAt = nowIso();
+      inp.value = '';
+      renderDrawer();
+      renderMain();
+      await persistState();
+    };
+    document.getElementById('addCommentBtn').onclick = async () => {
+      const card = appState.cards.find(c => c.id === selectedCardId);
+      const inp = document.getElementById('newCommentInput');
+      const text = inp.value.trim();
+      if (!card || !text) return;
+      card.comments = card.comments || [];
+      card.comments.push({ id: uid('cmt'), author: 'user', text, createdAt: nowIso() });
+      card.updatedAt = nowIso();
+      inp.value = '';
+      renderDrawer();
+      await persistState('评论已发送');
+    };
+    document.getElementById('dispatchBtn').onclick = async () => {
+      const card = appState.cards.find(c => c.id === selectedCardId);
+      if (!card) return;
+      const agentId = document.getElementById('dispatchAgent').value || 'hub';
+      const lane = document.getElementById('dispatchLane').value || 'immediate';
+      const extra = document.getElementById('dispatchExtra').value.trim();
+      const proj = activeProject();
+      const promptLines = [
+        '请处理项目看板任务卡片「' + card.title + '」（ID: ' + card.id + '，项目: ' + (proj ? proj.name : card.projectId) + '，优先级: ' + card.priority + '）。',
+        card.description ? ('\n任务说明：\n' + card.description) : '',
+        extra ? ('\n补充指令：\n' + extra) : '',
+        '\n完成后请更新或汇报交付结果。'
+      ].join('');
+      try {
+        const res = await window.astmora.queues.enqueue({
+          agent_id: agentId,
+          lane,
+          title: '[看板] ' + card.title,
+          prompt: promptLines,
+          external_ref: 'project-board:' + card.projectId + ':' + card.id,
+          dedup_key: 'project-board:' + card.id + ':' + Date.now()
+        });
+        const job = res && res.job ? res.job : null;
+        if (job && job.id) {
+          card.linkedJobId = job.id;
+        }
+        card.assignee = agentId;
+        card.status = 'in_progress';
+        card.updatedAt = nowIso();
+        await persistState('已派发至 ' + agentId + ' 执行队列');
+        await refreshRuntimeMetadata();
+      } catch (err) {
+        window.astmora.ui.toast(err.message || '派发失败', 'error');
+      }
+    };
+
+    // Project Modal
+    function openProjectModal(mode) {
+      editingProjMode = mode;
+      const proj = activeProject();
+      document.getElementById('projModalTitle').textContent = mode === 'edit' ? '重命名项目' : '新建项目';
+      document.getElementById('pmName').value = mode === 'edit' && proj ? proj.name : '';
+      document.getElementById('pmKey').value = mode === 'edit' && proj ? proj.key : '';
+      document.getElementById('pmDesc').value = mode === 'edit' && proj ? (proj.description || '') : '';
+      document.getElementById('projModalBackdrop').classList.add('open');
+    }
+    document.getElementById('newProjectBtn').onclick = () => openProjectModal('create');
+    document.getElementById('renameProjectBtn').onclick = () => openProjectModal('edit');
+    document.getElementById('pmCancelBtn').onclick = () => document.getElementById('projModalBackdrop').classList.remove('open');
+    document.getElementById('projModalForm').onsubmit = async (e) => {
+      e.preventDefault();
+      const name = document.getElementById('pmName').value.trim();
+      if (!name) return;
+      const key = (document.getElementById('pmKey').value.trim() || name.slice(0, 4)).toUpperCase();
+      const desc = document.getElementById('pmDesc').value.trim();
+      if (editingProjMode === 'edit') {
+        const proj = activeProject();
+        if (proj) {
+          proj.name = name;
+          proj.key = key;
+          proj.description = desc;
+        }
+      } else {
+        const proj = { id: uid('proj'), name, key, description: desc, createdAt: nowIso() };
+        appState.projects.push(proj);
+        appState.activeProjectId = proj.id;
+      }
+      document.getElementById('projModalBackdrop').classList.remove('open');
+      renderAll();
+      await persistState('项目列表已保存');
+    };
+
+    // Sync, Export, Import
+    document.getElementById('syncBtn').onclick = refreshRuntimeMetadata;
+    document.getElementById('reloadStateBtn').onclick = async () => {
+      await loadState();
+      await refreshRuntimeMetadata();
+    };
+    document.getElementById('exportBtn').onclick = () => {
+      const blob = new Blob([JSON.stringify(appState, null, 2)], { type: 'application/json' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'project-board-backup.json';
+      a.click();
+      URL.revokeObjectURL(a.href);
+    };
+    document.getElementById('importBtn').onclick = () => document.getElementById('importFile').click();
+    document.getElementById('importFile').onchange = async (e) => {
+      const file = e.target.files[0];
+      e.target.value = '';
+      if (!file) return;
+      try {
+        const parsed = JSON.parse(await file.text());
+        if (!Array.isArray(parsed.projects) || !Array.isArray(parsed.cards)) {
+          throw new Error('无效的看板 JSON 格式');
+        }
+        appState = parsed;
+        renderAll();
+        await persistState('已导入看板数据');
+      } catch (err) {
+        window.astmora.ui.toast(err.message || '导入失败', 'error');
+      }
+    };
+
+    // Boot
+    (async () => {
+      await loadState();
+      await refreshRuntimeMetadata();
+    })();
+  </script>
+</body>
+</html>
