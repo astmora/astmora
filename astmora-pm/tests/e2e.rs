@@ -81,10 +81,19 @@ async fn manifest_ui_rest_and_mcp_full_lifecycle() {
     assert_eq!(manifest["auth_type"], json!("bearer"));
     assert_eq!(manifest["health_url"], json!("/health"));
     assert_eq!(manifest["mcp_url"], json!("/mcp"));
+    assert_eq!(manifest["rpc_url"], json!("/rpc"));
     assert_eq!(manifest["ui_url"], json!("http://pm.local:9100/ui"));
     assert_eq!(
         manifest["nav_entry"]["open_mode"],
         json!("embed")
+    );
+    assert_eq!(
+        manifest["contributes"]["slash_commands"][0]["name"],
+        json!("pm")
+    );
+    assert_eq!(
+        manifest["contributes"]["workbench_panels"][0]["id"],
+        json!("pm")
     );
 
     let (ui_code, ui_html) = send_req(&app, "GET", "/ui", None, None).await;
@@ -123,6 +132,19 @@ async fn manifest_ui_rest_and_mcp_full_lifecycle() {
     assert_eq!(p_code, StatusCode::CREATED);
     assert_eq!(p_resp["project"]["key"], json!("CORE"));
     let pid = p_resp["project"]["id"].as_str().unwrap().to_string();
+
+    // 3b. Unified Plugin RPC endpoint works for both `list_projects` and `pm_project_summary`
+    let (rpc_code, rpc_resp) = json_req(
+        &app,
+        "POST",
+        "/rpc",
+        tok,
+        Some(json!({ "method": "list_projects", "params": {} })),
+    )
+    .await;
+    assert_eq!(rpc_code, StatusCode::OK, "rpc failed: {rpc_resp}");
+    assert_eq!(rpc_resp["ok"], json!(true));
+    assert_eq!(rpc_resp["result"]["projects"][0]["key"], json!("CORE"));
 
     let (ms_code, ms_resp) = json_req(
         &app,

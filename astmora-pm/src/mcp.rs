@@ -303,7 +303,7 @@ pub async fn handle_mcp_request(state: Arc<AppState>, req: JsonRpcRequest) -> Re
     }
 }
 
-fn dispatch_tool(store: &PmStore, name: &str, args: Value) -> Result<Value, PmError> {
+pub fn dispatch_tool(store: &PmStore, name: &str, args: Value) -> Result<Value, PmError> {
     match name {
         "pm_list_projects" => {
             let status_filter = args.get("status").and_then(|v| v.as_str()).map(|s| s.to_ascii_lowercase());

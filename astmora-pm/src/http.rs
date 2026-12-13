@@ -95,6 +95,7 @@ async fn bearer_auth_middleware(
 pub fn build_router(state: Arc<AppState>) -> Router {
     let protected_routes = Router::new()
         .route("/mcp", post(mcp_endpoint))
+        .route("/rpc", post(rpc_endpoint))
         .route("/api/projects", get(list_projects).post(create_project))
         .route(
             "/api/projects/{id}",
@@ -178,6 +179,7 @@ async fn manifest(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Jso
         "icon": "folder-kanban",
         "health_url": "/health",
         "mcp_url": "/mcp",
+        "rpc_url": "/rpc",
         "auth_type": auth_type,
         "capabilities": ["tools", "prompt", "ui"],
         "ui_url": ui_url,
@@ -190,6 +192,67 @@ async fn manifest(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Jso
             "app_chrome": true,
             "accent_color": "#20744a"
         },
+        "contributes": {
+            "commands": [
+                {
+                    "id": "open-pm",
+                    "title": "打开项目管理系统",
+                    "category": "项目管理",
+                    "description": "打开完整研发看板、甘特图与测试用例管理",
+                    "icon": "folder-kanban",
+                    "action": { "type": "open_ui" }
+                },
+                {
+                    "id": "open-pm-panel",
+                    "title": "在右侧工作台打开 PM",
+                    "category": "项目管理",
+                    "description": "边对话边查看和派发项目研发任务",
+                    "icon": "folder-kanban",
+                    "action": { "type": "open_panel", "target": "pm" }
+                }
+            ],
+            "slash_commands": [
+                {
+                    "name": "pm",
+                    "title": "项目管理 MCP 助手",
+                    "description": "通过 Astmora PM MCP 工具查询或管理项目任务",
+                    "arg_hint": "<查询或任务描述>",
+                    "action": {
+                        "type": "run_prompt",
+                        "prompt": "请使用 Astmora PM MCP 工具处理以下项目管理请求：{{args}}"
+                    }
+                }
+            ],
+            "workbench_panels": [
+                {
+                    "id": "pm",
+                    "title": "PM",
+                    "icon": "folder-kanban",
+                    "url": "/ui",
+                    "default_width": 560
+                }
+            ],
+            "status_bar": [
+                {
+                    "id": "pm-quick",
+                    "side": "right",
+                    "priority": 82,
+                    "label": "PM",
+                    "title": "在右侧工作台打开 Astmora PM",
+                    "tone": "default",
+                    "command": "open-pm-panel"
+                }
+            ],
+            "composer_actions": [
+                {
+                    "id": "pm-panel",
+                    "label": "项目管理",
+                    "title": "在右侧工作台打开项目管理协作",
+                    "icon": "folder-kanban",
+                    "command": "open-pm-panel"
+                }
+            ]
+        },
         "prompt_hint": "You are connected to Astmora PM via MCP tools (pm_list_projects, pm_create_project, pm_list_items, pm_get_item, pm_create_item, pm_update_item, pm_add_comment, pm_list_milestones, pm_create_milestone, pm_list_testcases, pm_upsert_testcase, pm_project_summary). Keep item statuses, test case results, and review comments updated as you complete work."
     }))
 }
@@ -199,6 +262,31 @@ async fn mcp_endpoint(
     Json(req): Json<JsonRpcRequest>,
 ) -> Response {
     handle_mcp_request(state, req).await
+}
+
+#[derive(Debug, Deserialize)]
+struct PluginRpcPayload {
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+async fn rpc_endpoint(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<PluginRpcPayload>,
+) -> Result<Json<Value>, ApiError> {
+    let raw_method = req.method.trim();
+    if raw_method == "seed_demo" {
+        let seeded = state.store.seed_demo_if_empty()?;
+        return Ok(Json(json!({ "ok": true, "result": { "seeded": seeded } })));
+    }
+    let tool_name = if raw_method.starts_with("pm_") {
+        raw_method.to_owned()
+    } else {
+        format!("pm_{raw_method}")
+    };
+    let result = crate::mcp::dispatch_tool(&state.store, &tool_name, req.params)?;
+    Ok(Json(json!({ "ok": true, "result": result })))
 }
 
 async fn list_projects(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
