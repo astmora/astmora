@@ -137,6 +137,8 @@ pub fn build_router(state: AppState) -> Router {
             post(mesh_groups_http::unbind_self_device),
         )
         .route("/api/v1/devices/{node_id}", patch(patch_device))
+        .route("/api/v1/devices/{node_id}/ip", patch(set_device_mesh_ip))
+        .route("/api/v1/devices/compact-ips", post(compact_mesh_ips))
         .route("/api/v1/devices/{node_id}/revoke", post(revoke_device))
         .route("/api/v1/nodes", get(list_nodes))
         .route("/api/v1/nodes/self/addr", put(publish_self_addr))
@@ -178,8 +180,16 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/v1/admin/devices", get(admin_http::admin_list_devices))
         .route(
+            "/api/v1/admin/devices/compact-ips",
+            post(admin_http::admin_compact_mesh_ips),
+        )
+        .route(
             "/api/v1/admin/devices/{node_id}",
             delete(admin_http::admin_delete_device),
+        )
+        .route(
+            "/api/v1/admin/devices/{node_id}/ip",
+            patch(admin_http::admin_set_device_mesh_ip),
         )
         .route(
             "/api/v1/admin/devices/{node_id}/revoke",
@@ -1019,6 +1029,114 @@ async fn revoke_device(
     Ok(Json(RevokeDeviceResponse {
         node_id: target_node_id,
         revoked_at: revoked_at.to_rfc3339(),
+    }))
+}
+
+async fn set_device_mesh_ip(
+    State(state): State<AppState>,
+    Path(target_node_id): Path<String>,
+    req: Request,
+) -> Result<Json<astmora_mesh::proto::SetDeviceMeshIpResponse>, ApiError> {
+    let method = req.method().as_str().to_owned();
+    let pq = path_and_query_from_req(&req);
+    let headers = req.headers().clone();
+    let bytes = axum::body::to_bytes(req.into_body(), 64 * 1024)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("read body failed: {e}")))?;
+
+    let (actor_account_id, actor_node_id) =
+        authenticate_account_or_device(&state, &method, &pq, &headers, &bytes).await?;
+    let body: astmora_mesh::proto::SetDeviceMeshIpRequest = parse_json(&bytes)?;
+
+    let (updated, swapped) = state
+        .store
+        .set_device_mesh_ip(
+            &target_node_id,
+            &body.mesh_ip,
+            body.swap,
+            Some(&actor_account_id),
+        )
+        .await?;
+
+    let _ = state
+        .store
+        .write_audit_log(
+            actor_node_id.as_deref(),
+            "device.set_mesh_ip",
+            &updated.node_id,
+            json!({
+                "mesh_ip": updated.mesh_ip,
+                "swapped_node_id": swapped.as_ref().map(|d| &d.node_id),
+            }),
+        )
+        .await;
+
+    // Notify all nodes of this account so their TUN peer tables & self IP refresh immediately.
+    if let Ok(acct_nodes) = state
+        .store
+        .list_account_nodes(&actor_account_id, Utc::now())
+        .await
+    {
+        for item in acct_nodes {
+            state.bell_hub.notify_node(
+                &item.device.node_id,
+                astmora_mesh::proto::HubBellEvent::RelaysChanged {
+                    reason: "mesh_ip_updated".to_owned(),
+                },
+            );
+        }
+    }
+
+    Ok(Json(astmora_mesh::proto::SetDeviceMeshIpResponse {
+        device: device_to_view(updated),
+        swapped_device: swapped.map(device_to_view),
+    }))
+}
+
+async fn compact_mesh_ips(
+    State(state): State<AppState>,
+    req: Request,
+) -> Result<Json<astmora_mesh::proto::CompactMeshIpsResponse>, ApiError> {
+    let method = req.method().as_str().to_owned();
+    let pq = path_and_query_from_req(&req);
+    let headers = req.headers().clone();
+
+    let (actor_account_id, actor_node_id) =
+        authenticate_account_or_device(&state, &method, &pq, &headers, &[]).await?;
+    let changes = state
+        .store
+        .compact_mesh_ips(Some(&actor_account_id))
+        .await?;
+
+    if !changes.is_empty() {
+        let _ = state
+            .store
+            .write_audit_log(
+                actor_node_id.as_deref(),
+                "device.compact_mesh_ips",
+                &actor_account_id,
+                json!({ "updated_count": changes.len() }),
+            )
+            .await;
+        if let Ok(acct_nodes) = state
+            .store
+            .list_account_nodes(&actor_account_id, Utc::now())
+            .await
+        {
+            for item in acct_nodes {
+                state.bell_hub.notify_node(
+                    &item.device.node_id,
+                    astmora_mesh::proto::HubBellEvent::RelaysChanged {
+                        reason: "mesh_ip_compacted".to_owned(),
+                    },
+                );
+            }
+        }
+    }
+
+    Ok(Json(astmora_mesh::proto::CompactMeshIpsResponse {
+        updated_count: changes.len(),
+        changes,
     }))
 }
 

@@ -446,7 +446,7 @@ impl SqliteHubStore {
             };
 
             tx.execute(
-                "UPDATE devices SET revoked_at = ?2 WHERE node_id = ?1",
+                "UPDATE devices SET revoked_at = ?2, mesh_ip = NULL WHERE node_id = ?1",
                 params![node_id, now_str],
             )
             .map_err(map_sqlite_err)?;
@@ -472,7 +472,8 @@ impl SqliteHubStore {
     ) -> Result<(), StoreError> {
         let node_id = node_id.trim().to_owned();
         self.run(move |conn| {
-            let updated = conn
+            let tx = conn.transaction().map_err(map_sqlite_err)?;
+            let updated = tx
                 .execute(
                     "UPDATE devices SET revoked_at = NULL WHERE node_id = ?1",
                     params![node_id],
@@ -481,6 +482,24 @@ impl SqliteHubStore {
             if updated == 0 {
                 return Err(StoreError::NotFound("device not found".into()));
             }
+            let cur_ip: Option<String> = tx
+                .query_row(
+                    "SELECT mesh_ip FROM devices WHERE node_id = ?1",
+                    params![node_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(map_sqlite_err)?
+                .flatten();
+            if cur_ip.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                let ip = super::sqlite::allocate_next_mesh_ip_sync(&tx)?;
+                tx.execute(
+                    "UPDATE devices SET mesh_ip = ?2 WHERE node_id = ?1",
+                    params![node_id, ip],
+                )
+                .map_err(map_sqlite_err)?;
+            }
+            tx.commit().map_err(map_sqlite_err)?;
             Ok(())
         })
         .await

@@ -318,7 +318,7 @@ MlcPwCtx *mlc_pw_open(int pw_fd, uint32_t node_id, uint32_t fps, int *out_errno)
     pthread_mutex_init(&ctx->mu, NULL);
     pthread_cond_init(&ctx->cv, NULL);
 
-    ctx->loop = g_api.thread_loop_new("moralink-pw-capture", NULL);
+    ctx->loop = g_api.thread_loop_new("astmora-pw-capture", NULL);
     if (!ctx->loop) goto fail_no_loop;
 
     g_api.thread_loop_lock(ctx->loop);
@@ -339,7 +339,7 @@ MlcPwCtx *mlc_pw_open(int pw_fd, uint32_t node_id, uint32_t fps, int *out_errno)
         PW_KEY_MEDIA_CATEGORY, "Capture",
         PW_KEY_MEDIA_ROLE, "Screen",
         NULL);
-    ctx->stream = g_api.stream_new(ctx->core, "moralink-screen", props);
+    ctx->stream = g_api.stream_new(ctx->core, "astmora-screen", props);
     if (!ctx->stream) {
         g_api.thread_loop_unlock(ctx->loop);
         goto fail;

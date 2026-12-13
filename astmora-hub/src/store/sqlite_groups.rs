@@ -343,10 +343,17 @@ fn read_member_row(r: &rusqlite::Row<'_>) -> Result<GroupMemberView, rusqlite::E
     let policy_s: String = r.get(5)?;
     let caps_s: String = r.get(6)?;
     let online_i: i64 = r.get(7)?;
+    let account_handle: Option<String> = r
+        .get::<_, Option<String>>(10)
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
     Ok(GroupMemberView {
         group_id: r.get(0)?,
         node_id: r.get(1)?,
         account_id: r.get(2)?,
+        account_handle,
         device_name: r.get(3)?,
         role: parse_role(&role_s),
         speak_policy: parse_speak_policy(&policy_s),
@@ -367,9 +374,10 @@ fn fetch_member_sync(
         "SELECT gm.group_id, gm.node_id, d.account_id, d.name, gm.role, gm.speak_policy,
                 d.capabilities_json,
                 CASE WHEN e.expires_at IS NOT NULL AND e.expires_at > ?3 THEN 1 ELSE 0 END AS is_online,
-                gm.joined_at, d.last_seen_at
+                gm.joined_at, d.last_seen_at, a.handle
          FROM group_members gm
          JOIN devices d ON d.node_id = gm.node_id
+         LEFT JOIN accounts a ON a.id = d.account_id
          LEFT JOIN device_endpoints e ON e.node_id = d.node_id
          WHERE gm.group_id = ?1 AND gm.node_id = ?2 AND d.revoked_at IS NULL",
         params![group_id, node_id, now_str],
@@ -1057,9 +1065,10 @@ impl SqliteHubStore {
                     "SELECT gm.group_id, gm.node_id, d.account_id, d.name, gm.role, gm.speak_policy,
                             d.capabilities_json,
                             CASE WHEN e.expires_at IS NOT NULL AND e.expires_at > ?2 THEN 1 ELSE 0 END AS is_online,
-                            gm.joined_at, d.last_seen_at
+                            gm.joined_at, d.last_seen_at, a.handle
                      FROM group_members gm
                      JOIN devices d ON d.node_id = gm.node_id
+                     LEFT JOIN accounts a ON a.id = d.account_id
                      LEFT JOIN device_endpoints e ON e.node_id = d.node_id
                      WHERE gm.group_id = ?1 AND d.revoked_at IS NULL
                      ORDER BY gm.joined_at ASC",

@@ -1,7 +1,7 @@
 //! Dedicated-thread Microsoft UI Automation (UIA) engine for Windows AI Agent control.
 //!
 //! Design:
-//! - Owns a single COM MTA OS thread (`moralink-win-uia`) holding a reusable `IUIAutomation`
+//! - Owns a single COM MTA OS thread (`astmora-win-uia`) holding a reusable `IUIAutomation`
 //!   instance and a 60-second element reference cache (`win-ui-<seq>-n<idx>`).
 //! - Never blocks `stream-host` media/input hot loops.
 //! - Prefers semantic UIA Control Patterns (`Invoke`, `Value`, `Toggle`, `SelectionItem`,
@@ -83,7 +83,7 @@ fn worker() -> Result<&'static UiaWorkerHandle> {
         let (tx, rx) = mpsc::sync_channel::<UiaRequest>(16);
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
         let spawn = std::thread::Builder::new()
-            .name("moralink-win-uia".into())
+            .name("astmora-win-uia".into())
             .spawn(move || uia_thread_main(rx, ready_tx));
         if let Err(err) = spawn {
             return Err(format!("启动 Windows UIA 工作线程失败: {err}"));

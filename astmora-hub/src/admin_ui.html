@@ -297,7 +297,10 @@
           <button class="chip" data-filter="relay">中继节点</button>
           <button class="chip" data-filter="revoked">已吊销</button>
         </div>
-        <input id="device-search" class="input search-input" placeholder="搜索设备名 / Mesh IP / 账号 / Node ID..." />
+        <div style="display:flex;gap:8px;align-items:center">
+          <input id="device-search" class="input search-input" placeholder="搜索设备名 / Mesh IP / 账号 / Node ID..." />
+          <button class="btn btn-sm" data-act="compact-ips" title="将所有有效设备重排为连续的 100.88.0.1, .2, .3...">一键连号整理 IP</button>
+        </div>
       </div>
       <div class="panel"><div class="table-wrap"><table id="tbl-devices"></table></div></div>
     </section>
@@ -311,9 +314,9 @@
     <section id="tab-accounts" class="tab-pane hidden">
       <div class="toolbar">
         <div class="filters" id="account-filters">
-          <button class="chip active" data-filter="all">全部</button>
-          <button class="chip" data-filter="password">注册账号</button>
+          <button class="chip active" data-filter="password">注册账号</button>
           <button class="chip" data-filter="anonymous">匿名主体</button>
+          <button class="chip" data-filter="all">全部</button>
           <button class="chip" data-filter="disabled">已禁用</button>
         </div>
         <input id="account-search" class="input search-input" placeholder="搜索账号 handle / ID..." />
@@ -349,7 +352,7 @@
     tab: 'relays',
     deviceFilter: 'all',
     deviceQuery: '',
-    accountFilter: 'all',
+    accountFilter: 'password',
     accountQuery: '',
     overview: null,
     relays: [],
@@ -502,7 +505,7 @@
     $('cnt-relays').textContent = state.relays.length;
     $('cnt-devices').textContent = state.devices.length;
     $('cnt-groups').textContent = state.groups.length;
-    $('cnt-accounts').textContent = state.accounts.length;
+    $('cnt-accounts').textContent = state.accounts.filter(a => a.auth_kind === 'password').length;
     $('cnt-sessions').textContent = s.active_control_sessions ?? state.sessions.length;
     $('cnt-audit').textContent = state.logs.length;
 
@@ -611,6 +614,7 @@
       if (d.revoked_at) {
         btns.push(`<button class="btn btn-sm" data-act="restore-device" data-id="${esc(d.node_id)}" data-name="${esc(d.name)}">恢复</button>`);
       } else {
+        btns.push(`<button class="btn btn-sm" data-act="edit-ip" data-id="${esc(d.node_id)}" data-name="${esc(d.name)}" data-ip="${esc(d.mesh_ip || '')}">改 IP</button>`);
         btns.push(`<button class="btn btn-sm btn-amber" data-act="revoke-device" data-id="${esc(d.node_id)}" data-name="${esc(d.name)}">吊销</button>`);
       }
       btns.push(`<button class="btn btn-sm btn-danger" data-act="delete-device" data-id="${esc(d.node_id)}" data-name="${esc(d.name)}">删除</button>`);
@@ -851,6 +855,19 @@
         if (!confirm(`确认将中继「${btn.dataset.name}」移出中继池？节点重启或下次心跳后会重新注册，若需永久下线请直接吊销设备。`)) return;
         await api(`/api/v1/admin/relays/${encodeURIComponent(btn.dataset.id)}`, { method: 'DELETE' });
         toast(`已将中继 ${btn.dataset.name} 移出中继池`);
+      } else if (act === 'edit-ip') {
+        const curIp = btn.dataset.ip || '';
+        const input = prompt(`为设备「${btn.dataset.name}」设置固定 Mesh IP（填完整如 100.88.0.4 或直接填尾号如 4；若目标 IP 被占用将自动互换）：`, curIp);
+        if (input === null || !input.trim()) return;
+        const r = await api(`/api/v1/admin/devices/${encodeURIComponent(btn.dataset.id)}/ip`, {
+          method: 'PATCH',
+          body: JSON.stringify({ mesh_ip: input.trim(), swap: true }),
+        });
+        toast(r.swapped_node_id ? `已设为 ${r.mesh_ip}（已与原占用设备自动互换）` : `已将 ${btn.dataset.name} IP 设为 ${r.mesh_ip}`);
+      } else if (act === 'compact-ips') {
+        if (!confirm('确认将所有有效设备的 Mesh IP 按当前顺序一键连号重整为 100.88.0.1, .2, .3 ...？（同时释放已吊销设备的空洞号码）')) return;
+        const r = await api('/api/v1/admin/devices/compact-ips', { method: 'POST', body: JSON.stringify({}) });
+        toast(`IP 连号整理完成，共调整 ${r.updated_count || 0} 台设备`);
       } else if (act === 'revoke-device') {
         if (!confirm(`确认吊销设备「${btn.dataset.name}」？吊销后将立即无法接入组网、中继和出口。`)) return;
         await api(`/api/v1/admin/devices/${encodeURIComponent(btn.dataset.id)}/revoke`, { method: 'POST' });

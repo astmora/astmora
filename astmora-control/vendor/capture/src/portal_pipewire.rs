@@ -154,7 +154,7 @@ where
 
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
-        .name("moralink-portal-wait".into())
+        .name("astmora-portal-wait".into())
         .spawn(move || {
             let mut it = iter;
             let _ = tx.send(it.next());

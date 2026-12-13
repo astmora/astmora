@@ -13,7 +13,7 @@ use session::desktop_bridge::{
     parse_key_chord, DisplayGeometry, SharedDesktopHub,
 };
 use std::sync::{Mutex, Once, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -21,6 +21,24 @@ use wire::input::{InputEvent, MouseButton};
 
 static DPI_INIT: Once = Once::new();
 static SHARED_INPUT: OnceLock<Mutex<RemoteInput>> = OnceLock::new();
+static DISPLAY_CACHE: OnceLock<Mutex<Option<(Instant, Vec<DisplayGeometry>)>>> = OnceLock::new();
+const DISPLAY_CACHE_TTL: Duration = Duration::from_millis(1500);
+
+fn cached_displays(hub: &SharedDesktopHub) -> Result<Vec<DisplayGeometry>> {
+    let cache = DISPLAY_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((at, ref list)) = *guard {
+            if at.elapsed() < DISPLAY_CACHE_TTL && !list.is_empty() {
+                return Ok(list.clone());
+            }
+        }
+    }
+    let fresh = list_displays(hub)?;
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), fresh.clone()));
+    }
+    Ok(fresh)
+}
 
 fn shared_input() -> &'static Mutex<RemoteInput> {
     SHARED_INPUT.get_or_init(|| Mutex::new(RemoteInput::new()))
@@ -92,12 +110,23 @@ pub fn resolve_display(
     hub: &SharedDesktopHub,
     explicit: Option<&str>,
 ) -> Result<DisplayGeometry> {
-    let displays = list_displays(hub)?;
+    let mut displays = cached_displays(hub)?;
     if displays.is_empty() {
         anyhow::bail!("未检测到可用的 Windows 活动显示器");
     }
     let desired = hub.resolve_target_display(explicit);
     if let Some(name) = desired.as_deref() {
+        if let Some(found) = displays
+            .iter()
+            .find(|d| d.name.eq_ignore_ascii_case(name))
+        {
+            return Ok(found.clone());
+        }
+        // Refresh once on cache miss (e.g. virtual display just attached)
+        displays = list_displays(hub)?;
+        if let Ok(mut guard) = DISPLAY_CACHE.get_or_init(|| Mutex::new(None)).lock() {
+            *guard = Some((Instant::now(), displays.clone()));
+        }
         if let Some(found) = displays
             .iter()
             .find(|d| d.name.eq_ignore_ascii_case(name))

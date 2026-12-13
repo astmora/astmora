@@ -13,8 +13,8 @@ use tracing::debug;
 
 use crate::desktop::{desktop_status_snapshot, execute_local_action};
 use crate::proto::{
-    ControlProtoError, ControlRpcRequest, ControlRpcResponse, ControlStreamMeta,
-    ControlStreamStart, H264VideoFrame, ImageFallbackFrame, FRAME_CONTROL_AUTH,
+    AudioPcmFrame, ControlProtoError, ControlRpcRequest, ControlRpcResponse, ControlStreamMeta,
+    ControlStreamStart, H264VideoFrame, ImageFallbackFrame, FRAME_AUDIO_PCM, FRAME_CONTROL_AUTH,
     FRAME_IMAGE_FALLBACK, FRAME_RPC_REQ, FRAME_RPC_RESP, FRAME_STREAM_CMD, FRAME_STREAM_EVENT,
     FRAME_STREAM_META, FRAME_STREAM_START, FRAME_VIDEO_H264, MAX_CONTROL_FRAME_BYTES,
 };
@@ -269,6 +269,13 @@ async fn serve_live_control_stream<W, R>(
                     "restore_resolution" => {
                         stream_ctrl.send_command(ControlStreamCommand::RestoreResolution);
                     }
+                    "audio" => {
+                        let enabled = val
+                            .get("enabled")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        stream_ctrl.send_command(ControlStreamCommand::SetAudio { enabled });
+                    }
                     "input" => {
                         let mut input_payload =
                             val.get("payload").cloned().unwrap_or_else(|| val.clone());
@@ -376,6 +383,10 @@ async fn serve_live_control_stream<W, R>(
                     ControlStreamPacket::Image(img) => {
                         let raw = img.encode();
                         write_control_frame(&mut send, FRAME_IMAGE_FALLBACK, &raw).await
+                    }
+                    ControlStreamPacket::Audio(audio) => {
+                        let raw = audio.encode_ws_packet();
+                        write_control_frame(&mut send, FRAME_AUDIO_PCM, &raw).await
                     }
                     ControlStreamPacket::Event(ev) => {
                         match serde_json::to_vec(&ev) {
@@ -488,6 +499,10 @@ pub async fn recv_stream_packet<R: AsyncRead + Unpin>(
         FRAME_IMAGE_FALLBACK => {
             let img = ImageFallbackFrame::decode(&payload)?;
             Ok(ControlStreamPacket::Image(img))
+        }
+        FRAME_AUDIO_PCM => {
+            let audio = AudioPcmFrame::decode_ws_packet(&payload)?;
+            Ok(ControlStreamPacket::Audio(audio))
         }
         FRAME_STREAM_EVENT => {
             let ev: Value = serde_json::from_slice(&payload)?;

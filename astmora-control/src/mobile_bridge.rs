@@ -133,14 +133,22 @@ async fn try_dispatch_via_shell_host(
         other => match map_action_to_shell_cmd(other) {
             Some(c) => (c, params.clone()),
             None => {
-                // Shell host is alive, but does not implement this action (e.g. OCR).
-                // If no in-process JNI poller is active, fail fast instead of blocking for 15s.
+                // Shell host is alive, but does not directly expose OCR/accessibility tree.
+                // When no in-process JNI poller is active, gracefully fall back for screen/action
+                // calls so Mesh-connected Android phones work out of the box with `ui.screen` / `ui.action`.
                 if !HAS_JNI_POLLER.load(Ordering::Acquire) {
-                    return Some(Err(format!(
-                        "当前 Android Shell Host 暂不支持 {action} 动作"
-                    )));
+                    match other {
+                        "ui.screen" | "ui.capture" => ("shell.screencap", params.clone()),
+                        "ui.action" => ("shell.input", params.clone()),
+                        _ => {
+                            return Some(Err(format!(
+                                "当前 Android Shell Host 暂不支持 {action} 动作"
+                            )));
+                        }
+                    }
+                } else {
+                    return None;
                 }
-                return None;
             }
         },
     };

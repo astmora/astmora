@@ -17,6 +17,7 @@ pub const FRAME_VIDEO_H264: u8 = 0x12;
 pub const FRAME_IMAGE_FALLBACK: u8 = 0x13;
 pub const FRAME_STREAM_CMD: u8 = 0x14;
 pub const FRAME_STREAM_EVENT: u8 = 0x15;
+pub const FRAME_AUDIO_PCM: u8 = 0x16;
 
 /// Binary WebSocket prefix byte sent to browser WebCodecs viewers for H.264 Annex-B frames.
 /// Layout: `[0x02][flags: u8][width: u16 BE][height: u16 BE][pts_us: u64 BE][annex_b_h264...]`
@@ -24,6 +25,12 @@ pub const FRAME_STREAM_EVENT: u8 = 0x15;
 pub const WS_BIN_H264_MAGIC: u8 = 0x02;
 pub const VIDEO_FLAG_KEYFRAME: u8 = 0x01;
 pub const H264_HEADER_BYTES: usize = 1 + 1 + 2 + 2 + 8;
+
+/// Binary WebSocket prefix byte sent to viewers for live PCM16LE remote audio frames.
+/// Layout: `[0x03][codec: u8 (1=pcm16le)][channels: u8][reserved: u8][sample_rate: u32 BE][pts_us: u64 BE][pcm_le...]`
+pub const WS_BIN_AUDIO_MAGIC: u8 = 0x03;
+pub const AUDIO_CODEC_PCM16LE: u8 = 0x01;
+pub const AUDIO_HEADER_BYTES: usize = 1 + 1 + 1 + 1 + 4 + 8;
 
 /// Maximum accepted wire frame payload size (24 MiB; covers 4K keyframes and screenshots).
 pub const MAX_CONTROL_FRAME_BYTES: usize = 24 * 1024 * 1024;
@@ -117,6 +124,13 @@ pub struct ControlStreamStart {
     /// Optional viewer DPI scale percentage (100..=300) applied when resolution matches.
     #[serde(default)]
     pub target_scale_percent: Option<u16>,
+    /// Whether live remote audio loopback streaming should start enabled.
+    #[serde(default)]
+    pub audio: bool,
+    /// When true on desktop hosts, omit the host cursor from captured video frames and stream
+    /// lightweight `cursor` shape change events so the viewer renders a 0ms single local cursor.
+    #[serde(default)]
+    pub hide_cursor: bool,
 }
 
 fn default_stream_codec() -> String {
@@ -148,6 +162,8 @@ impl Default for ControlStreamStart {
             target_width: None,
             target_height: None,
             target_scale_percent: None,
+            audio: false,
+            hide_cursor: false,
         }
     }
 }
@@ -169,6 +185,9 @@ pub struct ControlStreamMeta {
     pub control_state: Value,
     #[serde(default)]
     pub displays: Value,
+    /// True when the host omits its cursor from captured frames and emits `cursor` shape events.
+    #[serde(default)]
+    pub cursor_hidden: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -210,6 +229,48 @@ impl H264VideoFrame {
             height,
             pts_us,
             data: buf[H264_HEADER_BYTES..].to_vec(),
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AudioPcmFrame {
+    pub codec: u8,
+    pub channels: u8,
+    pub sample_rate: u32,
+    pub pts_us: u64,
+    pub data: Vec<u8>,
+}
+
+impl AudioPcmFrame {
+    pub fn encode_ws_packet(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(AUDIO_HEADER_BYTES + self.data.len());
+        out.push(WS_BIN_AUDIO_MAGIC);
+        out.push(self.codec);
+        out.push(self.channels);
+        out.push(0);
+        out.extend_from_slice(&self.sample_rate.to_be_bytes());
+        out.extend_from_slice(&self.pts_us.to_be_bytes());
+        out.extend_from_slice(&self.data);
+        out
+    }
+
+    pub fn decode_ws_packet(buf: &[u8]) -> Result<Self, ControlProtoError> {
+        if buf.len() < AUDIO_HEADER_BYTES || buf[0] != WS_BIN_AUDIO_MAGIC {
+            return Err(ControlProtoError::InvalidHeader);
+        }
+        let codec = buf[1];
+        let channels = buf[2].clamp(1, 2);
+        let sample_rate = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+        let pts_us = u64::from_be_bytes([
+            buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+        ]);
+        Ok(Self {
+            codec,
+            channels,
+            sample_rate,
+            pts_us,
+            data: buf[AUDIO_HEADER_BYTES..].to_vec(),
         })
     }
 }
@@ -288,5 +349,24 @@ mod tests {
         assert_eq!(decoded.width, 1280);
         assert_eq!(decoded.height, 720);
         assert_eq!(decoded.data, img.data);
+    }
+
+    #[test]
+    fn audio_pcm_ws_packet_roundtrip() {
+        let frame = AudioPcmFrame {
+            codec: AUDIO_CODEC_PCM16LE,
+            channels: 2,
+            sample_rate: 24_000,
+            pts_us: 9_876_543,
+            data: vec![1, 2, 3, 4, 5, 6, 7, 8],
+        };
+        let encoded = frame.encode_ws_packet();
+        assert_eq!(encoded[0], WS_BIN_AUDIO_MAGIC);
+        let decoded = AudioPcmFrame::decode_ws_packet(&encoded).unwrap();
+        assert_eq!(decoded.codec, AUDIO_CODEC_PCM16LE);
+        assert_eq!(decoded.channels, 2);
+        assert_eq!(decoded.sample_rate, 24_000);
+        assert_eq!(decoded.pts_us, 9_876_543);
+        assert_eq!(decoded.data, frame.data);
     }
 }

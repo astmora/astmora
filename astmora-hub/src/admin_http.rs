@@ -260,6 +260,94 @@ pub async fn admin_delete_device(
     Ok(Json(json!({ "ok": true, "node_id": node_id, "deleted": true })))
 }
 
+pub async fn admin_set_device_mesh_ip(
+    State(state): State<AppState>,
+    Path(node_id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<astmora_mesh::proto::SetDeviceMeshIpRequest>,
+) -> Result<Json<Value>, ApiError> {
+    verify_admin_access(&state, &headers)?;
+    let (updated, swapped) = state
+        .store
+        .set_device_mesh_ip(&node_id, &body.mesh_ip, body.swap, None)
+        .await?;
+    let _ = state
+        .store
+        .write_audit_log(
+            None,
+            "admin_set_device_mesh_ip",
+            &node_id,
+            json!({
+                "mesh_ip": updated.mesh_ip,
+                "swapped_node_id": swapped.as_ref().map(|d| &d.node_id),
+            }),
+        )
+        .await;
+    let mut notify_targets = vec![updated.node_id.clone()];
+    if let Some(ref s) = swapped {
+        notify_targets.push(s.node_id.clone());
+    }
+    if let Ok(devs) = state.store.admin_list_devices(Utc::now()).await {
+        for d in devs {
+            if d.online && d.revoked_at.is_none() {
+                notify_targets.push(d.node_id);
+            }
+        }
+    }
+    notify_relays_changed_nodes(&state, "mesh_ip_updated", &notify_targets);
+    Ok(Json(json!({
+        "ok": true,
+        "node_id": updated.node_id,
+        "mesh_ip": updated.mesh_ip,
+        "swapped_node_id": swapped.as_ref().map(|d| &d.node_id),
+        "swapped_mesh_ip": swapped.as_ref().and_then(|d| d.mesh_ip.as_ref()),
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct AdminCompactIpsBody {
+    #[serde(default)]
+    pub account_id: Option<String>,
+}
+
+pub async fn admin_compact_mesh_ips(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<AdminCompactIpsBody>>,
+) -> Result<Json<Value>, ApiError> {
+    verify_admin_access(&state, &headers)?;
+    let account_id = body
+        .and_then(|b| b.0.account_id)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let changes = state.store.compact_mesh_ips(account_id.as_deref()).await?;
+    let _ = state
+        .store
+        .write_audit_log(
+            None,
+            "admin_compact_mesh_ips",
+            account_id.as_deref().unwrap_or("*"),
+            json!({ "updated_count": changes.len() }),
+        )
+        .await;
+    if !changes.is_empty() {
+        let mut notify_targets: Vec<String> = changes.iter().map(|c| c.node_id.clone()).collect();
+        if let Ok(devs) = state.store.admin_list_devices(Utc::now()).await {
+            for d in devs {
+                if d.online && d.revoked_at.is_none() {
+                    notify_targets.push(d.node_id);
+                }
+            }
+        }
+        notify_relays_changed_nodes(&state, "mesh_ip_compacted", &notify_targets);
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "updated_count": changes.len(),
+        "changes": changes,
+    })))
+}
+
 pub async fn admin_list_relays(
     State(state): State<AppState>,
     headers: HeaderMap,

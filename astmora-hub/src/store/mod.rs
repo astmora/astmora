@@ -176,6 +176,19 @@ pub trait HubStore: Send + Sync {
         actor_node_id: Option<&str>,
     ) -> Result<DateTime<Utc>, StoreError>;
 
+    async fn set_device_mesh_ip(
+        &self,
+        node_id: &str,
+        raw_mesh_ip: &str,
+        swap: bool,
+        owner_account_id: Option<&str>,
+    ) -> Result<(DeviceRecord, Option<DeviceRecord>), StoreError>;
+
+    async fn compact_mesh_ips(
+        &self,
+        account_id: Option<&str>,
+    ) -> Result<Vec<astmora_mesh::proto::CompactMeshIpChange>, StoreError>;
+
     async fn upsert_device_endpoint(
         &self,
         node_id: &str,

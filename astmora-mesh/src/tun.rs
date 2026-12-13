@@ -602,6 +602,428 @@ fn netlink_ipv4_policy_rule(
     Ok(())
 }
 
+/// Linux `SO_MARK` applied to `astmora-server`'s own direct bypass TCP/UDP/CN-DNS sockets in
+/// Root transparent exit mode so Netlink policy routing rules never loop them back into `astmora0`.
+///
+/// MUST live in the upper bits (`>= bit 20`) and NEVER touch the lower 16 bits (`0x0000_ffff`),
+/// because Android `netd` reserves bits `0..=15` for `netId` and routes default traffic via
+/// `fwmark 0x0/0xffff` (any non-zero lower 16 bits fall through to `FR_ACT_UNREACHABLE`!).
+pub const LINUX_EXIT_BYPASS_SOCKET_MARK: u32 = 0x0020_0000;
+
+#[cfg(target_os = "linux")]
+const LINUX_EXIT_BYPASS_MARK_MASK: u32 = 0x0020_0000;
+#[cfg(target_os = "linux")]
+const LINUX_EXIT_ROUTE_TABLE: u8 = 200;
+#[cfg(target_os = "linux")]
+const LINUX_EXIT_ANCHOR_PRIO: u32 = 5200;
+#[cfg(target_os = "linux")]
+const LINUX_EXIT_ANCHOR_MARK: u32 = 0xdead_beef;
+#[cfg(target_os = "linux")]
+const LINUX_EXIT_RULE_BYPASS_MARK_PRIO: u32 = 5010;
+#[cfg(target_os = "linux")]
+const LINUX_EXIT_RULE_DNS_UDP_PRIO: u32 = 5030;
+#[cfg(target_os = "linux")]
+const LINUX_EXIT_RULE_BYPASS_CIDR_BASE_PRIO: u32 = 5040;
+#[cfg(target_os = "linux")]
+const LINUX_EXIT_RULE_APP_UID_PRIO: u32 = 5060;
+
+#[cfg(target_os = "linux")]
+fn nl_append_rta(buf: &mut Vec<u8>, rta_type: u16, payload: &[u8]) {
+    let rta_len = (4 + payload.len()) as u16;
+    buf.extend_from_slice(&rta_len.to_ne_bytes());
+    buf.extend_from_slice(&rta_type.to_ne_bytes());
+    buf.extend_from_slice(payload);
+    let pad = (4 - (buf.len() % 4)) % 4;
+    buf.resize(buf.len() + pad, 0);
+}
+
+#[cfg(target_os = "linux")]
+fn build_netlink_default_route_msg(add: bool, table: u8, oif_index: u32) -> Vec<u8> {
+    const RTM_NEWROUTE: u16 = 24;
+    const RTM_DELROUTE: u16 = 25;
+    const NLM_F_REQUEST: u16 = 0x0001;
+    const NLM_F_ACK: u16 = 0x0004;
+    const NLM_F_REPLACE: u16 = 0x0100;
+    const NLM_F_CREATE: u16 = 0x0400;
+    const RTPROT_STATIC: u8 = 4;
+    const RT_SCOPE_LINK: u8 = 253;
+    const RT_SCOPE_NOWHERE: u8 = 255;
+    const RTN_UNICAST: u8 = 1;
+    const RTA_OIF: u16 = 4;
+
+    let mut attrs = Vec::with_capacity(8);
+    nl_append_rta(&mut attrs, RTA_OIF, &oif_index.to_ne_bytes());
+
+    let total_len = (16 + 12 + attrs.len()) as u32;
+    let mut buf = Vec::with_capacity(total_len as usize);
+    buf.extend_from_slice(&total_len.to_ne_bytes());
+    let msg_type = if add { RTM_NEWROUTE } else { RTM_DELROUTE };
+    let msg_flags = if add {
+        NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE
+    } else {
+        NLM_F_REQUEST | NLM_F_ACK
+    };
+    buf.extend_from_slice(&msg_type.to_ne_bytes());
+    buf.extend_from_slice(&msg_flags.to_ne_bytes());
+    buf.extend_from_slice(&1u32.to_ne_bytes()); // seq
+    buf.extend_from_slice(&0u32.to_ne_bytes()); // pid
+
+    // rtmsg (12 bytes): family, dst_len=0, src_len=0, tos=0, table, protocol, scope, type, flags
+    buf.push(libc::AF_INET as u8);
+    buf.push(0); // dst_len = 0 (default 0.0.0.0/0)
+    buf.push(0); // src_len
+    buf.push(0); // tos
+    buf.push(table);
+    buf.push(if add { RTPROT_STATIC } else { 0 });
+    buf.push(if add { RT_SCOPE_LINK } else { RT_SCOPE_NOWHERE });
+    buf.push(if add { RTN_UNICAST } else { 0 });
+    buf.extend_from_slice(&0u32.to_ne_bytes()); // rtm_flags
+    buf.extend_from_slice(&attrs);
+    buf
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug)]
+struct NetlinkRuleSpec {
+    dst_len: u8,
+    table: u8,
+    action: u8,
+    attrs: Vec<u8>,
+}
+
+#[cfg(target_os = "linux")]
+impl NetlinkRuleSpec {
+    fn to_msg(&self, add: bool) -> Vec<u8> {
+        const RTM_NEWRULE: u16 = 32;
+        const RTM_DELRULE: u16 = 33;
+        const NLM_F_REQUEST: u16 = 0x0001;
+        const NLM_F_ACK: u16 = 0x0004;
+        const NLM_F_EXCL: u16 = 0x0200;
+        const NLM_F_CREATE: u16 = 0x0400;
+
+        let total_len = (16 + 12 + self.attrs.len()) as u32;
+        let mut buf = Vec::with_capacity(total_len as usize);
+        buf.extend_from_slice(&total_len.to_ne_bytes());
+        let msg_type = if add { RTM_NEWRULE } else { RTM_DELRULE };
+        let msg_flags = if add {
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL
+        } else {
+            NLM_F_REQUEST | NLM_F_ACK
+        };
+        buf.extend_from_slice(&msg_type.to_ne_bytes());
+        buf.extend_from_slice(&msg_flags.to_ne_bytes());
+        buf.extend_from_slice(&1u32.to_ne_bytes());
+        buf.extend_from_slice(&0u32.to_ne_bytes());
+
+        buf.push(libc::AF_INET as u8);
+        buf.push(self.dst_len);
+        buf.push(0); // src_len
+        buf.push(0); // tos
+        buf.push(self.table);
+        buf.push(0); // res1
+        buf.push(0); // res2
+        buf.push(self.action);
+        buf.extend_from_slice(&0u32.to_ne_bytes()); // flags
+        buf.extend_from_slice(&self.attrs);
+        buf
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn build_linux_exit_rule_specs(
+    local_bypass_cidrs: &[crate::bypass::Ipv4Cidr],
+    bypass_mark: u32,
+) -> Vec<NetlinkRuleSpec> {
+    const RT_TABLE_MAIN: u8 = 254;
+    const FR_ACT_TO_TBL: u8 = 1;
+    const FR_ACT_GOTO: u8 = 2;
+    const FRA_DST: u16 = 1;
+    const FRA_GOTO: u16 = 4;
+    const FRA_PRIORITY: u16 = 6;
+    const FRA_FWMARK: u16 = 10;
+    const FRA_FWMASK: u16 = 16;
+    const FRA_UID_RANGE: u16 = 20;
+    const FRA_IP_PROTO: u16 = 22;
+    const FRA_DPORT_RANGE: u16 = 24;
+
+    let mut rules = Vec::new();
+
+    // 1. Anchor rule at prio 5200 (installed FIRST so FRA_GOTO targets exist; removed LAST).
+    //    Never matches real traffic (`fwmark 0xdeadbeef/0xffffffff`), so jumped packets continue
+    //    into Android `netd` (11000..31000) / Linux `main` (32766) seamlessly.
+    {
+        let mut attrs = Vec::new();
+        nl_append_rta(&mut attrs, FRA_PRIORITY, &LINUX_EXIT_ANCHOR_PRIO.to_ne_bytes());
+        nl_append_rta(&mut attrs, FRA_FWMARK, &LINUX_EXIT_ANCHOR_MARK.to_ne_bytes());
+        nl_append_rta(&mut attrs, FRA_FWMASK, &u32::MAX.to_ne_bytes());
+        rules.push(NetlinkRuleSpec {
+            dst_len: 0,
+            table: RT_TABLE_MAIN,
+            action: FR_ACT_TO_TBL,
+            attrs,
+        });
+    }
+
+    // 2. prio 5010: astmora-server's own marked bypass sockets (direct CN DNS / LAN / CN bypass)
+    //    jump past table 200 directly to normal OS/Android routing.
+    {
+        let mut attrs = Vec::new();
+        nl_append_rta(
+            &mut attrs,
+            FRA_PRIORITY,
+            &LINUX_EXIT_RULE_BYPASS_MARK_PRIO.to_ne_bytes(),
+        );
+        nl_append_rta(&mut attrs, FRA_FWMARK, &bypass_mark.to_ne_bytes());
+        nl_append_rta(
+            &mut attrs,
+            FRA_FWMASK,
+            &LINUX_EXIT_BYPASS_MARK_MASK.to_ne_bytes(),
+        );
+        nl_append_rta(&mut attrs, FRA_GOTO, &LINUX_EXIT_ANCHOR_PRIO.to_ne_bytes());
+        rules.push(NetlinkRuleSpec {
+            dst_len: 0,
+            table: 0,
+            action: FR_ACT_GOTO,
+            attrs,
+        });
+    }
+
+    // 3. prio 5030: Intercept ALL unmarked IPv4 UDP/53 DNS queries (including Android `netd` UID 0)
+    //    into table 200 -> `astmora0` anti-pollution Split DNS (which also strips AAAA/HTTPS).
+    {
+        let mut attrs = Vec::new();
+        nl_append_rta(
+            &mut attrs,
+            FRA_PRIORITY,
+            &LINUX_EXIT_RULE_DNS_UDP_PRIO.to_ne_bytes(),
+        );
+        nl_append_rta(&mut attrs, FRA_IP_PROTO, &[17u8]);
+        let mut dport = [0u8; 4];
+        dport[0..2].copy_from_slice(&53u16.to_ne_bytes());
+        dport[2..4].copy_from_slice(&53u16.to_ne_bytes());
+        nl_append_rta(&mut attrs, FRA_DPORT_RANGE, &dport);
+        rules.push(NetlinkRuleSpec {
+            dst_len: 0,
+            table: LINUX_EXIT_ROUTE_TABLE,
+            action: FR_ACT_TO_TBL,
+            attrs,
+        });
+    }
+
+    // 4. prio 5040+: Keep multicast, broadcast, link-local, and local physical LAN subnets on
+    //    the physical NIC directly (note: router DNS :53 was already matched at prio 5030).
+    let mut bypass_cidrs: Vec<(Ipv4Addr, u8)> = vec![
+        (Ipv4Addr::new(224, 0, 0, 0), 4),
+        (Ipv4Addr::new(255, 255, 255, 255), 32),
+        (Ipv4Addr::new(169, 254, 0, 0), 16),
+    ];
+    for c in local_bypass_cidrs.iter().take(16) {
+        let pair = (c.network, c.prefix_len);
+        if !bypass_cidrs.contains(&pair) {
+            bypass_cidrs.push(pair);
+        }
+    }
+    for (idx, (net, prefix_len)) in bypass_cidrs.into_iter().enumerate() {
+        let prio = LINUX_EXIT_RULE_BYPASS_CIDR_BASE_PRIO + idx as u32;
+        let mut attrs = Vec::new();
+        nl_append_rta(&mut attrs, FRA_PRIORITY, &prio.to_ne_bytes());
+        nl_append_rta(&mut attrs, FRA_DST, &net.octets());
+        nl_append_rta(&mut attrs, FRA_GOTO, &LINUX_EXIT_ANCHOR_PRIO.to_ne_bytes());
+        rules.push(NetlinkRuleSpec {
+            dst_len: prefix_len,
+            table: 0,
+            action: FR_ACT_GOTO,
+            attrs,
+        });
+    }
+
+    // 5. prio 5060: Capture all Android apps & non-root user processes (UID 1000..=u32::MAX-1)
+    //    into table 200 -> `astmora0` (`smoltcp` smart-exit). UID 0 (`astmora-server` / iroh QUIC)
+    //    is excluded so the tunnel itself can never loop back into `astmora0`.
+    {
+        let mut attrs = Vec::new();
+        nl_append_rta(
+            &mut attrs,
+            FRA_PRIORITY,
+            &LINUX_EXIT_RULE_APP_UID_PRIO.to_ne_bytes(),
+        );
+        let mut uid_range = [0u8; 8];
+        uid_range[0..4].copy_from_slice(&1000u32.to_ne_bytes());
+        uid_range[4..8].copy_from_slice(&(u32::MAX - 1).to_ne_bytes());
+        nl_append_rta(&mut attrs, FRA_UID_RANGE, &uid_range);
+        rules.push(NetlinkRuleSpec {
+            dst_len: 0,
+            table: LINUX_EXIT_ROUTE_TABLE,
+            action: FR_ACT_TO_TBL,
+            attrs,
+        });
+    }
+
+    rules
+}
+
+#[cfg(target_os = "linux")]
+fn netlink_send_raw(msg: &[u8], add: bool) -> Result<(), std::io::Error> {
+    let sock = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_DGRAM, libc::NETLINK_ROUTE) };
+    if sock < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    struct NlGuard(libc::c_int);
+    impl Drop for NlGuard {
+        fn drop(&mut self) {
+            unsafe {
+                libc::close(self.0);
+            }
+        }
+    }
+    let _guard = NlGuard(sock);
+
+    let mut local: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+    local.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+    if unsafe {
+        libc::bind(
+            sock,
+            (&local as *const libc::sockaddr_nl).cast::<libc::sockaddr>(),
+            std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+        )
+    } < 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let mut kernel: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+    kernel.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+    let sent = unsafe {
+        libc::sendto(
+            sock,
+            msg.as_ptr().cast(),
+            msg.len(),
+            0,
+            (&kernel as *const libc::sockaddr_nl).cast::<libc::sockaddr>(),
+            std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+        )
+    };
+    if sent < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let mut reply = [0u8; 256];
+    let n = unsafe { libc::recv(sock, reply.as_mut_ptr().cast(), reply.len(), 0) };
+    if n < 20 {
+        return Ok(());
+    }
+    let msg_type = u16::from_ne_bytes([reply[4], reply[5]]);
+    if msg_type == libc::NLMSG_ERROR as u16 {
+        let code = i32::from_ne_bytes([reply[16], reply[17], reply[18], reply[19]]);
+        if code == 0
+            || (add && code == -libc::EEXIST)
+            || (!add && (code == -libc::ENOENT || code == -libc::ESRCH))
+        {
+            return Ok(());
+        }
+        return Err(std::io::Error::from_raw_os_error(-code));
+    }
+    Ok(())
+}
+
+/// RAII guard for Linux / Android Root transparent exit policy routing (`table 200` +
+/// `prio 5010..5200` Netlink rules). Automatically removes all installed rules and routes on drop.
+#[cfg(target_os = "linux")]
+pub struct LinuxExitRoutingGuard {
+    oif_index: u32,
+    rules: Vec<NetlinkRuleSpec>,
+    active: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxExitRoutingGuard {
+    pub fn install(
+        if_name: &str,
+        local_bypass_cidrs: &[crate::bypass::Ipv4Cidr],
+        bypass_mark: u32,
+    ) -> Result<Self, TunError> {
+        if unsafe { libc::geteuid() } != 0 {
+            return Err(TunError::PermissionDenied(
+                "Root 透明出口模式需要以 root (UID 0) 身份运行以隔离进程路由环路；非 root 环境请使用本地混合代理或 Android 系统 VPN 模式".to_owned(),
+            ));
+        }
+        let c_name = std::ffi::CString::new(if_name.trim())
+            .map_err(|_| TunError::Other("invalid TUN interface name".to_owned()))?;
+        let oif_index = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
+        if oif_index == 0 {
+            return Err(TunError::Other(format!(
+                "找不到虚拟网卡接口 `{if_name}`（if_nametoindex=0）"
+            )));
+        }
+
+        // Disable strict reverse-path filtering on the TUN interface so smoltcp replies are never dropped.
+        let rp_path = format!("/proc/sys/net/ipv4/conf/{}/rp_filter", if_name.trim());
+        let _ = std::fs::write(&rp_path, b"0\n");
+
+        // Install default route `0.0.0.0/0 dev <if_name> table 200`.
+        let route_msg = build_netlink_default_route_msg(true, LINUX_EXIT_ROUTE_TABLE, oif_index);
+        netlink_send_raw(&route_msg, true).map_err(|e| {
+            TunError::Other(format!("写入 Root 出口路由表 (table 200) 失败：{e}"))
+        })?;
+
+        let specs = build_linux_exit_rule_specs(local_bypass_cidrs, bypass_mark);
+        let mut installed: Vec<NetlinkRuleSpec> = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let msg = spec.to_msg(true);
+            if let Err(err) = netlink_send_raw(&msg, true) {
+                // Roll back already installed rules in reverse order (children before anchor) + route.
+                for prev in installed.iter().rev() {
+                    let _ = netlink_send_raw(&prev.to_msg(false), false);
+                }
+                let del_route =
+                    build_netlink_default_route_msg(false, LINUX_EXIT_ROUTE_TABLE, oif_index);
+                let _ = netlink_send_raw(&del_route, false);
+                return Err(TunError::Other(format!(
+                    "写入 Root 策略路由规则失败：{err}"
+                )));
+            }
+            installed.push(spec);
+        }
+
+        info!(
+            interface = %if_name,
+            oif_index,
+            rule_count = installed.len(),
+            "installed Linux Root transparent exit Netlink routing rules"
+        );
+        Ok(Self {
+            oif_index,
+            rules: installed,
+            active: true,
+        })
+    }
+
+    pub fn teardown(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        // Remove child rules in reverse order before removing the prio 5200 anchor rule.
+        for spec in self.rules.iter().rev() {
+            let _ = netlink_send_raw(&spec.to_msg(false), false);
+        }
+        let del_route =
+            build_netlink_default_route_msg(false, LINUX_EXIT_ROUTE_TABLE, self.oif_index);
+        let _ = netlink_send_raw(&del_route, false);
+        info!(
+            oif_index = self.oif_index,
+            "removed Linux Root transparent exit Netlink routing rules"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for LinuxExitRoutingGuard {
+    fn drop(&mut self) {
+        self.teardown();
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub fn configure_linux_tun(
     if_name: &str,
@@ -1859,5 +2281,42 @@ mod tests {
             LINUX_TUN_POLICY_RULE_PRIO,
         );
         assert_eq!(u16::from_ne_bytes([del[4], del[5]]), 33); // RTM_DELRULE
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn netlink_root_exit_route_and_rules_build_cleanly() {
+        let route_add = build_netlink_default_route_msg(true, LINUX_EXIT_ROUTE_TABLE, 42);
+        assert_eq!(
+            u32::from_ne_bytes([route_add[0], route_add[1], route_add[2], route_add[3]]) as usize,
+            route_add.len()
+        );
+        assert_eq!(u16::from_ne_bytes([route_add[4], route_add[5]]), 24); // RTM_NEWROUTE
+        assert_eq!(route_add[16], libc::AF_INET as u8);
+        assert_eq!(route_add[17], 0); // dst_len = 0 (0.0.0.0/0)
+        assert_eq!(route_add[20], LINUX_EXIT_ROUTE_TABLE);
+        assert_eq!(u32::from_ne_bytes([route_add[32], route_add[33], route_add[34], route_add[35]]), 42);
+
+        let local_lan = vec!["192.168.31.0/24".parse::<crate::bypass::Ipv4Cidr>().unwrap()];
+        let specs = build_linux_exit_rule_specs(&local_lan, LINUX_EXIT_BYPASS_SOCKET_MARK);
+        // 1 anchor + 1 bypass-mark + 1 DNS UDP/53 + 4 bypass CIDRs (multicast, bcast, link-local, 192.168.31.0/24) + 1 uidrange
+        assert_eq!(specs.len(), 8);
+        // Anchor must be first so all subsequent FRA_GOTO rules resolve cleanly, and removed last on reverse teardown.
+        assert_eq!(specs[0].table, 254);
+        assert_eq!(specs[0].action, 1);
+        // Bypass mark rule uses FRA_GOTO (action=2).
+        assert_eq!(specs[1].action, 2);
+        // DNS UDP/53 rule targets table 200.
+        assert_eq!(specs[2].table, LINUX_EXIT_ROUTE_TABLE);
+        // App UID range rule targets table 200.
+        assert_eq!(specs.last().unwrap().table, LINUX_EXIT_ROUTE_TABLE);
+        for spec in &specs {
+            let add_msg = spec.to_msg(true);
+            assert_eq!(add_msg.len() % 4, 0);
+            assert_eq!(
+                u32::from_ne_bytes([add_msg[0], add_msg[1], add_msg[2], add_msg[3]]) as usize,
+                add_msg.len()
+            );
+        }
     }
 }

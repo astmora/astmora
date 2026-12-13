@@ -24,10 +24,12 @@ use tracing::warn;
 use tracing::{debug, info};
 
 use crate::desktop::{capture_screen_raw, desktop_status_snapshot, host_platform, is_mobile_platform};
+use crate::desktop_audio;
 use crate::mobile_bridge;
 use crate::proto::{
-    ControlStreamMeta, ControlStreamStart, H264VideoFrame, ImageFallbackFrame, H264_HEADER_BYTES,
-    VIDEO_FLAG_KEYFRAME, WS_BIN_H264_MAGIC,
+    AudioPcmFrame, ControlStreamMeta, ControlStreamStart, H264VideoFrame, ImageFallbackFrame,
+    AUDIO_HEADER_BYTES, H264_HEADER_BYTES, VIDEO_FLAG_KEYFRAME, WS_BIN_AUDIO_MAGIC,
+    WS_BIN_H264_MAGIC,
 };
 
 #[derive(Clone, Debug)]
@@ -35,6 +37,7 @@ pub enum ControlStreamPacket {
     Meta(ControlStreamMeta),
     Video(H264VideoFrame),
     Image(ImageFallbackFrame),
+    Audio(AudioPcmFrame),
     Event(Value),
 }
 
@@ -54,6 +57,9 @@ pub enum ControlStreamCommand {
         scale_percent: Option<u16>,
     },
     RestoreResolution,
+    SetAudio {
+        enabled: bool,
+    },
     Refresh,
 }
 
@@ -78,6 +84,7 @@ pub struct LocalStreamController {
     target_quality: Arc<AtomicU32>,
     target_max_edge: Arc<AtomicU32>,
     target_display_id: Arc<AtomicI32>,
+    audio_enabled: Arc<AtomicBool>,
     reconfig_notify: Arc<Notify>,
     fast_input_tx: Arc<StdMutex<Option<mpsc::Sender<Value>>>>,
     pending_resolution: Arc<StdMutex<Option<PendingResolutionOp>>>,
@@ -151,6 +158,10 @@ impl LocalStreamController {
                 }
                 self.reconfig_notify.notify_one();
             }
+            ControlStreamCommand::SetAudio { enabled } => {
+                self.audio_enabled.store(enabled, Ordering::Release);
+                self.reconfig_notify.notify_one();
+            }
         }
     }
 
@@ -186,9 +197,9 @@ impl Drop for LocalStreamHandle {
 }
 
 pub fn spawn_local_stream(start: ControlStreamStart) -> LocalStreamHandle {
-    // Keep outbound buffer shallow (8 frames, ~133ms at 60fps) so transient WAN jitter does not
-    // trigger false IDR resets while slow consumers still drop cleanly without latency buildup.
-    let (tx, rx) = mpsc::channel::<ControlStreamPacket>(8);
+    // Keep outbound buffer deep enough (16 frames, ~266ms at 60fps) so 20Mbps IDR bursts over
+    // WAN/Relay jitter do not falsely drop P-frames while still bounding worst-case latency.
+    let (tx, rx) = mpsc::channel::<ControlStreamPacket>(16);
     let stop = Arc::new(AtomicBool::new(false));
     let keyframe_req = Arc::new(AtomicBool::new(true));
     let target_fps = Arc::new(AtomicU32::new(start.fps.clamp(1, 120)));
@@ -198,6 +209,7 @@ pub fn spawn_local_stream(start: ControlStreamStart) -> LocalStreamHandle {
     let target_quality = Arc::new(AtomicU32::new(u32::from(start.quality.clamp(30, 95))));
     let target_max_edge = Arc::new(AtomicU32::new(start.max_edge.clamp(480, 3840)));
     let target_display_id = Arc::new(AtomicI32::new(start.display_id.unwrap_or(0).max(0)));
+    let audio_enabled = Arc::new(AtomicBool::new(start.audio));
     let reconfig_notify = Arc::new(Notify::new());
     let fast_input_tx: Arc<StdMutex<Option<mpsc::Sender<Value>>>> = Arc::new(StdMutex::new(None));
     let pending_resolution: Arc<StdMutex<Option<PendingResolutionOp>>> =
@@ -211,6 +223,7 @@ pub fn spawn_local_stream(start: ControlStreamStart) -> LocalStreamHandle {
         target_quality: target_quality.clone(),
         target_max_edge: target_max_edge.clone(),
         target_display_id: target_display_id.clone(),
+        audio_enabled: audio_enabled.clone(),
         reconfig_notify: reconfig_notify.clone(),
         fast_input_tx: fast_input_tx.clone(),
         pending_resolution: pending_resolution.clone(),
@@ -241,6 +254,7 @@ pub fn spawn_local_stream(start: ControlStreamStart) -> LocalStreamHandle {
                         target_bitrate.clone(),
                         target_max_edge.clone(),
                         target_display_id.clone(),
+                        audio_enabled.clone(),
                         reconfig_notify.clone(),
                         fast_input_tx.clone(),
                     )
@@ -279,6 +293,12 @@ pub fn spawn_local_stream(start: ControlStreamStart) -> LocalStreamHandle {
             }
             return;
         }
+        desktop_audio::spawn_desktop_audio_loop(
+            tx.clone(),
+            stop.clone(),
+            audio_enabled.clone(),
+            reconfig_notify.clone(),
+        );
         if want_desktop_h264 {
             let h264_res = run_h264_stream(
                 start.clone(),
@@ -330,6 +350,7 @@ enum AndroidH264Exit {
 const SHELL_FRAME_META: u8 = 0x01;
 const SHELL_FRAME_H264: u8 = 0x02;
 const SHELL_FRAME_ERROR: u8 = 0x03;
+const SHELL_FRAME_AUDIO: u8 = 0x04;
 const MAX_SHELL_STREAM_PAYLOAD: usize = 16 * 1024 * 1024;
 
 #[allow(clippy::too_many_arguments)]
@@ -342,6 +363,7 @@ async fn run_android_shell_h264_stream(
     target_bitrate: Arc<AtomicU32>,
     target_max_edge: Arc<AtomicU32>,
     target_display_id: Arc<AtomicI32>,
+    audio_enabled: Arc<AtomicBool>,
     reconfig_notify: Arc<Notify>,
     fast_input_tx: Arc<StdMutex<Option<mpsc::Sender<Value>>>>,
 ) -> anyhow::Result<AndroidH264Exit> {
@@ -359,6 +381,8 @@ async fn run_android_shell_h264_stream(
         .clamp(1_000_000, 32_000_000);
     let init_max_edge = target_max_edge.load(Ordering::Acquire).clamp(720, 2400);
 
+    let init_audio = audio_enabled.load(Ordering::Acquire);
+
     let (mut read_half, mut write_half) = stream.into_split();
     let start_line = format!(
         "STREAM {}\n",
@@ -367,6 +391,7 @@ async fn run_android_shell_h264_stream(
             "bitrateBps": init_bitrate,
             "maxEdge": init_max_edge,
             "displayId": active_did,
+            "audio": init_audio,
         })
     );
     write_half
@@ -493,6 +518,7 @@ async fn run_android_shell_h264_stream(
                             .get("displays")
                             .cloned()
                             .unwrap_or_else(|| json!([])),
+                        cursor_hidden: false,
                     };
                     if reader_tx.send(ControlStreamPacket::Meta(meta)).await.is_err() {
                         break Ok(());
@@ -532,6 +558,17 @@ async fn run_android_shell_h264_stream(
                         Err(mpsc::error::TrySendError::Closed(_)) => break Ok(()),
                     }
                 }
+                SHELL_FRAME_AUDIO => {
+                    if payload.len() <= AUDIO_HEADER_BYTES || payload[0] != WS_BIN_AUDIO_MAGIC {
+                        continue;
+                    }
+                    if let Ok(audio) = AudioPcmFrame::decode_ws_packet(&payload) {
+                        match reader_tx.try_send(ControlStreamPacket::Audio(audio)) {
+                            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                            Err(mpsc::error::TrySendError::Closed(_)) => break Ok(()),
+                        }
+                    }
+                }
                 SHELL_FRAME_ERROR => {
                     let msg = String::from_utf8_lossy(&payload).trim().to_owned();
                     break Err(if msg.is_empty() {
@@ -547,6 +584,7 @@ async fn run_android_shell_h264_stream(
     });
 
     let mut active_bitrate = init_bitrate;
+    let mut active_audio = init_audio;
     let active_fps = init_fps;
     let active_max_edge = init_max_edge;
     let mut exit_reason = AndroidH264Exit::Stopped;
@@ -588,6 +626,18 @@ async fn run_android_shell_h264_stream(
             if write_half.write_all(b"KEYFRAME\n").await.is_err()
                 || write_half.flush().await.is_err()
             {
+                break;
+            }
+        }
+        let next_audio = audio_enabled.load(Ordering::Acquire);
+        if next_audio != active_audio {
+            active_audio = next_audio;
+            let cmd = if active_audio {
+                b"AUDIO ON\n".as_slice()
+            } else {
+                b"AUDIO OFF\n".as_slice()
+            };
+            if write_half.write_all(cmd).await.is_err() || write_half.flush().await.is_err() {
                 break;
             }
         }
@@ -833,7 +883,7 @@ fn h264_worker_loop(
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
 
     // Auto-create / enable a virtual display on headless Linux (e.g. Niri with Virtual-1 disabled
-    // or AMD/Intel DRM connectors disconnected), matching MoraLink's host behavior.
+    // or AMD/Intel DRM connectors disconnected).
     let existing_displays = capture::capture_displays().unwrap_or_default();
     let no_active_wayland_output = existing_displays.is_empty()
         || existing_displays
@@ -1041,6 +1091,7 @@ fn h264_worker_loop(
                 .cloned()
                 .unwrap_or(Value::Null),
             displays: live_displays,
+            cursor_hidden: false,
         });
         if tx.blocking_send(meta_pkt).is_err() {
             if let Some(tx_init) = init_tx.take() {
@@ -1056,6 +1107,7 @@ fn h264_worker_loop(
         let mut cur_bitrate = bitrate;
         let mut next_deadline = Instant::now();
         let mut force_idr_remaining: u8 = 2;
+        let mut dropped_since_idr = false;
         let mut last_drop_idr_at = Instant::now() - Duration::from_secs(5);
         let mut reopen_needed = false;
 
@@ -1147,30 +1199,43 @@ fn h264_worker_loop(
                 reopen_needed = true;
                 break;
             }
-            let need_idr = force_idr_remaining > 0;
+            let need_idr = force_idr_remaining > 0 || dropped_since_idr;
             match encoder.encode(frame, fmeta, need_idr) {
                 Ok(au) => {
+                    if dropped_since_idr && !au.meta.idr {
+                        force_idr_remaining = force_idr_remaining.max(1);
+                        continue;
+                    }
                     if au.meta.idr {
                         force_idr_remaining = 0;
                     } else {
                         force_idr_remaining = force_idr_remaining.saturating_sub(1);
                     }
+                    let is_idr = au.meta.idr;
                     let pkt = ControlStreamPacket::Video(H264VideoFrame {
-                        keyframe: au.meta.idr,
+                        keyframe: is_idr,
                         width: w,
                         height: h,
                         pts_us: au.meta.pts_us,
                         data: au.data,
                     });
-                    match tx.try_send(pkt) {
-                        Ok(()) => {}
-                        Err(mpsc::error::TrySendError::Full(_)) => {
-                            if last_drop_idr_at.elapsed() >= Duration::from_millis(500) {
-                                last_drop_idr_at = Instant::now();
-                                force_idr_remaining = force_idr_remaining.max(1);
-                            }
+                    if is_idr {
+                        if tx.blocking_send(pkt).is_err() {
+                            break 'session;
                         }
-                        Err(mpsc::error::TrySendError::Closed(_)) => break 'session,
+                        dropped_since_idr = false;
+                    } else {
+                        match tx.try_send(pkt) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                dropped_since_idr = true;
+                                if last_drop_idr_at.elapsed() >= Duration::from_millis(350) {
+                                    last_drop_idr_at = Instant::now();
+                                    force_idr_remaining = force_idr_remaining.max(1);
+                                }
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => break 'session,
+                        }
                     }
                 }
                 Err(err) => {
@@ -1299,13 +1364,14 @@ fn h264_worker_loop(
         let fps = target_fps.load(Ordering::Acquire).clamp(5, 120);
         let bitrate = target_bitrate.load(Ordering::Acquire);
 
+        let hide_remote_cursor = start.hide_cursor;
         let mut source = match winmedia::WgcCapture::for_display_with_cursor(
             Arc::clone(&clock),
             fps,
             max_w,
             max_h,
             resolved_display.as_deref(),
-            true,
+            !hide_remote_cursor,
         ) {
             Ok(src) => src,
             Err(err) => {
@@ -1415,6 +1481,7 @@ fn h264_worker_loop(
             .or_else(|| initial_status.get("controlState").cloned())
             .unwrap_or(Value::Null),
             displays: live_displays,
+            cursor_hidden: hide_remote_cursor,
         });
         if tx.blocking_send(meta_pkt).is_err() {
             if let Some(tx_init) = init_tx.take() {
@@ -1431,10 +1498,44 @@ fn h264_worker_loop(
         let mut next_deadline = Instant::now();
         let mut last_sent = Instant::now();
         let mut force_idr_remaining: u8 = 2;
+        let mut dropped_since_idr = false;
         let mut last_drop_idr_at = Instant::now() - Duration::from_secs(5);
         let mut reopen_needed = false;
+        let mut cursor_sensor = hide_remote_cursor.then(winmedia::CursorSensor::new);
+        let mut last_cursor_poll = Instant::now() - Duration::from_secs(1);
 
         while !stop.load(Ordering::Acquire) {
+            if let Some(ref mut sensor) = cursor_sensor {
+                if last_cursor_poll.elapsed() >= Duration::from_millis(33) {
+                    last_cursor_poll = Instant::now();
+                    if let Some(shape) = sensor.poll() {
+                        let css = match shape {
+                            session::control::CursorShape::Default => "default",
+                            session::control::CursorShape::Hidden => "none",
+                            session::control::CursorShape::ContextMenu => "context-menu",
+                            session::control::CursorShape::Help => "help",
+                            session::control::CursorShape::Pointer => "pointer",
+                            session::control::CursorShape::Progress => "progress",
+                            session::control::CursorShape::Wait => "wait",
+                            session::control::CursorShape::Cell => "cell",
+                            session::control::CursorShape::Crosshair => "crosshair",
+                            session::control::CursorShape::Text => "text",
+                            session::control::CursorShape::Move => "move",
+                            session::control::CursorShape::NotAllowed => "not-allowed",
+                            session::control::CursorShape::Grab => "grab",
+                            session::control::CursorShape::Grabbing => "grabbing",
+                            session::control::CursorShape::EwResize => "ew-resize",
+                            session::control::CursorShape::NsResize => "ns-resize",
+                            session::control::CursorShape::NeswResize => "nesw-resize",
+                            session::control::CursorShape::NwseResize => "nwse-resize",
+                        };
+                        let _ = tx.try_send(ControlStreamPacket::Event(json!({
+                            "type": "cursor",
+                            "shape": css,
+                        })));
+                    }
+                }
+            }
             if let Some(res_op) = pending_resolution.lock().ok().and_then(|mut s| s.take()) {
                 let _ = winmedia::sync_thread_to_input_desktop();
                 if winmedia::is_input_desktop_secure() {
@@ -1537,17 +1638,21 @@ fn h264_worker_loop(
 
             let interval = Duration::from_secs_f64(1.0 / f64::from(cur_fps));
             let now = Instant::now();
-            next_deadline = if now > next_deadline + interval {
-                now + interval
-            } else {
-                next_deadline + interval
-            };
+            if next_deadline < now {
+                next_deadline = now + interval;
+            }
             let keepalive = last_sent.elapsed() >= Duration::from_secs(1);
 
             let (frame, fmeta) = match source
-                .next_frame_with_refresh(next_deadline, force_idr_remaining > 0 || keepalive)
+                .next_frame_with_refresh(
+                    next_deadline,
+                    force_idr_remaining > 0 || dropped_since_idr || keepalive,
+                )
             {
-                Ok(Some(pair)) => pair,
+                Ok(Some(pair)) => {
+                    next_deadline = Instant::now() + interval;
+                    pair
+                }
                 Ok(None) => continue,
                 Err(err) => {
                     debug!(%err, "Windows capture switched desktop or resized; reopening seamlessly");
@@ -1559,30 +1664,46 @@ fn h264_worker_loop(
                 reopen_needed = true;
                 break;
             }
-            match encoder.encode(frame, fmeta, force_idr_remaining > 0) {
+            let want_idr = force_idr_remaining > 0 || dropped_since_idr;
+            match encoder.encode(frame, fmeta, want_idr) {
                 Ok(au) => {
+                    if dropped_since_idr && !au.meta.idr {
+                        // Never send dependent P-frames after a dropped P-frame; wait for the
+                        // clean IDR so browser WebCodecs/MSE never stalls or corrupts.
+                        force_idr_remaining = force_idr_remaining.max(1);
+                        continue;
+                    }
                     if au.meta.idr {
                         force_idr_remaining = 0;
                     } else {
                         force_idr_remaining = force_idr_remaining.saturating_sub(1);
                     }
                     last_sent = Instant::now();
+                    let is_idr = au.meta.idr;
                     let pkt = ControlStreamPacket::Video(H264VideoFrame {
-                        keyframe: au.meta.idr,
+                        keyframe: is_idr,
                         width: w,
                         height: h,
                         pts_us: au.meta.pts_us,
                         data: au.data,
                     });
-                    match tx.try_send(pkt) {
-                        Ok(()) => {}
-                        Err(mpsc::error::TrySendError::Full(_)) => {
-                            if last_drop_idr_at.elapsed() >= Duration::from_millis(500) {
-                                last_drop_idr_at = Instant::now();
-                                force_idr_remaining = force_idr_remaining.max(1);
-                            }
+                    if is_idr {
+                        if tx.blocking_send(pkt).is_err() {
+                            break 'session;
                         }
-                        Err(mpsc::error::TrySendError::Closed(_)) => break 'session,
+                        dropped_since_idr = false;
+                    } else {
+                        match tx.try_send(pkt) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                dropped_since_idr = true;
+                                if last_drop_idr_at.elapsed() >= Duration::from_millis(350) {
+                                    last_drop_idr_at = Instant::now();
+                                    force_idr_remaining = force_idr_remaining.max(1);
+                                }
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => break 'session,
+                        }
                     }
                 }
                 Err(err) => {
@@ -1637,7 +1758,14 @@ async fn run_jpeg_fallback_stream(
     while !stop.load(Ordering::Acquire) {
         let fps = target_fps.load(Ordering::Acquire).clamp(1, 20);
         let quality = target_quality.load(Ordering::Acquire).clamp(30, 95);
-        let max_edge = target_max_edge.load(Ordering::Acquire).clamp(480, 2560);
+        let raw_max_edge = target_max_edge.load(Ordering::Acquire).clamp(480, 2560);
+        // When an Android phone falls back from H.264 (which asks for 1920px) to screencap JPEG,
+        // cap snapshot resolution so frames stay responsive instead of stalling at ~600ms/frame.
+        let max_edge = if is_mobile_platform(host_platform()) {
+            raw_max_edge.min(960)
+        } else {
+            raw_max_edge
+        };
         let current_display_id = target_display_id.load(Ordering::Acquire).max(0);
         if return_when_main_h264 && current_display_id == 0 {
             return true;
@@ -1690,6 +1818,7 @@ async fn run_jpeg_fallback_stream(
                             .get("displays")
                             .cloned()
                             .unwrap_or_else(|| json!([])),
+                        cursor_hidden: false,
                     };
                     if tx.send(ControlStreamPacket::Meta(meta)).await.is_err() {
                         break;

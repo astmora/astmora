@@ -588,9 +588,14 @@ impl AndroidMeshEngine {
         }
         drop(old_tunnels);
         if let Some(node) = old_node {
-            if let Ok(owned) = Arc::try_unwrap(node) {
-                owned.shutdown().await;
-            }
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(5), async move {
+                    if let Ok(owned) = Arc::try_unwrap(node) {
+                        owned.shutdown().await;
+                    }
+                })
+                .await;
+            });
         }
     }
 

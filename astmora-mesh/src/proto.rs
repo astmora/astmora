@@ -457,6 +457,36 @@ pub struct RevokeDeviceResponse {
     pub revoked_at: String,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SetDeviceMeshIpRequest {
+    pub mesh_ip: String,
+    #[serde(default)]
+    pub swap: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SetDeviceMeshIpResponse {
+    pub device: DeviceView,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swapped_device: Option<DeviceView>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CompactMeshIpChange {
+    pub node_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_ip: Option<String>,
+    pub new_ip: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CompactMeshIpsResponse {
+    pub updated_count: usize,
+    #[serde(default)]
+    pub changes: Vec<CompactMeshIpChange>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PairInviteMode {
@@ -666,6 +696,8 @@ pub struct GroupMemberView {
     pub group_id: String,
     pub node_id: String,
     pub account_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_handle: Option<String>,
     pub device_name: String,
     pub role: GroupMemberRole,
     pub speak_policy: GroupSpeakPolicy,

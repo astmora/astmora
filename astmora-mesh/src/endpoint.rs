@@ -30,8 +30,8 @@ use uuid::Uuid;
 
 use crate::{
     alpn::{
-        MeshAuthorizer, PeerAuthInfo, ALPN_CONTROL, ALPN_FWD, ALPN_PING, ALPN_TUN, ALPN_WORKBENCH,
-        ALPN_XFER,
+        MeshAuthorizer, PeerAuthInfo, ALPN_CONTROL, ALPN_FWD, ALPN_GROUP_VOICE, ALPN_PING,
+        ALPN_TUN, ALPN_WORKBENCH, ALPN_XFER,
     },
     discovery::HubAddressLookup,
     hub_client::{HubClient, HubClientError},
@@ -46,6 +46,9 @@ use crate::{
 pub type ControlStreamHandler = WorkbenchStreamHandler;
 pub type ForwardStreamHandler = WorkbenchStreamHandler;
 pub type TunConnectionHandler = Arc<
+    dyn Fn(PeerAuthInfo, Connection) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync,
+>;
+pub type GroupVoiceConnectionHandler = Arc<
     dyn Fn(PeerAuthInfo, Connection) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync,
 >;
 
@@ -143,6 +146,7 @@ pub struct MeshNode {
     control_handler: Arc<RwLock<Option<ControlStreamHandler>>>,
     forward_handler: Arc<RwLock<Option<ForwardStreamHandler>>>,
     tun_handler: Arc<RwLock<Option<TunConnectionHandler>>>,
+    group_voice_handler: Arc<RwLock<Option<GroupVoiceConnectionHandler>>>,
     active_conns: Arc<RwLock<HashMap<EndpointId, Vec<Connection>>>>,
     ticket_control_conns: Arc<RwLock<HashMap<EndpointId, Vec<Connection>>>>,
     fwd_connect_locks: Arc<RwLock<HashMap<EndpointId, Arc<tokio::sync::Mutex<()>>>>>,
@@ -203,7 +207,7 @@ impl MeshNode {
                     .map_err(|e| MeshError::InvalidRelayUrl(e.to_string()))?
             }
         };
-        let relay_url: RelayUrl = relay_url_raw
+        let mut relay_url: RelayUrl = relay_url_raw
             .as_str()
             .parse()
             .map_err(|e| MeshError::InvalidRelayUrl(format!("{e}")))?;
@@ -294,6 +298,42 @@ impl MeshNode {
                 }
                 relay_configs.push(RelayConfig::new(url, qport.map(RelayQuicConfig::new)));
             }
+
+            // 3. Concurrently probe candidate relays (400ms cap) and sort lowest-RTT first so
+            // nodes automatically attach to the physically nearest low-latency relay (e.g. 10ms
+            // regional relay instead of a 160ms+ overseas Hub default relay).
+            if relay_configs.len() > 1 {
+                let mut probed: Vec<(Duration, usize, RelayConfig)> =
+                    Vec::with_capacity(relay_configs.len());
+                let mut handles = Vec::with_capacity(relay_configs.len());
+                for (idx, cfg) in relay_configs.into_iter().enumerate() {
+                    let probe_url = cfg.url.to_string();
+                    handles.push(tokio::spawn(async move {
+                        let rtt = probe_relay_tcp_rtt(&probe_url).await;
+                        (rtt, idx, cfg)
+                    }));
+                }
+                for h in handles {
+                    if let Ok(item) = h.await {
+                        probed.push(item);
+                    }
+                }
+                probed.sort_by_key(|(rtt, idx, _)| (*rtt, *idx));
+                if let Some((best_rtt, _, best_cfg)) = probed.first() {
+                    if *best_rtt < Duration::from_secs(10) {
+                        if best_cfg.url != relay_url {
+                            info!(
+                                from = %relay_url,
+                                to = %best_cfg.url,
+                                rtt_ms = best_rtt.as_millis() as u64,
+                                "selected lowest-RTT Mesh relay"
+                            );
+                            relay_url = best_cfg.url.clone();
+                        }
+                    }
+                }
+                relay_configs = probed.into_iter().map(|(_, _, c)| c).collect();
+            }
         }
 
         let relay_map = RelayMap::from_iter(relay_configs);
@@ -374,6 +414,7 @@ impl MeshNode {
                     ALPN_PING.to_vec(),
                     ALPN_WORKBENCH.to_vec(),
                     ALPN_XFER.to_vec(),
+                    ALPN_GROUP_VOICE.to_vec(),
                     ALPN_CONTROL.to_vec(),
                     ALPN_FWD.to_vec(),
                     ALPN_TUN.to_vec(),
@@ -531,6 +572,8 @@ impl MeshNode {
             Arc::new(RwLock::new(None));
         let tun_handler: Arc<RwLock<Option<TunConnectionHandler>>> =
             Arc::new(RwLock::new(None));
+        let group_voice_handler: Arc<RwLock<Option<GroupVoiceConnectionHandler>>> =
+            Arc::new(RwLock::new(None));
         let active_conns: Arc<RwLock<HashMap<EndpointId, Vec<Connection>>>> =
             Arc::new(RwLock::new(HashMap::new()));
         let ticket_control_conns: Arc<RwLock<HashMap<EndpointId, Vec<Connection>>>> =
@@ -551,6 +594,7 @@ impl MeshNode {
             control_handler.clone(),
             forward_handler.clone(),
             tun_handler.clone(),
+            group_voice_handler.clone(),
             active_conns.clone(),
             ticket_control_conns.clone(),
             config.xfer_dest_dir.clone(),
@@ -574,6 +618,7 @@ impl MeshNode {
             control_handler,
             forward_handler,
             tun_handler,
+            group_voice_handler,
             active_conns,
             ticket_control_conns,
             fwd_connect_locks: Arc::new(RwLock::new(HashMap::new())),
@@ -663,6 +708,27 @@ impl MeshNode {
             .tun_handler
             .write()
             .unwrap_or_else(|e| e.into_inner()) = handler;
+    }
+
+    pub fn set_group_voice_handler(&self, handler: Option<GroupVoiceConnectionHandler>) {
+        *self
+            .group_voice_handler
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = handler;
+    }
+
+    /// Connects a dedicated `/astmora/group-voice/1` QUIC session (datagrams + control bi-stream)
+    /// to another group member's Mesh node. Cross-account group members without a pre-existing
+    /// Mesh peer grant are still dialed directly and verified fail-closed against active group
+    /// membership on the callee's handshake handler.
+    pub async fn connect_group_voice(&self, peer: EndpointId) -> Result<Connection, MeshError> {
+        let conn = self
+            .endpoint
+            .connect(peer, ALPN_GROUP_VOICE)
+            .await
+            .map_err(|e| MeshError::Connect(format!("{e:#}")))?;
+        self.track_connection(peer, conn.clone());
+        Ok(conn)
     }
 
     /// Connects a dedicated `/astmora/tun/1` QUIC session to a trusted same-account or
@@ -1162,20 +1228,28 @@ impl MeshNode {
     }
 }
 
-fn observe_selected_path(conn: &Connection) -> PathKind {
+pub fn observe_connection_path(conn: &Connection) -> (PathKind, Option<u32>) {
     let paths = conn.paths();
     let selected = paths
         .iter()
         .find(|p| p.is_selected())
         .or_else(|| paths.iter().next());
     match selected {
-        Some(path) => match path.remote_addr() {
-            TransportAddr::Ip(addr) => PathKind::Direct(addr.to_string()),
-            TransportAddr::Relay(url) => PathKind::Relay(url.to_string()),
-            other => PathKind::Unknown.tap_label(format!("{other:?}")),
-        },
-        None => PathKind::Unknown,
+        Some(path) => {
+            let kind = match path.remote_addr() {
+                TransportAddr::Ip(addr) => PathKind::Direct(addr.to_string()),
+                TransportAddr::Relay(url) => PathKind::Relay(url.to_string()),
+                other => PathKind::Unknown.tap_label(format!("{other:?}")),
+            };
+            let rtt_ms = Some(path.rtt().as_millis().min(u32::MAX as u128) as u32);
+            (kind, rtt_ms)
+        }
+        None => (PathKind::Unknown, None),
     }
+}
+
+fn observe_selected_path(conn: &Connection) -> PathKind {
+    observe_connection_path(conn).0
 }
 
 trait UnknownLabelExt {
@@ -1331,6 +1405,7 @@ async fn run_accept_loop(
     control_handler: Arc<RwLock<Option<ControlStreamHandler>>>,
     forward_handler: Arc<RwLock<Option<ForwardStreamHandler>>>,
     tun_handler: Arc<RwLock<Option<TunConnectionHandler>>>,
+    group_voice_handler: Arc<RwLock<Option<GroupVoiceConnectionHandler>>>,
     active_conns: Arc<RwLock<HashMap<EndpointId, Vec<Connection>>>>,
     ticket_control_conns: Arc<RwLock<HashMap<EndpointId, Vec<Connection>>>>,
     xfer_dest_dir: PathBuf,
@@ -1373,6 +1448,7 @@ async fn run_accept_loop(
                 let ctrl_c = control_handler.clone();
                 let fwd_c = forward_handler.clone();
                 let tun_c = tun_handler.clone();
+                let gvoice_c = group_voice_handler.clone();
                 let conns_c = active_conns.clone();
                 let ticket_conns_c = ticket_control_conns.clone();
                 let dest_c = xfer_dest_dir.clone();
@@ -1408,9 +1484,27 @@ async fn run_accept_loop(
                                     is_same_account: false,
                                     is_same_mesh_group: false,
                                     is_control_ticket_pending: true,
+                                    is_group_voice_pending: false,
                                     scopes: Vec::new(),
                                 },
                                 true,
+                            )
+                        }
+                        None if alpn.as_slice() == ALPN_GROUP_VOICE => {
+                            // Cross-account group members may dial `/astmora/group-voice/1`
+                            // without a direct Mesh peer grant; the group voice handler verifies
+                            // active group membership + room_id fail-closed before accepting media.
+                            (
+                                PeerAuthInfo {
+                                    remote_node_id: remote_id.to_string(),
+                                    account_id: String::new(),
+                                    is_same_account: false,
+                                    is_same_mesh_group: false,
+                                    is_control_ticket_pending: false,
+                                    is_group_voice_pending: true,
+                                    scopes: Vec::new(),
+                                },
+                                false,
                             )
                         }
                         None => {
@@ -1439,6 +1533,7 @@ async fn run_accept_loop(
                         ctrl_c,
                         fwd_c,
                         tun_c,
+                        gvoice_c,
                         dest_c,
                         max_xfer_bytes,
                     )
@@ -1457,6 +1552,7 @@ async fn handle_connection(
     control_handler: Arc<RwLock<Option<ControlStreamHandler>>>,
     forward_handler: Arc<RwLock<Option<ForwardStreamHandler>>>,
     tun_handler: Arc<RwLock<Option<TunConnectionHandler>>>,
+    group_voice_handler: Arc<RwLock<Option<GroupVoiceConnectionHandler>>>,
     xfer_dest_dir: PathBuf,
     max_xfer_bytes: u64,
 ) {
@@ -1470,6 +1566,18 @@ async fn handle_connection(
             h(peer_auth, conn).await;
         } else {
             conn.close(503u32.into(), b"tun disabled");
+        }
+        return;
+    }
+    if alpn.as_slice() == ALPN_GROUP_VOICE {
+        let handler = group_voice_handler
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(h) = handler {
+            h(peer_auth, conn).await;
+        } else {
+            conn.close(503u32.into(), b"group voice disabled");
         }
         return;
     }
@@ -1562,5 +1670,25 @@ async fn handle_connection(
                 let _ = send.reset(404u32.into());
             }
         }
+    }
+}
+
+async fn probe_relay_tcp_rtt(raw_url: &str) -> Duration {
+    let Ok(parsed) = Url::parse(raw_url) else {
+        return Duration::from_secs(60);
+    };
+    let Some(host) = parsed.host_str() else {
+        return Duration::from_secs(60);
+    };
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let started = Instant::now();
+    match tokio::time::timeout(
+        Duration::from_millis(450),
+        tokio::net::TcpStream::connect((host, port)),
+    )
+    .await
+    {
+        Ok(Ok(_stream)) => started.elapsed(),
+        _ => Duration::from_secs(60),
     }
 }

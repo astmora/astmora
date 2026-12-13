@@ -1,10 +1,10 @@
 //! `astmora-control`: Cross-platform remote desktop & mobile device control +
 //! hardware-accelerated H.264 Annex-B streaming SDK for Astmora.
 //!
-//! Designed to run natively over `astmora-mesh` (`/astmora/control/1`) with zero external
-//! MoraLink dependency.
+//! Designed to run natively over `astmora-mesh` (`/astmora/control/1`).
 
 pub mod desktop;
+pub mod desktop_audio;
 pub mod mobile_bridge;
 pub mod proto;
 pub mod stream_engine;
@@ -15,11 +15,12 @@ pub use desktop::{
     maybe_run_display_watchdog_from_env, maybe_run_session0_broker,
 };
 pub use proto::{
-    ControlDeviceInfo, ControlProtoError, ControlRpcRequest, ControlRpcResponse, ControlStreamMeta,
-    ControlStreamStart, H264VideoFrame, ImageFallbackFrame, FRAME_CONTROL_AUTH,
-    FRAME_IMAGE_FALLBACK, FRAME_RPC_REQ, FRAME_RPC_RESP, FRAME_STREAM_CMD, FRAME_STREAM_EVENT,
-    FRAME_STREAM_META, FRAME_STREAM_START, FRAME_VIDEO_H264, H264_HEADER_BYTES,
-    VIDEO_FLAG_KEYFRAME, WS_BIN_H264_MAGIC,
+    AudioPcmFrame, ControlDeviceInfo, ControlProtoError, ControlRpcRequest, ControlRpcResponse,
+    ControlStreamMeta, ControlStreamStart, H264VideoFrame, ImageFallbackFrame, AUDIO_CODEC_PCM16LE,
+    AUDIO_HEADER_BYTES, FRAME_AUDIO_PCM, FRAME_CONTROL_AUTH, FRAME_IMAGE_FALLBACK, FRAME_RPC_REQ,
+    FRAME_RPC_RESP, FRAME_STREAM_CMD, FRAME_STREAM_EVENT, FRAME_STREAM_META, FRAME_STREAM_START,
+    FRAME_VIDEO_H264, H264_HEADER_BYTES, VIDEO_FLAG_KEYFRAME, WS_BIN_AUDIO_MAGIC,
+    WS_BIN_H264_MAGIC,
 };
 pub use stream_engine::{
     spawn_local_stream, ControlStreamCommand, ControlStreamPacket, LocalStreamController,

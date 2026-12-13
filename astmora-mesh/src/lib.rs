@@ -14,6 +14,8 @@ pub mod alpn;
 pub mod discovery;
 #[cfg(feature = "endpoint")]
 pub mod endpoint;
+#[cfg(feature = "exit-stack")]
+pub mod exit_stack;
 #[cfg(feature = "endpoint")]
 pub mod forward;
 #[cfg(feature = "endpoint")]
@@ -50,14 +52,22 @@ pub use proto::{
 
 #[cfg(feature = "endpoint")]
 pub use alpn::{
-    MeshAuthorizer, PeerAuthInfo, ALPN_CONTROL, ALPN_FWD, ALPN_GROUP, ALPN_PING, ALPN_TUN,
-    ALPN_WORKBENCH, ALPN_XFER,
+    MeshAuthorizer, PeerAuthInfo, ALPN_CONTROL, ALPN_FWD, ALPN_GROUP, ALPN_GROUP_VOICE, ALPN_PING,
+    ALPN_TUN, ALPN_WORKBENCH, ALPN_XFER,
 };
 #[cfg(feature = "endpoint")]
 pub use endpoint::{
-    ControlStreamHandler, ForwardStreamHandler, MeshError, MeshNode, MeshNodeConfig, PathKind,
-    PingReport, TunConnectionHandler, DEFAULT_MAX_XFER_BYTES,
+    observe_connection_path, ControlStreamHandler, ForwardStreamHandler,
+    GroupVoiceConnectionHandler, MeshError, MeshNode, MeshNodeConfig, PathKind, PingReport,
+    TunConnectionHandler, DEFAULT_MAX_XFER_BYTES,
 };
+#[cfg(feature = "exit-stack")]
+pub use exit_stack::{
+    extract_http_host, extract_tls_sni, is_domestic_cn_domain, start_exit_stack_with_tun,
+    ExitStackHandle, ExitStackOptions,
+};
+#[cfg(all(feature = "exit-stack", unix))]
+pub use exit_stack::start_exit_stack_with_raw_fd;
 #[cfg(feature = "endpoint")]
 pub use forward::{
     await_forward_response, dial_via_mesh_peer, handle_mesh_forward_stream, mesh_forward_handler,
@@ -72,17 +82,19 @@ pub use hub_client::{HubClient, HubClientError};
 pub use net_filter::{is_overlay_interface_name, OverlayAwarePathSelector, OverlayFilter};
 #[cfg(all(feature = "endpoint", unix))]
 pub use tun::FdTunDevice;
+#[cfg(all(feature = "endpoint", target_os = "linux"))]
+pub use tun::LinuxExitRoutingGuard;
 #[cfg(feature = "endpoint")]
 pub use tun::{
     memory_tun_pair, open_system_tun, MemoryTun, MeshTunHandle, MeshTunRouter, TunDevice, TunError,
-    TunStatusSnapshot,
+    TunStatusSnapshot, LINUX_EXIT_BYPASS_SOCKET_MARK,
 };
 #[cfg(feature = "endpoint")]
 pub use tunnel::{
     tcp_upstream_handler, LoopbackTunnel, QuicBiIo, TunnelReconnectFn, WorkbenchStreamHandler,
 };
 #[cfg(feature = "endpoint")]
-pub use iroh::endpoint::{RecvStream, SendStream};
+pub use iroh::endpoint::{Connection, RecvStream, SendStream};
 #[cfg(feature = "endpoint")]
 pub use url::Url;
 #[cfg(feature = "endpoint")]

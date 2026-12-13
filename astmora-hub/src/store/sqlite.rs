@@ -154,6 +154,11 @@ fn run_migrations(conn: &Connection) -> Result<(), StoreError> {
     )
     .map_err(map_sqlite_err)?;
     conn.execute(
+        "UPDATE devices SET mesh_ip = NULL WHERE revoked_at IS NOT NULL AND mesh_ip IS NOT NULL",
+        [],
+    )
+    .map_err(map_sqlite_err)?;
+    conn.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_devices_mesh_ip
          ON devices(mesh_ip) WHERE mesh_ip IS NOT NULL",
         [],
@@ -163,7 +168,7 @@ fn run_migrations(conn: &Connection) -> Result<(), StoreError> {
         let mut m_stmt = conn
             .prepare(
                 "SELECT node_id FROM devices
-                 WHERE mesh_ip IS NULL OR TRIM(mesh_ip) = ''
+                 WHERE revoked_at IS NULL AND (mesh_ip IS NULL OR TRIM(mesh_ip) = '')
                  ORDER BY created_at ASC, node_id ASC",
             )
             .map_err(map_sqlite_err)?;
@@ -448,9 +453,41 @@ pub(super) fn parse_mesh_ipv4_octets(raw: &str) -> Option<(u8, u8)> {
     }
 }
 
+/// Normalizes user-supplied Mesh IP input inside `100.88.0.0/16`:
+/// - `"4"` -> `"100.88.0.4"`
+/// - `"0.4"` -> `"100.88.0.4"`
+/// - `"100.88.0.4"` -> `"100.88.0.4"`
+pub(super) fn normalize_mesh_ipv4(raw: &str) -> Result<String, StoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(StoreError::InvalidInput("虚拟组网 IP 不能为空".into()));
+    }
+    if let Ok(lo) = trimmed.parse::<u8>() {
+        if (1..=254).contains(&lo) {
+            return Ok(format!("100.88.0.{lo}"));
+        }
+        return Err(StoreError::InvalidInput("尾号须在 1~254 之间".into()));
+    }
+    if let Some((hi_s, lo_s)) = trimmed.split_once('.') {
+        if !lo_s.contains('.') {
+            if let (Ok(hi), Ok(lo)) = (hi_s.parse::<u8>(), lo_s.parse::<u8>()) {
+                if (1..=254).contains(&lo) {
+                    return Ok(format!("100.88.{hi}.{lo}"));
+                }
+            }
+        }
+    }
+    if let Some((hi, lo)) = parse_mesh_ipv4_octets(trimmed) {
+        return Ok(format!("100.88.{hi}.{lo}"));
+    }
+    Err(StoreError::InvalidInput(format!(
+        "无效的 Mesh IP `{trimmed}`，请填写 100.88.x.y（如 100.88.0.4）或直接填尾号（如 4）"
+    )))
+}
+
 pub(super) fn allocate_next_mesh_ip_sync(conn: &Connection) -> Result<String, StoreError> {
     let mut stmt = conn
-        .prepare("SELECT mesh_ip FROM devices WHERE mesh_ip IS NOT NULL")
+        .prepare("SELECT mesh_ip FROM devices WHERE revoked_at IS NULL AND mesh_ip IS NOT NULL")
         .map_err(map_sqlite_err)?;
     let mut used = std::collections::HashSet::<(u8, u8)>::new();
     let rows = stmt
@@ -995,6 +1032,18 @@ impl HubStore for SqliteHubStore {
                         params![input.node_id, claim_detail, now],
                     )
                     .map_err(map_sqlite_err)?;
+                    // Garbage-collect the now-empty anonymous `device_key` placeholder account
+                    // so bound devices don't leave behind 0-device `anon_*` ghosts in Admin UI.
+                    let _ = tx.execute(
+                        "DELETE FROM accounts
+                         WHERE id = ?1
+                           AND auth_kind = 'device_key'
+                           AND NOT EXISTS (SELECT 1 FROM devices WHERE account_id = ?1)
+                           AND NOT EXISTS (SELECT 1 FROM mesh_groups WHERE owner_account_id = ?1)
+                           AND NOT EXISTS (SELECT 1 FROM groups WHERE owner_account_id = ?1)
+                           AND NOT EXISTS (SELECT 1 FROM pair_invites WHERE issuer_account_id = ?1)",
+                        params![existing.account_id],
+                    );
                 }
                 update_existing_device_sync(
                     &tx,
@@ -1240,7 +1289,7 @@ impl HubStore for SqliteHubStore {
             let now_str = now.to_rfc3339();
             let updated = tx
                 .execute(
-                    "UPDATE devices SET revoked_at = COALESCE(revoked_at, ?2) WHERE node_id = ?1",
+                    "UPDATE devices SET revoked_at = COALESCE(revoked_at, ?2), mesh_ip = NULL WHERE node_id = ?1",
                     params![node_id, now_str],
                 )
                 .map_err(map_sqlite_err)?;
@@ -1266,6 +1315,261 @@ impl HubStore for SqliteHubStore {
             .map_err(map_sqlite_err)?;
             tx.commit().map_err(map_sqlite_err)?;
             Ok(now)
+        })
+        .await
+    }
+
+    async fn set_device_mesh_ip(
+        &self,
+        node_id: &str,
+        raw_mesh_ip: &str,
+        swap: bool,
+        owner_account_id: Option<&str>,
+    ) -> Result<(DeviceRecord, Option<DeviceRecord>), StoreError> {
+        let target_ip = normalize_mesh_ipv4(raw_mesh_ip)?;
+        let node_id = node_id.trim().to_owned();
+        let owner_filter = owner_account_id.map(str::to_owned);
+        self.run(move |conn| {
+            let tx = conn.transaction().map_err(map_sqlite_err)?;
+            let target = tx
+                .query_row(
+                    "SELECT node_id, account_id, name, legacy_device_id, os, arch, app_version,
+                            capabilities_json, revoked_at, created_at, last_seen_at, machine_id, mesh_ip
+                     FROM devices WHERE node_id = ?1",
+                    params![node_id],
+                    read_device_row,
+                )
+                .optional()
+                .map_err(map_sqlite_err)?
+                .ok_or_else(|| StoreError::NotFound("device not found".into()))?;
+
+            if target.revoked_at.is_some() {
+                return Err(StoreError::InvalidInput("已吊销设备无法修改组网 IP，请先恢复设备".into()));
+            }
+            if let Some(ref owner) = owner_filter {
+                if &target.account_id != owner {
+                    return Err(StoreError::Forbidden(
+                        "无权修改其他账号设备的组网 IP".into(),
+                    ));
+                }
+            }
+
+            if target.mesh_ip.as_deref() == Some(target_ip.as_str()) {
+                tx.commit().map_err(map_sqlite_err)?;
+                return Ok((target, None));
+            }
+
+            // Release any revoked holder that might still occupy this IP in older databases.
+            tx.execute(
+                "UPDATE devices SET mesh_ip = NULL WHERE mesh_ip = ?1 AND revoked_at IS NOT NULL",
+                params![target_ip],
+            )
+            .map_err(map_sqlite_err)?;
+
+            let occupant = tx
+                .query_row(
+                    "SELECT node_id, account_id, name, legacy_device_id, os, arch, app_version,
+                            capabilities_json, revoked_at, created_at, last_seen_at, machine_id, mesh_ip
+                     FROM devices WHERE mesh_ip = ?1 AND node_id != ?2 AND revoked_at IS NULL",
+                    params![target_ip, node_id],
+                    read_device_row,
+                )
+                .optional()
+                .map_err(map_sqlite_err)?;
+
+            let mut swapped_node_id: Option<String> = None;
+            if let Some(occ) = occupant {
+                if !swap {
+                    return Err(StoreError::Conflict(format!(
+                        "IP {} 已被设备「{}」占用，请开启互换或更换其他号码",
+                        target_ip, occ.name
+                    )));
+                }
+                if let Some(ref owner) = owner_filter {
+                    if &occ.account_id != owner {
+                        return Err(StoreError::Conflict(format!(
+                            "IP {} 已被其他账号占用，请更换其他号码",
+                            target_ip
+                        )));
+                    }
+                }
+                let old_ip = target.mesh_ip.clone();
+                // Clear both first to satisfy UNIQUE index cleanly during swap.
+                tx.execute(
+                    "UPDATE devices SET mesh_ip = NULL WHERE node_id IN (?1, ?2)",
+                    params![node_id, occ.node_id],
+                )
+                .map_err(map_sqlite_err)?;
+                tx.execute(
+                    "UPDATE devices SET mesh_ip = ?2 WHERE node_id = ?1",
+                    params![node_id, target_ip],
+                )
+                .map_err(map_sqlite_err)?;
+                let occ_next_ip = match old_ip {
+                    Some(ip) => ip,
+                    None => allocate_next_mesh_ip_sync(&tx)?,
+                };
+                tx.execute(
+                    "UPDATE devices SET mesh_ip = ?2 WHERE node_id = ?1",
+                    params![occ.node_id, occ_next_ip],
+                )
+                .map_err(map_sqlite_err)?;
+                swapped_node_id = Some(occ.node_id);
+            } else {
+                tx.execute(
+                    "UPDATE devices SET mesh_ip = ?2 WHERE node_id = ?1",
+                    params![node_id, target_ip],
+                )
+                .map_err(map_sqlite_err)?;
+            }
+
+            let updated = tx
+                .query_row(
+                    "SELECT node_id, account_id, name, legacy_device_id, os, arch, app_version,
+                            capabilities_json, revoked_at, created_at, last_seen_at, machine_id, mesh_ip
+                     FROM devices WHERE node_id = ?1",
+                    params![node_id],
+                    read_device_row,
+                )
+                .map_err(map_sqlite_err)?;
+            let swapped_dev = if let Some(ref sid) = swapped_node_id {
+                tx.query_row(
+                    "SELECT node_id, account_id, name, legacy_device_id, os, arch, app_version,
+                            capabilities_json, revoked_at, created_at, last_seen_at, machine_id, mesh_ip
+                     FROM devices WHERE node_id = ?1",
+                    params![sid],
+                    read_device_row,
+                )
+                .optional()
+                .map_err(map_sqlite_err)?
+            } else {
+                None
+            };
+            tx.commit().map_err(map_sqlite_err)?;
+            Ok((updated, swapped_dev))
+        })
+        .await
+    }
+
+    async fn compact_mesh_ips(
+        &self,
+        account_id: Option<&str>,
+    ) -> Result<Vec<astmora_mesh::proto::CompactMeshIpChange>, StoreError> {
+        let acct_filter = account_id.map(str::to_owned);
+        self.run(move |conn| {
+            let tx = conn.transaction().map_err(map_sqlite_err)?;
+            // Reclaim any revoked devices' IPs first.
+            tx.execute(
+                "UPDATE devices SET mesh_ip = NULL WHERE revoked_at IS NOT NULL AND mesh_ip IS NOT NULL",
+                [],
+            )
+            .map_err(map_sqlite_err)?;
+
+            // Collect IPs reserved by OTHER accounts if scoped to one account.
+            let mut reserved = std::collections::HashSet::<(u8, u8)>::new();
+            if let Some(ref acct) = acct_filter {
+                let mut rstmt = tx
+                    .prepare(
+                        "SELECT mesh_ip FROM devices
+                         WHERE revoked_at IS NULL AND account_id != ?1 AND mesh_ip IS NOT NULL",
+                    )
+                    .map_err(map_sqlite_err)?;
+                let rows = rstmt
+                    .query_map(params![acct], |r| r.get::<_, String>(0))
+                    .map_err(map_sqlite_err)?;
+                for row in rows {
+                    if let Some(pair) = parse_mesh_ipv4_octets(&row.map_err(map_sqlite_err)?) {
+                        reserved.insert(pair);
+                    }
+                }
+            }
+
+            // Load target active devices.
+            let mut targets: Vec<(String, String, Option<String>, String)> = Vec::new();
+            if let Some(ref acct) = acct_filter {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT node_id, name, mesh_ip, created_at FROM devices
+                         WHERE revoked_at IS NULL AND account_id = ?1",
+                    )
+                    .map_err(map_sqlite_err)?;
+                let rows = stmt
+                    .query_map(params![acct], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                    })
+                    .map_err(map_sqlite_err)?;
+                for r in rows {
+                    targets.push(r.map_err(map_sqlite_err)?);
+                }
+            } else {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT node_id, name, mesh_ip, created_at FROM devices
+                         WHERE revoked_at IS NULL",
+                    )
+                    .map_err(map_sqlite_err)?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                    .map_err(map_sqlite_err)?;
+                for r in rows {
+                    targets.push(r.map_err(map_sqlite_err)?);
+                }
+            }
+
+            // Preserve relative IP order (existing lowest IP first, then created_at, then node_id).
+            targets.sort_by(|a, b| {
+                let ka = a
+                    .2
+                    .as_deref()
+                    .and_then(parse_mesh_ipv4_octets)
+                    .unwrap_or((u8::MAX, u8::MAX));
+                let kb = b
+                    .2
+                    .as_deref()
+                    .and_then(parse_mesh_ipv4_octets)
+                    .unwrap_or((u8::MAX, u8::MAX));
+                ka.cmp(&kb).then_with(|| a.3.cmp(&b.3)).then_with(|| a.0.cmp(&b.0))
+            });
+
+            // Compute next consecutive IPs skipping only `reserved`.
+            let mut next_pairs = (0u8..=255u8)
+                .flat_map(|hi| (1u8..=254u8).map(move |lo| (hi, lo)))
+                .filter(|pair| !reserved.contains(pair));
+
+            let mut plan: Vec<(String, String, Option<String>, String)> = Vec::with_capacity(targets.len());
+            for (nid, name, old_ip, _created) in targets {
+                let (hi, lo) = next_pairs.next().ok_or_else(|| {
+                    StoreError::Conflict("virtual mesh IPv4 pool (100.88.0.0/16) is exhausted".into())
+                })?;
+                let new_ip = format!("100.88.{hi}.{lo}");
+                plan.push((nid, name, old_ip, new_ip));
+            }
+
+            // Clear all target IPs first so UNIQUE index never conflicts during renumbering.
+            for (nid, _, _, _) in &plan {
+                tx.execute("UPDATE devices SET mesh_ip = NULL WHERE node_id = ?1", params![nid])
+                    .map_err(map_sqlite_err)?;
+            }
+
+            let mut changes = Vec::new();
+            for (nid, name, old_ip, new_ip) in plan {
+                tx.execute(
+                    "UPDATE devices SET mesh_ip = ?2 WHERE node_id = ?1",
+                    params![nid, new_ip],
+                )
+                .map_err(map_sqlite_err)?;
+                if old_ip.as_deref() != Some(new_ip.as_str()) {
+                    changes.push(astmora_mesh::proto::CompactMeshIpChange {
+                        node_id: nid,
+                        name,
+                        old_ip,
+                        new_ip,
+                    });
+                }
+            }
+
+            tx.commit().map_err(map_sqlite_err)?;
+            Ok(changes)
         })
         .await
     }

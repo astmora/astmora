@@ -332,6 +332,33 @@ impl HubClient {
             .await
     }
 
+    pub async fn set_device_mesh_ip(
+        &self,
+        node_id: &str,
+        mesh_ip: &str,
+        swap: bool,
+    ) -> Result<crate::proto::SetDeviceMeshIpResponse, HubClientError> {
+        let path = format!("/api/v1/devices/{node_id}/ip");
+        let req = crate::proto::SetDeviceMeshIpRequest {
+            mesh_ip: mesh_ip.to_owned(),
+            swap,
+        };
+        self.send_signed(Method::PATCH, &path, Some(&req), true)
+            .await
+    }
+
+    pub async fn compact_mesh_ips(
+        &self,
+    ) -> Result<crate::proto::CompactMeshIpsResponse, HubClientError> {
+        self.send_signed::<(), crate::proto::CompactMeshIpsResponse>(
+            Method::POST,
+            "/api/v1/devices/compact-ips",
+            None,
+            true,
+        )
+        .await
+    }
+
     pub async fn create_pair_invite(
         &self,
         req: &CreatePairInviteRequest,
