@@ -17,10 +17,10 @@ use crate::{
 };
 
 use super::protocol::{
-    normalize_nav_open_mode, validate_nav_http_url, ExternalServiceManifest, PluginBadge,
-    PluginBadgeTone, PluginCapability, PluginConfigField, PluginExternalLink, PluginFieldOption,
-    PluginFieldType, PluginManifest, PluginNavEntry, PluginRecord, PluginStatusSnapshot,
-    PluginTone, UpdatePluginConfigRequest, PLUGIN_PROTOCOL_SCHEMA_VERSION,
+    normalize_nav_open_mode, sanitize_contributes, validate_nav_http_url, ExternalServiceManifest,
+    PluginBadge, PluginBadgeTone, PluginCapability, PluginConfigField, PluginExternalLink,
+    PluginFieldOption, PluginFieldType, PluginManifest, PluginNavEntry, PluginRecord,
+    PluginStatusSnapshot, PluginTone, UpdatePluginConfigRequest, PLUGIN_PROTOCOL_SCHEMA_VERSION,
 };
 
 pub const CONFIG_KEY_EXTERNAL_PLUGINS_JSON: &str = "ASTMORA_EXTERNAL_PLUGINS_JSON";
@@ -36,8 +36,6 @@ const RESERVED_PLUGIN_IDS: &[&str] = &[
     "all",
     "system",
     "local",
-    "moralink-device",
-    "moralink-ops",
     "wecom-aibot",
 ];
 
@@ -517,6 +515,9 @@ impl ExternalPluginManager {
         if let Some(raw_mcp) = parsed.mcp_url.as_deref() {
             resolve_same_origin_endpoint(&canonical_base, raw_mcp)?;
         }
+        if let Some(raw_rpc) = parsed.rpc_url.as_deref() {
+            resolve_same_origin_endpoint(&canonical_base, raw_rpc)?;
+        }
         Ok((canonical_base, parsed))
     }
 
@@ -735,6 +736,30 @@ impl ExternalPluginManager {
             });
         }
 
+        let contributes = sanitize_contributes(
+            stored.manifest.contributes.clone(),
+            None,
+            Some(&stored.base_url),
+            None,
+        );
+        let has_rpc = stored
+            .manifest
+            .rpc_url
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let declared_mcp_count = usize::from(
+            stored
+                .manifest
+                .mcp_url
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
+        );
+        if !contributes.workbench_panels.is_empty()
+            && !capabilities.contains(&PluginCapability::Ui)
+        {
+            capabilities.push(PluginCapability::Ui);
+        }
+
         PluginManifest {
             schema_version: PLUGIN_PROTOCOL_SCHEMA_VERSION,
             id: stored.id.clone(),
@@ -761,6 +786,10 @@ impl ExternalPluginManager {
             has_skill_doc: false,
             has_remote_service: true,
             has_bundled_ui: false,
+            has_managed_runtime: false,
+            has_rpc,
+            declared_mcp_count,
+            contributes,
         }
     }
 
@@ -1002,6 +1031,7 @@ impl ExternalPluginManager {
                 external_links,
                 nav_entry,
                 config_values,
+                runtime: None,
                 error,
             },
             skill_body: None,
@@ -1114,6 +1144,71 @@ impl ExternalPluginManager {
         ExternalPluginsPromptHook {
             manager: self.clone(),
         }
+    }
+
+    pub async fn call_rpc(
+        &self,
+        id: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, String> {
+        let id = validate_plugin_id(id)?;
+        let stored = self
+            .load_stored()
+            .into_iter()
+            .find(|item| item.id == id)
+            .ok_or_else(|| format!("未找到外部插件 `{id}`"))?;
+        if !stored.enabled {
+            return Err(format!("外部插件 `{id}` 当前未启用"));
+        }
+        let raw_rpc = stored
+            .manifest
+            .rpc_url
+            .as_deref()
+            .ok_or_else(|| format!("外部插件 `{id}` 未声明 `rpc_url` 端点"))?;
+        let endpoint = resolve_same_origin_endpoint(&stored.base_url, raw_rpc)?
+            .ok_or_else(|| format!("外部插件 `{id}` 的 `rpc_url` 为空"))?;
+
+        let mut req = self.http.post(&endpoint).json(&json!({
+            "plugin_id": id,
+            "method": method.trim(),
+            "params": params,
+        }));
+        if let Some(tok) = self.resolve_saved_token(&id) {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("调用外部插件 `{id}` RPC 失败: {e}"))?;
+        let status = resp.status();
+        let bytes = read_bounded_body(
+            resp,
+            4 * 1024 * 1024,
+            "外部插件 RPC 响应体超过 4 MB 安全上限",
+        )
+        .await?;
+        let parsed: Value = serde_json::from_slice(&bytes).map_err(|e| {
+            format!(
+                "外部插件 `{id}` RPC 返回非法 JSON（HTTP {}）: {e}",
+                status.as_u16()
+            )
+        })?;
+        if !status.is_success() {
+            let msg = parsed
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("外部插件 RPC 执行失败");
+            return Err(format!("{msg} (HTTP {})", status.as_u16()));
+        }
+        if parsed.get("ok").and_then(Value::as_bool) == Some(false) {
+            let msg = parsed
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("外部插件 RPC 返回失败");
+            return Err(msg.to_owned());
+        }
+        Ok(parsed.get("result").cloned().unwrap_or(parsed))
     }
 }
 

@@ -57,6 +57,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS mem_items_fts USING fts5(
 
 CREATE TABLE IF NOT EXISTS mem_vectors (
     item_id     TEXT PRIMARY KEY,
+    model_key   TEXT NOT NULL DEFAULT '',
     dim         INTEGER NOT NULL,
     vec_blob    BLOB NOT NULL,
     updated_at  TEXT NOT NULL
@@ -181,6 +182,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS kb_sections_fts USING fts5(
 CREATE TABLE IF NOT EXISTS kb_vectors (
     section_id  TEXT PRIMARY KEY,
     doc_id      TEXT NOT NULL,
+    model_key   TEXT NOT NULL DEFAULT '',
     dim         INTEGER NOT NULL,
     vec_blob    BLOB NOT NULL,
     updated_at  TEXT NOT NULL
@@ -335,6 +337,7 @@ CREATE INDEX IF NOT EXISTS idx_media_note_links_asset
 
 CREATE TABLE IF NOT EXISTS media_vectors (
     asset_id    TEXT PRIMARY KEY,
+    model_key   TEXT NOT NULL DEFAULT '',
     dim         INTEGER NOT NULL,
     vec_blob    BLOB NOT NULL,
     updated_at  TEXT NOT NULL

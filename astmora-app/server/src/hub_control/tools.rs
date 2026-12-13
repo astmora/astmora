@@ -7,6 +7,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
 use super::directives::{CreateDirectiveInput, DirectiveStatus};
+use super::feedback::{FeedbackSubmitOutcome, SubmitFeedbackInput};
 use super::sensor::is_system_introspection_session;
 use astmora_core::{
     domain::{
@@ -16,7 +17,7 @@ use astmora_core::{
     },
     llm::ToolDefinition,
     runtime::{
-        ApprovalDecision, RiskLevel, ToolContext, ToolExecutionOutput, ToolProvider,
+        ApprovalDecision, HubToolScope, ToolContext, ToolExecutionOutput, ToolProvider,
         ToolSafetyClass,
     },
 };
@@ -29,10 +30,37 @@ use crate::{
 use super::{
     gatekeeper::HubControlService,
     mind,
-    store::{HubDecisionKind, HubDecisionRecord, HubDecisionStatus},
+    store::{approval_red_line_reason, HubDecisionKind, HubDecisionRecord, HubDecisionStatus},
 };
 
 pub const HUB_CONTROL_TOOL_PROVIDER_ID: &str = "hub_control";
+
+pub(super) fn hub_control_tool_scope(name: &str) -> Option<HubToolScope> {
+    match name {
+        "hub_briefing" | "brain_dispatch" | "decision_resolve" => {
+            Some(HubToolScope::MAIN_DECISION)
+        }
+        "directive_report"
+        | "hub_decide_choice"
+        | "hub_decide_approval"
+        | "hub_escalate_to_user" => Some(HubToolScope::OPS_BRAIN | HubToolScope::GATEKEEPER),
+        "hub_trigger_evolution" | "hub_strategic_mind" | "hub_manage_autonomy" => {
+            Some(HubToolScope::OPS_BRAIN)
+        }
+        "hub_manage_experts" | "hub_manage_plugins" => Some(HubToolScope::FORK_FORGE),
+        "hub_manage_schedules" => Some(HubToolScope::FORK_ACTION),
+        "report_feedback" => Some(
+            HubToolScope::MAIN_DECISION
+                | HubToolScope::OPS_BRAIN
+                | HubToolScope::FORK_RESEARCH
+                | HubToolScope::FORK_FORGE
+                | HubToolScope::FORK_ACTION,
+        ),
+        // `hub_overview` is only exposed on unconfined (Standalone) hub sessions.
+        "hub_overview" => Some(HubToolScope::NONE),
+        _ => None,
+    }
+}
 
 pub(super) struct HubControlToolProvider {
     pub service: HubControlService,
@@ -45,14 +73,36 @@ impl ToolProvider for HubControlToolProvider {
     }
 
     fn tools_for_session(&self, agent: &AgentConfig, kind: SessionKind) -> Vec<ToolDefinition> {
-        if agent.id != HUB_AGENT_ID || matches!(kind, SessionKind::Review | SessionKind::Compact) {
+        self.tools_for_session_with_id(agent, kind, "")
+    }
+
+    fn tools_for_session_with_id(
+        &self,
+        agent: &AgentConfig,
+        kind: SessionKind,
+        session_id: &str,
+    ) -> Vec<ToolDefinition> {
+        if matches!(kind, SessionKind::Review | SessionKind::Compact) {
             return Vec::new();
+        }
+        if agent.id != HUB_AGENT_ID {
+            let sid = session_id.trim();
+            let mut tools = vec![def_report_feedback()];
+            if kind == SessionKind::Main && (sid.is_empty() || sid == MAIN_SESSION_ID) {
+                tools.push(def_brain_dispatch());
+            } else if kind == SessionKind::Background
+                && HubBrainRole::from_session_id(sid).is_some()
+            {
+                tools.push(def_directive_report());
+            }
+            return tools;
         }
         vec![
             def_hub_briefing(),
             def_brain_dispatch(),
             def_decision_resolve(),
             def_directive_report(),
+            def_report_feedback(),
             def_hub_overview(),
             def_hub_manage_experts(),
             def_hub_manage_plugins(),
@@ -66,6 +116,10 @@ impl ToolProvider for HubControlToolProvider {
         ]
     }
 
+    fn hub_tool_scope(&self, name: &str) -> Option<HubToolScope> {
+        hub_control_tool_scope(name)
+    }
+
     fn classify_safety(&self, name: &str, arguments: &Value) -> ToolSafetyClass {
         if matches!(name, "hub_overview" | "hub_briefing") {
             ToolSafetyClass::ReadOnlySpeculative
@@ -74,6 +128,13 @@ impl ToolProvider for HubControlToolProvider {
                 .get("action")
                 .and_then(Value::as_str)
                 .is_some_and(|a| a.trim() == "status")
+        {
+            ToolSafetyClass::ReadOnlySpeculative
+        } else if name == "report_feedback"
+            && arguments
+                .get("action")
+                .and_then(Value::as_str)
+                .is_some_and(|a| a.trim() == "list")
         {
             ToolSafetyClass::ReadOnlySpeculative
         } else {
@@ -93,6 +154,7 @@ impl ToolProvider for HubControlToolProvider {
                 | "brain_dispatch"
                 | "decision_resolve"
                 | "directive_report"
+                | "report_feedback"
                 | "hub_overview"
                 | "hub_manage_experts"
                 | "hub_manage_plugins"
@@ -107,8 +169,13 @@ impl ToolProvider for HubControlToolProvider {
         if !handled {
             return None;
         }
+        if matches!(ctx.session_kind, SessionKind::Review | SessionKind::Compact) {
+            return Some(ToolExecutionOutput::err(
+                "hub_control tools are disabled in review/compact sessions",
+            ));
+        }
         if ctx.agent.id != HUB_AGENT_ID
-            || matches!(ctx.session_kind, SessionKind::Review | SessionKind::Compact)
+            && !matches!(name, "brain_dispatch" | "directive_report" | "report_feedback")
         {
             return Some(ToolExecutionOutput::err(
                 "hub_control tools are restricted exclusively to intelligence-hub",
@@ -116,10 +183,11 @@ impl ToolProvider for HubControlToolProvider {
         }
 
         let out = match name {
-            "hub_briefing" => self.exec_briefing(arguments),
-            "brain_dispatch" => self.exec_brain_dispatch(arguments),
+            "hub_briefing" => self.exec_briefing(arguments).await,
+            "brain_dispatch" => self.exec_brain_dispatch(ctx, arguments),
             "decision_resolve" => self.exec_decision_resolve(arguments),
             "directive_report" => self.exec_directive_report(ctx, arguments),
+            "report_feedback" => self.exec_report_feedback(ctx, arguments).await,
             "hub_overview" => self.exec_overview(arguments).await,
             "hub_manage_experts" => self.exec_manage_experts(arguments).await,
             "hub_manage_plugins" => self.exec_manage_plugins(arguments).await,
@@ -137,7 +205,7 @@ impl ToolProvider for HubControlToolProvider {
 }
 
 impl HubControlToolProvider {
-    fn exec_briefing(&self, args: &Value) -> ToolExecutionOutput {
+    async fn exec_briefing(&self, args: &Value) -> ToolExecutionOutput {
         let dir_limit = args
             .get("directives_limit")
             .and_then(Value::as_u64)
@@ -165,7 +233,10 @@ impl HubControlToolProvider {
             .directives()
             .list_main_events(Some("pending"), false, evt_limit)
             .unwrap_or_default();
-        let sensor = self.service.sense_system();
+        let svc = self.service.clone();
+        let sensor = tokio::task::spawn_blocking(move || svc.sense_system())
+            .await
+            .unwrap_or_default();
         json_out(json!({
             "ok": true,
             "brains": payload["brains"],
@@ -191,13 +262,27 @@ impl HubControlToolProvider {
         }))
     }
 
-    fn exec_brain_dispatch(&self, args: &Value) -> ToolExecutionOutput {
+    fn exec_brain_dispatch(&self, ctx: &ToolContext, args: &Value) -> ToolExecutionOutput {
         let action = args
             .get("action")
             .and_then(Value::as_str)
             .unwrap_or("dispatch")
             .trim()
             .to_ascii_lowercase();
+        let requested_agent_id = req_str(args, "target_agent_id").or_else(|| req_str(args, "agent_id"));
+        let target_agent_id = if let Some(req_aid) = requested_agent_id {
+            if !ctx.agent.is_hub && req_aid != ctx.agent.id {
+                return ToolExecutionOutput::err(format!(
+                    "agent `{}` may only dispatch to its own back brain (`{}`); use `collab_send` to collaborate with `{req_aid}`",
+                    ctx.agent.id, ctx.agent.id
+                ));
+            }
+            req_aid.to_owned()
+        } else {
+            ctx.agent.id.clone()
+        };
+        let is_hub_direct_to_specialist =
+            ctx.agent.is_hub && target_agent_id != HUB_AGENT_ID;
         match action.as_str() {
             "dispatch" => {
                 let target_brain = req_str(args, "target_brain").unwrap_or(BRAIN_OPS_SESSION_ID);
@@ -207,18 +292,25 @@ impl HubControlToolProvider {
                 let Some(goal) = req_str(args, "goal") else {
                     return ToolExecutionOutput::err("missing goal");
                 };
+                let source = if is_hub_direct_to_specialist {
+                    "hub_direct".to_owned()
+                } else {
+                    "main".to_owned()
+                };
                 let input = CreateDirectiveInput {
+                    agent_id: Some(target_agent_id.clone()),
                     target_brain: target_brain.to_owned(),
                     title: title.to_owned(),
                     goal: goal.to_owned(),
                     context: args.get("context").cloned(),
                     priority: args.get("priority").and_then(Value::as_i64),
-                    source: Some("main".to_owned()),
+                    source: Some(source),
                 };
                 match self.service.dispatch_directive(input) {
                     Ok(rec) => json_out(json!({
                         "ok": true,
                         "queued": true,
+                        "direct_to_back_brain": is_hub_direct_to_specialist,
                         "directive": rec,
                     })),
                     Err(err) => ToolExecutionOutput::err(err),
@@ -227,7 +319,12 @@ impl HubControlToolProvider {
             "status" => {
                 if let Some(did) = req_str(args, "directive_id") {
                     match self.service.directives().get_directive(did) {
-                        Ok(Some(rec)) => json_out(json!({ "ok": true, "directive": rec })),
+                        Ok(Some(rec)) => {
+                            if !ctx.agent.is_hub && rec.agent_id != ctx.agent.id {
+                                return ToolExecutionOutput::err("directive belongs to another agent");
+                            }
+                            json_out(json!({ "ok": true, "directive": rec }))
+                        }
                         Ok(None) => ToolExecutionOutput::err(format!("directive not found: {did}")),
                         Err(err) => ToolExecutionOutput::err(err),
                     }
@@ -239,15 +336,17 @@ impl HubControlToolProvider {
                         .and_then(Value::as_u64)
                         .unwrap_or(20)
                         .clamp(1, 100) as usize;
-                    match self
-                        .service
-                        .directives()
-                        .list_directives(brain, status, limit)
-                    {
+                    match self.service.directives().list_directives_for_agent(
+                        Some(&target_agent_id),
+                        brain,
+                        status,
+                        limit,
+                    ) {
                         Ok(list) => {
-                            let snap = self.service.brains_status_payload();
+                            let snap = self.service.agent_brains_status_payload(&target_agent_id);
                             json_out(json!({
                                 "ok": true,
+                                "agent_id": target_agent_id,
                                 "brains": snap["brains"],
                                 "directives": list,
                             }))
@@ -262,14 +361,24 @@ impl HubControlToolProvider {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("stopped by decision brain");
+                    .unwrap_or("stopped by front brain");
                 if let Some(did) = req_str(args, "directive_id") {
+                    if !ctx.agent.is_hub {
+                        if let Ok(Some(existing)) = self.service.directives().get_directive(did) {
+                            if existing.agent_id != ctx.agent.id {
+                                return ToolExecutionOutput::err("directive belongs to another agent");
+                            }
+                        }
+                    }
                     match self.service.cancel_directive(did, reason) {
                         Ok(rec) => json_out(json!({ "ok": true, "directive": rec })),
                         Err(err) => ToolExecutionOutput::err(err),
                     }
                 } else if let Some(brain) = req_str(args, "target_brain") {
-                    match self.service.stop_brain(brain, reason) {
+                    match self
+                        .service
+                        .stop_brain_for_agent(&target_agent_id, brain, reason)
+                    {
                         Ok(v) => json_out(v),
                         Err(err) => ToolExecutionOutput::err(err),
                     }
@@ -356,7 +465,8 @@ impl HubControlToolProvider {
             })
             .unwrap_or_default();
         let urgent = args.get("urgent").and_then(Value::as_bool).unwrap_or(false);
-        match self.service.report_directive(
+        match self.service.report_directive_for_agent(
+            &ctx.agent.id,
             &ctx.session_id,
             directive_id,
             status,
@@ -370,6 +480,172 @@ impl HubControlToolProvider {
                 "event": ev,
             })),
             Err(err) => ToolExecutionOutput::err(err),
+        }
+    }
+
+    async fn exec_report_feedback(&self, ctx: &ToolContext, args: &Value) -> ToolExecutionOutput {
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("report")
+            .trim()
+            .to_ascii_lowercase();
+        match action.as_str() {
+            "report" => {
+                let Some(title) = req_str(args, "title") else {
+                    return ToolExecutionOutput::err("report_feedback(report) requires `title`");
+                };
+                let detail = req_str(args, "detail").unwrap_or(title);
+                let mut evidence = args.get("evidence").cloned().unwrap_or_else(|| json!({}));
+                if let Some(obj) = evidence.as_object_mut() {
+                    obj.entry("session_id".to_owned())
+                        .or_insert_with(|| json!(ctx.session_id));
+                }
+                let input = SubmitFeedbackInput {
+                    title: title.to_owned(),
+                    detail: detail.to_owned(),
+                    category: req_str(args, "category").map(ToOwned::to_owned),
+                    severity: req_str(args, "severity").map(ToOwned::to_owned),
+                    fingerprint: req_str(args, "fingerprint").map(ToOwned::to_owned),
+                    project: req_str(args, "project").map(ToOwned::to_owned),
+                    evidence: Some(evidence),
+                    reporter_agent_id: ctx.agent.id.clone(),
+                    reporter_name: ctx.agent.display_name().to_owned(),
+                    existing_group_seq: None,
+                };
+                match self.service.submit_feedback(input).await {
+                    Ok(FeedbackSubmitOutcome::Accepted { record }) => json_out(json!({
+                        "ok": true,
+                        "outcome": "accepted",
+                        "feedback": record,
+                        "group_id": crate::local_groups::BUILTIN_FEEDBACK_GROUP_ID,
+                        "message": "已上报至「问题与优化反馈群」并交由智能中枢后台分诊处理。"
+                    })),
+                    Ok(FeedbackSubmitOutcome::Deduplicated { record }) => json_out(json!({
+                        "ok": true,
+                        "outcome": "deduplicated",
+                        "feedback": record,
+                        "message": "同类问题在 24h 内已存在活跃反馈，已自动合并计数（未重复唤醒中枢）。"
+                    })),
+                    Ok(FeedbackSubmitOutcome::RateLimited {
+                        limit_per_hour,
+                        reason,
+                    }) => json_out(json!({
+                        "ok": false,
+                        "outcome": "rate_limited",
+                        "limit_per_hour": limit_per_hour,
+                        "reason": reason,
+                    })),
+                    Ok(FeedbackSubmitOutcome::RejectedNoise { reason }) => json_out(json!({
+                        "ok": false,
+                        "outcome": "rejected_noise",
+                        "reason": reason,
+                    })),
+                    Err(err) => ToolExecutionOutput::err(err),
+                }
+            }
+            "list" => {
+                let status = req_str(args, "status");
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(20)
+                    .clamp(1, 100) as usize;
+                match self.service.feedback().list(status, limit) {
+                    Ok(items) => json_out(json!({
+                        "ok": true,
+                        "group_id": crate::local_groups::BUILTIN_FEEDBACK_GROUP_ID,
+                        "total": items.len(),
+                        "items": items,
+                    })),
+                    Err(err) => ToolExecutionOutput::err(err),
+                }
+            }
+            "triage" => {
+                if !ctx.agent.is_hub {
+                    return ToolExecutionOutput::err(
+                        "report_feedback(action=\"triage\") is restricted to intelligence-hub",
+                    );
+                }
+                let Some(feedback_id) = req_str(args, "feedback_id") else {
+                    return ToolExecutionOutput::err("triage requires `feedback_id`");
+                };
+                let Some(triage_level) = req_str(args, "triage_level") else {
+                    return ToolExecutionOutput::err(
+                        "triage requires `triage_level` (L1_rule|L2_forge|L3_ticket|L4_owner)",
+                    );
+                };
+                let Some(summary) = req_str(args, "summary") else {
+                    return ToolExecutionOutput::err("triage requires `summary`");
+                };
+                match self
+                    .service
+                    .triage_feedback(
+                        feedback_id,
+                        triage_level,
+                        summary,
+                        req_str(args, "assigned_agent_id"),
+                        req_str(args, "ticket_ref"),
+                        req_str(args, "dispatch_goal"),
+                        args.get("priority").and_then(Value::as_i64),
+                    )
+                    .await
+                {
+                    Ok((record, directive)) => json_out(json!({
+                        "ok": true,
+                        "feedback": record,
+                        "dispatched_directive": directive,
+                    })),
+                    Err(err) => ToolExecutionOutput::err(err),
+                }
+            }
+            "resolve" => {
+                if !ctx.agent.is_hub {
+                    return ToolExecutionOutput::err(
+                        "report_feedback(action=\"resolve\") is restricted to intelligence-hub",
+                    );
+                }
+                let Some(feedback_id) = req_str(args, "feedback_id") else {
+                    return ToolExecutionOutput::err("resolve requires `feedback_id`");
+                };
+                let Some(summary) = req_str(args, "summary") else {
+                    return ToolExecutionOutput::err("resolve requires `summary`");
+                };
+                let status = req_str(args, "status").unwrap_or("resolved");
+                let artifacts: Vec<String> = args
+                    .get("artifacts")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                match self
+                    .service
+                    .resolve_feedback(
+                        feedback_id,
+                        status,
+                        req_str(args, "triage_level"),
+                        summary,
+                        &artifacts,
+                        None,
+                    )
+                    .await
+                {
+                    Ok(record) => json_out(json!({
+                        "ok": true,
+                        "feedback": record,
+                    })),
+                    Err(err) => ToolExecutionOutput::err(err),
+                }
+            }
+            other => ToolExecutionOutput::err(format!(
+                "unknown report_feedback action `{other}` (expected report|list|triage|resolve)"
+            )),
         }
     }
 
@@ -405,7 +681,10 @@ impl HubControlToolProvider {
             device_overview_slice(&devices, include_offline);
         let triad_overview_raw = inner.triad.global_overview(None).await.ok();
         let triad_overview = triad_overview_payload(triad_overview_raw, verbose_triad);
-        let sensor = self.service.sense_system();
+        let svc = self.service.clone();
+        let sensor = tokio::task::spawn_blocking(move || svc.sense_system())
+            .await
+            .unwrap_or_default();
         let active_schedules = inner
             .runtime
             .schedules()
@@ -1014,7 +1293,10 @@ impl HubControlToolProvider {
             .unwrap_or("status");
         match action {
             "status" => {
-                let mut snap = self.service.autonomy_status_snapshot();
+                let svc = self.service.clone();
+                let mut snap = tokio::task::spawn_blocking(move || svc.autonomy_status_snapshot())
+                    .await
+                    .unwrap_or_else(|_| json!({}));
                 if let Some(obj) = snap.as_object_mut() {
                     obj.insert("ok".to_owned(), Value::Bool(true));
                 }
@@ -1031,23 +1313,8 @@ impl HubControlToolProvider {
                 if let Some(v) = args.get("self_heal_cooldown_secs").and_then(Value::as_u64) {
                     next.self_heal_cooldown_secs = v;
                 }
-                if let Some(v) = args.get("tactical_interval_secs").and_then(Value::as_u64) {
-                    next.tactical_interval_secs = v;
-                }
-                if let Some(v) = args.get("reflect_interval_secs").and_then(Value::as_u64) {
-                    next.reflect_interval_secs = v;
-                }
-                if let Some(v) = args.get("explore_interval_secs").and_then(Value::as_u64) {
-                    next.explore_interval_secs = v;
-                }
                 if let Some(v) = args.get("cycle_timeout_secs").and_then(Value::as_u64) {
                     next.cycle_timeout_secs = v;
-                }
-                if let Some(v) = args.get("max_daily_cycles").and_then(Value::as_u64) {
-                    next.max_daily_cycles = v as usize;
-                }
-                if let Some(v) = args.get("allow_web_exploration").and_then(Value::as_bool) {
-                    next.allow_web_exploration = v;
                 }
                 if let Some(v) = args.get("allow_self_evolution").and_then(Value::as_bool) {
                     next.allow_self_evolution = v;
@@ -1057,9 +1324,6 @@ impl HubControlToolProvider {
                     .and_then(Value::as_bool)
                 {
                     next.allow_auto_circuit_reset = v;
-                }
-                if let Some(v) = args.get("notify_digest").and_then(Value::as_bool) {
-                    next.notify_digest = v;
                 }
                 if let Some(v) = args.get("hub_only_orchestration").and_then(Value::as_bool) {
                     next.hub_only_orchestration = v;
@@ -1165,6 +1429,7 @@ impl HubControlToolProvider {
                         }
                     };
                     match self.service.dispatch_directive(CreateDirectiveInput {
+                        agent_id: Some(HUB_AGENT_ID.to_owned()),
                         target_brain: target_brain.to_owned(),
                         title,
                         goal,
@@ -1279,30 +1544,15 @@ impl HubControlToolProvider {
         };
 
         let policy = self.service.policy();
-        if req.agent_id == HUB_AGENT_ID {
-            return ToolExecutionOutput::err("security red line: hub cannot self-approve");
-        }
-        if req
-            .source
-            .as_deref()
-            .is_some_and(|s| s.eq_ignore_ascii_case("mesh_e2ee"))
-        {
-            return ToolExecutionOutput::err(
-                "security red line: mesh_e2ee approvals require human decision",
-            );
-        }
-        if req.category.as_deref().is_some_and(|c| {
-            c.eq_ignore_ascii_case("credential") || c.eq_ignore_ascii_case("credentials")
-        }) {
-            return ToolExecutionOutput::err(
-                "security red line: credential requests require human decision",
-            );
-        }
-        if req.risk == RiskLevel::Critical || req.risk > policy.max_auto_approve_risk {
-            return ToolExecutionOutput::err(format!(
-                "security red line: risk level `{}` exceeds max auto-approve tier `{}`",
-                req.risk, policy.max_auto_approve_risk
-            ));
+        if let Some(red_line) = approval_red_line_reason(
+            &policy,
+            &req.agent_id,
+            req.risk,
+            Some(&req.approval_key),
+            req.category.as_deref(),
+            req.source.as_deref(),
+        ) {
+            return ToolExecutionOutput::err(red_line);
         }
 
         let decision = match decision_raw.trim().to_ascii_lowercase().as_str() {
@@ -2078,7 +2328,7 @@ fn def_hub_briefing() -> ToolDefinition {
 fn def_brain_dispatch() -> ToolDefinition {
     ToolDefinition {
         name: "brain_dispatch".into(),
-        description: "将多步复杂任务、后台持续跟踪或巡检/自愈/进化工作放入「后台（`brain-ops`）」异步消费队列（不阻塞主对话，自动附带主窗口精简上下文与共享记忆，并由后台按需并发开 Context Fork 执行），也支持查询或停止运行中的 `brain-ops` / `fork-*`；单步轻活请直接用 `session_open(role=...)` 或一跳 `hub_orchestrate` / `hub_queue`。".into(),
+        description: "将多步复杂任务、重执行实操或后台持续跟踪工作放入动态「后台（`brain-ops`）」后脑行动队列（不阻塞前脑对外/对人对话，自动附带前脑近轮上下文与 `shared_memory` 共享记忆）；智能中枢还可传 `target_agent_id` 直接跳过专家前脑、直达目标专家后脑派活并自动回流汇总。也支持查询进度（status）或停止运行中的后脑/分支（stop）。".into(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -2087,13 +2337,17 @@ fn def_brain_dispatch() -> ToolDefinition {
                     "enum": ["dispatch", "status", "stop"],
                     "default": "dispatch"
                 },
+                "target_agent_id": {
+                    "type": "string",
+                    "description": "可选目标智能体 ID：默认投递到当前智能体自己的后脑；智能中枢传入专职专家 ID 时可跳过专家前脑、直达其后脑行动台干活并自动回流中枢汇总"
+                },
                 "target_brain": {
                     "type": "string",
                     "enum": ["brain-ops"],
-                    "description": "目标固定后台窗口，默认 `brain-ops`（「后台」）；stop 动作也支持传入运行中的 `fork-*` 分支 ID"
+                    "description": "目标后脑窗口，默认 `brain-ops`（「后台」）；stop 动作也支持传入运行中的 `fork-*` 分支 ID"
                 },
                 "directive_id": { "type": "string", "description": "指令 ID（用于 status/stop）" },
-                "title": { "type": "string", "description": "简短指令标题（在进度胶囊与执行脑卡片显示）" },
+                "title": { "type": "string", "description": "简短指令标题（在进度胶囊与后脑卡片显示）" },
                 "goal": { "type": "string", "description": "明确、完整、自包含的执行目标" },
                 "context": { "type": "object", "description": "可选补充上下文 JSON" },
                 "priority": { "type": "integer", "description": "优先级 0..=100，默认 50" },
@@ -2143,6 +2397,52 @@ fn def_directive_report() -> ToolDefinition {
     }
 }
 
+fn def_report_feedback() -> ToolDefinition {
+    ToolDefinition {
+        name: "report_feedback".into(),
+        description: "向内置「问题与优化反馈群」上报结构化 Bug/摩擦/能力缺口（自动经 0-Token 24h 指纹去重与限频防刷屏，并交由智能中枢后台分诊处理）；智能中枢还可调用 `triage`（4 级分流并可直派责任专家后脑修复）和 `resolve`（回群结案），所有智能体可用 `list` 查看活跃反馈单。".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["report", "list", "triage", "resolve"],
+                    "default": "report"
+                },
+                "title": { "type": "string", "description": "简明问题标题（report 必填）" },
+                "detail": { "type": "string", "description": "完整复现步骤、现象、预期与影响（report 必填）" },
+                "category": {
+                    "type": "string",
+                    "enum": ["bug", "friction", "capability_gap", "performance", "ux", "infra", "owner_request"]
+                },
+                "severity": {
+                    "type": "string",
+                    "enum": ["p0", "p1", "p2", "p3"],
+                    "default": "p2"
+                },
+                "fingerprint": { "type": "string", "description": "稳定去重指纹（如 astmora:ws-reconnect-drop）" },
+                "project": { "type": "string", "description": "关联项目名（如 astmora/nabe/myo）" },
+                "evidence": { "type": "object", "description": "可选证据上下文 JSON（文件路径、报错片段、session_id 等）" },
+                "feedback_id": { "type": "string", "description": "反馈单 ID（triage/resolve 必填）" },
+                "triage_level": {
+                    "type": "string",
+                    "enum": ["L1_rule", "L2_forge", "L3_ticket", "L4_owner"],
+                    "description": "中枢 4 级分流结论（triage 必填）"
+                },
+                "assigned_agent_id": { "type": "string", "description": "中枢 L3 分诊时指定的责任专家 ID" },
+                "dispatch_goal": { "type": "string", "description": "可选：中枢 L3 分诊时直派到责任专家后脑（brain-ops）的完整修复目标，修完后自动回群结案" },
+                "ticket_ref": { "type": "string", "description": "可选：关联外部工单号或看板链接" },
+                "summary": { "type": "string", "description": "分诊结论或结案摘要（triage/resolve 必填）" },
+                "artifacts": { "type": "array", "items": { "type": "string" }, "description": "结案产物路径列表" },
+                "status": { "type": "string", "enum": ["open", "triaged", "in_progress", "resolved", "dismissed"] },
+                "priority": { "type": "integer" },
+                "limit": { "type": "integer" }
+            },
+            "required": ["action"]
+        }),
+    }
+}
+
 fn def_hub_manage_autonomy() -> ToolDefinition {
     ToolDefinition {
         name: "hub_manage_autonomy".into(),
@@ -2154,15 +2454,9 @@ fn def_hub_manage_autonomy() -> ToolDefinition {
                 "enabled": { "type": "boolean" },
                 "sensor_interval_secs": { "type": "integer" },
                 "self_heal_cooldown_secs": { "type": "integer" },
-                "tactical_interval_secs": { "type": "integer" },
-                "reflect_interval_secs": { "type": "integer" },
-                "explore_interval_secs": { "type": "integer" },
                 "cycle_timeout_secs": { "type": "integer" },
-                "max_daily_cycles": { "type": "integer" },
-                "allow_web_exploration": { "type": "boolean" },
                 "allow_self_evolution": { "type": "boolean" },
                 "allow_auto_circuit_reset": { "type": "boolean" },
-                "notify_digest": { "type": "boolean" },
                 "hub_only_orchestration": { "type": "boolean", "description": "开启「仅由智能中枢统一统筹」模式" },
                 "fixed_brain_windows": { "type": "boolean", "description": "启用常驻后台窗口（`brain-ops`）与动态记忆共享 Context Fork 分支" },
                 "auto_promote_long_term": { "type": "boolean", "description": "默认关闭：允许 4c 泵在长期队列有货时自动唤醒 brain-ops 晋升 long_term 编码任务（需老板显式授权开启）" },
@@ -2171,7 +2465,7 @@ fn def_hub_manage_autonomy() -> ToolDefinition {
                 "action_model": { "type": "string", "description": "action 角色 Fork 推荐模型覆盖（传空串恢复默认）" },
                 "forge_model": { "type": "string", "description": "forge 角色 Fork 推荐模型覆盖（传空串恢复默认）" },
                 "ops_model": { "type": "string", "description": "后台 (`brain-ops`) 专用模型覆盖（传空串恢复默认）" },
-                "brain_max_hot_entries": { "type": "integer", "description": "固定执行脑热记忆滑窗上限条目数（默认 24，范围 8..=80）" },
+                "brain_max_hot_entries": { "type": "integer", "description": "固定执行脑热记忆滑窗上限条目数（默认 12，范围 8..=80）" },
                 "max_dirty_files_before_freeze": { "type": "integer", "description": "项目工作树脏文件触发告警阈值，默认 50，0 表示禁用" },
                 "mode": { "type": "string", "enum": ["ops", "dispatch", "research", "evolve", "self_heal", "tactical_plan", "self_reflect", "strategic_explore"] },
                 "force": { "type": "boolean" },
@@ -2744,5 +3038,35 @@ mod reflection_log_rotation_tests {
         let mut plan_doc = mind::append_mind_file(dir.path(), "EXECUTION_PLAN.md", &huge_section).unwrap();
         maybe_rotate_reflection_log_after_mutation(dir.path(), "EXECUTION_PLAN.md", &mut plan_doc);
         assert!(plan_doc.get("rotated").is_none());
+    }
+
+    #[test]
+    fn every_hub_control_tool_declares_an_explicit_hub_tool_scope_without_general_leak() {
+        let defs = vec![
+            def_hub_briefing(),
+            def_brain_dispatch(),
+            def_decision_resolve(),
+            def_directive_report(),
+            def_report_feedback(),
+            def_hub_overview(),
+            def_hub_manage_experts(),
+            def_hub_manage_plugins(),
+            def_hub_trigger_evolution(),
+            def_hub_strategic_mind(),
+            def_hub_manage_schedules(),
+            def_hub_manage_autonomy(),
+            def_hub_decide_choice(),
+            def_hub_decide_approval(),
+            def_hub_escalate_to_user(),
+        ];
+        for def in defs {
+            let scope = hub_control_tool_scope(&def.name)
+                .unwrap_or_else(|| panic!("hub_control tool `{}` missing hub_tool_scope", def.name));
+            assert!(
+                !scope.contains(HubToolScope::FORK_GENERAL),
+                "control-plane tool `{}` must never opt into FORK_GENERAL",
+                def.name
+            );
+        }
     }
 }

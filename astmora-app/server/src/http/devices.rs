@@ -5,15 +5,11 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::time::Duration;
 
 use crate::{
     config::{ConfigStore, UpsertConfigItem},
     devices::DeviceError,
     mesh::{parse_mesh_node_id, MeshManager, MESH_DEVICE_PREFIX},
-    moralink::{
-        is_cli_missing_error, parse_moralink_asset_id, MoraLinkBridge, MORALINK_CLI_MISSING_MSG,
-    },
 };
 
 use super::{ApiError, AppState};
@@ -86,7 +82,6 @@ pub async fn list_devices(
 pub async fn get_device_status(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    Extension(moralink): Extension<MoraLinkBridge>,
     Extension(mesh): Extension<MeshManager>,
 ) -> Result<Json<Value>, ApiError> {
     if let Some(node_id) = parse_mesh_node_id(&id) {
@@ -142,77 +137,27 @@ pub async fn get_device_status(
         })));
     }
     // Native WebSocket clients: return presence & capability summary from the registry.
-    if parse_moralink_asset_id(&id).is_none() {
-        if let Some(summary) = state.devices.get(&id)? {
-            return Ok(Json(json!({
-                "id": summary.id,
-                "online": summary.online,
-                "connections": summary.connections,
-                "kind": summary.kind,
-                "client_type": summary.client_type,
-                "name": summary.name,
-                "device_address": summary.device_address,
-                "hands": summary.hands,
-                "full_disk": summary.full_disk,
-                "os": summary.os,
-                "workspace": summary.workspace,
-                "acp_agents": summary.acp_agents,
-                "mesh_node_id": summary.mesh_node_id,
-                "last_seen": summary.last_seen,
-                "lastSeen": summary.last_seen,
-                "created_at": summary.created_at,
-            })));
-        }
-        return Err(ApiError::new(StatusCode::NOT_FOUND, "device_not_found"));
+    if let Some(summary) = state.devices.get(&id)? {
+        return Ok(Json(json!({
+            "id": summary.id,
+            "online": summary.online,
+            "connections": summary.connections,
+            "kind": summary.kind,
+            "client_type": summary.client_type,
+            "name": summary.name,
+            "device_address": summary.device_address,
+            "hands": summary.hands,
+            "full_disk": summary.full_disk,
+            "os": summary.os,
+            "workspace": summary.workspace,
+            "acp_agents": summary.acp_agents,
+            "mesh_node_id": summary.mesh_node_id,
+            "last_seen": summary.last_seen,
+            "lastSeen": summary.last_seen,
+            "created_at": summary.created_at,
+        })));
     }
-    let Some(asset_id) = parse_moralink_asset_id(&id) else {
-        return Err(ApiError::new(
-            StatusCode::NOT_FOUND,
-            "device_status_unsupported",
-        ));
-    };
-    if !moralink.is_cli_available() {
-        return Err(ApiError::new(
-            StatusCode::NOT_IMPLEMENTED,
-            MORALINK_CLI_MISSING_MSG,
-        ));
-    }
-    if !moralink.is_enabled() {
-        return Err(ApiError::new(StatusCode::NOT_FOUND, "moralink_disabled"));
-    }
-    let asset = moralink
-        .get_asset(asset_id)
-        .await
-        .map_err(|e| {
-            if is_cli_missing_error(&e) {
-                ApiError::new(StatusCode::NOT_IMPLEMENTED, MORALINK_CLI_MISSING_MSG)
-            } else {
-                ApiError::new(StatusCode::BAD_GATEWAY, e)
-            }
-        })?
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "device_not_found"))?;
-    if !asset.online {
-        return Err(ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "device_offline",
-        ));
-    }
-    let action = if asset.is_phone_or_tablet() {
-        "device.status"
-    } else {
-        "node.status"
-    };
-    let result = moralink
-        .invoke_action(asset_id, action, json!({}), false, Duration::from_secs(10))
-        .await
-        .map_err(|e| {
-            if is_cli_missing_error(&e) {
-                ApiError::new(StatusCode::NOT_IMPLEMENTED, MORALINK_CLI_MISSING_MSG)
-            } else {
-                ApiError::new(StatusCode::BAD_GATEWAY, e)
-            }
-        })?;
-    Ok(Json(result))
+    Err(ApiError::new(StatusCode::NOT_FOUND, "device_not_found"))
 }
 
 pub async fn rename_device(
@@ -224,12 +169,6 @@ pub async fn rename_device(
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "Mesh 节点名称由对端设备自身维护，请在对端节点设置设备名",
-        ));
-    }
-    if parse_moralink_asset_id(&id).is_some() {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "MoraLink 设备请在 MoraLink 控制台改名",
         ));
     }
     let updated = state.devices.rename(&id, &body.name)?;
@@ -248,19 +187,12 @@ pub async fn forget_device(
             "Mesh 节点由 Astmora Mesh 信任环统一管理，请在 Mesh 设置中管理授权",
         ));
     }
-    if parse_moralink_asset_id(&id).is_some() {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "MoraLink 设备由 MoraLink 服务端统一管理",
-        ));
-    }
     state.devices.forget(&id)?;
     Ok(Json(json!({ "ok": true, "deleted": true })))
 }
 
 pub async fn set_work_client(
     State(state): State<AppState>,
-    Extension(moralink): Extension<MoraLinkBridge>,
     Extension(mesh): Extension<MeshManager>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
@@ -280,30 +212,6 @@ pub async fn set_work_client(
         if !found {
             return Err(ApiError::new(StatusCode::NOT_FOUND, "client_not_found"));
         }
-    } else if let Some(asset_id) = parse_moralink_asset_id(trimmed) {
-        if !moralink.is_cli_available() {
-            return Err(ApiError::new(
-                StatusCode::NOT_IMPLEMENTED,
-                MORALINK_CLI_MISSING_MSG,
-            ));
-        }
-        if !moralink.is_enabled() {
-            return Err(ApiError::new(StatusCode::BAD_REQUEST, "moralink_disabled"));
-        }
-        let exists = moralink
-            .get_asset(asset_id)
-            .await
-            .map_err(|e| {
-                if is_cli_missing_error(&e) {
-                    ApiError::new(StatusCode::NOT_IMPLEMENTED, MORALINK_CLI_MISSING_MSG)
-                } else {
-                    ApiError::new(StatusCode::BAD_GATEWAY, e)
-                }
-            })?
-            .is_some();
-        if !exists {
-            return Err(ApiError::new(StatusCode::NOT_FOUND, "client_not_found"));
-        }
     } else if state.devices.get(trimmed)?.is_none() {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "client_not_found"));
     }
@@ -314,7 +222,7 @@ pub async fn set_work_client(
             key: CONFIG_KEY_WORK_CLIENT_ID.to_owned(),
             value: trimmed.to_owned(),
             category: Some("plugins".to_owned()),
-            description: Some("当前默认工作客户端（本地节点或 MoraLink 设备 ID）".to_owned()),
+            description: Some("当前默认工作客户端（本地节点或 Mesh 设备 ID）".to_owned()),
             is_secret: Some(false),
             inject_env: Some(false),
             enabled: Some(true),
@@ -338,12 +246,6 @@ pub async fn forget_client(
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "Mesh 节点由 Astmora Mesh 信任环统一管理",
-        ));
-    }
-    if parse_moralink_asset_id(&id).is_some() {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "MoraLink 设备由 MoraLink 服务端管理",
         ));
     }
     match state.devices.forget(&id) {

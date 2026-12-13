@@ -351,7 +351,30 @@ impl GeneStore {
                     .or_else(|| gene.target_scope.strip_prefix("agent:"))
                     .unwrap_or(&gene.target_ref);
                 if !target_agent.trim().is_empty() {
-                    if let Some(prev) = snap.get("previous_content").and_then(Value::as_str) {
+                    // Prefer surgical clause removal for `add` ops so concurrent human or
+                    // subsequent gene edits to GUIDE.md are never clobbered by a full-file restore.
+                    let guide_op = snap.get("guide_op").and_then(Value::as_str).unwrap_or("add");
+                    let added_clause = snap
+                        .get("added_clause")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            (guide_op == "add")
+                                .then_some(gene.content_markdown.trim())
+                                .filter(|s| !s.is_empty())
+                        });
+                    if guide_op == "add" {
+                        if let Some(clause) = added_clause {
+                            let _ = astmora_core::runtime::apply_guide_evolution_op(
+                                runtime.workspace_root(),
+                                target_agent,
+                                astmora_core::runtime::GuideClauseOp::Remove {
+                                    match_pattern: clause.to_owned(),
+                                },
+                            )?;
+                        }
+                    } else if let Some(prev) = snap.get("previous_content").and_then(Value::as_str) {
                         astmora_core::runtime::restore_guide_snapshot(
                             runtime.workspace_root(),
                             target_agent,
@@ -362,12 +385,28 @@ impl GeneStore {
             }
             _ => {}
         }
-        // Also restore GUIDE.md if a memory_rule / sop_card evolution mirrored a clause into it.
-        if let (Some(g_agent), Some(g_prev)) = (
-            snap.get("guide_agent_id").and_then(Value::as_str),
-            snap.get("guide_previous_content").and_then(Value::as_str),
-        ) {
-            if !g_agent.trim().is_empty() {
+        // Also remove mirrored GUIDE.md clause if a memory_rule / sop_card evolution appended one.
+        if let Some(g_agent) = snap
+            .get("guide_agent_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(added_clause) = snap
+                .get("guide_added_clause")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let _ = astmora_core::runtime::apply_guide_evolution_op(
+                    runtime.workspace_root(),
+                    g_agent,
+                    astmora_core::runtime::GuideClauseOp::Remove {
+                        match_pattern: added_clause.to_owned(),
+                    },
+                );
+            } else if let Some(g_prev) = snap.get("guide_previous_content").and_then(Value::as_str)
+            {
                 let _ = astmora_core::runtime::restore_guide_snapshot(
                     runtime.workspace_root(),
                     g_agent,
@@ -916,5 +955,110 @@ mod tests {
 
         let updated = store.get_gene(&g.gene_id).unwrap().unwrap();
         assert_eq!(updated.status, "demoted");
+    }
+
+    #[tokio::test]
+    async fn surgical_guide_clause_rollback_preserves_subsequent_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().to_path_buf();
+        let data_dir = ws.join(".data");
+        let paths = astmora_core::domain::DataPaths::from_data_dir(data_dir.clone());
+        let shared_db = astmora_core::domain::open_shared_in_memory().unwrap();
+        let agents = astmora_core::domain::AgentStore::new(paths.clone());
+        agents.ensure_hub_bootstrapped().unwrap();
+        let runtime = astmora_core::runtime::Runtime::from_llm_hub(
+            &astmora_core::llm::LlmHub::new(
+                std::sync::Arc::new(
+                    astmora_core::llm::ApiLlmClient::new(
+                        Some(astmora_core::llm::LlmStore::open_in_memory().unwrap()),
+                        "mock",
+                    )
+                    .unwrap(),
+                ),
+                astmora_core::llm::AcpRuntime::default(),
+            ),
+            agents,
+            astmora_core::domain::SessionStore::new(paths.clone()),
+            astmora_core::domain::ArchiveStore::from_shared(shared_db.clone()).unwrap(),
+            astmora_core::memory::MemoryStore::from_shared(paths.clone(), shared_db.clone())
+                .unwrap(),
+            astmora_core::domain::HubTaskStore::from_shared(paths.clone(), shared_db.clone())
+                .unwrap(),
+            astmora_core::domain::ScheduleStore::from_shared(shared_db.clone()).unwrap(),
+            astmora_core::domain::CollabStore::from_shared(shared_db.clone()).unwrap(),
+            astmora_core::capability::CapabilityRegistry::new(ws.join("caps")),
+            astmora_core::runtime::CompactPolicy::default(),
+            &ws,
+        );
+        let lib = crate::library::LibraryEngine::open_with_llm(
+            data_dir,
+            ws.clone(),
+            runtime.memory().clone(),
+            runtime.memory_embedder(),
+            false,
+            None,
+        )
+        .unwrap();
+        let store = GeneStore::open(shared_db).unwrap();
+
+        astmora_core::runtime::write_agent_guide(
+            &ws,
+            "eng-a",
+            "# Role\n\n## 0. Redline\nKEEP_REDLINE\n",
+        )
+        .unwrap();
+        let clause_1 = "**Rule A**：Check exit code first".to_owned();
+        let out_1 = astmora_core::runtime::apply_guide_evolution_op(
+            &ws,
+            "eng-a",
+            astmora_core::runtime::GuideClauseOp::Add {
+                clause: clause_1.clone(),
+            },
+        )
+        .unwrap();
+        let gene_1 = store
+            .create_gene(CreateGeneReq {
+                kind: "guide_clause".into(),
+                target_scope: "agent:eng-a".into(),
+                target_ref: out_1.path.to_string_lossy().into_owned(),
+                title: "Rule A".into(),
+                summary: "Check exit code first".into(),
+                content_markdown: clause_1.clone(),
+                tags: vec![],
+                source_job_ids: vec![],
+                rollback_snapshot: json!({
+                    "kind": "guide_clause",
+                    "agent_id": "eng-a",
+                    "guide_op": "add",
+                    "added_clause": clause_1,
+                    "previous_content": out_1.previous_content,
+                }),
+            })
+            .unwrap();
+
+        // A later human/gene edit appends Rule B before Rule A gets rolled back.
+        let clause_2 = "**Rule B**：Never drop user edits".to_owned();
+        astmora_core::runtime::apply_guide_evolution_op(
+            &ws,
+            "eng-a",
+            astmora_core::runtime::GuideClauseOp::Add {
+                clause: clause_2.clone(),
+            },
+        )
+        .unwrap();
+
+        store
+            .rollback_gene(&gene_1.gene_id, &runtime, &lib.state().experiences)
+            .unwrap();
+
+        let final_guide =
+            std::fs::read_to_string(astmora_core::runtime::agent_guide_path(&ws, "eng-a"))
+                .unwrap();
+        assert!(!final_guide.contains("Rule A"), "rolled back clause must be removed");
+        assert!(
+            final_guide.contains("Rule B"),
+            "subsequent edits must NOT be clobbered by rollback: {final_guide}"
+        );
+        assert!(final_guide.contains("KEEP_REDLINE"));
     }
 }

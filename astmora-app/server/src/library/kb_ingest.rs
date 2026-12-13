@@ -70,7 +70,9 @@ pub fn parse_hierarchical_document(title_hint: &str, raw: &str) -> ParsedDocumen
         if trimmed.is_empty() && !out.is_empty() {
             return;
         }
-        // Split very long sections (> 2800 chars) on paragraph boundaries while keeping parent linkage.
+        // Split very long sections (> 2800 chars) on paragraph OR hard-line boundaries
+        // with ~220-char sliding overlap so dense PDF/log extracts never collapse into giant chunks
+        // and cross-boundary conclusions stay intact.
         if trimmed.chars().count() <= 2800 {
             let idx = out.len();
             out.push(ParsedSection {
@@ -85,13 +87,21 @@ pub fn parse_hierarchical_document(title_hint: &str, raw: &str) -> ParsedDocumen
             });
             return;
         }
+        const TARGET_CHUNK_CHARS: usize = 2400;
+        const HARD_CHUNK_CHARS: usize = 3000;
+        const OVERLAP_CHARS: usize = 220;
+
         let mut chunk_start = block.line_start;
-        let mut chunk_lines: Vec<&str> = Vec::new();
+        let mut chunk_lines: Vec<String> = Vec::new();
         let mut chunk_chars = 0usize;
         let mut part = 1usize;
         for (offset, l) in block.buf.iter().enumerate() {
             let l_chars = l.chars().count() + 1;
-            if chunk_chars + l_chars > 2400 && !chunk_lines.is_empty() && l.trim().is_empty() {
+            let at_para_break =
+                chunk_chars + l_chars > TARGET_CHUNK_CHARS && !chunk_lines.is_empty() && l.trim().is_empty();
+            let at_hard_limit =
+                chunk_chars + l_chars > HARD_CHUNK_CHARS && !chunk_lines.is_empty();
+            if at_para_break || at_hard_limit {
                 let text = chunk_lines.join("\n");
                 let idx = out.len();
                 out.push(ParsedSection {
@@ -105,11 +115,32 @@ pub fn parse_hierarchical_document(title_hint: &str, raw: &str) -> ParsedDocumen
                     line_end: (block.line_start + offset).max(chunk_start),
                 });
                 part += 1;
-                chunk_lines.clear();
-                chunk_chars = 0;
+
+                // Seed the next chunk with up to ~220 trailing chars from the previous chunk for overlap.
+                let mut overlap_lines: Vec<String> = Vec::new();
+                let mut overlap_len = 0usize;
+                for prev_line in chunk_lines.iter().rev() {
+                    let pt = prev_line.trim();
+                    if pt.is_empty() {
+                        continue;
+                    }
+                    let plen = prev_line.chars().count() + 1;
+                    if overlap_len + plen > OVERLAP_CHARS && !overlap_lines.is_empty() {
+                        break;
+                    }
+                    overlap_lines.push(prev_line.clone());
+                    overlap_len += plen;
+                }
+                overlap_lines.reverse();
+                chunk_lines = overlap_lines;
+                chunk_chars = overlap_len;
                 chunk_start = block.line_start + offset + 1;
+                if at_hard_limit {
+                    chunk_lines.push(l.clone());
+                    chunk_chars += l_chars;
+                }
             } else {
-                chunk_lines.push(l.as_str());
+                chunk_lines.push(l.clone());
                 chunk_chars += l_chars;
             }
         }
@@ -503,6 +534,29 @@ pub fn extract_entities_from_text(text: &str) -> Vec<(String, String)> {
         cur = &after[e + '》'.len_utf8()..];
     }
 
+    // 4. Concise bolded CJK / mixed terms (`**米家网关**`, `**会员钱包**`) so Chinese work & life
+    //    notes link naturally in the knowledge graph and cross-layer memory caveats.
+    let mut bold_cur = text;
+    while let Some(s) = bold_cur.find("**") {
+        let after = &bold_cur[s + 2..];
+        let Some(e) = after.find("**") else { break };
+        let term = after[..e].trim();
+        let char_len = term.chars().count();
+        let has_cjk = term
+            .chars()
+            .any(|c| matches!(c as u32, 0x3400..=0x9FFF | 0xF900..=0xFAFF));
+        let looks_like_sentence = term.contains('\n')
+            || term.contains('。')
+            || term.contains('，')
+            || term.contains('：')
+            || term.contains(':')
+            || term.starts_with('[');
+        if has_cjk && (2..=16).contains(&char_len) && !looks_like_sentence {
+            push_unique(term.to_owned(), "concept");
+        }
+        bold_cur = &after[e + 2..];
+    }
+
     out.truncate(16);
     out
 }
@@ -582,7 +636,17 @@ fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>, max_files: usize) {
             walk_dir(&path, out, max_files);
         } else if is_supported_doc_ext(&path) {
             if let Ok(meta) = entry.metadata() {
-                if meta.len() <= 512 * 1024 {
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                let max_bytes = if super::doc_extract::is_rich_extractable_ext(&ext) {
+                    16 * 1024 * 1024
+                } else {
+                    512 * 1024
+                };
+                if meta.len() <= max_bytes {
                     out.push(path);
                 }
             }
@@ -598,6 +662,50 @@ fn is_supported_doc_ext(path: &Path) -> bool {
         .unwrap_or_default();
     matches!(
         ext.as_str(),
-        "md" | "markdown" | "txt" | "rst" | "adoc" | "yaml" | "yml" | "toml" | "json"
+        "md" | "markdown"
+            | "txt"
+            | "rst"
+            | "adoc"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "json"
+            | "docx"
+            | "xlsx"
+            | "pptx"
+            | "xmind"
+            | "pdf"
+            | "html"
+            | "htm"
+            | "csv"
+            | "tsv"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_dense_section_without_blank_lines_splits_with_sliding_overlap() {
+        // 120 dense lines (~6000 chars) with ZERO blank lines (e.g. extracted PDF/log text)
+        let mut raw = String::from("# Dense Report\n");
+        for i in 0..120 {
+            raw.push_str(&format!(
+                "Line {i:03}: billing reconciliation invariant token_{i:03} verified on cluster.\n"
+            ));
+        }
+        let parsed = parse_hierarchical_document("Dense Report", &raw);
+        assert!(
+            parsed.sections.len() >= 2,
+            "dense text without blank lines must still split into bounded chunks: got {}",
+            parsed.sections.len()
+        );
+        // Verify sliding overlap carries trailing context into the next part.
+        let p1_last = parsed.sections[0].content.lines().last().unwrap_or("");
+        assert!(
+            parsed.sections[1].content.contains(p1_last),
+            "expected sliding overlap between Part 1 tail and Part 2 head"
+        );
+    }
 }

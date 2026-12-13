@@ -10,6 +10,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(target_os = "linux")]
+use astmora_mesh::LinuxExitRoutingGuard;
 use astmora_mesh::{
     alpn::PeerAuthInfo,
     identity::{load_or_create_at, DeviceKeypair},
@@ -21,11 +23,13 @@ use astmora_mesh::{
         NodeSummary, PairInviteMode, PeerGrantView, PeerRelation, RegisterDeviceRequest,
         SignedControlTicket, UpdateMeshGroupRequest,
     },
-    ControlStreamHandler, EndpointId, HubClient, LoopbackTunnel, MeshNode, MeshNodeConfig,
-    MeshPairUri, MeshTunHandle, MeshTunRouter, PingReport, QuicBiIo, RecvStream, SendStream,
-    TunStatusSnapshot, Url, WorkbenchStreamHandler, ASTMORA_MESH_DEFAULT_TUN_NAME,
-    ASTMORA_MESH_TUN_MTU, ASTMORA_MESH_VIRTUAL_NET_CIDR, DEFAULT_MAX_XFER_BYTES, SCOPE_COMPUTE,
-    SCOPE_CONTROL, SCOPE_GROUP, SCOPE_WORKBENCH, SCOPE_XFER,
+    open_system_tun, start_exit_stack_with_tun, Connection, ControlStreamHandler, EndpointId,
+    ExitStackHandle, ExitStackOptions, GroupVoiceConnectionHandler, HubClient, LoopbackTunnel,
+    MeshNode, MeshNodeConfig, MeshPairUri, MeshTunHandle, MeshTunRouter, PingReport, QuicBiIo,
+    RecvStream, SendStream, TunStatusSnapshot, Url, WorkbenchStreamHandler,
+    ASTMORA_MESH_DEFAULT_TUN_NAME, ASTMORA_MESH_TUN_MTU, ASTMORA_MESH_TUN_PREFIX_LEN,
+    ASTMORA_MESH_VIRTUAL_NET_CIDR, DEFAULT_MAX_XFER_BYTES, LINUX_EXIT_BYPASS_SOCKET_MARK,
+    SCOPE_COMPUTE, SCOPE_CONTROL, SCOPE_GROUP, SCOPE_WORKBENCH, SCOPE_XFER,
 };
 use axum::{extract::ConnectInfo, http::Extensions, response::IntoResponse, Router};
 use futures::{Sink, SinkExt, StreamExt};
@@ -404,6 +408,7 @@ struct MeshInner {
     relay_url: Option<String>,
     mesh_ip: Option<String>,
     tun_last_error: Option<String>,
+    tun_exit_last_error: Option<String>,
     last_error: Option<String>,
     tunnels: HashMap<String, OpenTunnelEntry>,
     capabilities: DeviceCapabilitiesDto,
@@ -1203,16 +1208,86 @@ impl StandaloneControlRegistry {
     }
 }
 
+enum ActiveTunHandle {
+    MeshOnly(MeshTunHandle),
+    ExitStack {
+        stack: ExitStackHandle,
+        #[cfg(target_os = "linux")]
+        routing_guard: Option<LinuxExitRoutingGuard>,
+    },
+}
+
+impl ActiveTunHandle {
+    fn status(&self) -> TunStatusSnapshot {
+        match self {
+            Self::MeshOnly(h) => h.status(),
+            Self::ExitStack { stack, .. } => stack.status(),
+        }
+    }
+
+    fn is_exit_active(&self) -> bool {
+        match self {
+            Self::MeshOnly(_) => false,
+            Self::ExitStack {
+                #[cfg(target_os = "linux")]
+                routing_guard,
+                ..
+            } => {
+                #[cfg(target_os = "linux")]
+                {
+                    routing_guard.is_some()
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    false
+                }
+            }
+        }
+    }
+
+    fn clear_dns_cache(&self) {
+        if let Self::ExitStack { stack, .. } = self {
+            stack.clear_dns_cache();
+        }
+    }
+
+    async fn update_peers(&self, peers: &[(EndpointId, Ipv4Addr)]) {
+        match self {
+            Self::MeshOnly(h) => h.update_peers(peers).await,
+            Self::ExitStack { stack, .. } => stack.update_peers(peers).await,
+        }
+    }
+
+    async fn shutdown(self) {
+        match self {
+            Self::MeshOnly(h) => h.shutdown().await,
+            Self::ExitStack {
+                stack,
+                #[cfg(target_os = "linux")]
+                mut routing_guard,
+            } => {
+                // Tear down Linux Netlink policy rules BEFORE closing TUN so traffic restores cleanly.
+                #[cfg(target_os = "linux")]
+                if let Some(ref mut guard) = routing_guard {
+                    guard.teardown();
+                }
+                stack.shutdown().await;
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct MeshManager {
     inner: Arc<Mutex<MeshInner>>,
     /// Held independently from `inner` so slow Mesh network I/O never blocks `status_view`,
     /// `close_tunnel` or other concurrent in-memory operations. Never nest the two locks.
     node: Arc<tokio::sync::RwLock<Option<Arc<MeshNode>>>>,
-    tun: Arc<Mutex<Option<MeshTunHandle>>>,
+    tun: Arc<Mutex<Option<ActiveTunHandle>>>,
     store: ConfigStore,
     home: PathBuf,
     router_slot: Arc<RwLock<Option<Router>>>,
+    group_voice_handler: Arc<RwLock<Option<GroupVoiceConnectionHandler>>>,
     peer_cache: Arc<RwLock<MeshPeerCache>>,
     control_consent: Arc<ControlConsentManager>,
     standalone_control: Arc<StandaloneControlRegistry>,
@@ -1310,6 +1385,7 @@ impl MeshManager {
                 relay_url: None,
                 mesh_ip: None,
                 tun_last_error: None,
+                tun_exit_last_error: None,
                 last_error: None,
                 tunnels: HashMap::new(),
                 capabilities,
@@ -1319,6 +1395,7 @@ impl MeshManager {
             store,
             home,
             router_slot: Arc::new(RwLock::new(None)),
+            group_voice_handler: Arc::new(RwLock::new(None)),
             peer_cache: Arc::new(RwLock::new(MeshPeerCache {
                 self_node_id,
                 ..Default::default()
@@ -1396,12 +1473,64 @@ impl MeshManager {
                 Arc::clone(&self.standalone_control),
             )));
             node.set_forward_handler(Some(self.network.forward_handler()));
+            let gv_handler = self
+                .group_voice_handler
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            node.set_group_voice_handler(gv_handler);
         }
+    }
+
+    pub async fn set_group_voice_handler(&self, handler: Option<GroupVoiceConnectionHandler>) {
+        *self
+            .group_voice_handler
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = handler.clone();
+        let slot = self.node.read().await;
+        if let Some(node) = slot.as_ref() {
+            node.set_group_voice_handler(handler);
+        }
+    }
+
+    /// Dials a peer's `/astmora/group-voice/1` QUIC endpoint (datagrams + control bi-stream).
+    pub async fn connect_group_voice(&self, peer_node_id: &str) -> Result<Connection, String> {
+        let peer: EndpointId = peer_node_id
+            .trim()
+            .parse()
+            .map_err(|e| format!("无效的节点 ID `{peer_node_id}`：{e}"))?;
+        let node = {
+            let slot = self.node.read().await;
+            slot.clone()
+                .ok_or_else(|| "Mesh 节点尚未就绪，无法建立 P2P 语音连接".to_owned())?
+        };
+        node.connect_group_voice(peer)
+            .await
+            .map_err(|e| format!("建立 P2P 语音连接失败：{e}"))
     }
 
     pub async fn local_device_identity(&self) -> (String, String) {
         let guard = self.inner.lock().await;
         (guard.identity.node_id_str(), guard.identity.name.clone())
+    }
+
+    pub async fn local_account_identity(&self) -> (Option<String>, Option<String>) {
+        let guard = self.inner.lock().await;
+        let account_id = guard
+            .persisted
+            .account_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let account_handle = guard
+            .persisted
+            .account_handle
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        (account_id, account_handle)
     }
 
     pub async fn update_capabilities(&self, capabilities: DeviceCapabilitiesDto) {
@@ -1448,6 +1577,7 @@ impl MeshManager {
 
     async fn sync_tun_peers_from_nodes(&self, nodes: &[NodeSummary]) {
         let self_node_id = self.node_id().await;
+        let mut self_ip_changed = false;
         if let Some(self_ip) = nodes
             .iter()
             .find(|n| n.node_id == self_node_id)
@@ -1455,6 +1585,7 @@ impl MeshManager {
         {
             let mut guard = self.inner.lock().await;
             if guard.mesh_ip.as_deref() != Some(self_ip.as_str()) {
+                self_ip_changed = guard.mesh_ip.is_some();
                 guard.mesh_ip = Some(self_ip);
             }
         }
@@ -1470,6 +1601,11 @@ impl MeshManager {
                 Some((ep, ip))
             })
             .collect();
+        let tun_running = self.tun.lock().await.is_some();
+        if self_ip_changed && tun_running {
+            // Rebind local `astmora0` immediately when our own Mesh IP was updated/compacted.
+            let _ = Box::pin(self.start_tun_internal()).await;
+        }
         if let Some(handle) = self.tun.lock().await.as_ref() {
             handle.update_peers(&peers).await;
         }
@@ -1506,15 +1642,6 @@ impl MeshManager {
             .parse()
             .map_err(|e| format!("无效的虚拟组网 IP '{mesh_ip_str}': {e}"))?;
 
-        let handle = match MeshTunRouter::start_system(node, self_ip, if_name.clone()) {
-            Ok(h) => h,
-            Err(err) => {
-                let msg = err.to_string();
-                self.inner.lock().await.tun_last_error = Some(msg.clone());
-                return Err(msg);
-            }
-        };
-
         let cached_nodes = self
             .peer_cache
             .read()
@@ -1533,9 +1660,98 @@ impl MeshManager {
                 Some((ep, ip))
             })
             .collect();
-        handle.update_peers(&peers).await;
-        let snapshot = handle.status();
-        *self.tun.lock().await = Some(handle);
+
+        let want_tun_exit = self.network.tun_exit_enabled();
+        let active_handle = if want_tun_exit {
+            let real_tun = match open_system_tun(
+                &if_name,
+                self_ip,
+                ASTMORA_MESH_TUN_PREFIX_LEN,
+                ASTMORA_MESH_TUN_MTU,
+            ) {
+                Ok(t) => t,
+                Err(err) => {
+                    let msg = err.to_string();
+                    let mut guard = self.inner.lock().await;
+                    guard.tun_last_error = Some(msg.clone());
+                    guard.tun_exit_last_error = Some(msg.clone());
+                    return Err(msg);
+                }
+            };
+            #[cfg(target_os = "linux")]
+            let bypass_mark = Some(LINUX_EXIT_BYPASS_SOCKET_MARK);
+            #[cfg(not(target_os = "linux"))]
+            let bypass_mark = None;
+
+            let stack = match start_exit_stack_with_tun(
+                Arc::clone(&node),
+                self.network.exit_router(),
+                real_tun,
+                self_ip,
+                if_name.clone(),
+                ASTMORA_MESH_TUN_MTU,
+                &peers,
+                ExitStackOptions {
+                    bypass_socket_mark: bypass_mark,
+                    traffic_counters: Some(self.network.tun_exit_counters()),
+                },
+            ) {
+                Ok(s) => s,
+                Err(err) => {
+                    let msg = err.to_string();
+                    let mut guard = self.inner.lock().await;
+                    guard.tun_last_error = Some(msg.clone());
+                    guard.tun_exit_last_error = Some(msg.clone());
+                    return Err(msg);
+                }
+            };
+
+            #[cfg(target_os = "linux")]
+            {
+                let local_cidrs = self.network.local_physical_cidrs();
+                match LinuxExitRoutingGuard::install(
+                    &if_name,
+                    &local_cidrs,
+                    LINUX_EXIT_BYPASS_SOCKET_MARK,
+                ) {
+                    Ok(routing_guard) => {
+                        self.inner.lock().await.tun_exit_last_error = None;
+                        ActiveTunHandle::ExitStack {
+                            stack,
+                            routing_guard: Some(routing_guard),
+                        }
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        stack.shutdown().await;
+                        self.inner.lock().await.tun_exit_last_error = Some(msg.clone());
+                        return Err(msg);
+                    }
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let msg = "Root 透明出口策略路由目前仅支持 Linux / Android Root 内核".to_owned();
+                stack.shutdown().await;
+                self.inner.lock().await.tun_exit_last_error = Some(msg.clone());
+                return Err(msg);
+            }
+        } else {
+            let handle = match MeshTunRouter::start_system(node, self_ip, if_name.clone()) {
+                Ok(h) => h,
+                Err(err) => {
+                    let msg = err.to_string();
+                    self.inner.lock().await.tun_last_error = Some(msg.clone());
+                    return Err(msg);
+                }
+            };
+            handle.update_peers(&peers).await;
+            self.inner.lock().await.tun_exit_last_error = None;
+            ActiveTunHandle::MeshOnly(handle)
+        };
+
+        let snapshot = active_handle.status();
+        *self.tun.lock().await = Some(active_handle);
         self.inner.lock().await.tun_last_error = None;
         Ok(snapshot)
     }
@@ -1563,6 +1779,7 @@ impl MeshManager {
 
         if !enabled {
             self.stop_tun_internal().await;
+            self.network.set_tun_exit_enabled_persisted(false);
             {
                 let mut guard = self.inner.lock().await;
                 guard.persisted.tun_enabled = false;
@@ -1570,6 +1787,7 @@ impl MeshManager {
                     guard.persisted.tun_name = Some(name);
                 }
                 guard.tun_last_error = None;
+                guard.tun_exit_last_error = None;
                 self.save_persisted(&guard.persisted);
             }
             return Ok(self.tun_status().await);
@@ -1850,6 +2068,14 @@ impl MeshManager {
 
         let xfer_dir = self.home.join("mesh-xfer");
         let mut cfg = MeshNodeConfig::new(hub_url, identity, xfer_dir);
+        if let Ok(raw_relay) = std::env::var("ASTMORA_RELAY_URL") {
+            let trimmed = raw_relay.trim();
+            if !trimmed.is_empty() {
+                if let Ok(parsed) = Url::parse(trimmed) {
+                    cfg.relay_url = Some(parsed);
+                }
+            }
+        }
         cfg.capabilities = capabilities;
         cfg.max_xfer_bytes = DEFAULT_MAX_XFER_BYTES;
 
@@ -1866,6 +2092,12 @@ impl MeshManager {
             Arc::clone(&self.standalone_control),
         )));
         node.set_forward_handler(Some(self.network.forward_handler()));
+        node.set_group_voice_handler(
+            self.group_voice_handler
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        );
 
         // Auto-join any startup fixed Mesh group invite code(s) from ASTMORA_JOIN_CODES / ASTMORA_JOIN_CODE.
         for code in parse_env_startup_join_codes() {
@@ -1905,7 +2137,7 @@ impl MeshManager {
         let relay_url = node.relay_url().to_string();
         let should_auto_start_tun = {
             let guard = self.inner.lock().await;
-            guard.persisted.tun_enabled
+            guard.persisted.tun_enabled || self.network.tun_exit_enabled()
         };
 
         self.stop_tun_internal().await;
@@ -1922,14 +2154,28 @@ impl MeshManager {
 
         let prev_node = self.node.write().await.replace(Arc::new(node));
 
-        for entry in prev_tunnels {
-            entry.tunnel.shutdown().await;
-        }
-        if let Some(old) = prev_node {
-            match Arc::try_unwrap(old) {
-                Ok(owned) => owned.shutdown().await,
-                Err(shared) => shared.raw_endpoint().close().await,
-            }
+        // Tear down replaced tunnels and previous iroh endpoint asynchronously so account
+        // register/login/connect HTTP requests return immediately once the new node is ready
+        // instead of blocking up to 60s waiting for old QUIC connections to drain.
+        if !prev_tunnels.is_empty() || prev_node.is_some() {
+            tokio::spawn(async move {
+                for entry in prev_tunnels {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        entry.tunnel.shutdown(),
+                    )
+                    .await;
+                }
+                if let Some(old) = prev_node {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), async move {
+                        match Arc::try_unwrap(old) {
+                            Ok(owned) => owned.shutdown().await,
+                            Err(shared) => shared.raw_endpoint().close().await,
+                        }
+                    })
+                    .await;
+                }
+            });
         }
 
         // Bring persisted Exit Proxy, Jump Rules, and optional TUN online automatically after Mesh connects.
@@ -1941,6 +2187,13 @@ impl MeshManager {
                 if should_auto_start_tun {
                     if let Err(err) = this.start_tun_internal().await {
                         tracing::warn!(%err, "persisted Mesh TUN failed to auto-start on boot");
+                        if this.network.tun_exit_enabled() {
+                            // Fall back to Mesh-only TUN if Root exit policy routing failed on boot.
+                            this.network.set_tun_exit_enabled_persisted(false);
+                            if this.inner.lock().await.persisted.tun_enabled {
+                                let _ = this.start_tun_internal().await;
+                            }
+                        }
                     }
                 }
             });
@@ -2073,8 +2326,6 @@ impl MeshManager {
                     }
                 });
             let key = guard.persisted.access_key.clone();
-            guard.status = "connecting".to_owned();
-            guard.last_error = None;
             (hub, key, guard.identity.clone(), guard.capabilities.clone())
         };
         let parsed_hub = validate_mesh_hub_url(&clean_hub)?;
@@ -2106,6 +2357,8 @@ impl MeshManager {
             let mut guard = self.inner.lock().await;
             let prev_tun_enabled = guard.persisted.tun_enabled;
             let prev_tun_name = guard.persisted.tun_name.clone();
+            guard.status = "connecting".to_owned();
+            guard.last_error = None;
             guard.persisted = MeshPersistedState {
                 hub_url: clean_hub,
                 account_id: Some(auth.account_id),
@@ -2131,10 +2384,7 @@ impl MeshManager {
             )
             .await
         {
-            Ok(view) => {
-                let _ = self.list_nodes().await;
-                Ok(view)
-            }
+            Ok(view) => Ok(view),
             Err(err) => {
                 let mut guard = self.inner.lock().await;
                 guard.status = "error".to_owned();
@@ -2186,6 +2436,7 @@ impl MeshManager {
             guard.relay_url = None;
             guard.mesh_ip = None;
             guard.tun_last_error = None;
+            guard.tun_exit_last_error = None;
             guard.last_error = None;
             self.save_persisted(&guard.persisted);
             prev_tunnels
@@ -2605,6 +2856,33 @@ impl MeshManager {
     async fn refresh_mesh_auth_and_nodes(&self) {
         let _ = self.sync_authorizations().await;
         let _ = self.list_nodes().await;
+    }
+
+    pub async fn set_device_mesh_ip(
+        &self,
+        node_id: &str,
+        mesh_ip: &str,
+        swap: bool,
+    ) -> Result<astmora_mesh::proto::SetDeviceMeshIpResponse, String> {
+        let hub = self.active_hub_client().await?;
+        let resp = hub
+            .set_device_mesh_ip(node_id, mesh_ip, swap)
+            .await
+            .map_err(|e| format!("修改设备 Mesh IP 失败：{e}"))?;
+        let _ = self.list_nodes().await;
+        Ok(resp)
+    }
+
+    pub async fn compact_mesh_ips(
+        &self,
+    ) -> Result<astmora_mesh::proto::CompactMeshIpsResponse, String> {
+        let hub = self.active_hub_client().await?;
+        let resp = hub
+            .compact_mesh_ips()
+            .await
+            .map_err(|e| format!("连号整理 Mesh IP 失败：{e}"))?;
+        let _ = self.list_nodes().await;
+        Ok(resp)
     }
 
     pub async fn list_mesh_groups(&self) -> Result<Vec<MeshGroupView>, String> {
@@ -3851,6 +4129,12 @@ impl MeshManager {
             Arc::clone(&self.standalone_control),
         )));
         node.set_forward_handler(Some(self.network.forward_handler()));
+        node.set_group_voice_handler(
+            self.group_voice_handler
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        );
         let relay_url = node.relay_url().to_string();
         {
             let mut guard = self.inner.lock().await;
@@ -3897,8 +4181,19 @@ impl MeshManager {
         self.network
             .reconcile(mesh_ready, dial, &self_node_id, nodes)
             .await;
+        let tun_exit_active = self
+            .tun
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(ActiveTunHandle::is_exit_active);
+        let tun_exit_error = if tun_exit_active {
+            None
+        } else {
+            self.inner.lock().await.tun_exit_last_error.clone()
+        };
         self.network
-            .status_view(mesh_ready, &self_node_id, nodes)
+            .status_view(mesh_ready, &self_node_id, nodes, tun_exit_active, tun_exit_error)
             .await
     }
 
@@ -3922,7 +4217,9 @@ impl MeshManager {
         patch: ExitNetworkPatch,
     ) -> Result<MeshNetworkStatusView, String> {
         let self_node_id = self.node_id().await;
+        let prev_tun_exit = self.network.tun_exit_enabled();
         let caps_changed = self.network.update_exit_config(patch, &self_node_id)?;
+        let next_tun_exit = self.network.tun_exit_enabled();
         if caps_changed {
             let mut caps = {
                 let mut guard = self.inner.lock().await;
@@ -3939,6 +4236,50 @@ impl MeshManager {
             }
         }
         let nodes = self.load_fresh_or_cached_nodes().await;
+        // Reconcile exit_router first so the L3 exit stack immediately sees the updated exit node & bypass rules.
+        let _ = self.reconcile_network_with_nodes(&nodes).await;
+
+        if next_tun_exit != prev_tun_exit {
+            if next_tun_exit {
+                let prev_tun_persisted = {
+                    let mut guard = self.inner.lock().await;
+                    let prev = guard.persisted.tun_enabled;
+                    guard.persisted.tun_enabled = true;
+                    guard.tun_exit_last_error = None;
+                    self.save_persisted(&guard.persisted);
+                    prev
+                };
+                if let Err(err) = self.start_tun_internal().await {
+                    // Revert tun_exit_enabled on failure and restore plain Mesh TUN if it was previously running.
+                    self.network.set_tun_exit_enabled_persisted(false);
+                    {
+                        let mut guard = self.inner.lock().await;
+                        guard.persisted.tun_enabled = prev_tun_persisted;
+                        guard.tun_exit_last_error = Some(err.clone());
+                        self.save_persisted(&guard.persisted);
+                    }
+                    if prev_tun_persisted {
+                        let _ = self.start_tun_internal().await;
+                    }
+                    return Err(err);
+                }
+            } else {
+                // Turning OFF Root transparent exit: tear down exit stack + Netlink rules cleanly.
+                self.inner.lock().await.tun_exit_last_error = None;
+                let keep_mesh_tun = self.inner.lock().await.persisted.tun_enabled;
+                if keep_mesh_tun && self.node.read().await.is_some() {
+                    let _ = self.start_tun_internal().await;
+                } else {
+                    self.stop_tun_internal().await;
+                }
+            }
+        } else if next_tun_exit {
+            // Exit node or bypass rules changed while Root transparent exit is active: flush DNS cache immediately.
+            if let Some(handle) = self.tun.lock().await.as_ref() {
+                handle.clear_dns_cache();
+            }
+        }
+
         Ok(self.reconcile_network_with_nodes(&nodes).await)
     }
 
@@ -3993,6 +4334,137 @@ impl MeshManager {
         let (rtt_ms, resolved) =
             astmora_mesh::probe_forward_target(node, peer, host, port, purpose).await?;
         Ok(format_probe_summary(rtt_ms, resolved))
+    }
+
+    /// Opens (or reuses an existing) encrypted Mesh P2P TCP forward tunnel (`0.0.0.0:0 ->
+    /// <remote_host>:<remote_port>`) on the target peer, returning the bound local port so native
+    /// desktop clients (FreeRDP / mstsc / SSH) can connect directly with zero VPN or port mapping.
+    pub async fn open_ephemeral_tcp_forward(
+        &self,
+        target_node_id: &str,
+        remote_host: &str,
+        remote_port: u16,
+    ) -> Result<u16, String> {
+        static EPHEMERAL_FWDS: std::sync::LazyLock<
+            tokio::sync::Mutex<HashMap<String, astmora_mesh::TcpForwardProxy>>,
+        > = std::sync::LazyLock::new(|| tokio::sync::Mutex::new(HashMap::new()));
+
+        let clean_id = target_node_id.trim();
+        let peer: EndpointId = clean_id
+            .parse()
+            .map_err(|_| format!("无效的节点 ID：{clean_id}"))?;
+        let key = format!("{clean_id}:{remote_host}:{remote_port}");
+
+        {
+            let mut guard = EPHEMERAL_FWDS.lock().await;
+            if let Some(existing) = guard.get(&key) {
+                if existing.is_alive() {
+                    return Ok(existing.local_addr().port());
+                }
+                guard.remove(&key);
+            }
+        }
+
+        // Fast reachability probe so closed RDP (3389) fails immediately with a clear reason.
+        {
+            let slot = self.node.read().await;
+            let node = slot
+                .as_ref()
+                .ok_or_else(|| "Mesh 尚未连接，请先等待组网就绪".to_owned())?;
+            astmora_mesh::probe_forward_target(
+                node,
+                peer,
+                remote_host,
+                remote_port,
+                astmora_mesh::ForwardPurpose::Jump,
+            )
+            .await
+            .map_err(|e| {
+                format!(
+                    "目标主机端口 {remote_host}:{remote_port} 不可达（请确认已开启 Windows 远程桌面 RDP）：{e}"
+                )
+            })?;
+        }
+
+        let dial = self.forward_dial_fn();
+        let proxy = astmora_mesh::TcpForwardProxy::start(
+            dial,
+            peer,
+            "0.0.0.0:0",
+            remote_host.to_owned(),
+            remote_port,
+        )
+        .await?;
+        let local_port = proxy.local_addr().port();
+        let mut guard = EPHEMERAL_FWDS.lock().await;
+        guard.insert(key, proxy);
+        Ok(local_port)
+    }
+
+    /// Opens (or reuses an existing) loopback-only encrypted Mesh P2P TCP forward tunnel
+    /// (`127.0.0.1:0 -> <remote_host>:<remote_port>`) routed through `target_node_id`'s network.
+    /// Used by managed plugin runtimes (authorized by host token + `network_domains` allowlist)
+    /// to reach private LAN / IP-whitelisted services via any trusted Astmora Mesh peer.
+    pub async fn open_loopback_tcp_forward(
+        &self,
+        target_node_id: &str,
+        remote_host: &str,
+        remote_port: u16,
+    ) -> Result<u16, String> {
+        static LOOPBACK_FWDS: std::sync::LazyLock<
+            tokio::sync::Mutex<HashMap<String, astmora_mesh::TcpForwardProxy>>,
+        > = std::sync::LazyLock::new(|| tokio::sync::Mutex::new(HashMap::new()));
+
+        let clean_id = target_node_id.trim();
+        let peer: EndpointId = clean_id
+            .parse()
+            .map_err(|_| format!("无效的 Mesh 节点 ID：{clean_id}"))?;
+        let key = format!("{clean_id}:{remote_host}:{remote_port}");
+
+        {
+            let mut guard = LOOPBACK_FWDS.lock().await;
+            if let Some(existing) = guard.get(&key) {
+                if existing.is_alive() {
+                    return Ok(existing.local_addr().port());
+                }
+                guard.remove(&key);
+            }
+        }
+
+        // Fast reachability probe through target Mesh peer before binding local port
+        {
+            let slot = self.node.read().await;
+            let node = slot
+                .as_ref()
+                .ok_or_else(|| "Astmora Mesh 尚未连接，请先等待组网就绪".to_owned())?;
+            astmora_mesh::probe_forward_target(
+                node,
+                peer,
+                remote_host,
+                remote_port,
+                astmora_mesh::ForwardPurpose::Jump,
+            )
+            .await
+            .map_err(|e| {
+                format!(
+                    "经由 Mesh 节点转发访问 {remote_host}:{remote_port} 失败（请确认目标节点在线且已允许跳板转发）：{e}"
+                )
+            })?;
+        }
+
+        let dial = self.forward_dial_fn();
+        let proxy = astmora_mesh::TcpForwardProxy::start(
+            dial,
+            peer,
+            "127.0.0.1:0",
+            remote_host.to_owned(),
+            remote_port,
+        )
+        .await?;
+        let local_port = proxy.local_addr().port();
+        let mut guard = LOOPBACK_FWDS.lock().await;
+        guard.insert(key, proxy);
+        Ok(local_port)
     }
 }
 

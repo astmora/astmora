@@ -391,9 +391,6 @@ async fn daemon_status(home: &Path, base: &str, json_out: bool) -> Result<(), St
         if systemd { "active" } else { "no" },
         info.workspace_root,
     );
-    if let Some(asset) = info.moralink_asset_id {
-        println!("  MoraLink 资产：{asset}");
-    }
     println!(
         "  可用 ACP：{}",
         if info.acp_agents.is_empty() {
@@ -879,37 +876,11 @@ pub async fn run_host(home: &Path, local_base: &str, action: HostAction) -> Resu
                     }
                 }
             }
-            match hosts::discover_moralink_daemons(local_base).await {
-                Ok(found) if !found.is_empty() => {
-                    printed_any = true;
-                    println!("发现 {} 台 MoraLink 在线 Astmora Daemon：", found.len());
-                    for d in found {
-                        println!(
-                            "  - {} ({})  {}  ACP=[{}]  添加：`astmora host add {} --name {}`",
-                            d.name,
-                            d.daemon_id,
-                            d.url,
-                            if d.acp_agents.is_empty() {
-                                "-".into()
-                            } else {
-                                d.acp_agents.join(",")
-                            },
-                            d.url,
-                            d.name
-                        );
-                    }
-                }
-                Ok(_) => {}
-                Err(e) if mesh_res.is_err() => {
-                    return Err(format!(
-                        "Mesh 查询失败且未检测到 MoraLink：{}\n  MoraLink：{e}",
-                        mesh_res.err().unwrap_or_default()
-                    ));
-                }
-                Err(_) => {}
+            if let Err(err) = mesh_res {
+                return Err(format!("Mesh 节点发现失败：{err}"));
             }
             if !printed_any {
-                println!("未发现可连接的 Mesh 节点或 MoraLink Astmora Daemon。");
+                println!("未发现可连接的 Astmora Mesh 节点。");
             }
             Ok(())
         }

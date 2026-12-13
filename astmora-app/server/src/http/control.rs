@@ -1,7 +1,6 @@
 //! Native cross-device remote control & hardware H.264 streaming endpoints (`/api/control/*`).
 //!
-//! Powered directly by `astmora-control` + `astmora-mesh` (`/astmora/control/1`) with zero
-//! external MoraLink dependency.
+//! Powered directly by `astmora-control` + `astmora-mesh` (`/astmora/control/1`).
 
 use std::{
     collections::{hash_map::DefaultHasher, HashMap, HashSet},
@@ -42,7 +41,13 @@ use astmora_mesh::{
     proto::{ControlInviteKind, PeerRelation},
 };
 use crate::{
-    devices::DeviceHub,
+    bus::AttentionBus,
+    devices::{
+        takeover::{
+            build_ai_gesture_event, AiGestureEvent, DeviceTakeoverArbiter, DeviceTakeoverSnapshot,
+        },
+        DeviceHub,
+    },
     mesh::{
         is_true_local_request, ControlConsentCheck, ControlConsentError, MeshManager,
         MeshPeerContext,
@@ -87,6 +92,10 @@ pub struct ControlStreamQuery {
     pub max_edge: Option<u32>,
     #[serde(default)]
     pub quality: Option<u8>,
+    #[serde(default)]
+    pub audio: Option<bool>,
+    #[serde(default)]
+    pub hide_cursor: Option<bool>,
     #[serde(default)]
     pub target_width: Option<u16>,
     #[serde(default)]
@@ -270,7 +279,18 @@ pub async fn list_devices(
     }
 
     // Native Android / mobile devices connected via AstmoraBridgeService `/ws` (`control: true`).
+    // If the same phone is also advertised over Mesh (`mesh_node_id`), prefer the richer `/ws`
+    // bridge entry (which includes AccessibilityService + ML Kit OCR + virtual display control)
+    // and remove the duplicate Mesh entry.
     for mob in devices_hub.online_control_mobile_devices() {
+        if let Some(ref mesh_nid) = mob.mesh_node_id {
+            if !mesh_nid.trim().is_empty() {
+                devices.retain(|d| {
+                    d.get("id").and_then(Value::as_str) != Some(mesh_nid.as_str())
+                });
+                seen_ids.remove(mesh_nid);
+            }
+        }
         if !seen_ids.insert(mob.id.clone()) {
             continue;
         }
@@ -362,8 +382,186 @@ fn peer_ctx_to_auth_info(ctx: &MeshPeerContext) -> PeerAuthInfo {
         is_same_account: ctx.is_same_account,
         is_same_mesh_group: ctx.is_same_mesh_group,
         is_control_ticket_pending: false,
+        is_group_voice_pending: false,
         scopes: ctx.scopes.clone(),
     }
+}
+
+fn extract_display_id_hint(params: &Value) -> i32 {
+    params
+        .get("display_id")
+        .or_else(|| params.get("displayId"))
+        .and_then(Value::as_i64)
+        .map(|v| (v as i32).max(0))
+        .unwrap_or(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_control_bus_event(
+    bus: Option<&AttentionBus>,
+    has_desktop_client: bool,
+    event: &str,
+    device_id: &str,
+    name: &str,
+    kind: &str,
+    platform: &str,
+    display: Option<&str>,
+    display_id: i32,
+    action: &str,
+    snap: &DeviceTakeoverSnapshot,
+    gesture: Option<&AiGestureEvent>,
+) {
+    if let Some(bus) = bus {
+        let mut payload = json!({
+            "event": event,
+            "device_id": device_id,
+            "name": name,
+            "kind": kind,
+            "platform": platform,
+            "is_phone": kind == "phone" || is_mobile_os(platform),
+            "display": display.unwrap_or("auto"),
+            "display_id": display_id.max(0),
+            "action": action,
+            "has_desktop_client": has_desktop_client,
+            "controlState": snap.to_control_state_json(),
+        });
+        if let Some(g) = gesture {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert(
+                    "gesture".to_owned(),
+                    serde_json::to_value(g).unwrap_or(Value::Null),
+                );
+            }
+        }
+        bus.emit_device_control(payload);
+    }
+}
+
+fn handle_arbiter_control_command(
+    device_id: &str,
+    params: &Value,
+    bus: Option<&AttentionBus>,
+    has_desktop_client: bool,
+    name: &str,
+    kind: &str,
+    platform: &str,
+) -> Value {
+    let mode = params
+        .get("mode")
+        .or_else(|| params.get("action"))
+        .and_then(Value::as_str)
+        .unwrap_or("status")
+        .trim()
+        .to_ascii_lowercase();
+    let arbiter = DeviceTakeoverArbiter::global();
+    let snap = match mode.as_str() {
+        "human_takeover" | "takeover" | "pause_agent" => {
+            let reason = params
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let s = arbiter.set_human_takeover(device_id, reason);
+            emit_control_bus_event(
+                bus,
+                has_desktop_client,
+                "takeover_changed",
+                device_id,
+                name,
+                kind,
+                platform,
+                None,
+                s.last_ai_display_id,
+                "human_takeover",
+                &s,
+                None,
+            );
+            s
+        }
+        "resume_agent" | "release_takeover" | "hand_to_agent" => {
+            let s = arbiter.resume_agent(device_id);
+            emit_control_bus_event(
+                bus,
+                has_desktop_client,
+                "takeover_changed",
+                device_id,
+                name,
+                kind,
+                platform,
+                None,
+                s.last_ai_display_id,
+                "resume_agent",
+                &s,
+                None,
+            );
+            s
+        }
+        _ => arbiter.snapshot(device_id),
+    };
+    json!({
+        "ok": true,
+        "mode": mode,
+        "controlState": snap.to_control_state_json(),
+    })
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct OpenRdpTunnelBody {
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+}
+
+/// `POST /api/control/devices/{id}/rdp-tunnel`
+/// Opens an encrypted Astmora Mesh P2P TCP tunnel to a Windows peer's native RDP service (3389)
+/// so native RDP clients (`xfreerdp3` / `sdl-freerdp3` / `mstsc`) can connect with 4:4:4 ClearType
+/// sharpness and 0ms local cursor over Mesh without port forwarding or third-party VPNs.
+pub async fn open_rdp_tunnel(
+    Path(device_id): Path<String>,
+    mesh: Option<Extension<MeshManager>>,
+    body: Option<Json<OpenRdpTunnelBody>>,
+) -> Result<Json<Value>, ApiError> {
+    let raw_id = device_id.trim().to_owned();
+    if raw_id.is_empty() {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "缺少目标设备 ID"));
+    }
+    let Some(Extension(mesh)) = mesh else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Astmora Mesh 未启用，无法建立 RDP 隧道",
+        ));
+    };
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let remote_host = req
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("127.0.0.1");
+    let remote_port = req.port.filter(|&p| p > 0).unwrap_or(3389);
+
+    if mesh.is_local_control_target(&raw_id) {
+        return Ok(Json(json!({
+            "ok": true,
+            "device_id": raw_id,
+            "port": remote_port,
+            "remote_port": remote_port,
+            "local_target": true,
+        })));
+    }
+
+    let local_port = mesh
+        .open_ephemeral_tcp_forward(&raw_id, remote_host, remote_port)
+        .await
+        .map_err(|err| ApiError::new(StatusCode::BAD_GATEWAY, err))?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "device_id": raw_id,
+        "port": local_port,
+        "remote_port": remote_port,
+        "local_target": false,
+    })))
 }
 
 /// `POST /api/control/devices/{id}/invoke`
@@ -372,6 +570,7 @@ fn peer_ctx_to_auth_info(ctx: &MeshPeerContext) -> PeerAuthInfo {
 pub async fn invoke_device(
     State(devices_hub): State<DeviceHub>,
     Extension(mesh): Extension<MeshManager>,
+    bus: Option<Extension<AttentionBus>>,
     mesh_peer: Option<Extension<MeshPeerContext>>,
     Path(raw_id): Path<String>,
     Json(body): Json<InvokeControlBody>,
@@ -421,11 +620,272 @@ pub async fn invoke_device(
         body.params
     };
 
-    if devices_hub.device_has_control(&raw_id) {
-        let res = devices_hub
+    let bus_ref = bus.as_ref().map(|Extension(b)| b);
+    let has_desktop_client = devices_hub.has_online_desktop_client();
+    let is_mobile_bridge = devices_hub.device_has_control(&raw_id);
+    let (dev_name, dev_kind, dev_platform) = if is_mobile_bridge {
+        (
+            devices_hub
+                .device_name(&raw_id)
+                .unwrap_or_else(|| raw_id.clone()),
+            "phone".to_owned(),
+            "android".to_owned(),
+        )
+    } else if mesh.is_local_control_target(&raw_id) {
+        let (_sid, sname) = mesh.local_device_identity().await;
+        let os = normalize_os(astmora_control::host_platform());
+        (
+            if sname.trim().is_empty() {
+                "本机桌面".to_owned()
+            } else {
+                sname
+            },
+            if is_mobile_os(&os) { "phone" } else { "desktop" }.to_owned(),
+            os,
+        )
+    } else {
+        let cached = mesh.cached_node(&raw_id);
+        let os = cached
+            .as_ref()
+            .map(|n| normalize_os(&n.os))
+            .unwrap_or_else(|| "desktop".to_owned());
+        let name = cached
+            .as_ref()
+            .map(|n| n.name.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| raw_id.chars().take(12).collect());
+        (
+            name,
+            if is_mobile_os(&os) { "phone" } else { "desktop" }.to_owned(),
+            os,
+        )
+    };
+
+    // Unified takeover arbitration for phone & desktop (`device.control` or `desktop.control`).
+    if action == "device.control" || (action == "desktop.control" && is_mobile_bridge) {
+        let res = handle_arbiter_control_command(
+            &raw_id,
+            &params,
+            bus_ref,
+            has_desktop_client,
+            &dev_name,
+            &dev_kind,
+            &dev_platform,
+        );
+        return Ok(Json(json!({
+            "ok": true,
+            "device_id": raw_id,
+            "action": action,
+            "result": res,
+        })));
+    }
+    if action == "desktop.control" {
+        let _ = handle_arbiter_control_command(
+            &raw_id,
+            &params,
+            bus_ref,
+            has_desktop_client,
+            &dev_name,
+            &dev_kind,
+            &dev_platform,
+        );
+    }
+
+    // Enforce human-takeover lock and notify desktop floating windows on AI control activity.
+    if body.ai {
+        if let Err(msg) = DeviceTakeoverArbiter::global().check_ai_action_allowed(&raw_id, &action)
+        {
+            return Err(ApiError::new(StatusCode::CONFLICT, msg));
+        }
+        let did = extract_display_id_hint(&params);
+        let disp = params.get("display").and_then(Value::as_str);
+        let snap = DeviceTakeoverArbiter::global().record_ai_activity(&raw_id, &action, did);
+        let gesture = build_ai_gesture_event(&raw_id, did, &action, &params);
+        if let Some(ref g) = gesture {
+            DeviceTakeoverArbiter::global().emit_gesture(g.clone());
+        }
+        if action != "device.info" && action != "virtual.close" {
+            emit_control_bus_event(
+                bus_ref,
+                has_desktop_client,
+                "ai_activity",
+                &raw_id,
+                &dev_name,
+                &dev_kind,
+                &dev_platform,
+                disp,
+                did,
+                &action,
+                &snap,
+                gesture.as_ref(),
+            );
+        }
+    }
+
+    // Super-Control high-efficiency composite actions (`control.observe` / `control.act` /
+    // `control.batch` / `control.macro`): Set-of-Mark grounding, post-action diff verification,
+    // atomic multi-step batching, and parameterized macros.
+    if crate::devices::super_control::is_super_control_action(&action) {
+        let is_phone = dev_kind == "phone";
+        let raw_id_ref = raw_id.as_str();
+        let dev_name_ref = dev_name.as_str();
+        let dev_kind_ref = dev_kind.as_str();
+        let dev_platform_ref = dev_platform.as_str();
+        let mesh_ref = &mesh;
+        let devices_ref = &devices_hub;
+        let is_ai = body.ai;
+
+        let invoke_raw = |sub_action: String, sub_params: Value| async move {
+            if is_ai {
+                let sub_did = extract_display_id_hint(&sub_params);
+                let sub_disp = sub_params.get("display").and_then(Value::as_str);
+                if let Some(g) = build_ai_gesture_event(raw_id_ref, sub_did, &sub_action, &sub_params)
+                {
+                    DeviceTakeoverArbiter::global().emit_gesture(g.clone());
+                    let snap = DeviceTakeoverArbiter::global().record_ai_activity(
+                        raw_id_ref,
+                        &sub_action,
+                        sub_did,
+                    );
+                    emit_control_bus_event(
+                        bus_ref,
+                        has_desktop_client,
+                        "ai_activity",
+                        raw_id_ref,
+                        dev_name_ref,
+                        dev_kind_ref,
+                        dev_platform_ref,
+                        sub_disp,
+                        sub_did,
+                        &sub_action,
+                        &snap,
+                        Some(&g),
+                    );
+                }
+            }
+            if is_mobile_bridge {
+                devices_ref
+                    .call_control_command(raw_id_ref, &sub_action, sub_params, timeout)
+                    .await
+            } else {
+                let req = ControlRpcRequest {
+                    action: sub_action.clone(),
+                    params: sub_params.clone(),
+                    ai: is_ai,
+                };
+                let resp = mesh_ref.invoke_control_rpc(raw_id_ref, req, timeout).await?;
+                if resp.ok {
+                    Ok(resp.result)
+                } else {
+                    let err_msg = resp
+                        .error
+                        .unwrap_or_else(|| format!("执行 {sub_action} 失败"));
+                    let fallback = if err_msg.contains("暂不支持") {
+                        match sub_action.as_str() {
+                            "ui.screen" => Some("screen.capture"),
+                            "ui.action" => Some("input.action"),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(fb) = fallback {
+                        let fb_req = ControlRpcRequest {
+                            action: fb.to_owned(),
+                            params: sub_params,
+                            ai: is_ai,
+                        };
+                        let fb_resp = mesh_ref
+                            .invoke_control_rpc(raw_id_ref, fb_req, timeout)
+                            .await?;
+                        if fb_resp.ok {
+                            return Ok(fb_resp.result);
+                        }
+                    }
+                    Err(err_msg)
+                }
+            }
+        };
+
+        let super_res = match action.as_str() {
+            "control.observe" => {
+                crate::devices::super_control::run_control_observe(
+                    raw_id_ref, is_phone, &params, invoke_raw,
+                )
+                .await
+            }
+            "control.act" => {
+                crate::devices::super_control::run_control_act(
+                    raw_id_ref, is_phone, &params, invoke_raw,
+                )
+                .await
+            }
+            "control.batch" => {
+                crate::devices::super_control::run_control_batch(
+                    raw_id_ref, is_phone, &params, is_ai, invoke_raw,
+                )
+                .await
+            }
+            "control.macro" => {
+                crate::devices::super_control::run_control_macro(
+                    raw_id_ref, is_phone, &params, is_ai, invoke_raw,
+                )
+                .await
+            }
+            _ => Err(format!("未知 super-control 动作: {action}")),
+        };
+        let res = super_res.map_err(|err| {
+            let status = if err.contains("human_takeover_active") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            ApiError::new(status, err)
+        })?;
+        return Ok(Json(json!({
+            "ok": true,
+            "device_id": raw_id,
+            "action": action,
+            "result": res,
+        })));
+    }
+
+    if is_mobile_bridge {
+        let mut res = devices_hub
             .call_control_command(&raw_id, &action, params, timeout)
             .await
             .map_err(|err| ApiError::new(StatusCode::BAD_GATEWAY, err))?;
+        if body.ai && matches!(action.as_str(), "virtual.open" | "headless.run") {
+            let new_did = extract_display_id_hint(&res);
+            if new_did > 0 {
+                let snap =
+                    DeviceTakeoverArbiter::global().record_ai_activity(&raw_id, &action, new_did);
+                emit_control_bus_event(
+                    bus_ref,
+                    has_desktop_client,
+                    "ai_activity",
+                    &raw_id,
+                    &dev_name,
+                    &dev_kind,
+                    &dev_platform,
+                    None,
+                    new_did,
+                    &action,
+                    &snap,
+                    None,
+                );
+            }
+        }
+        if matches!(action.as_str(), "device.status" | "device.info") {
+            if let Some(obj) = res.as_object_mut() {
+                obj.insert(
+                    "controlState".to_owned(),
+                    DeviceTakeoverArbiter::global()
+                        .snapshot(&raw_id)
+                        .to_control_state_json(),
+                );
+            }
+        }
         return Ok(Json(json!({
             "ok": true,
             "device_id": raw_id,
@@ -476,7 +936,7 @@ fn build_stream_start(q: &ControlStreamQuery) -> ControlStreamStart {
     let bitrate_bps = q
         .bitrate_kbps
         .map(|kb| kb.clamp(500, 60_000) * 1000)
-        .unwrap_or(20_000_000);
+        .unwrap_or(8_000_000);
     let max_edge = q.max_edge.unwrap_or(3840).clamp(480, 3840);
     let quality = q.quality.unwrap_or(78).clamp(30, 95);
 
@@ -497,6 +957,8 @@ fn build_stream_start(q: &ControlStreamQuery) -> ControlStreamStart {
         target_width,
         target_height,
         target_scale_percent,
+        audio: q.audio.unwrap_or(false),
+        hide_cursor: q.hide_cursor.unwrap_or(false),
     }
 }
 
@@ -515,12 +977,14 @@ struct DeviceStreamLabel {
 pub async fn screen_stream_ws(
     State(devices_hub): State<DeviceHub>,
     Extension(mesh): Extension<MeshManager>,
+    bus: Option<Extension<AttentionBus>>,
     mesh_peer: Option<Extension<MeshPeerContext>>,
     Path(raw_id): Path<String>,
     Query(query): Query<ControlStreamQuery>,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Result<Response, ApiError> {
     let ws = ws.map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let bus_opt = bus.map(|Extension(b)| b);
     let incoming_cross_group_peer = mesh_peer.and_then(|Extension(ctx)| {
         if ctx.is_trusted_mesh() {
             None
@@ -662,7 +1126,8 @@ pub async fn screen_stream_ws(
             };
 
             if is_mobile_bridge {
-                bridge_ws_and_mobile_device(socket, devices_hub, raw_id, label, query).await;
+                bridge_ws_and_mobile_device(socket, devices_hub, raw_id, label, query, bus_opt)
+                    .await;
             } else if is_local {
                 let (client_io, server_io) = tokio::io::duplex(512 * 1024);
                 let (c_read, c_write) = tokio::io::split(client_io);
@@ -671,7 +1136,15 @@ pub async fn screen_stream_ws(
                 match astmora_control::open_remote_control_stream(c_write, c_read, &start).await {
                     Ok(stream) => {
                         let (send, recv) = stream.into_split();
-                        bridge_ws_and_control_stream(socket, send, recv, label).await;
+                        bridge_ws_and_control_stream(
+                            socket,
+                            send,
+                            recv,
+                            label,
+                            bus_opt,
+                            Some(devices_hub),
+                        )
+                        .await;
                     }
                     Err(err) => {
                         send_ws_fatal_error(socket, format!("打开本机屏幕流失败：{err}")).await;
@@ -682,7 +1155,15 @@ pub async fn screen_stream_ws(
                 match mesh.open_control_stream(&raw_id, start).await {
                     Ok(stream) => {
                         let (send, recv) = stream.into_split();
-                        bridge_ws_and_control_stream(socket, send, recv, label).await;
+                        bridge_ws_and_control_stream(
+                            socket,
+                            send,
+                            recv,
+                            label,
+                            bus_opt,
+                            Some(devices_hub),
+                        )
+                        .await;
                     }
                     Err(err) => {
                         send_ws_fatal_error(socket, err).await;
@@ -718,15 +1199,18 @@ async fn bridge_ws_and_control_stream<W, R>(
     mut ctrl_send: W,
     mut ctrl_recv: R,
     label: DeviceStreamLabel,
+    bus: Option<AttentionBus>,
+    devices: Option<DeviceHub>,
 ) where
     W: AsyncWrite + Unpin + Send + 'static,
     R: AsyncRead + Unpin + Send + 'static,
 {
     let (mut ws_tx, mut ws_rx) = socket.split();
-    // Separate high-priority control/meta channel from bounded 10-frame video channel so
-    // 60fps micro-jitter never falsely drops P-frames while still capping lag under ~160ms.
+    // Keep bounded 4-frame video channel (~66ms at 60fps) so live interaction never builds
+    // bufferbloat lag while text & audio control frames stay strictly prioritized.
     let (text_tx, mut text_rx) = mpsc::channel::<Message>(32);
-    let (video_tx, mut video_rx) = mpsc::channel::<Message>(10);
+    let (audio_tx, mut audio_rx) = mpsc::channel::<Message>(24);
+    let (video_tx, mut video_rx) = mpsc::channel::<Message>(4);
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<Value>(64);
 
     let (writer_closed_tx, mut writer_closed_rx) = tokio::sync::oneshot::channel::<()>();
@@ -742,6 +1226,13 @@ async fn bridge_ws_and_control_stream<W, R>(
                 biased;
                 maybe_text = text_rx.recv() => {
                     let Some(msg) = maybe_text else { break };
+                    match tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.send(msg)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) | Err(_) => break,
+                    }
+                }
+                maybe_audio = audio_rx.recv() => {
+                    let Some(msg) = maybe_audio else { break };
                     match tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.send(msg)).await {
                         Ok(Ok(())) => {}
                         Ok(Err(_)) | Err(_) => break,
@@ -779,8 +1270,10 @@ async fn bridge_ws_and_control_stream<W, R>(
     // non-cancel-safe `read_exact`) is NEVER cancelled mid-frame by browser WebSocket traffic.
     let ctrl_reader_task = {
         let text_tx = text_tx.clone();
+        let audio_tx = audio_tx.clone();
         let video_tx = video_tx.clone();
         let cmd_tx = cmd_tx.clone();
+        let label = label.clone();
         tokio::spawn(async move {
             let mut need_keyframe_recovery = false;
             while let Ok(pkt) = recv_stream_packet(&mut ctrl_recv).await {
@@ -800,6 +1293,7 @@ async fn bridge_ws_and_control_stream<W, R>(
                             "display": meta.display,
                             "displayId": meta.display_id,
                             "source": meta.backend,
+                            "cursorHidden": meta.cursor_hidden,
                         });
                         if text_tx
                             .send(Message::Text(meta_msg.to_string().into()))
@@ -846,6 +1340,13 @@ async fn bridge_ws_and_control_stream<W, R>(
                             Err(mpsc::error::TrySendError::Closed(_)) => break,
                         }
                     }
+                    ControlStreamPacket::Audio(audio) => {
+                        let raw = audio.encode_ws_packet();
+                        match audio_tx.try_send(Message::Binary(raw.into())) {
+                            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                            Err(mpsc::error::TrySendError::Closed(_)) => break,
+                        }
+                    }
                     ControlStreamPacket::Event(ev) => {
                         if text_tx
                             .send(Message::Text(ev.to_string().into()))
@@ -861,6 +1362,20 @@ async fn bridge_ws_and_control_stream<W, R>(
         })
     };
 
+    // Push initial unified takeover state so Mesh phones & remote desktops immediately render
+    // the live Human/Agent takeover pill and stay synced with DeviceTakeoverArbiter.
+    let init_snap = DeviceTakeoverArbiter::global().snapshot(&label.id);
+    let _ = text_tx.try_send(Message::Text(
+        json!({
+            "type": "control",
+            "controlState": init_snap.to_control_state_json(),
+        })
+        .to_string()
+        .into(),
+    ));
+    let mut takeover_rx = DeviceTakeoverArbiter::global().subscribe();
+    let mut gesture_rx = DeviceTakeoverArbiter::global().subscribe_gestures();
+
     // Main loop only awaits cancel-safe WebSocket stream & task completion signals.
     loop {
         tokio::select! {
@@ -868,12 +1383,90 @@ async fn bridge_ws_and_control_stream<W, R>(
             _ = &mut writer_closed_rx => break,
             _ = &mut cmd_closed_rx => break,
             _ = &mut ctrl_closed_rx => break,
+            Ok(snap) = takeover_rx.recv() => {
+                if snap.device_id == label.id {
+                    let _ = text_tx.try_send(Message::Text(
+                        json!({
+                            "type": "control",
+                            "controlState": snap.to_control_state_json(),
+                        })
+                        .to_string()
+                        .into(),
+                    ));
+                }
+            }
+            Ok(gesture) = gesture_rx.recv() => {
+                if gesture.device_id == label.id {
+                    let _ = text_tx.try_send(Message::Text(
+                        json!({
+                            "type": "ai_gesture",
+                            "gesture": gesture,
+                        })
+                        .to_string()
+                        .into(),
+                    ));
+                }
+            }
             ws_msg = ws_rx.next() => {
                 match ws_msg {
                     Some(Ok(Message::Text(text))) => {
                         if let Ok(mut cmd) = serde_json::from_str::<Value>(&text) {
-                            // Normalize optional `bitrate_kbps` from frontend into `bitrate_bps`.
-                            if cmd.get("type").and_then(Value::as_str) == Some("config") {
+                            let msg_type = cmd.get("type").and_then(Value::as_str).unwrap_or("");
+                            if msg_type == "control" {
+                                let has_desktop = devices
+                                    .as_ref()
+                                    .is_some_and(DeviceHub::has_online_desktop_client);
+                                let res = handle_arbiter_control_command(
+                                    &label.id,
+                                    &cmd,
+                                    bus.as_ref(),
+                                    has_desktop,
+                                    &label.name,
+                                    &label.kind,
+                                    &label.platform,
+                                );
+                                let _ = text_tx.try_send(Message::Text(
+                                    json!({
+                                        "type": "control",
+                                        "controlState": res.get("controlState").cloned().unwrap_or(Value::Null),
+                                    })
+                                    .to_string()
+                                    .into(),
+                                ));
+                                if label.kind == "phone" {
+                                    continue;
+                                }
+                            } else if msg_type == "input" {
+                                if let Some(auto_snap) =
+                                    DeviceTakeoverArbiter::global().on_human_input(&label.id)
+                                {
+                                    let has_desktop = devices
+                                        .as_ref()
+                                        .is_some_and(DeviceHub::has_online_desktop_client);
+                                    emit_control_bus_event(
+                                        bus.as_ref(),
+                                        has_desktop,
+                                        "takeover_changed",
+                                        &label.id,
+                                        &label.name,
+                                        &label.kind,
+                                        &label.platform,
+                                        None,
+                                        auto_snap.last_ai_display_id,
+                                        "human_takeover",
+                                        &auto_snap,
+                                        None,
+                                    );
+                                    let _ = text_tx.try_send(Message::Text(
+                                        json!({
+                                            "type": "control",
+                                            "controlState": auto_snap.to_control_state_json(),
+                                        })
+                                        .to_string()
+                                        .into(),
+                                    ));
+                                }
+                            } else if msg_type == "config" {
                                 if let Some(kbps) = cmd.get("bitrate_kbps").and_then(Value::as_u64) {
                                     if let Some(obj) = cmd.as_object_mut() {
                                         obj.insert("bitrate_bps".to_owned(), json!(kbps.clamp(500, 60_000) * 1000));
@@ -895,6 +1488,7 @@ async fn bridge_ws_and_control_stream<W, R>(
 
     drop(cmd_tx);
     drop(text_tx);
+    drop(audio_tx);
     drop(video_tx);
     ctrl_reader_task.abort();
     cmd_writer_task.abort();
@@ -971,12 +1565,14 @@ fn normalize_mobile_input_params(payload: &Value, display_id: i32) -> Value {
     if !map.contains_key("displayId") && !map.contains_key("display_id") {
         map.insert("displayId".to_owned(), json!(display_id));
     }
-    // Frontend swipe sends x/y/x2/y2; ensure x1/y1 are also populated for compatibility.
-    if map
+    let op = map
         .get("operation")
         .and_then(Value::as_str)
-        .is_some_and(|op| op.eq_ignore_ascii_case("swipe"))
-    {
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    // Frontend swipe sends x/y/x2/y2; ensure x1/y1 are also populated for compatibility.
+    if op == "swipe" {
         if !map.contains_key("x1") {
             if let Some(x) = map.get("x").cloned() {
                 map.insert("x1".to_owned(), x);
@@ -989,6 +1585,37 @@ fn normalize_mobile_input_params(payload: &Value, display_id: i32) -> Value {
         }
     }
     Value::Object(map)
+}
+
+/// Normalizes mobile input frames specifically for the JPEG `/ws` bridge fallback (`ui.action`),
+/// where raw `ShellInputInjector` pointer primitives (`touch_down`/`touch_move`/`wheel`) are not
+/// handled by `ControlAccessibilityEngine`. Returns `None` for intermediate frames that should be
+/// skipped.
+fn normalize_mobile_jpeg_ui_action_params(payload: &Value, display_id: i32) -> Option<Value> {
+    let mut normalized = normalize_mobile_input_params(payload, display_id);
+    let obj = normalized.as_object_mut()?;
+    let op = obj
+        .get("operation")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match op.as_str() {
+        "touch_down" | "touch_move" | "touch_cancel" | "pinch" => return None,
+        "touch_up" => {
+            obj.insert("operation".to_owned(), json!("tap"));
+        }
+        "wheel" => {
+            let dy = obj.get("dy").and_then(Value::as_i64).unwrap_or(-1);
+            obj.insert("operation".to_owned(), json!("scroll"));
+            obj.insert(
+                "direction".to_owned(),
+                json!(if dy < 0 { "down" } else { "up" }),
+            );
+        }
+        _ => {}
+    }
+    Some(normalized)
 }
 
 async fn push_mobile_virtual_sessions(
@@ -1263,6 +1890,7 @@ async fn run_mobile_h264_relay(
     device_id: String,
     label: DeviceStreamLabel,
     mut query: ControlStreamQuery,
+    bus: Option<AttentionBus>,
 ) -> Option<(
     MobileH264Exit,
     futures::stream::SplitSink<WebSocket, Message>,
@@ -1304,6 +1932,17 @@ async fn run_mobile_h264_relay(
 
     let mut last_sessions_json = String::new();
     push_mobile_virtual_sessions(&devices, &device_id, &text_tx, &mut last_sessions_json).await;
+    let init_snap = DeviceTakeoverArbiter::global().snapshot(&device_id);
+    let _ = text_tx.try_send(Message::Text(
+        json!({
+            "type": "control",
+            "controlState": init_snap.to_control_state_json(),
+        })
+        .to_string()
+        .into(),
+    ));
+    let mut takeover_rx = DeviceTakeoverArbiter::global().subscribe();
+    let mut gesture_rx = DeviceTakeoverArbiter::global().subscribe_gestures();
     let mut sessions_ticker = tokio::time::interval(Duration::from_secs(5));
     sessions_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     sessions_ticker.tick().await;
@@ -1317,6 +1956,30 @@ async fn run_mobile_h264_relay(
             _ = &mut writer_closed_rx => {
                 exit = MobileH264Exit::Closed;
                 break;
+            }
+            Ok(snap) = takeover_rx.recv() => {
+                if snap.device_id == device_id {
+                    let _ = text_tx.try_send(Message::Text(
+                        json!({
+                            "type": "control",
+                            "controlState": snap.to_control_state_json(),
+                        })
+                        .to_string()
+                        .into(),
+                    ));
+                }
+            }
+            Ok(gesture) = gesture_rx.recv() => {
+                if gesture.device_id == device_id && gesture.display_id == active_did {
+                    let _ = text_tx.try_send(Message::Text(
+                        json!({
+                            "type": "ai_gesture",
+                            "gesture": gesture,
+                        })
+                        .to_string()
+                        .into(),
+                    ));
+                }
             }
             maybe_meta = handle.meta_rx.recv() => {
                 let Some(val) = maybe_meta else {
@@ -1420,13 +2083,71 @@ async fn run_mobile_h264_relay(
                                 }
                                 let _ = handle.cmd_tx.try_send(Value::Object(fwd).to_string());
                             }
+                            "control" => {
+                                let res = handle_arbiter_control_command(
+                                    &device_id,
+                                    &val,
+                                    bus.as_ref(),
+                                    devices.has_online_desktop_client(),
+                                    &label.name,
+                                    &label.kind,
+                                    &label.platform,
+                                );
+                                let _ = text_tx.try_send(Message::Text(
+                                    json!({
+                                        "type": "control",
+                                        "controlState": res.get("controlState").cloned().unwrap_or(Value::Null),
+                                    })
+                                    .to_string()
+                                    .into(),
+                                ));
+                            }
                             "input" => {
+                                if let Some(auto_snap) =
+                                    DeviceTakeoverArbiter::global().on_human_input(&device_id)
+                                {
+                                    emit_control_bus_event(
+                                        bus.as_ref(),
+                                        devices.has_online_desktop_client(),
+                                        "takeover_changed",
+                                        &device_id,
+                                        &label.name,
+                                        &label.kind,
+                                        &label.platform,
+                                        None,
+                                        active_did,
+                                        "human_takeover",
+                                        &auto_snap,
+                                        None,
+                                    );
+                                    let _ = text_tx.try_send(Message::Text(
+                                        json!({
+                                            "type": "control",
+                                            "controlState": auto_snap.to_control_state_json(),
+                                        })
+                                        .to_string()
+                                        .into(),
+                                    ));
+                                }
                                 let payload = val.get("payload").cloned().unwrap_or_else(|| json!({}));
                                 let params = normalize_mobile_input_params(&payload, active_did);
                                 let _ = handle.cmd_tx.try_send(
                                     json!({
                                         "type": "input",
                                         "payload": params,
+                                    })
+                                    .to_string(),
+                                );
+                            }
+                            "audio" => {
+                                let enabled = val
+                                    .get("enabled")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                                let _ = handle.cmd_tx.try_send(
+                                    json!({
+                                        "type": "audio",
+                                        "enabled": enabled,
                                     })
                                     .to_string(),
                                 );
@@ -1472,6 +2193,7 @@ async fn bridge_ws_and_mobile_device(
     device_id: String,
     label: DeviceStreamLabel,
     mut query: ControlStreamQuery,
+    bus: Option<AttentionBus>,
 ) {
     let (mut ws_tx, mut ws_rx) = socket.split();
 
@@ -1497,6 +2219,7 @@ async fn bridge_ws_and_mobile_device(
             device_id.clone(),
             label.clone(),
             query.clone(),
+            bus.clone(),
         )
         .await
         else {
@@ -1565,6 +2288,19 @@ async fn bridge_ws_and_mobile_device(
             .into(),
         ))
         .await;
+    let init_snap = DeviceTakeoverArbiter::global().snapshot(&device_id);
+    let _ = out_tx
+        .send(Message::Text(
+            json!({
+                "type": "control",
+                "controlState": init_snap.to_control_state_json(),
+            })
+            .to_string()
+            .into(),
+        ))
+        .await;
+    let mut takeover_rx = DeviceTakeoverArbiter::global().subscribe();
+    let mut gesture_rx = DeviceTakeoverArbiter::global().subscribe_gestures();
 
     let cap_cfg = Arc::clone(&cfg);
     let cap_wake = Arc::clone(&wake);
@@ -1703,6 +2439,31 @@ async fn bridge_ws_and_mobile_device(
         tokio::select! {
             biased;
             _ = &mut writer_closed_rx => break,
+            Ok(snap) = takeover_rx.recv() => {
+                if snap.device_id == device_id {
+                    let _ = out_tx.try_send(Message::Text(
+                        json!({
+                            "type": "control",
+                            "controlState": snap.to_control_state_json(),
+                        })
+                        .to_string()
+                        .into(),
+                    ));
+                }
+            }
+            Ok(gesture) = gesture_rx.recv() => {
+                let cur_did = { cfg.lock().await.display_id };
+                if gesture.device_id == device_id && gesture.display_id == cur_did {
+                    let _ = out_tx.try_send(Message::Text(
+                        json!({
+                            "type": "ai_gesture",
+                            "gesture": gesture,
+                        })
+                        .to_string()
+                        .into(),
+                    ));
+                }
+            }
             ws_msg = ws_rx.next() => {
                 match ws_msg {
                     Some(Ok(Message::Text(text))) => {
@@ -1735,10 +2496,59 @@ async fn bridge_ws_and_mobile_device(
                                 }
                                 wake.notify_one();
                             }
+                            "control" => {
+                                let res = handle_arbiter_control_command(
+                                    &device_id,
+                                    &val,
+                                    bus.as_ref(),
+                                    devices.has_online_desktop_client(),
+                                    &label.name,
+                                    &label.kind,
+                                    &label.platform,
+                                );
+                                let _ = out_tx.try_send(Message::Text(
+                                    json!({
+                                        "type": "control",
+                                        "controlState": res.get("controlState").cloned().unwrap_or(Value::Null),
+                                    })
+                                    .to_string()
+                                    .into(),
+                                ));
+                            }
                             "input" => {
                                 let payload = val.get("payload").cloned().unwrap_or_else(|| json!({}));
                                 let cur_did = { cfg.lock().await.display_id };
-                                let params = normalize_mobile_input_params(&payload, cur_did);
+                                if let Some(auto_snap) =
+                                    DeviceTakeoverArbiter::global().on_human_input(&device_id)
+                                {
+                                    emit_control_bus_event(
+                                        bus.as_ref(),
+                                        devices.has_online_desktop_client(),
+                                        "takeover_changed",
+                                        &device_id,
+                                        &label.name,
+                                        &label.kind,
+                                        &label.platform,
+                                        None,
+                                        cur_did,
+                                        "human_takeover",
+                                        &auto_snap,
+                                        None,
+                                    );
+                                    let _ = out_tx.try_send(Message::Text(
+                                        json!({
+                                            "type": "control",
+                                            "controlState": auto_snap.to_control_state_json(),
+                                        })
+                                        .to_string()
+                                        .into(),
+                                    ));
+                                }
+                                let Some(params) =
+                                    normalize_mobile_jpeg_ui_action_params(&payload, cur_did)
+                                else {
+                                    continue;
+                                };
                                 let dev_hub = devices.clone();
                                 let dev_id = device_id.clone();
                                 let tx = out_tx.clone();
@@ -2097,7 +2907,7 @@ pub async fn control_session_stream_ws(
             match mesh.open_control_stream_by_session(&session_id, start).await {
                 Ok(stream) => {
                     let (send, recv) = stream.into_split();
-                    bridge_ws_and_control_stream(socket, send, recv, label).await;
+                    bridge_ws_and_control_stream(socket, send, recv, label, None, None).await;
                 }
                 Err(err) => {
                     send_ws_fatal_error(socket, err).await;
@@ -2133,7 +2943,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn control_devices_lists_local_host_without_moralink() {
+    async fn control_devices_lists_local_host() {
         let (app, _devices, _dir) = test_control_router();
         let resp = app
             .oneshot(

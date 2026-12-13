@@ -10,6 +10,7 @@ name = "astmora"
 path = "src/main.rs"
 
 [dependencies]
+astmora-control = { path = "../../../astmora-control", default-features = false }
 astmora-hands = { path = "../../crates/hands" }
 astmora-mesh = { path = "../../../astmora-mesh" }
 astmora-server = { path = "../../server" }

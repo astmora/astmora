@@ -121,8 +121,7 @@ async fn client_presence_registry_lists_renames_forgets_and_exposes_no_remote_co
         .unwrap();
     assert_eq!(cmd_resp.status(), StatusCode::NOT_FOUND);
 
-    // (updated) /api/devices/{id}/status now returns the native registry summary (200),
-    // replacing the legacy MoraLink-only remote-control bridge behavior.
+    // /api/devices/{id}/status returns the native registry summary (200).
     let status_resp = app
         .clone()
         .oneshot(

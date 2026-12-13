@@ -48,12 +48,17 @@ pub const CANONICAL_MIND_FILES: &[(&str, &str)] = &[
     ),
 ];
 
+pub const COMPANION_MEMORY_FILE: &str = "COMPANION_MEMORY.md";
 const PROJECT_DOC_WHITELIST: &[&str] = &["ROADMAP.md", "PLAN.md", "PROJECT.md", "README.md"];
 const MAX_MIND_FILE_BYTES: usize = 512 * 1024;
 const DEFAULT_READ_MAX_CHARS: usize = 16_000;
 
 pub fn mind_dir(workspace_root: &Path) -> PathBuf {
     workspace_root.join("_ai").join("hub-mind")
+}
+
+pub fn companion_memory_path(workspace_root: &Path) -> PathBuf {
+    mind_dir(workspace_root).join(COMPANION_MEMORY_FILE)
 }
 
 /// Ensures `_ai/hub-mind/` exists and seeds missing canonical documents without overwriting any

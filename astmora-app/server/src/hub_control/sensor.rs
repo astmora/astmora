@@ -24,8 +24,8 @@ use super::{
     mind,
     router_quota::{
         collect_router_status_origins, evaluate_router_quota_throttling, extract_router_origin,
-        probe_router_quota_sync, RouterQuotaSnapshot, RouterQuotaThrottlingDecision,
-        ROUTER_QUOTA_CACHE_TTL, ROUTER_QUOTA_PROBE_TIMEOUT,
+        probe_router_quota_sync, RouterQuotaSeverity, RouterQuotaSnapshot,
+        RouterQuotaThrottlingDecision, ROUTER_QUOTA_CACHE_TTL, ROUTER_QUOTA_PROBE_TIMEOUT,
     },
     store::{HubAutonomyPolicy, HubDecisionStatus},
 };
@@ -51,36 +51,23 @@ pub struct HubSensorReport {
     pub llm_healthy_models: Vec<String>,
     pub quota_exhausted_models: Vec<String>,
     pub open_triad_circuits: Vec<OpenTriadCircuitView>,
-    pub stalled_tasks: Vec<Value>,
-    pub active_pipeline_count: usize,
-    pub queued_issues_count: usize,
-    pub backlog_tasks_count: usize,
-    pub projects_missing_reviewer: Vec<Value>,
     pub recent_incident_timeouts: usize,
     pub recent_friction_count: usize,
     pub health_alerts: Vec<String>,
     pub latest_incident_timeout_at: Option<String>,
     pub latest_friction_at: Option<String>,
     pub dirty_repo_debts: Vec<DirtyRepoDebt>,
-    pub open_urgent_bugs_count: usize,
     pub feature_freeze_active: bool,
     pub feature_freeze_reasons: Vec<String>,
     pub actionable_self_heal_alerts: Vec<String>,
-    pub unattended_reviewing_tasks: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub router_quota: Option<RouterQuotaSnapshot>,
     pub router_quota_throttling: RouterQuotaThrottlingDecision,
 }
 
-/// 判定会话是否属于系统内省（脑窗/后台/压缩）会话：
-/// `brain-*` 固定执行脑、历史 `mind-*` 脑窗、`bg-*` 临时后台窗口、以及 `compact-*` 系统压缩会话。
+/// 判定会话是否属于系统内省（脑窗/后台/压缩/进化/三方治理）会话，统一委托给内核 SSOT。
 pub fn is_system_introspection_session(session_id: &str) -> bool {
-    let s = session_id.trim();
-    astmora_core::domain::is_hub_mind_session_id(s)
-        || astmora_core::domain::RETIRED_HUB_MIND_SESSION_IDS.contains(&s)
-        || s.starts_with("mind-")
-        || s.starts_with("bg-")
-        || s.starts_with("compact-")
+    astmora_core::domain::is_hub_introspection_session_id(session_id)
 }
 
 /// 直接扫描 `<workspace_root>/projects/*` 下含 `.git` 的真实 git 仓库，用于脏树告警与诊断。
@@ -151,37 +138,47 @@ pub fn detect_unreachable_gateways(urls: Vec<String>) -> Vec<String> {
 }
 
 impl HubControlService {
-    /// 0-Token deterministic scan across LLM health, Triad circuits, Router quota, dirty git
-    /// debt, recent timeouts, and friction events.
+    /// Pure read-only 0-Token scan across LLM health, Triad circuits, Router quota, dirty git
+    /// debt, recent timeouts, and friction events (emits zero bus notices).
     pub fn sense_system(&self) -> HubSensorReport {
+        self.sense_system_inner(false)
+    }
+
+    /// Background 0-Token anomaly scan that also publishes L2 bus notices for unreachable gateways
+    /// or quota-exhausted models.
+    pub(super) fn sense_system_with_alerts(&self) -> HubSensorReport {
+        self.sense_system_inner(true)
+    }
+
+    /// Cached non-blocking hint of whether the upstream Router quota is currently throttled.
+    pub fn is_router_quota_restricted_cached(&self) -> bool {
+        self.0
+            .router_quota_cache
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard.as_ref().and_then(|(ts, snap)| {
+                    (ts.elapsed() < ROUTER_QUOTA_CACHE_TTL).then(|| {
+                        let decision = evaluate_router_quota_throttling(snap.as_ref());
+                        decision.severity == RouterQuotaSeverity::Restricted
+                            || decision.defer_strategic_explore
+                    })
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    fn sense_system_inner(&self, emit_notices: bool) -> HubSensorReport {
         let llm_health = {
             let db = self.0.decisions.shared_db();
             let conn = db.lock().unwrap_or_else(|e| e.into_inner());
             query_llm_health(&conn)
         };
-        let models = llm_health["models"].as_array().cloned().unwrap_or_default();
-        let active_models: Vec<&Value> = models
-            .iter()
-            .filter(|m| m["total_1h"].as_i64().unwrap_or(0) > 0)
-            .collect();
-        let llm_all_degraded = !active_models.is_empty()
-            && active_models
-                .iter()
-                .all(|m| m["degraded"].as_bool().unwrap_or(false));
-        let llm_healthy_models: Vec<String> = models
-            .iter()
-            .filter(|m| !m["degraded"].as_bool().unwrap_or(false))
-            // 24h full-failure guard: keep models whose whole 24h window failed
-            // out of the healthy routing list even if the 1h window has gone
-            // quiet (false-recovery gap observed 2026-12-11).
-            .filter(|m| !m["full_24h_failure"].as_bool().unwrap_or(false))
-            .filter_map(|m| m["model_id"].as_str().map(ToOwned::to_owned))
-            .collect();
-        let quota_exhausted_models: Vec<String> = models
-            .iter()
-            .filter(|m| m["quota_exhausted_1h"].as_bool().unwrap_or(false))
-            .filter_map(|m| m["model_id"].as_str().map(ToOwned::to_owned))
-            .collect();
+        let crate::autonomy::sensor::LlmHealthSummary {
+            llm_all_degraded,
+            llm_healthy_models,
+            quota_exhausted_models,
+        } = crate::autonomy::sensor::summarize_llm_health(&llm_health);
 
         let mut open_triad_circuits = Vec::new();
         for agent in self.0.runtime.agents().list().unwrap_or_default() {
@@ -289,18 +286,20 @@ impl HubControlService {
         let unreachable_gateways = detect_unreachable_gateways(routable_gateways);
         if !unreachable_gateways.is_empty() {
             let detail = unreachable_gateways.join("；");
-            if let Err(err) = self.0.bus.publish_notice(NewNotice {
-                level: ServiceNoticeLevel::Warning,
-                attention_level: AttentionLevel::L2,
-                category: "llm_gateway".to_owned(),
-                title: "LLM 网关不可达（TCP 探测失败）".to_owned(),
-                detail: detail.clone(),
-                agent_id: HUB_AGENT_ID.to_owned(),
-                agent_name: "intelligence-hub".to_owned(),
-                session_id: String::new(),
-                deduplicate: true,
-            }) {
-                tracing::warn!(%err, "failed publishing LLM gateway unreachable notice");
+            if emit_notices {
+                if let Err(err) = self.0.bus.publish_notice(NewNotice {
+                    level: ServiceNoticeLevel::Warning,
+                    attention_level: AttentionLevel::L2,
+                    category: "llm_gateway".to_owned(),
+                    title: "LLM 网关不可达（TCP 探测失败）".to_owned(),
+                    detail: detail.clone(),
+                    agent_id: HUB_AGENT_ID.to_owned(),
+                    agent_name: "intelligence-hub".to_owned(),
+                    session_id: String::new(),
+                    deduplicate: true,
+                }) {
+                    tracing::warn!(%err, "failed publishing LLM gateway unreachable notice");
+                }
             }
             health_alerts.push(format!("LLM 网关不可达（TCP 探测失败）：{}", detail));
         }
@@ -319,18 +318,20 @@ impl HubControlService {
                 "近 1h 该模型全部调用均为计费/配额类错误，网关本身正常；请切换备用模型或升级套餐：{}",
                 quota_exhausted_models.join("、")
             );
-            if let Err(err) = self.0.bus.publish_notice(NewNotice {
-                level: ServiceNoticeLevel::Warning,
-                attention_level: AttentionLevel::L2,
-                category: "llm_quota_billing".to_owned(),
-                title: "LLM 模型配额/计费耗尽（建议切换备用模型）".to_owned(),
-                detail: detail.clone(),
-                agent_id: HUB_AGENT_ID.to_owned(),
-                agent_name: "intelligence-hub".to_owned(),
-                session_id: String::new(),
-                deduplicate: true,
-            }) {
-                tracing::warn!(%err, "failed publishing LLM quota exhausted notice");
+            if emit_notices {
+                if let Err(err) = self.0.bus.publish_notice(NewNotice {
+                    level: ServiceNoticeLevel::Warning,
+                    attention_level: AttentionLevel::L2,
+                    category: "llm_quota_billing".to_owned(),
+                    title: "LLM 模型配额/计费耗尽（建议切换备用模型）".to_owned(),
+                    detail: detail.clone(),
+                    agent_id: HUB_AGENT_ID.to_owned(),
+                    agent_name: "intelligence-hub".to_owned(),
+                    session_id: String::new(),
+                    deduplicate: true,
+                }) {
+                    tracing::warn!(%err, "failed publishing LLM quota exhausted notice");
+                }
             }
             health_alerts.push(format!(
                 "LLM 模型配额/计费耗尽（建议切换备用模型）：{}",
@@ -364,22 +365,15 @@ impl HubControlService {
             llm_healthy_models,
             quota_exhausted_models,
             open_triad_circuits,
-            stalled_tasks: Vec::new(),
-            active_pipeline_count: 0,
-            queued_issues_count: 0,
-            backlog_tasks_count: 0,
-            projects_missing_reviewer: Vec::new(),
             recent_incident_timeouts,
             recent_friction_count,
             health_alerts,
             latest_incident_timeout_at,
             latest_friction_at,
             dirty_repo_debts,
-            open_urgent_bugs_count: 0,
             feature_freeze_active,
             feature_freeze_reasons,
             actionable_self_heal_alerts,
-            unattended_reviewing_tasks: Vec::new(),
             router_quota,
             router_quota_throttling,
         }
@@ -487,49 +481,65 @@ impl HubControlService {
     }
 
     pub(super) fn build_brain_status_views(&self, policy: &HubAutonomyPolicy) -> Vec<Value> {
-        let hub_sessions = self
+        self.build_agent_brain_status_views(HUB_AGENT_ID, policy)
+    }
+
+    pub(super) fn build_agent_brain_status_views(
+        &self,
+        agent_id: &str,
+        policy: &HubAutonomyPolicy,
+    ) -> Vec<Value> {
+        let aid = if agent_id.trim().is_empty() {
+            HUB_AGENT_ID
+        } else {
+            agent_id.trim()
+        };
+        let is_hub = aid == HUB_AGENT_ID;
+        let sessions = self.0.runtime.sessions().list(aid).unwrap_or_default();
+        let active_directives = self
             .0
-            .runtime
-            .sessions()
-            .list(HUB_AGENT_ID)
+            .directives
+            .list_active_directives_for_agent(Some(aid))
             .unwrap_or_default();
-        let active_directives = self.0.directives.list_active_directives().unwrap_or_default();
         HUB_MIND_SESSION_IDS
             .iter()
             .map(|sid| {
-                let summary = hub_sessions.iter().find(|s| s.id == *sid);
-                let running = self.0.runtime.is_session_active(HUB_AGENT_ID, sid);
-                let queued_count = self.0.directives.count_queued_for_brain(sid);
+                let summary = sessions.iter().find(|s| s.id == *sid);
+                let running = self.0.runtime.is_session_active(aid, sid);
+                let queued_count = self.0.directives.count_queued_for_agent_brain(aid, sid);
                 let active_dir = active_directives
                     .iter()
                     .find(|d| d.target_brain == *sid && d.status == DirectiveStatus::Running)
-                    .or_else(|| {
-                        active_directives
-                            .iter()
-                            .find(|d| d.target_brain == *sid)
-                    })
+                    .or_else(|| active_directives.iter().find(|d| d.target_brain == *sid))
                     .map(|d| {
                         json!({
                             "id": d.id,
+                            "agent_id": d.agent_id,
                             "title": d.title,
                             "status": d.status,
                             "started_at": d.started_at,
                         })
                     });
                 let role = HubBrainRole::from_session_id(sid);
+                let default_goal = if is_hub {
+                    hub_mind_role_goal(sid)
+                } else {
+                    "后台 · 行动执行台与并发分支"
+                };
                 json!({
+                    "agent_id": aid,
                     "session_id": sid,
                     "role": role,
                     "label": hub_mind_short_label(sid),
                     "goal": summary
                         .and_then(|s| s.goal.as_deref())
-                        .unwrap_or_else(|| hub_mind_role_goal(sid)),
+                        .unwrap_or(default_goal),
                     "exists": summary.is_some(),
                     "running": running,
                     "queued_count": queued_count,
                     "active_directive": active_dir,
                     "engine": summary.map(|s| json!(&s.engine)).unwrap_or(json!({ "type": "api" })),
-                    "policy_model": policy.model_for_brain(sid),
+                    "policy_model": if is_hub { policy.model_for_brain(sid) } else { None },
                     "session_model": summary.and_then(|s| s.model.as_deref()),
                     "entry_count": summary.map(|s| s.entry_count).unwrap_or(0),
                 })
@@ -539,12 +549,6 @@ impl HubControlService {
 
     pub fn autonomy_status_snapshot(&self) -> Value {
         let policy = self.autonomy_policy();
-        let state = self
-            .0
-            .autonomy_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
         let sensor = self.sense_system();
         let mind_files = mind::list_mind_files(self.workspace_root()).unwrap_or_default();
         let brains = self.build_brain_status_views(&policy);
@@ -552,7 +556,6 @@ impl HubControlService {
         let pending_events_count = self.0.directives.count_pending_main_events();
         json!({
             "policy": policy,
-            "state": state,
             "brains": brains,
             "active_directives": active_directives,
             "pending_events_count": pending_events_count,

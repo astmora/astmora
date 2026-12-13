@@ -12,6 +12,7 @@ use crate::http::ApiError;
 
 use super::{
     directives::CreateDirectiveInput,
+    feedback::SubmitFeedbackInput,
     gatekeeper::HubControlService,
     store::{HubAutonomyPolicy, HubDecisionStatus, HubGatekeeperPolicy},
 };
@@ -47,23 +48,11 @@ pub struct UpdateHubAutonomyBody {
     #[serde(default)]
     pub self_heal_cooldown_secs: Option<u64>,
     #[serde(default)]
-    pub tactical_interval_secs: Option<u64>,
-    #[serde(default)]
-    pub reflect_interval_secs: Option<u64>,
-    #[serde(default)]
-    pub explore_interval_secs: Option<u64>,
-    #[serde(default)]
     pub cycle_timeout_secs: Option<u64>,
-    #[serde(default)]
-    pub max_daily_cycles: Option<usize>,
-    #[serde(default)]
-    pub allow_web_exploration: Option<bool>,
     #[serde(default)]
     pub allow_self_evolution: Option<bool>,
     #[serde(default)]
     pub allow_auto_circuit_reset: Option<bool>,
-    #[serde(default)]
-    pub notify_digest: Option<bool>,
     #[serde(default)]
     pub hub_only_orchestration: Option<bool>,
     #[serde(default)]
@@ -99,7 +88,15 @@ pub struct PulseHubAutonomyBody {
 }
 
 #[derive(Debug, Default, Deserialize)]
+pub struct AgentBrainsQuery {
+    #[serde(default)]
+    pub agent_id: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
 pub struct ListDirectivesQuery {
+    #[serde(default)]
+    pub agent_id: Option<String>,
     #[serde(default)]
     pub brain: Option<String>,
     #[serde(default)]
@@ -111,11 +108,15 @@ pub struct ListDirectivesQuery {
 #[derive(Debug, Default, Deserialize)]
 pub struct StopOrCancelBody {
     #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
     pub reason: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 pub struct ListInboxQuery {
+    #[serde(default)]
+    pub agent_id: Option<String>,
     #[serde(default)]
     pub status: Option<String>,
     #[serde(default)]
@@ -130,6 +131,14 @@ pub struct ListDecisionsQuery {
     pub limit: Option<usize>,
     #[serde(default)]
     pub kind: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ListFeedbackQuery {
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
 }
 
 pub async fn get_gatekeeper(Extension(hub): Extension<HubControlService>) -> Json<Value> {
@@ -198,7 +207,10 @@ pub async fn update_gatekeeper(
 }
 
 pub async fn get_hub_autonomy(Extension(hub): Extension<HubControlService>) -> Json<Value> {
-    Json(hub.autonomy_status_snapshot())
+    let snapshot = tokio::task::spawn_blocking(move || hub.autonomy_status_snapshot())
+        .await
+        .unwrap_or_else(|_| json!({}));
+    Json(snapshot)
 }
 
 pub async fn update_hub_autonomy(
@@ -215,32 +227,14 @@ pub async fn update_hub_autonomy(
     if let Some(v) = body.self_heal_cooldown_secs {
         next.self_heal_cooldown_secs = v;
     }
-    if let Some(v) = body.tactical_interval_secs {
-        next.tactical_interval_secs = v;
-    }
-    if let Some(v) = body.reflect_interval_secs {
-        next.reflect_interval_secs = v;
-    }
-    if let Some(v) = body.explore_interval_secs {
-        next.explore_interval_secs = v;
-    }
     if let Some(v) = body.cycle_timeout_secs {
         next.cycle_timeout_secs = v;
-    }
-    if let Some(v) = body.max_daily_cycles {
-        next.max_daily_cycles = v;
-    }
-    if let Some(v) = body.allow_web_exploration {
-        next.allow_web_exploration = v;
     }
     if let Some(v) = body.allow_self_evolution {
         next.allow_self_evolution = v;
     }
     if let Some(v) = body.allow_auto_circuit_reset {
         next.allow_auto_circuit_reset = v;
-    }
-    if let Some(v) = body.notify_digest {
-        next.notify_digest = v;
     }
     if let Some(v) = body.hub_only_orchestration {
         next.hub_only_orchestration = v;
@@ -355,6 +349,7 @@ pub async fn pulse_hub_autonomy(
     };
     let rec = hub
         .dispatch_directive(CreateDirectiveInput {
+            agent_id: None,
             target_brain: target_brain.to_owned(),
             title,
             goal,
@@ -371,8 +366,17 @@ pub async fn pulse_hub_autonomy(
     })))
 }
 
-pub async fn get_hub_brains(Extension(hub): Extension<HubControlService>) -> Json<Value> {
-    Json(hub.brains_status_payload())
+pub async fn get_hub_brains(
+    Extension(hub): Extension<HubControlService>,
+    Query(query): Query<AgentBrainsQuery>,
+) -> Json<Value> {
+    let aid = query
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(astmora_core::domain::HUB_AGENT_ID);
+    Json(hub.agent_brains_status_payload(aid))
 }
 
 pub async fn list_directives(
@@ -380,9 +384,15 @@ pub async fn list_directives(
     Query(query): Query<ListDirectivesQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let aid = query
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(astmora_core::domain::HUB_AGENT_ID);
     let items = hub
         .directives()
-        .list_directives(query.brain.as_deref(), query.status.as_deref(), limit)
+        .list_directives_for_agent(Some(aid), query.brain.as_deref(), query.status.as_deref(), limit)
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
     let total = items.len();
     Ok(Json(json!({
@@ -430,12 +440,19 @@ pub async fn stop_hub_brain(
     Path(brain_id): Path<String>,
     body: Option<Json<StopOrCancelBody>>,
 ) -> Result<Json<Value>, ApiError> {
-    let reason = body
-        .and_then(|b| b.0.reason)
+    let payload = body.map(|b| b.0).unwrap_or_default();
+    let aid = payload
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(astmora_core::domain::HUB_AGENT_ID);
+    let reason = payload
+        .reason
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "stopped via HTTP API".to_owned());
     let res = hub
-        .stop_brain(&brain_id, &reason)
+        .stop_brain_for_agent(aid, &brain_id, &reason)
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(res))
 }
@@ -446,9 +463,15 @@ pub async fn list_main_inbox(
 ) -> Result<Json<Value>, ApiError> {
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
     let include_silent = query.include_silent.unwrap_or(false);
+    let aid = query
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(astmora_core::domain::HUB_AGENT_ID);
     let items = hub
         .directives()
-        .list_main_events(query.status.as_deref(), include_silent, limit)
+        .list_main_events_for_agent(Some(aid), query.status.as_deref(), include_silent, limit)
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
     let total = items.len();
     Ok(Json(json!({
@@ -471,4 +494,39 @@ pub async fn list_decisions(
         "items": items,
         "total": total,
     })))
+}
+
+pub async fn list_feedback(
+    Extension(hub): Extension<HubControlService>,
+    Query(query): Query<ListFeedbackQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let items = hub
+        .feedback()
+        .list(query.status.as_deref(), limit)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    let total = items.len();
+    Ok(Json(json!({
+        "group_id": crate::local_groups::BUILTIN_FEEDBACK_GROUP_ID,
+        "items": items,
+        "total": total,
+    })))
+}
+
+pub async fn submit_feedback(
+    Extension(hub): Extension<HubControlService>,
+    Json(body): Json<SubmitFeedbackInput>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let outcome = hub
+        .submit_feedback(body)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "ok": true,
+            "group_id": crate::local_groups::BUILTIN_FEEDBACK_GROUP_ID,
+            "result": outcome,
+        })),
+    ))
 }

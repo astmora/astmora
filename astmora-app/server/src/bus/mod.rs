@@ -1,5 +1,6 @@
 pub mod choices;
 pub mod notices;
+pub mod voice_call;
 
 use std::{
     collections::HashMap,
@@ -28,6 +29,10 @@ pub use notices::{
     AttentionLevel, NewNotice, ServiceNotice, ServiceNoticeLevel, ServiceNoticeList,
     ServiceNoticeStore,
 };
+pub use voice_call::{
+    NewVoiceCall, VoiceCallBroker, VoiceCallInvite, VoiceCallKind, VoiceCallStatus,
+    VoiceCallUrgency, DEFAULT_CALL_TIMEOUT_SECS, MAX_CALL_TIMEOUT_SECS, MIN_CALL_TIMEOUT_SECS,
+};
 
 const DEFAULT_CHOICE_TIMEOUT_SECS: u64 = 300;
 const MIN_CHOICE_TIMEOUT_SECS: u64 = 1;
@@ -54,6 +59,13 @@ pub enum BusSignal {
     HubBrainsUpdated {
         payload: Value,
     },
+    VoiceCall {
+        event: &'static str,
+        call: Box<VoiceCallInvite>,
+    },
+    DeviceControl {
+        payload: Value,
+    },
 }
 
 /// Optional gatekeeper bridge attached by `HubControlService` to intercept specialist choices,
@@ -64,6 +76,7 @@ pub trait BusGatekeeperBridge: Send + Sync {
         &self,
         agent_id: &str,
         risk: RiskLevel,
+        approval_key: Option<&str>,
         category: Option<&str>,
         source: Option<&str>,
     ) -> bool;
@@ -92,6 +105,7 @@ pub trait BusGatekeeperBridge: Send + Sync {
 pub struct AttentionBus {
     notices: ServiceNoticeStore,
     choices: ChoiceBroker,
+    voice_calls: VoiceCallBroker,
     signals: broadcast::Sender<BusSignal>,
     approval_notices: Arc<Mutex<HashMap<String, String>>>,
     credential_notices: Arc<Mutex<HashMap<String, String>>>,
@@ -105,6 +119,7 @@ impl AttentionBus {
         Ok(Self {
             notices,
             choices: ChoiceBroker::new(),
+            voice_calls: VoiceCallBroker::new(),
             signals,
             approval_notices: Arc::new(Mutex::new(HashMap::new())),
             credential_notices: Arc::new(Mutex::new(HashMap::new())),
@@ -118,11 +133,86 @@ impl AttentionBus {
         Ok(Self {
             notices,
             choices: ChoiceBroker::new(),
+            voice_calls: VoiceCallBroker::new(),
             signals,
             approval_notices: Arc::new(Mutex::new(HashMap::new())),
             credential_notices: Arc::new(Mutex::new(HashMap::new())),
             gatekeeper: Arc::new(Mutex::new(None)),
         })
+    }
+
+    pub fn voice_calls(&self) -> &VoiceCallBroker {
+        &self.voice_calls
+    }
+
+    /// Initiate a proactive outbound voice call to the owner's connected devices (Android/Web/Desktop).
+    pub fn initiate_voice_call(&self, req: NewVoiceCall) -> VoiceCallInvite {
+        let call = self.voice_calls.create(req);
+        let _ = self.signals.send(BusSignal::VoiceCall {
+            event: "ringing",
+            call: Box::new(call.clone()),
+        });
+
+        let bus_clone = self.clone();
+        let call_id = call.call_id.clone();
+        let wait = self.voice_calls.timeout_duration(&call);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                tokio::time::sleep(wait).await;
+                if let Some(updated) = bus_clone.voice_calls.transition(
+                    &call_id,
+                    VoiceCallStatus::Missed,
+                    Some("timeout".to_owned()),
+                ) {
+                    if updated.status == VoiceCallStatus::Missed {
+                        let _ = bus_clone.signals.send(BusSignal::VoiceCall {
+                            event: "missed",
+                            call: Box::new(updated.clone()),
+                        });
+                        let _ = bus_clone.publish_notice(NewNotice {
+                            level: ServiceNoticeLevel::Warning,
+                            attention_level: AttentionLevel::L2,
+                            category: "voice_call".to_owned(),
+                            title: format!("未接语音来电 · {}", updated.agent_name),
+                            detail: if updated.opening_line.is_empty() {
+                                updated.reason.clone()
+                            } else {
+                                format!("{}：{}", updated.reason, updated.opening_line)
+                            },
+                            agent_id: updated.agent_id.clone(),
+                            agent_name: updated.agent_name.clone(),
+                            session_id: updated.session_id.clone(),
+                            deduplicate: false,
+                        });
+                    }
+                }
+            });
+        }
+        call
+    }
+
+    /// Respond to a ringing voice call (`answered` | `declined` | `cancelled`) and broadcast stop-ringing.
+    pub fn respond_voice_call(
+        &self,
+        call_id: &str,
+        next_status: VoiceCallStatus,
+        resolved_by: Option<String>,
+    ) -> Option<VoiceCallInvite> {
+        let updated = self
+            .voice_calls
+            .transition(call_id, next_status, resolved_by)?;
+        let event = match updated.status {
+            VoiceCallStatus::Answered => "answered",
+            VoiceCallStatus::Declined => "declined",
+            VoiceCallStatus::Missed => "missed",
+            VoiceCallStatus::Cancelled => "cancelled",
+            VoiceCallStatus::Ringing => "ringing",
+        };
+        let _ = self.signals.send(BusSignal::VoiceCall {
+            event,
+            call: Box::new(updated.clone()),
+        });
+        Some(updated)
     }
 
     pub fn attach_gatekeeper(&self, bridge: Arc<dyn BusGatekeeperBridge>) {
@@ -151,15 +241,21 @@ impl AttentionBus {
             .send(BusSignal::HubBrainsUpdated { payload });
     }
 
+    pub fn emit_device_control(&self, payload: Value) {
+        let _ = self.signals.send(BusSignal::DeviceControl { payload });
+    }
+
     pub fn should_intercept_approval(
         &self,
         agent_id: &str,
         risk: RiskLevel,
+        approval_key: Option<&str>,
         category: Option<&str>,
         source: Option<&str>,
     ) -> bool {
-        self.attached_gatekeeper()
-            .is_some_and(|gk| gk.should_intercept_approval(agent_id, risk, category, source))
+        self.attached_gatekeeper().is_some_and(|gk| {
+            gk.should_intercept_approval(agent_id, risk, approval_key, category, source)
+        })
     }
 
     pub fn approval_gatekeeper_meta(
@@ -744,6 +840,7 @@ impl AttentionBus {
                 risk,
                 reason,
                 summary,
+                approval_key,
                 title,
                 category,
                 source,
@@ -753,6 +850,7 @@ impl AttentionBus {
                     gk.should_intercept_approval(
                         agent_id,
                         *risk,
+                        Some(approval_key.as_str()),
                         category.as_deref(),
                         source.as_deref(),
                     )
@@ -916,9 +1014,9 @@ impl ToolProvider for WorkbenchToolProvider {
         }
         match kind {
             SessionKind::Main | SessionKind::Fork => {
-                vec![ask_choice_tool_def(), notify_user_tool_def()]
+                vec![ask_choice_tool_def(), notify_user_tool_def(), call_user_tool_def()]
             }
-            SessionKind::Background => vec![notify_user_tool_def()],
+            SessionKind::Background => vec![notify_user_tool_def(), call_user_tool_def()],
             SessionKind::Compact | SessionKind::Review => Vec::new(),
         }
     }
@@ -936,6 +1034,7 @@ impl ToolProvider for WorkbenchToolProvider {
         match name {
             "ask_choice" => Some(self.exec_ask_choice(ctx, arguments).await),
             "notify_user" => Some(self.exec_notify_user(ctx, arguments)),
+            "call_user" => Some(self.exec_call_user(ctx, arguments)),
             _ => None,
         }
     }
@@ -1115,6 +1214,64 @@ impl WorkbenchToolProvider {
             Err(err) => ToolExecutionOutput::err(format!("failed to publish notice: {err}")),
         }
     }
+
+    fn exec_call_user(&self, ctx: &ToolContext, args: &Value) -> ToolExecutionOutput {
+        let reason = args
+            .get("reason")
+            .or_else(|| args.get("title"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(reason) = reason else {
+            return ToolExecutionOutput::err("call_user requires a non-empty `reason`");
+        };
+        let opening_line = args
+            .get("opening_line")
+            .or_else(|| args.get("message"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("你好，我是{}，刚有件事想电话跟你说一下：{}", ctx.agent.name, reason));
+        let urgency = args
+            .get("urgency")
+            .and_then(Value::as_str)
+            .map(VoiceCallUrgency::parse)
+            .unwrap_or(VoiceCallUrgency::Normal);
+        let timeout_secs = args
+            .get("timeout_secs")
+            .or_else(|| args.get("timeout_sec"))
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_CALL_TIMEOUT_SECS)
+            .clamp(MIN_CALL_TIMEOUT_SECS, MAX_CALL_TIMEOUT_SECS);
+        let session_id = args
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| "main".to_owned());
+
+        let call = self.bus.initiate_voice_call(NewVoiceCall {
+            kind: VoiceCallKind::Hub,
+            agent_id: ctx.agent.id.clone(),
+            agent_name: ctx.agent.name.clone(),
+            session_id,
+            reason: reason.to_owned(),
+            opening_line,
+            urgency,
+            timeout_secs,
+            group_id: None,
+            group_name: None,
+            room_id: None,
+            participant_count: None,
+        });
+        ToolExecutionOutput::ok_json(json!({
+            "ok": true,
+            "call": call,
+            "hint": "已向用户的在线设备（Android 手机等）发出实时语音来电振铃，接听后会自动播报 opening_line 并进入双向语音通话。",
+        }))
+    }
 }
 
 fn ask_choice_tool_def() -> ToolDefinition {
@@ -1203,6 +1360,40 @@ fn notify_user_tool_def() -> ToolDefinition {
                 "deduplicate": {
                     "type": "boolean",
                     "description": "是否对同标题未读通知去重累加计数（默认 false）"
+                }
+            }
+        }),
+    }
+}
+
+fn call_user_tool_def() -> ToolDefinition {
+    ToolDefinition {
+        name: "call_user".into(),
+        description: "主动向主人发起实时语音来电（让 Android 手机等客户端响铃并弹出全屏来电界面；接听后自动朗读 opening_line 开场白并进入全双工实时语音对话）。适用于用户明确要求“打电话叫我/来电提醒”，或遇重大故障、任务完成需立即口头汇报、紧急拍板等高优先级场景。".into(),
+        parameters: json!({
+            "type": "object",
+            "required": ["reason", "opening_line"],
+            "properties": {
+                "reason": {
+                    "type": "string",
+                    "description": "来电事由短标题（显示在手机来电界面，如“部署完成汇报”或“线上告警需确认”）"
+                },
+                "opening_line": {
+                    "type": "string",
+                    "description": "主人接听电话后第一句自动开口说的话（自然简短口语，不要带 Markdown 符号）"
+                },
+                "urgency": {
+                    "type": "string",
+                    "enum": ["normal", "urgent"],
+                    "description": "紧急程度：normal（常规来电）/ urgent（紧急强响铃来电）"
+                },
+                "session_id": {
+                    "type": "string",
+                    "description": "通话同步的会话 ID（默认 main）"
+                },
+                "timeout_secs": {
+                    "type": "integer",
+                    "description": "振铃超时秒数（15~180，默认 60）"
                 }
             }
         }),

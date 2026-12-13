@@ -28,13 +28,20 @@ use crate::config::ConfigStore;
 include!(concat!(env!("OUT_DIR"), "/embedded_web_dist.rs"));
 
 pub const INTERNAL_WEB_ACCESS_KEY: &str = "__astmora.web_access";
+pub const INTERNAL_WEB_SESSIONS_KEY: &str = "__astmora.web_access_sessions";
 pub const DEFAULT_WEB_ACCESS_PORT: u16 = 3000;
 const TOKEN_COOKIE_NAME: &str = "astmora_web_token";
+const OPEN_SESSION_COOKIE_NAME: &str = "astmora_web_sid";
+const SESSION_SECRET_PREFIX: &str = "ws_";
 const TOKEN_HEADER_NAME: &str = "x-astmora-web-token";
 const UNLOCK_PATH: &str = "/__web_access/unlock";
 const LOCK_PATH: &str = "/__web_access/lock";
 const MAX_WEB_ASSET_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ACCESS_TOKEN_LEN: usize = 256;
+const MAX_WEB_SESSIONS: usize = 128;
+const MAX_SESSION_TTL_SECS: u64 = 365 * 86_400;
+const SESSION_TOUCH_INTERVAL_SECS: i64 = 15;
+const REVOKED_TOMBSTONE_SECS: i64 = 86_400;
 const UNLOCK_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const UNLOCK_RATE_LIMIT_MAX_FAILURES: usize = 20;
 
@@ -46,13 +53,16 @@ pub struct ServerWebAccessConfig {
     pub enabled: bool,
     #[serde(default = "default_web_port")]
     pub port: u16,
-    /// When enabled, listen on `0.0.0.0:<port>` (LAN/MoraLink + localhost); when false, `127.0.0.1:<port>`.
+    /// When enabled, listen on `0.0.0.0:<port>` (LAN/Mesh + localhost); when false, `127.0.0.1:<port>`.
     #[serde(default = "default_true")]
     pub allow_lan: bool,
     #[serde(default)]
     pub require_token: bool,
     #[serde(default)]
     pub access_token: String,
+    /// Optional token session TTL in seconds (`0` = browser session cookie without fixed expiry).
+    #[serde(default)]
+    pub session_ttl_secs: u64,
 }
 
 fn default_web_port() -> u16 {
@@ -71,6 +81,7 @@ impl Default for ServerWebAccessConfig {
             allow_lan: true,
             require_token: false,
             access_token: String::new(),
+            session_ttl_secs: 0,
         }
     }
 }
@@ -83,6 +94,10 @@ pub struct ServerWebAccessView {
     pub allow_lan: bool,
     pub require_token: bool,
     pub access_token: String,
+    #[serde(default)]
+    pub session_ttl_secs: u64,
+    #[serde(default)]
+    pub active_sessions_count: usize,
     pub bind_address: String,
     pub urls: Vec<String>,
     pub embedded_assets_count: usize,
@@ -101,7 +116,362 @@ pub struct SetServerWebAccessInput {
     #[serde(default)]
     pub access_token: Option<String>,
     #[serde(default)]
+    pub session_ttl_secs: Option<u64>,
+    #[serde(default)]
     pub regenerate_token: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct WebAccessSessionRecord {
+    id: String,
+    secret: String,
+    ip: String,
+    #[serde(default)]
+    user_agent: String,
+    device_label: String,
+    auth_mode: String,
+    created_at: i64,
+    last_seen_at: i64,
+    #[serde(default)]
+    expires_at: Option<i64>,
+    #[serde(default)]
+    is_local_desktop: bool,
+    #[serde(default)]
+    revoked: bool,
+    #[serde(default)]
+    revoked_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WebAccessSessionView {
+    pub id: String,
+    pub ip: String,
+    pub device_label: String,
+    pub user_agent: String,
+    pub auth_mode: String,
+    pub created_at: i64,
+    pub last_seen_at: i64,
+    pub expires_at: Option<i64>,
+    pub active: bool,
+    pub is_local_desktop: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionCheck {
+    Valid,
+    Revoked,
+    InvalidOrExpired,
+}
+
+struct WebSessionStore {
+    sessions: Vec<WebAccessSessionRecord>,
+    store: Option<ConfigStore>,
+}
+
+impl WebSessionStore {
+    fn new(store: Option<ConfigStore>) -> Self {
+        let mut sessions = store
+            .as_ref()
+            .and_then(|s| {
+                s.load_internal_json::<Vec<WebAccessSessionRecord>>(INTERNAL_WEB_SESSIONS_KEY)
+                    .ok()
+                    .flatten()
+            })
+            .unwrap_or_default();
+        let now = now_unix_secs();
+        prune_sessions(&mut sessions, now);
+        Self { sessions, store }
+    }
+
+    fn persist(&self) {
+        if let Some(ref store) = self.store {
+            let _ = store.save_internal_json(
+                INTERNAL_WEB_SESSIONS_KEY,
+                "Persisted Web Access browser sessions",
+                &self.sessions,
+            );
+        }
+    }
+
+    fn issue(
+        &mut self,
+        ip: String,
+        user_agent: String,
+        auth_mode: &str,
+        ttl_secs: u64,
+        is_local_desktop: bool,
+    ) -> WebAccessSessionRecord {
+        let now = now_unix_secs();
+        prune_sessions(&mut self.sessions, now);
+        let ua_clean = truncate_utf8(user_agent.trim(), 256);
+        let device_label = parse_device_label(&ua_clean, is_local_desktop);
+        let id = format!("ws_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let secret = format!("{SESSION_SECRET_PREFIX}{}", Uuid::new_v4().simple());
+        let expires_at = if ttl_secs > 0 {
+            Some(now.saturating_add(ttl_secs.min(MAX_SESSION_TTL_SECS) as i64))
+        } else {
+            None
+        };
+        let rec = WebAccessSessionRecord {
+            id,
+            secret,
+            ip,
+            user_agent: ua_clean,
+            device_label,
+            auth_mode: auth_mode.to_owned(),
+            created_at: now,
+            last_seen_at: now,
+            expires_at,
+            is_local_desktop,
+            revoked: false,
+            revoked_at: None,
+        };
+        // Avoid piling up stale desktop sessions on desktop restarts.
+        if is_local_desktop {
+            self.sessions.retain(|s| !s.is_local_desktop);
+        }
+        self.sessions.push(rec.clone());
+        if self.sessions.len() > MAX_WEB_SESSIONS {
+            self.sessions.sort_by_key(|s| (s.revoked, std::cmp::Reverse(s.last_seen_at)));
+            self.sessions.truncate(MAX_WEB_SESSIONS);
+        }
+        self.persist();
+        rec
+    }
+
+    fn check_and_touch(
+        &mut self,
+        secret: &str,
+        ip: Option<&str>,
+        expected_auth_mode: Option<&str>,
+    ) -> SessionCheck {
+        let now = now_unix_secs();
+        let mut touched_persist = false;
+        let mut outcome = SessionCheck::InvalidOrExpired;
+        for rec in &mut self.sessions {
+            if constant_time_eq(&rec.secret, secret) {
+                if rec.revoked {
+                    outcome = SessionCheck::Revoked;
+                    break;
+                }
+                if let Some(exp) = rec.expires_at {
+                    if now >= exp {
+                        outcome = SessionCheck::InvalidOrExpired;
+                        break;
+                    }
+                }
+                if let Some(mode) = expected_auth_mode {
+                    if rec.auth_mode != mode {
+                        outcome = SessionCheck::InvalidOrExpired;
+                        break;
+                    }
+                }
+                if now.saturating_sub(rec.last_seen_at) >= SESSION_TOUCH_INTERVAL_SECS {
+                    rec.last_seen_at = now;
+                    if let Some(new_ip) = ip {
+                        if !new_ip.is_empty() && rec.ip != new_ip {
+                            rec.ip = new_ip.to_owned();
+                        }
+                    }
+                    touched_persist = true;
+                }
+                outcome = SessionCheck::Valid;
+                break;
+            }
+        }
+        if touched_persist {
+            self.persist();
+        }
+        outcome
+    }
+
+    fn list_views(&mut self) -> Vec<WebAccessSessionView> {
+        let now = now_unix_secs();
+        let before = self.sessions.len();
+        prune_sessions(&mut self.sessions, now);
+        if self.sessions.len() != before {
+            self.persist();
+        }
+        let mut out: Vec<WebAccessSessionView> = self
+            .sessions
+            .iter()
+            .filter(|s| !s.revoked)
+            .map(|s| WebAccessSessionView {
+                id: s.id.clone(),
+                ip: s.ip.clone(),
+                device_label: s.device_label.clone(),
+                user_agent: s.user_agent.clone(),
+                auth_mode: s.auth_mode.clone(),
+                created_at: s.created_at,
+                last_seen_at: s.last_seen_at,
+                expires_at: s.expires_at,
+                active: now.saturating_sub(s.last_seen_at) <= 300,
+                is_local_desktop: s.is_local_desktop,
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            a.is_local_desktop
+                .cmp(&b.is_local_desktop)
+                .then_with(|| b.last_seen_at.cmp(&a.last_seen_at))
+        });
+        out
+    }
+
+    fn active_count(&self) -> usize {
+        let now = now_unix_secs();
+        self.sessions
+            .iter()
+            .filter(|s| !s.revoked && s.expires_at.map_or(true, |exp| now < exp))
+            .count()
+    }
+
+    fn revoke_by_id(&mut self, id: &str) -> bool {
+        let now = now_unix_secs();
+        let mut changed = false;
+        for rec in &mut self.sessions {
+            if rec.id == id && !rec.revoked {
+                rec.revoked = true;
+                rec.revoked_at = Some(now);
+                changed = true;
+            }
+        }
+        if changed {
+            prune_sessions(&mut self.sessions, now);
+            self.persist();
+        }
+        changed
+    }
+
+    fn revoke_by_secret(&mut self, secret: &str) -> bool {
+        let now = now_unix_secs();
+        let mut changed = false;
+        for rec in &mut self.sessions {
+            if constant_time_eq(&rec.secret, secret) && !rec.revoked {
+                rec.revoked = true;
+                rec.revoked_at = Some(now);
+                changed = true;
+            }
+        }
+        if changed {
+            self.persist();
+        }
+        changed
+    }
+
+    fn revoke_all(&mut self, include_desktop: bool) -> usize {
+        let now = now_unix_secs();
+        let mut count = 0;
+        for rec in &mut self.sessions {
+            if rec.revoked {
+                continue;
+            }
+            if rec.is_local_desktop && !include_desktop {
+                continue;
+            }
+            rec.revoked = true;
+            rec.revoked_at = Some(now);
+            count += 1;
+        }
+        if count > 0 {
+            self.persist();
+        }
+        count
+    }
+
+    fn revoke_all_token_sessions(&mut self) -> usize {
+        let now = now_unix_secs();
+        let mut count = 0;
+        for rec in &mut self.sessions {
+            if !rec.revoked && rec.auth_mode == "token" {
+                rec.revoked = true;
+                rec.revoked_at = Some(now);
+                count += 1;
+            }
+        }
+        if count > 0 {
+            self.persist();
+        }
+        count
+    }
+}
+
+fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn prune_sessions(sessions: &mut Vec<WebAccessSessionRecord>, now: i64) {
+    sessions.retain(|s| {
+        if s.revoked {
+            let revoked_at = s.revoked_at.unwrap_or(s.last_seen_at);
+            return now.saturating_sub(revoked_at) < REVOKED_TOMBSTONE_SECS;
+        }
+        if let Some(exp) = s.expires_at {
+            if now >= exp {
+                return false;
+            }
+        }
+        // Expire idle open sessions after 30 days of total inactivity.
+        if s.auth_mode == "open" && now.saturating_sub(s.last_seen_at) > 30 * 86_400 {
+            return false;
+        }
+        true
+    });
+}
+
+fn truncate_utf8(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    input[..end].to_owned()
+}
+
+fn parse_device_label(ua: &str, is_local_desktop: bool) -> String {
+    if is_local_desktop {
+        return "本机 Astmora 桌面端".to_owned();
+    }
+    let lower = ua.to_ascii_lowercase();
+    let os = if lower.contains("iphone") {
+        "iPhone"
+    } else if lower.contains("ipad") {
+        "iPad"
+    } else if lower.contains("android") {
+        "Android"
+    } else if lower.contains("harmonyos") || lower.contains("openharmony") {
+        "HarmonyOS"
+    } else if lower.contains("windows") {
+        "Windows"
+    } else if lower.contains("mac os x") || lower.contains("macintosh") {
+        "macOS"
+    } else if lower.contains("linux") {
+        "Linux"
+    } else {
+        "未知设备"
+    };
+
+    let browser = if lower.contains("edg/") || lower.contains("edge/") {
+        "Edge"
+    } else if lower.contains("firefox/") {
+        "Firefox"
+    } else if lower.contains("opr/") || lower.contains("opera") {
+        "Opera"
+    } else if lower.contains("chrome/") || lower.contains("chromium/") || lower.contains("crios/") {
+        "Chrome"
+    } else if lower.contains("safari/") {
+        "Safari"
+    } else if lower.contains("curl/") {
+        "curl"
+    } else {
+        "浏览器"
+    };
+
+    format!("{os} · {browser}")
 }
 
 struct RunningWebServer {
@@ -121,6 +491,7 @@ struct WebAccessInner {
 #[derive(Clone)]
 pub struct ServerWebAccess {
     inner: Arc<Mutex<WebAccessInner>>,
+    sessions: Arc<std::sync::Mutex<WebSessionStore>>,
     store: ConfigStore,
 }
 
@@ -132,6 +503,9 @@ impl ServerWebAccess {
             .flatten()
             .unwrap_or_default();
         let disk_fallback = locate_disk_dist(workspace_root);
+        let sessions = Arc::new(std::sync::Mutex::new(WebSessionStore::new(Some(
+            store.clone(),
+        ))));
         Self {
             inner: Arc::new(Mutex::new(WebAccessInner {
                 config: normalize_config(persisted),
@@ -140,8 +514,24 @@ impl ServerWebAccess {
                 running: None,
                 last_error: None,
             })),
+            sessions,
             store,
         }
+    }
+
+    pub async fn list_sessions(&self) -> Vec<WebAccessSessionView> {
+        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        guard.list_views()
+    }
+
+    pub async fn revoke_session(&self, id: &str) -> bool {
+        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        guard.revoke_by_id(id.trim())
+    }
+
+    pub async fn revoke_all_sessions(&self, include_desktop: bool) -> usize {
+        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        guard.revoke_all(include_desktop)
     }
 
     pub async fn attach_api_router(&self, router: Router) {
@@ -206,6 +596,7 @@ impl ServerWebAccess {
                     allow_lan: true,
                     require_token: false,
                     access_token: String::new(),
+                    session_ttl_secs: current.session_ttl_secs,
                 }
             }
         };
@@ -222,7 +613,12 @@ impl ServerWebAccess {
 
     pub async fn state_view(&self, include_token: bool) -> ServerWebAccessView {
         let guard = self.inner.lock().await;
-        build_view(&guard, include_token)
+        let active_sessions_count = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_count();
+        build_view(&guard, include_token, active_sessions_count)
     }
 
     pub async fn update(
@@ -238,17 +634,29 @@ impl ServerWebAccess {
         } else if let Some(tok) = input.access_token {
             validate_access_token(&tok)?
         } else {
-            current.access_token
+            current.access_token.clone()
         };
+        let next_ttl = input
+            .session_ttl_secs
+            .unwrap_or(current.session_ttl_secs)
+            .min(MAX_SESSION_TTL_SECS);
         let mut next = ServerWebAccessConfig {
             enabled: input.enabled,
             port: input.port.unwrap_or(current.port),
             allow_lan: input.allow_lan.unwrap_or(current.allow_lan),
             require_token: input.require_token.unwrap_or(current.require_token),
             access_token: next_token,
+            session_ttl_secs: next_ttl,
         };
         if next.require_token && next.access_token.is_empty() {
             next.access_token = generate_token();
+        }
+        let token_changed = input.regenerate_token || next.access_token != current.access_token;
+        if token_changed {
+            self.sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .revoke_all_token_sessions();
         }
         let view = self.apply_config(next).await?;
         let persisted = ServerWebAccessConfig {
@@ -257,6 +665,7 @@ impl ServerWebAccess {
             allow_lan: view.allow_lan,
             require_token: view.require_token,
             access_token: view.access_token.clone(),
+            session_ttl_secs: view.session_ttl_secs,
         };
         self.store
             .save_internal_json(
@@ -297,7 +706,12 @@ impl ServerWebAccess {
             let mut guard = self.inner.lock().await;
             guard.config = next;
             guard.last_error = None;
-            return Ok(build_view(&guard, true));
+            let active_sessions_count = self
+                .sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .active_count();
+            return Ok(build_view(&guard, true, active_sessions_count));
         }
 
         let Some(api_router) = api_router else {
@@ -330,6 +744,8 @@ impl ServerWebAccess {
             disk_fallback,
             require_token: next.require_token,
             access_token: next.access_token.clone(),
+            session_ttl_secs: next.session_ttl_secs,
+            sessions: Arc::clone(&self.sessions),
             unlock_failures: Arc::new(std::sync::Mutex::new(Vec::new())),
         };
         let web_router = Router::new()
@@ -380,7 +796,12 @@ impl ServerWebAccess {
             shutdown_tx: Some(shutdown_tx),
             task,
         });
-        Ok(build_view(&guard, true))
+        let active_sessions_count = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_count();
+        Ok(build_view(&guard, true, active_sessions_count))
     }
 
     pub async fn shutdown(&self) {
@@ -480,7 +901,11 @@ fn locate_disk_dist(workspace_root: &Path) -> Option<PathBuf> {
         .find(|p| p.join("index.html").is_file())
 }
 
-fn build_view(inner: &WebAccessInner, include_token: bool) -> ServerWebAccessView {
+fn build_view(
+    inner: &WebAccessInner,
+    include_token: bool,
+    active_sessions_count: usize,
+) -> ServerWebAccessView {
     let running = inner.running.is_some();
     let effective_port = inner
         .running
@@ -510,6 +935,8 @@ fn build_view(inner: &WebAccessInner, include_token: bool) -> ServerWebAccessVie
         } else {
             String::new()
         },
+        session_ttl_secs: inner.config.session_ttl_secs,
+        active_sessions_count,
         bind_address,
         urls,
         embedded_assets_count: EMBEDDED_WEB_DIST.len(),
@@ -576,6 +1003,8 @@ struct WebGatewayState {
     disk_fallback: Option<PathBuf>,
     require_token: bool,
     access_token: String,
+    session_ttl_secs: u64,
+    sessions: Arc<std::sync::Mutex<WebSessionStore>>,
     unlock_failures: Arc<std::sync::Mutex<Vec<std::time::Instant>>>,
 }
 
@@ -672,6 +1101,9 @@ fn is_forbidden_web_control_route(raw_path: &str, method: &Method) -> bool {
         || norm.starts_with("/api/control/sessions/")
         || norm == "/api/control/events"
     {
+        return true;
+    }
+    if norm == "/api/terminal" || norm.starts_with("/api/terminal/") {
         return true;
     }
     (norm == "/api/mesh" || norm.starts_with("/api/mesh/")) && norm != "/api/mesh/status"
@@ -935,7 +1367,7 @@ fn extract_query_param(query: Option<&str>, target: &str) -> Option<String> {
     None
 }
 
-fn strip_query_param(uri: &Uri, target: &str) -> String {
+fn strip_query_params(uri: &Uri, targets: &[&str]) -> String {
     let path = uri.path();
     let raw_full = uri.to_string();
     let unsafe_path = path.chars().any(|c| c.is_control())
@@ -956,13 +1388,20 @@ fn strip_query_param(uri: &Uri, target: &str) -> String {
     };
     let kept: Vec<&str> = query
         .split('&')
-        .filter(|pair| !pair.is_empty() && pair.split('=').next() != Some(target))
+        .filter(|pair| {
+            !pair.is_empty() && !targets.iter().any(|t| pair.split('=').next() == Some(*t))
+        })
         .collect();
     if kept.is_empty() {
         base
     } else {
         format!("{base}?{}", kept.join("&"))
     }
+}
+
+#[cfg(test)]
+fn strip_query_param(uri: &Uri, target: &str) -> String {
+    strip_query_params(uri, &[target])
 }
 
 fn percent_decode(raw: &str) -> String {
@@ -1002,16 +1441,66 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn token_cookie_header(token: &str) -> String {
-    format!("{TOKEN_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax")
+fn token_cookie_header_with_ttl(token: &str, ttl_secs: u64) -> String {
+    if ttl_secs > 0 {
+        format!(
+            "{TOKEN_COOKIE_NAME}={token}; Path=/; Max-Age={}; HttpOnly; SameSite=Lax",
+            ttl_secs.min(MAX_SESSION_TTL_SECS)
+        )
+    } else {
+        format!("{TOKEN_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax")
+    }
+}
+
+fn open_session_cookie_header(secret: &str) -> String {
+    format!("{OPEN_SESSION_COOKIE_NAME}={secret}; Path=/; HttpOnly; SameSite=Lax")
+}
+
+fn extract_client_ip(req: &Request) -> String {
+    req.extensions()
+        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip().to_string())
+        .unwrap_or_else(|| "127.0.0.1".to_owned())
+}
+
+fn is_loopback_request_peer(req: &Request) -> bool {
+    req.extensions()
+        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip().is_loopback())
+        .unwrap_or(false)
+}
+
+fn extract_user_agent(headers: &HeaderMap) -> String {
+    headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned()
 }
 
 fn is_authorized(state: &WebGatewayState, headers: &HeaderMap) -> bool {
+    is_authorized_with_ip(state, headers, None)
+}
+
+fn is_authorized_with_ip(
+    state: &WebGatewayState,
+    headers: &HeaderMap,
+    client_ip: Option<&str>,
+) -> bool {
     if !state.require_token || state.access_token.is_empty() {
         return true;
     }
     if let Some(cookie) = extract_cookie(headers, TOKEN_COOKIE_NAME) {
-        if constant_time_eq(cookie, &state.access_token) {
+        if cookie.starts_with(SESSION_SECRET_PREFIX) {
+            let check = state
+                .sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .check_and_touch(cookie, client_ip, Some("token"));
+            if check == SessionCheck::Valid {
+                return true;
+            }
+        } else if constant_time_eq(cookie, &state.access_token) {
             return true;
         }
     }
@@ -1067,6 +1556,8 @@ async fn handle_unlock(State(state): State<WebGatewayState>, req: Request) -> Re
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.to_ascii_lowercase().contains("application/json"));
+    let client_ip = extract_client_ip(&req);
+    let user_agent = extract_user_agent(req.headers());
 
     let Ok(bytes) = axum::body::to_bytes(req.into_body(), 16 * 1024).await else {
         return (StatusCode::BAD_REQUEST, "invalid request body").into_response();
@@ -1111,16 +1602,34 @@ async fn handle_unlock(State(state): State<WebGatewayState>, req: Request) -> Re
         || constant_time_eq(submitted.trim(), &state.access_token)
     {
         clear_unlock_failures(&state.unlock_failures);
+        let session = state
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .issue(
+                client_ip,
+                user_agent,
+                "token",
+                state.session_ttl_secs,
+                false,
+            );
         let mut resp = if is_json {
             (
                 StatusCode::OK,
-                axum::Json(serde_json::json!({ "ok": true })),
+                axum::Json(serde_json::json!({
+                    "ok": true,
+                    "session_id": session.id,
+                    "expires_at": session.expires_at,
+                })),
             )
                 .into_response()
         } else {
             Redirect::to("/").into_response()
         };
-        if let Ok(val) = HeaderValue::from_str(&token_cookie_header(&state.access_token)) {
+        if let Ok(val) = HeaderValue::from_str(&token_cookie_header_with_ttl(
+            &session.secret,
+            state.session_ttl_secs,
+        )) {
             resp.headers_mut().insert(header::SET_COOKIE, val);
         }
         apply_no_store_security_headers(&mut resp);
@@ -1144,11 +1653,33 @@ async fn handle_unlock(State(state): State<WebGatewayState>, req: Request) -> Re
     resp
 }
 
-async fn handle_lock() -> Response {
+async fn handle_lock(State(state): State<WebGatewayState>, req: Request) -> Response {
+    if let Some(tok) = extract_cookie(req.headers(), TOKEN_COOKIE_NAME) {
+        if tok.starts_with(SESSION_SECRET_PREFIX) {
+            state
+                .sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .revoke_by_secret(tok);
+        }
+    }
+    if let Some(sid) = extract_cookie(req.headers(), OPEN_SESSION_COOKIE_NAME) {
+        if sid.starts_with(SESSION_SECRET_PREFIX) {
+            state
+                .sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .revoke_by_secret(sid);
+        }
+    }
     let mut resp = Redirect::to("/").into_response();
-    resp.headers_mut().insert(
+    resp.headers_mut().append(
         header::SET_COOKIE,
         HeaderValue::from_static("astmora_web_token=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"),
+    );
+    resp.headers_mut().append(
+        header::SET_COOKIE,
+        HeaderValue::from_static("astmora_web_sid=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"),
     );
     apply_no_store_security_headers(&mut resp);
     resp
@@ -1156,6 +1687,11 @@ async fn handle_lock() -> Response {
 
 async fn handle_web_request(State(state): State<WebGatewayState>, mut req: Request) -> Response {
     let path = req.uri().path().to_owned();
+    let client_ip = extract_client_ip(&req);
+    let user_agent = extract_user_agent(req.headers());
+    let is_loopback_peer = is_loopback_request_peer(&req);
+    let is_desktop_handshake = is_loopback_peer
+        && extract_query_param(req.uri().query(), "desktop").as_deref() == Some("1");
 
     // Allow local/LAN/VPN same-origin browser sessions (or token-authenticated remote sessions)
     // on the Web Access port to manage device pairing, compute share, and Web/daemon control
@@ -1172,16 +1708,30 @@ async fn handle_web_request(State(state): State<WebGatewayState>, mut req: Reque
             .into_response();
     }
 
+    let mut set_open_cookie: Option<String> = None;
+
     if state.require_token && !state.access_token.is_empty() && !is_public_self_authed_route(&path)
     {
         if req.method() == Method::GET && !is_backend_route(&path) {
             if let Some(qtok) = extract_query_param(req.uri().query(), "token") {
                 if constant_time_eq(qtok.trim(), &state.access_token) {
-                    let clean_dest = strip_query_param(req.uri(), "token");
+                    let clean_dest = strip_query_params(req.uri(), &["token", "desktop"]);
+                    let session = state
+                        .sessions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .issue(
+                            client_ip,
+                            user_agent,
+                            "token",
+                            state.session_ttl_secs,
+                            is_desktop_handshake,
+                        );
                     let mut resp = Redirect::to(&clean_dest).into_response();
-                    if let Ok(val) =
-                        HeaderValue::from_str(&token_cookie_header(&state.access_token))
-                    {
+                    if let Ok(val) = HeaderValue::from_str(&token_cookie_header_with_ttl(
+                        &session.secret,
+                        state.session_ttl_secs,
+                    )) {
                         resp.headers_mut().insert(header::SET_COOKIE, val);
                     }
                     clear_unlock_failures(&state.unlock_failures);
@@ -1190,7 +1740,7 @@ async fn handle_web_request(State(state): State<WebGatewayState>, mut req: Reque
                 }
             }
         }
-        if !is_authorized(&state, req.headers()) {
+        if !is_authorized_with_ip(&state, req.headers(), Some(&client_ip)) {
             let mut resp = if is_backend_route(&path) {
                 (
                     StatusCode::UNAUTHORIZED,
@@ -1200,8 +1750,70 @@ async fn handle_web_request(State(state): State<WebGatewayState>, mut req: Reque
             } else {
                 (StatusCode::UNAUTHORIZED, Html(render_unlock_page(None))).into_response()
             };
+            if extract_cookie(req.headers(), TOKEN_COOKIE_NAME).is_some() {
+                resp.headers_mut().insert(
+                    header::SET_COOKIE,
+                    HeaderValue::from_static(
+                        "astmora_web_token=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax",
+                    ),
+                );
+            }
             apply_no_store_security_headers(&mut resp);
             return resp;
+        }
+    } else if !is_public_self_authed_route(&path) {
+        // No-password mode: track each browser with a lightweight session cookie so the desktop
+        // console can see all connected browsers and kick any specific device immediately.
+        if req.method() == Method::GET && !is_backend_route(&path) && is_desktop_handshake {
+            let clean_dest = strip_query_params(req.uri(), &["desktop"]);
+            let session = state
+                .sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .issue(client_ip, user_agent, "open", 0, true);
+            let mut resp = Redirect::to(&clean_dest).into_response();
+            if let Ok(val) = HeaderValue::from_str(&open_session_cookie_header(&session.secret)) {
+                resp.headers_mut().insert(header::SET_COOKIE, val);
+            }
+            apply_no_store_security_headers(&mut resp);
+            return resp;
+        }
+
+        let sid_check = extract_cookie(req.headers(), OPEN_SESSION_COOKIE_NAME).map(|sid| {
+            state
+                .sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .check_and_touch(sid, Some(&client_ip), Some("open"))
+        });
+        if sid_check == Some(SessionCheck::Revoked) {
+            let mut resp = if is_backend_route(&path) {
+                (
+                    StatusCode::FORBIDDEN,
+                    axum::Json(serde_json::json!({ "error": "web_session_revoked" })),
+                )
+                    .into_response()
+            } else {
+                (StatusCode::FORBIDDEN, Html(render_revoked_page())).into_response()
+            };
+            apply_no_store_security_headers(&mut resp);
+            return resp;
+        }
+        let is_subresource = path.starts_with("/assets/")
+            || path == "/favicon.svg"
+            || path == "/favicon.ico"
+            || path == "/manifest.webmanifest";
+        if sid_check != Some(SessionCheck::Valid)
+            && !is_subresource
+            && !is_backend_route(&path)
+            && req.method() == Method::GET
+        {
+            let session = state
+                .sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .issue(client_ip, user_agent, "open", 0, false);
+            set_open_cookie = Some(open_session_cookie_header(&session.secret));
         }
     }
 
@@ -1211,13 +1823,25 @@ async fn handle_web_request(State(state): State<WebGatewayState>, mut req: Reque
         // does not reject browser sessions on the Web Access port.
         req.extensions_mut()
             .remove::<axum::extract::ConnectInfo<SocketAddr>>();
-        return match state.api_router.clone().oneshot(req).await {
+        let mut resp = match state.api_router.clone().oneshot(req).await {
             Ok(resp) => resp,
             Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         };
+        if let Some(cookie) = set_open_cookie {
+            if let Ok(val) = HeaderValue::from_str(&cookie) {
+                resp.headers_mut().append(header::SET_COOKIE, val);
+            }
+        }
+        return resp;
     }
 
-    serve_spa_asset(state.disk_fallback.as_deref(), req.method(), &path)
+    let mut resp = serve_spa_asset(state.disk_fallback.as_deref(), req.method(), &path);
+    if let Some(cookie) = set_open_cookie {
+        if let Ok(val) = HeaderValue::from_str(&cookie) {
+            resp.headers_mut().append(header::SET_COOKIE, val);
+        }
+    }
+    resp
 }
 
 fn serve_spa_asset(disk_fallback: Option<&Path>, method: &Method, path: &str) -> Response {
@@ -1323,6 +1947,31 @@ fn render_unlock_page(error: Option<&str>) -> String {
     )
 }
 
+fn render_revoked_page() -> String {
+    r#"<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Astmora · 会话已下线</title>
+  <style>
+    :root { color-scheme: dark light; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #0f1115; color: #e6e8ec; padding: 24px; }
+    .card { width: 100%; max-width: 380px; background: #171a21; border: 1px solid #272c36; border-radius: 14px; padding: 24px; box-shadow: 0 18px 50px rgba(0,0,0,.35); }
+    h1 { margin: 0 0 8px; font-size: 18px; font-weight: 600; }
+    p { margin: 0; font-size: 13px; color: #9aa3b2; line-height: 1.6; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>此浏览器会话已被主机端下线</h1>
+    <p>宿主机器已终止当前浏览器的访问会话。如需继续使用，请在宿主机器桌面端确认 Web 访问配置或重新获取访问链接。</p>
+  </div>
+</body>
+</html>"#
+        .to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1333,6 +1982,8 @@ mod tests {
             disk_fallback: None,
             require_token,
             access_token: token.to_owned(),
+            session_ttl_secs: 0,
+            sessions: Arc::new(std::sync::Mutex::new(WebSessionStore::new(None))),
             unlock_failures: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
@@ -1721,7 +2372,7 @@ mod tests {
         let resp = handle_web_request(State(state.clone()), req).await;
         assert_eq!(resp.status(), StatusCode::OK);
 
-        // 2. Same-origin private LAN/MoraLink browser (10.123.45.14 -> 10.123.45.4:3000) -> allowed.
+        // 2. Same-origin private LAN/Mesh browser (10.123.45.14 -> 10.123.45.4:3000) -> allowed.
         let mut req = Request::builder()
             .method(Method::POST)
             .uri("/api/mesh/pair/redeem")
@@ -1830,5 +2481,167 @@ mod tests {
             ))));
         let resp = handle_web_request(State(authed_state), req).await;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn per_browser_token_sessions_support_ttl_and_individual_revocation() {
+        let mut state = test_state("master-pass", true);
+        state.session_ttl_secs = 3600;
+        state.api_router = Router::new().route("/api/ping", axum::routing::get(|| async { "pong" }));
+
+        let make_unlock = |ip: [u8; 4], ua: &str| {
+            let mut req = Request::builder()
+                .method(Method::POST)
+                .uri(UNLOCK_PATH)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::USER_AGENT, ua)
+                .body(Body::from(r#"{"token":"master-pass"}"#))
+                .unwrap();
+            req.extensions_mut()
+                .insert(axum::extract::ConnectInfo(SocketAddr::from((ip, 50000))));
+            req
+        };
+
+        // Device A (Windows Chrome) and Device B (Android Chrome) both unlock.
+        let resp_a = handle_unlock(
+            State(state.clone()),
+            make_unlock([192, 168, 31, 10], "Mozilla/5.0 (Windows NT 10.0) Chrome/130.0"),
+        )
+        .await;
+        assert_eq!(resp_a.status(), StatusCode::OK);
+        let cookie_a_hdr = header_str(&resp_a, "set-cookie").unwrap();
+        assert!(cookie_a_hdr.contains("Max-Age=3600"));
+        let cookie_a = cookie_a_hdr.split(';').next().unwrap().to_owned();
+        assert!(cookie_a.starts_with("astmora_web_token=ws_"));
+
+        let resp_b = handle_unlock(
+            State(state.clone()),
+            make_unlock([192, 168, 31, 20], "Mozilla/5.0 (Linux; Android 14) Chrome/130.0"),
+        )
+        .await;
+        assert_eq!(resp_b.status(), StatusCode::OK);
+        let cookie_b = header_str(&resp_b, "set-cookie")
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        assert_ne!(cookie_a, cookie_b);
+
+        // Both appear in active session list with parsed device labels.
+        let views = state.sessions.lock().unwrap().list_views();
+        assert_eq!(views.len(), 2);
+        let sess_a = views.iter().find(|s| s.ip == "192.168.31.10").unwrap();
+        assert_eq!(sess_a.device_label, "Windows · Chrome");
+        assert!(sess_a.expires_at.is_some());
+        let sess_b = views.iter().find(|s| s.ip == "192.168.31.20").unwrap();
+        assert_eq!(sess_b.device_label, "Android · Chrome");
+
+        // Revoke ONLY Device A.
+        assert!(state.sessions.lock().unwrap().revoke_by_id(&sess_a.id));
+
+        // Device A is immediately kicked (401), Device B keeps working (200).
+        let req_a = Request::builder()
+            .method(Method::GET)
+            .uri("/api/ping")
+            .header(header::COOKIE, cookie_a)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            handle_web_request(State(state.clone()), req_a).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let req_b = Request::builder()
+            .method(Method::GET)
+            .uri("/api/ping")
+            .header(header::COOKIE, cookie_b)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            handle_web_request(State(state.clone()), req_b).await.status(),
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn open_mode_tracks_browsers_and_blocks_revoked_while_sparing_local_desktop() {
+        let mut state = test_state("", false);
+        state.api_router = Router::new().route("/api/ping", axum::routing::get(|| async { "pong" }));
+
+        // Local desktop handshake (?desktop=1 on 127.0.0.1).
+        let mut desk_req = Request::builder()
+            .method(Method::GET)
+            .uri("/?desktop=1")
+            .header(header::USER_AGENT, "Mozilla/5.0 (X11; Linux x86_64) WebKit")
+            .body(Body::empty())
+            .unwrap();
+        desk_req
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(SocketAddr::from((
+                [127, 0, 0, 1],
+                51111,
+            ))));
+        let desk_resp = handle_web_request(State(state.clone()), desk_req).await;
+        assert_eq!(desk_resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(header_str(&desk_resp, "location").as_deref(), Some("/"));
+        let desk_cookie = header_str(&desk_resp, "set-cookie")
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+
+        // External browser opens /.
+        let mut ext_req = Request::builder()
+            .method(Method::GET)
+            .uri("/")
+            .header(header::USER_AGENT, "Mozilla/5.0 (Macintosh; Intel Mac OS X) Safari/605.1")
+            .body(Body::empty())
+            .unwrap();
+        ext_req
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(SocketAddr::from((
+                [192, 168, 31, 77],
+                51112,
+            ))));
+        let ext_resp = handle_web_request(State(state.clone()), ext_req).await;
+        let ext_cookie = header_str(&ext_resp, "set-cookie")
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        assert!(ext_cookie.starts_with("astmora_web_sid=ws_"));
+
+        let views = state.sessions.lock().unwrap().list_views();
+        assert_eq!(views.len(), 2);
+        assert!(views.iter().any(|v| v.is_local_desktop));
+        assert!(views.iter().any(|v| !v.is_local_desktop && v.ip == "192.168.31.77"));
+
+        // Revoke all non-desktop sessions -> external browser is blocked with 403, desktop survives!
+        assert_eq!(state.sessions.lock().unwrap().revoke_all(false), 1);
+
+        let ext_api = Request::builder()
+            .method(Method::GET)
+            .uri("/api/ping")
+            .header(header::COOKIE, ext_cookie)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            handle_web_request(State(state.clone()), ext_api).await.status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let desk_api = Request::builder()
+            .method(Method::GET)
+            .uri("/api/ping")
+            .header(header::COOKIE, desk_cookie)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            handle_web_request(State(state), desk_api).await.status(),
+            StatusCode::OK
+        );
     }
 }

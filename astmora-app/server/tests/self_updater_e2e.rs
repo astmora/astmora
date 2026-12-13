@@ -27,7 +27,6 @@ use astmora_server::{
     http::{router_with_extensions, AppState},
     llm::{AcpRuntime, ApiLlmClient, LlmHub, LlmStore},
     memory::MemoryStore,
-    moralink::MoraLinkBridge,
     runtime::{CompactPolicy, Runtime, RuntimeMode},
 };
 
@@ -187,7 +186,6 @@ async fn setup_isolated_app(tmp: &Path, releases_url: &str, slots_dir: &Path) ->
     .with_runtime_mode(RuntimeMode::ConsumerApp);
 
     let browser = BrowserManager::new(paths.data_dir().to_path_buf());
-    let moralink = MoraLinkBridge::new_isolated(runtime.credentials().clone(), config.clone());
     router_with_extensions(
         AppState {
             llm,
@@ -199,7 +197,6 @@ async fn setup_isolated_app(tmp: &Path, releases_url: &str, slots_dir: &Path) ->
             config,
         },
         browser,
-        moralink,
     )
 }
 

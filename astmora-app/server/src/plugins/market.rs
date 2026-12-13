@@ -38,7 +38,7 @@ const MAX_TOTAL_COPY_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_REGISTRY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BLUEPRINT_YAML_BYTES: usize = 1024 * 1024;
 /// Kernel-provided capabilities that must never be managed by the market lifecycle.
-const INTERNAL_KERNEL_PLUGIN_IDS: &[&str] = &["session-compact", "moralink"];
+const INTERNAL_KERNEL_PLUGIN_IDS: &[&str] = &["session-compact"];
 
 /// A git lock file (or our own sync lock) older than this is treated as abandoned.
 const LOCK_STALE_SECS: u64 = 60;

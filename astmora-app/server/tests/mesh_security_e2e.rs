@@ -32,7 +32,6 @@ use astmora_server::{
     llm::{LlmHub, LlmStore},
     memory::MemoryStore,
     mesh::{MeshManager, MeshPeerContext},
-    moralink::MoraLinkBridge,
     runtime::{CompactPolicy, Runtime, RuntimeMode},
     web_access::ServerWebAccess,
 };
@@ -80,7 +79,6 @@ async fn build_test_app_with_mesh(
 
     let browser = BrowserManager::new(data_dir);
     let web_access = ServerWebAccess::new(config.clone(), dir.path());
-    let moralink = MoraLinkBridge::new(credentials, config.clone());
     let daemon = DaemonManager::new(
         config.clone(),
         dir.path().to_path_buf(),
@@ -107,7 +105,6 @@ async fn build_test_app_with_mesh(
             config,
         },
         browser,
-        moralink,
         web_access,
         daemon.clone(),
         mesh.clone(),

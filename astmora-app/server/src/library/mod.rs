@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 pub mod agents;
+pub mod doc_extract;
 pub mod doc_vault;
 pub mod embedding;
 pub mod evals;
@@ -83,8 +84,21 @@ impl LibraryEngine {
         let vault_root = vault_layout::resolve_vault_root(&data_dir);
         vault_layout::ensure_vault_scaffold(&vault_root)?;
 
-        let embedder = Embedder::from_env();
+        // Reuse the runtime's shared `MemoryEmbedder` whenever no explicit Mind-only override is set
+        // so Core Memory, Experiences, KB, and Media share ONE HTTP pool, LRU query cache, and model_key.
+        let has_mind_override = std::env::var("ASTMORA_MIND_EMBED_ENDPOINT")
+            .ok()
+            .is_some_and(|s| !s.trim().is_empty())
+            && std::env::var("ASTMORA_MIND_EMBED_MODEL")
+                .ok()
+                .is_some_and(|s| !s.trim().is_empty());
+        let embedder = if !has_mind_override && core_embedder.is_enabled() {
+            Embedder::from_core(core_embedder.clone())
+        } else {
+            Embedder::from_env()
+        };
         let store = LibraryStore::open(&db_path, embedder)?;
+        store.attach_core_memory(core_memory.clone());
         store.init_media_vault(&vault_root)?;
         for (col_id, col_name, col_desc) in [
             ("work", "工作文档", "跨项目工作文档、方案、SOP 与制度"),

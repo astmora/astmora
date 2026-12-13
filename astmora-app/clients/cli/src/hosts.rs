@@ -9,7 +9,6 @@ use base64::Engine;
 use chrono::Utc;
 use futures::future::join_all;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedEndpoint {
@@ -29,8 +28,6 @@ pub struct SavedHost {
     pub device_id: Option<String>,
     #[serde(default)]
     pub device_token: Option<String>,
-    #[serde(default)]
-    pub moralink_asset_id: Option<String>,
     #[serde(default)]
     pub last_working_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -77,16 +74,6 @@ pub struct ResolvedEndpoint {
     pub url: String,
     pub kind: String,
     pub latency_ms: u64,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct DiscoveredDaemon {
-    pub daemon_id: String,
-    pub name: String,
-    pub ip: String,
-    pub url: String,
-    pub acp_agents: Vec<String>,
-    pub moralink_asset_id: Option<String>,
 }
 
 pub fn hosts_file_path(home: &Path) -> PathBuf {
@@ -247,8 +234,8 @@ pub fn infer_endpoint_kind(url: &str) -> (&'static str, &'static str) {
     if host == "127.0.0.1" || host == "localhost" || host == "::1" {
         return ("loopback", "本机");
     }
-    if host.starts_with("10.123.45.") {
-        return ("mesh", "MoraLink");
+    if host.starts_with("100.88.") {
+        return ("mesh", "Astmora Mesh");
     }
     if host.starts_with("192.168.") || host.starts_with("10.") {
         return ("lan", "局域网");
@@ -359,7 +346,6 @@ pub async fn pair_and_save_host(
             endpoints: Vec::new(),
             device_id: None,
             device_token: None,
-            moralink_asset_id: None,
             last_working_url: None,
             node_id: Some(parsed.node_id),
             hub_url: Some(parsed.hub_url),
@@ -410,7 +396,6 @@ pub async fn pair_and_save_host(
             .await
             .map_err(|e| format!("解析配对响应失败：{e}"))?;
 
-        let info_opt = fetch_daemon_info(&best.url).await.ok();
         let endpoints: Vec<SavedEndpoint> = exch
             .endpoints
             .into_iter()
@@ -438,7 +423,6 @@ pub async fn pair_and_save_host(
             endpoints,
             device_id: Some(exch.device_id),
             device_token: Some(exch.device_token),
-            moralink_asset_id: info_opt.and_then(|i| i.moralink_asset_id),
             last_working_url: Some(best.url),
             node_id: None,
             hub_url: None,
@@ -493,7 +477,6 @@ pub async fn pair_and_save_host(
             endpoints,
             device_id: None,
             device_token: None,
-            moralink_asset_id: info.and_then(|i| i.moralink_asset_id),
             last_working_url: Some(clean),
             node_id: None,
             hub_url: None,
@@ -554,9 +537,6 @@ pub async fn refresh_host_endpoints(home: &Path, host_id: &str, working_url: &st
         host.endpoints = updated;
     }
     host.last_working_url = Some(working_url.to_owned());
-    if info.moralink_asset_id.is_some() {
-        host.moralink_asset_id = info.moralink_asset_id;
-    }
     host.updated_at = Utc::now().to_rfc3339();
     let _ = save_host_store(home, &store);
 }
@@ -576,90 +556,6 @@ pub fn record_mesh_ping(home: &Path, host_id: &str, path_kind: &str, rtt_ms: u64
     host.last_rtt_ms = Some(rtt_ms);
     host.updated_at = Utc::now().to_rfc3339();
     let _ = save_host_store(home, &store);
-}
-
-pub async fn discover_moralink_daemons(local_base: &str) -> Result<Vec<DiscoveredDaemon>, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(1800))
-        .build()
-        .map_err(|e| format!("初始化探测客户端失败：{e}"))?;
-    let clean_base = local_base.trim().trim_end_matches('/');
-    let resp = client
-        .get(format!("{clean_base}/api/devices"))
-        .send()
-        .await
-        .map_err(|e| format!("无法查询本机设备列表 {clean_base}/api/devices：{e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("查询设备列表返回 HTTP {}", resp.status()));
-    }
-    let body: Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("解析设备列表失败：{e}"))?;
-    let devices = body
-        .get("devices")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-
-    let mut targets: Vec<(String, String, Option<String>)> = Vec::new();
-    for dev in devices {
-        let online = dev.get("online").and_then(Value::as_bool).unwrap_or(false);
-        let id = dev.get("id").and_then(Value::as_str).unwrap_or("");
-        let kind = dev.get("kind").and_then(Value::as_str).unwrap_or("");
-        if !online || !id.starts_with("ml:") || kind == "android" {
-            continue;
-        }
-        let ip = dev
-            .get("device_address")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
-        if ip.is_empty() {
-            continue;
-        }
-        let name = dev
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or(ip)
-            .to_owned();
-        if !targets.iter().any(|(_, existing_ip, _)| existing_ip == ip) {
-            targets.push((name, ip.to_owned(), Some(id.to_owned())));
-        }
-    }
-
-    let probe_client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(1200))
-        .build()
-        .map_err(|e| format!("初始化探测客户端失败：{e}"))?;
-
-    let futs = targets.into_iter().map(|(fallback_name, ip, asset_id)| {
-        let c = probe_client.clone();
-        async move {
-            let url = format!("http://{ip}:8000");
-            let resp = c.get(format!("{url}/api/daemon/info")).send().await.ok()?;
-            if !resp.status().is_success() {
-                return None;
-            }
-            let info = resp.json::<DaemonInfoView>().await.ok()?;
-            Some(DiscoveredDaemon {
-                daemon_id: info.daemon_id,
-                name: if info.name.is_empty() {
-                    fallback_name
-                } else {
-                    info.name
-                },
-                ip,
-                url,
-                acp_agents: info.acp_agents,
-                moralink_asset_id: info.moralink_asset_id.or(asset_id),
-            })
-        }
-    });
-
-    let mut found: Vec<DiscoveredDaemon> = join_all(futs).await.into_iter().flatten().collect();
-    found.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(found)
 }
 
 fn percent_decode(raw: &str) -> String {
@@ -759,7 +655,7 @@ mod tests {
             SavedEndpoint {
                 url: format!("http://127.0.0.1:{}", addr.port()),
                 kind: "mesh".into(),
-                label: "MoraLink".into(),
+                label: "Astmora Mesh".into(),
             },
         ];
 
@@ -783,7 +679,6 @@ mod tests {
                 endpoints: vec![],
                 device_id: None,
                 device_token: None,
-                moralink_asset_id: None,
                 last_working_url: None,
                 node_id: Some(node_id.into()),
                 hub_url: Some("https://hub.example.com".into()),

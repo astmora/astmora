@@ -1,5 +1,5 @@
 //! Unified Mesh Network Management:
-//! - MoraLink-inspired Exit Node (Exit Server advertisement + TUN-less SOCKS5/HTTP split proxy)
+//! - Exit Node (Exit Server advertisement + TUN-less SOCKS5/HTTP split proxy)
 //! - SD-WAN Subnet Router (advertise local physical LAN subnets + auto-accept remote subnets via proxy)
 //! - Persistent Jump Rules (TCP port forwards & dedicated per-node SOCKS5/HTTP LAN jump proxies)
 
@@ -53,6 +53,10 @@ pub struct ExitNetworkConfig {
     /// Enable this host's local TUN-less mixed SOCKS5 + HTTP Exit/Subnet proxy.
     #[serde(default)]
     pub exit_proxy_enabled: bool,
+    /// Enable Root L3 TUN transparent smart-exit takeover (occupies zero Android VPN slots;
+    /// uses `smoltcp` + anti-pollution Split DNS + Linux Netlink policy routing on `astmora0`).
+    #[serde(default)]
+    pub tun_exit_enabled: bool,
     /// Local bind host for the Exit Proxy (`127.0.0.1` or `0.0.0.0`).
     #[serde(default = "default_local_bind")]
     pub exit_proxy_bind: String,
@@ -84,6 +88,7 @@ impl Default for ExitNetworkConfig {
             accept_routes: true,
             allow_jump_lan: true,
             exit_proxy_enabled: false,
+            tun_exit_enabled: false,
             exit_proxy_bind: default_local_bind(),
             exit_proxy_port: default_exit_proxy_port(),
             exit_node_id: None,
@@ -116,6 +121,8 @@ pub struct ExitNetworkPatch {
     pub allow_jump_lan: Option<bool>,
     #[serde(default)]
     pub exit_proxy_enabled: Option<bool>,
+    #[serde(default)]
+    pub tun_exit_enabled: Option<bool>,
     #[serde(default)]
     pub exit_proxy_bind: Option<String>,
     #[serde(default)]
@@ -258,6 +265,10 @@ pub struct MeshNetworkStatusView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proxy_addr: Option<String>,
     pub proxy_traffic: TrafficSnapshot,
+    pub tun_exit_active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tun_exit_error: Option<String>,
+    pub tun_exit_traffic: TrafficSnapshot,
     pub inbound_traffic: TrafficSnapshot,
     pub local_physical_subnets: Vec<String>,
     pub available_exit_nodes: Vec<ExitNodeCandidateView>,
@@ -318,6 +329,7 @@ pub struct MeshNetworkManager {
     persisted: RwLock<MeshNetworkPersisted>,
     server_policy: Arc<RwLock<ForwardServerPolicy>>,
     inbound_counters: Arc<TrafficCounters>,
+    tun_exit_counters: Arc<TrafficCounters>,
     exit_router: Arc<RwLock<ExitProxyRouter>>,
     exit_proxy: Mutex<Option<ActiveExitProxy>>,
     exit_last_error: RwLock<Option<String>>,
@@ -464,6 +476,7 @@ impl MeshNetworkManager {
             persisted: RwLock::new(persisted),
             server_policy,
             inbound_counters: Arc::new(TrafficCounters::default()),
+            tun_exit_counters: Arc::new(TrafficCounters::default()),
             exit_router,
             exit_proxy: Mutex::new(None),
             exit_last_error: RwLock::new(None),
@@ -491,6 +504,34 @@ impl MeshNetworkManager {
             Arc::clone(&self.server_policy),
             Arc::clone(&self.inbound_counters),
         )
+    }
+
+    pub fn exit_router(&self) -> Arc<RwLock<ExitProxyRouter>> {
+        Arc::clone(&self.exit_router)
+    }
+
+    pub fn tun_exit_enabled(&self) -> bool {
+        self.persisted
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .exit
+            .tun_exit_enabled
+    }
+
+    pub fn set_tun_exit_enabled_persisted(&self, enabled: bool) {
+        let mut guard = self.persisted.write().unwrap_or_else(|e| e.into_inner());
+        if guard.exit.tun_exit_enabled != enabled {
+            guard.exit.tun_exit_enabled = enabled;
+            self.save_persisted(&guard);
+        }
+    }
+
+    pub fn tun_exit_counters(&self) -> Arc<TrafficCounters> {
+        Arc::clone(&self.tun_exit_counters)
+    }
+
+    pub fn local_physical_cidrs(&self) -> Vec<Ipv4Cidr> {
+        detect_local_physical_subnets()
     }
 
     /// Populates `DeviceCapabilitiesDto.extra` with live exit-node and subnet-router flags.
@@ -549,6 +590,9 @@ impl MeshNetworkManager {
         }
         if let Some(v) = patch.exit_proxy_enabled {
             next.exit_proxy_enabled = v;
+        }
+        if let Some(v) = patch.tun_exit_enabled {
+            next.tun_exit_enabled = v;
         }
         if let Some(bind) = patch.exit_proxy_bind {
             next.exit_proxy_bind = normalize_bind_host(&bind)?;
@@ -1084,6 +1128,8 @@ impl MeshNetworkManager {
         mesh_ready: bool,
         self_node_id: &str,
         nodes: &[NodeSummary],
+        tun_exit_active: bool,
+        tun_exit_error: Option<String>,
     ) -> MeshNetworkStatusView {
         let persisted = self
             .persisted
@@ -1163,6 +1209,7 @@ impl MeshNetworkManager {
             })
             .collect();
 
+        let tun_exit_traffic = self.tun_exit_counters.snapshot();
         let last_error = self
             .exit_last_error
             .read()
@@ -1180,6 +1227,9 @@ impl MeshNetworkManager {
             proxy_active,
             proxy_addr,
             proxy_traffic,
+            tun_exit_active,
+            tun_exit_error,
+            tun_exit_traffic,
             inbound_traffic,
             local_physical_subnets,
             available_exit_nodes,
@@ -1246,5 +1296,22 @@ mod tests {
             caps.extra.get("advertise_routes"),
             Some(&json!(["192.168.2.0/24"]))
         );
+
+        // Toggle Root transparent TUN exit mode cleanly without mutating hub capabilities
+        assert!(!mgr.tun_exit_enabled());
+        let caps_changed = mgr
+            .update_exit_config(
+                ExitNetworkPatch {
+                    tun_exit_enabled: Some(true),
+                    ..Default::default()
+                },
+                &self_id,
+            )
+            .unwrap();
+        assert!(!caps_changed);
+        assert!(mgr.tun_exit_enabled());
+
+        mgr.set_tun_exit_enabled_persisted(false);
+        assert!(!mgr.tun_exit_enabled());
     }
 }

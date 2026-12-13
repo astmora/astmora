@@ -63,6 +63,8 @@ pub struct SessionSyncStatus {
     pub synced_docs: usize,
 }
 
+type SessionSyncLockMap = Arc<StdMutex<HashMap<(String, String), Arc<AsyncMutex<()>>>>>;
+
 #[derive(Clone)]
 pub struct SessionSyncService {
     store: MindStore,
@@ -70,7 +72,7 @@ pub struct SessionSyncService {
     sessions: SessionStore,
     archive: ArchiveStore,
     vault_dir: PathBuf,
-    locks: Arc<StdMutex<HashMap<(String, String), Arc<AsyncMutex<()>>>>>,
+    locks: SessionSyncLockMap,
 }
 
 impl SessionSyncService {
@@ -256,7 +258,7 @@ impl SessionSyncService {
                 &title,
                 &markdown,
                 &source_path,
-                "imported",
+                "session",
                 &[],
             )
             .await?;
@@ -565,28 +567,9 @@ struct TurnBlock {
 }
 
 fn strip_internal_xml_blocks(raw: &str) -> String {
-    let mut text = raw.to_owned();
-    for tag in [
-        "memory-recall",
-        "kb-hints",
-        "system-reminder",
-        "context-hints",
-    ] {
-        let open = format!("<{tag}>");
-        let close = format!("</{tag}>");
-        loop {
-            let Some(start) = text.find(&open) else {
-                break;
-            };
-            if let Some(end_rel) = text[start..].find(&close) {
-                let end = start + end_rel + close.len();
-                text.replace_range(start..end, "");
-            } else {
-                break;
-            }
-        }
-    }
-    text.trim().to_owned()
+    astmora_core::memory::strip_injected_memory_blocks(raw)
+        .trim()
+        .to_owned()
 }
 
 fn summarize_tool_row(row: &HistoryRow) -> String {

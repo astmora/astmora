@@ -323,21 +323,6 @@ impl AppsStore {
                 pinned: 0,
                 order: 2,
             },
-            SeedItem {
-                id: "app_moralink",
-                group: "grp_workspace",
-                title: "MoraLink 控制台",
-                subtitle: "零信任跨端设备与内网",
-                kind: "web",
-                target: "http://127.0.0.1:16889",
-                lan_url: "http://127.0.0.1:16889",
-                open_mode: "embed",
-                icon_kind: "lucide",
-                icon_value: "radar",
-                accent: "#10b981",
-                pinned: 1,
-                order: 3,
-            },
         ];
 
         for item in items {

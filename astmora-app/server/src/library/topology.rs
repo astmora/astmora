@@ -281,7 +281,20 @@ impl MindStore {
         include_historical: bool,
         limit_per_layer: usize,
     ) -> Result<MindGraphOverview, String> {
-        self.graph_overview_with_core(scope_filter, include_historical, limit_per_layer, &[], &[])
+        let core_records = self
+            .core_memory()
+            .and_then(|cm| {
+                cm.list_records(scope_filter, include_historical, limit_per_layer.clamp(10, 200))
+                    .ok()
+            })
+            .unwrap_or_default();
+        self.graph_overview_with_core(
+            scope_filter,
+            include_historical,
+            limit_per_layer,
+            &core_records,
+            &[],
+        )
     }
 
     /// Build the unified Mind Graph combining legacy `mem_items` (if any), active/historical
@@ -985,7 +998,7 @@ impl MindStore {
                 continue;
             }
             let mut sorted_m = members.clone();
-            sorted_m.sort_by(|a, b| b.degree.cmp(&a.degree));
+            sorted_m.sort_by_key(|m| std::cmp::Reverse(m.degree));
             let label = sorted_m
                 .iter()
                 .find(|m| m.layer == "entity")
@@ -1014,7 +1027,7 @@ impl MindStore {
                 top_nodes,
             });
         }
-        communities.sort_by(|a, b| b.size.cmp(&a.size));
+        communities.sort_by_key(|c| std::cmp::Reverse(c.size));
 
         // Identify Surprising Bridges (cross-community or cross-layer Memory<->KB links)
         let mut surprising_bridges = Vec::new();

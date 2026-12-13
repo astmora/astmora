@@ -24,6 +24,8 @@ pub struct DocsRebuildReport {
     pub scanned: usize,
     pub added_or_updated: usize,
     pub unchanged: usize,
+    #[serde(default)]
+    pub removed: usize,
     pub errors: Vec<String>,
 }
 
@@ -278,6 +280,8 @@ pub async fn rebuild_docs_from_disk(store: &MindStore, data_dir: &Path) -> DocsR
     let mut md_files = Vec::new();
     collect_vault_doc_files(&root, &mut md_files);
     md_files.sort();
+    let mut live_rel_paths: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(md_files.len());
 
     for path in md_files {
         let rel = path
@@ -292,6 +296,7 @@ pub async fn rebuild_docs_from_disk(store: &MindStore, data_dir: &Path) -> DocsR
         if is_private_rel_path(&rel) || is_archive_rel_path(&rel) {
             continue;
         }
+        live_rel_paths.insert(rel.clone());
         report.scanned += 1;
         let Ok(raw) = std::fs::read_to_string(&path) else {
             report
@@ -338,12 +343,17 @@ pub async fn rebuild_docs_from_disk(store: &MindStore, data_dir: &Path) -> DocsR
                 }
             }
         };
+        let col_scope = if let Some(p) = parsed.collection_id.strip_prefix("project:") {
+            format!("workspace:{p}")
+        } else {
+            "user".to_owned()
+        };
 
         let _ = store.ensure_collection(
             &parsed.collection_id,
             &col_label,
             "Vault Markdown 真源文档集合",
-            "user",
+            &col_scope,
             &root.display().to_string(),
             false,
         );
@@ -385,6 +395,35 @@ pub async fn rebuild_docs_from_disk(store: &MindStore, data_dir: &Path) -> DocsR
                 }
             }
             Err(e) => report.errors.push(format!("{rel}: {e}")),
+        }
+    }
+
+    // Reconcile deletions & renames: remove ghost Vault-backed documents whose `.md` no longer
+    // exists on disk (never touches `agent-sessions`, `experiences`, `distilled`, or external sync dirs).
+    if let Ok(existing_docs) = store.list_documents(None, false) {
+        for doc in existing_docs {
+            if !is_managed_doc_collection(&doc.collection_id) || doc.authority == "distilled" {
+                continue;
+            }
+            let norm = doc
+                .source_path
+                .trim()
+                .trim_start_matches('/')
+                .replace('\\', "/");
+            let is_vault_tracked = norm.ends_with(".md")
+                && (norm.starts_with("projects/")
+                    || norm.starts_with("work/")
+                    || norm.starts_with("knowledge/")
+                    || norm.starts_with("life/"));
+            if !is_vault_tracked {
+                continue;
+            }
+            if !live_rel_paths.contains(&norm)
+                && !root.join(&norm).is_file()
+                && store.delete_document(&doc.id).is_ok()
+            {
+                report.removed += 1;
+            }
         }
     }
 
@@ -481,7 +520,7 @@ pub(crate) fn strip_frontmatter(raw: &str) -> &str {
 }
 
 pub(crate) fn yaml_scalar(s: &str) -> String {
-    let clean = s.replace('\r', " ").replace('\n', " ").trim().to_owned();
+    let clean = s.replace(['\r', '\n'], " ").trim().to_owned();
     if clean.is_empty()
         || clean.contains([':', '#', '[', ']', '{', '}', ',', '"', '\''])
         || clean.starts_with(['-', '?', '*', '&', '!', '%', '@', '`'])

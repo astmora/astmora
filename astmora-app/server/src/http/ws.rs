@@ -21,7 +21,6 @@ use crate::{
     devices::{DeviceCapabilities, DeviceConnectionGuard},
     domain::{SessionEngine, MAIN_SESSION_ID},
     llm::{AcpAgentInfo, AcpEvent, AcpTurnOutcome},
-    moralink::{parse_moralink_asset_id, MoraLinkBridge},
     runtime::{
         BroadcastEvent, McpBridgeContext, McpBridgeResponse, Runtime, RuntimeEvent, TurnRequest,
     },
@@ -235,7 +234,6 @@ pub async fn ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
     Extension(browser): Extension<BrowserManager>,
-    Extension(moralink): Extension<MoraLinkBridge>,
     Extension(replay_hub): Extension<Arc<RunReplayHub>>,
     groups: Option<Extension<crate::groups::GroupManager>>,
     mesh_peer: Option<Extension<crate::mesh::MeshPeerContext>>,
@@ -255,7 +253,7 @@ pub async fn ws_handler(
     };
     ws.on_upgrade(move |socket| {
         handle_socket(
-            socket, state, browser, moralink, replay_hub, groups, mesh_peer, peer_ip,
+            socket, state, browser, replay_hub, groups, mesh_peer, peer_ip,
         )
     })
 }
@@ -264,7 +262,6 @@ async fn handle_socket(
     socket: WebSocket,
     state: AppState,
     browser: BrowserManager,
-    moralink: MoraLinkBridge,
     replay_hub: Arc<RunReplayHub>,
     groups: Option<crate::groups::GroupManager>,
     mesh_peer: Option<crate::mesh::MeshPeerContext>,
@@ -435,12 +432,14 @@ async fn handle_socket(
                                     &event,
                                     RuntimeEvent::ApprovalRequired {
                                         risk,
+                                        approval_key,
                                         category,
                                         source,
                                         ..
                                     } if bus_for_fwd.should_intercept_approval(
                                         &agent_id,
                                         *risk,
+                                        Some(approval_key.as_str()),
                                         category.as_deref(),
                                         source.as_deref(),
                                     )
@@ -500,12 +499,14 @@ async fn handle_socket(
                                 &event,
                                 RuntimeEvent::ApprovalRequired {
                                     risk,
+                                    approval_key,
                                     category,
                                     source,
                                     ..
                                 } if bus_for_fwd.should_intercept_approval(
                                     &agent_id,
                                     *risk,
+                                    Some(approval_key.as_str()),
                                     category.as_deref(),
                                     source.as_deref(),
                                 )
@@ -652,6 +653,25 @@ async fn handle_socket(
                                 break;
                             }
                         }
+                        Ok(BusSignal::VoiceCall { event, call }) => {
+                            let frame = json!({
+                                "type": "voice_call",
+                                "event": event,
+                                "call": call,
+                            });
+                            if bus_out.send(frame.to_string()).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(BusSignal::DeviceControl { payload }) => {
+                            let frame = json!({
+                                "type": "device_control",
+                                "payload": payload,
+                            });
+                            if bus_out.send(frame.to_string()).is_err() {
+                                break;
+                            }
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                             let notice_ping = json!({ "type": "service_notices" });
                             let choice_ping = json!({ "type": "choice" });
@@ -691,7 +711,6 @@ async fn handle_socket(
                 if let Ok(value) = serde_json::from_str::<Value>(text.as_str()) {
                     handle_client_frame(
                         &state,
-                        &moralink,
                         &replay_hub,
                         mesh_peer.as_ref(),
                         peer_ip.as_deref(),
@@ -724,7 +743,6 @@ async fn handle_socket(
 
 async fn handle_client_frame(
     state: &AppState,
-    moralink: &MoraLinkBridge,
     replay_hub: &Arc<RunReplayHub>,
     mesh_peer: Option<&crate::mesh::MeshPeerContext>,
     peer_ip: Option<&str>,
@@ -1497,12 +1515,6 @@ async fn handle_client_frame(
             } else {
                 None
             };
-            if let Some(asset_id) = current_acp_device
-                .as_deref()
-                .and_then(parse_moralink_asset_id)
-            {
-                let _ = moralink.list_acp_agents(asset_id, false).await;
-            }
             let available: Vec<Value> = state
                 .runtime
                 .list_acp_agents_for_device(current_acp_device.as_deref())
@@ -1578,13 +1590,6 @@ async fn handle_client_frame(
                     .await
                 {
                     Ok(updated) => {
-                        if let Some(asset_id) = updated
-                            .target_device
-                            .as_deref()
-                            .and_then(parse_moralink_asset_id)
-                        {
-                            let _ = moralink.list_acp_agents(asset_id, false).await;
-                        }
                         let available = state
                             .runtime
                             .list_acp_agents_for_device(updated.target_device.as_deref());

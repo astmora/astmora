@@ -785,14 +785,14 @@ async fn bench_5_live_qwen3_hard_suite() {
     let db_path = dir.path().join("live_library.db");
     let store = MindStore::open(&db_path, embedder.clone()).unwrap();
     store.ensure_collection("project:astmora", "Astmora", "", "user", "", false).unwrap();
-    store.ensure_collection("project:moralink", "MoraLink", "", "user", "", false).unwrap();
+    store.ensure_collection("project:meshnode", "MeshNode", "", "user", "", false).unwrap();
     store.ensure_collection("work", "工作文档", "", "user", "", false).unwrap();
     store.ensure_collection("default", "技术学习", "", "user", "", false).unwrap();
 
     // --- PART A: Hard Personal & Engineering Memory (32 memories including hard same-domain distractors & temporal updates) ---
     let mem_seeds: Vec<(&str, &str, &str, &str)> = vec![
         ("m_astmora_ports", "workspace:astmora", "semantic", "Astmora 服务端 API 监听 8000 端口，独立 Web 工作台监听 3000 端口。"),
-        ("m_moralink_ports", "workspace:moralink", "semantic", "MoraLink 信令中继服务监听 16890 端口，发布中心服务监听 16895 端口。"),
+        ("m_meshnode_ports", "workspace:meshnode", "semantic", "MeshNode 信令中继服务监听 16890 端口，发布中心服务监听 16895 端口。"),
         ("m_billing_ports", "workspace:billing", "semantic", "Billing 结算网关 gRPC 端口是 9443，指标暴露在 9102 端口。"),
         ("m_android_device", "workspace:astmora", "procedural", "Android 真机调试与安装必须使用小米测试机 Xiaomi 12S Pro (10.123.45.11)，严禁碰用户主力机 OPPO PKU110。"),
         ("m_prod_rule", "workspace:astmora", "procedural", "绝不在生产机器 10.123.45.6 上直接修改业务代码或手写数据库，一律经 Dev 构建验绿后灰度晋升。"),
@@ -806,12 +806,12 @@ async fn bench_5_live_qwen3_hard_suite() {
         ("m_coffee_pref", "user", "semantic", "用户每天早上习惯喝不加糖的冰美式，下午三点后不再摄入咖啡因以免失眠。"),
         ("m_diet_allergy", "user", "semantic", "用户对芒果和贝类海鲜过敏，外出聚餐和点外卖时需要明确避开。"),
         ("m_backup_time", "workspace:ops", "semantic", "家庭 NAS 的 Restic 加密增量备份每天凌晨 03:30 自动同步到异地对象存储。"),
-        ("m_vpn_subnet", "workspace:moralink", "semantic", "个人设备 P2P 组网虚拟子网统一规划在 10.123.45.0/24 网段，无需内核 TUN 驱动。"),
+        ("m_vpn_subnet", "workspace:meshnode", "semantic", "个人设备 P2P 组网虚拟子网统一规划在 10.123.45.0/24 网段，无需内核 TUN 驱动。"),
         // Distractors in similar domains
         ("m_dist_1", "workspace:astmora", "semantic", "Astmora 前端使用 React 19、Tailwind CSS 与 TanStack Query 构建单页应用。"),
         ("m_dist_2", "workspace:astmora", "semantic", "Tauri 桌面端打包发布版需要开启 custom-protocol 特性以嵌入静态资源。"),
-        ("m_dist_3", "workspace:moralink", "semantic", "MoraLink Windows 节点支持 UI Automation 控件树采集与后台点击操控。"),
-        ("m_dist_4", "workspace:moralink", "semantic", "MoraLink Android 端利用虚拟显示器实现熄屏状态下的独立应用自动化。"),
+        ("m_dist_3", "workspace:meshnode", "semantic", "MeshNode Windows 节点支持 UI Automation 控件树采集与后台点击操控。"),
+        ("m_dist_4", "workspace:meshnode", "semantic", "MeshNode Android 端利用虚拟显示器实现熄屏状态下的独立应用自动化。"),
         ("m_dist_5", "workspace:ops", "semantic", "Prometheus 指标采集间隔设定为 15 秒，保留周期 30 天。"),
         ("m_dist_6", "workspace:ops", "semantic", "Nginx 边缘反代强制启用 TLS 1.3 与 HTTP/2，旧版 TLS 1.0/1.1 已彻底禁用。"),
         ("m_dist_7", "user", "semantic", "主力开发编辑器偏好 Neovim 搭配 rust-analyzer 进行 Rust 源码阅读。"),
@@ -967,13 +967,13 @@ async fn bench_5_live_qwen3_hard_suite() {
     let kb_seeds: Vec<(&str, &str, &str, &str, &str)> = vec![
         ("kb_astmora_deploy", "project:astmora", "Astmora 双机发布流程", "projects/astmora/docs/deploy-runbook.md",
          "# Astmora 双机发布流程\n\n## 构建与校验\n先在开发机执行 pnpm run build 并 touch build.rs，运行 deploy-dev 与 verify-dev 5/5 全绿。\n\n## 灰度晋升与回滚\n使用 promote-prod 推送至生产节点，内建 60 秒健康看门狗，异常自动回滚上一版本二进制。\n"),
-        ("kb_moralink_deploy", "project:moralink", "MoraLink 节点发布流程", "projects/moralink/docs/deploy-runbook.md",
-         "# MoraLink 节点发布流程\n\n## 多端打包\n构建 Linux/Windows/Android 三端安装包后上传至 184:16895 自托管发布中心。\n\n## 热更新校验\n客户端启动后比对 SHA-256 签名并在空闲窗口静默替换二进制。\n"),
+        ("kb_meshnode_deploy", "project:meshnode", "MeshNode 节点发布流程", "projects/meshnode/docs/deploy-runbook.md",
+         "# MeshNode 节点发布流程\n\n## 多端打包\n构建 Linux/Windows/Android 三端安装包后上传至 184:16895 自托管发布中心。\n\n## 热更新校验\n客户端启动后比对 SHA-256 签名并在空闲窗口静默替换二进制。\n"),
         ("kb_astmora_sandbox", "project:astmora", "操作系统级执行沙箱设计", "projects/astmora/docs/sandbox-arch.md",
          "# 操作系统级执行沙箱设计\n\n## Linux Landlock\n通过 Landlock LSM 限制子进程仅可读写工作区白名单路径，阻断越权文件访问。\n\n## macOS Seatbelt 与 Windows Job Object\n在 macOS 上生成临时 Seatbelt profile，在 Windows 上绑定 Job Object 限制进程树与内存上限。\n"),
         ("kb_astmora_triad", "project:astmora", "Triad 三角色自优化架构", "projects/astmora/docs/triad-loop.md",
          "# Triad 三角色自优化架构\n\n## 角色职责\n审校者复盘历史会话并提出改进提案，守门者审核风险边界与最小改动原则，实作者在独立 git worktree 编码并运行真实测试。\n\n## 熔断与晋升\n连续失败 3 次触发熔断保护，验证通过的提案可晋升为经验卡、代码补丁或插件新版本。\n"),
-        ("kb_moralink_p2p", "project:moralink", "无 TUN 用户态 QUIC 组网原理", "projects/moralink/docs/quic-mesh.md",
+        ("kb_meshnode_p2p", "project:meshnode", "无 TUN 用户态 QUIC 组网原理", "projects/meshnode/docs/quic-mesh.md",
          "# 无 TUN 用户态 QUIC 组网原理\n\n## 零信任身份\n每个节点生成本地 Ed25519 密钥对，经 Hub 交换公网候选地址并完成 NAT 打洞直连，失败自动降级中继。\n\n## 端口转发\n通过用户态多路复用流直接代理 TCP/UDP，免 root 权限、免安装虚拟网卡驱动。\n"),
         ("kb_work_incident", "work", "SQLite 锁冲突事故复盘", "work/incidents/sqlite-lock-postmortem.md",
          "# SQLite 锁冲突事故复盘\n\n## 根因分析\n导入大体积 PDF 资料库时同步持有主库写锁，导致前台对话写入超时。\n\n## 整改措施\n将文档与媒体索引彻底拆分到独立 library.db，并统一设置 WAL 模式与 5000ms busy_timeout。\n"),
@@ -999,12 +999,12 @@ async fn bench_5_live_qwen3_hard_suite() {
     let kb_queries: Vec<(&str, &str, Option<&str>, &str)> = vec![
         ("kq1", "how does Astmora isolate child processes on Linux macOS and Windows", None, "kb_astmora_sandbox"),
         ("kq2", "三角色自进化连续报错多少次会熔断", None, "kb_astmora_triad"),
-        ("kq3", "不需要 root 权限和虚拟网卡怎么实现跨网段点对点穿透", None, "kb_moralink_p2p"),
+        ("kq3", "不需要 root 权限和虚拟网卡怎么实现跨网段点对点穿透", None, "kb_meshnode_p2p"),
         ("kq4", "导入大文档卡住前台聊天的问题当时是怎么定位和解决的", None, "kb_work_incident"),
         ("kq5", "在异步运行时里跑耗时的同步锁操作要注意什么", None, "kb_rust_async"),
         // Cross-project disambiguation using collection_id!
         ("kq6", "生产发布和回滚怎么校验", Some("project:astmora"), "kb_astmora_deploy"),
-        ("kq7", "客户端更新包上传和静默替换流程", Some("project:moralink"), "kb_moralink_deploy"),
+        ("kq7", "客户端更新包上传和静默替换流程", Some("project:meshnode"), "kb_meshnode_deploy"),
         ("kq8", "如何避免容器以 root 权限启动并锁定只读根文件系统", None, "kb_k8s_sec"),
         ("kq9", "怎样回收集群里浪费的 CPU 内存配额降本", None, "kb_k8s_cost"),
     ];
@@ -1065,12 +1065,12 @@ async fn bench_5_live_qwen3_hard_suite() {
         })
         .await
         .unwrap();
-    let live_path_moralink = store
+    let live_path_meshnode = store
         .search_kb(&KnowledgeSearchRequest {
             scope: hub_scope.clone(),
             query: "发布流程和热更新校验".to_owned(),
             collection_id: None,
-            path_prefix: Some("projects/moralink/".to_owned()),
+            path_prefix: Some("projects/meshnode/".to_owned()),
             limit: 3,
         })
         .await
@@ -1078,15 +1078,15 @@ async fn bench_5_live_qwen3_hard_suite() {
     let live_path_scoping_ok = live_path_astmora
         .first()
         .is_some_and(|h| h.doc_id == kb_id_by_tag["kb_astmora_deploy"])
-        && live_path_moralink
+        && live_path_meshnode
             .first()
-            .is_some_and(|h| h.doc_id == kb_id_by_tag["kb_moralink_deploy"])
+            .is_some_and(|h| h.doc_id == kb_id_by_tag["kb_meshnode_deploy"])
         && live_path_astmora
             .iter()
             .all(|h| h.collection_id == "project:astmora")
-        && live_path_moralink
+        && live_path_meshnode
             .iter()
-            .all(|h| h.collection_id == "project:moralink");
+            .all(|h| h.collection_id == "project:meshnode");
 
     // KB hard abstention test
     let kb_abstentions = [

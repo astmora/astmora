@@ -12,8 +12,45 @@ use crate::{
 
 pub const INTERNAL_HUB_GATEKEEPER_KEY: &str = "hub_gatekeeper_policy";
 pub const INTERNAL_HUB_AUTONOMY_KEY: &str = "hub_autonomy_policy";
-pub const INTERNAL_HUB_AUTONOMY_STATE_KEY: &str = "hub_autonomy_state";
 const MAX_DECISION_RECORDS: usize = 500;
+
+/// Single source of truth for non-overridable Hub approval security red lines.
+/// Used identically by both gatekeeper interception (`should_intercept_approval`) and
+/// tool execution (`exec_decide_approval`) so no approval can slip through a mismatched guard.
+pub fn approval_red_line_reason(
+    policy: &HubGatekeeperPolicy,
+    agent_id: &str,
+    risk: RiskLevel,
+    approval_key: Option<&str>,
+    category: Option<&str>,
+    source: Option<&str>,
+) -> Option<&'static str> {
+    if agent_id == astmora_core::domain::HUB_AGENT_ID {
+        return Some("security red line: hub cannot self-approve");
+    }
+    if source.is_some_and(|s| {
+        s.eq_ignore_ascii_case("mesh_e2ee") || s.eq_ignore_ascii_case("mesh_control")
+    }) {
+        return Some("security red line: mesh/remote control approvals require human decision");
+    }
+    if category.is_some_and(|c| {
+        c.eq_ignore_ascii_case("credential")
+            || c.eq_ignore_ascii_case("credentials")
+            || c.eq_ignore_ascii_case("remote_control")
+    }) {
+        return Some("security red line: credential and remote_control requests require human decision");
+    }
+    if approval_key
+        .map(str::trim)
+        .is_some_and(|k| k.to_ascii_lowercase().starts_with("credential:"))
+    {
+        return Some("security red line: protected credential requests require human decision");
+    }
+    if risk == RiskLevel::Critical || risk > policy.max_auto_approve_risk {
+        return Some("security red line: risk level exceeds max auto-approve tier");
+    }
+    None
+}
 
 pub fn seed_balanced_if_unset(config: &ConfigStore) -> HubGatekeeperPolicy {
     HubDecisionStore::seed_balanced_if_unset(config)
@@ -39,24 +76,8 @@ fn default_self_heal_cooldown_secs() -> u64 {
     900
 }
 
-fn default_tactical_interval_secs() -> u64 {
-    1_800
-}
-
-fn default_reflect_interval_secs() -> u64 {
-    21_600
-}
-
-fn default_explore_interval_secs() -> u64 {
-    86_400
-}
-
 fn default_cycle_timeout_secs() -> u64 {
     300
-}
-
-fn default_max_daily_cycles() -> usize {
-    24
 }
 
 fn default_true_bool() -> bool {
@@ -149,7 +170,7 @@ impl HubGatekeeperPolicy {
     }
 }
 
-/// Autonomous strategic-brain loop policy governing `intelligence-hub` proactive cycles.
+/// Autonomous policy governing `intelligence-hub` background loops, models, and safety rails.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HubAutonomyPolicy {
     pub enabled: bool,
@@ -157,33 +178,16 @@ pub struct HubAutonomyPolicy {
     pub sensor_interval_secs: u64,
     #[serde(default = "default_self_heal_cooldown_secs")]
     pub self_heal_cooldown_secs: u64,
-    #[serde(default = "default_tactical_interval_secs")]
-    pub tactical_interval_secs: u64,
-    #[serde(default = "default_reflect_interval_secs")]
-    pub reflect_interval_secs: u64,
-    #[serde(default = "default_explore_interval_secs")]
-    pub explore_interval_secs: u64,
     #[serde(default = "default_cycle_timeout_secs")]
     pub cycle_timeout_secs: u64,
-    #[serde(default = "default_max_daily_cycles")]
-    pub max_daily_cycles: usize,
-    #[serde(default = "default_true_bool")]
-    pub allow_web_exploration: bool,
     #[serde(default = "default_true_bool")]
     pub allow_self_evolution: bool,
     #[serde(default = "default_true_bool")]
     pub allow_auto_circuit_reset: bool,
     #[serde(default = "default_true_bool")]
-    pub notify_digest: bool,
-    #[serde(default = "default_true_bool")]
     pub hub_only_orchestration: bool,
     #[serde(default = "default_true_bool")]
     pub fixed_brain_windows: bool,
-    /// When true (default in production), disables mechanical fixed-interval Hub cron cycles
-    /// (`TacticalPlan` / `SelfReflect` / `StrategicExplore`) in favor of Shaniu companion
-    /// presence/life-rhythm outreach + event-driven `SelfHeal`.
-    #[serde(default = "default_true_bool")]
-    pub companion_mode: bool,
     /// Default-off kill switch (owner-gated): only when explicitly enabled may pump 4c wake
     /// `brain-ops` to auto-promote `long_term` coding jobs into `immediate`. Prevents
     /// unattended self-scheduling of coding work without a human decision.
@@ -217,18 +221,11 @@ impl HubAutonomyPolicy {
             enabled: false,
             sensor_interval_secs: default_sensor_interval_secs(),
             self_heal_cooldown_secs: default_self_heal_cooldown_secs(),
-            tactical_interval_secs: default_tactical_interval_secs(),
-            reflect_interval_secs: default_reflect_interval_secs(),
-            explore_interval_secs: default_explore_interval_secs(),
             cycle_timeout_secs: default_cycle_timeout_secs(),
-            max_daily_cycles: default_max_daily_cycles(),
-            allow_web_exploration: true,
             allow_self_evolution: true,
             allow_auto_circuit_reset: true,
-            notify_digest: true,
             hub_only_orchestration: true,
             fixed_brain_windows: true,
-            companion_mode: false,
             auto_promote_long_term: false,
             research_model: None,
             dispatch_model: None,
@@ -243,7 +240,6 @@ impl HubAutonomyPolicy {
     pub fn autonomous_default() -> Self {
         Self {
             enabled: true,
-            companion_mode: true,
             ..Self::disabled_default()
         }
     }
@@ -259,30 +255,10 @@ impl HubAutonomyPolicy {
         } else {
             self.self_heal_cooldown_secs.clamp(60, 86_400)
         };
-        self.tactical_interval_secs = if self.tactical_interval_secs == 0 {
-            default_tactical_interval_secs()
-        } else {
-            self.tactical_interval_secs.clamp(120, 86_400)
-        };
-        self.reflect_interval_secs = if self.reflect_interval_secs == 0 {
-            default_reflect_interval_secs()
-        } else {
-            self.reflect_interval_secs.clamp(300, 604_800)
-        };
-        self.explore_interval_secs = if self.explore_interval_secs == 0 {
-            default_explore_interval_secs()
-        } else {
-            self.explore_interval_secs.clamp(600, 2_592_000)
-        };
         self.cycle_timeout_secs = if self.cycle_timeout_secs == 0 {
             default_cycle_timeout_secs()
         } else {
             self.cycle_timeout_secs.clamp(30, 900)
-        };
-        self.max_daily_cycles = if self.max_daily_cycles == 0 {
-            default_max_daily_cycles()
-        } else {
-            self.max_daily_cycles.clamp(1, 120)
         };
         self.research_model = normalize_opt_model(self.research_model.take());
         self.dispatch_model = normalize_opt_model(self.dispatch_model.take());
@@ -315,35 +291,6 @@ impl HubAutonomyPolicy {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HubAutonomyPersistedState {
-    #[serde(default)]
-    pub budget_day: String,
-    #[serde(default)]
-    pub cycles_today: usize,
-    #[serde(default)]
-    pub error_cycles_today: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_self_heal_at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_tactical_at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_reflect_at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_explore_at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_cycle_mode: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_cycle_status: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_cycle_summary: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_cycle_at: Option<String>,
-    #[serde(default)]
-    pub consecutive_error_cycles: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub backoff_until: Option<String>,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -579,13 +526,6 @@ impl HubDecisionStore {
         }
     }
 
-    pub fn load_autonomy_state(config: &ConfigStore) -> HubAutonomyPersistedState {
-        config
-            .load_internal_json::<HubAutonomyPersistedState>(INTERNAL_HUB_AUTONOMY_STATE_KEY)
-            .ok()
-            .flatten()
-            .unwrap_or_default()
-    }
 
     pub fn record(&self, rec: &HubDecisionRecord) -> Result<(), DomainError> {
         let conn = self
@@ -720,5 +660,54 @@ mod tests {
         assert_eq!(parsed.brain_max_hot_entries, 8);
         // The policy key remains stable so persisted configs keep resolving.
         assert_eq!(INTERNAL_HUB_AUTONOMY_KEY, "hub_autonomy_policy");
+    }
+
+    #[test]
+    fn approval_red_line_blocks_credential_keys_mesh_control_and_remote_control() {
+        use super::{approval_red_line_reason, HubGatekeeperPolicy};
+        use crate::runtime::RiskLevel;
+
+        let mut high_policy = HubGatekeeperPolicy::balanced_default();
+        high_policy.max_auto_approve_risk = RiskLevel::High;
+
+        // Protected credential approval_key is blocked even when category is None and High risk allowed.
+        assert!(approval_red_line_reason(
+            &high_policy,
+            "specialist-a",
+            RiskLevel::High,
+            Some("credential:prod-db:bash"),
+            None,
+            None,
+        )
+        .is_some());
+        // mesh_control and remote_control are blocked identically for interception and tool exec.
+        assert!(approval_red_line_reason(
+            &high_policy,
+            "specialist-a",
+            RiskLevel::Low,
+            Some("bash:ls"),
+            None,
+            Some("mesh_control"),
+        )
+        .is_some());
+        assert!(approval_red_line_reason(
+            &high_policy,
+            "specialist-a",
+            RiskLevel::Low,
+            Some("bash:ls"),
+            Some("remote_control"),
+            None,
+        )
+        .is_some());
+        // Normal medium-risk non-sensitive specialist request passes red-line guard.
+        assert!(approval_red_line_reason(
+            &high_policy,
+            "specialist-a",
+            RiskLevel::Medium,
+            Some("bash:cargo test"),
+            None,
+            None,
+        )
+        .is_none());
     }
 }

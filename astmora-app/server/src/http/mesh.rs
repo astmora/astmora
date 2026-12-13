@@ -437,6 +437,67 @@ pub async fn list_mesh_nodes(
     Ok(Json(json!({ "nodes": nodes })))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct SetMeshNodeIpBody {
+    pub mesh_ip: String,
+    #[serde(default = "default_true")]
+    pub swap: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+pub async fn set_mesh_node_ip(
+    Extension(mesh): Extension<MeshManager>,
+    Path(node_id): Path<String>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !is_true_local_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机原生客户端修改设备虚拟组网 IP",
+        ));
+    }
+    let node_id = validate_mesh_id(&node_id, "node_id", 128)?;
+    let bytes = axum::body::to_bytes(req.into_body(), 16 * 1024)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid body: {e}")))?;
+    let body: SetMeshNodeIpBody = serde_json::from_slice(&bytes)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid json: {e}")))?;
+    let res = mesh
+        .set_device_mesh_ip(&node_id, &body.mesh_ip, body.swap)
+        .await
+        .map_err(|msg| {
+            let code = if msg.contains("占用") || msg.contains("409") {
+                StatusCode::CONFLICT
+            } else if msg.contains("无效") || msg.contains("400") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            ApiError::new(code, msg)
+        })?;
+    Ok(Json(serde_json::to_value(res).unwrap_or_else(|_| json!({}))))
+}
+
+pub async fn compact_mesh_ips(
+    Extension(mesh): Extension<MeshManager>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !is_true_local_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机原生客户端整理虚拟组网 IP",
+        ));
+    }
+    let res = mesh
+        .compact_mesh_ips()
+        .await
+        .map_err(|msg| ApiError::new(StatusCode::BAD_GATEWAY, msg))?;
+    Ok(Json(serde_json::to_value(res).unwrap_or_else(|_| json!({}))))
+}
+
 pub async fn ping_mesh_node(
     Extension(mesh): Extension<MeshManager>,
     Path(node_id): Path<String>,

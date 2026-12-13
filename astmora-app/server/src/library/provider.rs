@@ -127,8 +127,15 @@ impl KnowledgeProvider for EmbeddedLibraryProvider {
         let (always_res, exp_res, kb_res) = tokio::join!(
             always_fut,
             self.experiences.recall(&exp_req),
-            self.store
-                .search_kb_with_embed_timeout(&kb_req, Some(Duration::from_millis(180))),
+            self.store.search_kb_with_options(
+                &kb_req,
+                None,
+                Some(Duration::from_millis(180)),
+                &[
+                    super::session_sync::AGENT_SESSIONS_COLLECTION_ID,
+                    EXPERIENCES_COLLECTION_ID,
+                ],
+            ),
         );
 
         let to_knowledge_hit = |eh: super::experiences::ExperienceHit| KnowledgeHit {
@@ -455,7 +462,14 @@ mod tests {
         let col_id = "project:closed-loop-demo";
         lib.state()
             .store
-            .ensure_collection(col_id, "Closed Loop Docs", "", "project", "", false)
+            .ensure_collection(
+                col_id,
+                "Closed Loop Docs",
+                "",
+                "workspace:closed-loop-demo",
+                "",
+                false,
+            )
             .unwrap();
         lib.state()
             .store
@@ -528,6 +542,304 @@ mod tests {
                 .len(),
             1,
             "user scope must remain untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn kb_scope_isolation_session_exclusion_and_core_memory_closed_loop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join(".data");
+        let ws_root = tmp.path().join("workspace");
+        std::fs::create_dir_all(&ws_root).unwrap();
+
+        let paths = DataPaths::new(&data_dir, data_dir.join("astmora-iso.db"));
+        let core_mem = MemoryStore::open(paths).unwrap();
+        let core_emb = MemoryEmbedder::disabled();
+        let lib = crate::library::LibraryEngine::open(
+            data_dir.clone(),
+            ws_root.clone(),
+            core_mem.clone(),
+            core_emb,
+            false,
+        )
+        .unwrap();
+        let store = &lib.state().store;
+
+        // 1. Project A vs Project B scope isolation in KB search & pre-turn hints
+        store
+            .ensure_collection(
+                "project:alpha",
+                "Project Alpha",
+                "",
+                "workspace:alpha",
+                "",
+                false,
+            )
+            .unwrap();
+        store
+            .ensure_collection(
+                "project:beta",
+                "Project Beta",
+                "",
+                "workspace:beta",
+                "",
+                false,
+            )
+            .unwrap();
+        let doc_a = store
+            .ingest_document(
+                "project:alpha",
+                "Alpha Secret Spec",
+                "# Alpha Secret Spec\n`AlphaGateway` listens on port 9101 for billing callbacks.\n",
+                "projects/alpha/docs/spec.md",
+                "imported",
+                &[],
+            )
+            .await
+            .unwrap();
+        let doc_b = store
+            .ingest_document(
+                "project:beta",
+                "Beta Secret Spec",
+                "# Beta Secret Spec\n`BetaVault` rotates billing tokens on port 9202 every night.\n",
+                "projects/beta/docs/spec.md",
+                "imported",
+                &[],
+            )
+            .await
+            .unwrap();
+
+        // Also ingest a hub agent session doc with authority="session"
+        store
+            .ensure_collection("agent-sessions", "智能体会话", "", "user", "", false)
+            .unwrap();
+        store
+            .ingest_document(
+                "agent-sessions",
+                "Hub Private Chat",
+                "# Hub Private Chat\n`AlphaGateway` private hub discussion on billing callbacks.\n",
+                "sessions/intelligence-hub/main.md",
+                "session",
+                &[],
+            )
+            .await
+            .unwrap();
+
+        let agent_a_scope = MemoryScopeContext {
+            agent_id: "proj-alpha".to_owned(),
+            is_hub: false,
+            workspace: Some("projects/alpha".to_owned()),
+            owned_projects: vec!["alpha".to_owned()],
+            skills: Vec::new(),
+            device_id: None,
+            session_id: "main".to_owned(),
+        };
+
+        // Agent A searching Beta's secret must get zero hits!
+        let cross_hits = store
+            .search_kb(&KnowledgeSearchRequest {
+                scope: agent_a_scope.clone(),
+                query: "BetaVault billing tokens 9202".to_owned(),
+                collection_id: None,
+                path_prefix: None,
+                limit: 5,
+            })
+            .await
+            .unwrap();
+        assert!(
+            !cross_hits.iter().any(|h| h.doc_id == doc_b.document.id),
+            "project:beta doc leaked into agent alpha search: {cross_hits:?}"
+        );
+
+        // Agent A searching Alpha hits Alpha, and must NOT receive hub's private session!
+        let alpha_hits = store
+            .search_kb(&KnowledgeSearchRequest {
+                scope: agent_a_scope.clone(),
+                query: "AlphaGateway billing callbacks".to_owned(),
+                collection_id: None,
+                path_prefix: None,
+                limit: 5,
+            })
+            .await
+            .unwrap();
+        assert!(alpha_hits.iter().any(|h| h.doc_id == doc_a.document.id));
+        assert!(
+            !alpha_hits.iter().any(|h| h.collection_id == "agent-sessions"),
+            "hub session leaked into non-hub agent KB search: {alpha_hits:?}"
+        );
+
+        // Pre-turn hints must never return `agent-sessions` even for Hub!
+        let kp = lib.knowledge_provider();
+        let hub_hints = kp
+            .pre_turn_hints(&PreTurnRecallRequest {
+                scope: MemoryScopeContext {
+                    agent_id: "intelligence-hub".to_owned(),
+                    is_hub: true,
+                    ..Default::default()
+                },
+                query: "Hub Private Chat AlphaGateway".to_owned(),
+                memory_limit: 0,
+                kb_limit: 5,
+            })
+            .await
+            .unwrap();
+        assert!(
+            !hub_hints.iter().any(|h| h.collection_id == "agent-sessions"),
+            "agent-sessions must be excluded from pre_turn_hints: {hub_hints:?}"
+        );
+
+        // 2. Real Core Memory <-> KB Reverse Loop & Memory Caveats bridge
+        let (core_rec, _, _) = core_mem
+            .write_memory_with_options(
+                &astmora_core::memory::MemoryScope::Domain("alpha".to_owned()),
+                astmora_core::memory::MemoryKind::Rule,
+                "`AlphaGateway` production service listens on port 3000",
+                astmora_core::memory::MemoryTier::Hot,
+                astmora_core::memory::MemoryWriteOptions {
+                    pinned: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Update Alpha spec to port 8443 -> must detect conflict against Core Memory AND clean up old v1 vectors/sections
+        let doc_a_v2 = store
+            .ingest_document(
+                "project:alpha",
+                "Alpha Secret Spec",
+                "# Alpha Secret Spec\n`AlphaGateway` production service migrated to port 8443.\n",
+                "projects/alpha/docs/spec.md",
+                "imported",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(
+            doc_a_v2.conflicts_opened >= 1,
+            "expected reverse-loop conflict against Core Memory: {doc_a_v2:?}"
+        );
+
+        // Old superseded v1 doc must have ZERO leftover vectors or sections in library.db
+        let (v1_vecs, v1_secs): (i64, i64) = {
+            let conn = store.conn().lock().unwrap();
+            let v: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM kb_vectors WHERE doc_id = ?1",
+                    rusqlite::params![doc_a.document.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let s: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM kb_sections WHERE doc_id = ?1",
+                    rusqlite::params![doc_a.document.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            (v, s)
+        };
+        assert_eq!(v1_vecs, 0, "superseded doc must purge stale kb_vectors");
+        assert_eq!(v1_secs, 0, "superseded doc must purge stale kb_sections");
+
+        // Reading v2 section surfaces Core Memory caveats automatically!
+        let sec = store
+            .read_kb_section(&KnowledgeSectionRequest {
+                doc_id: doc_a_v2.document.id.clone(),
+                section_id: None,
+                heading_query: None,
+            })
+            .unwrap();
+        assert!(
+            sec.memory_caveats.iter().any(|c| c.contains("3000")),
+            "read_kb_section should surface pinned Core Memory caveats: {:?}",
+            sec.memory_caveats
+        );
+
+        // Resolving the conflict with `supersede_memory` forgets the real Core Memory record!
+        let conflicts = store.list_conflicts(Some("open")).unwrap();
+        let conf = conflicts
+            .iter()
+            .find(|c| c.memory_id == core_rec.id && c.kind == "kb_vs_core_memory")
+            .expect("expected kb_vs_core_memory conflict");
+        store
+            .resolve_conflict(&conf.id, "supersede_memory", "user")
+            .unwrap();
+        let after = core_mem.get_record(&core_rec.id).unwrap().unwrap();
+        assert_eq!(after.status, "obsolete");
+    }
+
+    #[tokio::test]
+    async fn disk_deletion_removes_ghost_docs_and_remote_embed_failure_never_poisons_256d() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join(".data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let vault_root = crate::library::vault_layout::resolve_vault_root(&data_dir);
+        crate::library::vault_layout::ensure_vault_scaffold(&vault_root).unwrap();
+
+        // Point remote embedder at an unreachable port: must fail open (empty vec), NEVER write 256d hash!
+        let remote_down = crate::library::embedding::Embedder::with_endpoint(
+            "http://127.0.0.1:1/v1",
+            "qwen3-embedding-4b",
+            None,
+        );
+        assert!(remote_down.is_remote_enabled());
+        assert_eq!(remote_down.model_key(), "embed::qwen3-embedding-4b");
+
+        let store =
+            MindStore::open(&data_dir.join("library.db"), remote_down).unwrap();
+        let note_path = vault_root.join("work/docs/ephemeral-note.md");
+        std::fs::write(
+            &note_path,
+            "# Ephemeral Work Note\n\n## Details\nUniqueTokenZeta999 for ghost deletion check.\n",
+        )
+        .unwrap();
+
+        let rep1 = crate::library::doc_vault::rebuild_docs_from_disk(&store, &data_dir).await;
+        assert!(
+            rep1.added_or_updated >= 1,
+            "expected ephemeral-note.md to be indexed: {rep1:?}"
+        );
+        assert_eq!(rep1.removed, 0);
+
+        // Verify ZERO degraded 256d vectors were written during remote outage while FTS5 still finds it!
+        let vec_count: i64 = {
+            let conn = store.conn().lock().unwrap();
+            conn.query_row("SELECT COUNT(*) FROM kb_vectors", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(
+            vec_count, 0,
+            "remote embedder failure must NOT poison kb_vectors with 256d local hash"
+        );
+        let hits = store
+            .search_kb(&KnowledgeSearchRequest {
+                scope: MemoryScopeContext::default(),
+                query: "UniqueTokenZeta999".to_owned(),
+                collection_id: None,
+                path_prefix: None,
+                limit: 5,
+            })
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+
+        // Delete the file on disk and rebuild -> ghost document must be removed!
+        std::fs::remove_file(&note_path).unwrap();
+        let rep2 = crate::library::doc_vault::rebuild_docs_from_disk(&store, &data_dir).await;
+        assert_eq!(rep2.removed, 1, "deleted vault file must be purged: {rep2:?}");
+        let hits_after = store
+            .search_kb(&KnowledgeSearchRequest {
+                scope: MemoryScopeContext::default(),
+                query: "UniqueTokenZeta999".to_owned(),
+                collection_id: None,
+                path_prefix: None,
+                limit: 5,
+            })
+            .await
+            .unwrap();
+        assert!(
+            hits_after.is_empty(),
+            "deleted vault file must no longer appear in KB search: {hits_after:?}"
         );
     }
 }

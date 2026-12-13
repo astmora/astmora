@@ -422,6 +422,14 @@ pub async fn ingest_external_plugin_event(
         .and_then(Value::as_str)
         .unwrap_or("work_item.dispatched")
         .to_owned();
+    plugins.event_bus().publish(
+        "plugin.event",
+        &plugin_id,
+        json!({
+            "event_type": event_type,
+            "payload": payload,
+        }),
+    );
     let dispatch_mode = payload
         .get("dispatch_mode")
         .and_then(Value::as_str)

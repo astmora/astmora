@@ -7,50 +7,34 @@ use tokio::sync::{mpsc, watch};
 use crate::{
     llm::{AcpAgentInfo, AcpError, AcpEvent, AcpTurnOutcome, AcpTurnRequest},
     mesh::{parse_mesh_node_id, MeshManager},
-    moralink::{parse_moralink_asset_id, MoraLinkBridge, MORALINK_CLI_MISSING_MSG},
     runtime::{
         RemoteAcpExecutor, RemoteDeviceContext, RemoteWorkspaceExecutor, ToolContext,
         ToolExecutionOutput,
     },
 };
 
-use super::DeviceHub;
+use super::{control_tool::DeviceControlToolProvider, DeviceHub};
 
 const DEFAULT_REMOTE_TOOL_TIMEOUT: Duration = Duration::from_secs(315);
 const DEFAULT_REMOTE_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Routes `astmora-core` built-in workspace tools (`read`, `glob`, `grep`, `write`, `edit`, `bash`)
 /// transparently to either:
-/// - a built-in Astmora Mesh (`mesh:<node_id>`) peer over E2E encrypted QUIC RPC,
-/// - a MoraLink (`ml:<asset_id>`) external plugin device over `MoraLinkBridge` (`fs.*` + `sys.shell`), or
+/// - a built-in Astmora Mesh (`mesh:<node_id>`) peer over E2E encrypted QUIC RPC, or
 /// - a registered native CLI / desktop node over `DeviceHub` WebSocket RPC (`tool.exec`).
 pub struct DeviceRemoteWorkspaceExecutor {
     hub: DeviceHub,
-    moralink: Option<MoraLinkBridge>,
     mesh: Option<MeshManager>,
 }
 
 impl DeviceRemoteWorkspaceExecutor {
     pub fn new(hub: DeviceHub) -> Self {
-        Self {
-            hub,
-            moralink: None,
-            mesh: None,
-        }
+        Self { hub, mesh: None }
     }
 
-    pub fn with_moralink(hub: DeviceHub, moralink: MoraLinkBridge) -> Self {
+    pub fn with_mesh(hub: DeviceHub, mesh: MeshManager) -> Self {
         Self {
             hub,
-            moralink: Some(moralink),
-            mesh: None,
-        }
-    }
-
-    pub fn with_bridges(hub: DeviceHub, moralink: MoraLinkBridge, mesh: MeshManager) -> Self {
-        Self {
-            hub,
-            moralink: Some(moralink),
             mesh: Some(mesh),
         }
     }
@@ -160,22 +144,6 @@ impl RemoteWorkspaceExecutor for DeviceRemoteWorkspaceExecutor {
                 .execute_workspace_tool(node_id, tool_name, arguments)
                 .await;
         }
-        if let Some(asset_id) = parse_moralink_asset_id(device_id) {
-            let Some(ref ml) = self.moralink else {
-                return ToolExecutionOutput::err("MoraLink 插件桥接未初始化，无法路由远程手脚命令");
-            };
-            if !ml.is_cli_available() {
-                return ToolExecutionOutput::err(MORALINK_CLI_MISSING_MSG);
-            }
-            if !ml.is_enabled() {
-                return ToolExecutionOutput::err(
-                    "MoraLink 插件尚未开启，请在设备管理中开启 MoraLink 或配置 moralink 凭证",
-                );
-            }
-            return ml
-                .execute_workspace_tool(asset_id, tool_name, arguments)
-                .await;
-        }
         if !self.hub.device_has_hands(device_id) {
             return ToolExecutionOutput::err(format!(
                 "peer device '{device_id}' is offline or does not expose local hands; switch agent device back to local or reconnect the peer"
@@ -258,84 +226,26 @@ impl RemoteWorkspaceExecutor for DeviceRemoteWorkspaceExecutor {
                 available_acp_agents,
             });
         }
-        if let Some(asset_id) = parse_moralink_asset_id(device_id) {
-            let ml = self.moralink.as_ref()?;
-            let asset = ml.cached_asset(asset_id);
-            let mut available_acp_agents: Vec<String> = asset
-                .as_ref()
-                .map(|a| a.acp_agents.as_slice())
-                .unwrap_or(&[])
-                .iter()
-                .filter(|a| a.available)
-                .map(|a| a.id.clone())
-                .collect();
-            if available_acp_agents.is_empty() {
-                available_acp_agents = ml
-                    .cached_acp_agents(asset_id)
-                    .into_iter()
-                    .filter(|a| a.available)
-                    .map(|a| a.id)
-                    .collect();
-            }
-            available_acp_agents.sort();
-            available_acp_agents.dedup();
-            let (name, os, online) = match asset {
-                Some(a) => {
-                    let os = a.normalized_os();
-                    (
-                        a.display_name(),
-                        (!os.is_empty()).then(|| os.to_owned()),
-                        a.online,
-                    )
-                }
-                None => (asset_id.to_owned(), None, false),
-            };
-            return Some(RemoteDeviceContext {
-                device_id: device_id.to_owned(),
-                name,
-                os,
-                workspace: None,
-                default_cwd: None,
-                full_disk: true,
-                online,
-                available_acp_agents,
-            });
-        }
         self.hub.device_context_info(device_id)
     }
 }
 
 /// Routes `astmora-core` ACP turns to either:
-/// - a built-in Astmora Mesh (`mesh:<node_id>`) peer's local `AcpRuntime` over encrypted QUIC WS RPC,
-/// - a MoraLink (`ml:<asset_id>`) node's local `AcpRuntime` over `MoraLinkBridge` (`/ws/v1/assets/{id}/acp`), or
+/// - a built-in Astmora Mesh (`mesh:<node_id>`) peer's local `AcpRuntime` over encrypted QUIC WS RPC, or
 /// - a registered native CLI / desktop device's local `AcpRuntime` over the unified `/ws` Remote ACP channel.
 pub struct DeviceRemoteAcpExecutor {
     hub: DeviceHub,
-    moralink: Option<MoraLinkBridge>,
     mesh: Option<MeshManager>,
 }
 
 impl DeviceRemoteAcpExecutor {
     pub fn new(hub: DeviceHub) -> Self {
-        Self {
-            hub,
-            moralink: None,
-            mesh: None,
-        }
+        Self { hub, mesh: None }
     }
 
-    pub fn with_moralink(hub: DeviceHub, moralink: MoraLinkBridge) -> Self {
+    pub fn with_mesh(hub: DeviceHub, mesh: MeshManager) -> Self {
         Self {
             hub,
-            moralink: Some(moralink),
-            mesh: None,
-        }
-    }
-
-    pub fn with_bridges(hub: DeviceHub, moralink: MoraLinkBridge, mesh: MeshManager) -> Self {
-        Self {
-            hub,
-            moralink: Some(moralink),
             mesh: Some(mesh),
         }
     }
@@ -351,13 +261,6 @@ impl RemoteAcpExecutor for DeviceRemoteAcpExecutor {
                 .map(|m| m.cached_acp_agents(node_id))
                 .unwrap_or_default();
         }
-        if let Some(asset_id) = parse_moralink_asset_id(device_id) {
-            return self
-                .moralink
-                .as_ref()
-                .map(|ml| ml.cached_acp_agents(asset_id))
-                .unwrap_or_default();
-        }
         self.hub.device_acp_agents(device_id)
     }
 
@@ -366,14 +269,6 @@ impl RemoteAcpExecutor for DeviceRemoteAcpExecutor {
             let mesh = self.mesh.as_ref()?;
             return mesh
                 .probe_remote_acp_agent(node_id, acp_agent, true)
-                .await
-                .ok()
-                .flatten();
-        }
-        if let Some(asset_id) = parse_moralink_asset_id(device_id) {
-            let ml = self.moralink.as_ref()?;
-            return ml
-                .probe_acp_agent(asset_id, acp_agent, true)
                 .await
                 .ok()
                 .flatten();
@@ -400,14 +295,6 @@ impl RemoteAcpExecutor for DeviceRemoteAcpExecutor {
                 .run_remote_acp_turn(node_id, request, events, cancel)
                 .await;
         }
-        if let Some(asset_id) = parse_moralink_asset_id(device_id) {
-            let Some(ref ml) = self.moralink else {
-                return Err(AcpError::Unavailable(
-                    "MoraLink 插件桥接未初始化，无法路由远程 ACP".into(),
-                ));
-            };
-            return ml.run_acp_turn(asset_id, request, events, cancel).await;
-        }
         self.hub
             .run_remote_acp_turn(device_id, request, events, cancel)
             .await
@@ -421,64 +308,50 @@ impl RemoteAcpExecutor for DeviceRemoteAcpExecutor {
             }
             return;
         }
-        if let Some(asset_id) = parse_moralink_asset_id(device_id) {
-            if let Some(ref ml) = self.moralink {
-                let _ = ml.close_acp_window(asset_id, agent_id, window_id).await;
-            }
-            return;
-        }
         self.hub
             .close_remote_acp_window(device_id, agent_id, window_id);
     }
 }
 
 impl DeviceHub {
-    /// Attach both `DeviceRemoteWorkspaceExecutor` (Source 1: server-dispatched Hands) and
-    /// `DeviceRemoteAcpExecutor` (Source 2: remote local-ACP compute) to an `astmora-core` Runtime.
+    /// Attach `DeviceRemoteWorkspaceExecutor` (Source 1: server-dispatched Hands),
+    /// `DeviceRemoteAcpExecutor` (Source 2: remote local-ACP compute), and native
+    /// `DeviceControlToolProvider` (`device_control`) to an `astmora-core` Runtime.
     pub fn attach_to_runtime(&self, runtime: &crate::runtime::Runtime) {
         runtime.set_remote_workspace_executor(Some(Arc::new(DeviceRemoteWorkspaceExecutor::new(
             self.clone(),
         ))));
         runtime.set_remote_acp_executor(Some(Arc::new(DeviceRemoteAcpExecutor::new(self.clone()))));
+        runtime.register_tool_provider(DeviceControlToolProvider::new(self.clone(), None).into_arc());
     }
 
-    /// Attach both remote executors with the MoraLink core external plugin bridge enabled so
-    /// sessions bound to `ml:<asset_id>` transparently route workspace Hands (`read/glob/grep/write/edit/bash`)
-    /// AND remote ACP turns through MoraLink.
-    pub fn attach_to_runtime_with_moralink(
+    /// Attach remote executors + native `device_control` tool provider with built-in Astmora Mesh
+    /// (`mesh:<node_id>`) enabled so sessions can natively execute Hands, Remote ACP, and
+    /// cross-device GUI/Android control over Mesh QUIC and `/ws`.
+    pub fn attach_to_runtime_with_mesh(
         &self,
         runtime: &crate::runtime::Runtime,
-        moralink: MoraLinkBridge,
-    ) {
-        runtime.set_remote_workspace_executor(Some(Arc::new(
-            DeviceRemoteWorkspaceExecutor::with_moralink(self.clone(), moralink.clone()),
-        )));
-        runtime.set_remote_acp_executor(Some(Arc::new(DeviceRemoteAcpExecutor::with_moralink(
-            self.clone(),
-            moralink,
-        ))));
-    }
-
-    /// Attach both remote executors with built-in Astmora Mesh (`mesh:<node_id>`) AND MoraLink
-    /// bridges enabled so sessions can natively execute Hands & Remote ACP over Mesh QUIC.
-    pub fn attach_to_runtime_with_bridges(
-        &self,
-        runtime: &crate::runtime::Runtime,
-        moralink: MoraLinkBridge,
         mesh: MeshManager,
     ) {
+        self.attach_to_runtime_with_mesh_and_bus(runtime, mesh, None);
+    }
+
+    pub fn attach_to_runtime_with_mesh_and_bus(
+        &self,
+        runtime: &crate::runtime::Runtime,
+        mesh: MeshManager,
+        bus: Option<crate::bus::AttentionBus>,
+    ) {
         runtime.set_remote_workspace_executor(Some(Arc::new(
-            DeviceRemoteWorkspaceExecutor::with_bridges(
-                self.clone(),
-                moralink.clone(),
-                mesh.clone(),
-            ),
+            DeviceRemoteWorkspaceExecutor::with_mesh(self.clone(), mesh.clone()),
         )));
-        runtime.set_remote_acp_executor(Some(Arc::new(DeviceRemoteAcpExecutor::with_bridges(
+        runtime.set_remote_acp_executor(Some(Arc::new(DeviceRemoteAcpExecutor::with_mesh(
             self.clone(),
-            moralink,
-            mesh,
+            mesh.clone(),
         ))));
+        runtime.register_tool_provider(
+            DeviceControlToolProvider::with_bus(self.clone(), Some(mesh), bus).into_arc(),
+        );
     }
 }
 

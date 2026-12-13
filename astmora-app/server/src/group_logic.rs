@@ -1453,6 +1453,7 @@ pub mod tests {
             group_id: "g1".to_owned(),
             node_id: "node-alice".to_owned(),
             account_id: "acc1".to_owned(),
+            account_handle: None,
             device_name: "Alice MacBook".to_owned(),
             role: GroupMemberRole::Member,
             speak_policy: GroupSpeakPolicy::MentionOnly,

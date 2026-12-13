@@ -21,12 +21,15 @@ use serde_json::{json, Value};
 use astmora_core::{
     domain::{
         HotSession, SessionEngine, SessionKind, SessionStatus, SharedSqlite, HUB_AGENT_ID,
-        MAIN_SESSION_ID,
+        MAIN_SESSION_ID, SQL_EXCLUDE_HUB_INTROSPECTION_SESSIONS,
     },
     runtime::{Runtime, TurnRequest},
 };
 
-use crate::bus::{AttentionBus, AttentionLevel, NewNotice, ServiceNoticeLevel};
+use crate::{
+    bus::{AttentionBus, AttentionLevel, NewNotice, ServiceNoticeLevel},
+    hub_control::mind,
+};
 
 use super::{
     jobs::{JobFilter, JobLane, JobRecord, JobStatus, JobStore},
@@ -106,10 +109,7 @@ pub struct CompanionOutreachResult {
 }
 
 pub fn companion_memory_path(workspace_root: &Path) -> PathBuf {
-    workspace_root
-        .join("_ai")
-        .join("hub-mind")
-        .join("COMPANION_MEMORY.md")
+    mind::companion_memory_path(workspace_root)
 }
 
 pub fn read_companion_memory(workspace_root: &Path) -> String {
@@ -117,12 +117,110 @@ pub fn read_companion_memory(workspace_root: &Path) -> String {
 }
 
 pub fn write_companion_memory(workspace_root: &Path, content: &str) -> Result<PathBuf, String> {
-    let path = companion_memory_path(workspace_root);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("create hub-mind dir: {e}"))?;
+    mind::write_mind_file(workspace_root, mind::COMPANION_MEMORY_FILE, content)?;
+    Ok(companion_memory_path(workspace_root))
+}
+
+fn default_tz_offset() -> FixedOffset {
+    FixedOffset::east_opt(8 * 3600).unwrap()
+}
+
+fn parse_tz_spec(raw: &str) -> Option<FixedOffset> {
+    let token = raw
+        .split(['（', '(', '，', ',', ';', '；'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if token.is_empty() {
+        return None;
     }
-    std::fs::write(&path, content).map_err(|e| format!("write COMPANION_MEMORY.md: {e}"))?;
-    Ok(path)
+    let lower = token.to_ascii_lowercase();
+    let named_secs: Option<i32> = match lower.as_str() {
+        "utc" | "gmt" | "europe/london" | "z" => Some(0),
+        "asia/shanghai" | "asia/chongqing" | "asia/hong_kong" | "asia/singapore"
+        | "asia/taipei" | "cst" | "beijing" | "北京时间" | "东八区" => Some(8 * 3600),
+        "asia/tokyo" | "asia/seoul" | "jst" | "kst" => Some(9 * 3600),
+        "asia/bangkok" | "asia/jakarta" => Some(7 * 3600),
+        "asia/kolkata" | "ist" => Some(5 * 3600 + 1800),
+        "asia/dubai" => Some(4 * 3600),
+        "europe/berlin" | "europe/paris" | "cet" => Some(1 * 3600),
+        "america/new_york" | "est" => Some(-5 * 3600),
+        "america/chicago" => Some(-6 * 3600),
+        "america/los_angeles" | "pst" => Some(-8 * 3600),
+        "australia/sydney" | "aest" => Some(10 * 3600),
+        _ => None,
+    };
+    if let Some(secs) = named_secs {
+        return FixedOffset::east_opt(secs);
+    }
+
+    let rest = lower
+        .strip_prefix("utc")
+        .or_else(|| lower.strip_prefix("gmt"))
+        .unwrap_or(&lower)
+        .trim();
+    let (sign, mag) = if let Some(r) = rest.strip_prefix('+') {
+        (1i32, r)
+    } else if let Some(r) = rest.strip_prefix('-') {
+        (-1i32, r)
+    } else {
+        return None;
+    };
+    let (hours, mins) = if let Some((h, m)) = mag.split_once(':') {
+        (h.trim().parse::<i32>().ok()?, m.trim().parse::<i32>().ok()?)
+    } else if let Ok(fh) = mag.trim().parse::<f64>() {
+        if !fh.is_finite() {
+            return None;
+        }
+        let total_mins = (fh * 60.0).round() as i32;
+        (total_mins / 60, total_mins % 60)
+    } else {
+        return None;
+    };
+    if !(0..=14).contains(&hours) || !(0..60).contains(&mins) {
+        return None;
+    }
+    FixedOffset::east_opt(sign * (hours * 3600 + mins * 60))
+}
+
+/// Resolve the owner's local timezone offset from `COMPANION_MEMORY.md` (`时区：` / `Timezone:`),
+/// falling back to `ASTMORA_OWNER_TZ_OFFSET_HOURS` env var, then UTC+8.
+pub fn resolve_owner_tz_offset(memory_md: Option<&str>) -> FixedOffset {
+    if let Some(md) = memory_md {
+        for line in md.lines() {
+            let trimmed = line.trim();
+            if trimmed.contains("时区")
+                || trimmed.to_ascii_lowercase().contains("timezone")
+                || trimmed.to_ascii_lowercase().contains("time zone")
+            {
+                if let Some((_, rhs)) = trimmed.split_once('：').or_else(|| trimmed.split_once(':'))
+                {
+                    if let Some(offset) = parse_tz_spec(rhs) {
+                        return offset;
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(raw) = std::env::var("ASTMORA_OWNER_TZ_OFFSET_HOURS") {
+        let trimmed = raw.trim();
+        if let Some(offset) = parse_tz_spec(trimmed).or_else(|| {
+            trimmed.parse::<f64>().ok().and_then(|h| {
+                if !h.is_finite() || !(-12.0..=14.0).contains(&h) {
+                    return None;
+                }
+                FixedOffset::east_opt((h * 3600.0).round() as i32)
+            })
+        }) {
+            return offset;
+        }
+    }
+    default_tz_offset()
+}
+
+pub fn resolve_owner_tz_offset_for_workspace(workspace_root: &Path) -> FixedOffset {
+    let md = read_companion_memory(workspace_root);
+    resolve_owner_tz_offset(Some(&md))
 }
 
 pub fn append_companion_memory_note(workspace_root: &Path, note: &str) -> Result<PathBuf, String> {
@@ -130,12 +228,12 @@ pub fn append_companion_memory_note(workspace_root: &Path, note: &str) -> Result
     if clean.is_empty() {
         return Err("companion note cannot be empty".to_owned());
     }
-    let bj_offset = FixedOffset::east_opt(8 * 3600).unwrap();
-    let today = Utc::now().with_timezone(&bj_offset).format("%Y-%m-%d");
-    let bullet = format!("- {today}：{clean}");
     let existing = read_companion_memory(workspace_root);
+    let tz = resolve_owner_tz_offset(Some(&existing));
+    let today = Utc::now().with_timezone(&tz).format("%Y-%m-%d");
+    let bullet = format!("- {today}：{clean}");
     let updated = if existing.trim().is_empty() {
-        format!("# 傻妞 · 主人陪伴记忆本（COMPANION_MEMORY）\n\n## 4. 近期随手记\n{bullet}\n")
+        format!("# 智能中枢 · 主人陪伴记忆本（COMPANION_MEMORY）\n\n## 4. 近期随手记\n{bullet}\n")
     } else if existing.contains(clean) {
         existing
     } else {
@@ -273,7 +371,7 @@ pub async fn fetch_live_weather(
     };
 
     let url = format!(
-        "https://api.open-meteo.com/v1/forecast?latitude={lat:.4}&longitude={lon:.4}&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max&forecast_days=1&timezone=Asia%2FShanghai"
+        "https://api.open-meteo.com/v1/forecast?latitude={lat:.4}&longitude={lon:.4}&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max&forecast_days=1&timezone=auto"
     );
     let data = http
         .get(&url)
@@ -354,13 +452,20 @@ fn write_wm(conn: &rusqlite::Connection, key: &str, value: &str) {
     );
 }
 
-fn bj_date_str(now_utc: DateTime<Utc>) -> String {
-    let bj = FixedOffset::east_opt(8 * 3600).unwrap();
-    now_utc.with_timezone(&bj).format("%Y-%m-%d").to_string()
+fn local_date_str(now_utc: DateTime<Utc>, tz: FixedOffset) -> String {
+    now_utc.with_timezone(&tz).format("%Y-%m-%d").to_string()
 }
 
-/// 0-Token snapshot of owner's real activity across all user sessions + Shaniu outreach counters.
+/// 0-Token snapshot of owner's real activity across all user sessions + outreach counters.
 pub fn collect_owner_activity(db: &SharedSqlite, now_utc: DateTime<Utc>) -> OwnerActivitySnapshot {
+    collect_owner_activity_with_tz(db, now_utc, resolve_owner_tz_offset(None))
+}
+
+pub fn collect_owner_activity_with_tz(
+    db: &SharedSqlite,
+    now_utc: DateTime<Utc>,
+    tz: FixedOffset,
+) -> OwnerActivitySnapshot {
     let Ok(conn) = db.lock() else {
         return OwnerActivitySnapshot {
             last_user_msg_at: None,
@@ -371,45 +476,34 @@ pub fn collect_owner_activity(db: &SharedSqlite, now_utc: DateTime<Utc>) -> Owne
             late_night_done_today: false,
         };
     };
-    let _ = conn.execute_batch(AUTONOMY_SCHEMA_SQL);
-    let today = bj_date_str(now_utc);
+    let today = local_date_str(now_utc, tz);
     let cutoff_60m = (now_utc - chrono::Duration::minutes(60)).to_rfc3339();
 
+    let last_msg_sql = format!(
+        "SELECT created_at FROM chat_history
+         WHERE role = 'user'
+           AND {SQL_EXCLUDE_HUB_INTROSPECTION_SESSIONS}
+           AND content NOT LIKE '[System%'
+           AND content NOT LIKE '[Delegation%'
+           AND content NOT LIKE '[Scheduled%'
+           AND content NOT LIKE '[定时任务]%'
+         ORDER BY seq DESC LIMIT 1"
+    );
     let last_user_msg_at = conn
-        .query_row(
-            "SELECT created_at FROM chat_history
-             WHERE role = 'user'
-               AND session_id NOT LIKE 'mind-%'
-               AND session_id NOT LIKE 'compact-%'
-               AND session_id NOT LIKE 'evolve-%'
-               AND session_id NOT LIKE 'bg-%'
-               AND session_id NOT IN ('review', 'guardian', 'builder', 'coach')
-               AND content NOT LIKE '[System%'
-               AND content NOT LIKE '[Delegation%'
-               AND content NOT LIKE '[Scheduled%'
-               AND content NOT LIKE '[定时任务]%'
-             ORDER BY seq DESC LIMIT 1",
-            [],
-            |r| r.get::<_, String>(0),
-        )
+        .query_row(&last_msg_sql, [], |r| r.get::<_, String>(0))
         .ok()
         .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
         .map(|dt| dt.with_timezone(&Utc));
 
+    let msgs_60m_sql = format!(
+        "SELECT COUNT(*) FROM chat_history
+         WHERE role = 'user' AND created_at >= ?1
+           AND {SQL_EXCLUDE_HUB_INTROSPECTION_SESSIONS}
+           AND content NOT LIKE '[System%'
+           AND content NOT LIKE '[Delegation%'"
+    );
     let user_msgs_last_60m: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM chat_history
-             WHERE role = 'user' AND created_at >= ?1
-               AND session_id NOT LIKE 'mind-%'
-               AND session_id NOT LIKE 'compact-%'
-               AND session_id NOT LIKE 'evolve-%'
-               AND session_id NOT LIKE 'bg-%'
-               AND session_id NOT IN ('review', 'guardian', 'builder', 'coach')
-               AND content NOT LIKE '[System%'
-               AND content NOT LIKE '[Delegation%'",
-            params![cutoff_60m],
-            |r| r.get(0),
-        )
+        .query_row(&msgs_60m_sql, params![cutoff_60m], |r| r.get(0))
         .unwrap_or(0);
 
     let last_outreach_at = read_wm(&conn, WM_LAST_OUTREACH_AT)
@@ -433,10 +527,18 @@ pub fn collect_owner_activity(db: &SharedSqlite, now_utc: DateTime<Utc>) -> Owne
 
 /// Pure 0-Token Companion Life-Rhythm Evaluator (zero fixed-minute cron!).
 ///
-/// Decides whether RIGHT NOW is a natural, tactful, human-like moment for Shaniu to reach out.
+/// Decides whether RIGHT NOW is a natural, tactful, human-like moment to reach out.
 pub fn evaluate_companion_moment(
     snap: &OwnerActivitySnapshot,
     now_utc: DateTime<Utc>,
+) -> Option<CompanionMoment> {
+    evaluate_companion_moment_with_tz(snap, now_utc, resolve_owner_tz_offset(None))
+}
+
+pub fn evaluate_companion_moment_with_tz(
+    snap: &OwnerActivitySnapshot,
+    now_utc: DateTime<Utc>,
+    tz: FixedOffset,
 ) -> Option<CompanionMoment> {
     if snap.today_organic_count >= MAX_DAILY_ORGANIC_OUTREACH {
         return None;
@@ -458,23 +560,22 @@ pub fn evaluate_companion_moment(
         }
     }
 
-    let bj = FixedOffset::east_opt(8 * 3600).unwrap();
-    let local = now_utc.with_timezone(&bj);
+    let local = now_utc.with_timezone(&tz);
     let hour = local.hour();
     let minute = local.minute();
     let hm = hour * 60 + minute;
 
-    // Quiet sleep window: 01:30 - 07:59 CST -> never disturb sleeping boss unless boss was active < 30m ago
+    // Quiet sleep window: 01:30 - 07:59 local time -> never disturb sleeping boss unless active < 30m ago
     if (90..480).contains(&hm) && idle_secs > 30 * 60 {
         return None;
     }
 
-    // 1. Late-night care (23:30 - 01:30 CST) if boss has been working late
+    // 1. Late-night care (23:30 - 01:30 local time) if boss has been working late
     if (hm >= 23 * 60 + 30 || hm < 90) && !snap.late_night_done_today && idle_secs <= 25 * 60 {
         return Some(CompanionMoment::LateNightCare);
     }
 
-    // 2. Morning warm greeting (08:30 - 11:30 CST, once per day)
+    // 2. Morning warm greeting (08:30 - 11:30 local time, once per day)
     if (8 * 60 + 30..=11 * 60 + 30).contains(&hm) && !snap.morning_done_today {
         return Some(CompanionMoment::MorningReturn);
     }
@@ -484,7 +585,7 @@ pub fn evaluate_companion_moment(
         return Some(CompanionMoment::AfterSprint);
     }
 
-    // 4. Gentle daytime check-in (12:30 - 21:30 CST) after 4.5h+ quiet with organic day-based jitter
+    // 4. Gentle daytime check-in (12:30 - 21:30 local time) after 4.5h+ quiet with organic day-based jitter
     if (12 * 60 + 30..=21 * 60 + 30).contains(&hm) {
         let jitter_mins = ((local.ordinal() as i64 * 17 + snap.today_organic_count * 29) % 45) + 270;
         let last_touch_secs = snap
@@ -504,10 +605,11 @@ fn record_organic_outreach_watermark(
     db: &SharedSqlite,
     moment: CompanionMoment,
     now_utc: DateTime<Utc>,
+    tz: FixedOffset,
 ) {
     if let Ok(conn) = db.lock() {
         let _ = conn.execute_batch(AUTONOMY_SCHEMA_SQL);
-        let today = bj_date_str(now_utc);
+        let today = local_date_str(now_utc, tz);
         write_wm(&conn, WM_LAST_OUTREACH_AT, &now_utc.to_rfc3339());
         if moment != CompanionMoment::ManualGreeting {
             let count_key = format!("companion_count:{today}");
@@ -645,8 +747,8 @@ pub async fn run_companion_outreach(
     let memory_md = read_companion_memory(workspace_root);
     let weather = fetch_live_weather(http, None, workspace_root).await.ok();
     let ctx = collect_recent_hub_context(db, jobs, workspace_root);
-    let bj = FixedOffset::east_opt(8 * 3600).unwrap();
-    let now_bj = Utc::now().with_timezone(&bj).format("%Y-%m-%d %H:%M (%a)");
+    let owner_tz = resolve_owner_tz_offset(Some(&memory_md));
+    let now_bj = Utc::now().with_timezone(&owner_tz).format("%Y-%m-%d %H:%M (%a)");
 
     let moment_scene = match moment {
         CompanionMoment::MorningReturn => {
@@ -761,25 +863,46 @@ pub async fn run_companion_outreach(
         return Err("companion generated empty message".to_owned());
     }
 
-    let seq = runtime
-        .deliver_proactive_assistant_message(HUB_AGENT_ID, MAIN_SESSION_ID, &msg)
-        .await
-        .map_err(|e| format!("deliver proactive message to hub main failed: {e}"))?;
+    let seq = if moment == CompanionMoment::ManualGreeting {
+        runtime
+            .deliver_proactive_assistant_message(HUB_AGENT_ID, MAIN_SESSION_ID, &msg)
+            .await
+            .map_err(|e| format!("deliver proactive message to hub main failed: {e}"))?
+    } else {
+        match runtime
+            .deliver_proactive_assistant_message_if_idle(HUB_AGENT_ID, MAIN_SESSION_ID, &msg)
+            .await
+            .map_err(|e| format!("deliver proactive message to hub main failed: {e}"))?
+        {
+            Some(s) => s,
+            None => {
+                return Err(
+                    "skipped organic companion outreach: intelligence-hub/main became active during compose"
+                        .to_owned(),
+                );
+            }
+        }
+    };
 
+    let hub_display_name = runtime
+        .agents()
+        .get(HUB_AGENT_ID)
+        .map(|a| a.display_name().to_owned())
+        .unwrap_or_else(|_| "智能中枢".to_owned());
     let preview: String = msg.chars().take(110).collect();
     let _ = bus.publish_notice(NewNotice {
         level: ServiceNoticeLevel::Info,
         attention_level: AttentionLevel::L1,
         category: "companion_care".to_owned(),
-        title: "傻妞给你发了条消息~".to_owned(),
+        title: format!("{hub_display_name}给你发了条消息~"),
         detail: preview,
         agent_id: HUB_AGENT_ID.to_owned(),
-        agent_name: "傻妞".to_owned(),
+        agent_name: hub_display_name,
         session_id: MAIN_SESSION_ID.to_owned(),
         deduplicate: false,
     });
 
-    record_organic_outreach_watermark(db, moment, Utc::now());
+    record_organic_outreach_watermark(db, moment, Utc::now(), owner_tz);
 
     Ok(CompanionOutreachResult {
         ok: true,
@@ -936,6 +1059,70 @@ mod tests {
         assert_eq!(
             evaluate_companion_moment(&sprint_snap, now_afternoon),
             Some(CompanionMoment::AfterSprint)
+        );
+    }
+
+    #[test]
+    fn owner_tz_parsing_and_brain_session_exclusion() {
+        assert_eq!(
+            resolve_owner_tz_offset(Some("- 时区：Asia/Tokyo")).local_minus_utc(),
+            9 * 3600
+        );
+        assert_eq!(
+            resolve_owner_tz_offset(Some("- Timezone: UTC-5")).local_minus_utc(),
+            -5 * 3600
+        );
+        assert_eq!(
+            resolve_owner_tz_offset(Some("- Timezone: +05:30")).local_minus_utc(),
+            5 * 3600 + 1800
+        );
+        assert_eq!(
+            resolve_owner_tz_offset(Some("无时区字段")).local_minus_utc(),
+            8 * 3600
+        );
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE chat_history (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                agent_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+        conn.execute_batch(AUTONOMY_SCHEMA_SQL).unwrap();
+        let now = Utc::now();
+        let brain_ts = (now - chrono::Duration::minutes(1)).to_rfc3339();
+        let user_ts = (now - chrono::Duration::minutes(20)).to_rfc3339();
+        conn.execute(
+            "INSERT INTO chat_history (agent_id, session_id, role, content, created_at)
+             VALUES ('intelligence-hub', 'main', 'user', '早上好', ?1)",
+            params![user_ts],
+        )
+        .unwrap();
+        // `brain-ops` user-role directive prompt MUST NOT count as owner activity
+        conn.execute(
+            "INSERT INTO chat_history (agent_id, session_id, role, content, created_at)
+             VALUES ('intelligence-hub', 'brain-ops', 'user', '后台巡检任务', ?1)",
+            params![brain_ts],
+        )
+        .unwrap();
+        let db = std::sync::Arc::new(std::sync::Mutex::new(conn));
+        let snap = collect_owner_activity_with_tz(&db, now, default_tz_offset());
+        assert_eq!(snap.user_msgs_last_60m, 1);
+        assert_eq!(
+            snap.last_user_msg_at.map(|t| t.timestamp()),
+            Some((now - chrono::Duration::minutes(20)).timestamp())
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let oversized = "x".repeat(600 * 1024);
+        assert!(
+            write_companion_memory(dir.path(), &oversized).is_err(),
+            "companion memory writes must enforce mind.rs size cap"
         );
     }
 }

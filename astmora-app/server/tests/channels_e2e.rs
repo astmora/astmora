@@ -45,7 +45,6 @@ use astmora_server::{
     },
     memory::MemoryStore,
     mesh::MeshManager,
-    moralink::MoraLinkBridge,
     runtime::{CompactPolicy, Runtime, RuntimeMode},
     web_access::ServerWebAccess,
     wecom::WeComBridge,
@@ -168,7 +167,6 @@ async fn setup_harness() -> TestHarness {
     .with_runtime_mode(RuntimeMode::ConsumerApp);
 
     let browser_mgr = BrowserManager::new(data_dir.clone());
-    let moralink = MoraLinkBridge::new_isolated(credentials.clone(), config.clone());
     let web_access = ServerWebAccess::new(config.clone(), &workspace_root);
     let daemon = DaemonManager::new(
         config.clone(),
@@ -192,7 +190,6 @@ async fn setup_harness() -> TestHarness {
             config,
         },
         browser_mgr,
-        moralink,
         web_access,
         daemon.clone(),
         mesh,

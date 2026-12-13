@@ -620,13 +620,13 @@ async fn embedded_library_kb_graph_media_memory_vault_jsonl_and_reindex_e2e() {
     assert_eq!(hits1[0]["card"]["id"], json!("exp_astmora_release_net"));
     assert_eq!(hits1[0]["specificity_label"], json!("项目×Skill 交叉"));
 
-    // Hard Scope Gate: in another project (`moralink`), astmora-specific experience MUST NOT leak!
+    // Hard Scope Gate: in another project (`other-service`), astmora-specific experience MUST NOT leak!
     let (s_r2, rec2) = json_req(
         &app,
         "POST",
         "/api/library/experiences/recall",
         Some(json!({
-            "project": "moralink",
+            "project": "other-service",
             "skills": ["astmora-releases"],
             "load_mode": "always",
             "limit": 3

@@ -1012,26 +1012,11 @@ async fn probe_and_build_thumbnails(
             .unwrap_or(0.0);
         let poster_rel = format!("posters/{asset_id}_poster.webp");
         let sm_rel = format!("thumbs/{asset_id}_sm.webp");
-        if run_ffmpeg_thumb(
-            abs_path,
-            &posters_dir.join(format!("{asset_id}_poster.webp")),
-            1280,
-            Some(seek_secs),
-            82,
-        )
-        .await
-        {
-            meta.poster_rel_path = Some(poster_rel);
-        } else if seek_secs > 0.0
-            && run_ffmpeg_thumb(
-                abs_path,
-                &posters_dir.join(format!("{asset_id}_poster.webp")),
-                1280,
-                Some(0.0),
-                82,
-            )
-            .await
-        {
+        let poster_dst = posters_dir.join(format!("{asset_id}_poster.webp"));
+        let poster_ok = run_ffmpeg_thumb(abs_path, &poster_dst, 1280, Some(seek_secs), 82).await
+            || (seek_secs > 0.0
+                && run_ffmpeg_thumb(abs_path, &poster_dst, 1280, Some(0.0), 82).await);
+        if poster_ok {
             meta.poster_rel_path = Some(poster_rel);
         }
 
@@ -1546,6 +1531,7 @@ impl MindStore {
             .map_err(|e| format!("sync asset spaces: {e}"))?;
         }
         drop(conn);
+        self.vec_cache_invalidate_media();
 
         self.get_media_library(id)?
             .ok_or_else(|| "updated library disappeared".to_owned())
@@ -1570,17 +1556,32 @@ impl MindStore {
                 "SELECT id, thumb_rel_path, preview_rel_path, poster_rel_path FROM media_assets WHERE library_id = ?1",
             )
             .map_err(|e| e.to_string())?;
-        let assets: Vec<(String, Option<String>, Option<String>, Option<String>)> = stmt
+        struct MediaDeleteRow {
+            id: String,
+            thumb: Option<String>,
+            preview: Option<String>,
+            poster: Option<String>,
+        }
+        let assets: Vec<MediaDeleteRow> = stmt
             .query_map(params![id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                Ok(MediaDeleteRow {
+                    id: r.get(0)?,
+                    thumb: r.get(1)?,
+                    preview: r.get(2)?,
+                    poster: r.get(3)?,
+                })
             })
             .map_err(|e| e.to_string())?
             .flatten()
             .collect();
         drop(stmt);
 
-        for (aid, t, p, po) in &assets {
-            for rel in [t, p, po].into_iter().flatten() {
+        for asset in &assets {
+            let aid = &asset.id;
+            for rel in [&asset.thumb, &asset.preview, &asset.poster]
+                .into_iter()
+                .flatten()
+            {
                 let _ = std::fs::remove_file(cache_dir.join(rel));
             }
             let _ = conn.execute(
@@ -1622,6 +1623,7 @@ impl MindStore {
             params![id],
         )
         .map_err(|e| e.to_string())?;
+        self.vec_cache_invalidate_media();
         conn.execute("DELETE FROM media_libraries WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;
         Ok(assets.len())
@@ -1660,6 +1662,7 @@ impl MindStore {
 
     /// Commit a streamed upload temp file into a managed library, run EXIF/ffprobe/thumbnails,
     /// index into SQLite + FTS5, and optionally attach to an album.
+    #[allow(clippy::too_many_arguments)]
     pub async fn ingest_streamed_upload(
         &self,
         vault_root: &Path,
@@ -2267,16 +2270,41 @@ impl MindStore {
         vault_root: &Path,
     ) -> Result<Option<(PathBuf, String)>, String> {
         let conn = self.conn().lock().expect("mind sqlite poisoned");
-        let row: Option<(Option<String>, Option<String>, Option<String>, String, String, String)> = conn
+        struct MediaThumbRow {
+            thumb: Option<String>,
+            preview: Option<String>,
+            poster: Option<String>,
+            abs_path: String,
+            mime: String,
+            kind: String,
+        }
+        let row = conn
             .query_row(
                 "SELECT thumb_rel_path, preview_rel_path, poster_rel_path, abs_path, mime_type, media_kind
                  FROM media_assets WHERE id = ?1",
                 params![id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                |r| {
+                    Ok(MediaThumbRow {
+                        thumb: r.get(0)?,
+                        preview: r.get(1)?,
+                        poster: r.get(2)?,
+                        abs_path: r.get(3)?,
+                        mime: r.get(4)?,
+                        kind: r.get(5)?,
+                    })
+                },
             )
             .optional()
             .map_err(|e| e.to_string())?;
-        let Some((thumb, preview, poster, abs_path, mime, kind)) = row else {
+        let Some(MediaThumbRow {
+            thumb,
+            preview,
+            poster,
+            abs_path,
+            mime,
+            kind,
+        }) = row
+        else {
             return Ok(None);
         };
         let cache_dir = media_cache_dir(vault_root);
@@ -2368,6 +2396,7 @@ impl MindStore {
             .map_err(|e| format!("update media_asset: {e}"))?;
             sync_media_fts_locked(&conn, id)?;
         }
+        self.vec_cache_invalidate_media();
         self.get_media_asset(id)?
             .ok_or_else(|| "updated asset disappeared".to_owned())
     }
@@ -2483,6 +2512,7 @@ impl MindStore {
             }
             sync_media_fts_locked(&conn, id)?;
         }
+        self.vec_cache_invalidate_media();
 
         self.get_media_asset(id)?
             .ok_or_else(|| "organized asset disappeared".to_owned())
@@ -2521,6 +2551,7 @@ impl MindStore {
         )
         .map_err(|e| format!("trash media_asset: {e}"))?;
         drop(conn);
+        self.vec_cache_invalidate_media();
 
         self.get_media_asset(id)?
             .ok_or_else(|| "trashed asset disappeared".to_owned())
@@ -2579,6 +2610,7 @@ impl MindStore {
         )
         .map_err(|e| format!("restore media_asset: {e}"))?;
         drop(conn);
+        self.vec_cache_invalidate_media();
 
         self.get_media_asset(id)?
             .ok_or_else(|| "restored asset disappeared".to_owned())
@@ -2589,23 +2621,39 @@ impl MindStore {
     /// - External library: ONLY removes `.mind-cache` thumbs and SQLite index (NEVER deletes external originals!).
     pub fn purge_media_asset(&self, id: &str, vault_root: &Path) -> Result<(), String> {
         let conn = self.conn().lock().expect("mind sqlite poisoned");
-        let row: Option<(
-            String,
-            String,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-        )> = conn
+        struct MediaPurgeRow {
+            storage_mode: String,
+            abs_path: String,
+            thumb: Option<String>,
+            preview: Option<String>,
+            poster: Option<String>,
+        }
+        let row = conn
             .query_row(
                 "SELECT l.storage_mode, a.abs_path, a.thumb_rel_path, a.preview_rel_path, a.poster_rel_path
                  FROM media_assets a JOIN media_libraries l ON l.id = a.library_id
                  WHERE a.id = ?1",
                 params![id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| {
+                    Ok(MediaPurgeRow {
+                        storage_mode: r.get(0)?,
+                        abs_path: r.get(1)?,
+                        thumb: r.get(2)?,
+                        preview: r.get(3)?,
+                        poster: r.get(4)?,
+                    })
+                },
             )
             .optional()
             .map_err(|e| e.to_string())?;
-        let Some((storage_mode, abs_path, t, p, po)) = row else {
+        let Some(MediaPurgeRow {
+            storage_mode,
+            abs_path,
+            thumb: t,
+            preview: p,
+            poster: po,
+        }) = row
+        else {
             return Err(format!("media asset `{id}` not found"));
         };
 
@@ -2648,6 +2696,7 @@ impl MindStore {
         );
         conn.execute("DELETE FROM media_assets WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;
+        self.vec_cache_invalidate_media();
         Ok(())
     }
 
@@ -3217,23 +3266,34 @@ fn enrich_media_relations_locked(
 }
 
 pub(crate) fn sync_media_fts_locked(conn: &Connection, asset_id: &str) -> Result<(), String> {
-    let row: Option<(String, String, String, String, String, String, Option<String>, Option<String>, String)> = conn
+    struct MediaFtsRow {
+        space: String,
+        filename: String,
+        title: String,
+        caption: String,
+        ocr_text: String,
+        tags_json: String,
+        make: Option<String>,
+        model: Option<String>,
+        kind: String,
+    }
+    let row = conn
         .query_row(
             "SELECT space, filename, title, caption, ocr_text, tags_json, camera_make, camera_model, media_kind
              FROM media_assets WHERE id = ?1",
             params![asset_id],
             |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                    r.get(8)?,
-                ))
+                Ok(MediaFtsRow {
+                    space: r.get(0)?,
+                    filename: r.get(1)?,
+                    title: r.get(2)?,
+                    caption: r.get(3)?,
+                    ocr_text: r.get(4)?,
+                    tags_json: r.get(5)?,
+                    make: r.get(6)?,
+                    model: r.get(7)?,
+                    kind: r.get(8)?,
+                })
             },
         )
         .optional()
@@ -3243,7 +3303,17 @@ pub(crate) fn sync_media_fts_locked(conn: &Connection, asset_id: &str) -> Result
         params![asset_id],
     )
     .map_err(|e| e.to_string())?;
-    let Some((space, filename, title, caption, ocr_text, tags_json, make, model, kind)) = row
+    let Some(MediaFtsRow {
+        space,
+        filename,
+        title,
+        caption,
+        ocr_text,
+        tags_json,
+        make,
+        model,
+        kind,
+    }) = row
     else {
         return Ok(());
     };

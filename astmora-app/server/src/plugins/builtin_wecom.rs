@@ -218,6 +218,10 @@ impl BuiltinWeComPluginManager {
             has_skill_doc: true,
             has_remote_service: false,
             has_bundled_ui: false,
+            has_managed_runtime: false,
+            has_rpc: false,
+            declared_mcp_count: 0,
+            contributes: Default::default(),
         };
 
         let mut config_values = BTreeMap::new();
@@ -326,6 +330,7 @@ impl BuiltinWeComPluginManager {
                 external_links: Vec::new(),
                 nav_entry: None,
                 config_values,
+                runtime: None,
                 error: st.last_error.clone(),
             },
             skill_body: include_body.then(|| WECOM_AIBOT_SKILL_MD.to_owned()),

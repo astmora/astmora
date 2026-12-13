@@ -180,8 +180,8 @@ pub fn library_mcp_tool_definitions(read_only: bool) -> Vec<Value> {
                 "properties": {
                     "content": { "type": "string", "description": "Concise durable memory statement." },
                     "scope": { "type": "string", "description": "Target scope (default 'user', or 'domain:<project>')." },
-                    "kind": { "type": "string", "description": "Memory kind: fact | preference | rule | decision | procedure." },
-                    "tier": { "type": "string", "description": "Memory tier: hot | warm | cold (default warm)." },
+                    "kind": { "type": "string", "description": "Memory kind: fact | rule | todo (aliases: preference -> fact, procedure -> rule)." },
+                    "tier": { "type": "string", "enum": ["hot", "archive"], "default": "archive", "description": "Memory tier: 'hot' (always injected in prompt) or 'archive' (recalled semantically on demand; default 'archive')." },
                     "pinned": { "type": "boolean", "description": "Pin in core memory block (default false)." },
                     "tags": { "type": "array", "items": { "type": "string" } },
                     "supersede_id": { "type": "string", "description": "Optional existing memory ID to supersede cleanly." }
@@ -514,7 +514,11 @@ async fn execute_library_mcp_tool(
                 Err(e) => return Ok((false, json!({ "ok": false, "error": e.to_string() }))),
             };
             let kind = MemoryKind::parse(args.get("kind").and_then(Value::as_str).unwrap_or("fact"));
-            let tier = MemoryTier::parse(args.get("tier").and_then(Value::as_str).unwrap_or("warm"));
+            let tier = MemoryTier::parse(
+                args.get("tier")
+                    .and_then(Value::as_str)
+                    .unwrap_or("archive"),
+            );
             let tags: Vec<String> = args
                 .get("tags")
                 .and_then(Value::as_array)

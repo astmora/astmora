@@ -1606,20 +1606,8 @@ async fn send_action(
                         sections.push(format!("Astmora Mesh 节点：\n{}", lines.join("\n")));
                     }
                 }
-                if let Ok(list) = crate::hosts::discover_moralink_daemons(&screen.base).await {
-                    if !list.is_empty() {
-                        let lines: Vec<String> = list
-                            .into_iter()
-                            .map(|d| format!("- {} ({}) {}", d.name, d.daemon_id, d.url))
-                            .collect();
-                        sections.push(format!("MoraLink Daemon：\n{}", lines.join("\n")));
-                    }
-                }
                 if sections.is_empty() {
-                    screen.say(
-                        "",
-                        "未发现可连接的 Mesh 节点或 MoraLink Daemon。".into(),
-                    );
+                    screen.say("", "未发现可连接的 Astmora Mesh 节点。".into());
                 } else {
                     screen.say("", sections.join("\n\n"));
                 }

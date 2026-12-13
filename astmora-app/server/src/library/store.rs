@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
     time::Duration,
 };
 
@@ -12,7 +12,10 @@ use uuid::Uuid;
 
 use astmora_core::{
     domain::{build_fts_and_query, build_fts_or_query, tokenize_for_fts},
-    memory::{cosine_similarity_f32_le_bytes, sqlite_data_version, VectorSlab},
+    memory::{
+        apply_rerank_scores, cosine_similarity_f32_le_bytes, parse_temporal_query,
+        sqlite_data_version, MemoryReranker, MemoryStore, VectorSlab,
+    },
     runtime::{
         EpisodeIngestPayload, KnowledgeHit, KnowledgeSearchRequest, KnowledgeSectionContent,
         KnowledgeSectionRequest, KnowledgeTreeRequest, MemoryRecallRequest, MemoryScopeContext,
@@ -38,6 +41,7 @@ use super::{
 struct KbVecMeta {
     doc_id: String,
     collection_id: String,
+    col_scope: String,
     source_path: String,
 }
 
@@ -45,6 +49,13 @@ struct KbVecMeta {
 struct MemVecMeta {
     scope: String,
     active: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct MediaVecMeta {
+    pub space: String,
+    pub agent_visible: bool,
+    pub trashed: bool,
 }
 
 struct CachedKbSlab {
@@ -57,10 +68,16 @@ struct CachedMemSlab {
     slab: VectorSlab<MemVecMeta>,
 }
 
+struct CachedMediaSlab {
+    data_version: i64,
+    slab: VectorSlab<MediaVecMeta>,
+}
+
 #[derive(Default)]
 struct MindVecCache {
-    kb_slabs: HashMap<usize, CachedKbSlab>,
-    mem_slabs: HashMap<usize, CachedMemSlab>,
+    kb_slabs: HashMap<(String, usize), CachedKbSlab>,
+    mem_slabs: HashMap<(String, usize), CachedMemSlab>,
+    media_slabs: HashMap<(String, usize), CachedMediaSlab>,
 }
 
 /// 0-Token deterministic persistence, hybrid retrieval, bi-temporal reconciliation,
@@ -69,8 +86,10 @@ struct MindVecCache {
 pub struct MindStore {
     conn: Arc<Mutex<Connection>>,
     embedder: Embedder,
+    reranker: Arc<RwLock<MemoryReranker>>,
     db_path: PathBuf,
     vec_cache: Arc<Mutex<MindVecCache>>,
+    core_memory: Arc<RwLock<Option<MemoryStore>>>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -117,19 +136,24 @@ impl MindStore {
         .map_err(|e| format!("pragma sqlite: {e}"))?;
         conn.execute_batch(MEMORY_ENGINE_SCHEMA_SQL)
             .map_err(|e| format!("init memory schema: {e}"))?;
-        // Safe idempotent migrations for existing SQLite databases created before tags/starred/pinned.
+        // Safe idempotent migrations for existing SQLite databases.
         for ddl in [
             "ALTER TABLE kb_documents ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'",
             "ALTER TABLE kb_documents ADD COLUMN starred INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE kb_documents ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE kb_vectors ADD COLUMN model_key TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE mem_vectors ADD COLUMN model_key TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE media_vectors ADD COLUMN model_key TEXT NOT NULL DEFAULT ''",
         ] {
             let _ = conn.execute(ddl, []);
         }
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
             embedder,
+            reranker: Arc::new(RwLock::new(MemoryReranker::from_env())),
             db_path,
             vec_cache: Arc::new(Mutex::new(MindVecCache::default())),
+            core_memory: Arc::new(RwLock::new(None)),
         };
         // Ensure the built-in Distilled KB collection exists for the Memory -> KB forward loop.
         let _ = store.ensure_collection(
@@ -141,6 +165,29 @@ impl MindStore {
             false,
         );
         Ok(store)
+    }
+
+    pub fn attach_core_memory(&self, core_memory: MemoryStore) {
+        if let Ok(mut guard) = self.core_memory.write() {
+            *guard = Some(core_memory);
+        }
+    }
+
+    pub fn set_reranker(&self, reranker: MemoryReranker) {
+        if let Ok(mut guard) = self.reranker.write() {
+            *guard = reranker;
+        }
+    }
+
+    pub fn reranker(&self) -> MemoryReranker {
+        self.reranker
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| MemoryReranker::disabled())
+    }
+
+    pub fn core_memory(&self) -> Option<MemoryStore> {
+        self.core_memory.read().ok().and_then(|g| g.clone())
     }
 
     pub fn db_path(&self) -> &Path {
@@ -156,34 +203,45 @@ impl MindStore {
     }
 
     pub fn stats(&self) -> Result<EngineStats, String> {
-        let conn = self.conn.lock().expect("mind sqlite poisoned");
-        let count = |sql: &str| -> usize {
-            conn.query_row(sql, [], |r| r.get::<_, i64>(0))
-                .unwrap_or(0)
-                .max(0) as usize
+        let mut st = {
+            let conn = self.conn.lock().expect("mind sqlite poisoned");
+            let count = |sql: &str| -> usize {
+                conn.query_row(sql, [], |r| r.get::<_, i64>(0))
+                    .unwrap_or(0)
+                    .max(0) as usize
+            };
+            EngineStats {
+                active_memories: count("SELECT COUNT(*) FROM mem_items WHERE valid_to IS NULL"),
+                historical_memories: count("SELECT COUNT(*) FROM mem_items WHERE valid_to IS NOT NULL"),
+                pinned_memories: count("SELECT COUNT(*) FROM mem_items WHERE valid_to IS NULL AND pinned = 1"),
+                pending_episodes: count("SELECT COUNT(*) FROM mem_episodes WHERE status = 'pending'"),
+                total_episodes: count("SELECT COUNT(*) FROM mem_episodes"),
+                entity_count: count("SELECT COUNT(*) FROM entities"),
+                active_edges: count("SELECT COUNT(*) FROM entity_edges WHERE valid_to IS NULL"),
+                kb_collections: count("SELECT COUNT(*) FROM kb_collections"),
+                kb_active_docs: count("SELECT COUNT(*) FROM kb_documents WHERE status = 'active'"),
+                kb_distilled_docs: count(
+                    "SELECT COUNT(*) FROM kb_documents WHERE status = 'active' AND authority = 'distilled'",
+                ),
+                kb_needs_review_docs: count("SELECT COUNT(*) FROM kb_documents WHERE status = 'needs_review'"),
+                kb_sections: count("SELECT COUNT(*) FROM kb_sections"),
+                open_conflicts: count("SELECT COUNT(*) FROM loop_conflicts WHERE status = 'open'"),
+                open_gaps: count("SELECT COUNT(*) FROM kb_gaps WHERE status = 'open'"),
+                media_inbox_count: count("SELECT COUNT(*) FROM media_assets WHERE triage_status = 'inbox'"),
+                media_total_assets: count("SELECT COUNT(*) FROM media_assets WHERE triage_status != 'trashed'"),
+                media_albums: count("SELECT COUNT(*) FROM media_albums"),
+                media_libraries: count("SELECT COUNT(*) FROM media_libraries"),
+            }
         };
-        Ok(EngineStats {
-            active_memories: count("SELECT COUNT(*) FROM mem_items WHERE valid_to IS NULL"),
-            historical_memories: count("SELECT COUNT(*) FROM mem_items WHERE valid_to IS NOT NULL"),
-            pinned_memories: count("SELECT COUNT(*) FROM mem_items WHERE valid_to IS NULL AND pinned = 1"),
-            pending_episodes: count("SELECT COUNT(*) FROM mem_episodes WHERE status = 'pending'"),
-            total_episodes: count("SELECT COUNT(*) FROM mem_episodes"),
-            entity_count: count("SELECT COUNT(*) FROM entities"),
-            active_edges: count("SELECT COUNT(*) FROM entity_edges WHERE valid_to IS NULL"),
-            kb_collections: count("SELECT COUNT(*) FROM kb_collections"),
-            kb_active_docs: count("SELECT COUNT(*) FROM kb_documents WHERE status = 'active'"),
-            kb_distilled_docs: count(
-                "SELECT COUNT(*) FROM kb_documents WHERE status = 'active' AND authority = 'distilled'",
-            ),
-            kb_needs_review_docs: count("SELECT COUNT(*) FROM kb_documents WHERE status = 'needs_review'"),
-            kb_sections: count("SELECT COUNT(*) FROM kb_sections"),
-            open_conflicts: count("SELECT COUNT(*) FROM loop_conflicts WHERE status = 'open'"),
-            open_gaps: count("SELECT COUNT(*) FROM kb_gaps WHERE status = 'open'"),
-            media_inbox_count: count("SELECT COUNT(*) FROM media_assets WHERE triage_status = 'inbox'"),
-            media_total_assets: count("SELECT COUNT(*) FROM media_assets WHERE triage_status != 'trashed'"),
-            media_albums: count("SELECT COUNT(*) FROM media_albums"),
-            media_libraries: count("SELECT COUNT(*) FROM media_libraries"),
-        })
+        // Bridge real Core Memory counts when attached so mind reports & health reflect live truth.
+        if let Some(core_mem) = self.core_memory() {
+            if let Ok(cs) = core_mem.stats() {
+                st.active_memories += cs.active_hot + cs.active_archive;
+                st.historical_memories += cs.obsolete + cs.archived_status;
+                st.pinned_memories += cs.pinned;
+            }
+        }
+        Ok(st)
     }
 
     // ========================================================================
@@ -370,19 +428,18 @@ impl MindStore {
                     if sim >= 0.72
                         && item.kind == kind
                         && looks_like_factual_update(&item.content, clean)
-                    {
-                        if authority >= item.authority
+                        && (authority >= item.authority
                             || origin == "user_explicit"
-                            || origin == "tool_verified"
-                        {
-                            supersede_candidate = Some(item.clone());
-                            break;
-                        }
+                            || origin == "tool_verified")
+                    {
+                        supersede_candidate = Some(item.clone());
+                        break;
                     }
-                    if sim >= 0.90 && item.kind == kind {
-                        if merge_candidate.as_ref().is_none_or(|(_, s)| sim > *s) {
-                            merge_candidate = Some((item.clone(), sim));
-                        }
+                    if sim >= 0.90
+                        && item.kind == kind
+                        && merge_candidate.as_ref().is_none_or(|(_, s)| sim > *s)
+                    {
+                        merge_candidate = Some((item.clone(), sim));
                     }
                 }
             }
@@ -442,12 +499,14 @@ impl MindStore {
                         ],
                     )
                     .map_err(|e| format!("merge mem: {e}"))?;
+                    let model_key = self.embedder.model_key().to_owned();
                     Self::reindex_mem_fts_and_vec_locked(
                         &conn,
                         &target.id,
                         &target.scope,
                         &target.kind,
                         &merged_content,
+                        &model_key,
                         &merged_vec,
                         &now,
                     )?;
@@ -459,7 +518,7 @@ impl MindStore {
                         &json!({"id": target.id, "content": merged_content}),
                         &now,
                     )?;
-                    self.vec_cache_upsert_mem(&target.id, &target.scope, true, &merged_vec);
+                    self.vec_cache_upsert_mem(&model_key, &target.id, &target.scope, true, &merged_vec);
                 }
                 self.link_entities_for_source(
                     "memory",
@@ -522,7 +581,8 @@ impl MindStore {
                 ],
             )
             .map_err(|e| format!("insert mem_item: {e}"))?;
-            Self::reindex_mem_fts_and_vec_locked(&tx, &new_id, &scope, kind, clean, &vec, &now)?;
+            let model_key = self.embedder.model_key().to_owned();
+            Self::reindex_mem_fts_and_vec_locked(&tx, &new_id, &scope, kind, clean, &model_key, &vec, &now)?;
             Self::record_snapshot_locked(
                 &tx,
                 actor,
@@ -535,7 +595,7 @@ impl MindStore {
             if let Some(ref old) = supersede_candidate {
                 self.vec_cache_mark_mem_inactive(&old.id);
             }
-            self.vec_cache_upsert_mem(&new_id, &scope, true, &vec);
+            self.vec_cache_upsert_mem(&model_key, &new_id, &scope, true, &vec);
         }
 
         self.link_entities_for_source("memory", &new_id, &scope, clean)?;
@@ -1847,10 +1907,10 @@ impl MindStore {
         authority: &str,
         derived_from: &[String],
     ) -> Result<IngestDocOutcome, String> {
-        let authority = if authority == "distilled" {
-            "distilled"
-        } else {
-            "imported"
+        let authority = match authority.trim().to_ascii_lowercase().as_str() {
+            "distilled" => "distilled",
+            "session" => "session",
+            _ => "imported",
         };
         let parsed = parse_hierarchical_document(title, raw_content);
         let now = Utc::now().to_rfc3339();
@@ -1919,15 +1979,16 @@ impl MindStore {
             .unwrap_or(0);
 
         // Precompute embeddings outside SQLite lock (batched HTTP for remote embedders).
-        // Inject directory/collection path context (OpenViking-style path awareness) into both
-        // embeddings and FTS tokens so project-scoped docs match project-qualified queries!
+        // Inject Contextual Retrieval prefix (collection/path + doc title + L0 abstract + heading)
+        // so deep subsections inherit document-level context without extra LLM cost!
         let path_ctx = format_kb_path_context(collection_id, source_path.trim());
+        let doc_ctx = truncate_chars(&parsed.l0_abstract, 160);
         let mut section_ids: Vec<String> = Vec::with_capacity(parsed.sections.len());
         let mut embed_inputs: Vec<String> = Vec::with_capacity(parsed.sections.len());
         for s in &parsed.sections {
             section_ids.push(format!("sec_{}", Uuid::new_v4().simple()));
             embed_inputs.push(format!(
-                "[{path_ctx}] {} | {} | {}",
+                "[{path_ctx}] {} ({doc_ctx}) | {} | {}",
                 parsed.title, s.heading_path, s.content
             ));
         }
@@ -1968,6 +2029,7 @@ impl MindStore {
             .unwrap_or_else(|| "user".to_owned())
         };
 
+        let model_key = self.embedder.model_key().to_owned();
         {
             let mut conn = self.conn.lock().expect("mind sqlite poisoned");
             let tx = conn.transaction().map_err(|e| e.to_string())?;
@@ -1977,9 +2039,20 @@ impl MindStore {
                     params![doc_id, now, old_id],
                 )
                 .map_err(|e| e.to_string())?;
+                // Purge superseded version's FTS, vectors, sections, and expire old entity edges
+                // so frequent updates & per-turn session sync never bloat library.db indefinitely.
                 tx.execute(
                     "DELETE FROM kb_sections_fts WHERE doc_id = ?1",
                     params![old_id],
+                )
+                .map_err(|e| e.to_string())?;
+                tx.execute("DELETE FROM kb_vectors WHERE doc_id = ?1", params![old_id])
+                    .map_err(|e| e.to_string())?;
+                tx.execute("DELETE FROM kb_sections WHERE doc_id = ?1", params![old_id])
+                    .map_err(|e| e.to_string())?;
+                tx.execute(
+                    "UPDATE entity_edges SET valid_to = ?1 WHERE source_type = 'kb' AND source_id = ?2 AND valid_to IS NULL",
+                    params![now, old_id],
                 )
                 .map_err(|e| e.to_string())?;
             }
@@ -2038,12 +2111,22 @@ impl MindStore {
                     )
                     .map_err(|e| format!("insert kb_sections_fts: {e}"))?;
                 }
-                tx.execute(
-                    "INSERT INTO kb_vectors (section_id, doc_id, dim, vec_blob, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![sec.id, doc_id, vec.len() as i64, encode_vec_bytes(vec), now],
-                )
-                .map_err(|e| format!("insert kb_vectors: {e}"))?;
+                // Only write non-empty vectors (remote fail-open returns empty Vec instead of 256d poison).
+                if !vec.is_empty() {
+                    tx.execute(
+                        "INSERT INTO kb_vectors (section_id, doc_id, model_key, dim, vec_blob, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![
+                            sec.id,
+                            doc_id,
+                            model_key,
+                            vec.len() as i64,
+                            encode_vec_bytes(vec),
+                            now
+                        ],
+                    )
+                    .map_err(|e| format!("insert kb_vectors: {e}"))?;
+                }
             }
 
             // Record causal lineage for distilled KB documents.
@@ -2070,8 +2153,10 @@ impl MindStore {
                 self.vec_cache_remove_kb_doc(old_id);
             }
             self.vec_cache_upsert_kb_sections(
+                &model_key,
                 &doc_id,
                 collection_id,
+                &col_scope,
                 source_path.trim(),
                 &built_sections,
                 &section_vecs,
@@ -2113,55 +2198,78 @@ impl MindStore {
         if !dir.is_dir() {
             return Err(format!("directory does not exist: {}", dir.display()));
         }
-        let files = collect_syncable_files(dir, 120);
+        const MAX_SYNC_FILES: usize = 2000;
+        let files = collect_syncable_files(dir, MAX_SYNC_FILES);
+        let mut live_rels: HashSet<String> = HashSet::with_capacity(files.len());
         let mut added_or_updated = 0usize;
         let mut unchanged = 0usize;
+        let mut removed = 0usize;
         let mut conflicts_opened = 0usize;
         for file in files {
-            let Ok(raw) = std::fs::read_to_string(&file) else {
-                continue;
-            };
             let rel = file
                 .strip_prefix(dir)
                 .unwrap_or(&file)
                 .to_string_lossy()
                 .replace('\\', "/");
+            live_rels.insert(rel.clone());
             let fallback_title = file
                 .file_stem()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| rel.clone());
-            let is_md = matches!(
-                file.extension()
-                    .and_then(|e| e.to_str())
-                    .map(|s| s.to_ascii_lowercase())
-                    .as_deref(),
-                Some("md" | "markdown")
-            );
-            // Strictly read-only in-memory parsing: extract optional YAML frontmatter metadata
-            // without ever modifying or injecting frontmatter into source files on disk.
-            let (title, body, authority, parsed_tags, parsed_starred, parsed_pinned) = if is_md {
-                let parsed = super::doc_vault::parse_doc_markdown(&raw, collection_id, &fallback_title);
-                if parsed.body.trim().is_empty() {
-                    continue;
-                }
-                (
-                    parsed.title,
-                    parsed.body,
-                    parsed.authority,
-                    parsed.tags,
-                    parsed.starred,
-                    parsed.pinned,
-                )
-            } else {
-                (
-                    fallback_title,
-                    raw,
-                    "imported".to_owned(),
-                    Vec::new(),
-                    false,
-                    false,
-                )
-            };
+            let ext_lower = file
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            let is_md = matches!(ext_lower.as_str(), "md" | "markdown");
+            // Rich Office/PDF/HTML/CSV extraction -> structured Markdown heading tree
+            let (title, body, authority, parsed_tags, parsed_starred, parsed_pinned) =
+                if super::doc_extract::is_rich_extractable_ext(&ext_lower) {
+                    match super::doc_extract::extract_file_to_markdown(&file).await {
+                        Ok(ext_doc) => (
+                            ext_doc.title,
+                            ext_doc.markdown,
+                            "imported".to_owned(),
+                            vec![ext_doc.format],
+                            false,
+                            false,
+                        ),
+                        Err(err) => {
+                            tracing::warn!(file = %rel, %err, "kb sync skipped rich doc");
+                            continue;
+                        }
+                    }
+                } else {
+                    let Ok(raw) = std::fs::read_to_string(&file) else {
+                        continue;
+                    };
+                    // Strictly read-only in-memory parsing: extract optional YAML frontmatter metadata
+                    // without ever modifying or injecting frontmatter into source files on disk.
+                    if is_md {
+                        let parsed =
+                            super::doc_vault::parse_doc_markdown(&raw, collection_id, &fallback_title);
+                        if parsed.body.trim().is_empty() {
+                            continue;
+                        }
+                        (
+                            parsed.title,
+                            parsed.body,
+                            parsed.authority,
+                            parsed.tags,
+                            parsed.starred,
+                            parsed.pinned,
+                        )
+                    } else {
+                        (
+                            fallback_title,
+                            raw,
+                            "imported".to_owned(),
+                            Vec::new(),
+                            false,
+                            false,
+                        )
+                    }
+                };
             match self
                 .ingest_document(collection_id, &title, &body, &rel, &authority, &[])
                 .await
@@ -2196,12 +2304,28 @@ impl MindStore {
                 }
             }
         }
+        // Remove stale docs whose backing file was deleted/renamed inside this synced directory.
+        if let Ok(existing_docs) = self.list_documents(Some(collection_id), false) {
+            for doc in existing_docs {
+                let sp = doc.source_path.trim();
+                if sp.is_empty() || doc.authority == "distilled" {
+                    continue;
+                }
+                if !live_rels.contains(sp)
+                    && !dir.join(sp).is_file()
+                    && self.delete_document(&doc.id).is_ok()
+                {
+                    removed += 1;
+                }
+            }
+        }
         Ok(json!({
             "ok": true,
             "collection_id": collection_id,
             "dir": dir.display().to_string(),
             "added_or_updated": added_or_updated,
             "unchanged": unchanged,
+            "removed": removed,
             "conflicts_opened": conflicts_opened,
         }))
     }
@@ -2318,6 +2442,9 @@ impl MindStore {
                 .map_err(|e| format!("sync kb_sections_fts collection_id: {e}"))?;
             }
             tx.commit().map_err(|e| e.to_string())?;
+            if next_col != cur_col {
+                self.vec_cache_invalidate_kb();
+            }
         }
         self.get_document(doc_id)?
             .ok_or_else(|| format!("updated document disappeared: {doc_id}"))
@@ -2334,6 +2461,10 @@ impl MindStore {
         let _ = tx.execute("DELETE FROM kb_sections WHERE doc_id = ?1", params![doc_id]);
         let _ = tx.execute("DELETE FROM kb_lineage WHERE doc_id = ?1", params![doc_id]);
         let _ = tx.execute(
+            "DELETE FROM entity_edges WHERE source_type = 'kb' AND source_id = ?1",
+            params![doc_id],
+        );
+        let _ = tx.execute(
             "DELETE FROM media_note_links WHERE doc_id = ?1",
             params![doc_id],
         );
@@ -2349,7 +2480,7 @@ impl MindStore {
     }
 
     /// Atomically remove a mounted KB collection and all of its documents, sections, FTS rows,
-    /// vectors, lineage edges, and media note links (used when recycling/deleting a project).
+    /// vectors, lineage edges, entity edges, and media note links (used when recycling/deleting a project).
     pub fn delete_collection_cascade(&self, collection_id: &str) -> Result<usize, String> {
         let clean = collection_id.trim();
         if clean.is_empty() {
@@ -2376,6 +2507,10 @@ impl MindStore {
             let _ = tx.execute("DELETE FROM kb_vectors WHERE doc_id = ?1", params![doc_id]);
             let _ = tx.execute("DELETE FROM kb_sections WHERE doc_id = ?1", params![doc_id]);
             let _ = tx.execute("DELETE FROM kb_lineage WHERE doc_id = ?1", params![doc_id]);
+            let _ = tx.execute(
+                "DELETE FROM entity_edges WHERE source_type = 'kb' AND source_id = ?1",
+                params![doc_id],
+            );
             let _ = tx.execute(
                 "DELETE FROM media_note_links WHERE doc_id = ?1",
                 params![doc_id],
@@ -2451,7 +2586,7 @@ impl MindStore {
         &self,
         req: &KnowledgeSearchRequest,
     ) -> Result<Vec<KnowledgeHit>, String> {
-        self.search_kb_scoped(req, None, None).await
+        self.search_kb_with_options(req, None, None, &[]).await
     }
 
     pub async fn search_kb_with_embed_timeout(
@@ -2459,7 +2594,8 @@ impl MindStore {
         req: &KnowledgeSearchRequest,
         embed_timeout: Option<Duration>,
     ) -> Result<Vec<KnowledgeHit>, String> {
-        self.search_kb_scoped(req, None, embed_timeout).await
+        self.search_kb_with_options(req, None, embed_timeout, &[])
+            .await
     }
 
     /// Directory-aware hybrid KB search supporting explicit `path_prefix` scoping (as well as
@@ -2472,26 +2608,65 @@ impl MindStore {
         explicit_path_prefix: Option<&str>,
         embed_timeout: Option<Duration>,
     ) -> Result<Vec<KnowledgeHit>, String> {
+        self.search_kb_with_options(req, explicit_path_prefix, embed_timeout, &[])
+            .await
+    }
+
+    pub async fn search_kb_with_options(
+        &self,
+        req: &KnowledgeSearchRequest,
+        explicit_path_prefix: Option<&str>,
+        embed_timeout: Option<Duration>,
+        exclude_collections: &[&str],
+    ) -> Result<Vec<KnowledgeHit>, String> {
         let limit = req.limit.clamp(1, 20);
         // Support directory scoping via explicit arg, `req.path_prefix`, OR `collection_id: "path:<prefix>"`.
         let merged_prefix = explicit_path_prefix.or(req.path_prefix.as_deref());
         let (effective_collection_id, effective_path_prefix): (Option<String>, Option<String>) =
             resolve_collection_and_prefix(req.collection_id.as_deref(), merged_prefix);
 
+        // Enforce KB collection scope isolation for non-hub agents (empty agent_id = local user UI).
+        let caller_agent_id = req.scope.agent_id.trim();
+        let allowed_col_scopes: Option<Vec<String>> =
+            if req.scope.is_hub || caller_agent_id.is_empty() {
+                None
+            } else {
+                Some(readable_scopes_for_context(&req.scope))
+            };
+        let own_session_prefix: Option<String> =
+            if req.scope.is_hub || caller_agent_id.is_empty() {
+                None
+            } else {
+                Some(format!("sessions/{}/", caller_agent_id.to_ascii_lowercase()))
+            };
+
+        let temporal = parse_temporal_query(&req.query, Utc::now());
+        let search_text = if temporal.has_temporal_cue {
+            temporal.cleaned_query.as_str()
+        } else {
+            req.query.as_str()
+        };
         let query_vec = if let Some(timeout) = embed_timeout {
             self.embedder
-                .embed_query_with_timeout(&req.query, timeout)
+                .embed_query_with_timeout(search_text, timeout)
                 .await
                 .unwrap_or_default()
         } else {
-            self.embedder.embed_query(&req.query).await
+            self.embedder.embed_query(search_text).await
         };
-        let strict_fts = build_fts_and_query(&req.query);
-        let or_fts = build_fts_or_query(&req.query);
-        let query_terms = extract_coverage_terms(&req.query);
+        let strict_fts = build_fts_and_query(search_text);
+        let or_fts = build_fts_or_query(search_text);
+        let query_terms = extract_coverage_terms(search_text);
         let is_remote_embed = self.embedder.is_remote_enabled();
         let vec_min_cos: f32 = if is_remote_embed { 0.40 } else { 0.22 };
         let has_vec = !query_vec.is_empty();
+        let reranker = self.reranker();
+        let stage1_limit = if reranker.is_enabled() {
+            (limit * 3).clamp(6, 20)
+        } else {
+            limit
+        };
+        let core_mem_opt = self.core_memory();
 
         let hits = {
             let conn = self.conn.lock().expect("mind sqlite poisoned");
@@ -2529,7 +2704,7 @@ impl MindStore {
                 }
             }
 
-            // Signal 2: Full-corpus directory-scoped in-memory vector slab search (ZERO LIMIT 500, ZERO N+1!)
+            // Signal 2: Full-corpus directory- and scope-filtered in-memory vector slab search.
             let slab_min = (vec_min_cos - 0.10).max(0.14);
             let vec_hits: Vec<(String, f32)> = if has_vec {
                 self.search_kb_vec_slab_locked(
@@ -2537,6 +2712,9 @@ impl MindStore {
                     &query_vec,
                     effective_collection_id.as_deref(),
                     effective_path_prefix.as_deref(),
+                    allowed_col_scopes.as_deref(),
+                    exclude_collections,
+                    own_session_prefix.as_deref(),
                     slab_min,
                     (limit * 8).clamp(48, 120),
                 )?
@@ -2588,10 +2766,41 @@ impl MindStore {
                      JOIN kb_collections c ON c.id = d.collection_id
                      WHERE d.status = 'active'",
                 );
-                let mut bound: Vec<rusqlite::types::Value> = Vec::with_capacity(candidate_sids.len() + 2);
+                let mut bound: Vec<rusqlite::types::Value> =
+                    Vec::with_capacity(candidate_sids.len() + 16);
                 if let Some(ref cid) = effective_collection_id {
                     bound.push(cid.clone().into());
                     base_sql.push_str(&format!(" AND d.collection_id = ?{}", bound.len()));
+                }
+                if !exclude_collections.is_empty() {
+                    let ph: Vec<String> = exclude_collections
+                        .iter()
+                        .map(|ex| {
+                            bound.push((*ex).to_owned().into());
+                            format!("?{}", bound.len())
+                        })
+                        .collect();
+                    base_sql.push_str(&format!(" AND d.collection_id NOT IN ({})", ph.join(", ")));
+                }
+                if let Some(ref scopes) = allowed_col_scopes {
+                    if !scopes.is_empty() {
+                        let ph: Vec<String> = scopes
+                            .iter()
+                            .map(|s| {
+                                bound.push(s.clone().into());
+                                format!("?{}", bound.len())
+                            })
+                            .collect();
+                        base_sql.push_str(&format!(" AND c.scope IN ({})", ph.join(", ")));
+                    }
+                }
+                if let Some(ref sess_pfx) = own_session_prefix {
+                    let like_pat = format!("{sess_pfx}%");
+                    bound.push(like_pat.into());
+                    base_sql.push_str(&format!(
+                        " AND (d.collection_id != 'agent-sessions' OR LOWER(d.source_path) LIKE ?{})",
+                        bound.len()
+                    ));
                 }
                 if let Some(ref pfx) = effective_path_prefix {
                     let like_pat = format!("{}%", pfx.replace('%', "\\%").replace('_', "\\_"));
@@ -2702,7 +2911,11 @@ impl MindStore {
                 if score < 0.012 {
                     continue;
                 }
-                let auth_boost = if authority == "imported" { 1.06 } else { 1.0 };
+                let auth_boost = match authority.as_str() {
+                    "imported" => 1.06,
+                    "session" => 0.85,
+                    _ => 1.0,
+                };
                 let snippet: String = content.chars().take(360).collect();
                 scored.push(KnowledgeHit {
                     doc_id,
@@ -2723,35 +2936,44 @@ impl MindStore {
             scored.sort_by(|a, b| b.score.total_cmp(&a.score));
 
             // Per-Document Diversity Cap: prevent a single multi-section mega-doc from monopolizing Top-K!
-            let max_per_doc = if limit <= 2 { 1 } else if limit <= 6 { 2 } else { 3 };
-            let mut selected: Vec<KnowledgeHit> = Vec::with_capacity(limit);
-            let mut overflow: Vec<KnowledgeHit> = Vec::new();
-            let mut doc_counts: HashMap<String, usize> = HashMap::new();
-            for hit in scored {
-                let cnt = doc_counts.entry(hit.doc_id.clone()).or_insert(0);
-                if *cnt < max_per_doc {
-                    *cnt += 1;
-                    selected.push(hit);
-                    if selected.len() >= limit {
-                        break;
-                    }
-                } else {
-                    overflow.push(hit);
-                }
-            }
-            if selected.len() < limit {
-                for hit in overflow {
-                    selected.push(hit);
-                    if selected.len() >= limit {
-                        break;
-                    }
-                }
-            }
-            // Hydrate cross-layer memory caveats ONLY for final Top-K hits.
+            let mut selected = apply_kb_doc_diversity_cap(scored, stage1_limit, limit);
+            // Hydrate cross-layer memory caveats ONLY for final candidates (bridging Core Memory + legacy).
             for hit in &mut selected {
-                hit.memory_caveats = Self::memory_caveats_for_doc_locked(&conn, &hit.doc_id);
+                hit.memory_caveats =
+                    Self::memory_caveats_for_doc_locked(&conn, &hit.doc_id, core_mem_opt.as_ref());
             }
             selected
+        };
+
+        // Optional Stage-2 Cross-Encoder Reranking (fail-open, strict latency budget),
+        // followed by per-document diversity capping so one mega-document can never monopolize Top-K.
+        let hits = if reranker.is_enabled() && hits.len() > 1 {
+            let rerank_budget = if embed_timeout.is_some() {
+                Duration::from_millis(120)
+            } else {
+                Duration::from_millis(500)
+            };
+            let docs: Vec<String> = hits
+                .iter()
+                .map(|h| {
+                    format!(
+                        "[{}] {} | {} | {}",
+                        h.collection_id, h.title, h.heading_path, h.snippet
+                    )
+                })
+                .collect();
+            let min_score = if embed_timeout.is_some() { 0.005 } else { 0.002 };
+            if let Some(scores) = reranker
+                .rerank_with_timeout(search_text, &docs, docs.len(), rerank_budget)
+                .await
+            {
+                let reranked = apply_rerank_scores(hits, &scores, min_score, docs.len());
+                apply_kb_doc_diversity_cap(reranked, limit, limit)
+            } else {
+                apply_kb_doc_diversity_cap(hits, limit, limit)
+            }
+        } else {
+            apply_kb_doc_diversity_cap(hits, limit, limit)
         };
 
         // Track repeated Knowledge Gaps when query finds zero KB hits.
@@ -2809,7 +3031,8 @@ impl MindStore {
             sections.first()
         };
 
-        let caveats = Self::memory_caveats_for_doc_locked(&conn, &doc.id);
+        let core_mem_opt = self.core_memory();
+        let caveats = Self::memory_caveats_for_doc_locked(&conn, &doc.id, core_mem_opt.as_ref());
         let toc_val: Vec<Value> = doc
             .toc
             .iter()
@@ -2972,6 +3195,10 @@ impl MindStore {
         let mut conflicts_opened = 0usize;
         let mut auto_superseded = 0usize;
 
+        let core_active_mems = self
+            .core_memory()
+            .and_then(|cm| cm.list_records(None, false, 1000).ok())
+            .unwrap_or_default();
         let conn = self.conn.lock().expect("mind sqlite poisoned");
         let vec_sim_map: HashMap<String, f32> = if !doc_vec.is_empty() {
             self.search_mem_vec_slab_locked(&conn, &doc_vec, None, false, 0.45, 64)
@@ -3022,6 +3249,44 @@ impl MindStore {
                 .map_err(|e| e.to_string())?;
                 conflicts_opened += 1;
             }
+        }
+
+        // Bridge real Core Memory (`astmora.db`) into the Reverse Loop so imported authoritative
+        // KB documents surface factual conflicts against live agent memories.
+        for rec in core_active_mems {
+            let mem_entities: HashSet<String> = extract_entities_from_text(&rec.content)
+                .into_iter()
+                .map(|(n, _)| n.to_ascii_lowercase())
+                .collect();
+            if doc_entities.is_disjoint(&mem_entities) {
+                continue;
+            }
+            if !looks_like_factual_update(&rec.content, raw_content) {
+                continue;
+            }
+            let already_open: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM loop_conflicts WHERE memory_id = ?1 AND doc_id = ?2 AND status = 'open')",
+                    params![rec.id, doc_id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                != 0;
+            if already_open {
+                continue;
+            }
+            let cid = format!("conf_{}", Uuid::new_v4().simple());
+            let summary = format!(
+                "新导入权威文档《{title}》与核心记忆 [{}] 可能存在事实冲突，请核验。",
+                summarize_l0(&rec.content, 80)
+            );
+            conn.execute(
+                "INSERT INTO loop_conflicts (id, kind, memory_id, other_mem_id, doc_id, summary, status, created_at)
+                 VALUES (?1, 'kb_vs_core_memory', ?2, NULL, ?3, ?4, 'open', ?5)",
+                params![cid, rec.id, doc_id, summary, now],
+            )
+            .map_err(|e| e.to_string())?;
+            conflicts_opened += 1;
         }
         Ok((conflicts_opened, auto_superseded))
     }
@@ -3080,7 +3345,13 @@ impl MindStore {
             .ok_or_else(|| format!("conflict not found: {conflict_id}"))?;
         let next_status = match action {
             "supersede_memory" => {
-                let _ = self.forget_memory(&conflict.memory_id, actor)?;
+                if conflict.kind == "kb_vs_core_memory"
+                    || self.forget_memory(&conflict.memory_id, actor).is_err()
+                {
+                    if let Some(core_mem) = self.core_memory() {
+                        let _ = core_mem.forget_memory(&conflict.memory_id, None);
+                    }
+                }
                 "resolved_superseded"
             }
             "keep_memory" => "resolved_kept",
@@ -3413,22 +3684,23 @@ impl MindStore {
             return Err("active embedder returned empty vector".to_owned());
         }
         let target_dim = probe.len() as i64;
+        let model_key = self.embedder.model_key().to_owned();
         let now = Utc::now().to_rfc3339();
 
-        // 1. Collect KB sections needing reindex (with exact path-context parity to ingest_document).
+        // 1. Collect active KB sections needing reindex (skip superseded docs; check both dim & model_key).
         let kb_targets: Vec<(String, String, String)> = {
             let conn = self.conn.lock().expect("library sqlite poisoned");
             let sql = if force {
                 "SELECT s.id, s.doc_id, COALESCE(d.collection_id, ''), COALESCE(d.source_path, ''), COALESCE(d.title, ''), COALESCE(s.heading_path, ''), COALESCE(s.content, '')
                  FROM kb_sections s
                  JOIN kb_documents d ON d.id = s.doc_id
-                 WHERE d.status != 'archived'"
+                 WHERE d.status = 'active'"
             } else {
                 "SELECT s.id, s.doc_id, COALESCE(d.collection_id, ''), COALESCE(d.source_path, ''), COALESCE(d.title, ''), COALESCE(s.heading_path, ''), COALESCE(s.content, '')
                  FROM kb_sections s
                  JOIN kb_documents d ON d.id = s.doc_id
                  LEFT JOIN kb_vectors v ON v.section_id = s.id
-                 WHERE d.status != 'archived' AND (v.dim IS NULL OR v.dim != ?1)"
+                 WHERE d.status = 'active' AND (v.dim IS NULL OR v.dim != ?1 OR (v.model_key != '' AND v.model_key != ?2))"
             };
             let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
             let mapper = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(String, String, String)> {
@@ -3453,7 +3725,7 @@ impl MindStore {
                 }
             } else {
                 let iter = stmt
-                    .query_map(params![target_dim], mapper)
+                    .query_map(params![target_dim, model_key], mapper)
                     .map_err(|e| e.to_string())?;
                 for row in iter.flatten() {
                     if !row.2.trim().is_empty() {
@@ -3475,10 +3747,10 @@ impl MindStore {
                     continue;
                 }
                 tx.execute(
-                    "INSERT INTO kb_vectors (section_id, doc_id, dim, vec_blob, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5)
-                     ON CONFLICT(section_id) DO UPDATE SET doc_id = excluded.doc_id, dim = excluded.dim, vec_blob = excluded.vec_blob, updated_at = excluded.updated_at",
-                    params![sec_id, doc_id, vec.len() as i64, encode_vec_bytes(vec), now],
+                    "INSERT INTO kb_vectors (section_id, doc_id, model_key, dim, vec_blob, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(section_id) DO UPDATE SET doc_id = excluded.doc_id, model_key = excluded.model_key, dim = excluded.dim, vec_blob = excluded.vec_blob, updated_at = excluded.updated_at",
+                    params![sec_id, doc_id, model_key, vec.len() as i64, encode_vec_bytes(vec), now],
                 )
                 .map_err(|e| e.to_string())?;
                 kb_reindexed += 1;
@@ -3497,7 +3769,7 @@ impl MindStore {
                 "SELECT a.id, COALESCE(a.title, '') || ' ' || COALESCE(a.filename, '') || ' ' || COALESCE(a.caption, '') || ' ' || COALESCE(a.ocr_text, '') || ' ' || COALESCE(a.tags_json, '')
                  FROM media_assets a
                  LEFT JOIN media_vectors v ON v.asset_id = a.id
-                 WHERE a.trashed_at IS NULL AND (v.dim IS NULL OR v.dim != ?1)"
+                 WHERE a.trashed_at IS NULL AND (v.dim IS NULL OR v.dim != ?1 OR (v.model_key != '' AND v.model_key != ?2))"
             };
             let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
             let mut rows_out = Vec::new();
@@ -3512,7 +3784,7 @@ impl MindStore {
                 }
             } else {
                 let iter = stmt
-                    .query_map(params![target_dim], |r| {
+                    .query_map(params![target_dim, model_key], |r| {
                         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
                     })
                     .map_err(|e| e.to_string())?;
@@ -3536,10 +3808,10 @@ impl MindStore {
                     continue;
                 }
                 tx.execute(
-                    "INSERT INTO media_vectors (asset_id, dim, vec_blob, updated_at)
-                     VALUES (?1, ?2, ?3, ?4)
-                     ON CONFLICT(asset_id) DO UPDATE SET dim = excluded.dim, vec_blob = excluded.vec_blob, updated_at = excluded.updated_at",
-                    params![asset_id, vec.len() as i64, encode_vec_bytes(vec), now],
+                    "INSERT INTO media_vectors (asset_id, model_key, dim, vec_blob, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(asset_id) DO UPDATE SET model_key = excluded.model_key, dim = excluded.dim, vec_blob = excluded.vec_blob, updated_at = excluded.updated_at",
+                    params![asset_id, model_key, vec.len() as i64, encode_vec_bytes(vec), now],
                 )
                 .map_err(|e| e.to_string())?;
                 media_reindexed += 1;
@@ -3553,7 +3825,7 @@ impl MindStore {
             let sql = if force {
                 "SELECT m.id, m.content FROM mem_items m WHERE m.valid_to IS NULL"
             } else {
-                "SELECT m.id, m.content FROM mem_items m LEFT JOIN mem_vectors v ON v.item_id = m.id WHERE m.valid_to IS NULL AND (v.dim IS NULL OR v.dim != ?1)"
+                "SELECT m.id, m.content FROM mem_items m LEFT JOIN mem_vectors v ON v.item_id = m.id WHERE m.valid_to IS NULL AND (v.dim IS NULL OR v.dim != ?1 OR (v.model_key != '' AND v.model_key != ?2))"
             };
             let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
             let mut rows_out = Vec::new();
@@ -3568,7 +3840,7 @@ impl MindStore {
                 }
             } else {
                 let iter = stmt
-                    .query_map(params![target_dim], |r| {
+                    .query_map(params![target_dim, model_key], |r| {
                         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
                     })
                     .map_err(|e| e.to_string())?;
@@ -3592,10 +3864,10 @@ impl MindStore {
                     continue;
                 }
                 tx.execute(
-                    "INSERT INTO mem_vectors (item_id, dim, vec_blob, updated_at)
-                     VALUES (?1, ?2, ?3, ?4)
-                     ON CONFLICT(item_id) DO UPDATE SET dim = excluded.dim, vec_blob = excluded.vec_blob, updated_at = excluded.updated_at",
-                    params![item_id, vec.len() as i64, encode_vec_bytes(vec), now],
+                    "INSERT INTO mem_vectors (item_id, model_key, dim, vec_blob, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(item_id) DO UPDATE SET model_key = excluded.model_key, dim = excluded.dim, vec_blob = excluded.vec_blob, updated_at = excluded.updated_at",
+                    params![item_id, model_key, vec.len() as i64, encode_vec_bytes(vec), now],
                 )
                 .map_err(|e| e.to_string())?;
                 mem_reindexed += 1;
@@ -3606,6 +3878,9 @@ impl MindStore {
         if kb_reindexed > 0 {
             self.vec_cache_invalidate_kb();
         }
+        if media_reindexed > 0 {
+            self.vec_cache_invalidate_media();
+        }
         if mem_reindexed > 0 {
             self.vec_cache_invalidate_mem();
         }
@@ -3613,6 +3888,7 @@ impl MindStore {
         Ok(json!({
             "ok": true,
             "embedder": self.embedder.mode_label(),
+            "model_key": model_key,
             "target_dim": target_dim,
             "kb_sections_reindexed": kb_reindexed,
             "media_assets_reindexed": media_reindexed,
@@ -3636,6 +3912,33 @@ impl MindStore {
         }
     }
 
+    pub(crate) fn vec_cache_invalidate_media(&self) {
+        if let Ok(mut cache) = self.vec_cache.lock() {
+            cache.media_slabs.clear();
+        }
+    }
+
+    pub(crate) fn vec_cache_upsert_media(
+        &self,
+        model_key: &str,
+        asset_id: &str,
+        meta: MediaVecMeta,
+        vec: &[f32],
+    ) {
+        if vec.is_empty() {
+            return;
+        }
+        if let Ok(mut cache) = self.vec_cache.lock() {
+            for ((mk, dim), entry) in cache.media_slabs.iter_mut() {
+                if mk == model_key && *dim == vec.len() {
+                    entry.slab.upsert_f32(asset_id.to_owned(), meta.clone(), vec);
+                } else {
+                    entry.slab.remove(asset_id);
+                }
+            }
+        }
+    }
+
     fn vec_cache_remove_kb_doc(&self, doc_id: &str) {
         if let Ok(mut cache) = self.vec_cache.lock() {
             for entry in cache.kb_slabs.values_mut() {
@@ -3644,10 +3947,13 @@ impl MindStore {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn vec_cache_upsert_kb_sections(
         &self,
+        model_key: &str,
         doc_id: &str,
         collection_id: &str,
+        col_scope: &str,
         source_path: &str,
         sections: &[KbSection],
         vecs: &[Vec<f32>],
@@ -3657,12 +3963,14 @@ impl MindStore {
                 if vec.is_empty() {
                     continue;
                 }
-                if let Some(entry) = cache.kb_slabs.get_mut(&vec.len()) {
+                let key = (model_key.to_owned(), vec.len());
+                if let Some(entry) = cache.kb_slabs.get_mut(&key) {
                     entry.slab.upsert_f32(
                         sec.id.clone(),
                         KbVecMeta {
                             doc_id: doc_id.to_owned(),
                             collection_id: collection_id.to_owned(),
+                            col_scope: col_scope.to_owned(),
                             source_path: source_path.to_owned(),
                         },
                         vec,
@@ -3672,13 +3980,20 @@ impl MindStore {
         }
     }
 
-    fn vec_cache_upsert_mem(&self, id: &str, scope: &str, active: bool, vec: &[f32]) {
+    fn vec_cache_upsert_mem(
+        &self,
+        model_key: &str,
+        id: &str,
+        scope: &str,
+        active: bool,
+        vec: &[f32],
+    ) {
         if vec.is_empty() {
             return;
         }
         if let Ok(mut cache) = self.vec_cache.lock() {
-            for (&dim, entry) in cache.mem_slabs.iter_mut() {
-                if dim == vec.len() {
+            for ((mk, dim), entry) in cache.mem_slabs.iter_mut() {
+                if mk == model_key && *dim == vec.len() {
                     entry.slab.upsert_f32(
                         id.to_owned(),
                         MemVecMeta {
@@ -3714,12 +4029,16 @@ impl MindStore {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn search_kb_vec_slab_locked(
         &self,
         conn: &Connection,
         query_vec: &[f32],
         collection_id: Option<&str>,
         path_prefix: Option<&str>,
+        allowed_col_scopes: Option<&[String]>,
+        exclude_collections: &[&str],
+        own_session_prefix: Option<&str>,
         min_cos: f32,
         limit: usize,
     ) -> Result<Vec<(String, f32)>, String> {
@@ -3727,42 +4046,49 @@ impl MindStore {
         if dim == 0 || limit == 0 {
             return Ok(Vec::new());
         }
+        let model_key = self.embedder.model_key().to_owned();
+        let cache_key = (model_key.clone(), dim);
         let data_ver = sqlite_data_version(conn);
         let needs_load = {
             let cache = self.vec_cache.lock().unwrap_or_else(|e| e.into_inner());
             cache
                 .kb_slabs
-                .get(&dim)
+                .get(&cache_key)
                 .is_none_or(|c| c.data_version != data_ver)
         };
         if needs_load {
             let mut stmt = conn
                 .prepare(
-                    "SELECT v.section_id, v.doc_id, d.collection_id, d.source_path, v.vec_blob
+                    "SELECT v.section_id, v.doc_id, d.collection_id, c.scope, d.source_path, v.vec_blob
                      FROM kb_vectors v
                      JOIN kb_documents d ON d.id = v.doc_id
-                     WHERE d.status = 'active' AND v.dim = ?1",
+                     JOIN kb_collections c ON c.id = d.collection_id
+                     WHERE d.status = 'active'
+                       AND v.dim = ?1
+                       AND (v.model_key = ?2 OR v.model_key = '')",
                 )
                 .map_err(|e| format!("prepare kb vec slab load: {e}"))?;
             let rows = stmt
-                .query_map(params![dim as i64], |r| {
+                .query_map(params![dim as i64, model_key], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
                         r.get::<_, String>(3)?,
-                        r.get::<_, Vec<u8>>(4)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, Vec<u8>>(5)?,
                     ))
                 })
                 .map_err(|e| format!("exec kb vec slab load: {e}"))?;
             let mut slab = VectorSlab::new(dim);
             for item in rows.flatten() {
-                let (sid, doc_id, col_id, src_path, blob) = item;
+                let (sid, doc_id, col_id, col_scope, src_path, blob) = item;
                 slab.upsert_le_bytes(
                     sid,
                     KbVecMeta {
                         doc_id,
                         collection_id: col_id,
+                        col_scope,
                         source_path: src_path,
                     },
                     &blob,
@@ -3770,7 +4096,7 @@ impl MindStore {
             }
             let mut cache = self.vec_cache.lock().unwrap_or_else(|e| e.into_inner());
             cache.kb_slabs.insert(
-                dim,
+                cache_key.clone(),
                 CachedKbSlab {
                     data_version: data_ver,
                     slab,
@@ -3784,7 +4110,7 @@ impl MindStore {
 
         let (coarse_hits, is_sq8) = {
             let cache = self.vec_cache.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(entry) = cache.kb_slabs.get(&dim) else {
+            let Some(entry) = cache.kb_slabs.get(&cache_key) else {
                 return Ok(Vec::new());
             };
             let is_sq8 = entry.slab.is_sq8();
@@ -3803,6 +4129,24 @@ impl MindStore {
                 .search_filtered(query_vec, oversample, coarse_min, |meta| {
                     if let Some(cid) = collection_id {
                         if meta.collection_id != cid {
+                            return false;
+                        }
+                    }
+                    if exclude_collections
+                        .iter()
+                        .any(|ex| *ex == meta.collection_id)
+                    {
+                        return false;
+                    }
+                    if let Some(scopes) = allowed_col_scopes {
+                        if !scopes.is_empty() && !scopes.iter().any(|s| s == &meta.col_scope) {
+                            return false;
+                        }
+                    }
+                    if let Some(sess_pfx) = own_session_prefix {
+                        if meta.collection_id == "agent-sessions"
+                            && !meta.source_path.to_ascii_lowercase().starts_with(sess_pfx)
+                        {
                             return false;
                         }
                     }
@@ -3863,12 +4207,14 @@ impl MindStore {
         if dim == 0 || limit == 0 {
             return Ok(Vec::new());
         }
+        let model_key = self.embedder.model_key().to_owned();
+        let cache_key = (model_key.clone(), dim);
         let data_ver = sqlite_data_version(conn);
         let needs_load = {
             let cache = self.vec_cache.lock().unwrap_or_else(|e| e.into_inner());
             cache
                 .mem_slabs
-                .get(&dim)
+                .get(&cache_key)
                 .is_none_or(|c| c.data_version != data_ver)
         };
         if needs_load {
@@ -3877,11 +4223,11 @@ impl MindStore {
                     "SELECT v.item_id, m.scope, m.valid_to IS NULL, v.vec_blob
                      FROM mem_vectors v
                      JOIN mem_items m ON m.id = v.item_id
-                     WHERE v.dim = ?1",
+                     WHERE v.dim = ?1 AND (v.model_key = ?2 OR v.model_key = '')",
                 )
                 .map_err(|e| format!("prepare mem vec slab load: {e}"))?;
             let rows = stmt
-                .query_map(params![dim as i64], |r| {
+                .query_map(params![dim as i64, model_key], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
@@ -3897,7 +4243,7 @@ impl MindStore {
             }
             let mut cache = self.vec_cache.lock().unwrap_or_else(|e| e.into_inner());
             cache.mem_slabs.insert(
-                dim,
+                cache_key.clone(),
                 CachedMemSlab {
                     data_version: data_ver,
                     slab,
@@ -3907,7 +4253,7 @@ impl MindStore {
 
         let (coarse_hits, is_sq8) = {
             let cache = self.vec_cache.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(entry) = cache.mem_slabs.get(&dim) else {
+            let Some(entry) = cache.mem_slabs.get(&cache_key) else {
                 return Ok(Vec::new());
             };
             let is_sq8 = entry.slab.is_sq8();
@@ -3970,16 +4316,150 @@ impl MindStore {
         Ok(exact)
     }
 
+    /// Contiguous in-memory SQ8/F32 slab search for `media_vectors` (eliminates full-table BLOB scans).
+    pub(crate) fn search_media_vec_slab_locked(
+        &self,
+        conn: &Connection,
+        query_vec: &[f32],
+        include_private: bool,
+        min_cos: f32,
+        limit: usize,
+    ) -> Result<Vec<(String, f32)>, String> {
+        let dim = query_vec.len();
+        if dim == 0 || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let model_key = self.embedder.model_key().to_owned();
+        let cache_key = (model_key.clone(), dim);
+        let data_ver = sqlite_data_version(conn);
+        let needs_load = {
+            let cache = self.vec_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache
+                .media_slabs
+                .get(&cache_key)
+                .is_none_or(|c| c.data_version != data_ver)
+        };
+        if needs_load {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT v.asset_id, a.space,
+                            COALESCE(a.agent_visible_override, l.agent_visible, 0),
+                            a.triage_status = 'trashed',
+                            v.vec_blob
+                     FROM media_vectors v
+                     JOIN media_assets a ON a.id = v.asset_id
+                     JOIN media_libraries l ON l.id = a.library_id
+                     WHERE v.dim = ?1 AND (v.model_key = ?2 OR v.model_key = '')",
+                )
+                .map_err(|e| format!("prepare media vec slab load: {e}"))?;
+            let rows = stmt
+                .query_map(params![dim as i64, model_key], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)? != 0,
+                        r.get::<_, i64>(3)? != 0,
+                        r.get::<_, Vec<u8>>(4)?,
+                    ))
+                })
+                .map_err(|e| format!("exec media vec slab load: {e}"))?;
+            let mut slab = VectorSlab::new(dim);
+            for (aid, space, agent_visible, trashed, blob) in rows.flatten() {
+                slab.upsert_le_bytes(
+                    aid,
+                    MediaVecMeta {
+                        space,
+                        agent_visible,
+                        trashed,
+                    },
+                    &blob,
+                );
+            }
+            let mut cache = self.vec_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.media_slabs.insert(
+                cache_key.clone(),
+                CachedMediaSlab {
+                    data_version: data_ver,
+                    slab,
+                },
+            );
+        }
+
+        let (coarse_hits, is_sq8) = {
+            let cache = self.vec_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = cache.media_slabs.get(&cache_key) else {
+                return Ok(Vec::new());
+            };
+            let is_sq8 = entry.slab.is_sq8();
+            let oversample = if is_sq8 {
+                (limit * 4).clamp(32, 96)
+            } else {
+                limit
+            };
+            let coarse_min = if is_sq8 {
+                (min_cos - 0.04).max(0.0)
+            } else {
+                min_cos
+            };
+            let hits = entry
+                .slab
+                .search_filtered(query_vec, oversample, coarse_min, |meta| {
+                    if meta.trashed {
+                        return false;
+                    }
+                    if !include_private && !(meta.agent_visible || meta.space == "work") {
+                        return false;
+                    }
+                    true
+                });
+            (hits, is_sq8)
+        };
+
+        if coarse_hits.is_empty() || !is_sq8 {
+            return Ok(coarse_hits);
+        }
+
+        let mut bound: Vec<rusqlite::types::Value> = Vec::with_capacity(coarse_hits.len());
+        let ph: Vec<String> = coarse_hits
+            .iter()
+            .map(|(id, _)| {
+                bound.push(id.clone().into());
+                format!("?{}", bound.len())
+            })
+            .collect();
+        let sql = format!(
+            "SELECT asset_id, vec_blob FROM media_vectors WHERE asset_id IN ({})",
+            ph.join(", ")
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let mut exact: Vec<(String, f32)> = stmt
+            .query_map(rusqlite::params_from_iter(bound), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .filter_map(|(id, blob)| {
+                let cos = cosine_similarity_f32_le_bytes(query_vec, &blob);
+                (cos >= min_cos).then_some((id, cos))
+            })
+            .collect();
+        exact.sort_by(|a, b| b.1.total_cmp(&a.1));
+        exact.truncate(limit);
+        Ok(exact)
+    }
+
     // ========================================================================
     // Internal SQLite Helpers
     // ========================================================================
 
+    #[allow(clippy::too_many_arguments)]
     fn reindex_mem_fts_and_vec_locked(
         conn: &Connection,
         id: &str,
         scope: &str,
         kind: &str,
         content: &str,
+        model_key: &str,
         vec: &[f32],
         now: &str,
     ) -> Result<(), String> {
@@ -3993,13 +4473,15 @@ impl MindStore {
             )
             .map_err(|e| e.to_string())?;
         }
-        conn.execute(
-            "INSERT INTO mem_vectors (item_id, dim, vec_blob, updated_at)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(item_id) DO UPDATE SET dim = excluded.dim, vec_blob = excluded.vec_blob, updated_at = excluded.updated_at",
-            params![id, vec.len() as i64, encode_vec_bytes(vec), now],
-        )
-        .map_err(|e| e.to_string())?;
+        if !vec.is_empty() {
+            conn.execute(
+                "INSERT INTO mem_vectors (item_id, model_key, dim, vec_blob, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(item_id) DO UPDATE SET model_key = excluded.model_key, dim = excluded.dim, vec_blob = excluded.vec_blob, updated_at = excluded.updated_at",
+                params![id, model_key, vec.len() as i64, encode_vec_bytes(vec), now],
+            )
+            .map_err(|e| e.to_string())?;
+        }
         Ok(())
     }
 
@@ -4036,30 +4518,82 @@ impl MindStore {
     }
 
     /// Cross-layer bridge: when reading a KB document, surface high-confidence active memories
-    /// sharing any entity with that document (e.g. deployment caveats learned in production).
-    fn memory_caveats_for_doc_locked(conn: &Connection, doc_id: &str) -> Vec<String> {
-        let mut stmt = match conn.prepare(
-            "SELECT DISTINCT m.l0_summary
-             FROM entity_edges kb_e
-             JOIN entity_edges mem_e
-               ON (
-                    mem_e.src_entity IN (kb_e.src_entity, kb_e.dst_entity)
-                 OR mem_e.dst_entity IN (kb_e.src_entity, kb_e.dst_entity)
-               )
-             JOIN mem_items m ON m.id = mem_e.source_id
-             WHERE kb_e.source_type = 'kb' AND kb_e.source_id = ?1 AND kb_e.valid_to IS NULL
-               AND mem_e.source_type = 'memory' AND mem_e.valid_to IS NULL
-               AND m.valid_to IS NULL AND m.folded_into_doc IS NULL
-               AND m.authority >= 85
-             ORDER BY m.pinned DESC, m.updated_at DESC
-             LIMIT 3",
-        ) {
-            Ok(s) => s,
-            Err(_) => return Vec::new(),
+    /// sharing any entity with that document (bridging both Core Memory `astmora.db` and legacy `mem_items`).
+    fn memory_caveats_for_doc_locked(
+        conn: &Connection,
+        doc_id: &str,
+        core_memory: Option<&MemoryStore>,
+    ) -> Vec<String> {
+        let mut out: Vec<String> = conn
+            .prepare(
+                "SELECT DISTINCT m.l0_summary
+                 FROM entity_edges kb_e
+                 JOIN entity_edges mem_e
+                   ON (
+                        mem_e.src_entity IN (kb_e.src_entity, kb_e.dst_entity)
+                     OR mem_e.dst_entity IN (kb_e.src_entity, kb_e.dst_entity)
+                   )
+                 JOIN mem_items m ON m.id = mem_e.source_id
+                 WHERE kb_e.source_type = 'kb' AND kb_e.source_id = ?1 AND kb_e.valid_to IS NULL
+                   AND mem_e.source_type = 'memory' AND mem_e.valid_to IS NULL
+                   AND m.valid_to IS NULL AND m.folded_into_doc IS NULL
+                   AND m.authority >= 85
+                 ORDER BY m.pinned DESC, m.updated_at DESC
+                 LIMIT 3",
+            )
+            .ok()
+            .and_then(|mut stmt| {
+                stmt.query_map(params![doc_id], |r| r.get::<_, String>(0))
+                    .ok()
+                    .map(|iter| iter.flatten().collect())
+            })
+            .unwrap_or_default();
+
+        if out.len() >= 3 {
+            return out;
+        }
+        let Some(cm) = core_memory else {
+            return out;
         };
-        stmt.query_map(params![doc_id], |r| r.get::<_, String>(0))
-            .map(|iter| iter.flatten().collect())
-            .unwrap_or_default()
+        let doc_entity_names: Vec<String> = conn
+            .prepare(
+                "SELECT DISTINCT n.norm_name
+                 FROM entity_edges e
+                 JOIN entities n ON (n.id = e.src_entity OR n.id = e.dst_entity)
+                 WHERE e.source_type = 'kb' AND e.source_id = ?1 AND e.valid_to IS NULL
+                 LIMIT 16",
+            )
+            .ok()
+            .and_then(|mut stmt| {
+                stmt.query_map(params![doc_id], |r| r.get::<_, String>(0))
+                    .ok()
+                    .map(|iter| iter.flatten().collect())
+            })
+            .unwrap_or_default();
+        if doc_entity_names.is_empty() {
+            return out;
+        }
+        if let Ok(core_recs) = cm.list_records(None, false, 300) {
+            for rec in core_recs {
+                if out.len() >= 3 {
+                    break;
+                }
+                if !rec.pinned && rec.kind != "rule" && rec.confidence < 0.85 {
+                    continue;
+                }
+                let hay = format!("{} {}", rec.content, rec.tags.join(" ")).to_ascii_lowercase();
+                if doc_entity_names
+                    .iter()
+                    .any(|ent| ent.len() >= 3 && hay.contains(ent.as_str()))
+                {
+                    let summary = summarize_l0(&rec.content, 160);
+                    if !summary.is_empty() && !out.contains(&summary) {
+                        out.push(summary);
+                    }
+                }
+            }
+        }
+        out
     }
 
     fn cascade_invalidate_kb_locked(
@@ -4115,6 +4649,44 @@ fn format_kb_path_context(collection_id: &str, source_path: &str) -> String {
         (true, false) => path.to_owned(),
         (true, true) => String::new(),
     }
+}
+
+fn apply_kb_doc_diversity_cap(
+    hits: Vec<KnowledgeHit>,
+    target_len: usize,
+    final_limit: usize,
+) -> Vec<KnowledgeHit> {
+    let max_per_doc = if final_limit <= 2 {
+        1
+    } else if final_limit <= 6 {
+        2
+    } else {
+        3
+    };
+    let mut selected: Vec<KnowledgeHit> = Vec::with_capacity(target_len);
+    let mut overflow: Vec<KnowledgeHit> = Vec::new();
+    let mut doc_counts: HashMap<String, usize> = HashMap::new();
+    for hit in hits {
+        let cnt = doc_counts.entry(hit.doc_id.clone()).or_insert(0);
+        if *cnt < max_per_doc {
+            *cnt += 1;
+            selected.push(hit);
+            if selected.len() >= target_len {
+                break;
+            }
+        } else {
+            overflow.push(hit);
+        }
+    }
+    if selected.len() < target_len {
+        for hit in overflow {
+            selected.push(hit);
+            if selected.len() >= target_len {
+                break;
+            }
+        }
+    }
+    selected
 }
 
 fn normalize_kb_rel_path(path: &str) -> String {

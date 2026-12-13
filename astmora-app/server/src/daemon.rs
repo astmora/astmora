@@ -73,7 +73,6 @@ pub struct DaemonInfoView {
     pub bind_addr: String,
     pub port: u16,
     pub workspace_root: String,
-    pub moralink_asset_id: Option<String>,
     pub endpoints: Vec<DaemonEndpointCandidate>,
     pub acp_agents: Vec<String>,
     pub web_access_running: bool,
@@ -282,8 +281,7 @@ impl DaemonManager {
         web_access_urls: Vec<String>,
     ) -> DaemonInfoView {
         let guard = self.inner.lock().expect("daemon mutex poisoned");
-        let (endpoints, moralink_asset_id) =
-            collect_endpoints(guard.port, &guard.persisted.public_urls);
+        let endpoints = collect_endpoints(guard.port, &guard.persisted.public_urls);
         let available_acps: Vec<String> = acp_agents
             .iter()
             .filter(|a| a.available)
@@ -306,7 +304,6 @@ impl DaemonManager {
             bind_addr: guard.bind_addr.clone(),
             port: guard.port,
             workspace_root: guard.workspace_root.display().to_string(),
-            moralink_asset_id,
             endpoints,
             acp_agents: available_acps,
             web_access_running,
@@ -348,7 +345,7 @@ impl DaemonManager {
             guard
                 .pending_tickets
                 .insert(code.clone(), PendingTicket { expires_at });
-            let (endpoints, _) = collect_endpoints(guard.port, &guard.persisted.public_urls);
+            let endpoints = collect_endpoints(guard.port, &guard.persisted.public_urls);
             (
                 guard.persisted.daemon_id.clone(),
                 guard.persisted.name.clone(),
@@ -463,7 +460,7 @@ impl DaemonManager {
             )
             .map_err(|e| format!("保存配对设备失败：{e}"))?;
 
-        let (all_endpoints, _) = collect_endpoints(guard.port, &guard.persisted.public_urls);
+        let all_endpoints = collect_endpoints(guard.port, &guard.persisted.public_urls);
         let mut endpoints: Vec<DaemonEndpointCandidate> = all_endpoints
             .iter()
             .filter(|e| e.kind != "loopback")
@@ -579,11 +576,6 @@ fn default_daemon_name() -> String {
             return trimmed.to_owned();
         }
     }
-    if let Some(node) = read_local_moralink_node() {
-        if let Some(name) = node.node_name.filter(|s| !s.trim().is_empty()) {
-            return name;
-        }
-    }
     if let Ok(host) = std::env::var("HOSTNAME").or_else(|_| std::env::var("COMPUTERNAME")) {
         let trimmed = host.trim();
         if !trimmed.is_empty() {
@@ -615,37 +607,6 @@ fn normalize_public_urls(urls: Vec<String>) -> Vec<String> {
         }
     }
     out
-}
-
-#[derive(Deserialize)]
-struct LocalMoraLinkNodeJson {
-    #[serde(default)]
-    node_name: Option<String>,
-    #[serde(default)]
-    virtual_ip: Option<String>,
-    #[serde(default)]
-    primary_asset_id: Option<String>,
-}
-
-fn read_local_moralink_node() -> Option<LocalMoraLinkNodeJson> {
-    let mut candidates = Vec::new();
-    if let Some(home) = std::env::var_os("HOME") {
-        candidates.push(PathBuf::from(home).join(".local/share/astmora-link/node/node.json"));
-    }
-    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
-        candidates.push(PathBuf::from(xdg).join("astmora-link/node/node.json"));
-    }
-    if let Some(local_app) = std::env::var_os("LOCALAPPDATA") {
-        candidates.push(PathBuf::from(local_app).join("astmora-link/node/node.json"));
-    }
-    for path in candidates {
-        if let Ok(raw) = std::fs::read_to_string(&path) {
-            if let Ok(parsed) = serde_json::from_str::<LocalMoraLinkNodeJson>(&raw) {
-                return Some(parsed);
-            }
-        }
-    }
-    None
 }
 
 fn is_ignored_virtual_iface(name: &str) -> bool {
@@ -682,24 +643,7 @@ fn ip_priority(ip: Ipv4Addr) -> u8 {
     }
 }
 
-pub fn collect_endpoints(
-    port: u16,
-    public_urls: &[String],
-) -> (Vec<DaemonEndpointCandidate>, Option<String>) {
-    let moralink_node = read_local_moralink_node();
-    let moralink_vip = moralink_node
-        .as_ref()
-        .and_then(|n| n.virtual_ip.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let moralink_asset_id = moralink_node
-        .as_ref()
-        .and_then(|n| n.primary_asset_id.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-
+pub fn collect_endpoints(port: u16, public_urls: &[String]) -> Vec<DaemonEndpointCandidate> {
     let mut out = vec![DaemonEndpointCandidate {
         url: format!("http://127.0.0.1:{port}"),
         kind: "loopback".to_owned(),
@@ -725,11 +669,10 @@ pub fn collect_endpoints(
 
         for (ip, iface_name) in net_entries {
             let ip_str = ip.to_string();
-            let is_mesh = moralink_vip.as_deref() == Some(ip_str.as_str())
-                || iface_name.to_ascii_lowercase().contains("moralink")
-                || ip_str.starts_with("10.123.45.");
+            let is_mesh = iface_name.to_ascii_lowercase().starts_with("astmora")
+                || ip_str.starts_with("100.88.");
             let (kind, label) = if is_mesh {
-                ("mesh".to_owned(), "MoraLink".to_owned())
+                ("mesh".to_owned(), "Astmora Mesh".to_owned())
             } else {
                 ("lan".to_owned(), "局域网".to_owned())
             };
@@ -737,17 +680,6 @@ pub fn collect_endpoints(
             if !out.iter().any(|e| e.url == url) {
                 out.push(DaemonEndpointCandidate { url, kind, label });
             }
-        }
-    }
-
-    if let Some(vip) = moralink_vip {
-        let url = format!("http://{vip}:{port}");
-        if !out.iter().any(|e| e.url == url) {
-            out.push(DaemonEndpointCandidate {
-                url,
-                kind: "mesh".to_owned(),
-                label: "MoraLink".to_owned(),
-            });
         }
     }
 
@@ -762,7 +694,7 @@ pub fn collect_endpoints(
     }
 
     out.sort_by_key(|e| kind_rank(&e.kind));
-    (out, moralink_asset_id)
+    out
 }
 
 fn generate_pairing_code() -> String {
@@ -842,6 +774,16 @@ fn extract_device_token(headers: &HeaderMap, query: Option<&str>) -> Option<Stri
             let v = iter.next().unwrap_or("");
             if (k == "device_token" || k == "token") && !v.trim().is_empty() {
                 return Some(v.trim().to_owned());
+            }
+        }
+    }
+    if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
+        for part in cookie_hdr.split(';') {
+            let mut iter = part.trim().splitn(2, '=');
+            let k = iter.next().unwrap_or("").trim();
+            let v = iter.next().unwrap_or("").trim();
+            if k == "astmora_device_token" && !v.is_empty() {
+                return Some(v.to_owned());
             }
         }
     }

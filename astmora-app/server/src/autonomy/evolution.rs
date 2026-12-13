@@ -23,8 +23,8 @@ use uuid::Uuid;
 
 use astmora_core::{
     domain::{
-        HotSession, SessionEngine, SessionKind, SessionStatus, SharedSqlite, BRAIN_OPS_SESSION_ID,
-        HUB_AGENT_ID,
+        is_hub_introspection_session_id, HotSession, SessionEngine, SessionKind, SessionStatus,
+        SharedSqlite, BRAIN_OPS_SESSION_ID, HUB_AGENT_ID, SQL_EXCLUDE_HUB_INTROSPECTION_SESSIONS,
     },
     memory::{MemoryKind, MemoryScope, MemoryTier, MemoryWriteOptions},
     runtime::{apply_guide_evolution_op, GuideClauseOp, Runtime, TurnRequest},
@@ -161,13 +161,7 @@ fn write_watermark(conn: &rusqlite::Connection, key: &str, value: &str) {
 }
 
 fn is_system_session_id(session_id: &str) -> bool {
-    let s = session_id.trim();
-    s.starts_with("brain-")
-        || s.starts_with("mind-")
-        || s.starts_with("compact-")
-        || s.starts_with("evolve-")
-        || s.starts_with("bg-")
-        || matches!(s, "review" | "guardian" | "builder" | "coach")
+    is_hub_introspection_session_id(session_id)
 }
 
 fn is_explicit_user_correction(text: &str) -> bool {
@@ -185,32 +179,53 @@ fn is_explicit_user_correction(text: &str) -> bool {
         "[Attention",
         "[Triad",
         "[Autonomy",
+        "[事件",
+        "[后脑行动指令",
+        "[系统",
     ];
     if SYSTEM_PREFIXES.iter().any(|p| t.starts_with(p)) {
         return false;
     }
-    const CUES: &[&str] = &[
+    const ZH_CUES: &[&str] = &[
         "不对",
         "错了",
         "搞错",
+        "弄错",
         "不要再",
         "别再",
         "记住",
         "以后一律",
+        "以后都",
+        "下次记得",
         "不是这样",
         "应该用",
         "太啰嗦",
-        "别扫",
-        "不要扫",
         "禁止",
-        "不要用相对路径",
-        "别查",
-        "不要查",
-        "算的是北京时间",
+        "严禁",
+        "千万别",
         "幻觉",
         "编造",
+        "瞎编",
     ];
-    CUES.iter().any(|c| t.contains(c))
+    if ZH_CUES.iter().any(|c| t.contains(c)) {
+        return true;
+    }
+    let lower = t.to_ascii_lowercase();
+    const EN_CUES: &[&str] = &[
+        "that's wrong",
+        "this is wrong",
+        "you got it wrong",
+        "incorrect",
+        "stop doing",
+        "don't do that",
+        "never use",
+        "always use",
+        "remember to",
+        "from now on",
+        "hallucinat",
+        "fabricated",
+    ];
+    EN_CUES.iter().any(|c| lower.contains(c))
 }
 
 fn normalize_tool_error_sig(tool_name: &str, error_code: &str, out_summary: &str) -> String {
@@ -237,6 +252,9 @@ fn normalize_tool_error_sig(tool_name: &str, error_code: &str, out_summary: &str
 
 /// Fast 0-Token check for `pump.rs` to decide whether unharvested chat frictions / user corrections
 /// warrant waking the Hub 2-Step Evolution cycle.
+///
+/// Uses the same normalized `error_sig` grouping as `harvest_evolution_digest` so the probe never
+/// diverges from the harvester and causes infinite noop wakeups.
 pub fn has_pending_chat_signals(db: &SharedSqlite) -> bool {
     let Ok(conn) = db.lock() else {
         return false;
@@ -245,78 +263,76 @@ pub fn has_pending_chat_signals(db: &SharedSqlite) -> bool {
     let last_span = read_watermark_i64(&conn, WM_LAST_SPAN_ID);
     let last_chat = read_watermark_i64(&conn, WM_LAST_CHAT_SEQ);
 
-    // 1. At least 2 tool_exec errors across >=2 distinct non-system sessions since watermark
-    let multi_session_errors: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM (
-                SELECT agent_id, name
-                FROM trace_spans
-                WHERE id > ?1 AND kind = 'tool_exec' AND status != 'ok'
-                  AND agent_id != 'intelligence-hub'
-                  AND session_id NOT LIKE 'brain-%'
-                  AND session_id NOT LIKE 'mind-%'
-                  AND session_id NOT LIKE 'compact-%'
-                  AND session_id NOT LIKE 'evolve-%'
-                  AND session_id NOT LIKE 'bg-%'
-                  AND session_id NOT IN ('review', 'guardian', 'builder', 'coach')
-                GROUP BY agent_id, name
-                HAVING COUNT(DISTINCT session_id) >= 2
-             )",
-            params![last_span],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    if multi_session_errors > 0 {
-        return true;
-    }
-
-    // 2. Or cross-agent systemic tool error (>=2 distinct agents hitting same tool error)
-    let cross_agent_errors: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM (
-                SELECT name
-                FROM trace_spans
-                WHERE id > ?1 AND kind = 'tool_exec' AND status != 'ok'
-                  AND agent_id != 'intelligence-hub'
-                  AND session_id NOT LIKE 'brain-%'
-                  AND session_id NOT LIKE 'mind-%'
-                  AND session_id NOT LIKE 'compact-%'
-                  AND session_id NOT LIKE 'evolve-%'
-                  AND session_id NOT LIKE 'bg-%'
-                  AND session_id NOT IN ('review', 'guardian', 'builder', 'coach')
-                GROUP BY name
-                HAVING COUNT(DISTINCT agent_id) >= 2
-             )",
-            params![last_span],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    if cross_agent_errors > 0 {
-        return true;
+    // 1 & 2. Check normalized error signatures across >=2 distinct sessions (same agent)
+    //        or >=2 distinct agents (L4 systemic friction), matching `harvest_evolution_digest`.
+    let err_spans_sql = format!(
+        "SELECT agent_id, session_id, name, error_code, output_summary_json
+         FROM trace_spans
+         WHERE id > ?1 AND kind = 'tool_exec' AND status != 'ok'
+           AND agent_id != 'intelligence-hub'
+           AND {SQL_EXCLUDE_HUB_INTROSPECTION_SESSIONS}
+         ORDER BY id ASC LIMIT 600"
+    );
+    if let Ok(mut stmt) = conn.prepare(&err_spans_sql) {
+        let mut sessions_by_agent_sig: HashMap<(String, String), HashSet<String>> = HashMap::new();
+        let mut agents_by_sig: HashMap<String, HashSet<String>> = HashMap::new();
+        let rows = stmt
+            .query_map(params![last_span], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r.ok());
+        for (agent_id, session_id, tool_name, err_code, outp) in rows {
+            if is_system_session_id(&session_id) {
+                continue;
+            }
+            let sig = normalize_tool_error_sig(&tool_name, &err_code, &outp);
+            let sess_set = sessions_by_agent_sig
+                .entry((agent_id.clone(), sig.clone()))
+                .or_default();
+            sess_set.insert(session_id);
+            if sess_set.len() >= 2 {
+                return true;
+            }
+            let ag_set = agents_by_sig.entry(sig).or_default();
+            ag_set.insert(agent_id);
+            if ag_set.len() >= 2 {
+                return true;
+            }
+        }
     }
 
     // 3. Or explicit user correction in chat_history since watermark
-    let mut stmt = match conn.prepare(
-        "SELECT content FROM chat_history
+    let chat_corr_sql = format!(
+        "SELECT session_id, content FROM chat_history
          WHERE seq > ?1 AND role = 'user' AND agent_id != 'intelligence-hub'
-           AND session_id NOT LIKE 'brain-%'
-           AND session_id NOT LIKE 'mind-%'
-           AND session_id NOT LIKE 'compact-%'
-           AND session_id NOT LIKE 'evolve-%'
-           AND session_id NOT LIKE 'bg-%'
-           AND session_id NOT IN ('review', 'guardian', 'builder', 'coach')
-         ORDER BY seq DESC LIMIT 30",
-    ) {
+           AND {SQL_EXCLUDE_HUB_INTROSPECTION_SESSIONS}
+         ORDER BY seq DESC LIMIT 100"
+    );
+    let mut stmt = match conn.prepare(&chat_corr_sql) {
         Ok(s) => s,
         Err(_) => return false,
     };
     let rows = stmt
-        .query_map(params![last_chat], |r| r.get::<_, String>(0))
+        .query_map(params![last_chat], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
         .ok()
         .into_iter()
         .flatten()
         .filter_map(|r| r.ok());
-    for msg in rows {
+    for (session_id, msg) in rows {
+        if is_system_session_id(&session_id) {
+            continue;
+        }
         if is_explicit_user_correction(&msg) {
             return true;
         }
@@ -466,6 +482,7 @@ pub fn harvest_evolution_digest(
                 .map(|it| it.filter_map(|r| r.ok()).collect())
             })
             .unwrap_or_default();
+        let tool_span_saturated = span_rows.len() >= 600;
 
         // Track per-(agent_id, sig) stats and cross-agent systemic stats
         struct FrictionAgg {
@@ -586,7 +603,7 @@ pub fn harvest_evolution_digest(
                 .map(|it| {
                     it.filter_map(|r| r.ok())
                         .filter_map(|(id, aid, sid, m_raw)| {
-                            if id > max_span_seen {
+                            if !tool_span_saturated && id > max_span_seen {
                                 max_span_seen = id;
                             }
                             if is_system_session_id(&sid) {
@@ -623,7 +640,7 @@ pub fn harvest_evolution_digest(
             "SELECT seq, agent_id, session_id, role, content
              FROM chat_history
              WHERE seq > ?1 AND role IN ('user', 'assistant') AND agent_id != 'intelligence-hub'
-             ORDER BY seq ASC LIMIT 400",
+             ORDER BY seq ASC LIMIT 5000",
         ) {
             let mut last_assistant_by_sess: HashMap<(String, String), String> = HashMap::new();
             if let Ok(rows) = cstmt.query_map(params![last_chat_seq], |r| {
@@ -742,25 +759,20 @@ pub async fn run_hub_evolution_cycle(
     let digest_val = serde_json::to_value(&digest).unwrap_or_else(|_| json!({}));
     let digest_json = serde_json::to_string(&digest_val).unwrap_or_else(|_| "{}".to_owned());
 
-    insert_evolution_run(db, &run_id, trigger_reason, &digest_json, &now)?;
-
     if !digest.has_signals {
-        let dur = started.elapsed().as_millis() as i64;
-        finish_evolution_run(
+        return finish_no_signal_evolution_run(
             db,
             &run_id,
-            "noop",
-            "",
-            "noop",
-            "no unharvested golden samples or repeated failures",
-            None,
-            None,
-            "noop",
-            dur,
-        )?;
-        return get_evolution_run(db, &run_id)?
-            .ok_or_else(|| "evolution run missing after noop".to_owned());
+            trigger_reason,
+            &digest,
+            digest_val,
+            &digest_json,
+            &now,
+            started.elapsed().as_millis() as i64,
+        );
     }
+
+    insert_evolution_run(db, &run_id, trigger_reason, &digest_json, &now)?;
 
     // ── Step 1: Proposer (A) via isolated ephemeral session ───────────────────────────────────
     let proposer_prompt = build_proposer_prompt(&digest);
@@ -965,6 +977,64 @@ pub async fn run_hub_evolution_cycle(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn finish_no_signal_evolution_run(
+    db: &SharedSqlite,
+    run_id: &str,
+    trigger_reason: &str,
+    digest: &EvolutionDigest,
+    digest_val: Value,
+    digest_json: &str,
+    now: &str,
+    dur: i64,
+) -> Result<EvolutionRunRecord, String> {
+    // Always advance watermarks past scanned non-signal rows so background evolution
+    // never spin-loops indefinitely on an unharvestable span/chat window.
+    advance_chat_watermarks(
+        db,
+        digest.max_harvested_span_id,
+        digest.max_harvested_chat_seq,
+    );
+    let is_background_trigger = matches!(
+        trigger_reason,
+        "chat_friction_harvest" | "golden_sample_harvest"
+    );
+    if is_background_trigger {
+        return Ok(EvolutionRunRecord {
+            id: run_id.to_owned(),
+            trigger_reason: trigger_reason.to_owned(),
+            digest: digest_val,
+            proposal_kind: "noop".to_owned(),
+            proposal_title: String::new(),
+            proposer_brain: "brain-ops".to_owned(),
+            guardian_brain: "brain-ops".to_owned(),
+            guardian_verdict: "noop".to_owned(),
+            guardian_note: "no unharvested golden samples or repeated failures".to_owned(),
+            gene_id: None,
+            staging_job_id: None,
+            status: "noop".to_owned(),
+            duration_ms: dur,
+            created_at: now.to_owned(),
+            updated_at: now.to_owned(),
+        });
+    }
+    insert_evolution_run(db, run_id, trigger_reason, digest_json, now)?;
+    finish_evolution_run(
+        db,
+        run_id,
+        "noop",
+        "",
+        "noop",
+        "no unharvested golden samples or repeated failures",
+        None,
+        None,
+        "noop",
+        dur,
+    )?;
+    get_evolution_run(db, run_id)?
+        .ok_or_else(|| "evolution run missing after noop".to_owned())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn commit_approved_proposal(
     db: &SharedSqlite,
     proposal: &EvolutionProposal,
@@ -1045,6 +1115,11 @@ pub async fn commit_approved_proposal(
                 "kind": "guide_clause",
                 "agent_id": target_agent,
                 "guide_op": if op_name.is_empty() { "add" } else { op_name.as_str() },
+                "added_clause": if op_name.is_empty() || op_name == "add" {
+                    clause_text.as_str()
+                } else {
+                    ""
+                },
                 "previous_content": outcome.previous_content,
                 "clause_count": outcome.clause_count,
                 "evicted_clauses": outcome.evicted_clauses,
@@ -1120,11 +1195,14 @@ pub async fn commit_approved_proposal(
                     if let Ok(out) = apply_guide_evolution_op(
                         runtime.workspace_root(),
                         target_agent,
-                        GuideClauseOp::Add { clause },
+                        GuideClauseOp::Add {
+                            clause: clause.clone(),
+                        },
                     ) {
                         if out.changed {
                             if let Some(obj) = snap.as_object_mut() {
                                 obj.insert("guide_agent_id".to_owned(), json!(target_agent));
+                                obj.insert("guide_added_clause".to_owned(), json!(clause));
                                 obj.insert(
                                     "guide_previous_content".to_owned(),
                                     json!(out.previous_content),
@@ -1203,11 +1281,14 @@ pub async fn commit_approved_proposal(
                     if let Ok(out) = apply_guide_evolution_op(
                         runtime.workspace_root(),
                         target_agent,
-                        GuideClauseOp::Add { clause },
+                        GuideClauseOp::Add {
+                            clause: clause.clone(),
+                        },
                     ) {
                         if out.changed {
                             if let Some(obj) = snap.as_object_mut() {
                                 obj.insert("guide_agent_id".to_owned(), json!(target_agent));
+                                obj.insert("guide_added_clause".to_owned(), json!(clause));
                                 obj.insert(
                                     "guide_previous_content".to_owned(),
                                     json!(out.previous_content),
@@ -1766,5 +1847,105 @@ mod tests {
         // Advancing watermarks prevents infinite re-harvesting of the same signals
         advance_chat_watermarks(&db, digest.max_harvested_span_id, digest.max_harvested_chat_seq);
         assert!(!has_pending_chat_signals(&db));
+    }
+
+    #[test]
+    fn explicit_user_correction_handles_general_zh_en_cues_and_ignores_system_messages() {
+        assert!(is_explicit_user_correction("不对，应该用统一配置而不是硬编码"));
+        assert!(is_explicit_user_correction("Remember to always run tests before replying."));
+        assert!(is_explicit_user_correction("That's wrong, never use relative paths here."));
+        assert!(!is_explicit_user_correction("好的，谢谢！"));
+        assert!(!is_explicit_user_correction(
+            "[System] 不对，系统自动转发消息不应被识别为用户纠偏"
+        ));
+        assert!(!is_explicit_user_correction(
+            "[事件 · 执行脑回报汇总] 禁止写入脏数据"
+        ));
+        assert!(!is_explicit_user_correction(
+            "[后脑行动指令 · dir_123] 不要再重试失败任务"
+        ));
+        assert!(!is_explicit_user_correction("短"));
+    }
+
+    #[test]
+    fn no_signal_background_harvest_advances_watermarks_without_spin_loop_or_db_spam() {
+        let db = setup_test_db();
+        let jobs = JobStore::from_shared(db.clone()).expect("jobs");
+        let fitness = GeneStore::open(db.clone()).expect("fitness");
+
+        {
+            let conn = db.lock().unwrap();
+            // Two distinct agents fail `bash` with DIFFERENT normalized error signatures:
+            // probe must agree with harvester and NOT fire a false cross-agent alert.
+            conn.execute(
+                "INSERT INTO trace_spans (span_id, trace_id, agent_id, session_id, kind, name, status, error_code, output_summary_json)
+                 VALUES ('sp_a', 't1', 'agent-a', 'main', 'tool_exec', 'bash', 'error', 'enoent', 'No such file or directory')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO trace_spans (span_id, trace_id, agent_id, session_id, kind, name, status, error_code, output_summary_json)
+                 VALUES ('sp_b', 't2', 'agent-b', 'main', 'tool_exec', 'bash', 'error', 'perm', 'permission denied')",
+                [],
+            )
+            .unwrap();
+        }
+        assert!(
+            !has_pending_chat_signals(&db),
+            "different normalized error_sigs on same tool must not trigger probe"
+        );
+
+        {
+            let conn = db.lock().unwrap();
+            // Orphan user correction without prior assistant message: probe sees user cue,
+            // harvester drops it (`has_signals = false`). Background noop MUST advance
+            // watermarks and skip writing junk rows into `evolution_runs`.
+            conn.execute(
+                "INSERT INTO chat_history (agent_id, session_id, role, content)
+                 VALUES ('agent-a', 'chat-lone', 'user', '不对，不要再这样写了，记住规范')",
+                [],
+            )
+            .unwrap();
+        }
+        assert!(has_pending_chat_signals(&db));
+        let digest = harvest_evolution_digest(&db, &jobs, &fitness).expect("harvest");
+        assert!(!digest.has_signals);
+        let digest_val = serde_json::to_value(&digest).unwrap();
+        let digest_json = serde_json::to_string(&digest_val).unwrap();
+        let rec = finish_no_signal_evolution_run(
+            &db,
+            "evo-test-bg-noop",
+            "chat_friction_harvest",
+            &digest,
+            digest_val.clone(),
+            &digest_json,
+            "2026-12-13T00:00:00Z",
+            1,
+        )
+        .expect("background noop");
+        assert_eq!(rec.status, "noop");
+        assert!(
+            !has_pending_chat_signals(&db),
+            "watermarks must advance on noop so probe stops firing"
+        );
+        assert!(
+            list_evolution_runs(&db, 10).unwrap().is_empty(),
+            "background noop must not spam evolution_runs table"
+        );
+
+        // Manual trigger still persists an audit row when there are no signals.
+        let manual = finish_no_signal_evolution_run(
+            &db,
+            "evo-test-manual-noop",
+            "manual",
+            &digest,
+            digest_val,
+            &digest_json,
+            "2026-12-13T00:00:01Z",
+            2,
+        )
+        .expect("manual noop");
+        assert_eq!(manual.id, "evo-test-manual-noop");
+        assert_eq!(list_evolution_runs(&db, 10).unwrap().len(), 1);
     }
 }

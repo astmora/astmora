@@ -65,6 +65,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS experience_cards_fts USING fts5(
 
 CREATE TABLE IF NOT EXISTS experience_vectors (
     exp_id      TEXT PRIMARY KEY,
+    model_key   TEXT NOT NULL DEFAULT '',
     dim         INTEGER NOT NULL,
     vec_blob    BLOB NOT NULL,
     updated_at  TEXT NOT NULL
@@ -211,6 +212,7 @@ pub struct ExperienceRebuildReport {
 struct ExpVecCache {
     loaded: bool,
     data_version: i64,
+    model_key: String,
     slab: Option<VectorSlab<String>>,
 }
 
@@ -232,6 +234,10 @@ impl ExperienceService {
             let conn = store.conn().lock().expect("mind sqlite poisoned");
             conn.execute_batch(EXPERIENCE_SCHEMA_SQL)
                 .map_err(|e| format!("init experience_cards schema: {e}"))?;
+            let _ = conn.execute(
+                "ALTER TABLE experience_vectors ADD COLUMN model_key TEXT NOT NULL DEFAULT ''",
+                [],
+            );
         }
         let _ = store.ensure_collection(
             EXPERIENCES_COLLECTION_ID,
@@ -930,13 +936,18 @@ impl ExperienceService {
             return Err("active embedder returned empty vector".to_owned());
         }
         let target_dim = probe.len() as i64;
+        let model_key = self.store.embedder().model_key().to_owned();
         let targets: Vec<ExperienceCard> = {
-            let existing_dims: HashMap<String, i64> = {
+            let existing_meta: HashMap<String, (i64, String)> = {
                 let conn = self.store.conn().lock().expect("mind sqlite poisoned");
-                conn.prepare("SELECT exp_id, dim FROM experience_vectors")
+                conn.prepare("SELECT exp_id, dim, model_key FROM experience_vectors")
                     .and_then(|mut s| {
-                        let rows =
-                            s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+                        let rows = s.query_map([], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                (r.get::<_, i64>(1)?, r.get::<_, String>(2)?),
+                            ))
+                        })?;
                         Ok(rows.filter_map(Result::ok).collect::<HashMap<_, _>>())
                     })
                     .unwrap_or_default()
@@ -945,7 +956,10 @@ impl ExperienceService {
                 .into_iter()
                 .filter(|c| {
                     c.status != "deprecated"
-                        && (force || existing_dims.get(&c.id).copied() != Some(target_dim))
+                        && (force
+                            || !existing_meta.get(&c.id).is_some_and(|(d, mk)| {
+                                *d == target_dim && (mk.is_empty() || mk == &model_key)
+                            }))
                 })
                 .collect()
         };
@@ -978,9 +992,9 @@ impl ExperienceService {
                 }
                 let blob = encode_vec_f32_le(vec);
                 tx.execute(
-                    "INSERT OR REPLACE INTO experience_vectors (exp_id, dim, vec_blob, updated_at)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![card.id, vec.len() as i64, blob, now],
+                    "INSERT OR REPLACE INTO experience_vectors (exp_id, model_key, dim, vec_blob, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![card.id, model_key, vec.len() as i64, blob, now],
                 )
                 .map_err(|e| format!("upsert experience_vectors: {e}"))?;
                 reindexed += 1;
@@ -993,26 +1007,27 @@ impl ExperienceService {
         Ok(reindexed)
     }
 
-    /// Re-embed experience cards that are missing vectors or stuck on a degraded dimension
-    /// (e.g. 256-dim local hash fallback during a temporary remote embedder outage).
+    /// Re-embed experience cards that are missing vectors or stuck on a degraded dimension / stale model_key.
     pub async fn heal_degraded_vectors(&self, target_dim: usize, max_batch: usize) -> usize {
         if target_dim == 0 || max_batch == 0 {
             return 0;
         }
+        let model_key = self.store.embedder().model_key().to_owned();
         let stale_ids: Vec<String> = {
             let conn = self.store.conn().lock().expect("mind sqlite poisoned");
             let Ok(mut stmt) = conn.prepare(
                 "SELECT c.id FROM experience_cards c
                  LEFT JOIN experience_vectors v ON v.exp_id = c.id
                  WHERE c.status != 'deprecated'
-                   AND (v.exp_id IS NULL OR v.dim != ?1)
-                 LIMIT ?2",
+                   AND (v.exp_id IS NULL OR v.dim != ?1 OR (v.model_key != '' AND v.model_key != ?2))
+                 LIMIT ?3",
             ) else {
                 return 0;
             };
-            stmt.query_map(params![target_dim as i64, max_batch as i64], |r| {
-                r.get::<_, String>(0)
-            })
+            stmt.query_map(
+                params![target_dim as i64, model_key, max_batch as i64],
+                |r| r.get::<_, String>(0),
+            )
             .ok()
             .map(|iter| iter.flatten().collect())
             .unwrap_or_default()
@@ -1041,9 +1056,9 @@ impl ExperienceService {
                 let conn = self.store.conn().lock().expect("mind sqlite poisoned");
                 if conn
                     .execute(
-                        "INSERT OR REPLACE INTO experience_vectors (exp_id, dim, vec_blob, updated_at)
-                         VALUES (?1, ?2, ?3, ?4)",
-                        params![card.id, vec.len() as i64, blob, now],
+                        "INSERT OR REPLACE INTO experience_vectors (exp_id, model_key, dim, vec_blob, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![card.id, model_key, vec.len() as i64, blob, now],
                     )
                     .is_ok()
                 {
@@ -1334,19 +1349,17 @@ impl ExperienceService {
             let matched_skill = if card.skills.is_empty() {
                 false
             } else if !ctx_skills.is_empty() {
-                if card
+                let skill_hit = card
                     .skills
                     .iter()
                     .any(|cs| ctx_skills.contains(&cs.to_lowercase()))
-                {
-                    true
-                } else if !always_only
-                    && !query_lower.is_empty()
-                    && card
-                        .skills
-                        .iter()
-                        .any(|cs| query_lower.contains(&cs.to_lowercase()))
-                {
+                    || (!always_only
+                        && !query_lower.is_empty()
+                        && card
+                            .skills
+                            .iter()
+                            .any(|cs| query_lower.contains(&cs.to_lowercase())));
+                if skill_hit {
                     true
                 } else if req.relaxed_skill_gate && !always_only && !query_lower.is_empty() {
                     false
@@ -1641,10 +1654,11 @@ impl ExperienceService {
             .map_err(|e| format!("insert experience_cards_fts: {e}"))?;
 
             if !vec.is_empty() {
+                let model_key = self.store.embedder().model_key();
                 tx.execute(
-                    "INSERT OR REPLACE INTO experience_vectors (exp_id, dim, vec_blob, updated_at)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![card.id, vec.len() as i64, vec_blob, card.updated_at],
+                    "INSERT OR REPLACE INTO experience_vectors (exp_id, model_key, dim, vec_blob, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![card.id, model_key, vec.len() as i64, vec_blob, card.updated_at],
                 )
                 .map_err(|e| format!("upsert experience_vectors: {e}"))?;
             }
@@ -1737,19 +1751,22 @@ impl ExperienceService {
             return Ok(HashMap::new());
         }
         let dim = query_vec.len();
+        let model_key = self.store.embedder().model_key();
         let dv = sqlite_data_version(conn);
         let needs_reload = {
             let cache = self.vec_cache.lock().expect("exp vec_cache poisoned");
             !cache.loaded
                 || cache.data_version != dv
+                || cache.model_key != model_key
                 || cache.slab.as_ref().map(|s| s.dim()) != Some(dim)
         };
         if needs_reload {
             let mut slab = VectorSlab::new(dim);
-            if let Ok(mut stmt) =
-                conn.prepare("SELECT exp_id, vec_blob FROM experience_vectors WHERE dim = ?1")
-            {
-                if let Ok(rows) = stmt.query_map(params![dim as i64], |r| {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT exp_id, vec_blob FROM experience_vectors
+                 WHERE dim = ?1 AND (model_key = ?2 OR model_key = '')",
+            ) {
+                if let Ok(rows) = stmt.query_map(params![dim as i64, model_key], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
                 }) {
                     for (id, blob) in rows.flatten() {
@@ -1760,6 +1777,7 @@ impl ExperienceService {
             let mut cache = self.vec_cache.lock().expect("exp vec_cache poisoned");
             cache.loaded = true;
             cache.data_version = dv;
+            cache.model_key = model_key.to_owned();
             cache.slab = Some(slab);
         }
 

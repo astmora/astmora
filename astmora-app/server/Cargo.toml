@@ -29,7 +29,7 @@ aes = "0.8"
 aes-gcm = "0.10"
 astmora-control = { path = "../../astmora-control", default-features = false }
 astmora-core = { path = "../../astmora-core", default-features = false }
-astmora-mesh = { path = "../../astmora-mesh" }
+astmora-mesh = { path = "../../astmora-mesh", features = ["endpoint", "exit-stack"] }
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws", "macros", "multipart"] }
 base64 = "0.22"
@@ -40,6 +40,7 @@ futures = "0.3"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 if-addrs = "0.15"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 mime_guess = "2"
 notify = "8"
 qrcode = "0.14"
@@ -60,6 +61,9 @@ tower-http = { version = "0.5", features = ["cors"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 astmora-hub = { path = "../../astmora-hub" }

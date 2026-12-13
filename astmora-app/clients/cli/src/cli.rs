@@ -286,6 +286,10 @@ pub enum Command {
         base: String,
         action: GroupAction,
     },
+    Control(crate::control_ctl::ControlCliInvocation),
+    Skill {
+        action: crate::skill_ctl::SkillAction,
+    },
     Join {
         home: Option<PathBuf>,
         target: Option<String>,
@@ -349,11 +353,17 @@ pub(crate) const HELP: &str = "\
   astmora pair [list | revoke <设备ID> | auth <on|off>] [--json] [--base URL]
                           生成跨端扫码/粘贴配对二维码，管理已配对设备与跨网 Token 鉴权
   astmora host <ls | add <pair_uri|URL> [--name 别名] | use <主机> | probe [主机] | discover | rm <主机>>
-                          管理多台 Daemon 主机、Astmora Mesh / MoraLink 自动发现与多路径测速选路
+                          管理多台 Daemon 主机、Astmora Mesh 自动发现与多路径测速选路
   astmora mesh <status | up [--hub URL] | pair [--owner] [redeem <串|码>] | nodes | ping <节点> | grants [revoke ID] | tunnel <open|close> <节点> | register/login <账号> | logout>
                           无 TUN P2P 组网：免账号设备密钥自动连入 Astmora Hub、添加同主人设备、查看/Ping 节点与跨端授权
   astmora group <ls|create|join|requests|approve|reject|members|sync|post|tasks|task-create|task-claim|task-submit|task-review>
                           跨端 Agent 协作群：建群/审批、事件同步与 @ 唤醒、跨端任务认领/产物传输与验收
+  astmora control <devices|invoke> [--base URL] [--ai] [--save PATH] [--pretty]
+  astmora desktop [设备] <status|screen|ui|input|clipboard|virtual|takeover> [--ai] [--save PATH]
+  astmora phone [-d 设备] <devices|status|boost|screen|snapshot|action|steps|virtual|apps|app|url|clipboard|...> [--ai]
+                          原生跨端控制电脑与 Android 手机（零外部依赖，可直接被外部 Agent 调用）
+  astmora skill <install|uninstall|list|print> [--target all|agents|claude|codex|cursor|opencode|pi] [--dir 目录]
+                          将内置 `astmora-device` Skill 安装到 Claude Code / Codex / Cursor / OpenCode / Pi 等外部 Agent
   astmora join [pair_uri|主机名|URL] [--name 别名] [--cwd 目录] [--read-only] [--sandbox]
                           接入模式：将本机全盘与本地 ACP (Claude/Codex) 接入中心主机
   astmora mode [host|join]
@@ -439,6 +449,37 @@ where
             args.next();
             parse_group(&mut args, leading_home)
         }
+        Some("control") => {
+            args.next();
+            Ok(Command::Control(crate::control_ctl::ControlCliInvocation {
+                home: leading_home,
+                base: None,
+                token: None,
+                kind: crate::control_ctl::ControlCliKind::Control(args.collect()),
+            }))
+        }
+        Some("desktop") => {
+            args.next();
+            Ok(Command::Control(crate::control_ctl::ControlCliInvocation {
+                home: leading_home,
+                base: None,
+                token: None,
+                kind: crate::control_ctl::ControlCliKind::Desktop(args.collect()),
+            }))
+        }
+        Some("phone") => {
+            args.next();
+            Ok(Command::Control(crate::control_ctl::ControlCliInvocation {
+                home: leading_home,
+                base: None,
+                token: None,
+                kind: crate::control_ctl::ControlCliKind::Phone(args.collect()),
+            }))
+        }
+        Some("skill" | "skills") => {
+            args.next();
+            parse_skill(&mut args)
+        }
         Some("join") => {
             args.next();
             parse_join(&mut args, leading_home)
@@ -483,6 +524,88 @@ where
         Some("-h" | "--help" | "help") => Ok(Command::Help),
         Some(flag) if flag.starts_with('-') => parse_chat(&mut args, leading_home, false),
         Some(other) => Err(format!("未知命令 {other}\n{HELP}")),
+    }
+}
+
+fn parse_skill(args: &mut impl Iterator<Item = String>) -> Result<Command, String> {
+    let sub = args.next().unwrap_or_else(|| "list".to_owned());
+    match sub.as_str() {
+        "install" | "uninstall" | "remove" | "rm" => {
+            let is_install = sub == "install";
+            let mut targets = Vec::new();
+            let mut custom_dir = None;
+            let mut skill = None;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--target" | "-t" => {
+                        let v = args
+                            .next()
+                            .ok_or_else(|| format!("{arg} 缺少目标名称（all/agents/claude/codex/cursor/opencode/pi）"))?;
+                        targets.push(v);
+                    }
+                    "--dir" => {
+                        let v = args.next().ok_or("--dir 缺少目标目录路径")?;
+                        if !v.trim().is_empty() {
+                            custom_dir = Some(PathBuf::from(v.trim()));
+                        }
+                    }
+                    "--skill" | "-s" => {
+                        let v = args.next().ok_or("--skill 缺少 Skill 名称")?;
+                        skill = Some(v);
+                    }
+                    "-h" | "--help" => return Ok(Command::Help),
+                    other if other.starts_with('-') => {
+                        return Err(format!(
+                            "未知参数 {other}（用法：astmora skill {sub} [--target all|agents|claude|codex|cursor|opencode|pi] [--dir 路径]）"
+                        ));
+                    }
+                    pos => {
+                        if skill.is_none() {
+                            skill = Some(pos.to_owned());
+                        } else {
+                            targets.push(pos.to_owned());
+                        }
+                    }
+                }
+            }
+            let action = if is_install {
+                crate::skill_ctl::SkillAction::Install {
+                    targets,
+                    custom_dir,
+                    skill,
+                }
+            } else {
+                crate::skill_ctl::SkillAction::Uninstall {
+                    targets,
+                    custom_dir,
+                    skill,
+                }
+            };
+            Ok(Command::Skill { action })
+        }
+        "list" | "ls" | "status" => {
+            let mut json = false;
+            for arg in args {
+                match arg.as_str() {
+                    "--json" => json = true,
+                    "-h" | "--help" => return Ok(Command::Help),
+                    other => return Err(format!("未知参数 {other}（用法：astmora skill list [--json]）")),
+                }
+            }
+            Ok(Command::Skill {
+                action: crate::skill_ctl::SkillAction::List { json },
+            })
+        }
+        "print" | "show" | "cat" => {
+            let skill = args.next();
+            Ok(Command::Skill {
+                action: crate::skill_ctl::SkillAction::Print { skill },
+            })
+        }
+        "-h" | "--help" | "help" => Ok(Command::Help),
+        other => Err(format!(
+            "未知 skill 子命令 `{other}`（用法：astmora skill <install|uninstall|list|print>）"
+        )),
     }
 }
 
@@ -572,6 +695,7 @@ fn parse_serve(
             allow_lan: web_lan.unwrap_or(true),
             require_token: !token.is_empty(),
             access_token: token,
+            session_ttl_secs: 0,
         })
     } else {
         None
@@ -698,6 +822,7 @@ fn parse_daemon(
             allow_lan: web_lan.unwrap_or(true),
             require_token: !token.is_empty(),
             access_token: token,
+            session_ttl_secs: 0,
         })
     } else {
         None
@@ -1465,6 +1590,9 @@ pub(crate) fn default_mode() -> ConnectionMode {
 }
 
 fn saved_mode() -> Option<String> {
+    if cfg!(test) {
+        return None;
+    }
     let path = config_dir().ok()?.join("mode.txt");
     fs::read_to_string(path).ok()
 }
@@ -1483,6 +1611,9 @@ pub(crate) fn save_server_base(base: &str) -> Result<(), String> {
 }
 
 fn saved_base() -> Option<String> {
+    if cfg!(test) {
+        return None;
+    }
     let path = config_dir().ok()?.join("base.txt");
     fs::read_to_string(path).ok()
 }
@@ -2282,6 +2413,7 @@ pub(crate) async fn execute_web_action(base: &str, action: &WebAction) -> Result
                 allow_lan: *allow_lan,
                 require_token: *require_token,
                 access_token: access_token.clone(),
+                session_ttl_secs: None,
                 regenerate_token: false,
             };
             put_web_access(&client, &url, base, &input).await?
@@ -3987,6 +4119,7 @@ mod tests {
                     allow_lan: false,
                     require_token: false,
                     access_token: String::new(),
+                    session_ttl_secs: 0,
                 }),
                 quiet: false,
             }

@@ -12,11 +12,51 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use astmora_core::domain::SharedSqlite;
+use astmora_core::domain::{SharedSqlite, SQL_EXCLUDE_INTERNAL_BACKGROUND_SESSIONS};
 
 use crate::http::runtime_overview::query_llm_health;
 
 use super::jobs::{JobStore, QueueStatsSnapshot};
+
+/// Unified 0-Token summary derived from `query_llm_health`, shared by both
+/// `autonomy::sensor` and `hub_control::sensor` so health & quota classifications never diverge.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LlmHealthSummary {
+    pub llm_all_degraded: bool,
+    pub llm_healthy_models: Vec<String>,
+    pub quota_exhausted_models: Vec<String>,
+}
+
+pub fn summarize_llm_health(llm_health: &Value) -> LlmHealthSummary {
+    let models = llm_health["models"].as_array().cloned().unwrap_or_default();
+    let llm_healthy_models: Vec<String> = models
+        .iter()
+        .filter(|m| {
+            !m["degraded"].as_bool().unwrap_or(false)
+                && !m["quota_exhausted_1h"].as_bool().unwrap_or(false)
+                // 24h full-failure guard: keep models whose whole 24h window failed out of
+                // the healthy routing list even if the 1h window has gone quiet.
+                && !m["full_24h_failure"].as_bool().unwrap_or(false)
+        })
+        .filter_map(|m| m["model_id"].as_str().map(ToOwned::to_owned))
+        .collect();
+    let quota_exhausted_models: Vec<String> = models
+        .iter()
+        .filter(|m| m["quota_exhausted_1h"].as_bool().unwrap_or(false))
+        .filter_map(|m| m["model_id"].as_str().map(ToOwned::to_owned))
+        .collect();
+    let has_degraded_model = models
+        .iter()
+        .any(|m| m["degraded"].as_bool().unwrap_or(false));
+    let llm_all_degraded =
+        !models.is_empty() && has_degraded_model && llm_healthy_models.is_empty();
+
+    LlmHealthSummary {
+        llm_all_degraded,
+        llm_healthy_models,
+        quota_exhausted_models,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -102,18 +142,13 @@ pub fn collect_sensor_snapshot(
     let (llm_health, recent_friction_6h, active_genes) = {
         let conn = db.lock().unwrap_or_else(|e| e.into_inner());
         let health = query_llm_health(&conn);
+        let friction_sql = format!(
+            "SELECT COUNT(*) FROM session_friction_events
+             WHERE created_at >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-6 hours')
+               AND {SQL_EXCLUDE_INTERNAL_BACKGROUND_SESSIONS}"
+        );
         let friction: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM session_friction_events
-                 WHERE created_at >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-6 hours')
-                   AND session_id NOT LIKE 'brain-%'
-                   AND session_id NOT LIKE 'mind-%'
-                   AND session_id NOT LIKE 'bg-%'
-                   AND session_id NOT LIKE 'compact-%'
-                   AND session_id NOT LIKE 'fork-%'",
-                [],
-                |r| r.get(0),
-            )
+            .query_row(&friction_sql, [], |r| r.get(0))
             .unwrap_or(0);
         let genes: i64 = conn
             .query_row(
@@ -125,25 +160,11 @@ pub fn collect_sensor_snapshot(
         (health, friction.max(0) as usize, genes.max(0) as usize)
     };
 
-    let models = llm_health["models"].as_array().cloned().unwrap_or_default();
-    let llm_healthy_models: Vec<String> = models
-        .iter()
-        .filter(|m| !m["degraded"].as_bool().unwrap_or(false) && !m["quota_exhausted_1h"].as_bool().unwrap_or(false))
-        // 24h full-failure guard: keep models whose whole 24h window failed out of
-        // the healthy routing list even if the 1h window has gone quiet.
-        .filter(|m| !m["full_24h_failure"].as_bool().unwrap_or(false))
-        .filter_map(|m| m["model_id"].as_str().map(ToOwned::to_owned))
-        .collect();
-    let quota_exhausted_models: Vec<String> = models
-        .iter()
-        .filter(|m| m["quota_exhausted_1h"].as_bool().unwrap_or(false))
-        .filter_map(|m| m["model_id"].as_str().map(ToOwned::to_owned))
-        .collect();
-    let degraded_count = models
-        .iter()
-        .filter(|m| m["degraded"].as_bool().unwrap_or(false))
-        .count();
-    let llm_all_degraded = !models.is_empty() && degraded_count == models.len() && llm_healthy_models.is_empty();
+    let LlmHealthSummary {
+        llm_all_degraded,
+        llm_healthy_models,
+        quota_exhausted_models,
+    } = summarize_llm_health(&llm_health);
 
     // Quota realism: a model whose 1h window is fully quota-exhausted is an account-level
     // constraint the caller cannot see through the static `quota_restricted` flag. OR-ing it
@@ -336,5 +357,35 @@ mod tests {
         // Healthy baseline stays green.
         let (green, _) = evaluate_energy_state(false, false, false, 0, 0);
         assert_eq!(green, EnergyState::Green);
+    }
+
+    #[test]
+    fn summarize_llm_health_unifies_healthy_quota_and_all_degraded_semantics() {
+        use super::summarize_llm_health;
+
+        let mixed = serde_json::json!({
+            "models": [
+                { "model_id": "m-degraded", "degraded": true, "quota_exhausted_1h": false, "full_24h_failure": false },
+                { "model_id": "m-quota", "degraded": false, "quota_exhausted_1h": true, "full_24h_failure": false },
+                { "model_id": "m-24h-dead", "degraded": false, "quota_exhausted_1h": false, "full_24h_failure": true }
+            ]
+        });
+        let s1 = summarize_llm_health(&mixed);
+        assert!(s1.llm_healthy_models.is_empty());
+        assert_eq!(s1.quota_exhausted_models, vec!["m-quota"]);
+        assert!(
+            s1.llm_all_degraded,
+            "degraded active model with zero healthy fallback must report llm_all_degraded"
+        );
+
+        let with_backup = serde_json::json!({
+            "models": [
+                { "model_id": "m-degraded", "degraded": true, "quota_exhausted_1h": false, "full_24h_failure": false },
+                { "model_id": "m-backup", "degraded": false, "quota_exhausted_1h": false, "full_24h_failure": false }
+            ]
+        });
+        let s2 = summarize_llm_health(&with_backup);
+        assert_eq!(s2.llm_healthy_models, vec!["m-backup"]);
+        assert!(!s2.llm_all_degraded);
     }
 }

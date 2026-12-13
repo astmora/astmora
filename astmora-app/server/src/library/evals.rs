@@ -234,7 +234,7 @@ async fn gate_3_promotion_gate_guard() -> EvalGateResult {
         let attempt = store
             .promote_memories_to_kb(
                 "Redis 认证推测",
-                &[inferred.item_id.clone()],
+                std::slice::from_ref(&inferred.item_id),
                 "# Redis 认证\n\n猜测密码是 default123。",
                 true,
                 "eval",
@@ -482,7 +482,7 @@ async fn gate_6_lineage_cascade_and_undo() -> EvalGateResult {
         let promo = store
             .promote_memories_to_kb(
                 "PostgreSQL 运维手册",
-                &[src.item_id.clone()],
+                std::slice::from_ref(&src.item_id),
                 "# PostgreSQL 运维手册\n\n## 备份策略\n每日凌晨 03:00 全量备份。\n",
                 true,
                 "eval",

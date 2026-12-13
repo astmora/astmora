@@ -10,18 +10,19 @@ pub mod daemon;
 pub mod device_locks;
 pub mod devices;
 pub mod files;
+pub mod group_voice;
 pub mod groups;
 pub mod install;
 pub mod llm;
 pub mod mcp_bridge;
 pub mod mesh;
-pub mod moralink;
 pub mod openilink;
 pub mod password_manager;
 pub mod plugins;
 pub mod runtime_overview;
 pub mod security;
 pub mod system_updates;
+pub mod terminal;
 pub mod triad;
 pub mod voice;
 pub mod web_access;
@@ -67,7 +68,6 @@ use crate::{
     llm::{ImageAttachment, LlmError, LlmHub},
     memory::{MemoryKind, MemoryScope, MemoryTier, MemoryWriteOptions},
     mesh::{default_home_for_tests, MeshManager},
-    moralink::MoraLinkBridge,
     plugins::PluginRegistry,
     runtime::{Runtime, RuntimeEvent, TurnRequest},
     web_access::ServerWebAccess,
@@ -174,15 +174,10 @@ pub fn router_with_daemon_and_web_access(
     web_access: ServerWebAccess,
     daemon: DaemonManager,
 ) -> Router {
-    let moralink = MoraLinkBridge::new(state.runtime.credentials().clone(), state.config.clone());
-    router_with_all_extensions_and_daemon(state, browser_mgr, moralink, web_access, daemon)
+    router_with_all_extensions_and_daemon(state, browser_mgr, web_access, daemon)
 }
 
-pub fn router_with_extensions(
-    state: AppState,
-    browser_mgr: BrowserManager,
-    moralink: MoraLinkBridge,
-) -> Router {
+pub fn router_with_extensions(state: AppState, browser_mgr: BrowserManager) -> Router {
     let web_access = ServerWebAccess::new(state.config.clone(), &state.workspace_root);
     let daemon = DaemonManager::new(
         state.config.clone(),
@@ -190,14 +185,10 @@ pub fn router_with_extensions(
         8000,
         "127.0.0.1:8000".to_owned(),
     );
-    router_with_all_extensions_and_daemon(state, browser_mgr, moralink, web_access, daemon)
+    router_with_all_extensions_and_daemon(state, browser_mgr, web_access, daemon)
 }
 
-pub fn router_with_all_extensions(
-    state: AppState,
-    browser_mgr: BrowserManager,
-    moralink: MoraLinkBridge,
-) -> Router {
+pub fn router_with_all_extensions(state: AppState, browser_mgr: BrowserManager) -> Router {
     let web_access = ServerWebAccess::new(state.config.clone(), &state.workspace_root);
     let daemon = DaemonManager::new(
         state.config.clone(),
@@ -205,13 +196,12 @@ pub fn router_with_all_extensions(
         8000,
         "127.0.0.1:8000".to_owned(),
     );
-    router_with_all_extensions_and_daemon(state, browser_mgr, moralink, web_access, daemon)
+    router_with_all_extensions_and_daemon(state, browser_mgr, web_access, daemon)
 }
 
 pub fn router_with_all_extensions_and_web_access(
     state: AppState,
     browser_mgr: BrowserManager,
-    moralink: MoraLinkBridge,
     web_access: ServerWebAccess,
 ) -> Router {
     let daemon = DaemonManager::new(
@@ -220,32 +210,23 @@ pub fn router_with_all_extensions_and_web_access(
         8000,
         "127.0.0.1:8000".to_owned(),
     );
-    router_with_all_extensions_and_daemon(state, browser_mgr, moralink, web_access, daemon)
+    router_with_all_extensions_and_daemon(state, browser_mgr, web_access, daemon)
 }
 
 pub fn router_with_all_extensions_and_daemon(
     state: AppState,
     browser_mgr: BrowserManager,
-    moralink: MoraLinkBridge,
     web_access: ServerWebAccess,
     daemon: DaemonManager,
 ) -> Router {
     let home = default_home_for_tests(&state.workspace_root);
     let mesh = MeshManager::new(state.config.clone(), home);
-    router_with_all_extensions_daemon_and_mesh(
-        state,
-        browser_mgr,
-        moralink,
-        web_access,
-        daemon,
-        mesh,
-    )
+    router_with_all_extensions_daemon_and_mesh(state, browser_mgr, web_access, daemon, mesh)
 }
 
 pub fn router_with_all_extensions_daemon_and_mesh(
     state: AppState,
     browser_mgr: BrowserManager,
-    moralink: MoraLinkBridge,
     web_access: ServerWebAccess,
     daemon: DaemonManager,
     mesh: MeshManager,
@@ -254,7 +235,6 @@ pub fn router_with_all_extensions_daemon_and_mesh(
     router_with_all_extensions_daemon_mesh_and_groups(
         state,
         browser_mgr,
-        moralink,
         web_access,
         daemon,
         mesh,
@@ -265,7 +245,6 @@ pub fn router_with_all_extensions_daemon_and_mesh(
 pub fn router_with_all_extensions_daemon_mesh_and_groups(
     state: AppState,
     browser_mgr: BrowserManager,
-    moralink: MoraLinkBridge,
     web_access: ServerWebAccess,
     daemon: DaemonManager,
     mesh: MeshManager,
@@ -279,7 +258,6 @@ pub fn router_with_all_extensions_daemon_mesh_and_groups(
     router_with_all_extensions_daemon_mesh_groups_and_wecom(
         state,
         browser_mgr,
-        moralink,
         web_access,
         daemon,
         mesh,
@@ -291,7 +269,6 @@ pub fn router_with_all_extensions_daemon_mesh_and_groups(
 pub fn router_with_all_extensions_daemon_mesh_groups_and_wecom(
     state: AppState,
     browser_mgr: BrowserManager,
-    moralink: MoraLinkBridge,
     web_access: ServerWebAccess,
     daemon: DaemonManager,
     mesh: MeshManager,
@@ -304,7 +281,6 @@ pub fn router_with_all_extensions_daemon_mesh_groups_and_wecom(
     router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         state,
         browser_mgr,
-        moralink,
         web_access,
         daemon,
         mesh,
@@ -318,7 +294,6 @@ pub fn router_with_all_extensions_daemon_mesh_groups_and_wecom(
 pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
     state: AppState,
     browser_mgr: BrowserManager,
-    moralink: MoraLinkBridge,
     web_access: ServerWebAccess,
     daemon: DaemonManager,
     mesh: MeshManager,
@@ -328,9 +303,11 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
 ) -> Router {
     let replay_hub = ws::RunReplayHub::new(state.runtime.clone());
     state.runtime.set_capability_plugin_enabled(false);
-    state
-        .devices
-        .attach_to_runtime_with_bridges(&state.runtime, moralink.clone(), mesh.clone());
+    state.devices.attach_to_runtime_with_mesh_and_bus(
+        &state.runtime,
+        mesh.clone(),
+        Some(state.bus.clone()),
+    );
     mesh.attach_runtime(state.runtime.clone());
     let library_data_dir = state.runtime.memory().paths().data_dir().to_path_buf();
     let mut library_engine = LibraryEngine::open_with_llm(
@@ -365,6 +342,14 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         .attach_local_db(state.shared_db.clone())
         .expect("initialize local group store");
     groups.attach_runtime(state.runtime.clone());
+    let group_voice =
+        crate::group_voice::GroupVoiceManager::new(groups.clone(), mesh.clone(), state.bus.clone());
+    if let Ok(rt_handle) = tokio::runtime::Handle::try_current() {
+        let gv_boot = group_voice.clone();
+        rt_handle.spawn(async move {
+            gv_boot.start().await;
+        });
+    }
     state.runtime.register_hook(groups.runtime_hook());
     state.runtime.register_tool_provider(groups.tool_provider());
     let boot_endurance = endurance.clone();
@@ -414,7 +399,6 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         .register_tool_provider(std::sync::Arc::new(
             crate::autonomy::AutonomyToolProvider::new(autonomy_kernel.clone()),
         ));
-    autonomy_kernel.spawn_pump();
     let apps_engine = crate::apps::AppsEngine::open(library_data_dir.clone())
         .expect("initialize apps launchpad store");
     let file_workbench = crate::files_ext::FileWorkbench::open(
@@ -431,11 +415,11 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         state.runtime.credentials().clone(),
         state.config.clone(),
         state.runtime.clone(),
-        moralink.clone(),
         wecom.clone(),
     );
     let plugin_data_store = crate::plugins::PluginDataStore::new(state.shared_db.clone())
         .expect("initialize plugin_kv store");
+    let terminal_hub = terminal::TerminalHub::new();
     let hub_control = crate::hub_control::HubControlService::new(
         state.shared_db.clone(),
         state.runtime.clone(),
@@ -447,11 +431,11 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         triad_service.clone(),
     )
     .expect("initialize intelligence-hub control service");
+    hub_control.attach_groups(groups.clone());
     hub_control.attach_autonomy_kernel(autonomy_kernel.clone());
-    // 4c long_term auto-promotion is owner-gated (HubAutonomyPolicy::auto_promote_long_term,
-    // default OFF); keep the kernel-side switch in sync at assembly time.
-    autonomy_kernel.set_auto_promote_long_term(hub_control.autonomy_policy().auto_promote_long_term);
-    autonomy_kernel.attach_directive_dispatcher(hub_control.directive_dispatcher());
+    // Start the autonomy pump only AFTER policy flags, directive dispatcher, and router quota
+    // probe have all been wired by `attach_autonomy_kernel`.
+    autonomy_kernel.spawn_pump();
     hub_control.spawn_background_hooks();
     let hub_for_triad = hub_control.clone();
     triad_service.attach_decision_recorder(std::sync::Arc::new(
@@ -568,6 +552,15 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
                 .put(web_access::update_web_access)
                 .post(web_access::update_web_access),
         )
+        .route(
+            "/api/web-access/sessions",
+            get(web_access::list_web_access_sessions)
+                .delete(web_access::revoke_all_web_access_sessions),
+        )
+        .route(
+            "/api/web-access/sessions/{id}",
+            delete(web_access::revoke_web_access_session),
+        )
         // Daemon Identity, Multi-Route Manifest, QR Pairing & Remote Auth
         .route("/api/daemon/info", get(daemon::get_daemon_info))
         .route(
@@ -589,6 +582,8 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         .route("/api/mesh/hub/logout", post(mesh::hub_logout))
         .route("/api/mesh/hub/unbind", post(mesh::hub_unbind))
         .route("/api/mesh/nodes", get(mesh::list_mesh_nodes))
+        .route("/api/mesh/nodes/compact-ips", post(mesh::compact_mesh_ips))
+        .route("/api/mesh/nodes/{node_id}/ip", patch(mesh::set_mesh_node_ip))
         // Multi-Group Device Mesh Management
         .route(
             "/api/mesh/groups",
@@ -698,6 +693,34 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
             get(groups::list_groups).post(groups::create_group),
         )
         .route("/api/groups/join-invite", post(groups::join_invite))
+        .route(
+            "/api/groups/voice/active",
+            get(group_voice::list_active_rooms),
+        )
+        .route(
+            "/api/groups/{id}/voice/room",
+            get(group_voice::get_group_voice_room),
+        )
+        .route(
+            "/api/groups/{id}/voice/start",
+            post(group_voice::start_group_voice),
+        )
+        .route(
+            "/api/groups/{id}/voice/invite",
+            post(group_voice::invite_group_voice),
+        )
+        .route(
+            "/api/groups/{id}/voice/decline",
+            post(group_voice::decline_group_voice),
+        )
+        .route(
+            "/api/groups/{id}/voice/leave",
+            post(group_voice::leave_group_voice),
+        )
+        .route(
+            "/api/groups/{id}/voice/ws",
+            get(group_voice::group_voice_ws_handler),
+        )
         .route(
             "/api/groups/{id}",
             get(groups::get_group)
@@ -903,8 +926,14 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
             "/api/hub/inbox",
             get(crate::hub_control::http::list_main_inbox),
         )
+        .route(
+            "/api/hub/feedback",
+            get(crate::hub_control::http::list_feedback)
+                .post(crate::hub_control::http::submit_feedback),
+        )
         // Unified Plugin Control Plane & Marketplace (APP/1.0)
         .route("/api/plugins", get(plugins::list_plugins))
+        .route("/api/plugins/events", get(plugins::stream_plugin_events))
         .route("/api/plugins/skill", post(plugins::upsert_skill_plugin))
         .route(
             "/api/plugins/external",
@@ -1010,10 +1039,55 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
             "/api/plugins/{id}/config",
             put(plugins::update_plugin_config).post(plugins::update_plugin_config),
         )
+        .route("/api/plugins/{id}/rpc", post(plugins::call_plugin_rpc))
+        .route(
+            "/api/plugins/{id}/net/fetch",
+            post(plugins::proxy_plugin_net_fetch),
+        )
+        .route(
+            "/api/plugins/{id}/credentials",
+            get(plugins::list_plugin_credentials).post(plugins::upsert_plugin_credential),
+        )
+        .route(
+            "/api/plugins/{id}/credentials/{cred_id}",
+            delete(plugins::delete_plugin_credential),
+        )
+        .route(
+            "/api/plugins/{id}/runtime/credentials/{cred_id}/resolve",
+            post(plugins::resolve_plugin_runtime_credential),
+        )
+        .route(
+            "/api/plugins/{id}/mesh/nodes",
+            get(plugins::list_plugin_mesh_nodes),
+        )
+        .route(
+            "/api/plugins/{id}/runtime/mesh/forward",
+            post(plugins::open_plugin_runtime_mesh_forward),
+        )
+        .route(
+            "/api/plugins/{id}/runtime/status",
+            get(plugins::get_plugin_runtime_status),
+        )
+        .route(
+            "/api/plugins/{id}/runtime/restart",
+            post(plugins::restart_plugin_runtime),
+        )
         .route("/api/plugins/{id}/ui", get(plugins::get_plugin_ui_bundle))
         .route(
             "/api/plugins/{id}/ui/{*asset_path}",
             get(plugins::get_plugin_ui_asset),
+        )
+        .route(
+            "/api/plugins/{id}/app",
+            any(plugins::proxy_plugin_app_root).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route(
+            "/api/plugins/{id}/app/",
+            any(plugins::proxy_plugin_app_root).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route(
+            "/api/plugins/{id}/app/{*rest}",
+            any(plugins::proxy_plugin_app).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
         )
         .route("/api/plugins/{id}/data", get(plugins::list_plugin_data))
         .route(
@@ -1027,6 +1101,10 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         .route(
             "/api/control/devices/{id}/invoke",
             post(control::invoke_device),
+        )
+        .route(
+            "/api/control/devices/{id}/rdp-tunnel",
+            post(control::open_rdp_tunnel),
         )
         .route(
             "/api/control/devices/{id}/screen/stream",
@@ -1070,21 +1148,6 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         .route(
             "/api/control/sessions/{session_id}/screen/stream",
             get(control::control_session_stream_ws),
-        )
-        // MoraLink (`astmora-link2`) cross-device management, files & hands infrastructure
-        .route("/api/moralink/status", get(moralink::get_status))
-        .route(
-            "/api/moralink/config",
-            put(moralink::update_config).post(moralink::update_config),
-        )
-        .route("/api/moralink/assets", get(moralink::list_assets))
-        .route(
-            "/api/moralink/assets/{id}/invoke",
-            post(moralink::invoke_asset),
-        )
-        .route(
-            "/api/moralink/assets/{id}/screen/stream",
-            get(moralink::screen_stream_ws),
         )
         // WeChat OpeniLink configurable binding table (open_id <-> agent_id <-> device)
         .route(
@@ -1156,7 +1219,7 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
             "/api/channels/{id}/wechat/logout",
             post(channels::logout_wechat),
         )
-        // Unified Device & Work Client Registry (native /ws clients + enabled MoraLink plugin devices)
+        // Unified Device & Work Client Registry (native /ws clients + Mesh nodes)
         .route("/api/devices", get(devices::list_devices))
         .route(
             "/api/devices/{id}/lock",
@@ -1267,15 +1330,44 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         .route("/api/audio/stream", get(audio::stream))
         .route("/api/audio/speech", post(audio::speech))
         .route("/api/audio/voices", get(audio::voices))
+        .route("/api/audio/voiceprint", get(audio::voiceprint_status))
+        .route(
+            "/api/audio/voiceprint/settings",
+            put(audio::voiceprint_update_settings),
+        )
+        .route(
+            "/api/audio/voiceprint/enroll",
+            post(audio::voiceprint_enroll)
+                .layer(DefaultBodyLimit::max(audio::MAX_AUDIO_UPLOAD_BYTES)),
+        )
+        .route(
+            "/api/audio/voiceprint/verify",
+            post(audio::voiceprint_verify)
+                .layer(DefaultBodyLimit::max(audio::MAX_AUDIO_UPLOAD_BYTES)),
+        )
+        .route(
+            "/api/audio/voiceprint/{profile_id}",
+            delete(audio::voiceprint_delete),
+        )
         .route(
             "/api/audio/transcriptions",
             post(audio::transcribe)
                 .layer(DefaultBodyLimit::max(audio::MAX_AUDIO_UPLOAD_BYTES)),
         )
         .route("/api/voice/session", get(voice::session))
+        .route("/api/voice/calls", post(voice::initiate_call))
+        .route("/api/voice/calls/active", get(voice::list_active_calls))
+        .route("/api/voice/calls/{call_id}/respond", post(voice::respond_call))
         // Live runtime event bus SSE & WebSocket bridge (web, desktop, Android, CLI)
         .route("/api/events", get(stream_events_sse))
         .route("/ws", get(ws::ws_handler))
+        // Interactive Workbench PTY Terminal (WebSocket + REST session management)
+        .route("/api/terminal/sessions", get(terminal::list_sessions))
+        .route(
+            "/api/terminal/sessions/{term_id}",
+            delete(terminal::delete_session),
+        )
+        .route("/api/terminal/ws", get(terminal::terminal_ws))
         // Agent & Session routes (hot files)
         .route("/api/agent", get(list_agents).post(create_agent))
         .route("/api/agent/models", get(list_agent_models))
@@ -1548,6 +1640,7 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         .route("/api/memories/stats", get(memory_stats))
         .route("/api/memories/maintenance", post(run_memory_maintenance))
         .route("/api/memories/distill", post(distill_memory_now))
+        .route("/api/memories/consolidate", post(consolidate_memory_now))
         // Autonomous Self-Update against astmora-releases
         .route(
             "/api/system/updates/check",
@@ -1562,14 +1655,15 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
             post(system_updates::rollback_system_update),
         )
         .route("/api/system/trace-diagnose", get(get_trace_diagnose))
-        .with_state(state)
+        .with_state(state.clone())
         // Native Embedded Astmora Library (Knowledge Base + Visual Memory Vault + Media Vault)
         .nest("/api/library", library_engine.router())
         // Sun-Panel / KodCloud-inspired Apps Launchpad & Local App Launcher (/api/apps)
         .nest("/api/apps", apps_engine.router())
         .layer(axum::middleware::from_fn(daemon::remote_auth_middleware))
         .layer(Extension(browser_mgr))
-        .layer(Extension(moralink))
+        .layer(Extension(terminal_hub))
+        .layer(Extension(state.bus.clone()))
         .layer(Extension(replay_hub))
         .layer(Extension(plugin_registry))
         .layer(Extension(plugin_data_store))
@@ -1577,6 +1671,7 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         .layer(Extension(daemon))
         .layer(Extension(mesh))
         .layer(Extension(groups))
+        .layer(Extension(group_voice))
         .layer(Extension(wecom))
         .layer(Extension(channels))
         .layer(Extension(file_workbench))
@@ -3255,7 +3350,6 @@ struct UpdateSessionTargetBody {
 
 async fn update_session_target(
     State(state): State<AppState>,
-    Extension(moralink): Extension<MoraLinkBridge>,
     Path((id, raw_session_id)): Path<(String, String)>,
     Json(body): Json<UpdateSessionTargetBody>,
 ) -> Result<Json<Value>, ApiError> {
@@ -3271,22 +3365,9 @@ async fn update_session_target(
         .set_session_target_device(&id, &session_id, target.clone())
         .await?;
     let sessions = state.runtime.sessions().list(&id)?;
-    let acp_agents = if let Some(asset_id) = updated
-        .target_device
-        .as_deref()
-        .and_then(crate::moralink::parse_moralink_asset_id)
-    {
-        match moralink.list_acp_agents(asset_id, false).await {
-            Ok(list) => list,
-            Err(_) => state
-                .runtime
-                .list_acp_agents_for_device(updated.target_device.as_deref()),
-        }
-    } else {
-        state
-            .runtime
-            .list_acp_agents_for_device(updated.target_device.as_deref())
-    };
+    let acp_agents = state
+        .runtime
+        .list_acp_agents_for_device(updated.target_device.as_deref());
     Ok(Json(json!({
         "ok": true,
         "session": updated.summary_view(),
@@ -3413,12 +3494,13 @@ async fn export_session_replay(
         .and_then(|Json(b)| b.limit)
         .unwrap_or(400)
         .clamp(1, 2000);
-    let bundle = state.runtime.archive().export_sanitized_replay(
-        &id,
-        &session_id,
-        agent.model.as_deref(),
-        lim,
-    )?;
+    let archive = state.runtime.archive().clone();
+    let model = agent.model.clone();
+    let bundle = tokio::task::spawn_blocking(move || {
+        archive.export_sanitized_replay(&id, &session_id, model.as_deref(), lim)
+    })
+    .await
+    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("export replay task failed: {e}")))??;
     Ok(Json(serde_json::to_value(bundle).unwrap_or_default()))
 }
 
@@ -3849,6 +3931,7 @@ async fn forget_core_memory(
 async fn memory_stats(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let stats = state.runtime.memory().stats()?;
     let embedder = state.runtime.memory_embedder();
+    let reranker = state.runtime.memory_reranker();
     let distill_cfg = state.runtime.memory_distill_config();
     let last_maintenance = state.runtime.last_maintenance_report();
     Ok(Json(json!({
@@ -3858,6 +3941,10 @@ async fn memory_stats(State(state): State<AppState>) -> Result<Json<Value>, ApiE
             "enabled": embedder.is_enabled(),
             "model_key": embedder.model_key(),
             "cache_size": embedder.cache_len(),
+        },
+        "reranker": {
+            "enabled": reranker.is_enabled(),
+            "model": reranker.model(),
         },
         "distiller": distill_cfg,
         "last_maintenance": last_maintenance,
@@ -3886,6 +3973,27 @@ async fn distill_memory_now(
     let report = state
         .runtime
         .distill_session_memory(&body.agent_id, session_id, force)
+        .await?;
+    Ok(Json(json!({
+        "ok": true,
+        "report": report,
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ConsolidateMemoryBody {
+    #[serde(default)]
+    use_llm: Option<bool>,
+}
+
+async fn consolidate_memory_now(
+    State(state): State<AppState>,
+    body: Option<Json<ConsolidateMemoryBody>>,
+) -> Result<Json<Value>, ApiError> {
+    let use_llm = body.and_then(|Json(b)| b.use_llm).unwrap_or(true);
+    let report = state
+        .runtime
+        .run_sleep_time_consolidation(use_llm)
         .await?;
     Ok(Json(json!({
         "ok": true,
@@ -5404,6 +5512,7 @@ mod tests {
                 "hub_queue",
                 "memory_recall",
                 "memory_write",
+                "report_feedback",
                 "schedule",
                 "session_close",
                 "session_open",
@@ -5754,7 +5863,6 @@ mod tests {
                 CreateDirectiveInput, DirectiveStatus, HubControlService, MainEventSeverity,
             },
             library::LibraryEngine,
-            moralink::MoraLinkBridge,
             plugins::PluginRegistry,
             triad::TriadService,
             wecom::WeComBridge,
@@ -5812,13 +5920,11 @@ mod tests {
             dir.path().to_path_buf(),
         )
         .unwrap();
-        let moralink = MoraLinkBridge::new(runtime.credentials().clone(), config.clone());
         let wecom = WeComBridge::new(runtime.clone(), config.clone(), runtime.credentials().clone());
         let plugins = PluginRegistry::new(
             runtime.credentials().clone(),
             config.clone(),
             runtime.clone(),
-            moralink,
             wecom,
         );
         let hub_control = HubControlService::new(

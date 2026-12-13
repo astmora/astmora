@@ -367,7 +367,7 @@ impl EnduranceService {
 
                 if run_docs {
                     let rep = doc_vault::rebuild_docs_from_disk(&svc.store, &svc.data_dir).await;
-                    docs_synced = rep.added_or_updated;
+                    docs_synced = rep.added_or_updated + rep.removed;
                 }
                 if run_exp {
                     let rep = svc.experiences.sync_from_disk_incremental().await;
@@ -647,7 +647,7 @@ impl EnduranceService {
 
                 if run_docs {
                     let rep = doc_vault::rebuild_docs_from_disk(&svc.store, &svc.data_dir).await;
-                    docs_synced = rep.added_or_updated;
+                    docs_synced = rep.added_or_updated + rep.removed;
                 }
                 if run_exp {
                     let rep = svc.experiences.sync_from_disk_incremental().await;
@@ -786,16 +786,19 @@ impl EnduranceService {
                 rep.experiences_healed =
                     self.experiences.heal_degraded_vectors(target_dim, 64).await;
 
+                let model_key = self.store.embedder().model_key().to_owned();
                 let has_degraded_kb = {
                     let conn = self.store.conn().lock().expect("mind sqlite poisoned");
                     conn.query_row(
                         "SELECT EXISTS(
                             SELECT 1 FROM kb_sections s
+                            JOIN kb_documents d ON d.id = s.doc_id
                             LEFT JOIN kb_vectors v ON v.section_id = s.id
-                            WHERE v.section_id IS NULL OR v.dim != ?1
+                            WHERE d.status = 'active'
+                              AND (v.section_id IS NULL OR v.dim != ?1 OR (v.model_key != '' AND v.model_key != ?2))
                             LIMIT 1
                         )",
-                        rusqlite::params![target_dim as i64],
+                        rusqlite::params![target_dim as i64, model_key],
                         |r| r.get::<_, i64>(0),
                     )
                     .unwrap_or(0)

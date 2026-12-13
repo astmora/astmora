@@ -309,7 +309,7 @@ pub const PALETTE_ITEMS: &[PaletteItem] = &[
     PaletteItem {
         title: "查看多主机环境列表",
         cmd: "/host",
-        alias: "host hosts moralink switch",
+        alias: "host hosts mesh switch",
         shortcut: "",
         action: PaletteAction::ListHosts,
     },

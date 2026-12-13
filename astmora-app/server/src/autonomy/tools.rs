@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use astmora_core::{
     domain::{AgentConfig, SessionKind, HUB_AGENT_ID},
     llm::ToolDefinition,
-    runtime::{ToolContext, ToolExecutionOutput, ToolProvider, ToolSafetyClass},
+    runtime::{HubToolScope, ToolContext, ToolExecutionOutput, ToolProvider, ToolSafetyClass},
 };
 
 use super::{
@@ -58,6 +58,17 @@ impl ToolProvider for AutonomyToolProvider {
         }
     }
 
+    fn hub_tool_scope(&self, name: &str) -> Option<HubToolScope> {
+        match name {
+            "hub_companion" => Some(HubToolScope::MAIN_DECISION | HubToolScope::FORK_ACTION),
+            "hub_queue" => {
+                Some(HubToolScope::MAIN_DECISION | HubToolScope::OPS_BRAIN | HubToolScope::GATEKEEPER)
+            }
+            "hub_evolve" | "hub_fitness" => Some(HubToolScope::OPS_BRAIN),
+            _ => None,
+        }
+    }
+
     fn classify_safety(&self, name: &str, arguments: &Value) -> ToolSafetyClass {
         if name == "hub_fitness" {
             return ToolSafetyClass::ReadOnlySpeculative;
@@ -94,7 +105,7 @@ impl ToolProvider for AutonomyToolProvider {
                     ));
                 }
                 let out = match name {
-                    "hub_companion" => self.exec_hub_companion(arguments).await,
+                    "hub_companion" => self.exec_hub_companion(ctx, arguments).await,
                     "hub_queue" => self.exec_hub_queue(ctx, arguments).await,
                     "hub_evolve" => self.exec_hub_evolve(arguments).await,
                     "hub_fitness" => self.exec_hub_fitness(arguments),
@@ -345,7 +356,7 @@ impl AutonomyToolProvider {
         }
     }
 
-    async fn exec_hub_companion(&self, args: &Value) -> ToolExecutionOutput {
+    async fn exec_hub_companion(&self, ctx: &ToolContext, args: &Value) -> ToolExecutionOutput {
         let action = args
             .get("action")
             .and_then(Value::as_str)
@@ -485,6 +496,13 @@ impl AutonomyToolProvider {
                 }))
             }
             "authorize" => {
+                if ctx.session_id != astmora_core::domain::MAIN_SESSION_ID
+                    || ctx.session_kind != SessionKind::Main
+                {
+                    return ToolExecutionOutput::err(
+                        "hub_companion(action=\"authorize\") is restricted to intelligence-hub main session",
+                    );
+                }
                 let job_id = args
                     .get("job_id")
                     .and_then(Value::as_str)
@@ -493,11 +511,31 @@ impl AutonomyToolProvider {
                 if job_id.is_empty() {
                     return ToolExecutionOutput::err("job_id is required for authorize");
                 }
-                if let Ok(conn) = self.kernel.db().lock() {
-                    let _ = conn.execute(
-                        "UPDATE jobs SET lane = 'immediate', status = 'queued', source = 'hub_authorized', priority = MAX(priority, 75), updated_at = ?2 WHERE id = ?1",
-                        rusqlite::params![job_id, chrono::Utc::now().to_rfc3339()],
-                    );
+                let updated_rows = match self.kernel.db().lock() {
+                    Ok(conn) => conn
+                        .execute(
+                            "UPDATE jobs
+                             SET lane = 'immediate', status = 'queued', source = 'hub_authorized',
+                                 priority = MAX(priority, 75), updated_at = ?2
+                             WHERE id = ?1 AND status = 'blocked'",
+                            rusqlite::params![job_id, chrono::Utc::now().to_rfc3339()],
+                        )
+                        .unwrap_or(0),
+                    Err(_) => {
+                        return ToolExecutionOutput::err("autonomy sqlite lock poisoned");
+                    }
+                };
+                if updated_rows == 0 {
+                    return match self.kernel.jobs().get(job_id) {
+                        Ok(Some(existing)) => ToolExecutionOutput::err(format!(
+                            "cannot authorize job `{job_id}`: expected status `blocked`, found `{}`",
+                            existing.status.as_str()
+                        )),
+                        Ok(None) => {
+                            ToolExecutionOutput::err(format!("proposal job not found: {job_id}"))
+                        }
+                        Err(e) => ToolExecutionOutput::err(e),
+                    };
                 }
                 match self.kernel.jobs().get(job_id) {
                     Ok(Some(job)) => ToolExecutionOutput::ok_json(json!({
@@ -829,5 +867,95 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(claimed.title, "Urgent fix");
+
+        // `hub_companion(action="authorize")` must ONLY promote `blocked` proposals and never
+        // resurrect `done` or `running` jobs.
+        kernel.jobs().mark_done(&claimed.id, "ok").unwrap();
+        let resurrect = provider
+            .execute(
+                &main_ctx,
+                "hub_companion",
+                &json!({ "action": "authorize", "job_id": claimed.id }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !resurrect.ok,
+            "authorize must reject non-blocked job: {}",
+            resurrect.content
+        );
+        let still_done = kernel.jobs().get(&claimed.id).unwrap().unwrap();
+        assert_eq!(still_done.status, JobStatus::Done);
+
+        let proposed = provider
+            .execute(
+                &main_ctx,
+                "hub_companion",
+                &json!({
+                    "action": "propose",
+                    "agent_id": "eng-a",
+                    "title": "Refactor cache",
+                    "prompt": "Clean up cache invalidation"
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(proposed.ok, "{}", proposed.content);
+        let prop_val: Value = serde_json::from_str(&proposed.content).unwrap();
+        let prop_id = prop_val["proposal"]["id"].as_str().unwrap().to_owned();
+
+        // Worker forks (even `role:action`, which mounts `hub_companion` for weather/notes/propose)
+        // must NEVER be allowed to self-authorize blocked proposals without boss confirmation in `main`.
+        let action_fork_ctx = ToolContext {
+            agent: main_ctx.agent.clone(),
+            session_id: "fork-action-001".to_owned(),
+            session_kind: SessionKind::Fork,
+            base_cwd: main_ctx.base_cwd.clone(),
+            workspace_root: main_ctx.workspace_root.clone(),
+        };
+        let fork_auth = provider
+            .execute(
+                &action_fork_ctx,
+                "hub_companion",
+                &json!({ "action": "authorize", "job_id": prop_id }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !fork_auth.ok,
+            "fork must not self-authorize blocked proposals: {}",
+            fork_auth.content
+        );
+        assert_eq!(
+            kernel.jobs().get(&prop_id).unwrap().unwrap().status,
+            JobStatus::Blocked
+        );
+
+        let auth = provider
+            .execute(
+                &main_ctx,
+                "hub_companion",
+                &json!({ "action": "authorize", "job_id": prop_id }),
+            )
+            .await
+            .unwrap();
+        assert!(auth.ok, "{}", auth.content);
+        let auth_job = kernel.jobs().get(&prop_id).unwrap().unwrap();
+        assert_eq!(auth_job.lane, JobLane::Immediate);
+        assert_eq!(auth_job.status, JobStatus::Queued);
+
+        // Guard: every hub-facing autonomy tool declares an explicit HubToolScope and stays
+        // isolated from General worker forks.
+        let hub = AgentConfig::default_hub();
+        for def in provider.tools_for_session(&hub, SessionKind::Main) {
+            let scope = provider
+                .hub_tool_scope(&def.name)
+                .unwrap_or_else(|| panic!("autonomy tool `{}` missing hub_tool_scope", def.name));
+            assert!(
+                !scope.contains(HubToolScope::FORK_GENERAL),
+                "autonomy hub tool `{}` must not leak into FORK_GENERAL",
+                def.name
+            );
+        }
     }
 }

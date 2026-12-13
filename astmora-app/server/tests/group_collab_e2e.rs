@@ -36,7 +36,6 @@ use astmora_server::{
     local_groups::LOCAL_NODE_ID,
     memory::MemoryStore,
     mesh::{MeshManager, MeshPeerContext},
-    moralink::MoraLinkBridge,
     runtime::{CompactPolicy, Runtime, RuntimeMode, ToolContext, ToolHookDecision},
     web_access::ServerWebAccess,
 };
@@ -129,7 +128,6 @@ async fn boot_server_node_with_client(
 
     let browser = BrowserManager::new(data_dir);
     let web_access = ServerWebAccess::new(config.clone(), dir.path());
-    let moralink = MoraLinkBridge::new(credentials, config.clone());
     let daemon = DaemonManager::new(
         config.clone(),
         dir.path().to_path_buf(),
@@ -150,7 +148,6 @@ async fn boot_server_node_with_client(
             config: config.clone(),
         },
         browser,
-        moralink,
         web_access,
         daemon,
         mesh.clone(),
@@ -1345,8 +1342,6 @@ async fn local_chat_and_state_machine_groups_work_offline_without_hub() {
 
     let browser = BrowserManager::new(data_dir);
     let web_access = ServerWebAccess::new(config.clone(), dir.path());
-    let credentials = CredentialStore::from_shared(paths.data_dir(), shared_db).unwrap();
-    let moralink = MoraLinkBridge::new(credentials, config.clone());
     let daemon = DaemonManager::new(
         config.clone(),
         dir.path().to_path_buf(),
@@ -1367,7 +1362,6 @@ async fn local_chat_and_state_machine_groups_work_offline_without_hub() {
             config,
         },
         browser,
-        moralink,
         web_access,
         daemon,
         mesh,
@@ -1753,7 +1747,6 @@ async fn boot_local_test_node(
 
     let browser = BrowserManager::new(data_dir);
     let web_access = ServerWebAccess::new(config.clone(), dir.path());
-    let moralink = MoraLinkBridge::new(credentials, config.clone());
     let daemon = DaemonManager::new(
         config.clone(),
         dir.path().to_path_buf(),
@@ -1774,7 +1767,6 @@ async fn boot_local_test_node(
             config,
         },
         browser,
-        moralink,
         web_access,
         daemon,
         mesh,

@@ -1,4 +1,5 @@
 pub mod directives;
+pub mod feedback;
 pub mod gatekeeper;
 pub mod http;
 pub mod mind;
@@ -11,13 +12,16 @@ pub use directives::{
     CreateDirectiveInput, DirectiveStatus, DirectiveStore, EnqueueMainEventInput,
     HubDirectiveRecord, MainEventKind, MainEventRecord, MainEventSeverity,
 };
+pub use feedback::{
+    FeedbackRecord, FeedbackStore, FeedbackSubmitOutcome, SubmitFeedbackInput,
+};
 pub use gatekeeper::HubControlService;
 pub use router_quota::{
     RouterQuotaSeverity, RouterQuotaSnapshot, RouterQuotaThrottlingDecision,
 };
 pub use sensor::{HubSensorReport, OpenTriadCircuitView};
 pub use store::{
-    seed_autonomy_if_unset, seed_balanced_if_unset, HubAutonomyPersistedState, HubAutonomyPolicy,
+    approval_red_line_reason, seed_autonomy_if_unset, seed_balanced_if_unset, HubAutonomyPolicy,
     HubDecisionKind, HubDecisionRecord, HubDecisionStatus, HubDecisionStore, HubGatekeeperPolicy,
     INTERNAL_HUB_AUTONOMY_KEY, INTERNAL_HUB_GATEKEEPER_KEY,
 };

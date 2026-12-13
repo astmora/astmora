@@ -35,7 +35,6 @@ use crate::{
     },
     library::LibraryServerState,
     llm::ImageAttachment,
-    moralink::{parse_moralink_asset_id, MoraLinkBridge},
 };
 
 use super::{ApiError, AppState};
@@ -1241,12 +1240,6 @@ pub fn load_workspace_images(workspace_root: &Path, paths: &[String]) -> Vec<Ima
 }
 
 fn map_remote_fs_err(err: String) -> ApiError {
-    if crate::moralink::is_cli_missing_error(&err) {
-        return ApiError::new(
-            StatusCode::NOT_IMPLEMENTED,
-            crate::moralink::MORALINK_CLI_MISSING_MSG,
-        );
-    }
     let lower = err.to_ascii_lowercase();
     if lower.contains("file_revision_conflict") {
         return ApiError::new(StatusCode::CONFLICT, "file_revision_conflict");
@@ -1292,29 +1285,9 @@ fn map_remote_fs_err(err: String) -> ApiError {
 
 pub async fn list_client_files(
     State(state): State<AppState>,
-    Extension(moralink): Extension<MoraLinkBridge>,
     AxumPath(client_id): AxumPath<String>,
     Query(query): Query<ListFilesQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    if let Some(asset_id) = parse_moralink_asset_id(&client_id) {
-        let res = moralink
-            .invoke_action(
-                asset_id,
-                "fs.list",
-                json!({
-                    "path": query.path,
-                    "q": query.q,
-                    "limit": query.limit.clamp(1, 2000),
-                    "offset": query.offset,
-                }),
-                false,
-                Duration::from_secs(20),
-            )
-            .await
-            .map_err(map_remote_fs_err)?;
-        return Ok(Json(res));
-    }
-
     if !state.devices.device_has_hands(&client_id) {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1390,39 +1363,9 @@ pub async fn list_client_files(
 
 pub async fn preview_client_file(
     State(state): State<AppState>,
-    Extension(moralink): Extension<MoraLinkBridge>,
     AxumPath(client_id): AxumPath<String>,
     Query(query): Query<FilePathQuery>,
 ) -> Result<axum::response::Response, ApiError> {
-    if let Some(asset_id) = parse_moralink_asset_id(&client_id) {
-        let res = moralink
-            .invoke_action(
-                asset_id,
-                "fs.read",
-                json!({ "path": query.path, "max_bytes": MAX_PREVIEW_BYTES }),
-                false,
-                Duration::from_secs(25),
-            )
-            .await
-            .map_err(map_remote_fs_err)?;
-        let kind = res.get("kind").and_then(Value::as_str).unwrap_or("text");
-        if kind == "image" {
-            let (bytes, mime, _) = moralink
-                .read_file_bytes(asset_id, &query.path)
-                .await
-                .map_err(map_remote_fs_err)?;
-            return Ok((
-                [
-                    (header::CONTENT_TYPE, mime),
-                    (header::CONTENT_LENGTH, bytes.len().to_string()),
-                ],
-                bytes,
-            )
-                .into_response());
-        }
-        return Ok(Json(res).into_response());
-    }
-
     if !state.devices.device_has_hands(&client_id) {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1488,36 +1431,9 @@ pub async fn preview_client_file(
 
 pub async fn save_client_text_file(
     State(state): State<AppState>,
-    Extension(moralink): Extension<MoraLinkBridge>,
     AxumPath(client_id): AxumPath<String>,
     Json(body): Json<SaveTextBody>,
 ) -> Result<Json<Value>, ApiError> {
-    if let Some(asset_id) = parse_moralink_asset_id(&client_id) {
-        let mut params = json!({
-            "path": body.path,
-            "content": body.content,
-        });
-        if let Some(rev) = body
-            .expected_revision
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        {
-            params["expected_revision"] = json!(rev);
-        }
-        let res = moralink
-            .invoke_action(asset_id, "fs.write", params, false, Duration::from_secs(25))
-            .await
-            .map_err(map_remote_fs_err)?;
-        return Ok(Json(json!({
-            "ok": true,
-            "entry": {
-                "path": res.get("path").and_then(Value::as_str).unwrap_or(&body.path),
-                "size": res.get("size").and_then(Value::as_u64).unwrap_or(body.content.len() as u64),
-                "revision": res.get("revision").and_then(Value::as_str).unwrap_or(""),
-            }
-        })));
-    }
-
     if !state.devices.device_has_hands(&client_id) {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1550,24 +1466,9 @@ pub async fn save_client_text_file(
 
 pub async fn download_client_file(
     State(state): State<AppState>,
-    Extension(moralink): Extension<MoraLinkBridge>,
     AxumPath(client_id): AxumPath<String>,
     Query(query): Query<FilePathQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    if let Some(asset_id) = parse_moralink_asset_id(&client_id) {
-        let (bytes, mime, _) = moralink
-            .read_file_bytes(asset_id, &query.path)
-            .await
-            .map_err(map_remote_fs_err)?;
-        return Ok((
-            [
-                (header::CONTENT_TYPE, mime),
-                (header::CONTENT_LENGTH, bytes.len().to_string()),
-            ],
-            bytes,
-        ));
-    }
-
     if !state.devices.device_has_hands(&client_id) {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1603,7 +1504,6 @@ pub async fn download_client_file(
 
 pub async fn upload_client_file(
     State(state): State<AppState>,
-    Extension(moralink): Extension<MoraLinkBridge>,
     AxumPath(client_id): AxumPath<String>,
     Query(query): Query<UploadQuery>,
     body: Bytes,
@@ -1627,31 +1527,6 @@ pub async fn upload_client_file(
         format!("{}/{clean_name}", trimmed_dir.trim_end_matches(['/', '\\']))
     };
     let b64 = base64::engine::general_purpose::STANDARD.encode(&body);
-
-    if let Some(asset_id) = parse_moralink_asset_id(&client_id) {
-        let ml_rel = rel.trim_start_matches('/').to_owned();
-        let res = moralink
-            .invoke_action(
-                asset_id,
-                "fs.write",
-                json!({
-                    "path": ml_rel,
-                    "content_base64": b64,
-                }),
-                false,
-                Duration::from_secs(30),
-            )
-            .await
-            .map_err(map_remote_fs_err)?;
-        return Ok(Json(json!({
-            "ok": true,
-            "entry": {
-                "path": res.get("path").and_then(Value::as_str).unwrap_or(&ml_rel),
-                "size": res.get("size").and_then(Value::as_u64).unwrap_or(body.len() as u64),
-                "revision": res.get("revision").and_then(Value::as_str).unwrap_or(""),
-            }
-        })));
-    }
 
     if !state.devices.device_has_hands(&client_id) {
         return Err(ApiError::new(
@@ -1690,34 +1565,12 @@ pub async fn upload_client_file(
 
 pub async fn trash_client_file(
     State(state): State<AppState>,
-    Extension(moralink): Extension<MoraLinkBridge>,
     AxumPath(client_id): AxumPath<String>,
     Json(body): Json<TrashFileBody>,
 ) -> Result<Json<Value>, ApiError> {
     let target = normalize_remote_path(&body.path);
     if target.is_empty() || target == "/" || is_windows_drive_root(&target) {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "file_managed_path"));
-    }
-    if let Some(asset_id) = parse_moralink_asset_id(&client_id) {
-        let mut params = json!({ "path": target });
-        if let Some(rev) = body
-            .expected_revision
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        {
-            params["expected_revision"] = json!(rev);
-        }
-        let res = moralink
-            .invoke_action(
-                asset_id,
-                "fs.delete",
-                params,
-                false,
-                Duration::from_secs(20),
-            )
-            .await
-            .map_err(map_remote_fs_err)?;
-        return Ok(Json(res));
     }
 
     if !state.devices.device_has_hands(&client_id) {
@@ -1741,36 +1594,12 @@ pub async fn trash_client_file(
 
 async fn check_remote_sibling_exists(
     state: &AppState,
-    moralink: &MoraLinkBridge,
     client_id: &str,
     target_path: &str,
 ) -> Result<bool, ApiError> {
     let (parent, name) = split_remote_parent_and_name(target_path);
     if name.is_empty() {
         return Ok(false);
-    }
-    if let Some(asset_id) = parse_moralink_asset_id(client_id) {
-        let Ok(res) = moralink
-            .invoke_action(
-                asset_id,
-                "fs.list",
-                json!({ "path": parent, "q": name, "limit": 200, "offset": 0 }),
-                false,
-                Duration::from_secs(15),
-            )
-            .await
-        else {
-            return Ok(false);
-        };
-        let found = res
-            .get("items")
-            .and_then(Value::as_array)
-            .is_some_and(|items| {
-                items
-                    .iter()
-                    .any(|item| item.get("name").and_then(Value::as_str) == Some(name.as_str()))
-            });
-        return Ok(found);
     }
 
     let list_parent = if parent.is_empty() {
@@ -1833,54 +1662,14 @@ fn parse_tool_shell_result(raw: &Value) -> Result<(), ApiError> {
     Err(map_remote_fs_err(text.to_owned()))
 }
 
-fn parse_moralink_shell_result(raw: &Value) -> Result<(), ApiError> {
-    let stdout = raw.get("stdout").and_then(Value::as_str).unwrap_or("");
-    let stderr = raw.get("stderr").and_then(Value::as_str).unwrap_or("");
-    let exit_code = raw.get("exit_code").and_then(Value::as_i64).unwrap_or(-1);
-    if stdout.contains("__ASTMORA_EXISTS__") || exit_code == 17 {
-        return Err(ApiError::new(StatusCode::CONFLICT, "already_exists"));
-    }
-    if exit_code == 0 {
-        return Ok(());
-    }
-    let detail = if !stderr.trim().is_empty() {
-        stderr.trim().to_owned()
-    } else if !stdout.trim().is_empty() {
-        stdout.trim().to_owned()
-    } else {
-        format!("shell exit code {exit_code}")
-    };
-    Err(map_remote_fs_err(detail))
-}
-
 pub async fn mkdir_client_file(
     State(state): State<AppState>,
-    Extension(moralink): Extension<MoraLinkBridge>,
     AxumPath(client_id): AxumPath<String>,
     Json(body): Json<MkdirBody>,
 ) -> Result<Json<Value>, ApiError> {
     let target = normalize_remote_path(&body.path);
     if target.is_empty() || target == "/" || is_windows_drive_root(&target) {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "file_managed_path"));
-    }
-    if let Some(asset_id) = parse_moralink_asset_id(&client_id) {
-        if check_remote_sibling_exists(&state, &moralink, &client_id, &target).await? {
-            return Err(ApiError::new(StatusCode::CONFLICT, "already_exists"));
-        }
-        let res = moralink
-            .invoke_action(
-                asset_id,
-                "fs.mkdir",
-                json!({ "path": target }),
-                false,
-                Duration::from_secs(20),
-            )
-            .await
-            .map_err(map_remote_fs_err)?;
-        return Ok(Json(json!({
-            "ok": true,
-            "path": res.get("path").and_then(Value::as_str).unwrap_or(&target),
-        })));
     }
 
     if !state.devices.device_has_hands(&client_id) {
@@ -1889,7 +1678,7 @@ pub async fn mkdir_client_file(
             "client_offline",
         ));
     }
-    if check_remote_sibling_exists(&state, &moralink, &client_id, &target).await? {
+    if check_remote_sibling_exists(&state, &client_id, &target).await? {
         return Err(ApiError::new(StatusCode::CONFLICT, "already_exists"));
     }
     match state
@@ -1941,7 +1730,6 @@ pub async fn mkdir_client_file(
 
 pub async fn create_client_file(
     State(state): State<AppState>,
-    Extension(moralink): Extension<MoraLinkBridge>,
     AxumPath(client_id): AxumPath<String>,
     Json(body): Json<CreateFileBody>,
 ) -> Result<Json<Value>, ApiError> {
@@ -1955,29 +1743,6 @@ pub async fn create_client_file(
     if target.is_empty() || target == "/" || is_windows_drive_root(&target) {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "file_managed_path"));
     }
-    if let Some(asset_id) = parse_moralink_asset_id(&client_id) {
-        if check_remote_sibling_exists(&state, &moralink, &client_id, &target).await? {
-            return Err(ApiError::new(StatusCode::CONFLICT, "already_exists"));
-        }
-        let res = moralink
-            .invoke_action(
-                asset_id,
-                "fs.write",
-                json!({ "path": target, "content": body.content }),
-                false,
-                Duration::from_secs(25),
-            )
-            .await
-            .map_err(map_remote_fs_err)?;
-        return Ok(Json(json!({
-            "ok": true,
-            "entry": {
-                "path": res.get("path").and_then(Value::as_str).unwrap_or(&target),
-                "size": res.get("size").and_then(Value::as_u64).unwrap_or(body.content.len() as u64),
-                "revision": res.get("revision").and_then(Value::as_str).unwrap_or(""),
-            }
-        })));
-    }
 
     if !state.devices.device_has_hands(&client_id) {
         return Err(ApiError::new(
@@ -1985,7 +1750,7 @@ pub async fn create_client_file(
             "client_offline",
         ));
     }
-    if check_remote_sibling_exists(&state, &moralink, &client_id, &target).await? {
+    if check_remote_sibling_exists(&state, &client_id, &target).await? {
         return Err(ApiError::new(StatusCode::CONFLICT, "already_exists"));
     }
     let raw = state
@@ -2014,7 +1779,6 @@ pub async fn create_client_file(
 
 pub async fn rename_client_file(
     State(state): State<AppState>,
-    Extension(moralink): Extension<MoraLinkBridge>,
     AxumPath(client_id): AxumPath<String>,
     Json(body): Json<MoveFileBody>,
 ) -> Result<Json<Value>, ApiError> {
@@ -2034,37 +1798,6 @@ pub async fn rename_client_file(
     }
     if to.starts_with(&format!("{from}/")) {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_move"));
-    }
-
-    if let Some(asset_id) = parse_moralink_asset_id(&client_id) {
-        match moralink
-            .invoke_action(
-                asset_id,
-                "fs.rename",
-                json!({ "from": from, "to": to }),
-                false,
-                Duration::from_secs(25),
-            )
-            .await
-        {
-            Ok(res) => return Ok(Json(res)),
-            Err(err) if is_unknown_remote_cmd(&err) => {
-                let cmd = build_shell_mv_or_cp_cmd("mv", &from, &to, false);
-                let res = moralink
-                    .invoke_action(
-                        asset_id,
-                        "sys.shell",
-                        json!({ "command": cmd, "timeout_secs": 25 }),
-                        false,
-                        Duration::from_secs(30),
-                    )
-                    .await
-                    .map_err(map_remote_fs_err)?;
-                parse_moralink_shell_result(&res)?;
-                return Ok(Json(json!({ "ok": true, "from": from, "to": to })));
-            }
-            Err(err) => return Err(map_remote_fs_err(err)),
-        }
     }
 
     if !state.devices.device_has_hands(&client_id) {
@@ -2104,8 +1837,7 @@ pub async fn rename_client_file(
                 return Ok(Json(json!({ "ok": true, "from": from, "to": to })));
             }
             // Secondary fallback when bash is unavailable on Windows: single-file read+write+delete.
-            if !case_only && check_remote_sibling_exists(&state, &moralink, &client_id, &to).await?
-            {
+            if !case_only && check_remote_sibling_exists(&state, &client_id, &to).await? {
                 return Err(ApiError::new(StatusCode::CONFLICT, "already_exists"));
             }
             let read_raw = state
@@ -2150,7 +1882,6 @@ pub async fn rename_client_file(
 
 pub async fn copy_client_file(
     State(state): State<AppState>,
-    Extension(moralink): Extension<MoraLinkBridge>,
     AxumPath(client_id): AxumPath<String>,
     Json(body): Json<MoveFileBody>,
 ) -> Result<Json<Value>, ApiError> {
@@ -2167,37 +1898,6 @@ pub async fn copy_client_file(
     }
     if from == to || to.starts_with(&format!("{from}/")) {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_move"));
-    }
-
-    if let Some(asset_id) = parse_moralink_asset_id(&client_id) {
-        match moralink
-            .invoke_action(
-                asset_id,
-                "fs.copy",
-                json!({ "from": from, "to": to }),
-                false,
-                Duration::from_secs(30),
-            )
-            .await
-        {
-            Ok(res) => return Ok(Json(res)),
-            Err(err) if is_unknown_remote_cmd(&err) => {
-                let cmd = build_shell_mv_or_cp_cmd("cp -R", &from, &to, false);
-                let res = moralink
-                    .invoke_action(
-                        asset_id,
-                        "sys.shell",
-                        json!({ "command": cmd, "timeout_secs": 30 }),
-                        false,
-                        Duration::from_secs(35),
-                    )
-                    .await
-                    .map_err(map_remote_fs_err)?;
-                parse_moralink_shell_result(&res)?;
-                return Ok(Json(json!({ "ok": true, "from": from, "to": to })));
-            }
-            Err(err) => return Err(map_remote_fs_err(err)),
-        }
     }
 
     if !state.devices.device_has_hands(&client_id) {
@@ -2235,7 +1935,7 @@ pub async fn copy_client_file(
                 parse_tool_shell_result(&raw)?;
                 return Ok(Json(json!({ "ok": true, "from": from, "to": to })));
             }
-            if check_remote_sibling_exists(&state, &moralink, &client_id, &to).await? {
+            if check_remote_sibling_exists(&state, &client_id, &to).await? {
                 return Err(ApiError::new(StatusCode::CONFLICT, "already_exists"));
             }
             let read_raw = state

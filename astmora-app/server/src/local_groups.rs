@@ -12,6 +12,7 @@ use crate::domain::{open_shared_in_memory, SharedSqlite};
 
 pub const LOCAL_NODE_ID: &str = "local-host";
 pub const BUILTIN_TRIAD_GROUP_ID: &str = "smgrp_triad_evolution";
+pub const BUILTIN_FEEDBACK_GROUP_ID: &str = "lgrp_feedback_triage";
 pub const STATE_MACHINE_KIND_TRIAD: &str = "triad_evolution";
 
 pub const TRIAD_ROLE_AGENT_REVIEWER: &str = astmora_core::domain::AUDIT_OFFICER_ID;
@@ -325,6 +326,74 @@ impl LocalGroupStore {
         }
 
         seed_triad_role_agents_with_conn(&conn, BUILTIN_TRIAD_GROUP_ID, &now)?;
+        Ok(())
+    }
+
+    /// Idempotently seeds the built-in system LocalChat group 「问题与优化反馈群」
+    /// (`lgrp_feedback_triage`) with `intelligence-hub` as the default triage owner.
+    pub fn ensure_builtin_feedback_group(&self) -> Result<(), String> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| "local_groups sqlite mutex poisoned".to_owned())?;
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM local_groups WHERE id = ?1)",
+                params![BUILTIN_FEEDBACK_GROUP_ID],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+
+        if !exists {
+            conn.execute(
+                "INSERT INTO local_groups
+                 (id, name, description, group_kind, state_machine_kind, target_agent_id, is_system, latest_seq, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'local_chat', '', '', 1, 1, ?4, ?4)",
+                params![
+                    BUILTIN_FEEDBACK_GROUP_ID,
+                    "问题与优化反馈群",
+                    "全员问题与优化统一受理台：主人直接反馈或任意智能体上报 Bug / 摩擦 / 能力缺口，由智能中枢后台 0-Token 去重分诊、建任务卡、直派责任专家后脑修复并自动回群结案。",
+                    now
+                ],
+            )
+            .map_err(|e| format!("seed builtin feedback group: {e}"))?;
+
+            let welcome_body = "「问题与优化反馈群」已就绪。\n\
+                - **主人反馈**：直接在此发消息即可，智能中枢后台（`brain-ops`）会自动受理、分诊并跟踪修复，不阻塞日常主对话。\n\
+                - **智能体上报**：各专家通过 `report_feedback` 上报 Bug / 摩擦 / 能力缺口（自动经 0-Token 24h 指纹去重与限频防刷屏）。\n\
+                - **闭环流转**：中枢后台执行 4 级分流（记规则/基因 · 锻造技能 · 建任务卡直派责任专家后脑修复 · 升级主人拍板），修复完成后自动回群结案。";
+            let payload_json = json!({
+                "feedback_system": true,
+                "sender_type": "system",
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO local_group_events
+                 (group_id, seq, kind, sender_node_id, sender_name, task_id, body, payload_json, mentions_json, created_at)
+                 VALUES (?1, 1, 'system', ?2, '系统内核', NULL, ?3, ?4, '[]', ?5)",
+                params![
+                    BUILTIN_FEEDBACK_GROUP_ID,
+                    LOCAL_NODE_ID,
+                    welcome_body,
+                    payload_json,
+                    now
+                ],
+            )
+            .map_err(|e| format!("seed builtin feedback welcome event: {e}"))?;
+        }
+
+        conn.execute(
+            "INSERT OR IGNORE INTO local_group_agents (group_id, agent_id, agent_name, nickname, role, created_at)
+             VALUES (?1, ?2, ?3, '', 'triage_owner', ?4)",
+            params![
+                BUILTIN_FEEDBACK_GROUP_ID,
+                astmora_core::domain::HUB_AGENT_ID,
+                "智能中枢",
+                now
+            ],
+        )
+        .map_err(|e| format!("seed hub agent in builtin feedback group: {e}"))?;
         Ok(())
     }
 

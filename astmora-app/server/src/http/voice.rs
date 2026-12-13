@@ -9,10 +9,13 @@ use std::{
 use axum::{
     extract::{
         ws::{Message as AxumWsMsg, WebSocket, WebSocketUpgrade},
-        Query, State,
+        Path, Query, State,
     },
+    http::StatusCode,
     response::IntoResponse,
+    Json,
 };
+use chrono::Utc;
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -21,13 +24,25 @@ use tokio_tungstenite::tungstenite::{
     client::IntoClientRequest, http::HeaderValue as WsHeaderValue, Message as UpstreamWsMsg,
 };
 
+use astmora_core::{
+    domain::{NewHistoryEntry, SessionEntry},
+    llm::MessageRole,
+};
+
 use crate::{
+    bus::{
+        NewVoiceCall, VoiceCallKind, VoiceCallStatus, VoiceCallUrgency, DEFAULT_CALL_TIMEOUT_SECS,
+        MAX_CALL_TIMEOUT_SECS, MIN_CALL_TIMEOUT_SECS,
+    },
     domain::{HUB_AGENT_ID, MAIN_SESSION_ID},
     runtime::{RuntimeEvent, TurnRequest},
 };
 
 use super::{
-    audio::{resolve_asr_config, resolve_tts_config, synthesize_speech_upstream, SpeechRequest},
+    audio::{
+        resolve_asr_config, resolve_tts_config, resolve_voiceprint_settings,
+        synthesize_speech_stream_upstream, synthesize_speech_upstream, SpeechRequest,
+    },
     ApiError, AppState,
 };
 
@@ -47,6 +62,164 @@ pub struct VoiceSessionQuery {
     pub instructions: Option<String>,
     #[serde(default)]
     pub tts_format: Option<String>,
+    #[serde(default)]
+    pub continuous: bool,
+    #[serde(default)]
+    pub call_id: Option<String>,
+    #[serde(default)]
+    pub opening_line: Option<String>,
+    #[serde(default)]
+    pub speaker_verify: Option<bool>,
+    #[serde(default)]
+    pub speaker_threshold: Option<f32>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct InitiateVoiceCallBody {
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub agent_name: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub reason: String,
+    #[serde(default)]
+    pub opening_line: Option<String>,
+    #[serde(default)]
+    pub urgency: Option<String>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RespondVoiceCallBody {
+    pub action: String,
+    #[serde(default)]
+    pub resolved_by: Option<String>,
+}
+
+/// `POST /api/voice/calls` — Initiate a proactive outbound voice call to connected clients.
+pub async fn initiate_call(
+    State(state): State<AppState>,
+    Json(body): Json<InitiateVoiceCallBody>,
+) -> Result<Json<Value>, ApiError> {
+    let reason = body.reason.trim();
+    if reason.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "reason must not be empty",
+        ));
+    }
+    let agent_id = body
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(HUB_AGENT_ID)
+        .to_owned();
+    let agent_name = body
+        .agent_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            if agent_id == HUB_AGENT_ID {
+                "智能中枢".to_owned()
+            } else {
+                agent_id.clone()
+            }
+        });
+    let session_id = body
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(MAIN_SESSION_ID)
+        .to_owned();
+    let opening_line = body
+        .opening_line
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("你好，我是{agent_name}，有件事想电话跟你说一下：{reason}"));
+    let urgency = body
+        .urgency
+        .as_deref()
+        .map(VoiceCallUrgency::parse)
+        .unwrap_or(VoiceCallUrgency::Normal);
+    let timeout_secs = body
+        .timeout_secs
+        .unwrap_or(DEFAULT_CALL_TIMEOUT_SECS)
+        .clamp(MIN_CALL_TIMEOUT_SECS, MAX_CALL_TIMEOUT_SECS);
+
+    let call = state.bus.initiate_voice_call(NewVoiceCall {
+        kind: VoiceCallKind::Hub,
+        agent_id,
+        agent_name,
+        session_id,
+        reason: reason.to_owned(),
+        opening_line,
+        urgency,
+        timeout_secs,
+        group_id: None,
+        group_name: None,
+        room_id: None,
+        participant_count: None,
+    });
+    Ok(Json(json!({
+        "ok": true,
+        "call": call,
+    })))
+}
+
+/// `GET /api/voice/calls/active` — List currently ringing outbound calls.
+pub async fn list_active_calls(State(state): State<AppState>) -> Json<Value> {
+    let calls = state.bus.voice_calls().list_active();
+    Json(json!({
+        "ok": true,
+        "calls": calls,
+    }))
+}
+
+/// `POST /api/voice/calls/{call_id}/respond` — Answer, decline, or cancel an incoming call.
+pub async fn respond_call(
+    State(state): State<AppState>,
+    Path(call_id): Path<String>,
+    group_voice: Option<axum::Extension<crate::group_voice::GroupVoiceManager>>,
+    Json(body): Json<RespondVoiceCallBody>,
+) -> Result<Json<Value>, ApiError> {
+    let next_status = match body.action.trim().to_ascii_lowercase().as_str() {
+        "answer" | "answered" | "accept" => VoiceCallStatus::Answered,
+        "decline" | "declined" | "reject" => VoiceCallStatus::Declined,
+        "cancel" | "cancelled" | "hangup" => VoiceCallStatus::Cancelled,
+        other => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("unsupported action `{other}` (expected answer|decline|cancel)"),
+            ));
+        }
+    };
+    let Some(updated) =
+        state
+            .bus
+            .respond_voice_call(&call_id, next_status, body.resolved_by)
+    else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("voice call `{call_id}` not found"),
+        ));
+    };
+    if updated.kind == VoiceCallKind::Group && next_status == VoiceCallStatus::Declined {
+        if let (Some(axum::Extension(gv)), Some(gid)) = (group_voice, updated.group_id.as_deref()) {
+            let _ = gv.decline_call(gid).await;
+        }
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "call": updated,
+    })))
 }
 
 enum OutboundWs {
@@ -63,6 +236,11 @@ struct VoiceRuntimeConfig {
     instructions: Option<String>,
     tts_format: String,
     tts_enabled: bool,
+    continuous: bool,
+    voiceprint_enabled: bool,
+    voiceprint_threshold: f32,
+    call_id: Option<String>,
+    opening_line: Option<String>,
 }
 
 #[derive(Debug)]
@@ -78,10 +256,26 @@ struct TtsJob {
 }
 
 enum InternalEvent {
+    SpeechStart {
+        _asr_gen: u64,
+        barge_in: bool,
+    },
+    SpeechDiscarded {
+        _asr_gen: u64,
+    },
+    SpeakerRejected {
+        _asr_gen: u64,
+        score: f64,
+        threshold: f64,
+        preview: String,
+    },
     AsrFinal {
         asr_gen: u64,
         text: String,
         language: String,
+        speaker_verified: Option<bool>,
+        speaker_score: Option<f64>,
+        speaker_name: Option<String>,
     },
     AsrClosed {
         asr_gen: u64,
@@ -148,6 +342,14 @@ pub async fn session(
     }
     .to_owned();
 
+    let (default_vp_enabled, default_vp_threshold) = resolve_voiceprint_settings(&state);
+    let voiceprint_enabled = query.speaker_verify.unwrap_or(default_vp_enabled);
+    let voiceprint_threshold = query
+        .speaker_threshold
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.25, 0.90))
+        .unwrap_or(default_vp_threshold);
+
     let cfg = VoiceRuntimeConfig {
         agent_id,
         session_id,
@@ -165,6 +367,17 @@ pub async fn session(
             .filter(|s| !s.is_empty()),
         tts_format,
         tts_enabled: true,
+        continuous: query.continuous,
+        voiceprint_enabled,
+        voiceprint_threshold,
+        call_id: query
+            .call_id
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+        opening_line: query
+            .opening_line
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
     };
 
     Ok(ws.on_upgrade(move |socket| async move {
@@ -221,6 +434,9 @@ async fn handle_voice_session(socket: WebSocket, state: AppState, initial_cfg: V
             "tts_configured": tts_configured,
             "voice": effective_voice,
             "tts_format": initial_cfg.tts_format,
+            "vad_mode": if initial_cfg.continuous { "silero_server" } else { "client" },
+            "voiceprint_enabled": initial_cfg.voiceprint_enabled,
+            "voiceprint_threshold": initial_cfg.voiceprint_threshold,
         }),
     );
     send_json(
@@ -244,6 +460,115 @@ async fn handle_voice_session(socket: WebSocket, state: AppState, initial_cfg: V
         gen_rx,
     ));
 
+    // If answering a proactive call (`call_id` or `opening_line`), stop ringing everywhere and
+    // immediately speak the opening line aloud while syncing it to the agent's session history.
+    let resolved_opening_line = {
+        let mut line = {
+            let c = cfg.lock().await;
+            c.opening_line.clone()
+        };
+        let call_id = {
+            let c = cfg.lock().await;
+            c.call_id.clone()
+        };
+        if let Some(cid) = call_id {
+            if let Some(answered) = state.bus.respond_voice_call(
+                &cid,
+                VoiceCallStatus::Answered,
+                Some("voice_session".to_owned()),
+            ) {
+                if line.is_none() && !answered.opening_line.trim().is_empty() {
+                    line = Some(answered.opening_line);
+                }
+            } else if line.is_none() {
+                if let Some(existing) = state.bus.voice_calls().get(&cid) {
+                    if !existing.opening_line.trim().is_empty() {
+                        line = Some(existing.opening_line);
+                    }
+                }
+            }
+        }
+        line
+    };
+
+    if let Some(opening) = resolved_opening_line.filter(|s| !s.trim().is_empty()) {
+        let opening_turn = active_turn_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = gen_tx.send(opening_turn);
+        let snap = cfg.lock().await.clone();
+
+        send_json(
+            &out_tx,
+            json!({
+                "type": "assistant_delta",
+                "text": opening,
+                "turn_id": opening_turn,
+            }),
+        );
+        send_json(
+            &out_tx,
+            json!({
+                "type": "assistant_done",
+                "text": opening,
+                "turn_id": opening_turn,
+            }),
+        );
+
+        // Persist the proactive opening line out-of-band so the user's reply has full context
+        let st_persist = state.clone();
+        let aid = snap.agent_id.clone();
+        let sid = snap.session_id.clone();
+        let opening_persist = opening.clone();
+        tokio::spawn(async move {
+            persist_proactive_opening_to_session(&st_persist, &aid, &sid, &opening_persist).await;
+        });
+
+        if snap.tts_enabled {
+            let mut chunker = SpeechChunker::new();
+            let mut seq: u32 = 0;
+            let mut queued = false;
+            for sentence in chunker.push_delta(&opening) {
+                let _ = tts_tx.send(TtsJob {
+                    turn_id: opening_turn,
+                    seq,
+                    text: sentence,
+                    voice: snap.voice.clone(),
+                    language: snap.language.clone(),
+                    instructions: snap.instructions.clone(),
+                    response_format: snap.tts_format.clone(),
+                    is_final_marker: false,
+                });
+                seq += 1;
+                queued = true;
+            }
+            if let Some(tail) = chunker.finish() {
+                let _ = tts_tx.send(TtsJob {
+                    turn_id: opening_turn,
+                    seq,
+                    text: tail,
+                    voice: snap.voice.clone(),
+                    language: snap.language.clone(),
+                    instructions: snap.instructions.clone(),
+                    response_format: snap.tts_format.clone(),
+                    is_final_marker: false,
+                });
+                seq += 1;
+                queued = true;
+            }
+            if queued {
+                let _ = tts_tx.send(TtsJob {
+                    turn_id: opening_turn,
+                    seq,
+                    text: String::new(),
+                    voice: None,
+                    language: None,
+                    instructions: None,
+                    response_format: snap.tts_format.clone(),
+                    is_final_marker: true,
+                });
+            }
+        }
+    }
+
     let mut asr_gen_counter: u64 = 0;
     let mut active_asr: Option<ActiveAsrHandle> = None;
     let mut active_turn_task: Option<tokio::task::JoinHandle<()>> = None;
@@ -256,22 +581,35 @@ async fn handle_voice_session(socket: WebSocket, state: AppState, initial_cfg: V
                         if active_asr.is_none() {
                             asr_gen_counter += 1;
                             let cur_asr_gen = asr_gen_counter;
-                            let lang = cfg.lock().await.language.clone();
+                            let (lang, is_cont, vp_on, vp_thr) = {
+                                let c = cfg.lock().await;
+                                (
+                                    c.language.clone(),
+                                    c.continuous,
+                                    c.voiceprint_enabled,
+                                    c.voiceprint_threshold,
+                                )
+                            };
                             match open_upstream_asr(
                                 &state,
                                 cur_asr_gen,
                                 lang,
+                                is_cont,
+                                vp_on,
+                                vp_thr,
                                 out_tx.clone(),
                                 internal_tx.clone(),
                             ).await {
                                 Ok(handle) => {
                                     active_asr = Some(handle);
-                                    let tid = active_turn_gen.load(Ordering::SeqCst);
-                                    send_json(&out_tx, json!({
-                                        "type": "state",
-                                        "state": "listening",
-                                        "turn_id": tid,
-                                    }));
+                                    if !is_cont {
+                                        let tid = active_turn_gen.load(Ordering::SeqCst);
+                                        send_json(&out_tx, json!({
+                                            "type": "state",
+                                            "state": "listening",
+                                            "turn_id": tid,
+                                        }));
+                                    }
                                 }
                                 Err(err) => {
                                     send_json(&out_tx, json!({
@@ -319,24 +657,82 @@ async fn handle_voice_session(socket: WebSocket, state: AppState, initial_cfg: V
                                 if let Some(enabled) = parsed.get("tts_enabled").and_then(Value::as_bool) {
                                     c.tts_enabled = enabled;
                                 }
+                                let mut vp_changed = false;
+                                if let Some(vp_en) = parsed.get("voiceprint_enabled").and_then(Value::as_bool) {
+                                    c.voiceprint_enabled = vp_en;
+                                    vp_changed = true;
+                                }
+                                if let Some(vp_thr) = parsed.get("voiceprint_threshold").and_then(Value::as_f64) {
+                                    if vp_thr.is_finite() {
+                                        c.voiceprint_threshold = (vp_thr as f32).clamp(0.25, 0.90);
+                                        vp_changed = true;
+                                    }
+                                }
+                                if vp_changed {
+                                    if let Some(asr) = active_asr.as_ref() {
+                                        let msg = json!({
+                                            "type": "voiceprint_config",
+                                            "enabled": c.voiceprint_enabled,
+                                            "threshold": c.voiceprint_threshold,
+                                        })
+                                        .to_string();
+                                        let _ = asr.tx.send(UpstreamWsMsg::Text(msg.into()));
+                                    }
+                                }
                                 send_json(&out_tx, json!({
                                     "type": "config_updated",
                                     "voice": c.voice,
                                     "language": c.language,
                                     "tts_enabled": c.tts_enabled,
+                                    "voiceprint_enabled": c.voiceprint_enabled,
+                                    "voiceprint_threshold": c.voiceprint_threshold,
                                 }));
                             }
+                            "assistant_playback" => {
+                                let speaking = parsed
+                                    .get("speaking")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                                if let Some(asr) = active_asr.as_ref() {
+                                    let msg = json!({
+                                        "type": "assistant_state",
+                                        "speaking": speaking,
+                                    })
+                                    .to_string();
+                                    let _ = asr.tx.send(UpstreamWsMsg::Text(msg.into()));
+                                }
+                            }
                             "start_listening" => {
+                                let (lang, is_cont, vp_on, vp_thr) = {
+                                    let c = cfg.lock().await;
+                                    (
+                                        c.language.clone(),
+                                        c.continuous,
+                                        c.voiceprint_enabled,
+                                        c.voiceprint_threshold,
+                                    )
+                                };
+                                if is_cont && active_asr.is_some() {
+                                    let tid = active_turn_gen.load(Ordering::SeqCst);
+                                    send_json(&out_tx, json!({
+                                        "type": "state",
+                                        "state": "listening",
+                                        "turn_id": tid,
+                                    }));
+                                    continue;
+                                }
                                 if let Some(prev) = active_asr.take() {
                                     prev.cancel();
                                 }
                                 asr_gen_counter += 1;
                                 let cur_asr_gen = asr_gen_counter;
-                                let lang = cfg.lock().await.language.clone();
                                 match open_upstream_asr(
                                     &state,
                                     cur_asr_gen,
                                     lang,
+                                    is_cont,
+                                    vp_on,
+                                    vp_thr,
                                     out_tx.clone(),
                                     internal_tx.clone(),
                                 ).await {
@@ -370,7 +766,12 @@ async fn handle_voice_session(socket: WebSocket, state: AppState, initial_cfg: V
                                 }
                             }
                             "cancel_listening" => {
-                                if let Some(prev) = active_asr.take() {
+                                let is_cont = cfg.lock().await.continuous;
+                                if is_cont {
+                                    if let Some(asr) = active_asr.as_ref() {
+                                        let _ = asr.tx.send(UpstreamWsMsg::Text(r#"{"type":"cancel"}"#.into()));
+                                    }
+                                } else if let Some(prev) = active_asr.take() {
                                     prev.cancel();
                                 }
                                 let tid = active_turn_gen.load(Ordering::SeqCst);
@@ -443,8 +844,69 @@ async fn handle_voice_session(socket: WebSocket, state: AppState, initial_cfg: V
             }
             ev = internal_rx.recv() => {
                 match ev {
-                    Some(InternalEvent::AsrFinal { asr_gen, text, language }) => {
-                        if active_asr.as_ref().is_some_and(|a| a.asr_gen == asr_gen) {
+                    Some(InternalEvent::SpeechStart { _asr_gen: _, barge_in }) => {
+                        if barge_in {
+                            let new_gen = active_turn_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                            let _ = gen_tx.send(new_gen);
+                            if let Some(handle) = active_turn_task.take() {
+                                handle.abort();
+                            }
+                            let (aid, sid) = {
+                                let c = cfg.lock().await;
+                                (c.agent_id.clone(), c.session_id.clone())
+                            };
+                            state.runtime.stop(&aid, &sid);
+                            send_json(&out_tx, json!({
+                                "type": "state",
+                                "state": "interrupted",
+                                "turn_id": new_gen,
+                            }));
+                        }
+                        let tid = active_turn_gen.load(Ordering::SeqCst);
+                        send_json(&out_tx, json!({
+                            "type": "state",
+                            "state": "listening",
+                            "turn_id": tid,
+                        }));
+                    }
+                    Some(InternalEvent::SpeechDiscarded { _asr_gen: _ }) => {
+                        let tid = active_turn_gen.load(Ordering::SeqCst);
+                        send_json(&out_tx, json!({
+                            "type": "state",
+                            "state": "idle",
+                            "turn_id": tid,
+                        }));
+                    }
+                    Some(InternalEvent::SpeakerRejected {
+                        _asr_gen: _,
+                        score,
+                        threshold,
+                        preview,
+                    }) => {
+                        let tid = active_turn_gen.load(Ordering::SeqCst);
+                        send_json(&out_tx, json!({
+                            "type": "speaker_rejected",
+                            "score": score,
+                            "threshold": threshold,
+                            "preview": preview,
+                            "turn_id": tid,
+                        }));
+                        send_json(&out_tx, json!({
+                            "type": "state",
+                            "state": "idle",
+                            "turn_id": tid,
+                        }));
+                    }
+                    Some(InternalEvent::AsrFinal {
+                        asr_gen,
+                        text,
+                        language,
+                        speaker_verified,
+                        speaker_score,
+                        speaker_name,
+                    }) => {
+                        let is_cont = cfg.lock().await.continuous;
+                        if !is_cont && active_asr.as_ref().is_some_and(|a| a.asr_gen == asr_gen) {
                             active_asr = None;
                         }
                         let trimmed = text.trim().to_owned();
@@ -470,12 +932,22 @@ async fn handle_voice_session(socket: WebSocket, state: AppState, initial_cfg: V
                             handle.abort();
                         }
                         let snap = cfg.lock().await.clone();
-                        send_json(&out_tx, json!({
+                        let mut final_ev = json!({
                             "type": "asr_final",
                             "text": trimmed,
                             "language": language,
                             "turn_id": new_gen,
-                        }));
+                        });
+                        if let Some(v) = speaker_verified {
+                            final_ev["speaker_verified"] = json!(v);
+                        }
+                        if let Some(s) = speaker_score {
+                            final_ev["speaker_score"] = json!(s);
+                        }
+                        if let Some(n) = speaker_name {
+                            final_ev["speaker_name"] = json!(n);
+                        }
+                        send_json(&out_tx, final_ev);
                         active_turn_task = Some(tokio::spawn(run_hub_voice_turn(
                             state.clone(),
                             snap,
@@ -525,10 +997,68 @@ async fn handle_voice_session(socket: WebSocket, state: AppState, initial_cfg: V
     writer_task.abort();
 }
 
+async fn persist_proactive_opening_to_session(
+    state: &AppState,
+    agent_id: &str,
+    session_id: &str,
+    opening_line: &str,
+) {
+    let trimmed = opening_line.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let session = if session_id == MAIN_SESSION_ID {
+        state.runtime.sessions().load_or_create_main(agent_id).await
+    } else {
+        state.runtime.sessions().get(agent_id, session_id).await
+    };
+    let Ok(session) = session else {
+        return;
+    };
+    let now = Utc::now();
+    let content = format!("[主动来电] {trimmed}");
+    if let Ok(seq) = state.runtime.archive().append(&NewHistoryEntry {
+        agent_id,
+        session_id: &session.id,
+        session_kind: session.kind,
+        role: MessageRole::Assistant,
+        content: &content,
+        thinking: None,
+        tool_calls: &[],
+        tool_call_id: None,
+        tool_name: None,
+        tool_path: None,
+        created_at: now,
+    }) {
+        let entry = SessionEntry {
+            seq,
+            role: MessageRole::Assistant,
+            content,
+            thinking: None,
+            images: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+            tool_path: None,
+            tool_paths: Vec::new(),
+            responses_output: Vec::new(),
+            created_at: now,
+        };
+        let _ = state
+            .runtime
+            .sessions()
+            .append_out_of_band_entries(agent_id, &session.id, vec![entry])
+            .await;
+    }
+}
+
 async fn open_upstream_asr(
     state: &AppState,
     asr_gen: u64,
     language: Option<String>,
+    continuous: bool,
+    voiceprint_enabled: bool,
+    voiceprint_threshold: f32,
     out_tx: mpsc::UnboundedSender<OutboundWs>,
     internal_tx: mpsc::UnboundedSender<InternalEvent>,
 ) -> Result<ActiveAsrHandle, String> {
@@ -541,6 +1071,17 @@ async fn open_upstream_asr(
     if let Some(lang) = language.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         upstream_url.query_pairs_mut().append_pair("language", lang);
     }
+    if continuous {
+        upstream_url.query_pairs_mut().append_pair("continuous", "1");
+    }
+    if voiceprint_enabled {
+        upstream_url
+            .query_pairs_mut()
+            .append_pair("speaker_verify", "1");
+    }
+    upstream_url
+        .query_pairs_mut()
+        .append_pair("speaker_threshold", &format!("{voiceprint_threshold:.2}"));
 
     let mut req = upstream_url
         .as_str()
@@ -580,6 +1121,37 @@ async fn open_upstream_asr(
                 Ok(UpstreamWsMsg::Text(raw)) => {
                     if let Ok(v) = serde_json::from_str::<Value>(raw.as_str()) {
                         match v.get("type").and_then(Value::as_str).unwrap_or("") {
+                            "speech_start" => {
+                                let barge_in = v
+                                    .get("barge_in")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                                let _ = internal_tx.send(InternalEvent::SpeechStart {
+                                    _asr_gen: asr_gen,
+                                    barge_in,
+                                });
+                            }
+                            "speech_discarded" => {
+                                let _ = internal_tx.send(InternalEvent::SpeechDiscarded {
+                                    _asr_gen: asr_gen,
+                                });
+                            }
+                            "speaker_rejected" => {
+                                let score = v.get("score").and_then(Value::as_f64).unwrap_or(0.0);
+                                let threshold =
+                                    v.get("threshold").and_then(Value::as_f64).unwrap_or(0.58);
+                                let preview = v
+                                    .get("preview")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_owned();
+                                let _ = internal_tx.send(InternalEvent::SpeakerRejected {
+                                    _asr_gen: asr_gen,
+                                    score,
+                                    threshold,
+                                    preview,
+                                });
+                            }
                             "partial" => {
                                 send_json(
                                     &out_tx,
@@ -613,12 +1185,25 @@ async fn open_upstream_asr(
                                     .and_then(Value::as_str)
                                     .unwrap_or("")
                                     .to_owned();
+                                let speaker_verified =
+                                    v.get("speaker_verified").and_then(Value::as_bool);
+                                let speaker_score =
+                                    v.get("speaker_score").and_then(Value::as_f64);
+                                let speaker_name = v
+                                    .get("speaker_name")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned);
                                 let _ = internal_tx.send(InternalEvent::AsrFinal {
                                     asr_gen,
                                     text,
                                     language,
+                                    speaker_verified,
+                                    speaker_score,
+                                    speaker_name,
                                 });
-                                break;
+                                if !continuous {
+                                    break;
+                                }
                             }
                             "error" => {
                                 last_error = Some(
@@ -928,6 +1513,7 @@ async fn run_tts_worker(
             }
         };
 
+        let want_pcm_stream = job.response_format.eq_ignore_ascii_case("pcm");
         let req = SpeechRequest {
             input: job.text.clone(),
             model: None,
@@ -936,7 +1522,168 @@ async fn run_tts_worker(
             speed: None,
             language: job.language.clone(),
             instructions: job.instructions.clone(),
+            stream: want_pcm_stream,
         };
+
+        if want_pcm_stream {
+            let stream_start = tokio::select! {
+                res = synthesize_speech_stream_upstream(&tts_cfg, &req) => Some(res),
+                _ = wait_until_generation_changes(&mut gen_rx, job.turn_id) => None,
+            };
+            let Some(res) = stream_start else {
+                speaking_turn_id = None;
+                continue;
+            };
+            if active_turn_gen.load(Ordering::SeqCst) != job.turn_id {
+                speaking_turn_id = None;
+                continue;
+            }
+            match res {
+                Ok(audio_stream) => {
+                    let sr = audio_stream.sample_rate.unwrap_or(24000);
+                    let mime = audio_stream.content_type;
+                    if mime.contains("pcm") {
+                        let mut body_stream = audio_stream.response.bytes_stream();
+                        let mut pending: Vec<u8> = Vec::with_capacity(19200);
+                        let mut sub_seq: u32 = 0;
+                        // Emit ~200ms (9600 bytes @ 24kHz 16-bit mono) chunks immediately for ultra-low TTFA
+                        const PCM_FLUSH_BYTES: usize = 9600;
+                        loop {
+                            let next_item = tokio::select! {
+                                item = body_stream.next() => Some(item),
+                                _ = wait_until_generation_changes(&mut gen_rx, job.turn_id) => None,
+                            };
+                            let Some(item) = next_item else {
+                                speaking_turn_id = None;
+                                break;
+                            };
+                            if active_turn_gen.load(Ordering::SeqCst) != job.turn_id {
+                                speaking_turn_id = None;
+                                break;
+                            }
+                            match item {
+                                Some(Ok(chunk)) => {
+                                    pending.extend_from_slice(&chunk);
+                                    if pending.len() >= PCM_FLUSH_BYTES {
+                                        let usable = pending.len() - (pending.len() % 2);
+                                        if usable > 0 {
+                                            let out_bytes: Vec<u8> = pending.drain(..usable).collect();
+                                            if speaking_turn_id != Some(job.turn_id) {
+                                                speaking_turn_id = Some(job.turn_id);
+                                                send_json(
+                                                    &out_tx,
+                                                    json!({
+                                                        "type": "state",
+                                                        "state": "speaking",
+                                                        "turn_id": job.turn_id,
+                                                    }),
+                                                );
+                                            }
+                                            let meta = json!({
+                                                "type": "tts_chunk_meta",
+                                                "turn_id": job.turn_id,
+                                                "seq": job.seq * 1000 + sub_seq,
+                                                "text": if sub_seq == 0 { job.text.as_str() } else { "" },
+                                                "mime": mime,
+                                                "sample_rate": sr,
+                                            })
+                                            .to_string();
+                                            sub_seq = sub_seq.saturating_add(1);
+                                            let _ = out_tx.send(OutboundWs::AudioChunk {
+                                                meta,
+                                                bytes: out_bytes,
+                                            });
+                                        }
+                                    }
+                                }
+                                Some(Err(e)) => {
+                                    send_json(
+                                        &out_tx,
+                                        json!({
+                                            "type": "error",
+                                            "code": "tts_stream_read_failed",
+                                            "message": e.to_string(),
+                                            "turn_id": job.turn_id,
+                                        }),
+                                    );
+                                    break;
+                                }
+                                None => {
+                                    let usable = pending.len() - (pending.len() % 2);
+                                    if usable > 0 && active_turn_gen.load(Ordering::SeqCst) == job.turn_id {
+                                        let out_bytes: Vec<u8> = pending.drain(..usable).collect();
+                                        if speaking_turn_id != Some(job.turn_id) {
+                                            speaking_turn_id = Some(job.turn_id);
+                                            send_json(
+                                                &out_tx,
+                                                json!({
+                                                    "type": "state",
+                                                    "state": "speaking",
+                                                    "turn_id": job.turn_id,
+                                                }),
+                                            );
+                                        }
+                                        let meta = json!({
+                                            "type": "tts_chunk_meta",
+                                            "turn_id": job.turn_id,
+                                            "seq": job.seq * 1000 + sub_seq,
+                                            "text": if sub_seq == 0 { job.text.as_str() } else { "" },
+                                            "mime": mime,
+                                            "sample_rate": sr,
+                                        })
+                                        .to_string();
+                                        let _ = out_tx.send(OutboundWs::AudioChunk {
+                                            meta,
+                                            bytes: out_bytes,
+                                        });
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    } else if let Ok(bytes) = audio_stream.response.bytes().await {
+                        if active_turn_gen.load(Ordering::SeqCst) == job.turn_id && !bytes.is_empty() {
+                            if speaking_turn_id != Some(job.turn_id) {
+                                speaking_turn_id = Some(job.turn_id);
+                                send_json(
+                                    &out_tx,
+                                    json!({
+                                        "type": "state",
+                                        "state": "speaking",
+                                        "turn_id": job.turn_id,
+                                    }),
+                                );
+                            }
+                            let meta = json!({
+                                "type": "tts_chunk_meta",
+                                "turn_id": job.turn_id,
+                                "seq": job.seq,
+                                "text": job.text,
+                                "mime": mime,
+                                "sample_rate": sr,
+                            })
+                            .to_string();
+                            let _ = out_tx.send(OutboundWs::AudioChunk {
+                                meta,
+                                bytes: bytes.to_vec(),
+                            });
+                        }
+                    }
+                }
+                Err(err) => {
+                    send_json(
+                        &out_tx,
+                        json!({
+                            "type": "error",
+                            "code": "tts_synthesis_failed",
+                            "message": err.message,
+                            "turn_id": job.turn_id,
+                        }),
+                    );
+                }
+            }
+            continue;
+        }
 
         let synth_result = tokio::select! {
             res = synthesize_speech_upstream(&tts_cfg, &req) => Some(res),

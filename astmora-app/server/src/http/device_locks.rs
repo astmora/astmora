@@ -1,18 +1,11 @@
-use std::time::Duration;
-
 use axum::{
-    extract::{Extension, Path, State},
+    extract::{Path, State},
     http::StatusCode,
     response::IntoResponse,
     Json,
 };
-use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value};
-
-use crate::moralink::{
-    is_cli_missing_error, parse_moralink_asset_id, MoraLinkBridge, MORALINK_CLI_MISSING_MSG,
-};
 
 use super::{ApiError, AppState};
 
@@ -105,107 +98,30 @@ pub async fn release_device_lock(
 
 /// GET /api/devices/{id}/status — device presence & live capability snapshot.
 ///
-/// For native WebSocket clients this returns the registry summary (online, connections,
-/// last_seen, kind/os/workspace, acp_agents). For MoraLink asset IDs it proxies the remote
-/// `device.status` / `node.status` action payload (legacy remote-control bridge).
+/// Returns the registry summary (online, connections, last_seen, kind/os/workspace, acp_agents)
+/// for native WebSocket clients.
 pub async fn get_device_status(
     Path(id): Path<String>,
     State(state): State<AppState>,
-    Extension(moralink): Extension<MoraLinkBridge>,
 ) -> Result<Json<Value>, ApiError> {
-    // 1. Native WebSocket device (non-MoraLink ID): summary snapshot.
-    if parse_moralink_asset_id(&id).is_none() {
-        if let Some(summary) = state.devices.get(&id)? {
-            return Ok(Json(json!({
-                "id": summary.id,
-                "online": summary.online,
-                "connections": summary.connections,
-                "kind": summary.kind,
-                "client_type": summary.client_type,
-                "name": summary.name,
-                "device_address": summary.device_address,
-                "hands": summary.hands,
-                "full_disk": summary.full_disk,
-                "os": summary.os,
-                "workspace": summary.workspace,
-                "acp_agents": summary.acp_agents,
-                "last_seen": summary.last_seen,
-                "lastSeen": summary.last_seen,
-                "created_at": summary.created_at,
-            })));
-        }
-        return Err(ApiError::new(StatusCode::NOT_FOUND, "device_not_found"));
+    if let Some(summary) = state.devices.get(&id)? {
+        return Ok(Json(json!({
+            "id": summary.id,
+            "online": summary.online,
+            "connections": summary.connections,
+            "kind": summary.kind,
+            "client_type": summary.client_type,
+            "name": summary.name,
+            "device_address": summary.device_address,
+            "hands": summary.hands,
+            "full_disk": summary.full_disk,
+            "os": summary.os,
+            "workspace": summary.workspace,
+            "acp_agents": summary.acp_agents,
+            "last_seen": summary.last_seen,
+            "lastSeen": summary.last_seen,
+            "created_at": summary.created_at,
+        })));
     }
-
-    // 2. MoraLink asset: proxy remote status payload.
-    let Some(asset_id) = parse_moralink_asset_id(&id) else {
-        return Err(ApiError::new(
-            StatusCode::NOT_FOUND,
-            "device_status_unsupported",
-        ));
-    };
-    if !moralink.is_cli_available() {
-        return Err(ApiError::new(
-            StatusCode::NOT_IMPLEMENTED,
-            MORALINK_CLI_MISSING_MSG,
-        ));
-    }
-    if !moralink.is_enabled() {
-        return Err(ApiError::new(StatusCode::NOT_FOUND, "moralink_disabled"));
-    }
-    let asset = moralink
-        .get_asset(asset_id)
-        .await
-        .map_err(|e| {
-            if is_cli_missing_error(&e) {
-                ApiError::new(StatusCode::NOT_IMPLEMENTED, MORALINK_CLI_MISSING_MSG)
-            } else {
-                ApiError::new(StatusCode::BAD_GATEWAY, e)
-            }
-        })?
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "device_not_found"))?;
-    if !asset.online {
-        return Err(ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "device_offline",
-        ));
-    }
-    let action = if asset.is_phone_or_tablet() {
-        "device.status"
-    } else {
-        "node.status"
-    };
-    let result = moralink
-        .invoke_action(asset_id, action, json!({}), false, Duration::from_secs(10))
-        .await
-        .map_err(|e| {
-            if is_cli_missing_error(&e) {
-                ApiError::new(StatusCode::NOT_IMPLEMENTED, MORALINK_CLI_MISSING_MSG)
-            } else {
-                ApiError::new(StatusCode::BAD_GATEWAY, e)
-            }
-        })?;
-    let payload = decorate_moralink_status(&result, &id);
-    Ok(Json(payload))
-}
-
-fn decorate_moralink_status(result: &Value, device_id: &str) -> Value {
-    let mut payload = result.clone();
-    if let Some(obj) = payload.as_object_mut() {
-        let now = Utc::now().to_rfc3339();
-        obj.entry("id".to_owned())
-            .or_insert_with(|| json!(device_id));
-        obj.entry("online".to_owned())
-            .or_insert_with(|| json!(true));
-        let last_seen = obj
-            .get("lastSeen")
-            .and_then(Value::as_str)
-            .or_else(|| obj.get("last_seen").and_then(Value::as_str))
-            .map(ToOwned::to_owned);
-        obj.entry("lastSeen".to_owned())
-            .or_insert_with(|| json!(last_seen.clone().unwrap_or_else(|| now.clone())));
-        obj.entry("last_seen".to_owned())
-            .or_insert_with(|| json!(last_seen.unwrap_or(now)));
-    }
-    payload
+    Err(ApiError::new(StatusCode::NOT_FOUND, "device_not_found"))
 }

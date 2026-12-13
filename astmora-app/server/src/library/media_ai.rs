@@ -12,11 +12,7 @@ use serde_json::Value;
 use tokio::process::Command;
 use uuid::Uuid;
 
-use astmora_core::{
-    domain::build_fts_query,
-    llm::ImageAttachment,
-    memory::cosine_similarity_f32_le_bytes,
-};
+use astmora_core::{domain::build_fts_query, llm::ImageAttachment};
 
 use super::{
     agents::MindAgentTeam,
@@ -720,12 +716,25 @@ pub async fn analyze_media_asset(
         )
         .map_err(|e| format!("update analyzed media_asset: {e}"))?;
 
-        conn.execute(
-            "INSERT OR REPLACE INTO media_vectors (asset_id, dim, vec_blob, updated_at)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![asset_id, vec.len() as i64, encode_vec_bytes(&vec), now],
-        )
-        .map_err(|e| format!("upsert media_vectors: {e}"))?;
+        if !vec.is_empty() {
+            let model_key = store.embedder().model_key();
+            conn.execute(
+                "INSERT OR REPLACE INTO media_vectors (asset_id, model_key, dim, vec_blob, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![asset_id, model_key, vec.len() as i64, encode_vec_bytes(&vec), now],
+            )
+            .map_err(|e| format!("upsert media_vectors: {e}"))?;
+            store.vec_cache_upsert_media(
+                model_key,
+                asset_id,
+                super::store::MediaVecMeta {
+                    space: asset.space.clone(),
+                    agent_visible: asset.effective_agent_visible,
+                    trashed: asset.triage_status == "trashed",
+                },
+                &vec,
+            );
+        }
 
         conn.execute(
             "INSERT OR REPLACE INTO media_ai_state
@@ -902,35 +911,25 @@ impl MindStore {
                 }
             }
 
-            // 3. Dense vector cosine similarity (zero-alloc LE scan, no LIMIT 300 blind spot)
+            // 3. Dense vector cosine similarity via contiguous in-memory SQ8/F32 VectorSlab
+            //    (eliminates full-table BLOB scans while holding library.db connection lock).
             let vec_min_cos: f32 = if self.embedder().is_remote_enabled() {
                 0.38
             } else {
                 0.24
             };
-            let vec_sql = format!(
-                "SELECT v.asset_id, v.vec_blob
-                 FROM media_vectors v
-                 JOIN media_assets a ON a.id = v.asset_id
-                 JOIN media_libraries l ON l.id = a.library_id
-                 WHERE {privacy_clause}"
-            );
             if !q_vec.is_empty() {
-                if let Ok(mut stmt) = conn.prepare(&vec_sql) {
-                    if let Ok(rows) = stmt.query_map([], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
-                    }) {
-                        for (aid, blob) in rows.flatten() {
-                            if blob.len() != q_vec.len() * 4 {
-                                continue;
-                            }
-                            let sim = cosine_similarity_f32_le_bytes(&q_vec, &blob);
-                            if sim >= vec_min_cos {
-                                let entry = scores.entry(aid).or_insert((0.0, HashSet::new()));
-                                entry.0 += sim * 0.45;
-                                entry.1.insert("语义向量");
-                            }
-                        }
+                if let Ok(vec_hits) = self.search_media_vec_slab_locked(
+                    &conn,
+                    &q_vec,
+                    include_private,
+                    vec_min_cos,
+                    (limit * 4).clamp(24, 96),
+                ) {
+                    for (aid, sim) in vec_hits {
+                        let entry = scores.entry(aid).or_insert((0.0, HashSet::new()));
+                        entry.0 += sim * 0.45;
+                        entry.1.insert("语义向量");
                     }
                 }
             }

@@ -535,11 +535,57 @@ impl MindAgentTeam {
             .await
             .unwrap_or_default();
         if let Some(ref core_mem) = self.core_memory {
-            if let Ok(core_recs) = core_mem.recall(&last_user, None, 5) {
-                for r in core_recs {
+            let core_scopes: Option<Vec<String>> =
+                if req.scope.is_hub || req.scope.agent_id.trim().is_empty() {
+                    None
+                } else {
+                    let mut sc = vec!["user".to_owned()];
+                    let aid = req.scope.agent_id.trim();
+                    if !aid.is_empty() {
+                        sc.push(format!("agent:{aid}"));
+                    }
+                    for proj in &req.scope.owned_projects {
+                        if let Ok(ms) =
+                            astmora_core::memory::MemoryScope::parse(&format!("domain:{proj}"))
+                        {
+                            let k = ms.as_key();
+                            if !sc.contains(&k) {
+                                sc.push(k);
+                            }
+                        }
+                    }
+                    if let Some(ws) = req.scope.workspace.as_deref() {
+                        let norm = ws.replace('\\', "/");
+                        if let Some(slug) = norm.rsplit('/').find(|seg| !seg.is_empty()) {
+                            if let Ok(ms) =
+                                astmora_core::memory::MemoryScope::parse(&format!("domain:{slug}"))
+                            {
+                                let k = ms.as_key();
+                                if !sc.contains(&k) {
+                                    sc.push(k);
+                                }
+                            }
+                        }
+                    }
+                    Some(sc)
+                };
+            let core_emb = self.store.embedder().core_embedder();
+            let qvec = if core_emb.is_enabled() {
+                core_emb
+                    .embed_query_with_timeout(&last_user, Duration::from_millis(800))
+                    .await
+            } else {
+                None
+            };
+            let qvec_ref = qvec.as_deref().map(|v| (core_emb.model_key(), v));
+            if let Ok(core_recs) =
+                core_mem.recall_hybrid(&last_user, qvec_ref, core_scopes.as_deref(), true, 8)
+            {
+                for (rank, r) in core_recs.into_iter().enumerate() {
                     if mem_hits.iter().any(|m| m.id == r.id) {
                         continue;
                     }
+                    let rank_score = (0.85 / (1.0 + (rank as f32) * 0.15)).clamp(0.25, 0.85);
                     mem_hits.push(RecalledMemoryItem {
                         id: r.id,
                         kind: r.kind,
@@ -552,7 +598,7 @@ impl MindAgentTeam {
                         evidence_quote: None,
                         valid_from: Some(r.created_at.to_rfc3339()),
                         valid_to: (r.status != "active").then(|| r.updated_at.to_rfc3339()),
-                        score: 0.9,
+                        score: rank_score,
                     });
                 }
             }

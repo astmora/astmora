@@ -48,7 +48,7 @@ use crate::{
         NewChoiceCard, NewNotice, ServiceNoticeLevel,
     },
     config::ConfigStore,
-    domain::{AgentConfig, HotSession, SessionKind, SharedSqlite},
+    domain::{AgentConfig, HotSession, SessionKind, SharedSqlite, HUB_AGENT_ID},
     group_logic::{
         build_incremental_group_prompt, evaluate_agent_trigger, event_is_e2ee_unreadable,
         event_is_failed_turn, event_reply_to_seq, event_sender_agent_id, event_sender_is_agent,
@@ -61,7 +61,8 @@ use crate::{
     llm::{ImageAttachment, MessageRole, ToolDefinition},
     local_groups::{
         is_local_group_id, is_state_machine_group_id, triad_role_agent_id, triad_role_display_name,
-        JoinedLocalGroupInfo, LocalGroupFileRow, LocalGroupStore, LOCAL_NODE_ID,
+        JoinedLocalGroupInfo, LocalGroupFileRow, LocalGroupStore, BUILTIN_FEEDBACK_GROUP_ID,
+        LOCAL_NODE_ID,
     },
     mesh::MeshManager,
     runtime::{
@@ -72,6 +73,8 @@ use crate::{
 
 pub const INTERNAL_GROUP_STATE_KEY: &str = "__astmora.group_state";
 pub const EVENT_E2EE_KEY: &str = "e2ee.key";
+pub const EVENT_VOICE_CALL_SIGNAL: &str = "voice.call.signal";
+pub const EVENT_VOICE_CALL_RECORD: &str = "voice.call.record";
 const E2EE_PLACEHOLDER_BODY: &str = "[e2ee:v1]";
 const DEFAULT_DAILY_WAKE_LIMIT: u32 = 20;
 const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 60;
@@ -1349,6 +1352,8 @@ impl Drop for DirectTurnGuard {
 /// - deterministic 0-token triage & `<untrusted_group_data>` envelope formatting
 /// - interactive `ChoiceBroker` Owner approvals (default DENY on timeout/cancel)
 /// - `/astmora/xfer/1` peer artifact push + `astmora-core` `ToolProvider` / `RuntimeHook`
+pub type FeedbackOwnerMessageHandler = Arc<dyn Fn(i64, String, String) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct GroupManager {
     inner: Arc<Mutex<GroupInner>>,
@@ -1356,10 +1361,12 @@ pub struct GroupManager {
     local_store: Arc<Mutex<LocalGroupStore>>,
     enhanced_store: Arc<Mutex<GroupEnhancedStore>>,
     triad: Arc<Mutex<Option<crate::triad::TriadService>>>,
+    feedback_owner_handler: Arc<Mutex<Option<FeedbackOwnerMessageHandler>>>,
     mesh: MeshManager,
     bus: AttentionBus,
     config: ConfigStore,
     signal_tx: broadcast::Sender<GroupWsSignal>,
+    voice_signal_tx: broadcast::Sender<(String, GroupEventView)>,
     typing_tx: mpsc::UnboundedSender<HubTypingJob>,
     turn_done_notify: Arc<Notify>,
     turn_stop_tx: watch::Sender<bool>,
@@ -1427,6 +1434,7 @@ impl GroupManager {
             persisted.failed_agent_turns.drain(0..drop_count);
         }
         let (signal_tx, _) = broadcast::channel(256);
+        let (voice_signal_tx, _) = broadcast::channel(256);
         let (typing_tx, typing_rx) = mpsc::unbounded_channel();
         let (turn_stop_tx, _) = watch::channel(false);
         Self {
@@ -1462,10 +1470,12 @@ impl GroupManager {
                 GroupEnhancedStore::in_memory().expect("init in-memory group enhanced store"),
             )),
             triad: Arc::new(Mutex::new(None)),
+            feedback_owner_handler: Arc::new(Mutex::new(None)),
             mesh,
             bus,
             config,
             signal_tx,
+            voice_signal_tx,
             typing_tx,
             turn_done_notify: Arc::new(Notify::new()),
             turn_stop_tx,
@@ -1474,6 +1484,9 @@ impl GroupManager {
 
     pub fn attach_local_db(&self, db: SharedSqlite) -> Result<(), String> {
         let store = LocalGroupStore::open(db.clone())?;
+        if let Err(err) = store.ensure_builtin_feedback_group() {
+            tracing::warn!(%err, "failed seeding builtin feedback triage group");
+        }
         let enhanced = GroupEnhancedStore::open(db)?;
         let legacy_seen = {
             let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1507,6 +1520,62 @@ impl GroupManager {
 
     pub fn attach_triad(&self, triad: crate::triad::TriadService) {
         *self.triad.lock().unwrap_or_else(|e| e.into_inner()) = Some(triad);
+    }
+
+    pub fn attach_feedback_owner_handler(&self, handler: FeedbackOwnerMessageHandler) {
+        *self
+            .feedback_owner_handler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(handler);
+    }
+
+    fn attached_feedback_owner_handler(&self) -> Option<FeedbackOwnerMessageHandler> {
+        self.feedback_owner_handler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Posts a structured message into the built-in 「问题与优化反馈群」 (`lgrp_feedback_triage`)
+    /// and pushes live WS updates to clients WITHOUT triggering inter-agent `@mention` loops.
+    pub async fn post_feedback_group_event(
+        &self,
+        body: &str,
+        payload: Value,
+        suppress_toast: bool,
+    ) -> Result<GroupEventView, String> {
+        let store = self.local_store();
+        let _ = store.ensure_builtin_feedback_group();
+        let sender_name = payload
+            .get("sender_agent_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("智能中枢")
+            .to_owned();
+        let req = PostGroupEventRequest {
+            kind: EVENT_MESSAGE.to_owned(),
+            task_id: None,
+            body: body.to_owned(),
+            payload,
+            mentions: Vec::new(),
+            artifact: None,
+        };
+        let mut ev = store.post_event(BUILTIN_FEEDBACK_GROUP_ID, LOCAL_NODE_ID, &sender_name, &req)?;
+        self.enrich_events_with_files(BUILTIN_FEEDBACK_GROUP_ID, std::slice::from_mut(&mut ev))
+            .await;
+        if suppress_toast {
+            self.emit_signal("updated", BUILTIN_FEEDBACK_GROUP_ID, Some(ev.seq));
+        } else {
+            self.emit_message_signal_from_event(
+                BUILTIN_FEEDBACK_GROUP_ID,
+                &ev,
+                LOCAL_NODE_ID,
+                false,
+            )
+            .await;
+        }
+        Ok(ev)
     }
 
     fn attached_triad(&self) -> Option<crate::triad::TriadService> {
@@ -2059,6 +2128,59 @@ impl GroupManager {
         self.signal_tx.subscribe()
     }
 
+    pub fn subscribe_voice_signals(&self) -> broadcast::Receiver<(String, GroupEventView)> {
+        self.voice_signal_tx.subscribe()
+    }
+
+    pub async fn local_identity(&self) -> (String, String) {
+        let (node_id, _) = self.mesh.local_device_identity().await;
+        let label = self.local_device_label().await;
+        (node_id, label)
+    }
+
+    pub async fn resolve_group_name_or_id(&self, group_id: &str) -> String {
+        self.resolve_group_name(group_id)
+            .await
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| group_id.to_owned())
+    }
+
+    pub fn emit_voice_room_signal(
+        &self,
+        group_id: &str,
+        group_name: Option<String>,
+        preview: Option<String>,
+    ) {
+        let _ = self.signal_tx.send(GroupWsSignal {
+            event: "voice_room".to_owned(),
+            group_id: group_id.to_owned(),
+            group_name,
+            preview,
+            ..Default::default()
+        });
+    }
+
+    pub async fn post_voice_event(
+        &self,
+        group_id: &str,
+        kind: &str,
+        body: &str,
+        payload: Value,
+        mentions: Vec<GroupMention>,
+    ) -> Result<GroupEventView, String> {
+        let req = PostGroupEventRequest {
+            kind: kind.to_owned(),
+            task_id: None,
+            body: body.to_owned(),
+            payload,
+            mentions,
+            artifact: None,
+        };
+        let suppress_toast = kind == EVENT_VOICE_CALL_SIGNAL;
+        self.post_event_internal(group_id, &req, suppress_toast, false)
+            .await
+    }
+
     fn emit_signal(&self, event: &str, group_id: &str, seq: Option<i64>) {
         let _ = self.signal_tx.send(GroupWsSignal {
             event: event.to_owned(),
@@ -2157,6 +2279,10 @@ impl GroupManager {
             self.emit_signal("updated", group_id, Some(ev.seq));
             return;
         }
+        if ev.kind == EVENT_VOICE_CALL_SIGNAL {
+            let _ = self.voice_signal_tx.send((group_id.to_owned(), ev.clone()));
+            return;
+        }
         let is_agent_msg = ev.payload.get("sender_type").and_then(Value::as_str) == Some("agent");
         let self_sent = ev.sender_node_id == self_node_id && !is_agent_msg;
         let mentioned_me = mentioned_me_hint
@@ -2213,6 +2339,10 @@ impl GroupManager {
             if let Some(ev) = page.events.iter().find(|e| e.seq == seq) {
                 self.emit_message_signal_from_event(group_id, ev, &self_node_id, mentioned_me_hint)
                     .await;
+                return;
+            }
+            if page.latest_seq >= seq {
+                // Hidden control event (e.g. e2ee.key or voice.call.signal) already processed.
                 return;
             }
         }
@@ -5526,6 +5656,9 @@ impl GroupManager {
             let has_unreadable = catchup.events.iter().any(event_is_e2ee_unreadable);
             let mut advance_to = after;
             for ev in &catchup.events {
+                if ev.kind == EVENT_VOICE_CALL_SIGNAL {
+                    let _ = self.voice_signal_tx.send((group_id.to_owned(), ev.clone()));
+                }
                 if event_is_e2ee_unreadable(ev) {
                     break;
                 }
@@ -5581,7 +5714,11 @@ impl GroupManager {
                 before_seq,
                 capped,
             )?;
-            let mut visible_events = res.events;
+            let mut visible_events: Vec<GroupEventView> = res
+                .events
+                .into_iter()
+                .filter(|ev| ev.kind != EVENT_VOICE_CALL_SIGNAL)
+                .collect();
             self.enrich_events_with_files(group_id, &mut visible_events)
                 .await;
             let device_name = self.local_device_label().await;
@@ -5643,10 +5780,15 @@ impl GroupManager {
             );
         }
         self.process_e2ee_batch(&hub, group_id, &mut catchup.events);
+        for ev in &catchup.events {
+            if ev.kind == EVENT_VOICE_CALL_SIGNAL {
+                let _ = self.voice_signal_tx.send((group_id.to_owned(), ev.clone()));
+            }
+        }
         let mut visible_events: Vec<GroupEventView> = catchup
             .events
             .iter()
-            .filter(|ev| ev.kind != EVENT_E2EE_KEY)
+            .filter(|ev| ev.kind != EVENT_E2EE_KEY && ev.kind != EVENT_VOICE_CALL_SIGNAL)
             .cloned()
             .collect();
         self.clear_remote_typing_from_events(group_id, &self_node_id, &visible_events);
@@ -6506,6 +6648,7 @@ impl GroupManager {
                 group_id: grp.id,
                 node_id: LOCAL_NODE_ID.to_owned(),
                 account_id: "local".to_owned(),
+                account_handle: None,
                 device_name: dev_name,
                 role: GroupMemberRole::Owner,
                 speak_policy: GroupSpeakPolicy::Free,
@@ -6782,7 +6925,29 @@ impl GroupManager {
                         }
                     }
                     GroupKind::LocalChat => {
-                        self.spawn_agent_trigger_dispatch(group_id.to_owned(), ev.seq, None);
+                        if group_id == BUILTIN_FEEDBACK_GROUP_ID {
+                            if !is_agent_msg {
+                                if let Some(handler) = self.attached_feedback_owner_handler() {
+                                    handler(ev.seq, ev.sender_name.clone(), ev.body.clone());
+                                }
+                                // Only trigger regular group dispatch if owner explicitly @-mentioned
+                                // a non-hub specialist in the feedback group (never double-trigger hub).
+                                let mentions_non_hub = ev.mentions.iter().any(|m| {
+                                    m.agent_id
+                                        .as_deref()
+                                        .is_some_and(|aid| !aid.is_empty() && aid != HUB_AGENT_ID)
+                                });
+                                if mentions_non_hub {
+                                    self.spawn_agent_trigger_dispatch(
+                                        group_id.to_owned(),
+                                        ev.seq,
+                                        None,
+                                    );
+                                }
+                            }
+                        } else {
+                            self.spawn_agent_trigger_dispatch(group_id.to_owned(), ev.seq, None);
+                        }
                     }
                     GroupKind::MeshE2ee => {}
                 }

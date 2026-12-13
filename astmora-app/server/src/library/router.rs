@@ -472,12 +472,15 @@ pub fn library_router(state: MemoryServerState) -> Router {
 async fn health(State(state): State<MemoryServerState>) -> impl IntoResponse {
     let stats = state.store.stats().ok();
     let core_stats = state.core_memory.stats().ok();
+    let reranker = state.store.reranker();
     Json(json!({
         "ok": true,
         "service": "astmora-library",
         "version": env!("CARGO_PKG_VERSION"),
         "embedder": state.store.embedder().mode_label(),
         "core_embedder_enabled": state.core_embedder.is_enabled(),
+        "reranker_enabled": reranker.is_enabled(),
+        "reranker_model": reranker.model(),
         "llm_configured": state.team.llm_configured(),
         "llm_model": state.team.llm_model(),
         "stats": stats,
@@ -1201,13 +1204,21 @@ async fn kb_pre_turn(
     check_auth(&state, &headers)?;
     let hits = state
         .store
-        .search_kb(&KnowledgeSearchRequest {
-            scope: req.scope,
-            query: req.query,
-            collection_id: None,
-            path_prefix: None,
-            limit: req.kb_limit.clamp(1, 3),
-        })
+        .search_kb_with_options(
+            &KnowledgeSearchRequest {
+                scope: req.scope,
+                query: req.query,
+                collection_id: None,
+                path_prefix: None,
+                limit: req.kb_limit.clamp(1, 3),
+            },
+            None,
+            Some(std::time::Duration::from_millis(180)),
+            &[
+                super::session_sync::AGENT_SESSIONS_COLLECTION_ID,
+                super::experiences::EXPERIENCES_COLLECTION_ID,
+            ],
+        )
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     Ok(Json(json!({ "hits": hits })))
@@ -2961,6 +2972,16 @@ async fn core_promote_memory_to_experience(
         )
         .await
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    // Tag the promoted core memory so UI & distillation recognize it already graduated to an Experience card.
+    if !rec
+        .tags
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case("promoted:experience"))
+    {
+        let mut next_tags = rec.tags.clone();
+        next_tags.push("promoted:experience".to_owned());
+        let _ = state.core_memory.update_record_tags(&rec.id, next_tags);
+    }
     Ok(Json(json!({
         "ok": true,
         "deduped": deduped,
@@ -3319,21 +3340,47 @@ async fn ingest_workspace_file(
         })));
     }
 
-    // Text / Markdown / Code document ingestion (capped at 2 MiB)
+    // Rich Office / HTML / CSV structured document ingestion (capped at 16 MiB)
     let meta = tokio::fs::metadata(&target)
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    if meta.len() > 2 * 1024 * 1024 {
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
-            "text file exceeds 2MB limit for direct document ingestion",
-        ));
-    }
-    let raw_bytes = tokio::fs::read(&target)
-        .await
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let raw_text = String::from_utf8(raw_bytes)
-        .map_err(|_| api_err(StatusCode::BAD_REQUEST, "unsupported binary file type"))?;
+    let (title, content) = if super::doc_extract::is_rich_extractable_ext(&ext) {
+        if meta.len() > 16 * 1024 * 1024 {
+            return Err(api_err(
+                StatusCode::BAD_REQUEST,
+                "office/document file exceeds 16MB limit for direct document ingestion",
+            ));
+        }
+        let extracted = super::doc_extract::extract_file_to_markdown(&target)
+            .await
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+        (extracted.title, extracted.markdown)
+    } else {
+        // Text / Markdown / Code document ingestion (capped at 2 MiB)
+        if meta.len() > 2 * 1024 * 1024 {
+            return Err(api_err(
+                StatusCode::BAD_REQUEST,
+                "text file exceeds 2MB limit for direct document ingestion",
+            ));
+        }
+        let raw_bytes = tokio::fs::read(&target)
+            .await
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let raw_text = String::from_utf8(raw_bytes)
+            .map_err(|_| api_err(StatusCode::BAD_REQUEST, "unsupported binary file type"))?;
+        let title = target
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&filename)
+            .to_owned();
+        let content = if matches!(ext.as_str(), "md" | "markdown" | "txt") {
+            raw_text
+        } else {
+            format!("# {filename}\n\n> 收录自工作区路径：`{rel}`\n\n```{ext}\n{raw_text}\n```\n")
+        };
+        (title, content)
+    };
 
     let col_id = body
         .collection_id
@@ -3353,18 +3400,6 @@ async fn ingest_workspace_file(
         "",
         false,
     );
-
-    let title = target
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&filename)
-        .to_owned();
-    let content = if matches!(ext.as_str(), "md" | "markdown" | "txt") {
-        raw_text
-    } else {
-        format!("# {filename}\n\n> 收录自工作区路径：`{rel}`\n\n```{ext}\n{raw_text}\n```\n")
-    };
     let canonical_source = doc_vault::canonical_doc_source_path(col_id, &title, rel);
     let outcome = state
         .store
@@ -3673,11 +3708,12 @@ async fn create_vault_project_handler(
 
     let collection_id = format!("project:{slug}");
     let collection_name = format!("项目 · {display_title}");
+    let collection_scope = format!("workspace:{slug}");
     let _ = state.store.ensure_collection(
         &collection_id,
         &collection_name,
         description,
-        "user",
+        &collection_scope,
         &project_dir.display().to_string(),
         false,
     );

@@ -1,0 +1,1464 @@
+use std::{collections::HashSet, sync::Arc, time::Duration};
+
+use astmora_control::ControlRpcRequest;
+use astmora_mesh::proto::PeerRelation;
+use async_trait::async_trait;
+use serde_json::{json, Map, Value};
+
+use crate::{
+    bus::AttentionBus,
+    domain::{AgentConfig, SessionKind},
+    llm::{ImageAttachment, ToolDefinition},
+    mesh::MeshManager,
+    runtime::{HubToolScope, ToolContext, ToolExecutionOutput, ToolProvider, ToolSafetyClass},
+};
+
+use super::{
+    takeover::{build_ai_gesture_event, DeviceTakeoverArbiter},
+    DeviceHub,
+};
+
+pub const DEVICE_CONTROL_TOOL_PROVIDER_ID: &str = "astmora-device-control";
+pub const DEVICE_CONTROL_TOOL_NAME: &str = "device_control";
+
+const DEFAULT_CONTROL_TIMEOUT_MS: u64 = 25_000;
+const APPROVAL_CONTROL_TIMEOUT_MS: u64 = 70_000;
+const MAX_CONTROL_TIMEOUT_MS: u64 = 120_000;
+
+#[derive(Clone, Debug)]
+struct ControlDeviceEntry {
+    id: String,
+    node_id: String,
+    kind: &'static str,
+    name: String,
+    host_platform: String,
+    is_local: bool,
+    online: bool,
+    h264_supported: bool,
+    relation: &'static str,
+    requires_approval: bool,
+    transport: &'static str,
+}
+
+impl ControlDeviceEntry {
+    fn is_phone(&self) -> bool {
+        self.kind == "phone"
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "node_id": self.node_id,
+            "kind": self.kind,
+            "name": self.name,
+            "host_platform": self.host_platform,
+            "is_local": self.is_local,
+            "online": self.online,
+            "h264_supported": self.h264_supported,
+            "relation": self.relation,
+            "requires_approval": self.requires_approval,
+            "transport": self.transport,
+        })
+    }
+}
+
+fn normalize_os(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "windows" | "win32" | "win" => "windows".to_owned(),
+        "linux" => "linux".to_owned(),
+        "macos" | "darwin" | "osx" => "macos".to_owned(),
+        "android" => "android".to_owned(),
+        "harmonyos" | "ohos" => "harmonyos".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn is_mobile_os(os: &str) -> bool {
+    matches!(os, "android" | "harmonyos")
+}
+
+/// Native `astmora-control` + `astmora-mesh` + Android `/ws` ToolProvider exposing
+/// `device_control` directly to AI agents without any external CLI dependency.
+pub struct DeviceControlToolProvider {
+    hub: DeviceHub,
+    mesh: Option<MeshManager>,
+    bus: Option<AttentionBus>,
+}
+
+impl DeviceControlToolProvider {
+    pub fn new(hub: DeviceHub, mesh: Option<MeshManager>) -> Self {
+        Self {
+            hub,
+            mesh,
+            bus: None,
+        }
+    }
+
+    pub fn with_bus(
+        hub: DeviceHub,
+        mesh: Option<MeshManager>,
+        bus: Option<AttentionBus>,
+    ) -> Self {
+        Self { hub, mesh, bus }
+    }
+
+    pub fn into_arc(self) -> Arc<dyn ToolProvider> {
+        Arc::new(self)
+    }
+
+    async fn collect_devices(&self, refresh: bool) -> Vec<ControlDeviceEntry> {
+        let (self_node_id, self_name) = match &self.mesh {
+            Some(mesh) => mesh.local_device_identity().await,
+            None => (String::new(), String::new()),
+        };
+        let local_os = normalize_os(astmora_control::host_platform());
+        let local_id = if self_node_id.is_empty() {
+            "local".to_owned()
+        } else {
+            self_node_id.clone()
+        };
+        let local_label = if self_name.trim().is_empty() {
+            if is_mobile_os(&local_os) {
+                "本机手机".to_owned()
+            } else {
+                "本机桌面".to_owned()
+            }
+        } else {
+            self_name
+        };
+
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        seen_ids.insert(local_id.clone());
+
+        let mut devices = vec![ControlDeviceEntry {
+            id: local_id.clone(),
+            node_id: local_id,
+            kind: if is_mobile_os(&local_os) {
+                "phone"
+            } else {
+                "desktop"
+            },
+            name: local_label,
+            host_platform: local_os.clone(),
+            is_local: true,
+            online: true,
+            h264_supported: matches!(local_os.as_str(), "windows" | "linux" | "android"),
+            relation: "self",
+            requires_approval: false,
+            transport: "local",
+        }];
+
+        if let Some(ref mesh) = self.mesh {
+            for node in mesh.control_nodes(refresh).await {
+                let has_control_flag = node
+                    .capabilities
+                    .extra
+                    .get("control_v1")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !has_control_flag || !seen_ids.insert(node.node_id.clone()) {
+                    continue;
+                }
+                let os = normalize_os(&node.os);
+                let mobile = is_mobile_os(&os);
+                let label = if node.name.trim().is_empty() {
+                    node.node_id.chars().take(12).collect::<String>()
+                } else {
+                    node.name.clone()
+                };
+                let relation = match node.relation {
+                    PeerRelation::SelfAccount => "self",
+                    PeerRelation::MeshGroup => "mesh_group",
+                    PeerRelation::GroupPeer => "group_peer",
+                    PeerRelation::PeerGrant => "peer",
+                };
+                let requires_approval = !matches!(
+                    node.relation,
+                    PeerRelation::SelfAccount | PeerRelation::MeshGroup
+                );
+                devices.push(ControlDeviceEntry {
+                    id: node.node_id.clone(),
+                    node_id: node.node_id,
+                    kind: if mobile { "phone" } else { "desktop" },
+                    name: label,
+                    host_platform: os.clone(),
+                    is_local: false,
+                    online: node.online,
+                    h264_supported: matches!(os.as_str(), "windows" | "linux" | "android")
+                        || !mobile,
+                    relation,
+                    requires_approval,
+                    transport: "mesh",
+                });
+            }
+        }
+
+        for mob in self.hub.online_control_mobile_devices() {
+            if let Some(ref mesh_nid) = mob.mesh_node_id {
+                if !mesh_nid.trim().is_empty() {
+                    devices.retain(|d| d.id != *mesh_nid);
+                    seen_ids.remove(mesh_nid);
+                }
+            }
+            if !seen_ids.insert(mob.id.clone()) {
+                continue;
+            }
+            let os = mob
+                .os
+                .as_deref()
+                .map(normalize_os)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "android".to_owned());
+            let label = if mob.name.trim().is_empty() {
+                mob.id.clone()
+            } else {
+                mob.name.clone()
+            };
+            devices.push(ControlDeviceEntry {
+                id: mob.id.clone(),
+                node_id: mob.mesh_node_id.unwrap_or(mob.id),
+                kind: "phone",
+                name: label,
+                host_platform: os,
+                is_local: false,
+                online: mob.online,
+                h264_supported: true,
+                relation: "self",
+                requires_approval: false,
+                transport: "ws_bridge",
+            });
+        }
+
+        devices
+    }
+
+    async fn resolve_target_device(
+        &self,
+        args: &Value,
+        preferred_kind: Option<&str>,
+    ) -> Result<ControlDeviceEntry, String> {
+        let devices = self.collect_devices(false).await;
+        let requested_id = args
+            .get("device_id")
+            .or_else(|| args.get("device"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if let Some(raw) = requested_id {
+            if raw.eq_ignore_ascii_case("local") || raw.eq_ignore_ascii_case("self") {
+                if let Some(local) = devices.iter().find(|d| d.is_local) {
+                    return Ok(local.clone());
+                }
+            }
+            if let Some(exact) = devices
+                .iter()
+                .find(|d| d.id == raw || d.node_id == raw)
+            {
+                if !exact.online {
+                    return Err(format!("设备 `{}`（{}）当前离线", exact.name, exact.id));
+                }
+                return Ok(exact.clone());
+            }
+            let lower = raw.to_ascii_lowercase();
+            let by_name: Vec<&ControlDeviceEntry> = devices
+                .iter()
+                .filter(|d| d.online && d.name.to_ascii_lowercase() == lower)
+                .collect();
+            if by_name.len() == 1 {
+                return Ok(by_name[0].clone());
+            }
+            let partial: Vec<&ControlDeviceEntry> = devices
+                .iter()
+                .filter(|d| d.online && d.name.to_ascii_lowercase().contains(&lower))
+                .collect();
+            if partial.len() == 1 {
+                return Ok(partial[0].clone());
+            }
+            let summary = devices
+                .iter()
+                .filter(|d| d.online)
+                .map(|d| format!("{} ({}, {})", d.name, d.id, d.kind))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "未找到匹配的在线设备 `{raw}`。当前在线可控设备：{}",
+                if summary.is_empty() {
+                    "无".to_owned()
+                } else {
+                    summary
+                }
+            ));
+        }
+
+        let explicit_kind = args
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s == "phone" || s == "desktop");
+        let target_kind = explicit_kind.as_deref().or(preferred_kind);
+
+        if target_kind == Some("phone") {
+            let phones: Vec<&ControlDeviceEntry> = devices
+                .iter()
+                .filter(|d| d.online && d.is_phone())
+                .collect();
+            return match phones.len() {
+                0 => Err(
+                    "当前没有在线的 Android 手机设备。请确认手机端 Astmora App 已连接本服务并保持在线。"
+                        .to_owned(),
+                ),
+                1 => Ok(phones[0].clone()),
+                _ => {
+                    let list = phones
+                        .iter()
+                        .map(|d| format!("{} (`{}`)", d.name, d.id))
+                        .collect::<Vec<_>>()
+                        .join("、");
+                    Err(format!(
+                        "检测到多台在线手机（{list}），请在参数中传入 `device_id` 指定目标设备。"
+                    ))
+                }
+            };
+        }
+
+        if let Some(local) = devices.iter().find(|d| d.is_local && d.online) {
+            return Ok(local.clone());
+        }
+        devices
+            .into_iter()
+            .find(|d| d.online)
+            .ok_or_else(|| "当前没有可用的在线控制设备".to_owned())
+    }
+
+    async fn invoke_on_device(
+        &self,
+        target: &ControlDeviceEntry,
+        rpc_action: &str,
+        mut params: Value,
+        timeout_override_ms: Option<u64>,
+    ) -> Result<Value, String> {
+        if !params.is_object() {
+            params = json!({});
+        }
+        if rpc_action == "device.control" || (rpc_action == "desktop.control" && target.is_phone())
+        {
+            let mode = params
+                .get("mode")
+                .or_else(|| params.get("action"))
+                .and_then(Value::as_str)
+                .unwrap_or("status")
+                .trim()
+                .to_ascii_lowercase();
+            let arbiter = DeviceTakeoverArbiter::global();
+            let snap = match mode.as_str() {
+                "human_takeover" | "takeover" | "pause_agent" => arbiter.set_human_takeover(
+                    &target.id,
+                    params
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                ),
+                "resume_agent" | "release_takeover" | "hand_to_agent" => {
+                    arbiter.resume_agent(&target.id)
+                }
+                _ => arbiter.snapshot(&target.id),
+            };
+            if let Some(ref bus) = self.bus {
+                bus.emit_device_control(json!({
+                    "event": "takeover_changed",
+                    "device_id": target.id,
+                    "name": target.name,
+                    "kind": target.kind,
+                    "platform": target.host_platform,
+                    "is_phone": target.is_phone(),
+                    "display": "auto",
+                    "display_id": snap.last_ai_display_id,
+                    "action": mode,
+                    "has_desktop_client": self.hub.has_online_desktop_client(),
+                    "controlState": snap.to_control_state_json(),
+                }));
+            }
+            return Ok(json!({
+                "ok": true,
+                "mode": mode,
+                "controlState": snap.to_control_state_json(),
+            }));
+        }
+
+        DeviceTakeoverArbiter::global().check_ai_action_allowed(&target.id, rpc_action)?;
+
+        if crate::devices::super_control::is_super_control_action(rpc_action) {
+            let is_phone = target.is_phone();
+            let dev_id = target.id.as_str();
+            let invoke_raw = |sub_action: String, sub_params: Value| async move {
+                self.invoke_raw_on_device(target, &sub_action, sub_params, timeout_override_ms)
+                    .await
+            };
+            return match rpc_action {
+                "control.observe" => {
+                    crate::devices::super_control::run_control_observe(
+                        dev_id, is_phone, &params, invoke_raw,
+                    )
+                    .await
+                }
+                "control.act" => {
+                    crate::devices::super_control::run_control_act(
+                        dev_id, is_phone, &params, invoke_raw,
+                    )
+                    .await
+                }
+                "control.batch" => {
+                    crate::devices::super_control::run_control_batch(
+                        dev_id, is_phone, &params, true, invoke_raw,
+                    )
+                    .await
+                }
+                "control.macro" => {
+                    crate::devices::super_control::run_control_macro(
+                        dev_id, is_phone, &params, true, invoke_raw,
+                    )
+                    .await
+                }
+                _ => Err(format!("未知 super-control 动作: {rpc_action}")),
+            };
+        }
+
+        self.invoke_raw_on_device(target, rpc_action, params, timeout_override_ms)
+            .await
+    }
+
+    async fn invoke_raw_on_device(
+        &self,
+        target: &ControlDeviceEntry,
+        rpc_action: &str,
+        mut params: Value,
+        timeout_override_ms: Option<u64>,
+    ) -> Result<Value, String> {
+        if !params.is_object() {
+            params = json!({});
+        }
+        DeviceTakeoverArbiter::global().check_ai_action_allowed(&target.id, rpc_action)?;
+        let did = params
+            .get("display_id")
+            .or_else(|| params.get("displayId"))
+            .and_then(Value::as_i64)
+            .map(|v| (v as i32).max(0))
+            .unwrap_or(0);
+        let disp = params
+            .get("display")
+            .and_then(Value::as_str)
+            .unwrap_or("auto");
+        let snap = DeviceTakeoverArbiter::global().record_ai_activity(&target.id, rpc_action, did);
+        let gesture = build_ai_gesture_event(&target.id, did, rpc_action, &params);
+        if let Some(ref g) = gesture {
+            DeviceTakeoverArbiter::global().emit_gesture(g.clone());
+        }
+        if rpc_action != "device.info" {
+            if let Some(ref bus) = self.bus {
+                let mut payload = json!({
+                    "event": "ai_activity",
+                    "device_id": target.id,
+                    "name": target.name,
+                    "kind": target.kind,
+                    "platform": target.host_platform,
+                    "is_phone": target.is_phone(),
+                    "display": disp,
+                    "display_id": did,
+                    "action": rpc_action,
+                    "has_desktop_client": self.hub.has_online_desktop_client(),
+                    "controlState": snap.to_control_state_json(),
+                });
+                if let Some(ref g) = gesture {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert(
+                            "gesture".to_owned(),
+                            serde_json::to_value(g).unwrap_or(Value::Null),
+                        );
+                    }
+                }
+                bus.emit_device_control(payload);
+            }
+        }
+
+        let default_ms = if target.requires_approval {
+            APPROVAL_CONTROL_TIMEOUT_MS
+        } else {
+            DEFAULT_CONTROL_TIMEOUT_MS
+        };
+        let timeout = Duration::from_millis(
+            timeout_override_ms
+                .unwrap_or(default_ms)
+                .clamp(1_000, MAX_CONTROL_TIMEOUT_MS),
+        );
+
+        if self.hub.device_has_control(&target.id) {
+            if let Some(obj) = params.as_object_mut() {
+                obj.entry("ai".to_owned()).or_insert_with(|| json!(true));
+            }
+            let res = self
+                .hub
+                .call_control_command(&target.id, rpc_action, params, timeout)
+                .await?;
+            if matches!(rpc_action, "virtual.open" | "headless.run") {
+                let new_did = res
+                    .get("displayId")
+                    .or_else(|| res.get("display_id"))
+                    .and_then(Value::as_i64)
+                    .map(|v| (v as i32).max(0))
+                    .unwrap_or(0);
+                if new_did > 0 {
+                    let next_snap = DeviceTakeoverArbiter::global().record_ai_activity(
+                        &target.id,
+                        rpc_action,
+                        new_did,
+                    );
+                    if let Some(ref bus) = self.bus {
+                        bus.emit_device_control(json!({
+                            "event": "ai_activity",
+                            "device_id": target.id,
+                            "name": target.name,
+                            "kind": target.kind,
+                            "platform": target.host_platform,
+                            "is_phone": true,
+                            "display": "auto",
+                            "display_id": new_did,
+                            "action": rpc_action,
+                            "has_desktop_client": self.hub.has_online_desktop_client(),
+                            "controlState": next_snap.to_control_state_json(),
+                        }));
+                    }
+                }
+            }
+            return Ok(res);
+        }
+
+        if target.is_local {
+            return astmora_control::execute_local_action(rpc_action, &params, true).await;
+        }
+
+        let Some(ref mesh) = self.mesh else {
+            return Err(format!(
+                "Astmora Mesh 未初始化，无法访问远端设备 `{}`",
+                target.id
+            ));
+        };
+        let req = ControlRpcRequest {
+            action: rpc_action.to_owned(),
+            params: params.clone(),
+            ai: true,
+        };
+        let resp = mesh.invoke_control_rpc(&target.id, req, timeout).await?;
+        if !resp.ok {
+            let err_msg = resp
+                .error
+                .unwrap_or_else(|| format!("执行 {rpc_action} 失败"));
+            let fallback_rpc = if err_msg.contains("暂不支持") {
+                match rpc_action {
+                    "ui.screen" => Some("screen.capture"),
+                    "ui.action" => Some("input.action"),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(fb) = fallback_rpc {
+                let fb_req = ControlRpcRequest {
+                    action: fb.to_owned(),
+                    params,
+                    ai: true,
+                };
+                let fb_resp = mesh.invoke_control_rpc(&target.id, fb_req, timeout).await?;
+                if fb_resp.ok {
+                    return Ok(fb_resp.result);
+                }
+                return Err(fb_resp
+                    .error
+                    .unwrap_or_else(|| format!("执行 {fb} 失败")));
+            }
+            return Err(err_msg);
+        }
+        Ok(resp.result)
+    }
+
+    async fn exec_device_control(&self, args: &Value) -> ToolExecutionOutput {
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if action.is_empty() {
+            return ToolExecutionOutput::err(
+                "`device_control` 缺少必填参数 `action`（可选：list / status / screen / ui_snapshot / action / steps / virtual / desktop_control / clipboard / system / invoke）",
+            );
+        }
+
+        let timeout_ms = args.get("timeout_ms").and_then(Value::as_u64);
+
+        if action == "list" {
+            let refresh = args
+                .get("refresh")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let devices = self.collect_devices(refresh).await;
+            let items: Vec<Value> = devices.iter().map(ControlDeviceEntry::to_json).collect();
+            return ToolExecutionOutput::ok_json(json!({
+                "ok": true,
+                "count": items.len(),
+                "devices": items,
+            }));
+        }
+
+        let inferred_kind = infer_preferred_kind(action, args);
+        let target = match self.resolve_target_device(args, inferred_kind).await {
+            Ok(dev) => dev,
+            Err(err) => return ToolExecutionOutput::err(err),
+        };
+
+        let (rpc_action, rpc_params, omit_image) = match build_rpc_invocation(&target, action, args)
+        {
+            Ok(spec) => spec,
+            Err(err) => return ToolExecutionOutput::err(err),
+        };
+
+        match self
+            .invoke_on_device(&target, &rpc_action, rpc_params, timeout_ms)
+            .await
+        {
+            Ok(mut result) => {
+                let images = extract_screen_images(&mut result, omit_image);
+                let payload = json!({
+                    "ok": true,
+                    "device": {
+                        "id": target.id,
+                        "name": target.name,
+                        "kind": target.kind,
+                        "host_platform": target.host_platform,
+                    },
+                    "rpc_action": rpc_action,
+                    "result": result,
+                });
+                let mut out = ToolExecutionOutput::ok_json(payload);
+                out.images = images;
+                out
+            }
+            Err(err) => ToolExecutionOutput::err(format!(
+                "device_control `{action}` ({rpc_action}) on {} (`{}`) failed: {err}",
+                target.name, target.id
+            )),
+        }
+    }
+}
+
+fn infer_preferred_kind(action: &str, args: &Value) -> Option<&'static str> {
+    match action {
+        "steps" | "system" => Some("phone"),
+        "desktop_control" => Some("desktop"),
+        "virtual" => {
+            let op = args
+                .get("op")
+                .or_else(|| args.get("virtual_op"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            match op.as_str() {
+                "open" | "list" | "show" | "close" | "resize" | "mute" => Some("phone"),
+                "status" | "apply" => Some("desktop"),
+                _ => None,
+            }
+        }
+        _ => {
+            if args.get("display_id").is_some()
+                || args.get("displayId").is_some()
+                || args.get("operation").is_some()
+            {
+                Some("phone")
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn merge_extra_params(args: &Value, keys: &[&str]) -> Map<String, Value> {
+    let mut map = args
+        .get("params")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(root) = args.as_object() {
+        for &key in keys {
+            if !map.contains_key(key) {
+                if let Some(val) = root.get(key) {
+                    if !val.is_null() {
+                        map.insert(key.to_owned(), val.clone());
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+fn build_rpc_invocation(
+    target: &ControlDeviceEntry,
+    action: &str,
+    args: &Value,
+) -> Result<(String, Value, bool), String> {
+    let omit_image = args
+        .get("omit_image")
+        .or_else(|| args.get("omitImage"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    match action {
+        "observe" => {
+            let map = merge_extra_params(
+                args,
+                &[
+                    "display",
+                    "display_id",
+                    "displayId",
+                    "som",
+                    "grid",
+                    "crop",
+                    "max_edge",
+                    "quality",
+                    "max_marks",
+                    "omit_image",
+                ],
+            );
+            Ok(("control.observe".to_owned(), Value::Object(map), omit_image))
+        }
+        "act" => {
+            let map = merge_extra_params(
+                args,
+                &[
+                    "display",
+                    "display_id",
+                    "displayId",
+                    "mark",
+                    "mark_id",
+                    "op",
+                    "operation",
+                    "x",
+                    "y",
+                    "x1",
+                    "y1",
+                    "x2",
+                    "y2",
+                    "text",
+                    "key",
+                    "keys",
+                    "submit",
+                    "dy",
+                    "direction",
+                    "duration_ms",
+                    "verify",
+                    "settle_ms",
+                    "return_image",
+                    "max_edge",
+                ],
+            );
+            Ok(("control.act".to_owned(), Value::Object(map), omit_image))
+        }
+        "batch" => {
+            let map = merge_extra_params(
+                args,
+                &[
+                    "display",
+                    "display_id",
+                    "displayId",
+                    "steps",
+                    "stop_on_error",
+                    "final_observe",
+                    "som_after",
+                    "max_edge",
+                    "omit_image",
+                ],
+            );
+            Ok(("control.batch".to_owned(), Value::Object(map), omit_image))
+        }
+        "macro" => {
+            let map = merge_extra_params(
+                args,
+                &[
+                    "mode",
+                    "name",
+                    "description",
+                    "steps",
+                    "vars",
+                    "display",
+                    "display_id",
+                    "displayId",
+                    "final_observe",
+                    "som_after",
+                ],
+            );
+            Ok(("control.macro".to_owned(), Value::Object(map), omit_image))
+        }
+        "status" => {
+            let rpc = if target.is_phone() {
+                "device.status"
+            } else {
+                "desktop.status"
+            };
+            Ok((rpc.to_owned(), json!({}), true))
+        }
+        "screen" => {
+            let mut map = merge_extra_params(
+                args,
+                &[
+                    "display",
+                    "display_id",
+                    "displayId",
+                    "max_long_edge",
+                    "maxLongEdge",
+                    "quality",
+                    "omit_image",
+                    "omitImage",
+                    "with_targets",
+                    "withTargets",
+                    "line_limit",
+                ],
+            );
+            if target.is_phone() {
+                let use_ocr = args.get("ocr").and_then(Value::as_bool).unwrap_or(true);
+                let rpc = if use_ocr {
+                    "ui.screen"
+                } else {
+                    "screen.capture"
+                };
+                if omit_image {
+                    map.insert("omit_image".to_owned(), json!(true));
+                    map.insert("omitImage".to_owned(), json!(true));
+                }
+                Ok((rpc.to_owned(), Value::Object(map), omit_image))
+            } else {
+                map.entry("max_long_edge".to_owned())
+                    .or_insert_with(|| json!(1600));
+                map.entry("quality".to_owned()).or_insert_with(|| json!(78));
+                Ok(("screen.capture".to_owned(), Value::Object(map), omit_image))
+            }
+        }
+        "ui_snapshot" => {
+            let map = merge_extra_params(
+                args,
+                &[
+                    "display",
+                    "display_id",
+                    "displayId",
+                    "limit",
+                    "max_depth",
+                    "max_nodes",
+                    "window",
+                ],
+            );
+            let rpc = if target.is_phone() {
+                "ui.snapshot"
+            } else {
+                "desktop.ui"
+            };
+            Ok((rpc.to_owned(), Value::Object(map), true))
+        }
+        "action" => {
+            if target.is_phone() {
+                let map = merge_extra_params(
+                    args,
+                    &[
+                        "operation",
+                        "op",
+                        "target",
+                        "shortId",
+                        "short_id",
+                        "text",
+                        "x",
+                        "y",
+                        "x1",
+                        "y1",
+                        "x2",
+                        "y2",
+                        "duration_ms",
+                        "durationMs",
+                        "direction",
+                        "key",
+                        "clear",
+                        "submit",
+                        "long_press",
+                        "longPress",
+                        "display_id",
+                        "displayId",
+                    ],
+                );
+                if map.is_empty() {
+                    return Err("手机 `action` 缺少操作参数（例如 `operation: \"click\"|\"tap\"|\"type\"|\"scroll\"|\"swipe\"|\"key\"`）".to_owned());
+                }
+                Ok(("ui.action".to_owned(), Value::Object(map), true))
+            } else {
+                let use_uia = args.get("uia").and_then(Value::as_bool).unwrap_or(false);
+                if use_uia {
+                    let map = merge_extra_params(
+                        args,
+                        &[
+                            "operation",
+                            "op",
+                            "target",
+                            "id",
+                            "name",
+                            "text",
+                            "value",
+                            "submit",
+                            "display",
+                        ],
+                    );
+                    Ok(("desktop.ui_action".to_owned(), Value::Object(map), true))
+                } else {
+                    let mut map = merge_extra_params(
+                        args,
+                        &[
+                            "input_kind",
+                            "op",
+                            "x",
+                            "y",
+                            "x2",
+                            "y2",
+                            "button",
+                            "dx",
+                            "dy",
+                            "key",
+                            "keys",
+                            "text",
+                            "submit",
+                            "display",
+                            "force",
+                        ],
+                    );
+                    if let Some(ik) = map.remove("input_kind") {
+                        map.entry("kind".to_owned()).or_insert(ik);
+                    }
+                    if let Some(op) = map.remove("op") {
+                        map.entry("action".to_owned()).or_insert(op);
+                    }
+                    if map.is_empty() {
+                        return Err("电脑 `action` 缺少输入参数（例如 `input_kind: \"mouse\"|\"key\"|\"hotkey\"|\"text\"` 与坐标/按键/文本）".to_owned());
+                    }
+                    Ok(("input.action".to_owned(), Value::Object(map), true))
+                }
+            }
+        }
+        "steps" => {
+            if !target.is_phone() {
+                return Err("`steps` 批量自动化仅支持 Android 手机设备".to_owned());
+            }
+            let map = merge_extra_params(args, &["steps", "display_id", "displayId"]);
+            if !map.contains_key("steps") {
+                return Err("`steps` 缺少必填数组参数 `steps`".to_owned());
+            }
+            Ok(("ui.steps".to_owned(), Value::Object(map), true))
+        }
+        "virtual" => {
+            let op = args
+                .get("op")
+                .or_else(|| args.get("virtual_op"))
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_else(|| {
+                    if target.is_phone() {
+                        "list".to_owned()
+                    } else {
+                        "status".to_owned()
+                    }
+                });
+            if target.is_phone() {
+                let rpc = match op.as_str() {
+                    "list" => "virtual.list",
+                    "open" => "virtual.open",
+                    "show" => "virtual.show",
+                    "close" => "virtual.close",
+                    "resize" => "virtual.resize",
+                    "mute" => "virtual.mute",
+                    other => {
+                        return Err(format!(
+                            "手机虚拟屏不支持 op=`{other}`（可选：list / open / show / close / resize / mute）"
+                        ))
+                    }
+                };
+                let map = merge_extra_params(
+                    args,
+                    &[
+                        "app",
+                        "pkg",
+                        "package",
+                        "display_id",
+                        "displayId",
+                        "width",
+                        "height",
+                        "dpi",
+                        "muted",
+                        "mute",
+                    ],
+                );
+                Ok((rpc.to_owned(), Value::Object(map), true))
+            } else {
+                let rpc = match op.as_str() {
+                    "status" | "list" => "display.virtual.status",
+                    "apply" | "open" | "close" | "resize" => "display.virtual.apply",
+                    other => {
+                        return Err(format!(
+                            "桌面虚拟屏不支持 op=`{other}`（可选：status / apply）"
+                        ))
+                    }
+                };
+                let map = merge_extra_params(
+                    args,
+                    &[
+                        "mode",
+                        "count",
+                        "width",
+                        "height",
+                        "scale_percent",
+                        "target_width",
+                        "target_height",
+                    ],
+                );
+                Ok((rpc.to_owned(), Value::Object(map), true))
+            }
+        }
+        "desktop_control" => {
+            if target.is_phone() {
+                return Err("`desktop_control` 仅适用于桌面设备".to_owned());
+            }
+            let map = merge_extra_params(args, &["mode", "display", "reason"]);
+            Ok(("desktop.control".to_owned(), Value::Object(map), true))
+        }
+        "clipboard" => {
+            let text = args
+                .get("text")
+                .or_else(|| args.get("params").and_then(|p| p.get("text")))
+                .and_then(Value::as_str);
+            if let Some(t) = text {
+                Ok(("clipboard.set".to_owned(), json!({ "text": t }), true))
+            } else {
+                Ok(("clipboard.get".to_owned(), json!({}), true))
+            }
+        }
+        "system" => {
+            if !target.is_phone() {
+                return Err("`system` 系统快捷动作目前仅适用于 Android 手机设备".to_owned());
+            }
+            let op = args
+                .get("op")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .ok_or_else(|| {
+                    "`system` 缺少 `op` 参数（可选：boost / apps / app_open / url_open / volume / brightness / torch / alarm / timer / reminder / notify）".to_owned()
+                })?;
+            let rpc = match op.as_str() {
+                "boost" | "shell.boost" => "shell.boost",
+                "apps" | "list_apps" | "android.apps" => "android.apps",
+                "app_open" | "app.open" => "app.open",
+                "url_open" | "url.open" => "url.open",
+                "volume" | "volume.set" => "volume.set",
+                "brightness" | "brightness.set" => "brightness.set",
+                "torch" | "torch.set" => "torch.set",
+                "alarm" | "alarm.set" => "alarm.set",
+                "timer" | "timer.set" => "timer.set",
+                "reminder" | "reminder.set" => "reminder.set",
+                "notify" | "notification.post" => "notification.post",
+                other => {
+                    return Err(format!(
+                        "手机 `system` 不支持 op=`{other}`（可选：boost / apps / app_open / url_open / volume / brightness / torch / alarm / timer / reminder / notify）"
+                    ))
+                }
+            };
+            let map = merge_extra_params(
+                args,
+                &[
+                    "app", "pkg", "package", "name", "url", "level", "value", "percent", "stream",
+                    "enabled", "on", "hour", "minute", "seconds", "message", "title", "body",
+                    "time",
+                ],
+            );
+            Ok((rpc.to_owned(), Value::Object(map), true))
+        }
+        "invoke" => {
+            let rpc = args
+                .get("rpc_action")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "`invoke` 缺少必填参数 `rpc_action`".to_owned())?;
+            let params = args
+                .get("params")
+                .cloned()
+                .filter(Value::is_object)
+                .unwrap_or_else(|| json!({}));
+            Ok((rpc.to_owned(), params, omit_image))
+        }
+        other => Err(format!(
+            "`device_control` 不支持的 action=`{other}`（可选：list / status / screen / ui_snapshot / action / steps / virtual / desktop_control / clipboard / system / invoke）"
+        )),
+    }
+}
+
+fn extract_screen_images(result: &mut Value, omit_image: bool) -> Vec<ImageAttachment> {
+    let Some(obj) = result.as_object_mut() else {
+        return Vec::new();
+    };
+    let b64 = obj
+        .remove("image_b64")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .or_else(|| {
+            obj.remove("imageBase64")
+                .and_then(|v| v.as_str().map(str::to_owned))
+        });
+    // Ensure the other alias is also removed if both were present.
+    obj.remove("imageBase64");
+
+    let Some(data_base64) = b64.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    if omit_image {
+        obj.insert("image_attached".to_owned(), json!(false));
+        return Vec::new();
+    }
+    let mime_type = obj
+        .get("mime")
+        .and_then(Value::as_str)
+        .filter(|s| s.starts_with("image/"))
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            if data_base64.starts_with("iVBORw0KGgo") {
+                "image/png".to_owned()
+            } else {
+                "image/jpeg".to_owned()
+            }
+        });
+    obj.insert("image_attached".to_owned(), json!(true));
+    vec![ImageAttachment {
+        mime_type,
+        data_base64,
+    }]
+}
+
+#[async_trait]
+impl ToolProvider for DeviceControlToolProvider {
+    fn id(&self) -> &str {
+        DEVICE_CONTROL_TOOL_PROVIDER_ID
+    }
+
+    fn tools_for_session(&self, _agent: &AgentConfig, kind: SessionKind) -> Vec<ToolDefinition> {
+        if !matches!(kind, SessionKind::Main | SessionKind::Fork) {
+            return Vec::new();
+        }
+        vec![device_control_tool_def()]
+    }
+
+    fn hub_tool_scope(&self, name: &str) -> Option<HubToolScope> {
+        if name == DEVICE_CONTROL_TOOL_NAME {
+            Some(HubToolScope::FORK_ACTION | HubToolScope::FORK_GENERAL)
+        } else {
+            None
+        }
+    }
+
+    fn classify_safety(&self, name: &str, arguments: &Value) -> ToolSafetyClass {
+        if name != DEVICE_CONTROL_TOOL_NAME {
+            return ToolSafetyClass::ExclusiveSerial;
+        }
+        let action = arguments
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        match action {
+            "list" | "status" | "screen" | "ui_snapshot" => ToolSafetyClass::ReadOnlySpeculative,
+            "clipboard" if arguments.get("text").is_none() => ToolSafetyClass::ReadOnlySpeculative,
+            "virtual" => {
+                let op = arguments
+                    .get("op")
+                    .or_else(|| arguments.get("virtual_op"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("list");
+                if matches!(op, "list" | "status") {
+                    ToolSafetyClass::ReadOnlySpeculative
+                } else {
+                    ToolSafetyClass::ExclusiveSerial
+                }
+            }
+            "system" => {
+                let op = arguments.get("op").and_then(Value::as_str).unwrap_or("");
+                if matches!(op, "apps" | "list_apps" | "android.apps") {
+                    ToolSafetyClass::ReadOnlySpeculative
+                } else {
+                    ToolSafetyClass::ExclusiveSerial
+                }
+            }
+            _ => ToolSafetyClass::ExclusiveSerial,
+        }
+    }
+
+    async fn execute(
+        &self,
+        _ctx: &ToolContext,
+        name: &str,
+        arguments: &Value,
+    ) -> Option<ToolExecutionOutput> {
+        if name != DEVICE_CONTROL_TOOL_NAME {
+            return None;
+        }
+        Some(self.exec_device_control(arguments).await)
+    }
+}
+
+pub fn device_control_tool_def() -> ToolDefinition {
+    ToolDefinition {
+        name: DEVICE_CONTROL_TOOL_NAME.into(),
+        description: "Native Astmora cross-device control for local/Mesh desktops (Windows/Linux/macOS) and connected Android phones — zero external CLI required. Supports device discovery, screen capture (auto-attaches images + offline Android ML Kit OCR & UI targets), UI tree snapshots, mouse/keyboard/Windows UIA/Android touch actions, batch steps, isolated Android virtual displays, desktop virtual displays, clipboard, and phone system utilities. Safety: ALWAYS respect desktop human takeover; on Android prefer isolated `virtual` displays (`virtual` op=`open`) for single-app tasks when `shellPrivileged: true`; NEVER auto-confirm payments, transfers, passwords, biometrics, CAPTCHAs, or destructive deletions — pause and ask the user to take over.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "list",
+                        "observe",
+                        "act",
+                        "batch",
+                        "macro",
+                        "status",
+                        "screen",
+                        "ui_snapshot",
+                        "action",
+                        "steps",
+                        "virtual",
+                        "desktop_control",
+                        "clipboard",
+                        "system",
+                        "invoke"
+                    ],
+                    "description": "Operation to run: PREFERRED FAST PATH: `observe` (parallel screenshot + UI tree + Set-of-Mark `#1..#N` overlay / coordinate grid / zoom-in `crop`), `act` (click by `mark` or op + auto-settle + frame-diff `changed` verification in one turn), `batch` (atomic multi-step execution in ONE round trip with per-step human-takeover guard and single final capture), `macro` (save/list/run reusable parameterized workflows). Also supports `list`, `status`, `screen`, `ui_snapshot`, `action`, `steps`, `virtual`, `desktop_control`, `clipboard`, `system`, `invoke`."
+                },
+                "device_id": {
+                    "type": "string",
+                    "description": "Target device ID, device name, or `local`. Optional: auto-selects the sole online Android phone for phone actions or local desktop for desktop actions."
+                },
+                "kind": {
+                    "type": "string",
+                    "enum": ["desktop", "phone"],
+                    "description": "Optional device type hint when `device_id` is omitted."
+                },
+                "op": {
+                    "type": "string",
+                    "description": "Sub-operation for `virtual` (phone: list|open|show|close|resize|mute; desktop: status|apply), `system` (boost|apps|app_open|url_open|volume|brightness|torch|alarm|timer|reminder|notify), or mouse sub-action (move|click|double_click|down|up|drag|scroll)."
+                },
+                "input_kind": {
+                    "type": "string",
+                    "enum": ["mouse", "key", "hotkey", "text", "scroll"],
+                    "description": "Desktop input category for `action` (when not using `uia: true`)."
+                },
+                "uia": {
+                    "type": "boolean",
+                    "description": "Windows desktop only: set true with `action` to run semantic `desktop.ui_action` instead of raw coordinates."
+                },
+                "operation": {
+                    "type": "string",
+                    "description": "Android `ui.action` operation (click|tap|long_press|swipe|scroll|type|key|back|home|recents)."
+                },
+                "target": {
+                    "type": "string",
+                    "description": "Semantic target shortId (e.g. `n12`) or visible text for click/type."
+                },
+                "text": {
+                    "type": "string",
+                    "description": "Text to type, search, or copy to clipboard."
+                },
+                "key": {
+                    "type": "string",
+                    "description": "Key or hotkey name (e.g. `Return`, `ctrl+s`, `back`, `home`)."
+                },
+                "x": { "type": "integer", "description": "X coordinate in screen pixels." },
+                "y": { "type": "integer", "description": "Y coordinate in screen pixels." },
+                "x1": { "type": "integer" },
+                "y1": { "type": "integer" },
+                "x2": { "type": "integer" },
+                "y2": { "type": "integer" },
+                "button": { "type": "string", "description": "Mouse button: left|right|middle." },
+                "direction": { "type": "string", "description": "Scroll direction: up|down|left|right." },
+                "dy": { "type": "integer", "description": "Desktop wheel scroll delta." },
+                "submit": { "type": "boolean", "description": "Press Enter/Submit after typing." },
+                "clear": { "type": "boolean", "description": "Clear input field before typing on Android." },
+                "display": { "type": "string", "description": "Desktop display name." },
+                "display_id": { "type": "integer", "description": "Android displayId (0=main screen, >0=virtual display)." },
+                "omit_image": { "type": "boolean", "description": "Set true on `screen` to return only OCR/UI targets without image bytes." },
+                "ocr": { "type": "boolean", "description": "Android `screen`: run offline ML Kit OCR + UI alignment (default true)." },
+                "max_long_edge": { "type": "integer", "description": "Screenshot resize cap in pixels." },
+                "quality": { "type": "integer", "description": "JPEG quality (30..95)." },
+                "limit": { "type": "integer", "description": "Max UI nodes for `ui_snapshot`." },
+                "app": { "type": "string", "description": "Android app name or package name (for `virtual` open/show/close or `system` app_open)." },
+                "url": { "type": "string", "description": "URL to open on Android (`system` op=`url_open`)." },
+                "mode": { "type": "string", "description": "Mode for `desktop_control` (status|human_takeover|resume_agent|select_display|release_inputs) or desktop `virtual` apply (off|extend|exclusive)." },
+                "steps": {
+                    "type": "array",
+                    "items": { "type": "object" },
+                    "description": "Ordered step objects for Android `steps` batch execution."
+                },
+                "rpc_action": {
+                    "type": "string",
+                    "description": "Raw native control RPC action name when `action='invoke'`."
+                },
+                "params": {
+                    "type": "object",
+                    "description": "Additional raw parameters merged into the underlying native control RPC."
+                },
+                "refresh": { "type": "boolean", "description": "Force-refresh Mesh peer discovery on `list`." },
+                "timeout_ms": { "type": "integer", "description": "Optional per-call timeout in milliseconds (1000..120000)." }
+            },
+            "required": ["action"]
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::devices::DeviceCapabilities;
+    use tokio::sync::mpsc;
+
+    fn dummy_ctx() -> ToolContext {
+        ToolContext {
+            agent: AgentConfig::default_hub(),
+            session_id: "main".into(),
+            session_kind: SessionKind::Main,
+            base_cwd: std::path::PathBuf::from("."),
+            workspace_root: std::path::PathBuf::from("."),
+        }
+    }
+
+    #[test]
+    fn scope_and_safety_classification() {
+        let hub = DeviceHub::in_memory().unwrap();
+        let provider = DeviceControlToolProvider::new(hub, None);
+        assert_eq!(
+            provider.hub_tool_scope(DEVICE_CONTROL_TOOL_NAME),
+            Some(HubToolScope::FORK_ACTION | HubToolScope::FORK_GENERAL)
+        );
+        assert_eq!(provider.hub_tool_scope("other_tool"), None);
+
+        assert_eq!(
+            provider.classify_safety(DEVICE_CONTROL_TOOL_NAME, &json!({"action": "list"})),
+            ToolSafetyClass::ReadOnlySpeculative
+        );
+        assert_eq!(
+            provider.classify_safety(DEVICE_CONTROL_TOOL_NAME, &json!({"action": "screen"})),
+            ToolSafetyClass::ReadOnlySpeculative
+        );
+        assert_eq!(
+            provider.classify_safety(DEVICE_CONTROL_TOOL_NAME, &json!({"action": "clipboard"})),
+            ToolSafetyClass::ReadOnlySpeculative
+        );
+        assert_eq!(
+            provider.classify_safety(
+                DEVICE_CONTROL_TOOL_NAME,
+                &json!({"action": "clipboard", "text": "hello"})
+            ),
+            ToolSafetyClass::ExclusiveSerial
+        );
+        assert_eq!(
+            provider.classify_safety(
+                DEVICE_CONTROL_TOOL_NAME,
+                &json!({"action": "action", "operation": "click", "target": "n1"})
+            ),
+            ToolSafetyClass::ExclusiveSerial
+        );
+    }
+
+    #[tokio::test]
+    async fn lists_local_and_android_ws_devices_and_dispatches_screen_with_image_extraction() {
+        let hub = DeviceHub::in_memory().unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let _guard = hub
+            .register_connection_with_caps(
+                "android-test-1",
+                "mobile",
+                Some("android"),
+                Some("Pixel 9"),
+                Some("127.0.0.1"),
+                DeviceCapabilities {
+                    hands: false,
+                    control: true,
+                    full_disk: false,
+                    os: Some("android".into()),
+                    workspace: None,
+                    acp_agents: Vec::new(),
+                    mesh_node_id: None,
+                    interactive: true,
+                    focused: false,
+                    visible: true,
+                },
+                tx,
+            )
+            .expect("connect mock android device");
+
+        let provider = DeviceControlToolProvider::new(hub.clone(), None);
+        let ctx = dummy_ctx();
+
+        // 1. `list` should return both local desktop and online Android phone.
+        let list_out = provider
+            .execute(&ctx, DEVICE_CONTROL_TOOL_NAME, &json!({"action": "list"}))
+            .await
+            .expect("handled");
+        assert!(list_out.ok, "list failed: {}", list_out.content);
+        let list_val: Value = serde_json::from_str(&list_out.content).unwrap();
+        let devices = list_val["devices"].as_array().unwrap();
+        assert!(devices.iter().any(|d| d["is_local"] == true));
+        assert!(devices
+            .iter()
+            .any(|d| d["id"] == "android-test-1" && d["kind"] == "phone" && d["name"] == "Pixel 9"));
+
+        // 2. Auto-resolve sole online phone when `kind: "phone"` and extract JPEG attachment.
+        let responder_hub = hub.clone();
+        let responder = tokio::spawn(async move {
+            let raw = rx.recv().await.expect("receive device_command frame");
+            let frame: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(frame["type"], "device_command");
+            assert_eq!(frame["command"], "ui.screen");
+            assert_eq!(frame["arguments"]["ai"], true);
+            assert_eq!(frame["arguments"]["display_id"], 2);
+            let req_id = frame["requestId"].as_str().unwrap();
+            responder_hub.resolve_command_result(
+                req_id,
+                true,
+                json!({
+                    "ok": true,
+                    "displayId": 2,
+                    "screenWidth": 1080,
+                    "screenHeight": 2400,
+                    "mime": "image/jpeg",
+                    "image_b64": "/9j/4AAQSkZJRgABAQ==",
+                    "lines": [{"text": "搜索"}],
+                    "targets": [{"shortId": "n1", "text": "搜索"}]
+                }),
+            );
+        });
+
+        let screen_out = provider
+            .execute(
+                &ctx,
+                DEVICE_CONTROL_TOOL_NAME,
+                &json!({"action": "screen", "display_id": 2}),
+            )
+            .await
+            .expect("handled");
+        responder.await.unwrap();
+
+        assert!(screen_out.ok, "screen failed: {}", screen_out.content);
+        assert_eq!(screen_out.images.len(), 1);
+        assert_eq!(screen_out.images[0].mime_type, "image/jpeg");
+        assert_eq!(screen_out.images[0].data_base64, "/9j/4AAQSkZJRgABAQ==");
+        let parsed: Value = serde_json::from_str(&screen_out.content).unwrap();
+        assert_eq!(parsed["result"]["image_attached"], true);
+        assert!(parsed["result"].get("image_b64").is_none());
+        assert_eq!(parsed["result"]["targets"][0]["shortId"], "n1");
+    }
+}

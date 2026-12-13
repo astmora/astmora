@@ -16,7 +16,7 @@ const MAX_FIELD_LEN: usize = 120;
 pub struct OpeniLinkBinding {
     pub open_id: String,
     pub agent_id: String,
-    /// Bound device (native WS device id or MoraLink asset id); empty = any device.
+    /// Bound device (native WS device id or Mesh node id); empty = any device.
     #[serde(default)]
     pub device_id: String,
     /// Human-readable user alias (display only).

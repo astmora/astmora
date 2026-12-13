@@ -22,7 +22,6 @@ use crate::{
     llm::{LlmHub, LlmStore},
     memory::MemoryStore,
     mesh::MeshManager,
-    moralink::MoraLinkBridge,
     runtime::{record_process_panic, CompactPolicy, Runtime, RuntimeMode, SchedulerConfig},
     web_access::{ServerWebAccess, ServerWebAccessConfig},
     wecom::WeComBridge,
@@ -470,7 +469,6 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
     let bound_addr = listener.local_addr().unwrap_or(addr);
 
     let web_access = ServerWebAccess::new(config.clone(), &workspace_root);
-    let moralink = MoraLinkBridge::new(runtime.credentials().clone(), config.clone());
     let mesh_caps = {
         let mut extra = std::collections::BTreeMap::new();
         extra.insert(
@@ -541,7 +539,6 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
             config: config.clone(),
         },
         browser.clone(),
-        moralink,
         web_access.clone(),
         daemon.clone(),
         mesh.clone(),
@@ -637,20 +634,70 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
         "astmora daemon listening (primordial agent: intelligence-hub)"
     );
 
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_signal())
-    .await
-    .map_err(|e| format!("serve astmora daemon: {e}"))?;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut serve_task = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
 
-    web_access.shutdown().await;
-    wecom.shutdown().await;
-    channels.shutdown().await;
-    groups.shutdown().await;
+    tokio::select! {
+        res = &mut serve_task => {
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => return Err(format!("serve astmora daemon: {e}")),
+                Err(e) => return Err(format!("astmora daemon server task panicked: {e}")),
+            }
+        }
+        () = shutdown_signal() => {
+            tracing::info!("shutdown signal received; draining HTTP listener");
+            let _ = shutdown_tx.send(());
+            let grace_secs = std::env::var("ASTMORA_SHUTDOWN_GRACE_SECS")
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|v| *v >= 1 && *v <= 20)
+                .unwrap_or(4);
+            match tokio::time::timeout(std::time::Duration::from_secs(grace_secs), &mut serve_task).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(e))) => {
+                    tracing::warn!(%e, "astmora daemon listener stopped with error during shutdown");
+                }
+                Ok(Err(e)) => {
+                    tracing::warn!(%e, "astmora daemon server task join error during shutdown");
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        grace_secs,
+                        "graceful HTTP drain timed out with persistent WS/SSE clients; aborting listener to finish clean teardown"
+                    );
+                    serve_task.abort();
+                }
+            }
+        }
+    }
+
+    let step_timeout = std::time::Duration::from_secs(3);
+    if tokio::time::timeout(step_timeout, web_access.shutdown()).await.is_err() {
+        tracing::warn!("web_access shutdown timed out");
+    }
+    if tokio::time::timeout(step_timeout, wecom.shutdown()).await.is_err() {
+        tracing::warn!("wecom shutdown timed out");
+    }
+    if tokio::time::timeout(step_timeout, channels.shutdown()).await.is_err() {
+        tracing::warn!("channels shutdown timed out");
+    }
+    if tokio::time::timeout(step_timeout, groups.shutdown()).await.is_err() {
+        tracing::warn!("groups shutdown timed out");
+    }
     mesh_peer_sync_task.abort();
-    mesh.shutdown().await;
+    if tokio::time::timeout(step_timeout, mesh.shutdown()).await.is_err() {
+        tracing::warn!("mesh shutdown timed out");
+    }
     if let Some(handle) = auto_updater {
         handle.abort();
     }
@@ -663,7 +710,10 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
     bus_observer.abort();
     browser_observer.abort();
     reaper.abort();
-    browser.shutdown().await;
+    if tokio::time::timeout(step_timeout, browser.shutdown()).await.is_err() {
+        tracing::warn!("browser shutdown timed out");
+    }
+    crate::http::terminal::shutdown_all_terminals();
     let cancelled = shutdown_runtime.stop_all();
     if cancelled > 0 {
         tracing::info!(
@@ -672,8 +722,21 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
         );
         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
     }
-    shutdown_runtime.mcp().shutdown().await;
-    llm.shutdown().await;
+    if tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        crate::plugins::shutdown_all_managed_runtimes(),
+    )
+    .await
+    .is_err()
+    {
+        tracing::warn!("managed plugin runtimes shutdown timed out");
+    }
+    if tokio::time::timeout(step_timeout, shutdown_runtime.mcp().shutdown()).await.is_err() {
+        tracing::warn!("mcp shutdown timed out");
+    }
+    if tokio::time::timeout(step_timeout, llm.shutdown()).await.is_err() {
+        tracing::warn!("llm shutdown timed out");
+    }
     crate::daemon::remove_daemon_runtime_info_if_pid(&home, std::process::id());
     tracing::info!("astmora daemon shut down cleanly");
     Ok(())

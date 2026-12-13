@@ -4,7 +4,7 @@ use axum::{
     body::Body,
     extract::{
         ws::{Message as AxumWsMsg, WebSocket, WebSocketUpgrade},
-        FromRequest, Multipart, Query, Request, State,
+        FromRequest, Multipart, Path, Query, Request, State,
     },
     http::{
         header::{HeaderName, HeaderValue, CONTENT_TYPE},
@@ -20,6 +20,7 @@ use tokio_tungstenite::tungstenite::{
     client::IntoClientRequest, http::HeaderValue as WsHeaderValue, Message as UpstreamWsMsg,
 };
 
+use crate::config::UpsertConfigItem;
 use super::{ApiError, AppState};
 
 pub const MAX_AUDIO_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
@@ -73,6 +74,14 @@ pub struct SpeechRequest {
     pub language: Option<String>,
     #[serde(default)]
     pub instructions: Option<String>,
+    #[serde(default)]
+    pub stream: bool,
+}
+
+pub(crate) struct SynthesizedAudioStream {
+    pub(crate) content_type: String,
+    pub(crate) sample_rate: Option<u32>,
+    pub(crate) response: reqwest::Response,
 }
 
 #[derive(Clone, Debug)]
@@ -337,6 +346,33 @@ fn read_effective_config(state: &AppState, key: &str) -> Option<String> {
         })
 }
 
+pub(crate) const DEFAULT_VOICEPRINT_THRESHOLD: f32 = 0.58;
+
+pub(crate) fn resolve_voiceprint_settings(state: &AppState) -> (bool, f32) {
+    let enabled = read_effective_config(state, "ASTMORA_VOICEPRINT_ENABLED")
+        .map(|v| {
+            let low = v.trim().to_ascii_lowercase();
+            !(low == "0" || low == "false" || low == "off" || low == "no")
+        })
+        .unwrap_or(true);
+    let threshold = read_effective_config(state, "ASTMORA_VOICEPRINT_THRESHOLD")
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.25, 0.90))
+        .unwrap_or(DEFAULT_VOICEPRINT_THRESHOLD);
+    (enabled, threshold)
+}
+
+fn voiceprint_base_url(cfg: &AsrConfig) -> String {
+    if let Some(prefix) = cfg.transcriptions_url.strip_suffix("/audio/transcriptions") {
+        format!("{prefix}/audio/voiceprint")
+    } else if let Some(origin) = cfg.health_url.strip_suffix("/health") {
+        format!("{origin}/v1/audio/voiceprint")
+    } else {
+        format!("{}/v1/audio/voiceprint", cfg.health_url.trim_end_matches('/'))
+    }
+}
+
 pub(crate) fn resolve_asr_config(state: &AppState) -> Result<Option<AsrConfig>, ApiError> {
     let Some(raw_endpoint) = read_effective_config(state, "ASTMORA_ASR_ENDPOINT") else {
         return Ok(None);
@@ -437,33 +473,71 @@ pub async fn status(
     State(state): State<AppState>,
     Query(query): Query<AudioStatusQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let (asr_configured, asr_available, asr_model, asr_host, asr_probe_error, asr_error, asr_streaming) =
-        match resolve_asr_config(&state) {
-            Ok(Some(cfg)) => {
-                let (avail, perr, health_json) = if query.probe {
-                    probe_health_endpoint(&cfg.health_url, cfg.api_key.as_deref()).await
-                } else {
-                    (true, None, None)
-                };
-                let streaming = health_json
-                    .as_ref()
-                    .and_then(|v| v.get("streaming"))
-                    .and_then(Value::as_bool);
-                (
-                    true,
-                    avail,
-                    Some(cfg.model),
-                    Some(cfg.endpoint_host),
-                    perr,
-                    None,
-                    streaming,
-                )
-            }
-            Ok(None) => (false, false, None, None, None, None, None),
-            Err(err) => (false, false, None, None, None, Some(err.message), None),
-        };
+    let (vp_enabled, vp_threshold) = resolve_voiceprint_settings(&state);
+    let (
+        asr_configured,
+        asr_available,
+        asr_model,
+        asr_host,
+        asr_probe_error,
+        asr_error,
+        asr_streaming,
+        asr_vad,
+        asr_voiceprint,
+    ) = match resolve_asr_config(&state) {
+        Ok(Some(cfg)) => {
+            let (avail, perr, health_json) = if query.probe {
+                probe_health_endpoint(&cfg.health_url, cfg.api_key.as_deref()).await
+            } else {
+                (true, None, None)
+            };
+            let streaming = health_json
+                .as_ref()
+                .and_then(|v| v.get("streaming"))
+                .and_then(Value::as_bool);
+            let vad = health_json
+                .as_ref()
+                .and_then(|v| v.get("vad"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let vp = health_json
+                .as_ref()
+                .and_then(|v| v.get("voiceprint"))
+                .cloned()
+                .map(|mut obj| {
+                    if let Some(map) = obj.as_object_mut() {
+                        map.insert("enabled".to_owned(), json!(vp_enabled));
+                        map.insert("threshold".to_owned(), json!(vp_threshold));
+                    }
+                    obj
+                });
+            (
+                true,
+                avail,
+                Some(cfg.model),
+                Some(cfg.endpoint_host),
+                perr,
+                None,
+                streaming,
+                vad,
+                vp,
+            )
+        }
+        Ok(None) => (false, false, None, None, None, None, None, None, None),
+        Err(err) => (
+            false,
+            false,
+            None,
+            None,
+            None,
+            Some(err.message),
+            None,
+            None,
+            None,
+        ),
+    };
 
-    let (tts_configured, tts_available, tts_model, tts_voice, tts_host, tts_probe_error, tts_error, tts_voices) =
+    let (tts_configured, tts_available, tts_model, tts_voice, tts_host, tts_probe_error, tts_error, tts_voices, tts_streaming) =
         match resolve_tts_config(&state) {
             Ok(Some(cfg)) => {
                 let (avail, perr, health_json) = if query.probe {
@@ -475,6 +549,10 @@ pub async fn status(
                     .as_ref()
                     .and_then(|v| v.get("voices"))
                     .cloned();
+                let streaming = health_json
+                    .as_ref()
+                    .and_then(|v| v.get("streaming"))
+                    .and_then(Value::as_bool);
                 (
                     true,
                     avail,
@@ -484,10 +562,11 @@ pub async fn status(
                     perr,
                     None,
                     voices,
+                    streaming,
                 )
             }
-            Ok(None) => (false, false, None, None, None, None, None, None),
-            Err(err) => (false, false, None, None, None, None, Some(err.message), None),
+            Ok(None) => (false, false, None, None, None, None, None, None, None),
+            Err(err) => (false, false, None, None, None, None, Some(err.message), None, None),
         };
 
     let mut payload = json!({
@@ -505,6 +584,8 @@ pub async fn status(
             "model": asr_model,
             "endpoint_host": asr_host,
             "streaming": asr_streaming,
+            "vad": asr_vad,
+            "voiceprint": asr_voiceprint,
             "probe_error": asr_probe_error,
             "error": asr_error,
         },
@@ -514,6 +595,7 @@ pub async fn status(
             "model": tts_model,
             "voice": tts_voice,
             "endpoint_host": tts_host,
+            "streaming": tts_streaming,
             "voices": tts_voices,
             "probe_error": tts_probe_error,
             "error": tts_error,
@@ -523,6 +605,128 @@ pub async fn status(
         payload["error"] = Value::String(err);
     }
     Ok(Json(payload))
+}
+
+pub(crate) async fn synthesize_speech_stream_upstream(
+    cfg: &TtsConfig,
+    req: &SpeechRequest,
+) -> Result<SynthesizedAudioStream, ApiError> {
+    let text = req.input.trim();
+    if text.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "tts_empty_input: 语音合成文本不能为空",
+        ));
+    }
+    if text.chars().count() > MAX_TTS_INPUT_CHARS {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("tts_input_too_long: 单次合成文本不能超过 {MAX_TTS_INPUT_CHARS} 字"),
+        ));
+    }
+
+    let effective_model = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&cfg.model);
+    let effective_voice = req
+        .voice
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&cfg.voice);
+    let effective_format = req
+        .response_format
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("pcm");
+
+    let mut body = json!({
+        "model": effective_model,
+        "input": text,
+        "voice": effective_voice,
+        "response_format": effective_format,
+        "stream": req.stream,
+    });
+    if let Some(speed) = req.speed {
+        if speed.is_finite() && (0.25..=4.0).contains(&speed) {
+            body["speed"] = json!(speed);
+        }
+    }
+    if let Some(lang) = req
+        .language
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        body["language"] = json!(lang);
+    }
+    if let Some(instr) = req
+        .instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        body["instructions"] = json!(instr);
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(TTS_REQUEST_TIMEOUT_SECS))
+        .no_proxy()
+        .build()
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let mut upstream_req = client.post(&cfg.speech_url).json(&body);
+    if let Some(key) = cfg.api_key.as_deref() {
+        upstream_req = upstream_req.bearer_auth(key);
+    }
+
+    let resp = upstream_req.send().await.map_err(|e| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            format!("tts_upstream_unreachable: 语音合成服务连接失败 ({e})"),
+        )
+    })?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        let bytes = resp.bytes().await.unwrap_or_default();
+        let preview: String = String::from_utf8_lossy(&bytes)
+            .trim()
+            .chars()
+            .take(240)
+            .collect();
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            format!("tts_upstream_error (HTTP {}): {preview}", status.as_u16()),
+        ));
+    }
+
+    let content_type = resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or(match effective_format {
+            "mp3" => "audio/mpeg",
+            "ogg" | "opus" => "audio/ogg",
+            "pcm" => "audio/pcm",
+            _ => "audio/wav",
+        })
+        .to_owned();
+    let sample_rate = resp
+        .headers()
+        .get("x-audio-sample-rate")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u32>().ok());
+
+    Ok(SynthesizedAudioStream {
+        content_type,
+        sample_rate,
+        response: resp,
+    })
 }
 
 pub(crate) async fn synthesize_speech_upstream(
@@ -1109,6 +1313,258 @@ async fn proxy_audio_stream_ws(
             }
         }
     }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct VoiceprintSettingsBody {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub threshold: Option<f32>,
+}
+
+/// `GET /api/audio/voiceprint` — Fetch enrolled voiceprint profiles and verification settings.
+pub async fn voiceprint_status(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let (enabled, threshold) = resolve_voiceprint_settings(&state);
+    let Some(cfg) = resolve_asr_config(&state)? else {
+        return Ok(Json(json!({
+            "available": false,
+            "enrolled": false,
+            "enabled": enabled,
+            "threshold": threshold,
+            "profiles_count": 0,
+            "profiles": [],
+            "error": "asr_not_configured",
+        })));
+    };
+    let url = format!("{}/status", voiceprint_base_url(&cfg));
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(ASR_PROBE_TIMEOUT_SECS + 3))
+        .no_proxy()
+        .build()
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut req = client.get(&url);
+    if let Some(key) = cfg.api_key.as_deref() {
+        req = req.bearer_auth(key);
+    }
+    let resp = req.send().await.map_err(|e| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            format!("voiceprint_upstream_unreachable: 声纹服务不可达 ({e})"),
+        )
+    })?;
+    let status = resp.status();
+    let mut body: Value = resp
+        .json()
+        .await
+        .unwrap_or_else(|_| json!({ "available": false }));
+    if !status.is_success() {
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            format!("voiceprint status HTTP {}", status.as_u16()),
+        ));
+    }
+    if let Some(map) = body.as_object_mut() {
+        map.insert("enabled".to_owned(), json!(enabled));
+        map.insert("threshold".to_owned(), json!(threshold));
+    }
+    Ok(Json(body))
+}
+
+async fn proxy_voiceprint_multipart(
+    state: &AppState,
+    subpath: &str,
+    mut multipart: Multipart,
+) -> Result<Json<Value>, ApiError> {
+    let Some(cfg) = resolve_asr_config(state)? else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "asr_not_configured: 服务端尚未配置语音识别服务",
+        ));
+    };
+
+    let mut form = reqwest::multipart::Form::new();
+    let mut has_file = false;
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("multipart 读取失败: {e}")))?
+    {
+        let field_name = field.name().unwrap_or("").to_owned();
+        if field_name.is_empty() {
+            continue;
+        }
+        let file_name = field.file_name().map(str::to_owned);
+        let content_type = field.content_type().map(str::to_owned);
+        let bytes = field
+            .bytes()
+            .await
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("音频读取失败: {e}")))?;
+        if field_name == "file" || file_name.is_some() {
+            has_file = true;
+            let fname = file_name.unwrap_or_else(|| "voiceprint.wav".to_owned());
+            let raw_vec = bytes.to_vec();
+            let part = match content_type.as_deref() {
+                Some(ct) => reqwest::multipart::Part::bytes(raw_vec.clone())
+                    .file_name(fname.clone())
+                    .mime_str(ct)
+                    .unwrap_or_else(|_| reqwest::multipart::Part::bytes(raw_vec).file_name(fname)),
+                None => reqwest::multipart::Part::bytes(raw_vec).file_name(fname),
+            };
+            form = form.part("file", part);
+        } else {
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            form = form.text(field_name, text);
+        }
+    }
+    if !has_file {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "voiceprint_missing_file: 缺少音频文件字段 file",
+        ));
+    }
+
+    let url = format!("{}/{subpath}", voiceprint_base_url(&cfg));
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .no_proxy()
+        .build()
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut req = client.post(&url).multipart(form);
+    if let Some(key) = cfg.api_key.as_deref() {
+        req = req.bearer_auth(key);
+    }
+    let resp = req.send().await.map_err(|e| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            format!("voiceprint_upstream_unreachable: 声纹服务连接失败 ({e})"),
+        )
+    })?;
+    let status = resp.status();
+    let body: Value = resp
+        .json()
+        .await
+        .unwrap_or_else(|_| json!({ "detail": "invalid response" }));
+    if !status.is_success() {
+        let msg = body
+            .get("detail")
+            .and_then(Value::as_str)
+            .unwrap_or("声纹处理失败");
+        let code = if status.is_client_error() {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::BAD_GATEWAY
+        };
+        return Err(ApiError::new(code, msg.to_owned()));
+    }
+    Ok(Json(body))
+}
+
+/// `POST /api/audio/voiceprint/enroll` — Enroll or append a speaker voiceprint sample.
+pub async fn voiceprint_enroll(
+    State(state): State<AppState>,
+    multipart: Multipart,
+) -> Result<Json<Value>, ApiError> {
+    let mut res = proxy_voiceprint_multipart(&state, "enroll", multipart).await?;
+    let (enabled, threshold) = resolve_voiceprint_settings(&state);
+    if let Some(map) = res.0.as_object_mut() {
+        map.insert("enabled".to_owned(), json!(enabled));
+        map.insert("threshold".to_owned(), json!(threshold));
+    }
+    Ok(res)
+}
+
+/// `POST /api/audio/voiceprint/verify` — Verify an audio sample against enrolled voiceprints.
+pub async fn voiceprint_verify(
+    State(state): State<AppState>,
+    multipart: Multipart,
+) -> Result<Json<Value>, ApiError> {
+    proxy_voiceprint_multipart(&state, "verify", multipart).await
+}
+
+/// `DELETE /api/audio/voiceprint/{profile_id}` — Remove an enrolled voiceprint profile (or `all`).
+pub async fn voiceprint_delete(
+    State(state): State<AppState>,
+    Path(profile_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let Some(cfg) = resolve_asr_config(&state)? else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "asr_not_configured",
+        ));
+    };
+    let clean_id: String = profile_id
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if clean_id.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid voiceprint profile_id",
+        ));
+    }
+    let url = format!("{}/{}", voiceprint_base_url(&cfg), clean_id);
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .no_proxy()
+        .build()
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut req = client.delete(&url);
+    if let Some(key) = cfg.api_key.as_deref() {
+        req = req.bearer_auth(key);
+    }
+    let resp = req.send().await.map_err(|e| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            format!("voiceprint delete failed: {e}"),
+        )
+    })?;
+    let body: Value = resp
+        .json()
+        .await
+        .unwrap_or_else(|_| json!({ "ok": true }));
+    Ok(Json(body))
+}
+
+/// `PUT /api/audio/voiceprint/settings` — Update voiceprint gate enabled state / similarity threshold.
+pub async fn voiceprint_update_settings(
+    State(state): State<AppState>,
+    Json(body): Json<VoiceprintSettingsBody>,
+) -> Result<Json<Value>, ApiError> {
+    if let Some(enabled) = body.enabled {
+        state.config.upsert_item(UpsertConfigItem {
+            key: "ASTMORA_VOICEPRINT_ENABLED".to_owned(),
+            value: if enabled { "true" } else { "false" }.to_owned(),
+            category: Some("llm".to_owned()),
+            description: Some("语音通话是否开启主人声纹过滤（过滤旁人/电视声）".to_owned()),
+            is_secret: Some(false),
+            inject_env: Some(true),
+            enabled: Some(true),
+            preserve_secret_if_empty: false,
+        })?;
+    }
+    if let Some(threshold) = body.threshold {
+        if threshold.is_finite() {
+            let clamped = threshold.clamp(0.25, 0.90);
+            state.config.upsert_item(UpsertConfigItem {
+                key: "ASTMORA_VOICEPRINT_THRESHOLD".to_owned(),
+                value: format!("{clamped:.2}"),
+                category: Some("llm".to_owned()),
+                description: Some("主人声纹匹配余弦相似度阈值 (0.25~0.90)".to_owned()),
+                is_secret: Some(false),
+                inject_env: Some(true),
+                enabled: Some(true),
+                preserve_secret_if_empty: false,
+            })?;
+        }
+    }
+    let (enabled, threshold) = resolve_voiceprint_settings(&state);
+    Ok(Json(json!({
+        "ok": true,
+        "enabled": enabled,
+        "threshold": threshold,
+    })))
 }
 
 #[cfg(test)]

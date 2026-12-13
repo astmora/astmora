@@ -531,21 +531,51 @@ async fn hub_gatekeeper_respects_security_red_lines_and_mesh_bypass() {
     let (_dir, runtime, bus, app) = setup_app(Arc::new(mock_llm));
     enable_balanced_gatekeeper(&app).await;
 
-    assert!(bus.should_intercept_approval("specialist-alpha", RiskLevel::Low, None, None));
-    assert!(bus.should_intercept_approval("specialist-alpha", RiskLevel::Medium, None, None));
-    assert!(!bus.should_intercept_approval("specialist-alpha", RiskLevel::High, None, None));
-    assert!(!bus.should_intercept_approval("specialist-alpha", RiskLevel::Critical, None, None));
-    assert!(!bus.should_intercept_approval(HUB_AGENT_ID, RiskLevel::Low, None, None));
+    assert!(bus.should_intercept_approval("specialist-alpha", RiskLevel::Low, None, None, None));
+    assert!(bus.should_intercept_approval("specialist-alpha", RiskLevel::Medium, None, None, None));
+    assert!(!bus.should_intercept_approval("specialist-alpha", RiskLevel::High, None, None, None));
+    assert!(!bus.should_intercept_approval(
+        "specialist-alpha",
+        RiskLevel::Critical,
+        None,
+        None,
+        None,
+    ));
+    assert!(!bus.should_intercept_approval(HUB_AGENT_ID, RiskLevel::Low, None, None, None));
     assert!(!bus.should_intercept_approval(
         "specialist-alpha",
         RiskLevel::Low,
+        None,
         None,
         Some("mesh_e2ee"),
     ));
     assert!(!bus.should_intercept_approval(
         "specialist-alpha",
         RiskLevel::Low,
+        None,
+        None,
+        Some("mesh_control"),
+    ));
+    assert!(!bus.should_intercept_approval(
+        "specialist-alpha",
+        RiskLevel::Low,
+        None,
         Some("credential"),
+        None,
+    ));
+    assert!(!bus.should_intercept_approval(
+        "specialist-alpha",
+        RiskLevel::Low,
+        None,
+        Some("remote_control"),
+        None,
+    ));
+    // Protected credential approval_key must NEVER be intercepted even when category is None.
+    assert!(!bus.should_intercept_approval(
+        "specialist-alpha",
+        RiskLevel::Low,
+        Some("credential:prod-ssh:bash"),
+        None,
         None,
     ));
 
@@ -772,7 +802,7 @@ async fn hub_autonomy_http_policy_and_pulse_executes_mind_evolution_and_records_
                         json!({
                             "enabled": true,
                             "sensor_interval_secs": 3,
-                            "max_daily_cycles": 500
+                            "cycle_timeout_secs": 5000
                         })
                         .to_string(),
                     ))
@@ -784,7 +814,7 @@ async fn hub_autonomy_http_policy_and_pulse_executes_mind_evolution_and_records_
     .await;
     assert_eq!(updated["policy"]["enabled"], true);
     assert_eq!(updated["policy"]["sensor_interval_secs"], 15);
-    assert_eq!(updated["policy"]["max_daily_cycles"], 120);
+    assert_eq!(updated["policy"]["cycle_timeout_secs"], 900);
 
     // 3. POST /api/hub/autonomy/pulse enqueues a brain-ops directive via the 5-brain Directive Bus.
     let pulse_resp = app
@@ -1584,4 +1614,962 @@ async fn hub_gatekeeper_falls_back_to_ephemeral_window_when_brain_ops_is_busy() 
 
     brain_ops_release.notify_waiters();
     hold_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn hub_fast_slow_dual_brain_closed_loop_dispatches_executes_reports_and_digests() {
+    struct DualBrainLoopMockLlm {
+        main_tools_seen: Arc<Mutex<Vec<String>>>,
+        ops_tools_seen: Arc<Mutex<Vec<String>>>,
+        digest_received: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl LlmClient for DualBrainLoopMockLlm {
+        async fn complete(
+            &self,
+            req: CompletionRequest,
+            _events: Option<EventSink>,
+            _cancel: Option<&mut watch::Receiver<bool>>,
+        ) -> Result<CompletionResponse, LlmError> {
+            let last_user = req
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == MessageRole::User)
+                .map(|m| m.content.as_str())
+                .unwrap_or("");
+            let has_tool_result = req.messages.iter().rev().take_while(|m| m.role != MessageRole::User).any(|m| m.role == MessageRole::Tool);
+            let tool_names: Vec<String> = req.tools.iter().map(|t| t.name.clone()).collect();
+
+            if last_user.contains("[主脑调度指令") {
+                *self.ops_tools_seen.lock().unwrap() = tool_names;
+                if !has_tool_result {
+                    let directive_id =
+                        extract_backtick_id(last_user, "[主脑调度指令 · ").unwrap_or_default();
+                    return Ok(CompletionResponse {
+                        id: "ops-report".into(),
+                        model: req.model,
+                        provider_id: "mock".into(),
+                        tool_calls: vec![ToolCall {
+                            id: "call_report_1".into(),
+                            name: "directive_report".into(),
+                            arguments: json!({
+                                "directive_id": directive_id,
+                                "status": "done",
+                                "summary": "后台已完成全链路巡检，核心服务与队列均健康。",
+                                "artifacts": ["EXECUTION_PLAN.md"],
+                                "urgent": true
+                            }),
+                        }],
+                        ..Default::default()
+                    });
+                }
+                return Ok(CompletionResponse {
+                    id: "ops-done".into(),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    content: "已上报完成。".into(),
+                    ..Default::default()
+                });
+            }
+
+            if last_user.contains("[事件 · 执行脑回报汇总]") {
+                self.digest_received.notify_one();
+                return Ok(CompletionResponse {
+                    id: "main-digest".into(),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    content: "老板，后台刚完成全链路巡检：核心服务与队列全部健康，记录已写入 EXECUTION_PLAN.md。".into(),
+                    ..Default::default()
+                });
+            }
+
+            // Initial user turn on `main` in ConsumerApp mode: dispatch to `brain-ops`.
+            *self.main_tools_seen.lock().unwrap() = tool_names;
+            if !has_tool_result {
+                return Ok(CompletionResponse {
+                    id: "main-dispatch".into(),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    tool_calls: vec![ToolCall {
+                        id: "call_dispatch_1".into(),
+                        name: "brain_dispatch".into(),
+                        arguments: json!({
+                            "action": "dispatch",
+                            "target_brain": BRAIN_OPS_SESSION_ID,
+                            "title": "全链路健康巡检",
+                            "goal": "巡检当前队列、模型与任务健康度并汇报结论",
+                            "priority": 80
+                        }),
+                    }],
+                    ..Default::default()
+                });
+            }
+            Ok(CompletionResponse {
+                id: "main-ack".into(),
+                model: req.model,
+                provider_id: "mock".into(),
+                content: "好的，已把全链路健康巡检放进后台队列，完成后我会第一时间汇总给你。".into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    let main_tools_seen = Arc::new(Mutex::new(Vec::new()));
+    let ops_tools_seen = Arc::new(Mutex::new(Vec::new()));
+    let digest_received = Arc::new(tokio::sync::Notify::new());
+    let (_dir, runtime, _bus, app) = setup_app(Arc::new(DualBrainLoopMockLlm {
+        main_tools_seen: main_tools_seen.clone(),
+        ops_tools_seen: ops_tools_seen.clone(),
+        digest_received: digest_received.clone(),
+    }));
+    runtime.set_runtime_mode(astmora_core::runtime::RuntimeMode::ConsumerApp);
+
+    // Verify autonomy overview endpoint is live and wired after startup.
+    let overview = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/autonomy/overview")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(overview["sensor"]["energy"], "green");
+
+    // 1. User sends a complex request to Hub Main (fast brain).
+    let ack = runtime
+        .run_turn(
+            TurnRequest {
+                agent_id: HUB_AGENT_ID.into(),
+                session_id: MAIN_SESSION_ID.into(),
+                message: "帮我全面巡检一下当前系统健康度".into(),
+                images: Vec::new(),
+                model_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(ack.content.contains("后台队列"));
+
+    // Verify declarative HubToolScope enforced strict ConsumerApp main tool surface.
+    let mtools = main_tools_seen.lock().unwrap().clone();
+    assert!(mtools.contains(&"brain_dispatch".to_owned()), "{mtools:?}");
+    assert!(mtools.contains(&"hub_queue".to_owned()), "{mtools:?}");
+    assert!(mtools.contains(&"shared_memory".to_owned()), "{mtools:?}");
+    assert!(!mtools.contains(&"bash".to_owned()), "{mtools:?}");
+    assert!(!mtools.contains(&"write".to_owned()), "{mtools:?}");
+
+    // 2. Wait for the full asynchronous loop: directive bus -> brain-ops -> directive_report -> main digest.
+    tokio::time::timeout(std::time::Duration::from_secs(8), digest_received.notified())
+        .await
+        .expect("main brain must automatically digest brain-ops report to close the loop");
+
+    // Verify brain-ops ran with its scoped ops surface (has directive_report, no write/edit).
+    let otools = ops_tools_seen.lock().unwrap().clone();
+    assert!(otools.contains(&"directive_report".to_owned()), "{otools:?}");
+    assert!(!otools.contains(&"write".to_owned()), "{otools:?}");
+
+    // Wait briefly for main digest turn persistence & inbox draining.
+    let mut closed_loop_in_history = false;
+    for _ in 0..40 {
+        let rows = runtime
+            .archive()
+            .list_session_history(HUB_AGENT_ID, Some(MAIN_SESSION_ID), 10, None)
+            .unwrap_or_default();
+        if rows
+            .iter()
+            .any(|r| r.role == "assistant" && r.content.contains("全链路巡检：核心服务与队列全部健康"))
+        {
+            closed_loop_in_history = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        closed_loop_in_history,
+        "main session history must record the final digested briefing from brain-ops"
+    );
+
+    let final_autonomy = read_json(
+        app.oneshot(
+            Request::builder()
+                .uri("/api/hub/autonomy")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert!(
+        final_autonomy["active_directives"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "directive must be completed: {final_autonomy}"
+    );
+    assert_eq!(final_autonomy["pending_events_count"], 0);
+}
+
+#[tokio::test]
+async fn specialist_dynamic_front_back_brain_closed_loop_lazily_activates_and_digests() {
+    struct SpecialistDualBrainMockLlm {
+        front_tools_seen: Arc<Mutex<Vec<String>>>,
+        back_tools_seen: Arc<Mutex<Vec<String>>>,
+        digest_received: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl LlmClient for SpecialistDualBrainMockLlm {
+        async fn complete(
+            &self,
+            req: CompletionRequest,
+            _events: Option<EventSink>,
+            _cancel: Option<&mut watch::Receiver<bool>>,
+        ) -> Result<CompletionResponse, LlmError> {
+            let last_user = req
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == MessageRole::User)
+                .map(|m| m.content.as_str())
+                .unwrap_or("");
+            let has_tool_result = req
+                .messages
+                .iter()
+                .rev()
+                .take_while(|m| m.role != MessageRole::User)
+                .any(|m| m.role == MessageRole::Tool);
+            let tool_names: Vec<String> = req.tools.iter().map(|t| t.name.clone()).collect();
+
+            if last_user.contains("[后脑行动指令") {
+                *self.back_tools_seen.lock().unwrap() = tool_names;
+                if !has_tool_result {
+                    let directive_id =
+                        extract_backtick_id(last_user, "[后脑行动指令 · ").unwrap_or_default();
+                    return Ok(CompletionResponse {
+                        id: "spec-back-report".into(),
+                        model: req.model,
+                        provider_id: "mock".into(),
+                        tool_calls: vec![ToolCall {
+                            id: "call_spec_report".into(),
+                            name: "directive_report".into(),
+                            arguments: json!({
+                                "directive_id": directive_id,
+                                "status": "done",
+                                "summary": "已在后台完成数据清洗脚本编写与单测验收。",
+                                "artifacts": ["scripts/clean_data.py"],
+                                "urgent": true
+                            }),
+                        }],
+                        ..Default::default()
+                    });
+                }
+                return Ok(CompletionResponse {
+                    id: "spec-back-done".into(),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    content: "后台任务已完成汇报。".into(),
+                    ..Default::default()
+                });
+            }
+
+            if last_user.contains("[事件 · 执行脑回报汇总]") {
+                self.digest_received.notify_one();
+                return Ok(CompletionResponse {
+                    id: "spec-front-digest".into(),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    content: "数据清洗脚本已经在后台写好并通过单测，产物在 scripts/clean_data.py。".into(),
+                    ..Default::default()
+                });
+            }
+
+            *self.front_tools_seen.lock().unwrap() = tool_names;
+            if !has_tool_result {
+                return Ok(CompletionResponse {
+                    id: "spec-front-dispatch".into(),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    tool_calls: vec![ToolCall {
+                        id: "call_spec_dispatch".into(),
+                        name: "brain_dispatch".into(),
+                        arguments: json!({
+                            "action": "dispatch",
+                            "title": "编写数据清洗脚本",
+                            "goal": "编写 scripts/clean_data.py 并跑通单元测试",
+                            "priority": 75
+                        }),
+                    }],
+                    ..Default::default()
+                });
+            }
+            Ok(CompletionResponse {
+                id: "spec-front-ack".into(),
+                model: req.model,
+                provider_id: "mock".into(),
+                content: "收到，已交给后台行动执行台处理，你这边可以继续聊别的事。".into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    let front_tools_seen = Arc::new(Mutex::new(Vec::new()));
+    let back_tools_seen = Arc::new(Mutex::new(Vec::new()));
+    let digest_received = Arc::new(tokio::sync::Notify::new());
+    let (_dir, runtime, _bus, app) = setup_app(Arc::new(SpecialistDualBrainMockLlm {
+        front_tools_seen: front_tools_seen.clone(),
+        back_tools_seen: back_tools_seen.clone(),
+        digest_received: digest_received.clone(),
+    }));
+    runtime.set_runtime_mode(astmora_core::runtime::RuntimeMode::ConsumerApp);
+
+    // Lazy bootstrap: specialist has NO pre-created `brain-ops` session before first work dispatch.
+    assert!(
+        runtime
+            .sessions()
+            .get("specialist-alpha", BRAIN_OPS_SESSION_ID)
+            .await
+            .is_err(),
+        "specialist back brain must be lazily created on demand, not pre-bootstrapped"
+    );
+
+    // 1. User talks to specialist's front brain (`main`), which dispatches heavy work to its back brain.
+    let ack = runtime
+        .run_turn(
+            TurnRequest {
+                agent_id: "specialist-alpha".into(),
+                session_id: MAIN_SESSION_ID.into(),
+                message: "帮我写个数据清洗脚本并跑单测".into(),
+                images: Vec::new(),
+                model_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(ack.content.contains("后台行动执行台"));
+
+    let ftools = front_tools_seen.lock().unwrap().clone();
+    assert!(ftools.contains(&"brain_dispatch".to_owned()), "{ftools:?}");
+    assert!(ftools.contains(&"shared_memory".to_owned()), "{ftools:?}");
+    assert!(ftools.contains(&"read".to_owned()), "{ftools:?}");
+    assert!(
+        !ftools.contains(&"write".to_owned())
+            && !ftools.contains(&"edit".to_owned())
+            && !ftools.contains(&"apply_patch".to_owned())
+            && !ftools.contains(&"bash".to_owned())
+            && !ftools.contains(&"pty".to_owned()),
+        "ConsumerApp specialist front brain must never execute mutating file/shell tools directly: {ftools:?}"
+    );
+    assert!(
+        !ftools.contains(&"hub_decide_approval".to_owned()),
+        "specialist must NEVER receive hub governance tools: {ftools:?}"
+    );
+
+    // 2. Wait for specialist's back brain to lazily activate, execute, report, and trigger front-brain digest.
+    tokio::time::timeout(std::time::Duration::from_secs(8), digest_received.notified())
+        .await
+        .expect("specialist front brain must automatically digest its back-brain report");
+
+    let btools = back_tools_seen.lock().unwrap().clone();
+    assert!(btools.contains(&"directive_report".to_owned()), "{btools:?}");
+    assert!(btools.contains(&"shared_memory".to_owned()), "{btools:?}");
+    assert!(
+        btools.contains(&"write".to_owned()) && btools.contains(&"bash".to_owned()),
+        "specialist back brain is an action engine and must have write + bash tools: {btools:?}"
+    );
+    assert!(
+        !btools.contains(&"hub_decide_approval".to_owned()),
+        "specialist back brain must NEVER receive hub governance tools: {btools:?}"
+    );
+
+    // 3. Verify specialist's `brain-ops` session was lazily created and front history captured the digest.
+    assert!(
+        runtime
+            .sessions()
+            .get("specialist-alpha", BRAIN_OPS_SESSION_ID)
+            .await
+            .is_ok()
+    );
+    let mut digested_in_history = false;
+    for _ in 0..40 {
+        let rows = runtime
+            .archive()
+            .list_session_history("specialist-alpha", Some(MAIN_SESSION_ID), 10, None)
+            .unwrap_or_default();
+        if rows
+            .iter()
+            .any(|r| r.role == "assistant" && r.content.contains("scripts/clean_data.py"))
+        {
+            digested_in_history = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(digested_in_history, "specialist main history must persist digested report");
+
+    let spec_brains = read_json(
+        app.oneshot(
+            Request::builder()
+                .uri("/api/hub/brains?agent_id=specialist-alpha")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(spec_brains["agent_id"], "specialist-alpha");
+    assert_eq!(spec_brains["brains"][0]["exists"], true);
+    assert_eq!(spec_brains["pending_events_count"], 0);
+}
+
+#[tokio::test]
+async fn hub_direct_to_specialist_back_brain_bypasses_front_brain_and_reports_to_hub() {
+    struct DirectBackBrainMockLlm {
+        hub_digest_received: Arc<tokio::sync::Notify>,
+        specialist_front_touched: Arc<AtomicUsize>,
+        specialist_back_sessions_seen: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl LlmClient for DirectBackBrainMockLlm {
+        async fn complete(
+            &self,
+            req: CompletionRequest,
+            _events: Option<EventSink>,
+            _cancel: Option<&mut watch::Receiver<bool>>,
+        ) -> Result<CompletionResponse, LlmError> {
+            let last_user = req
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == MessageRole::User)
+                .map(|m| m.content.as_str())
+                .unwrap_or("");
+            let has_tool_result = req
+                .messages
+                .iter()
+                .rev()
+                .take_while(|m| m.role != MessageRole::User)
+                .any(|m| m.role == MessageRole::Tool);
+            let agent_id = req.agent_id.as_deref().unwrap_or("");
+            let window_id = req.window_id.as_deref().unwrap_or("");
+
+            if agent_id == "specialist-alpha" && window_id == MAIN_SESSION_ID {
+                self.specialist_front_touched.fetch_add(1, Ordering::SeqCst);
+            }
+            if agent_id == "specialist-alpha" && window_id == BRAIN_OPS_SESSION_ID {
+                self.specialist_back_sessions_seen
+                    .lock()
+                    .unwrap()
+                    .push(last_user.chars().take(40).collect());
+            }
+
+            if agent_id == "specialist-alpha" && last_user.contains("[后脑行动指令") {
+                if !has_tool_result {
+                    let directive_id =
+                        extract_backtick_id(last_user, "[后脑行动指令 · ").unwrap_or_default();
+                    return Ok(CompletionResponse {
+                        id: "spec-direct-report".into(),
+                        model: req.model,
+                        provider_id: "mock".into(),
+                        tool_calls: vec![ToolCall {
+                            id: "call_direct_report".into(),
+                            name: "directive_report".into(),
+                            arguments: json!({
+                                "directive_id": directive_id,
+                                "status": "done",
+                                "summary": "直达后脑任务完成：已生成季度报表 output/q4.csv。",
+                                "artifacts": ["output/q4.csv"],
+                                "urgent": true
+                            }),
+                        }],
+                        ..Default::default()
+                    });
+                }
+                return Ok(CompletionResponse {
+                    id: "spec-direct-done".into(),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    content: "已回流中枢。".into(),
+                    ..Default::default()
+                });
+            }
+
+            if agent_id == "specialist-alpha" && last_user.contains("[Delegated by intelligence-hub") {
+                return Ok(CompletionResponse {
+                    id: "spec-delegate-back".into(),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    content: "直达后脑委派交付完成：校验通过。".into(),
+                    ..Default::default()
+                });
+            }
+
+            if agent_id == HUB_AGENT_ID && last_user.contains("[事件 · 执行脑回报汇总]") {
+                self.hub_digest_received.notify_one();
+                return Ok(CompletionResponse {
+                    id: "hub-direct-digest".into(),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    content: "老板，数据专员后脑已直接完成季度报表，产出在 output/q4.csv。".into(),
+                    ..Default::default()
+                });
+            }
+
+            if agent_id == HUB_AGENT_ID && last_user.contains("直派数据专员后脑") {
+                if !has_tool_result {
+                    return Ok(CompletionResponse {
+                        id: "hub-direct-dispatch".into(),
+                        model: req.model,
+                        provider_id: "mock".into(),
+                        tool_calls: vec![ToolCall {
+                            id: "call_hub_direct_dispatch".into(),
+                            name: "brain_dispatch".into(),
+                            arguments: json!({
+                                "action": "dispatch",
+                                "target_agent_id": "specialist-alpha",
+                                "title": "生成季度报表",
+                                "goal": "直接生成季度报表并导出 output/q4.csv",
+                                "priority": 85
+                            }),
+                        }],
+                        ..Default::default()
+                    });
+                }
+                return Ok(CompletionResponse {
+                    id: "hub-direct-ack".into(),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    content: "已直接派到数据专员后脑行动，完成后我会汇总给你。".into(),
+                    ..Default::default()
+                });
+            }
+
+            if agent_id == HUB_AGENT_ID && last_user.contains("同步委派到后脑") {
+                if !has_tool_result {
+                    return Ok(CompletionResponse {
+                        id: "hub-delegate-back".into(),
+                        model: req.model,
+                        provider_id: "mock".into(),
+                        tool_calls: vec![ToolCall {
+                            id: "call_delegate_back".into(),
+                            name: "hub_orchestrate".into(),
+                            arguments: json!({
+                                "action": "delegate",
+                                "target_agent_id": "specialist-alpha",
+                                "session_mode": "back_brain",
+                                "background": false,
+                                "task": "核对数据表头"
+                            }),
+                        }],
+                        ..Default::default()
+                    });
+                }
+                let tool_out = req
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == MessageRole::Tool)
+                    .map(|m| m.content.clone())
+                    .unwrap_or_default();
+                return Ok(CompletionResponse {
+                    id: "hub-delegate-back-done".into(),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    content: format!("委派结果：{tool_out}"),
+                    ..Default::default()
+                });
+            }
+
+            Ok(CompletionResponse {
+                id: "fallback".into(),
+                model: req.model,
+                provider_id: "mock".into(),
+                content: "ok".into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    let hub_digest_received = Arc::new(tokio::sync::Notify::new());
+    let specialist_front_touched = Arc::new(AtomicUsize::new(0));
+    let specialist_back_sessions_seen = Arc::new(Mutex::new(Vec::new()));
+    let (_dir, runtime, _bus, _app) = setup_app(Arc::new(DirectBackBrainMockLlm {
+        hub_digest_received: hub_digest_received.clone(),
+        specialist_front_touched: specialist_front_touched.clone(),
+        specialist_back_sessions_seen: specialist_back_sessions_seen.clone(),
+    }));
+    runtime.set_runtime_mode(astmora_core::runtime::RuntimeMode::ConsumerApp);
+
+    // Path 1: Hub uses `brain_dispatch(target_agent_id="specialist-alpha")` to hit specialist's back brain directly.
+    let ack = runtime
+        .run_turn(
+            TurnRequest {
+                agent_id: HUB_AGENT_ID.into(),
+                session_id: MAIN_SESSION_ID.into(),
+                message: "直派数据专员后脑生成季度报表".into(),
+                images: Vec::new(),
+                model_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(ack.content.contains("数据专员后脑"));
+
+    // Outcome flows directly back to Hub's front brain for owner digest.
+    tokio::time::timeout(std::time::Duration::from_secs(8), hub_digest_received.notified())
+        .await
+        .expect("hub front brain must receive direct-to-back-brain report automatically");
+
+    // Path 2: Hub uses `hub_orchestrate(action="delegate", session_mode="back_brain")` to hit specialist's back brain directly.
+    let del_out = runtime
+        .run_turn(
+            TurnRequest {
+                agent_id: HUB_AGENT_ID.into(),
+                session_id: MAIN_SESSION_ID.into(),
+                message: "同步委派到后脑核对数据表头".into(),
+                images: Vec::new(),
+                model_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        del_out.content.contains("\"session_id\":\"brain-ops\"")
+            || del_out.content.contains("\"session_id\": \"brain-ops\""),
+        "back_brain delegation must execute in target's brain-ops session: {}",
+        del_out.content
+    );
+    assert!(del_out.content.contains("直达后脑委派交付完成"));
+
+    // Crucial invariant: specialist's front brain (`main`) was NEVER interrupted by either direct work dispatch!
+    assert_eq!(
+        specialist_front_touched.load(Ordering::SeqCst),
+        0,
+        "direct-to-back-brain dispatches must NOT interrupt specialist's front-brain conversation"
+    );
+    assert!(
+        specialist_back_sessions_seen.lock().unwrap().len() >= 2,
+        "specialist's back brain must have executed both direct dispatches"
+    );
+}
+
+#[tokio::test]
+async fn feedback_group_closed_loop_reports_dedups_triages_dispatches_back_brain_and_auto_resolves()
+{
+    struct FeedbackLoopMockLlm {
+        hub_triage_wakes: Arc<AtomicUsize>,
+        specialist_fix_done: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl LlmClient for FeedbackLoopMockLlm {
+        async fn complete(
+            &self,
+            req: CompletionRequest,
+            _events: Option<EventSink>,
+            _cancel: Option<&mut watch::Receiver<bool>>,
+        ) -> Result<CompletionResponse, LlmError> {
+            let last_user = req
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == MessageRole::User)
+                .map(|m| m.content.as_str())
+                .unwrap_or("");
+            let has_tool_result = req
+                .messages
+                .iter()
+                .rev()
+                .take_while(|m| m.role != MessageRole::User)
+                .any(|m| m.role == MessageRole::Tool);
+            let agent_id = req.agent_id.as_deref().unwrap_or("");
+
+            // 1. Specialist calls `report_feedback` from its front brain.
+            if agent_id == "specialist-alpha" && last_user.contains("遇到表头编码 bug") {
+                if !has_tool_result {
+                    return Ok(CompletionResponse {
+                        id: "spec-report-fb".into(),
+                        model: req.model,
+                        provider_id: "mock".into(),
+                        tool_calls: vec![
+                            ToolCall {
+                                id: "call_fb_real".into(),
+                                name: "report_feedback".into(),
+                                arguments: json!({
+                                    "action": "report",
+                                    "title": "导出 CSV 中文乱码",
+                                    "detail": "Windows Excel 打开导出 CSV 时中文乱码，缺少 UTF-8 BOM",
+                                    "category": "bug",
+                                    "severity": "p1",
+                                    "fingerprint": "spec:csv-utf8-bom",
+                                    "project": "analytics"
+                                }),
+                            },
+                            ToolCall {
+                                id: "call_fb_dup".into(),
+                                name: "report_feedback".into(),
+                                arguments: json!({
+                                    "action": "report",
+                                    "title": "导出 CSV 中文再次乱码",
+                                    "detail": "重复上报应被 0-Token 去重",
+                                    "category": "bug",
+                                    "severity": "p2",
+                                    "fingerprint": "spec:csv-utf8-bom"
+                                }),
+                            },
+                            ToolCall {
+                                id: "call_fb_noise".into(),
+                                name: "report_feedback".into(),
+                                arguments: json!({
+                                    "action": "report",
+                                    "title": "上游 HTTP 429 Too Many Requests",
+                                    "detail": "瞬时限流噪音应被拦截",
+                                    "category": "bug",
+                                    "severity": "p2"
+                                }),
+                            },
+                        ],
+                        ..Default::default()
+                    });
+                }
+                return Ok(CompletionResponse {
+                    id: "spec-report-ack".into(),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    content: "已把 CSV 乱码问题上报到问题反馈群。".into(),
+                    ..Default::default()
+                });
+            }
+
+            // 2. Hub back brain (`brain-ops`) triages the feedback and dispatches directly to specialist back brain.
+            if agent_id == HUB_AGENT_ID && last_user.contains("问题与优化反馈群 · 新反馈受理") {
+                if !has_tool_result {
+                    self.hub_triage_wakes.fetch_add(1, Ordering::SeqCst);
+                    let fb_id = extract_backtick_id(last_user, "feedback_id: ").unwrap_or_default();
+                    let dir_id =
+                        extract_backtick_id(last_user, "[主脑调度指令 · ").unwrap_or_default();
+                    return Ok(CompletionResponse {
+                        id: "hub-triage-step".into(),
+                        model: req.model,
+                        provider_id: "mock".into(),
+                        tool_calls: vec![
+                            ToolCall {
+                                id: "call_triage".into(),
+                                name: "report_feedback".into(),
+                                arguments: json!({
+                                    "action": "triage",
+                                    "feedback_id": fb_id,
+                                    "triage_level": "L3_ticket",
+                                    "assigned_agent_id": "specialist-alpha",
+                                    "ticket_ref": "PM-401",
+                                    "dispatch_goal": "为 CSV 导出补上 UTF-8 BOM 并补充编码单测",
+                                    "summary": "确认属 L3 代码缺陷，已直派数据专员后脑修复。"
+                                }),
+                            },
+                            ToolCall {
+                                id: "call_triage_dir_done".into(),
+                                name: "directive_report".into(),
+                                arguments: json!({
+                                    "directive_id": dir_id,
+                                    "status": "done",
+                                    "summary": "已完成分诊并直派数据专员后脑修复。"
+                                }),
+                            },
+                        ],
+                        ..Default::default()
+                    });
+                }
+                return Ok(CompletionResponse {
+                    id: "hub-triage-done".into(),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    content: "分诊收口完成。".into(),
+                    ..Default::default()
+                });
+            }
+
+            // 3. Specialist back brain (`brain-ops`) executes fix and calls `directive_report` -> auto-resolves feedback in group!
+            if agent_id == "specialist-alpha" && last_user.contains("[后脑行动指令") {
+                if !has_tool_result {
+                    let dir_id =
+                        extract_backtick_id(last_user, "[后脑行动指令 · ").unwrap_or_default();
+                    self.specialist_fix_done.notify_one();
+                    return Ok(CompletionResponse {
+                        id: "spec-fix-report".into(),
+                        model: req.model,
+                        provider_id: "mock".into(),
+                        tool_calls: vec![ToolCall {
+                            id: "call_fix_done".into(),
+                            name: "directive_report".into(),
+                            arguments: json!({
+                                "directive_id": dir_id,
+                                "status": "done",
+                                "summary": "已为 CSV 导出流首部写入 UTF-8 BOM，单测全绿。",
+                                "artifacts": ["src/export/csv.rs"]
+                            }),
+                        }],
+                        ..Default::default()
+                    });
+                }
+                return Ok(CompletionResponse {
+                    id: "spec-fix-done".into(),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    content: "修复已完成并上报。".into(),
+                    ..Default::default()
+                });
+            }
+
+            Ok(CompletionResponse {
+                id: "fb-fallback".into(),
+                model: req.model,
+                provider_id: "mock".into(),
+                content: "ok".into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    let hub_triage_wakes = Arc::new(AtomicUsize::new(0));
+    let specialist_fix_done = Arc::new(tokio::sync::Notify::new());
+    let (_dir, runtime, _bus, app) = setup_app(Arc::new(FeedbackLoopMockLlm {
+        hub_triage_wakes: hub_triage_wakes.clone(),
+        specialist_fix_done: specialist_fix_done.clone(),
+    }));
+    runtime.set_runtime_mode(astmora_core::runtime::RuntimeMode::ConsumerApp);
+
+    // 1. Built-in 「问题与优化反馈群」 is auto-bootstrapped on startup.
+    let groups_json = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/groups")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let groups_arr = groups_json["groups"]
+        .as_array()
+        .or_else(|| groups_json.as_array())
+        .expect("groups array");
+    assert!(
+        groups_arr
+            .iter()
+            .any(|g| g["id"] == "lgrp_feedback_triage" && g["name"] == "问题与优化反馈群"),
+        "builtin feedback triage group must be seeded automatically: {groups_json}"
+    );
+
+    // 2. Specialist reports real bug + duplicate + 429 noise.
+    let _ = runtime
+        .run_turn(
+            TurnRequest {
+                agent_id: "specialist-alpha".into(),
+                session_id: MAIN_SESSION_ID.into(),
+                message: "我刚才遇到表头编码 bug，帮我上报一下".into(),
+                images: Vec::new(),
+                model_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 3. Wait for full chain: report -> hub/brain-ops triage -> direct to specialist/brain-ops -> auto resolve!
+    tokio::time::timeout(std::time::Duration::from_secs(8), specialist_fix_done.notified())
+        .await
+        .expect("hub brain-ops triage must dispatch fix directly to specialist back brain");
+
+    let mut resolved = false;
+    let mut final_feedback = Value::Null;
+    for _ in 0..50 {
+        let fb = read_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/hub/feedback")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        if fb["items"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .is_some_and(|item| item["status"] == "resolved")
+        {
+            resolved = true;
+            final_feedback = fb;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(resolved, "feedback item must auto-resolve after specialist back-brain reports done");
+    let item = &final_feedback["items"][0];
+    assert_eq!(item["hit_count"], 2, "duplicate report must coalesce into hit_count=2");
+    assert_eq!(item["triage_level"], "L3_ticket");
+    assert_eq!(item["ticket_ref"], "PM-401");
+    assert_eq!(item["assigned_agent_id"], "specialist-alpha");
+    assert!(
+        item["resolution_summary"]
+            .as_str()
+            .unwrap_or("")
+            .contains("UTF-8 BOM")
+    );
+    assert_eq!(
+        hub_triage_wakes.load(Ordering::SeqCst),
+        1,
+        "0-Token dedup + noise filter must ensure hub brain-ops woke up ONLY ONCE"
+    );
+
+    // 4. Verify full transparent timeline in 「问题与优化反馈群」 (report + dedup note + triage + closure).
+    let events_json = read_json(
+        app.oneshot(
+            Request::builder()
+                .uri("/api/groups/lgrp_feedback_triage/events?limit=20")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    let bodies: Vec<String> = events_json["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["body"].as_str().map(ToOwned::to_owned))
+        .collect();
+    assert!(
+        bodies.iter().any(|b| b.contains("导出 CSV 中文乱码")),
+        "missing reported card in group timeline: {bodies:?}"
+    );
+    assert!(
+        bodies.iter().any(|b| b.contains("累计复发 **2 次**")),
+        "missing dedup count note in group timeline: {bodies:?}"
+    );
+    assert!(
+        bodies.iter().any(|b| b.contains("中枢后台已分诊") && b.contains("PM-401")),
+        "missing hub triage reply in group timeline: {bodies:?}"
+    );
+    assert!(
+        bodies.iter().any(|b| b.contains("反馈已结案") && b.contains("src/export/csv.rs")),
+        "missing automatic closure reply in group timeline: {bodies:?}"
+    );
 }

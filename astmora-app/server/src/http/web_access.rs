@@ -1,8 +1,9 @@
 use axum::{
-    extract::{Extension, Request},
+    extract::{Extension, Path, Query, Request},
     http::StatusCode,
     Json,
 };
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::{
@@ -52,4 +53,64 @@ pub async fn update_web_access(
     Ok(Json(
         serde_json::to_value(view).unwrap_or_else(|_| json!({})),
     ))
+}
+
+pub async fn list_web_access_sessions(
+    Extension(web_access): Extension<ServerWebAccess>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !is_true_local_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "Web 浏览器会话列表仅允许本机原生客户端 (CLI / TUI / 桌面端) 查看",
+        ));
+    }
+    let sessions = web_access.list_sessions().await;
+    Ok(Json(json!({ "sessions": sessions })))
+}
+
+pub async fn revoke_web_access_session(
+    Extension(web_access): Extension<ServerWebAccess>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !is_true_local_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "下线浏览器会话仅允许本机原生客户端 (CLI / TUI / 桌面端) 操作",
+        ));
+    }
+    let revoked = web_access.revoke_session(&id).await;
+    let sessions = web_access.list_sessions().await;
+    Ok(Json(json!({
+        "ok": true,
+        "revoked": revoked,
+        "sessions": sessions,
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct RevokeAllQuery {
+    #[serde(default)]
+    pub include_desktop: bool,
+}
+
+pub async fn revoke_all_web_access_sessions(
+    Extension(web_access): Extension<ServerWebAccess>,
+    Query(query): Query<RevokeAllQuery>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !is_true_local_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "批量下线浏览器会话仅允许本机原生客户端 (CLI / TUI / 桌面端) 操作",
+        ));
+    }
+    let revoked_count = web_access.revoke_all_sessions(query.include_desktop).await;
+    let sessions = web_access.list_sessions().await;
+    Ok(Json(json!({
+        "ok": true,
+        "revoked_count": revoked_count,
+        "sessions": sessions,
+    })))
 }

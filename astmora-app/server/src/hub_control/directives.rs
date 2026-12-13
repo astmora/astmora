@@ -6,11 +6,23 @@ use uuid::Uuid;
 
 #[cfg(test)]
 use crate::domain::open_shared_in_memory;
-use crate::domain::{DomainError, HubBrainRole, SharedSqlite};
+use crate::domain::{DomainError, HubBrainRole, SharedSqlite, HUB_AGENT_ID};
+
+fn default_hub_agent_id() -> String {
+    HUB_AGENT_ID.to_owned()
+}
+
+fn normalize_agent_id(raw: Option<&str>) -> String {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(HUB_AGENT_ID)
+        .to_owned()
+}
 
 const DIRECTIVES_SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS hub_directives (
     id              TEXT PRIMARY KEY,
+    agent_id        TEXT NOT NULL DEFAULT 'intelligence-hub',
     target_brain    TEXT NOT NULL,
     title           TEXT NOT NULL,
     goal            TEXT NOT NULL,
@@ -35,6 +47,7 @@ CREATE INDEX IF NOT EXISTS idx_hub_directives_status
 
 CREATE TABLE IF NOT EXISTS hub_main_events (
     id              TEXT PRIMARY KEY,
+    agent_id        TEXT NOT NULL DEFAULT 'intelligence-hub',
     kind            TEXT NOT NULL,
     source_brain    TEXT NOT NULL DEFAULT '',
     directive_id    TEXT NOT NULL DEFAULT '',
@@ -50,6 +63,47 @@ CREATE TABLE IF NOT EXISTS hub_main_events (
 CREATE INDEX IF NOT EXISTS idx_hub_main_events_status
     ON hub_main_events (status, created_at ASC);
 "#;
+
+fn table_has_column(conn: &Connection, table: &str, col: &str) -> Result<bool, DomainError> {
+    let sql = format!("PRAGMA table_info({table})");
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| DomainError::Storage(format!("inspect {table} columns: {e}")))?;
+    let cols = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| DomainError::Storage(format!("query {table} columns: {e}")))?;
+    for c in cols.flatten() {
+        if c == col {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn ensure_multi_agent_columns(conn: &Connection) -> Result<(), DomainError> {
+    if !table_has_column(conn, "hub_directives", "agent_id")? {
+        conn.execute(
+            "ALTER TABLE hub_directives ADD COLUMN agent_id TEXT NOT NULL DEFAULT 'intelligence-hub'",
+            [],
+        )
+        .map_err(|e| DomainError::Storage(format!("migrate hub_directives.agent_id: {e}")))?;
+    }
+    if !table_has_column(conn, "hub_main_events", "agent_id")? {
+        conn.execute(
+            "ALTER TABLE hub_main_events ADD COLUMN agent_id TEXT NOT NULL DEFAULT 'intelligence-hub'",
+            [],
+        )
+        .map_err(|e| DomainError::Storage(format!("migrate hub_main_events.agent_id: {e}")))?;
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_hub_directives_agent_claim
+            ON hub_directives (agent_id, target_brain, status, priority DESC, created_at ASC);
+         CREATE INDEX IF NOT EXISTS idx_hub_main_events_agent_status
+            ON hub_main_events (agent_id, status, created_at ASC);",
+    )
+    .map_err(|e| DomainError::Storage(format!("create multi-agent directive indexes: {e}")))?;
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -185,6 +239,8 @@ impl MainEventStatus {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HubDirectiveRecord {
     pub id: String,
+    #[serde(default = "default_hub_agent_id")]
+    pub agent_id: String,
     pub target_brain: String,
     pub title: String,
     pub goal: String,
@@ -203,6 +259,8 @@ pub struct HubDirectiveRecord {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct CreateDirectiveInput {
+    #[serde(default)]
+    pub agent_id: Option<String>,
     pub target_brain: String,
     pub title: String,
     pub goal: String,
@@ -217,6 +275,8 @@ pub struct CreateDirectiveInput {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MainEventRecord {
     pub id: String,
+    #[serde(default = "default_hub_agent_id")]
+    pub agent_id: String,
     pub kind: MainEventKind,
     pub source_brain: String,
     pub directive_id: String,
@@ -231,6 +291,7 @@ pub struct MainEventRecord {
 
 #[derive(Clone, Debug)]
 pub struct EnqueueMainEventInput {
+    pub agent_id: String,
     pub kind: MainEventKind,
     pub source_brain: String,
     pub directive_id: String,
@@ -251,6 +312,7 @@ impl DirectiveStore {
             let conn = db.lock().map_err(|_| DomainError::Storage("sqlite lock poisoned".into()))?;
             conn.execute_batch(DIRECTIVES_SCHEMA_SQL)
                 .map_err(|e| DomainError::Storage(format!("init hub_directives schema: {e}")))?;
+            ensure_multi_agent_columns(&conn)?;
         }
         Ok(Self { db })
     }
@@ -261,6 +323,7 @@ impl DirectiveStore {
     }
 
     pub fn enqueue_directive(&self, input: CreateDirectiveInput) -> Result<HubDirectiveRecord, String> {
+        let agent_id = normalize_agent_id(input.agent_id.as_deref());
         let brain = input.target_brain.trim();
         let canonical_brain = HubBrainRole::from_session_id(brain)
             .map(HubBrainRole::session_id)
@@ -293,11 +356,11 @@ impl DirectiveStore {
         let conn = self.db.lock().map_err(|_| "sqlite lock poisoned".to_owned())?;
         conn.execute(
             "INSERT INTO hub_directives (
-                id, target_brain, title, goal, context_json, priority, source,
+                id, agent_id, target_brain, title, goal, context_json, priority, source,
                 status, result_summary, artifacts_json, last_error,
                 created_at, started_at, finished_at, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'queued', '', '[]', '', ?8, NULL, NULL, ?8)",
-            params![id, canonical_brain, title, goal, context_json, priority, source, now],
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', '', '[]', '', ?9, NULL, NULL, ?9)",
+            params![id, agent_id, canonical_brain, title, goal, context_json, priority, source, now],
         )
         .map_err(|e| format!("insert hub directive: {e}"))?;
 
@@ -305,24 +368,53 @@ impl DirectiveStore {
             .ok_or_else(|| "inserted directive missing".to_owned())
     }
 
+    pub fn list_agents_with_queued_directives(&self) -> Result<Vec<(String, String)>, String> {
+        let conn = self.db.lock().map_err(|_| "sqlite lock poisoned".to_owned())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT agent_id, target_brain
+                 FROM hub_directives
+                 WHERE status = 'queued'
+                 ORDER BY CASE WHEN agent_id = ?1 THEN 0 ELSE 1 END, agent_id ASC",
+            )
+            .map_err(|e| format!("prepare list_agents_with_queued_directives: {e}"))?;
+        let rows = stmt
+            .query_map(params![HUB_AGENT_ID], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|e| format!("query list_agents_with_queued_directives: {e}"))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| format!("decode queued agent_brain: {e}"))?);
+        }
+        Ok(out)
+    }
+
     pub fn claim_next_for_brain(&self, brain_sid: &str) -> Result<Option<HubDirectiveRecord>, String> {
+        self.claim_next_for_agent_brain(HUB_AGENT_ID, brain_sid)
+    }
+
+    pub fn claim_next_for_agent_brain(
+        &self,
+        agent_id: &str,
+        brain_sid: &str,
+    ) -> Result<Option<HubDirectiveRecord>, String> {
         let Some(role) = HubBrainRole::from_session_id(brain_sid) else {
             return Ok(None);
         };
+        let aid = normalize_agent_id(Some(agent_id));
         let canonical = role.session_id();
         let now = Utc::now().to_rfc3339();
         let conn = self.db.lock().map_err(|_| "sqlite lock poisoned".to_owned())?;
         let next_id: Option<String> = conn
             .query_row(
                 "SELECT id FROM hub_directives
-                 WHERE target_brain = ?1 AND status = 'queued'
+                 WHERE agent_id = ?1 AND target_brain = ?2 AND status = 'queued'
                  ORDER BY priority DESC, created_at ASC
                  LIMIT 1",
-                params![canonical],
+                params![aid, canonical],
                 |row| row.get(0),
             )
             .optional()
-            .map_err(|e| format!("select next directive for {canonical}: {e}"))?;
+            .map_err(|e| format!("select next directive for {aid}/{canonical}: {e}"))?;
         let Some(id) = next_id else {
             return Ok(None);
         };
@@ -351,6 +443,20 @@ impl DirectiveStore {
         status: Option<&str>,
         limit: usize,
     ) -> Result<Vec<HubDirectiveRecord>, String> {
+        self.list_directives_for_agent(Some(HUB_AGENT_ID), target_brain, status, limit)
+    }
+
+    pub fn list_directives_for_agent(
+        &self,
+        agent_id: Option<&str>,
+        target_brain: Option<&str>,
+        status: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<HubDirectiveRecord>, String> {
+        let aid = agent_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         let brain = target_brain
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -370,18 +476,19 @@ impl DirectiveStore {
         let conn = self.db.lock().map_err(|_| "sqlite lock poisoned".to_owned())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, target_brain, title, goal, context_json, priority, source,
+                "SELECT id, agent_id, target_brain, title, goal, context_json, priority, source,
                         status, result_summary, artifacts_json, last_error,
                         created_at, started_at, finished_at, updated_at
                  FROM hub_directives
-                 WHERE (?1 IS NULL OR target_brain = ?1)
-                   AND (?2 IS NULL OR status = ?2)
+                 WHERE (?1 IS NULL OR agent_id = ?1)
+                   AND (?2 IS NULL OR target_brain = ?2)
+                   AND (?3 IS NULL OR status = ?3)
                  ORDER BY updated_at DESC, created_at DESC
-                 LIMIT ?3",
+                 LIMIT ?4",
             )
             .map_err(|e| format!("prepare list_directives: {e}"))?;
         let rows = stmt
-            .query_map(params![brain, st, lim], row_to_directive)
+            .query_map(params![aid, brain, st, lim], row_to_directive)
             .map_err(|e| format!("query list_directives: {e}"))?;
         let mut out = Vec::new();
         for r in rows {
@@ -391,20 +498,32 @@ impl DirectiveStore {
     }
 
     pub fn list_active_directives(&self) -> Result<Vec<HubDirectiveRecord>, String> {
+        self.list_active_directives_for_agent(Some(HUB_AGENT_ID))
+    }
+
+    pub fn list_active_directives_for_agent(
+        &self,
+        agent_id: Option<&str>,
+    ) -> Result<Vec<HubDirectiveRecord>, String> {
+        let aid = agent_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         let conn = self.db.lock().map_err(|_| "sqlite lock poisoned".to_owned())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, target_brain, title, goal, context_json, priority, source,
+                "SELECT id, agent_id, target_brain, title, goal, context_json, priority, source,
                         status, result_summary, artifacts_json, last_error,
                         created_at, started_at, finished_at, updated_at
                  FROM hub_directives
-                 WHERE status IN ('queued', 'running', 'waiting_decision')
+                 WHERE (?1 IS NULL OR agent_id = ?1)
+                   AND status IN ('queued', 'running', 'waiting_decision')
                  ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'waiting_decision' THEN 1 ELSE 2 END,
                           priority DESC, created_at ASC",
             )
             .map_err(|e| format!("prepare list_active_directives: {e}"))?;
         let rows = stmt
-            .query_map([], row_to_directive)
+            .query_map(params![aid], row_to_directive)
             .map_err(|e| format!("query list_active_directives: {e}"))?;
         let mut out = Vec::new();
         for r in rows {
@@ -414,15 +533,20 @@ impl DirectiveStore {
     }
 
     pub fn count_queued_for_brain(&self, brain_sid: &str) -> usize {
+        self.count_queued_for_agent_brain(HUB_AGENT_ID, brain_sid)
+    }
+
+    pub fn count_queued_for_agent_brain(&self, agent_id: &str, brain_sid: &str) -> usize {
         let Some(role) = HubBrainRole::from_session_id(brain_sid) else {
             return 0;
         };
+        let aid = normalize_agent_id(Some(agent_id));
         let Ok(conn) = self.db.lock() else {
             return 0;
         };
         conn.query_row(
-            "SELECT COUNT(*) FROM hub_directives WHERE target_brain = ?1 AND status = 'queued'",
-            params![role.session_id()],
+            "SELECT COUNT(*) FROM hub_directives WHERE agent_id = ?1 AND target_brain = ?2 AND status = 'queued'",
+            params![aid, role.session_id()],
             |row| row.get::<_, i64>(0),
         )
         .unwrap_or(0)
@@ -506,20 +630,30 @@ impl DirectiveStore {
         brain_sid: &str,
         reason: &str,
     ) -> Result<Vec<HubDirectiveRecord>, String> {
+        self.cancel_active_for_agent_brain(HUB_AGENT_ID, brain_sid, reason)
+    }
+
+    pub fn cancel_active_for_agent_brain(
+        &self,
+        agent_id: &str,
+        brain_sid: &str,
+        reason: &str,
+    ) -> Result<Vec<HubDirectiveRecord>, String> {
+        let aid = normalize_agent_id(Some(agent_id));
         let canonical = HubBrainRole::from_session_id(brain_sid)
             .map(HubBrainRole::session_id)
-            .ok_or_else(|| format!("invalid hub brain session id `{brain_sid}`"))?;
+            .ok_or_else(|| format!("invalid back brain session id `{brain_sid}`"))?;
         let conn = self.db.lock().map_err(|_| "sqlite lock poisoned".to_owned())?;
         let mut stmt = conn
             .prepare(
                 "SELECT id FROM hub_directives
-                 WHERE target_brain = ?1 AND status IN ('queued', 'running', 'waiting_decision')
+                 WHERE agent_id = ?1 AND target_brain = ?2 AND status IN ('queued', 'running', 'waiting_decision')
                  ORDER BY updated_at DESC",
             )
-            .map_err(|e| format!("list active for brain {canonical}: {e}"))?;
+            .map_err(|e| format!("list active for brain {aid}/{canonical}: {e}"))?;
         let ids: Vec<String> = stmt
-            .query_map(params![canonical], |row| row.get::<_, String>(0))
-            .map_err(|e| format!("query active for brain {canonical}: {e}"))?
+            .query_map(params![aid, canonical], |row| row.get::<_, String>(0))
+            .map_err(|e| format!("query active for brain {aid}/{canonical}: {e}"))?
             .flatten()
             .collect();
         drop(stmt);
@@ -534,11 +668,11 @@ impl DirectiveStore {
         };
         conn.execute(
             "UPDATE hub_directives
-             SET status = 'cancelled', last_error = ?2, finished_at = ?3, updated_at = ?3
-             WHERE target_brain = ?1 AND status IN ('queued', 'running', 'waiting_decision')",
-            params![canonical, why, now],
+             SET status = 'cancelled', last_error = ?3, finished_at = ?4, updated_at = ?4
+             WHERE agent_id = ?1 AND target_brain = ?2 AND status IN ('queued', 'running', 'waiting_decision')",
+            params![aid, canonical, why, now],
         )
-        .map_err(|e| format!("cancel active for brain {canonical}: {e}"))?;
+        .map_err(|e| format!("cancel active for brain {aid}/{canonical}: {e}"))?;
         let mut cancelled = Vec::with_capacity(ids.len());
         for id in ids {
             if let Some(rec) = get_directive_locked(&conn, &id)? {
@@ -551,18 +685,90 @@ impl DirectiveStore {
     pub fn recover_interrupted_on_startup(&self) -> Result<usize, String> {
         let now = Utc::now().to_rfc3339();
         let conn = self.db.lock().map_err(|_| "sqlite lock poisoned".to_owned())?;
-        let updated = conn
-            .execute(
-                "UPDATE hub_directives
-                 SET status = 'failed',
-                     last_error = 'interrupted_on_restart',
-                     finished_at = ?1,
-                     updated_at = ?1
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, agent_id, target_brain, title, source, result_summary
+                 FROM hub_directives
                  WHERE status = 'running'",
-                params![now],
             )
-            .map_err(|e| format!("recover running directives: {e}"))?;
-        Ok(updated)
+            .map_err(|e| format!("query interrupted running directives: {e}"))?;
+        let interrupted: Vec<(String, String, String, String, String, String)> = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            })
+            .map_err(|e| format!("read interrupted running directives: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("decode interrupted running directives: {e}"))?;
+        drop(stmt);
+
+        if interrupted.is_empty() {
+            return Ok(0);
+        }
+
+        let mut recovered = 0usize;
+        for (id, agent_id, target_brain, title, source, existing_summary) in interrupted {
+            let is_idempotent_restart_recovery = matches!(
+                source.trim(),
+                "restart_callback_replay" | "restart_delegation_recovery"
+            );
+            if is_idempotent_restart_recovery {
+                let rows = conn
+                    .execute(
+                        "UPDATE hub_directives
+                         SET status = 'queued',
+                             started_at = NULL,
+                             updated_at = ?2
+                         WHERE id = ?1 AND status = 'running'",
+                        params![id, now],
+                    )
+                    .map_err(|e| format!("requeue interrupted recovery directive {id}: {e}"))?;
+                recovered += rows;
+            } else {
+                let summary = if existing_summary.trim().is_empty() {
+                    format!("服务重启导致后台指令「{title}」中断（interrupted_on_restart）。")
+                } else {
+                    existing_summary
+                };
+                let rows = conn
+                    .execute(
+                        "UPDATE hub_directives
+                         SET status = 'failed',
+                             result_summary = ?2,
+                             last_error = 'interrupted_on_restart',
+                             finished_at = ?3,
+                             updated_at = ?3
+                         WHERE id = ?1 AND status = 'running'",
+                        params![id, summary, now],
+                    )
+                    .map_err(|e| format!("fail interrupted directive {id}: {e}"))?;
+                if rows > 0 {
+                    recovered += rows;
+                    let evt_id = format!("evt_{}", &Uuid::new_v4().simple().to_string()[..12]);
+                    let payload_json = json!({
+                        "status": "failed",
+                        "error": "interrupted_on_restart",
+                        "source": source,
+                    })
+                    .to_string();
+                    conn.execute(
+                        "INSERT INTO hub_main_events (
+                            id, agent_id, kind, source_brain, directive_id, title, summary,
+                            payload_json, severity, status, created_at, digested_at
+                        ) VALUES (?1, ?2, 'directive_failed', ?3, ?4, ?5, ?6, ?7, 'normal', 'pending', ?8, NULL)",
+                        params![evt_id, agent_id, target_brain, id, title, summary, payload_json, now],
+                    )
+                    .map_err(|e| format!("enqueue main event for interrupted directive {id}: {e}"))?;
+                }
+            }
+        }
+        Ok(recovered)
     }
 
     pub fn enqueue_main_event(
@@ -571,16 +777,18 @@ impl DirectiveStore {
     ) -> Result<MainEventRecord, String> {
         let now = Utc::now().to_rfc3339();
         let id = format!("evt_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let agent_id = normalize_agent_id(Some(&input.agent_id));
         let payload_json =
             serde_json::to_string(&input.payload).unwrap_or_else(|_| "{}".to_owned());
         let conn = self.db.lock().map_err(|_| "sqlite lock poisoned".to_owned())?;
         conn.execute(
             "INSERT INTO hub_main_events (
-                id, kind, source_brain, directive_id, title, summary,
+                id, agent_id, kind, source_brain, directive_id, title, summary,
                 payload_json, severity, status, created_at, digested_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, NULL)",
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', ?10, NULL)",
             params![
                 id,
+                agent_id,
                 input.kind.as_str(),
                 input.source_brain.trim(),
                 input.directive_id.trim(),
@@ -602,6 +810,20 @@ impl DirectiveStore {
         include_silent: bool,
         limit: usize,
     ) -> Result<Vec<MainEventRecord>, String> {
+        self.list_main_events_for_agent(Some(HUB_AGENT_ID), status, include_silent, limit)
+    }
+
+    pub fn list_main_events_for_agent(
+        &self,
+        agent_id: Option<&str>,
+        status: Option<&str>,
+        include_silent: bool,
+        limit: usize,
+    ) -> Result<Vec<MainEventRecord>, String> {
+        let aid = agent_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         let st = status
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -610,17 +832,18 @@ impl DirectiveStore {
         let conn = self.db.lock().map_err(|_| "sqlite lock poisoned".to_owned())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, kind, source_brain, directive_id, title, summary,
+                "SELECT id, agent_id, kind, source_brain, directive_id, title, summary,
                         payload_json, severity, status, created_at, digested_at
                  FROM hub_main_events
-                 WHERE (?1 IS NULL OR status = ?1)
-                   AND (?2 = 1 OR severity != 'silent')
+                 WHERE (?1 IS NULL OR agent_id = ?1)
+                   AND (?2 IS NULL OR status = ?2)
+                   AND (?3 = 1 OR severity != 'silent')
                  ORDER BY created_at DESC
-                 LIMIT ?3",
+                 LIMIT ?4",
             )
             .map_err(|e| format!("prepare list_main_events: {e}"))?;
         let rows = stmt
-            .query_map(params![st, i64::from(include_silent), lim], row_to_main_event)
+            .query_map(params![aid, st, i64::from(include_silent), lim], row_to_main_event)
             .map_err(|e| format!("query list_main_events: {e}"))?;
         let mut out = Vec::new();
         for r in rows {
@@ -630,21 +853,54 @@ impl DirectiveStore {
     }
 
     pub fn count_pending_main_events(&self) -> usize {
+        self.count_pending_main_events_for_agent(HUB_AGENT_ID)
+    }
+
+    pub fn count_pending_main_events_for_agent(&self, agent_id: &str) -> usize {
+        let aid = normalize_agent_id(Some(agent_id));
         let Ok(conn) = self.db.lock() else {
             return 0;
         };
         conn.query_row(
-            "SELECT COUNT(*) FROM hub_main_events WHERE status = 'pending' AND severity != 'silent'",
-            [],
+            "SELECT COUNT(*) FROM hub_main_events WHERE agent_id = ?1 AND status = 'pending' AND severity != 'silent'",
+            params![aid],
             |row| row.get::<_, i64>(0),
         )
         .unwrap_or(0)
         .max(0) as usize
     }
 
+    pub fn list_agents_with_pending_main_events(&self) -> Result<Vec<String>, String> {
+        let conn = self.db.lock().map_err(|_| "sqlite lock poisoned".to_owned())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT agent_id
+                 FROM hub_main_events
+                 WHERE status = 'pending' AND severity != 'silent'
+                 ORDER BY CASE WHEN agent_id = ?1 THEN 0 ELSE 1 END, agent_id ASC",
+            )
+            .map_err(|e| format!("prepare list_agents_with_pending_main_events: {e}"))?;
+        let rows = stmt
+            .query_map(params![HUB_AGENT_ID], |row| row.get::<_, String>(0))
+            .map_err(|e| format!("query list_agents_with_pending_main_events: {e}"))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| format!("decode pending event agent_id: {e}"))?);
+        }
+        Ok(out)
+    }
+
     pub fn pending_digest_stats(
         &self,
     ) -> Result<(usize, bool, Option<DateTime<Utc>>, Option<DateTime<Utc>>), String> {
+        self.pending_digest_stats_for_agent(HUB_AGENT_ID)
+    }
+
+    pub fn pending_digest_stats_for_agent(
+        &self,
+        agent_id: &str,
+    ) -> Result<(usize, bool, Option<DateTime<Utc>>, Option<DateTime<Utc>>), String> {
+        let aid = normalize_agent_id(Some(agent_id));
         let conn = self.db.lock().map_err(|_| "sqlite lock poisoned".to_owned())?;
         let (count, urgent_hits, oldest_raw, newest_raw): (
             i64,
@@ -658,11 +914,11 @@ impl DirectiveStore {
                         MIN(created_at),
                         MAX(created_at)
                  FROM hub_main_events
-                 WHERE status = 'pending' AND severity != 'silent'",
-                [],
+                 WHERE agent_id = ?1 AND status = 'pending' AND severity != 'silent'",
+                params![aid],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
-            .map_err(|e| format!("query pending_digest_stats: {e}"))?;
+            .map_err(|e| format!("query pending_digest_stats({aid}): {e}"))?;
         let parse_dt = |raw: Option<String>| {
             raw.and_then(|s| {
                 DateTime::parse_from_rfc3339(&s)
@@ -684,23 +940,32 @@ impl DirectiveStore {
         &self,
         limit: usize,
     ) -> Result<(Vec<MainEventRecord>, Vec<MainEventRecord>), String> {
+        self.claim_pending_main_events_for_agent(HUB_AGENT_ID, limit)
+    }
+
+    pub fn claim_pending_main_events_for_agent(
+        &self,
+        agent_id: &str,
+        limit: usize,
+    ) -> Result<(Vec<MainEventRecord>, Vec<MainEventRecord>), String> {
+        let aid = normalize_agent_id(Some(agent_id));
         let lim = limit.clamp(1, 50) as i64;
         let now = Utc::now().to_rfc3339();
         let conn = self.db.lock().map_err(|_| "sqlite lock poisoned".to_owned())?;
 
-        // 1. Collect and immediately resolve pending `silent` context notes so they don't accumulate.
+        // 1. Collect and immediately resolve pending `silent` context notes for this agent.
         let mut silent_stmt = conn
             .prepare(
-                "SELECT id, kind, source_brain, directive_id, title, summary,
+                "SELECT id, agent_id, kind, source_brain, directive_id, title, summary,
                         payload_json, severity, status, created_at, digested_at
                  FROM hub_main_events
-                 WHERE status = 'pending' AND severity = 'silent'
+                 WHERE agent_id = ?1 AND status = 'pending' AND severity = 'silent'
                  ORDER BY created_at ASC
-                 LIMIT ?1",
+                 LIMIT ?2",
             )
             .map_err(|e| format!("prepare silent events: {e}"))?;
         let silent_notes: Vec<MainEventRecord> = silent_stmt
-            .query_map(params![lim], row_to_main_event)
+            .query_map(params![aid, lim], row_to_main_event)
             .map_err(|e| format!("query silent events: {e}"))?
             .filter_map(Result::ok)
             .collect();
@@ -712,19 +977,19 @@ impl DirectiveStore {
             );
         }
 
-        // 2. Claim up to `limit` non-silent pending events into `digesting`.
+        // 2. Claim up to `limit` non-silent pending events into `digesting` for this agent.
         let mut pending_stmt = conn
             .prepare(
-                "SELECT id, kind, source_brain, directive_id, title, summary,
+                "SELECT id, agent_id, kind, source_brain, directive_id, title, summary,
                         payload_json, severity, status, created_at, digested_at
                  FROM hub_main_events
-                 WHERE status = 'pending' AND severity != 'silent'
+                 WHERE agent_id = ?1 AND status = 'pending' AND severity != 'silent'
                  ORDER BY CASE severity WHEN 'urgent' THEN 0 ELSE 1 END, created_at ASC
-                 LIMIT ?1",
+                 LIMIT ?2",
             )
             .map_err(|e| format!("prepare claim pending main events: {e}"))?;
         let mut claimed: Vec<MainEventRecord> = pending_stmt
-            .query_map(params![lim], row_to_main_event)
+            .query_map(params![aid, lim], row_to_main_event)
             .map_err(|e| format!("query pending main events: {e}"))?
             .filter_map(Result::ok)
             .collect();
@@ -800,45 +1065,47 @@ impl DirectiveStore {
 }
 
 fn row_to_directive(row: &rusqlite::Row<'_>) -> rusqlite::Result<HubDirectiveRecord> {
-    let ctx_raw: String = row.get(4)?;
-    let st_raw: String = row.get(7)?;
-    let art_raw: String = row.get(9)?;
+    let ctx_raw: String = row.get(5)?;
+    let st_raw: String = row.get(8)?;
+    let art_raw: String = row.get(10)?;
     Ok(HubDirectiveRecord {
         id: row.get(0)?,
-        target_brain: row.get(1)?,
-        title: row.get(2)?,
-        goal: row.get(3)?,
+        agent_id: row.get(1)?,
+        target_brain: row.get(2)?,
+        title: row.get(3)?,
+        goal: row.get(4)?,
         context: serde_json::from_str(&ctx_raw).unwrap_or_else(|_| json!({})),
-        priority: row.get(5)?,
-        source: row.get(6)?,
+        priority: row.get(6)?,
+        source: row.get(7)?,
         status: DirectiveStatus::parse(&st_raw).unwrap_or(DirectiveStatus::Queued),
-        result_summary: row.get(8)?,
+        result_summary: row.get(9)?,
         artifacts: serde_json::from_str(&art_raw).unwrap_or_default(),
-        last_error: row.get(10)?,
-        created_at: row.get(11)?,
-        started_at: row.get(12)?,
-        finished_at: row.get(13)?,
-        updated_at: row.get(14)?,
+        last_error: row.get(11)?,
+        created_at: row.get(12)?,
+        started_at: row.get(13)?,
+        finished_at: row.get(14)?,
+        updated_at: row.get(15)?,
     })
 }
 
 fn row_to_main_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<MainEventRecord> {
-    let kind_raw: String = row.get(1)?;
-    let payload_raw: String = row.get(6)?;
-    let sev_raw: String = row.get(7)?;
-    let st_raw: String = row.get(8)?;
+    let kind_raw: String = row.get(2)?;
+    let payload_raw: String = row.get(7)?;
+    let sev_raw: String = row.get(8)?;
+    let st_raw: String = row.get(9)?;
     Ok(MainEventRecord {
         id: row.get(0)?,
+        agent_id: row.get(1)?,
         kind: MainEventKind::parse(&kind_raw),
-        source_brain: row.get(2)?,
-        directive_id: row.get(3)?,
-        title: row.get(4)?,
-        summary: row.get(5)?,
+        source_brain: row.get(3)?,
+        directive_id: row.get(4)?,
+        title: row.get(5)?,
+        summary: row.get(6)?,
         payload: serde_json::from_str(&payload_raw).unwrap_or_else(|_| json!({})),
         severity: MainEventSeverity::parse(&sev_raw),
         status: MainEventStatus::parse(&st_raw),
-        created_at: row.get(9)?,
-        digested_at: row.get(10)?,
+        created_at: row.get(10)?,
+        digested_at: row.get(11)?,
     })
 }
 
@@ -847,7 +1114,7 @@ fn get_directive_locked(
     id: &str,
 ) -> Result<Option<HubDirectiveRecord>, String> {
     conn.query_row(
-        "SELECT id, target_brain, title, goal, context_json, priority, source,
+        "SELECT id, agent_id, target_brain, title, goal, context_json, priority, source,
                 status, result_summary, artifacts_json, last_error,
                 created_at, started_at, finished_at, updated_at
          FROM hub_directives WHERE id = ?1",
@@ -863,7 +1130,7 @@ fn get_main_event_locked(
     id: &str,
 ) -> Result<Option<MainEventRecord>, String> {
     conn.query_row(
-        "SELECT id, kind, source_brain, directive_id, title, summary,
+        "SELECT id, agent_id, kind, source_brain, directive_id, title, summary,
                 payload_json, severity, status, created_at, digested_at
          FROM hub_main_events WHERE id = ?1",
         params![id],
@@ -942,16 +1209,46 @@ mod tests {
             .unwrap();
         assert_eq!(idempotent.status, DirectiveStatus::Done);
 
+        // Enqueue and claim an idempotent #87 restart-recovery directive as well; if another
+        // restart hits mid-flight, it must requeue rather than vanish behind its 24h replay marker.
+        let replay_dir = store
+            .enqueue_directive(CreateDirectiveInput {
+                target_brain: BRAIN_OPS_SESSION_ID.into(),
+                title: "重启丢失委派恢复".into(),
+                goal: "replay aborted delegation".into(),
+                priority: Some(90),
+                source: Some("restart_delegation_recovery".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let claimed_replay = store
+            .claim_next_for_brain(BRAIN_OPS_SESSION_ID)
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed_replay.id, replay_dir.id);
+
         // Claim second directive and test startup restart recovery.
         let claimed2 = store
             .claim_next_for_brain(BRAIN_OPS_SESSION_ID)
             .unwrap()
             .unwrap();
         assert_eq!(claimed2.id, low.id);
-        assert_eq!(store.recover_interrupted_on_startup().unwrap(), 1);
+        assert_eq!(store.recover_interrupted_on_startup().unwrap(), 2);
         let recovered = store.get_directive(&low.id).unwrap().unwrap();
         assert_eq!(recovered.status, DirectiveStatus::Failed);
         assert_eq!(recovered.last_error, "interrupted_on_restart");
+
+        // Regular interrupted directive emits a pending `DirectiveFailed` inbox event so `main`
+        // and the user are informed instead of silently losing the work.
+        let pending_events = store.list_main_events(Some("pending"), true, 10).unwrap();
+        assert_eq!(pending_events.len(), 1);
+        assert_eq!(pending_events[0].kind, MainEventKind::DirectiveFailed);
+        assert_eq!(pending_events[0].directive_id, low.id);
+
+        // Idempotent restart-recovery directive is requeued cleanly for immediate execution.
+        let requeued = store.get_directive(&replay_dir.id).unwrap().unwrap();
+        assert_eq!(requeued.status, DirectiveStatus::Queued);
+        assert!(requeued.started_at.is_none());
     }
 
     #[test]
@@ -959,6 +1256,7 @@ mod tests {
         let store = DirectiveStore::open_in_memory().unwrap();
         let silent = store
             .enqueue_main_event(EnqueueMainEventInput {
+                agent_id: HUB_AGENT_ID.into(),
                 kind: MainEventKind::UserBrainChat,
                 source_brain: BRAIN_OPS_SESSION_ID.into(),
                 directive_id: String::new(),
@@ -972,6 +1270,7 @@ mod tests {
 
         let normal = store
             .enqueue_main_event(EnqueueMainEventInput {
+                agent_id: HUB_AGENT_ID.into(),
                 kind: MainEventKind::DirectiveDone,
                 source_brain: BRAIN_OPS_SESSION_ID.into(),
                 directive_id: "dir_1".into(),
@@ -983,6 +1282,7 @@ mod tests {
             .unwrap();
         let urgent = store
             .enqueue_main_event(EnqueueMainEventInput {
+                agent_id: HUB_AGENT_ID.into(),
                 kind: MainEventKind::DecisionNeeded,
                 source_brain: BRAIN_OPS_SESSION_ID.into(),
                 directive_id: "dir_2".into(),
@@ -1015,5 +1315,95 @@ mod tests {
         let ids2: Vec<String> = reclaimed.iter().map(|e| e.id.clone()).collect();
         store.mark_main_events_digested(&ids2).unwrap();
         assert_eq!(store.count_pending_main_events(), 0);
+    }
+
+    #[test]
+    fn multi_agent_directives_and_events_stay_isolated_and_migrate_legacy_tables() {
+        // 1. Verify legacy tables without `agent_id` migrate losslessly on open.
+        let db = open_shared_in_memory().unwrap();
+        {
+            let conn = db.lock().unwrap();
+            conn.execute_batch(
+                "CREATE TABLE hub_directives (
+                    id TEXT PRIMARY KEY,
+                    target_brain TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    goal TEXT NOT NULL,
+                    context_json TEXT NOT NULL DEFAULT '{}',
+                    priority INTEGER NOT NULL DEFAULT 50,
+                    source TEXT NOT NULL DEFAULT 'main',
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    result_summary TEXT NOT NULL DEFAULT '',
+                    artifacts_json TEXT NOT NULL DEFAULT '[]',
+                    last_error TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    started_at TEXT,
+                    finished_at TEXT,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE hub_main_events (
+                    id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    source_brain TEXT NOT NULL DEFAULT '',
+                    directive_id TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    severity TEXT NOT NULL DEFAULT 'normal',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    created_at TEXT NOT NULL,
+                    digested_at TEXT
+                );",
+            )
+            .unwrap();
+        }
+        let store = DirectiveStore::from_shared(db).unwrap();
+
+        // 2. Specialist and Hub queues & inboxes are cleanly isolated by `agent_id`.
+        let spec_dir = store
+            .enqueue_directive(CreateDirectiveInput {
+                agent_id: Some("specialist-alpha".into()),
+                target_brain: BRAIN_OPS_SESSION_ID.into(),
+                title: "refactor module".into(),
+                goal: "refactor module A".into(),
+                priority: Some(80),
+                source: Some("main".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(spec_dir.agent_id, "specialist-alpha");
+        assert_eq!(store.count_queued_for_brain(BRAIN_OPS_SESSION_ID), 0);
+        assert_eq!(
+            store.count_queued_for_agent_brain("specialist-alpha", BRAIN_OPS_SESSION_ID),
+            1
+        );
+        assert_eq!(
+            store.list_agents_with_queued_directives().unwrap(),
+            vec![("specialist-alpha".to_owned(), BRAIN_OPS_SESSION_ID.to_owned())]
+        );
+        let claimed = store
+            .claim_next_for_agent_brain("specialist-alpha", BRAIN_OPS_SESSION_ID)
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.id, spec_dir.id);
+
+        store
+            .enqueue_main_event(EnqueueMainEventInput {
+                agent_id: "specialist-alpha".into(),
+                kind: MainEventKind::DirectiveDone,
+                source_brain: BRAIN_OPS_SESSION_ID.into(),
+                directive_id: spec_dir.id.clone(),
+                title: "refactor module".into(),
+                summary: "done".into(),
+                payload: json!({}),
+                severity: MainEventSeverity::Normal,
+            })
+            .unwrap();
+        assert_eq!(store.count_pending_main_events(), 0);
+        assert_eq!(store.count_pending_main_events_for_agent("specialist-alpha"), 1);
+        assert_eq!(
+            store.list_agents_with_pending_main_events().unwrap(),
+            vec!["specialist-alpha".to_owned()]
+        );
     }
 }

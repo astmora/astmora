@@ -22,7 +22,6 @@ use crate::{
         Protocol, ProviderConfig,
     },
     mesh::{parse_mesh_node_id, MeshManager},
-    moralink::{parse_moralink_asset_id, MoraLinkBridge, MORALINK_CLI_MISSING_MSG},
 };
 
 use super::{ApiError, AppState};
@@ -819,7 +818,6 @@ pub async fn delete_model_group(
 
 pub async fn list_acp_agents(
     State(state): State<AppState>,
-    Extension(moralink): Extension<MoraLinkBridge>,
     Extension(mesh): Extension<MeshManager>,
     Query(query): Query<AcpListQuery>,
 ) -> Json<Value> {
@@ -832,24 +830,6 @@ pub async fn list_acp_agents(
         let agents = match mesh.fetch_remote_acp_agents(node_id, query.refresh).await {
             Ok(list) => list,
             Err(_) => mesh.cached_acp_agents(node_id),
-        };
-        return Json(json!({
-            "device_id": device_id,
-            "agents": agents,
-        }));
-    }
-    if let Some(asset_id) = device_id.and_then(parse_moralink_asset_id) {
-        if !moralink.is_cli_available() {
-            return Json(json!({
-                "device_id": device_id,
-                "agents": [],
-                "unsupported": true,
-                "error": MORALINK_CLI_MISSING_MSG,
-            }));
-        }
-        let agents = match moralink.list_acp_agents(asset_id, query.refresh).await {
-            Ok(list) => list,
-            Err(_) => state.runtime.list_acp_agents_for_device(device_id),
         };
         return Json(json!({
             "device_id": device_id,

@@ -1,35 +1,52 @@
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashSet},
+    net::IpAddr,
+    sync::Arc,
+    time::Duration,
+};
 
-use futures::future::join_all;
+use base64::Engine as _;
+use futures::{future::join_all, StreamExt as _};
+use serde_json::{json, Value};
 
 use crate::{
     capability::blueprint::AgentBlueprint,
     config::ConfigStore,
-    domain::CredentialStore,
-    moralink::MoraLinkBridge,
+    domain::{
+        host_matches_allowlist, validate_id, CredentialFilter, CredentialKind, CredentialScope,
+        CredentialStore, CredentialView, UpsertCredentialRequest,
+    },
     runtime::Runtime,
     wecom::WeComBridge,
 };
 
 use super::{
-    builtin_moralink::BuiltinMoraLinkPluginManager,
     builtin_wecom::BuiltinWeComPluginManager,
     external::ExternalPluginManager,
     market::PluginMarketManager,
     protocol::{
-        AddMarketSourceRequest, PluginMarketResponse, PluginMarketSource, PluginRecord,
-        PluginSummaryStats, PluginTone, UpdatePluginConfigRequest, UpsertSkillPluginRequest,
+        AddMarketSourceRequest, PluginMarketResponse, PluginMarketSource, PluginNetFetchRequest,
+        PluginNetFetchResponse, PluginPermissions, PluginRecord, PluginRuntimeSnapshot,
+        PluginSummaryStats, PluginTone, PluginUpsertCredentialRequest, UpdatePluginConfigRequest,
+        UpsertSkillPluginRequest,
     },
     skill_plugins::{BundledPluginUi, SkillPluginManager},
+    supervisor::{PluginEventBus, PluginRuntimeSupervisor},
 };
+
+const MAX_NET_FETCH_BODY_BYTES: usize = 4 * 1024 * 1024;
+const CLOUD_METADATA_HOSTS: &[&str] = &["metadata.google.internal", "metadata.goog"];
 
 #[derive(Clone)]
 pub struct PluginRegistry {
-    builtin_moralink: BuiltinMoraLinkPluginManager,
     builtin_wecom: BuiltinWeComPluginManager,
     skill: SkillPluginManager,
     external: ExternalPluginManager,
     market: PluginMarketManager,
+    supervisor: PluginRuntimeSupervisor,
+    events: PluginEventBus,
+    credentials: CredentialStore,
+    net_http: reqwest::Client,
 }
 
 impl PluginRegistry {
@@ -37,31 +54,130 @@ impl PluginRegistry {
         credentials: CredentialStore,
         config: ConfigStore,
         runtime: Runtime,
-        moralink: MoraLinkBridge,
         wecom: WeComBridge,
     ) -> Self {
-        let builtin_moralink = BuiltinMoraLinkPluginManager::new(config.clone(), moralink);
+        let events = PluginEventBus::new();
+        let data_dir = runtime.agents().paths().data_dir().to_path_buf();
+        let supervisor = PluginRuntimeSupervisor::new(data_dir, credentials.clone(), events.clone());
         let builtin_wecom = BuiltinWeComPluginManager::new(wecom);
         let skill = SkillPluginManager::new(credentials.clone(), config.clone(), runtime.clone());
-        let external = ExternalPluginManager::new(credentials, config.clone(), runtime.clone());
+        let external =
+            ExternalPluginManager::new(credentials.clone(), config.clone(), runtime.clone());
         let market = PluginMarketManager::new(config, runtime.clone());
-        runtime.register_hook(builtin_moralink.prompt_hook());
+        let net_http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         runtime.register_hook(Arc::new(external.prompt_hook()));
+        skill.sync_declared_mcp_servers(&BTreeMap::new());
         Self {
-            builtin_moralink,
             builtin_wecom,
             skill,
             external,
             market,
+            supervisor,
+            events,
+            credentials,
+            net_http,
         }
     }
 
+    pub fn event_bus(&self) -> PluginEventBus {
+        self.events.clone()
+    }
+
+    /// Reconcile managed plugin runtimes and synchronize declarative `mcp_servers`.
+    async fn reconcile_runtimes(&self) -> BTreeMap<String, PluginRuntimeSnapshot> {
+        let launches = self.skill.list_managed_launches();
+        let mut snaps = BTreeMap::new();
+        let mut mcp_urls = BTreeMap::new();
+
+        for (launch, enabled) in launches {
+            let pid = launch.plugin_id.clone();
+            let kind = launch.spec.kind.trim().to_ascii_lowercase();
+            let snap = if enabled && kind == "http_service" && launch.spec.auto_start {
+                match self.supervisor.ensure_started(&launch).await {
+                    Ok(s) => s,
+                    Err(err) => PluginRuntimeSnapshot {
+                        kind,
+                        state: "error".to_owned(),
+                        pid: None,
+                        port: None,
+                        base_url: None,
+                        rpc_available: false,
+                        mcp_url: None,
+                        error: Some(err),
+                        restarts: 0,
+                        started_at: None,
+                    },
+                }
+            } else {
+                if !enabled && kind == "http_service" {
+                    self.supervisor.stop(&pid).await;
+                }
+                self.supervisor
+                    .status_for(&pid, Some(&launch.spec), enabled)
+                    .await
+                    .unwrap_or_default()
+            };
+            if enabled {
+                if let Some(ref url) = snap.mcp_url {
+                    mcp_urls.insert(pid.clone(), url.clone());
+                }
+            }
+            snaps.insert(pid, snap);
+        }
+
+        self.skill.sync_declared_mcp_servers(&mcp_urls);
+        snaps
+    }
+
+    async fn reconcile_single_runtime(&self, id: &str) -> Option<PluginRuntimeSnapshot> {
+        let Some((launch, enabled)) = self.skill.managed_launch_for(id) else {
+            let live_mcps = self.supervisor.all_running_mcp_urls().await;
+            self.skill.sync_declared_mcp_servers(&live_mcps);
+            return None;
+        };
+        let kind = launch.spec.kind.trim().to_ascii_lowercase();
+        let snap = if enabled && kind == "http_service" && launch.spec.auto_start {
+            match self.supervisor.ensure_started(&launch).await {
+                Ok(s) => s,
+                Err(err) => PluginRuntimeSnapshot {
+                    kind,
+                    state: "error".to_owned(),
+                    pid: None,
+                    port: None,
+                    base_url: None,
+                    rpc_available: false,
+                    mcp_url: None,
+                    error: Some(err),
+                    restarts: 0,
+                    started_at: None,
+                },
+            }
+        } else {
+            if !enabled && kind == "http_service" {
+                self.supervisor.stop(id).await;
+            }
+            self.supervisor
+                .status_for(id, Some(&launch.spec), enabled)
+                .await
+                .unwrap_or_default()
+        };
+
+        let live_mcps = self.supervisor.all_running_mcp_urls().await;
+        self.skill.sync_declared_mcp_servers(&live_mcps);
+        Some(snap)
+    }
+
     pub async fn list_all(&self) -> (PluginSummaryStats, Vec<PluginRecord>) {
-        let mut records = self.builtin_moralink.list_records().await;
-        records.extend(self.builtin_wecom.list_records().await);
+        let mut records = self.builtin_wecom.list_records().await;
         let mut seen: HashSet<String> = records.iter().map(|r| r.manifest.id.clone()).collect();
 
-        for rec in self.skill.list_records() {
+        let runtime_snaps = self.reconcile_runtimes().await;
+        for rec in self.skill.list_records_with_runtimes(&runtime_snaps) {
             if seen.insert(rec.manifest.id.clone()) {
                 records.push(rec);
             }
@@ -97,16 +213,14 @@ impl PluginRegistry {
     }
 
     pub async fn get_record(&self, id: &str, include_body: bool) -> Result<PluginRecord, String> {
-        if self.builtin_moralink.contains(id) {
-            return self.builtin_moralink.get_record(id, include_body).await;
-        }
         if self.builtin_wecom.contains(id) {
             return self.builtin_wecom.get_record(id, include_body).await;
         }
         if let Some(stored) = self.external.load_stored().into_iter().find(|p| p.id == id) {
             return Ok(self.external.record_for(&stored).await);
         }
-        self.skill.get_record(id, include_body)
+        let runtime_snap = self.reconcile_single_runtime(id).await;
+        self.skill.get_record_with_runtime(id, include_body, runtime_snap)
     }
 
     pub async fn update_config(
@@ -114,55 +228,78 @@ impl PluginRegistry {
         id: &str,
         req: UpdatePluginConfigRequest,
     ) -> Result<PluginRecord, String> {
-        if self.builtin_moralink.contains(id) {
-            return self.builtin_moralink.update_config(id, req).await;
-        }
         if self.builtin_wecom.contains(id) {
-            return self.builtin_wecom.update_config(id, req).await;
+            let rec = self.builtin_wecom.update_config(id, req).await?;
+            self.events.publish("plugin.updated", id, json!({ "enabled": rec.status.enabled }));
+            return Ok(rec);
         }
         if self.external.load_stored().iter().any(|p| p.id == id) {
-            return self.external.update_config(id, req).await;
+            let rec = self.external.update_config(id, req).await?;
+            self.events.publish("plugin.updated", id, json!({ "enabled": rec.status.enabled }));
+            return Ok(rec);
         }
         if self.skill.contains(id) {
-            return self.skill.update_config(id, req);
+            let _ = self.skill.update_config(id, req)?;
+            let runtime_snap = self.reconcile_single_runtime(id).await;
+            let rec = self.skill.get_record_with_runtime(id, true, runtime_snap)?;
+            self.events.publish("plugin.updated", id, json!({ "enabled": rec.status.enabled }));
+            return Ok(rec);
         }
         Err(format!("未找到插件 `{id}`"))
     }
 
-    pub fn upsert_skill_plugin(
+    pub async fn upsert_skill_plugin(
         &self,
         req: UpsertSkillPluginRequest,
     ) -> Result<PluginRecord, String> {
-        let trimmed = req.id.trim();
-        if self.builtin_moralink.contains(trimmed) || self.builtin_wecom.contains(trimmed) {
+        let trimmed = req.id.trim().to_owned();
+        if self.builtin_wecom.contains(&trimmed) {
             return Err(format!("内置官方插件 `{trimmed}` 不支持被自定义覆盖"));
         }
-        self.skill.upsert_skill_plugin(req)
+        let rec = self.skill.upsert_skill_plugin(req)?;
+        let live_mcps = self.supervisor.all_running_mcp_urls().await;
+        self.skill.sync_declared_mcp_servers(&live_mcps);
+        self.events.publish("plugin.updated", &trimmed, json!({ "action": "upsert" }));
+        Ok(rec)
     }
 
-    pub fn remove_plugin(&self, id: &str) -> Result<(), String> {
-        if self.builtin_moralink.contains(id) {
-            return self.builtin_moralink.remove(id);
-        }
+    pub async fn remove_plugin(&self, id: &str) -> Result<(), String> {
         if self.builtin_wecom.contains(id) {
             return self.builtin_wecom.remove(id);
         }
         if self.external.load_stored().iter().any(|p| p.id == id) {
-            return self.external.remove(id);
+            let res = self.external.remove(id);
+            if res.is_ok() {
+                self.events.publish("plugin.removed", id, json!({}));
+            }
+            return res;
         }
-        self.skill.remove(id)
+        self.supervisor.stop(id).await;
+        let res = self.skill.remove(id);
+        if res.is_ok() {
+            self.events.publish("plugin.removed", id, json!({}));
+        }
+        res
     }
 
     pub async fn register_external(&self, base_url: &str) -> Result<PluginRecord, String> {
-        self.external.register_from_url(base_url).await
+        let rec = self.external.register_from_url(base_url).await?;
+        self.events.publish("plugin.updated", &rec.manifest.id, json!({ "action": "register_external" }));
+        Ok(rec)
     }
 
     pub async fn refresh_external(&self, id: &str) -> Result<PluginRecord, String> {
-        self.external.refresh(id).await
+        let rec = self.external.refresh(id).await?;
+        self.events.publish("plugin.updated", id, json!({ "action": "refresh_external" }));
+        Ok(rec)
     }
 
     pub fn remove_external(&self, id: &str) -> Result<(), String> {
-        self.external.remove(id)
+        let res = self.external.remove(id);
+        if res.is_ok() {
+            self.events.publish("plugin.removed", id, json!({}));
+        }
+        res
     }
 
     pub async fn list_market(&self) -> PluginMarketResponse {
@@ -193,15 +330,19 @@ impl PluginRegistry {
         self.market
             .install_plugin(source_id, plugin_id, version)
             .await?;
-        self.skill.get_record(plugin_id, true)
+        let runtime_snap = self.reconcile_single_runtime(plugin_id).await;
+        let rec = self.skill.get_record_with_runtime(plugin_id, true, runtime_snap)?;
+        self.events.publish("plugin.updated", plugin_id, json!({ "action": "install" }));
+        Ok(rec)
     }
 
     /// Market-aware uninstall for plugins.
-    /// Also clears the agent-grant / disabled / values bookkeeping the same way
-    /// the generic plugin remove endpoint does.
+    /// Also clears the agent-grant / disabled / values / MCP / runtime bookkeeping.
     pub async fn uninstall_market_plugin(&self, plugin_id: &str) -> Result<(), String> {
+        self.supervisor.stop(plugin_id).await;
         self.market.uninstall_plugin(plugin_id).await?;
         self.skill.cleanup_after_uninstall(plugin_id);
+        self.events.publish("plugin.removed", plugin_id, json!({}));
         Ok(())
     }
 
@@ -210,11 +351,21 @@ impl PluginRegistry {
         source_id: Option<&str>,
         blueprint_id: &str,
     ) -> Result<(AgentBlueprint, Vec<String>), String> {
-        self.market.install_blueprint(source_id, blueprint_id).await
+        let res = self.market.install_blueprint(source_id, blueprint_id).await?;
+        let _ = self.reconcile_runtimes().await;
+        Ok(res)
     }
 
     pub fn bundle_ui_html(&self, id: &str) -> Result<BundledPluginUi, String> {
         self.skill.bundle_ui_html(id)
+    }
+
+    pub fn bundle_ui_html_for_entry(
+        &self,
+        id: &str,
+        entry: Option<&str>,
+    ) -> Result<BundledPluginUi, String> {
+        self.skill.bundle_ui_html_for_entry(id, entry)
     }
 
     pub fn read_ui_asset(
@@ -223,5 +374,602 @@ impl PluginRegistry {
         rel_path: &str,
     ) -> Result<(Vec<u8>, &'static str), String> {
         self.skill.read_ui_asset(id, rel_path)
+    }
+
+    /// Unified RPC gateway for any plugin (managed `http_service`, on-demand `script_rpc`, or external `rpc_url`).
+    pub async fn call_rpc(&self, id: &str, method: &str, params: Value) -> Result<Value, String> {
+        if self.external.load_stored().iter().any(|p| p.id == id) {
+            return self.external.call_rpc(id, method, params).await;
+        }
+        let Some((launch, enabled)) = self.skill.managed_launch_for(id) else {
+            return Err(format!("插件 `{id}` 未声明可用的后端 RPC 运行时"));
+        };
+        if !enabled {
+            return Err(format!("插件 `{id}` 当前已停用，无法执行 RPC"));
+        }
+        self.supervisor.call_managed_rpc(&launch, method, params).await
+    }
+
+    pub async fn runtime_status(&self, id: &str) -> Result<PluginRuntimeSnapshot, String> {
+        let Some((launch, enabled)) = self.skill.managed_launch_for(id) else {
+            return Err(format!("插件 `{id}` 未声明托管运行时"));
+        };
+        self.supervisor
+            .status_for(id, Some(&launch.spec), enabled)
+            .await
+            .ok_or_else(|| format!("插件 `{id}` 运行时状态不可用"))
+    }
+
+    pub async fn restart_runtime(&self, id: &str) -> Result<PluginRuntimeSnapshot, String> {
+        let Some((launch, enabled)) = self.skill.managed_launch_for(id) else {
+            return Err(format!("插件 `{id}` 未声明托管运行时"));
+        };
+        if !enabled {
+            return Err(format!("插件 `{id}` 当前已停用，请先启用后再重启"));
+        }
+        let snap = self.supervisor.restart(&launch).await?;
+        let live_mcps = self.supervisor.all_running_mcp_urls().await;
+        self.skill.sync_declared_mcp_servers(&live_mcps);
+        Ok(snap)
+    }
+
+    /// Resolve the live loopback base URL (`http://127.0.0.1:<port>`) for a managed `http_service`
+    /// plugin so Astmora's generic `/api/plugins/{id}/app/*` gateway can reverse-proxy HTTP, SSE,
+    /// and WebSocket traffic seamlessly across localhost, LAN, WAN, and Mesh clients.
+    pub async fn managed_runtime_base_url(&self, id: &str) -> Result<String, String> {
+        let Some((launch, enabled)) = self.skill.managed_launch_for(id) else {
+            return Err(format!("插件 `{id}` 未声明托管 HTTP 服务运行时"));
+        };
+        if !enabled {
+            return Err(format!("插件 `{id}` 当前已停用"));
+        }
+        if launch.spec.kind.trim().to_ascii_lowercase() != "http_service" {
+            return Err(format!("插件 `{id}` 不是托管 http_service 运行时"));
+        }
+        let snap = if let Some(s) = self
+            .supervisor
+            .status_for(id, Some(&launch.spec), enabled)
+            .await
+            .filter(|s| s.state == "running" && s.base_url.is_some())
+        {
+            s
+        } else {
+            self.supervisor.ensure_started(&launch).await?
+        };
+        snap.base_url
+            .ok_or_else(|| format!("插件 `{id}` 托管服务尚未就绪"))
+    }
+
+    fn plugin_credential_tag(plugin_id: &str) -> String {
+        format!("plugin:{plugin_id}")
+    }
+
+    fn is_credential_owned_by_plugin(plugin_id: &str, view: &CredentialView) -> bool {
+        let tag = Self::plugin_credential_tag(plugin_id);
+        let legacy_id = format!("plugin-{plugin_id}");
+        view.id.eq_ignore_ascii_case(&legacy_id)
+            || view.created_by.eq_ignore_ascii_case(&tag)
+            || view.tags.iter().any(|t| t.eq_ignore_ascii_case(&tag))
+    }
+
+    fn is_credential_visible_to_plugin(
+        plugin_id: &str,
+        perms: &PluginPermissions,
+        view: &CredentialView,
+    ) -> bool {
+        if Self::is_credential_owned_by_plugin(plugin_id, view) {
+            return true;
+        }
+        let kind_str = view.kind.as_str();
+        perms.credential_kinds.iter().any(|k| {
+            let norm = k.trim().to_ascii_lowercase().replace('-', "_");
+            norm == "*" || norm == kind_str
+        })
+    }
+
+    /// List non-secret Astmora Vault credential metadata visible to this plugin.
+    /// Secrets are NEVER included in the returned views.
+    pub fn list_plugin_credentials(
+        &self,
+        plugin_id: &str,
+        kind: Option<&str>,
+        tag: Option<&str>,
+        q: Option<&str>,
+    ) -> Result<Vec<CredentialView>, String> {
+        validate_id(plugin_id).map_err(|e| format!("无效插件 ID: {e}"))?;
+        let Some((perms, enabled)) = self.skill.permissions_for(plugin_id) else {
+            return Err(format!("未找到插件 `{plugin_id}`"));
+        };
+        if !enabled {
+            return Err(format!("插件 `{plugin_id}` 当前已停用"));
+        }
+        let parsed_kind = match kind
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "all")
+        {
+            Some(raw) => Some(CredentialKind::parse(raw).map_err(|e| e.to_string())?),
+            None => None,
+        };
+        let filter = CredentialFilter {
+            system: None,
+            kind: parsed_kind,
+            scope: None,
+            tag: tag.map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned),
+            query: q.map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned),
+            include_disabled: true,
+        };
+        let (all_views, _) = self
+            .credentials
+            .list_views(&filter)
+            .map_err(|e| format!("读取凭证库失败: {e}"))?;
+        Ok(all_views
+            .into_iter()
+            .filter(|v| Self::is_credential_visible_to_plugin(plugin_id, &perms, v))
+            .collect())
+    }
+
+    /// Upsert an encrypted credential directly into Astmora's central Vault on behalf of a plugin.
+    pub fn upsert_plugin_credential(
+        &self,
+        plugin_id: &str,
+        req: PluginUpsertCredentialRequest,
+    ) -> Result<CredentialView, String> {
+        validate_id(plugin_id).map_err(|e| format!("无效插件 ID: {e}"))?;
+        let Some((perms, enabled)) = self.skill.permissions_for(plugin_id) else {
+            return Err(format!("未找到插件 `{plugin_id}`"));
+        };
+        if !enabled {
+            return Err(format!("插件 `{plugin_id}` 当前已停用"));
+        }
+        let cred_id = req.id.trim().to_owned();
+        validate_id(&cred_id).map_err(|e| format!("无效凭证 ID: {e}"))?;
+
+        // Prevent overwriting an unrelated system/user credential unless the plugin owns it
+        // or explicitly declares permission for that credential kind.
+        if let Ok(Some(existing)) = self.credentials.get_view(&cred_id) {
+            if !Self::is_credential_visible_to_plugin(plugin_id, &perms, &existing) {
+                return Err(format!(
+                    "无权修改不属于插件 `{plugin_id}` 的已有凭证 `{cred_id}`"
+                ));
+            }
+        }
+
+        let kind = match req.kind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(CredentialKind::parse(raw).map_err(|e| e.to_string())?),
+            None => Some(CredentialKind::Custom),
+        };
+        let plugin_tag = Self::plugin_credential_tag(plugin_id);
+        let mut tags = req.tags.unwrap_or_default();
+        if !tags.iter().any(|t| t.eq_ignore_ascii_case(&plugin_tag)) {
+            tags.push(plugin_tag.clone());
+        }
+        let upsert_req = UpsertCredentialRequest {
+            id: cred_id.clone(),
+            name: req.name,
+            kind,
+            system: req.system.or_else(|| Some(plugin_id.to_owned())),
+            base_url: req.base_url,
+            allowed_hosts: req.allowed_hosts,
+            tags: Some(tags),
+            description: req.description,
+            scope: Some(CredentialScope::Global),
+            public_fields: req.public_fields,
+            secrets: req.secrets,
+            merge_secrets: req.merge_secrets,
+            remove_secret_fields: req.remove_secret_fields,
+            env_mapping: None,
+            auth_spec: None,
+            require_approval: None,
+            enabled: req.enabled.or(Some(true)),
+            expires_at: None,
+            created_by: Some(plugin_tag.clone()),
+        };
+        let view = self
+            .credentials
+            .upsert(upsert_req)
+            .map_err(|e| format!("保存凭证失败: {e}"))?;
+        let _ = self.credentials.record_usage(
+            &view.id,
+            &plugin_tag,
+            "",
+            "plugin_upsert",
+            "",
+            true,
+            "upserted via plugin credentials API",
+            false,
+        );
+        self.events.publish(
+            "plugin.credentials_changed",
+            plugin_id,
+            json!({ "credential_id": view.id, "action": "upsert" }),
+        );
+        Ok(view)
+    }
+
+    /// Delete a plugin-owned credential from Astmora's central Vault.
+    pub fn delete_plugin_credential(&self, plugin_id: &str, cred_id: &str) -> Result<bool, String> {
+        validate_id(plugin_id).map_err(|e| format!("无效插件 ID: {e}"))?;
+        validate_id(cred_id).map_err(|e| format!("无效凭证 ID: {e}"))?;
+        let Some((_, enabled)) = self.skill.permissions_for(plugin_id) else {
+            return Err(format!("未找到插件 `{plugin_id}`"));
+        };
+        if !enabled {
+            return Err(format!("插件 `{plugin_id}` 当前已停用"));
+        }
+        let Some(existing) = self
+            .credentials
+            .get_view(cred_id)
+            .map_err(|e| format!("查询凭证失败: {e}"))?
+        else {
+            return Ok(false);
+        };
+        if !Self::is_credential_owned_by_plugin(plugin_id, &existing) {
+            return Err(format!(
+                "出于安全限制，插件 `{plugin_id}` 仅可删除自己创建的凭证（请前往全局「凭证管理」删除 `{cred_id}`）"
+            ));
+        }
+        let deleted = self
+            .credentials
+            .delete(cred_id)
+            .map_err(|e| format!("删除凭证失败: {e}"))?;
+        if deleted {
+            self.events.publish(
+                "plugin.credentials_changed",
+                plugin_id,
+                json!({ "credential_id": cred_id, "action": "delete" }),
+            );
+        }
+        Ok(deleted)
+    }
+
+    /// Host-authenticated Vault secret resolution exclusively for a plugin's live managed backend process.
+    /// Browser sandboxes NEVER receive `host_token` and therefore cannot call this endpoint.
+    pub async fn resolve_credential_for_runtime(
+        &self,
+        plugin_id: &str,
+        host_token: &str,
+        cred_id: &str,
+    ) -> Result<Value, String> {
+        validate_id(plugin_id).map_err(|e| format!("无效插件 ID: {e}"))?;
+        validate_id(cred_id).map_err(|e| format!("无效凭证 ID: {e}"))?;
+        if !self.supervisor.verify_host_token(plugin_id, host_token).await {
+            return Err("无效的托管插件进程授权令牌".to_owned());
+        }
+        let Some((perms, enabled)) = self.skill.permissions_for(plugin_id) else {
+            return Err(format!("未找到插件 `{plugin_id}`"));
+        };
+        if !enabled {
+            return Err(format!("插件 `{plugin_id}` 当前已停用"));
+        }
+        let resolved = self
+            .credentials
+            .resolve_unscoped(cred_id)
+            .map_err(|e| format!("解析凭证 `{cred_id}` 失败: {e}"))?;
+        if !resolved.view.enabled || resolved.view.is_expired {
+            return Err(format!("凭证 `{cred_id}` 已停用或已过期"));
+        }
+        if !Self::is_credential_visible_to_plugin(plugin_id, &perms, &resolved.view) {
+            return Err(format!(
+                "插件 `{plugin_id}` 未声明访问 `{}` 类凭证 `{cred_id}` 的权限",
+                resolved.view.kind.as_str()
+            ));
+        }
+        let actor = Self::plugin_credential_tag(plugin_id);
+        let _ = self.credentials.record_usage(
+            cred_id,
+            &actor,
+            "",
+            "plugin_runtime_resolve",
+            &resolved.view.base_url,
+            true,
+            "resolved by managed plugin runtime",
+            true,
+        );
+        Ok(json!({
+            "id": resolved.view.id,
+            "name": resolved.view.name,
+            "kind": resolved.view.kind.as_str(),
+            "system": resolved.view.system,
+            "base_url": resolved.view.base_url,
+            "public_fields": resolved.view.public_fields,
+            "secrets": resolved.secrets(),
+        }))
+    }
+
+    /// Verify that a plugin is enabled and allowed to inspect Astmora Mesh peer metadata (`mesh:read` or `network_domains`).
+    pub fn verify_plugin_mesh_read(&self, plugin_id: &str) -> Result<(), String> {
+        validate_id(plugin_id).map_err(|e| format!("无效插件 ID: {e}"))?;
+        let Some((perms, enabled)) = self.skill.permissions_for(plugin_id) else {
+            return Err(format!("未找到插件 `{plugin_id}`"));
+        };
+        if !enabled {
+            return Err(format!("插件 `{plugin_id}` 当前已停用"));
+        }
+        let has_net = !perms.network_domains.is_empty();
+        let has_scope = self.skill.get_record(plugin_id, false).ok().is_some_and(|rec| {
+            rec.status
+                .nav_entry
+                .as_ref()
+                .is_some_and(|n| n.bridge_scopes.iter().any(|s| s == "mesh:read"))
+                || rec.manifest.contributes.workbench_panels.iter().any(|p| {
+                    p.bridge_scopes.iter().any(|s| s == "mesh:read")
+                })
+        });
+        if !has_scope && !has_net {
+            return Err(format!(
+                "插件 `{plugin_id}` 未声明 `mesh:read` 权限或网络域名白名单"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Verify host token + plugin enabled + `permissions.network_domains` allowlist before opening
+    /// a loopback Mesh TCP forward tunnel on behalf of a managed plugin runtime.
+    pub async fn verify_runtime_mesh_forward(
+        &self,
+        plugin_id: &str,
+        host_token: &str,
+        remote_host: &str,
+    ) -> Result<(), String> {
+        validate_id(plugin_id).map_err(|e| format!("无效插件 ID: {e}"))?;
+        if !self.supervisor.verify_host_token(plugin_id, host_token).await {
+            return Err("无效的托管插件进程授权令牌".to_owned());
+        }
+        let Some((perms, enabled)) = self.skill.permissions_for(plugin_id) else {
+            return Err(format!("未找到插件 `{plugin_id}`"));
+        };
+        if !enabled {
+            return Err(format!("插件 `{plugin_id}` 当前已停用"));
+        }
+        let clean_host = remote_host.trim();
+        if clean_host.is_empty() {
+            return Err("缺少目标主机地址".to_owned());
+        }
+        if perms.network_domains.is_empty() {
+            return Err(format!(
+                "插件 `{plugin_id}` 未在 PLUGIN.yaml 的 `permissions.network_domains` 中声明允许访问的网络域名"
+            ));
+        }
+        let wildcard = perms.network_domains.iter().any(|d| d.trim() == "*");
+        if !wildcard && !host_matches_allowlist(clean_host, &perms.network_domains) {
+            return Err(format!(
+                "目标主机 `{clean_host}` 不在插件 `{plugin_id}` 声明的 `network_domains` 白名单中"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Zero-trust server-side HTTP proxy (`window.astmora.net.fetch`) for sandboxed HTML plugins:
+    /// enforces `permissions.network_domains` allowlist and injects Astmora Vault secrets
+    /// server-side (`{{secret:<field>}}` or credential `auth_spec`) so plaintext keys never touch the iframe.
+    pub async fn proxy_net_fetch(
+        &self,
+        plugin_id: &str,
+        req: PluginNetFetchRequest,
+    ) -> Result<PluginNetFetchResponse, String> {
+        validate_id(plugin_id).map_err(|e| format!("无效插件 ID: {e}"))?;
+        let Some((perms, enabled)) = self.skill.permissions_for(plugin_id) else {
+            return Err(format!("未找到插件 `{plugin_id}`"));
+        };
+        if !enabled {
+            return Err(format!("插件 `{plugin_id}` 当前已停用"));
+        }
+
+        let raw_url = req.url.trim();
+        if raw_url.is_empty()
+            || raw_url.len() > 4096
+            || raw_url.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err("请求地址为空或包含非法字符".to_owned());
+        }
+        let parsed = reqwest::Url::parse(raw_url).map_err(|e| format!("无法解析请求地址: {e}"))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err("仅支持 http:// 或 https:// 协议".to_owned());
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err("请求地址不得内嵌用户名或密码，请使用凭证库注入".to_owned());
+        }
+        let host = parsed
+            .host_str()
+            .map(|h| h.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .ok_or_else(|| "请求地址缺少有效主机名".to_owned())?;
+        if CLOUD_METADATA_HOSTS.contains(&host.as_str()) {
+            return Err(format!("禁止访问云元数据主机 `{host}`"));
+        }
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            let forbidden = match ip {
+                IpAddr::V4(v4) => {
+                    v4.is_unspecified() || v4.is_link_local() || v4.is_broadcast() || v4.is_multicast()
+                }
+                IpAddr::V6(v6) => {
+                    v6.is_unspecified()
+                        || v6.is_multicast()
+                        || (v6.segments()[0] & 0xffc0) == 0xfe80
+                        || v6.to_ipv4_mapped().is_some_and(|v4| {
+                            v4.is_unspecified() || v4.is_link_local() || v4.is_broadcast() || v4.is_multicast()
+                        })
+                }
+            };
+            if forbidden {
+                return Err(format!("禁止访问保留网络地址 `{host}`"));
+            }
+        }
+        if !host_matches_allowlist(&host, &perms.network_domains) {
+            return Err(format!(
+                "目标主机 `{host}` 不在插件 `{plugin_id}` 声明的 permissions.network_domains 白名单内"
+            ));
+        }
+
+        let method_str = req
+            .method
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("GET")
+            .to_ascii_uppercase();
+        let method = match method_str.as_str() {
+            "GET" => reqwest::Method::GET,
+            "POST" => reqwest::Method::POST,
+            "PUT" => reqwest::Method::PUT,
+            "PATCH" => reqwest::Method::PATCH,
+            "DELETE" => reqwest::Method::DELETE,
+            "HEAD" => reqwest::Method::HEAD,
+            other => return Err(format!("不支持的 HTTP 方法 `{other}`")),
+        };
+
+        let mut headers = req.headers;
+        if let Some(raw_cid) = req
+            .credential_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            validate_id(raw_cid).map_err(|e| format!("无效凭证 ID: {e}"))?;
+            let resolved = self
+                .credentials
+                .resolve_unscoped(raw_cid)
+                .map_err(|e| format!("解析凭证 `{raw_cid}` 失败: {e}"))?;
+            if !resolved.view.enabled || resolved.view.is_expired {
+                return Err(format!("凭证 `{raw_cid}` 已停用或已过期"));
+            }
+            if !Self::is_credential_visible_to_plugin(plugin_id, &perms, &resolved.view) {
+                return Err(format!(
+                    "插件 `{plugin_id}` 未声明使用 `{}` 类凭证 `{raw_cid}` 的权限",
+                    resolved.view.kind.as_str()
+                ));
+            }
+            if !resolved.view.allowed_hosts.is_empty()
+                && !host_matches_allowlist(&host, &resolved.view.allowed_hosts)
+            {
+                return Err(format!(
+                    "凭证 `{raw_cid}` 不允许发送至主机 `{host}`"
+                ));
+            }
+
+            // Substitute `{{secret:<key>}}` placeholders inside headers server-side.
+            let mut substituted_any = false;
+            for val in headers.values_mut() {
+                for (sk, sv) in resolved.secrets() {
+                    let needle = format!("{{{{secret:{sk}}}}}");
+                    if val.contains(&needle) {
+                        *val = val.replace(&needle, sv);
+                        substituted_any = true;
+                    }
+                }
+            }
+            // If caller did not supply explicit Authorization/secret template, apply standard default auth header.
+            if !substituted_any
+                && !headers
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case("authorization"))
+            {
+                match resolved.view.kind {
+                    CredentialKind::BearerToken => {
+                        if let Some(tok) = resolved
+                            .field("token")
+                            .or_else(|| resolved.field("access_token"))
+                            .or_else(|| resolved.field("api_key"))
+                        {
+                            headers.insert("Authorization".to_owned(), format!("Bearer {tok}"));
+                        }
+                    }
+                    CredentialKind::ApiKey => {
+                        if let Some(key) = resolved
+                            .field("api_key")
+                            .or_else(|| resolved.field("token"))
+                        {
+                            headers.insert("X-API-Key".to_owned(), key.to_owned());
+                        }
+                    }
+                    CredentialKind::BasicAuth => {
+                        let user = resolved
+                            .view
+                            .public_fields
+                            .get("username")
+                            .map(String::as_str)
+                            .or_else(|| resolved.field("username"))
+                            .unwrap_or("");
+                        let pass = resolved.field("password").unwrap_or("");
+                        let encoded = base64::engine::general_purpose::STANDARD
+                            .encode(format!("{user}:{pass}"));
+                        headers.insert("Authorization".to_owned(), format!("Basic {encoded}"));
+                    }
+                    _ => {}
+                }
+            }
+
+            let actor = Self::plugin_credential_tag(plugin_id);
+            let _ = self.credentials.record_usage(
+                raw_cid,
+                &actor,
+                "",
+                "plugin_net_fetch",
+                raw_url,
+                true,
+                &format!("{method_str} {host}"),
+                true,
+            );
+        }
+
+        let timeout = Duration::from_millis(req.timeout_ms.unwrap_or(15_000).clamp(500, 30_000));
+        let mut builder = self.net_http.request(method, parsed).timeout(timeout);
+        for (k, v) in headers {
+            if k.eq_ignore_ascii_case("host") || k.eq_ignore_ascii_case("content-length") {
+                continue;
+            }
+            if let (Ok(hn), Ok(hv)) = (
+                reqwest::header::HeaderName::from_bytes(k.as_bytes()),
+                reqwest::header::HeaderValue::from_str(&v),
+            ) {
+                builder = builder.header(hn, hv);
+            }
+        }
+        if let Some(body) = req.body {
+            match body {
+                Value::String(s) => builder = builder.body(s),
+                other => builder = builder.json(&other),
+            }
+        }
+
+        let resp = builder
+            .send()
+            .await
+            .map_err(|e| format!("代理请求失败: {e}"))?;
+        let status = resp.status().as_u16();
+        let ok = resp.status().is_success();
+        let mut out_headers = BTreeMap::new();
+        for (k, v) in resp.headers() {
+            if k.as_str().eq_ignore_ascii_case("set-cookie") {
+                continue;
+            }
+            if let Ok(s) = v.to_str() {
+                out_headers.insert(k.as_str().to_owned(), s.to_owned());
+            }
+        }
+        if resp
+            .content_length()
+            .is_some_and(|n| n > MAX_NET_FETCH_BODY_BYTES as u64)
+        {
+            return Err("代理响应体超过 4 MB 上限".to_owned());
+        }
+        let mut buf = Vec::new();
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| format!("读取代理响应失败: {e}"))?;
+            if buf.len().saturating_add(chunk.len()) > MAX_NET_FETCH_BODY_BYTES {
+                return Err("代理响应体超过 4 MB 上限".to_owned());
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        let body = String::from_utf8_lossy(&buf).into_owned();
+        let json_val = serde_json::from_str::<Value>(&body).ok();
+        Ok(PluginNetFetchResponse {
+            status,
+            ok,
+            headers: out_headers,
+            body,
+            json: json_val,
+        })
     }
 }

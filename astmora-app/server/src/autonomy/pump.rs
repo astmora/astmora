@@ -3,7 +3,7 @@
 //! Signed Callback Webhooks, and Event-Driven Hub Brain Wakeups (`brain-ops`).
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -42,6 +42,9 @@ use super::{
 
 const MAX_CONCURRENT_JOBS: usize = 4;
 const DEFAULT_JOB_TIMEOUT_SECS: u64 = 420;
+const SLOW_TICK_INTERVAL: Duration = Duration::from_secs(15);
+const SYSTEMIC_FEEDBACK_SCAN_INTERVAL: Duration = Duration::from_secs(600);
+const MAX_OPS_HEAL_ATTEMPTS_PER_JOB: u32 = 2;
 
 pub type DirectiveDispatcher = Arc<
     dyn Fn(
@@ -50,6 +53,11 @@ pub type DirectiveDispatcher = Arc<
         + Send
         + Sync,
 >;
+
+pub type RouterQuotaProbe = Arc<dyn Fn() -> bool + Send + Sync>;
+
+pub type FeedbackEscalator =
+    Arc<dyn Fn(crate::hub_control::SubmitFeedbackInput) + Send + Sync>;
 
 #[derive(Clone)]
 pub struct AutonomyKernel {
@@ -65,12 +73,15 @@ struct AutonomyInner {
     bus: AttentionBus,
     workspace_root: PathBuf,
     http_client: reqwest::Client,
-    draining: AtomicBool,
     pump_started: AtomicBool,
     evolution_in_flight: AtomicBool,
     companion_in_flight: AtomicBool,
     ops_wake_in_flight: AtomicBool,
     strategy_wake_in_flight: AtomicBool,
+    /// Mirror of `HubAutonomyPolicy::enabled` governing proactive hub wakeups (4a/4b/4c/4d).
+    autonomy_enabled: AtomicBool,
+    /// Mirror of `HubAutonomyPolicy::allow_self_evolution` governing automatic 4b evolution.
+    allow_self_evolution: AtomicBool,
     /// Default-off mirror of `HubAutonomyPolicy::auto_promote_long_term`. Pump 4c only
     /// wakes `brain-ops` to promote `long_term` jobs when this is explicitly `true`.
     auto_promote_long_term: AtomicBool,
@@ -79,8 +90,16 @@ struct AutonomyInner {
     last_ops_wake: Mutex<Option<Instant>>,
     last_strategy_wake: Mutex<Option<Instant>>,
     last_evolve_wake: Mutex<Option<Instant>>,
+    last_slow_tick: Mutex<Option<Instant>>,
+    last_feedback_scan: Mutex<Option<Instant>>,
+    /// Tracks L2 self-heal dispatch count & last wake timestamp per suspended `job_id`.
+    ops_heal_state: Mutex<HashMap<String, (u32, Instant)>>,
+    /// Suspended jobs already escalated to human via L2 AttentionBus notice (deduped).
+    escalated_suspended_jobs: Mutex<HashSet<String>>,
     evolve_consecutive_failures: AtomicU32,
     directive_dispatcher: std::sync::RwLock<Option<DirectiveDispatcher>>,
+    router_quota_probe: std::sync::RwLock<Option<RouterQuotaProbe>>,
+    feedback_escalator: std::sync::RwLock<Option<FeedbackEscalator>>,
 }
 
 struct JobLeaseGuard {
@@ -134,20 +153,27 @@ impl AutonomyKernel {
                 bus,
                 workspace_root,
                 http_client,
-                draining: AtomicBool::new(false),
                 pump_started: AtomicBool::new(false),
                 evolution_in_flight: AtomicBool::new(false),
                 companion_in_flight: AtomicBool::new(false),
                 ops_wake_in_flight: AtomicBool::new(false),
                 strategy_wake_in_flight: AtomicBool::new(false),
+                autonomy_enabled: AtomicBool::new(true),
+                allow_self_evolution: AtomicBool::new(true),
+                auto_promote_long_term: AtomicBool::new(false),
                 busy_agents: Mutex::new(HashSet::new()),
                 busy_keys: Mutex::new(HashSet::new()),
                 last_ops_wake: Mutex::new(None),
                 last_strategy_wake: Mutex::new(None),
                 last_evolve_wake: Mutex::new(None),
+                last_slow_tick: Mutex::new(None),
+                last_feedback_scan: Mutex::new(None),
+                ops_heal_state: Mutex::new(HashMap::new()),
+                escalated_suspended_jobs: Mutex::new(HashSet::new()),
                 evolve_consecutive_failures: AtomicU32::new(0),
-                auto_promote_long_term: AtomicBool::new(false),
                 directive_dispatcher: std::sync::RwLock::new(None),
+                router_quota_probe: std::sync::RwLock::new(None),
+                feedback_escalator: std::sync::RwLock::new(None),
             }),
         })
     }
@@ -158,12 +184,42 @@ impl AutonomyKernel {
         }
     }
 
-    /// Keep the 4c long_term promotion switch in sync with the persisted
-    /// `HubAutonomyPolicy::auto_promote_long_term` (default `false` = owner-gated).
-    pub fn set_auto_promote_long_term(&self, enabled: bool) {
+    pub fn attach_router_quota_probe(&self, probe: RouterQuotaProbe) {
+        if let Ok(mut guard) = self.inner.router_quota_probe.write() {
+            *guard = Some(probe);
+        }
+    }
+
+    pub fn attach_feedback_escalator(&self, escalator: FeedbackEscalator) {
+        if let Ok(mut guard) = self.inner.feedback_escalator.write() {
+            *guard = Some(escalator);
+        }
+    }
+
+    /// Keep autonomy pump switches synchronized with `HubAutonomyPolicy`.
+    pub fn sync_policy_flags(
+        &self,
+        autonomy_enabled: bool,
+        allow_self_evolution: bool,
+        auto_promote_long_term: bool,
+    ) {
+        self.inner
+            .autonomy_enabled
+            .store(autonomy_enabled, Ordering::SeqCst);
+        self.inner
+            .allow_self_evolution
+            .store(allow_self_evolution, Ordering::SeqCst);
         self.inner
             .auto_promote_long_term
-            .store(enabled, Ordering::SeqCst);
+            .store(auto_promote_long_term, Ordering::SeqCst);
+    }
+
+    pub fn autonomy_enabled(&self) -> bool {
+        self.inner.autonomy_enabled.load(Ordering::SeqCst)
+    }
+
+    pub fn allow_self_evolution(&self) -> bool {
+        self.inner.allow_self_evolution.load(Ordering::SeqCst)
     }
 
     pub fn auto_promote_long_term(&self) -> bool {
@@ -258,23 +314,25 @@ impl AutonomyKernel {
         .await
     }
 
-    pub fn set_draining(&self, draining: bool) {
-        self.inner.draining.store(draining, Ordering::SeqCst);
-    }
-
+    /// Single source of truth for draining / shadow-mode suspension: always reads `Runtime`
+    /// lifecycle state so upgrade drains and dual-env shadow slots immediately halt background work.
     pub fn is_draining(&self) -> bool {
-        self.inner.draining.load(Ordering::SeqCst)
+        self.inner.runtime.is_draining() || self.inner.runtime.is_shadow_mode()
     }
 
     pub fn sensor_snapshot(&self) -> AutonomySensorSnapshot {
-        // `quota_restricted` flag is currently always false at this call site; the real
-        // quota signal (llm health `quota_exhausted_1h` per-model) is OR-ed in inside
-        // `collect_sensor_snapshot` so `EnergyState::Yellow` engages on quota pressure.
+        let router_quota_restricted = self
+            .inner
+            .router_quota_probe
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .is_some_and(|probe| probe());
         collect_sensor_snapshot(
             &self.inner.db,
             &self.inner.jobs,
             self.is_draining(),
-            false,
+            router_quota_restricted,
         )
     }
 
@@ -344,18 +402,33 @@ impl AutonomyKernel {
     }
 
     async fn pump_tick(&self) {
-        // 1. Promote due scheduled jobs (0-Token)
-        if let Ok(promoted) = self.inner.jobs.promote_due_scheduled(Utc::now()) {
-            if !promoted.is_empty() {
-                tracing::info!(
-                    count = promoted.len(),
-                    "autonomy pump promoted due scheduled jobs to immediate"
-                );
-            }
+        if self.is_draining() {
+            return;
         }
 
-        // 2. Collect 0-Token homeostasis sensor snapshot
-        let sensor = self.sensor_snapshot();
+        // 1. Promote due scheduled jobs & collect 0-Token homeostasis sensor snapshot off the async worker.
+        let kernel_snap = self.clone();
+        let (promoted_count, sensor) = match tokio::task::spawn_blocking(move || {
+            let promoted = kernel_snap
+                .inner
+                .jobs
+                .promote_due_scheduled(Utc::now())
+                .map(|v| v.len())
+                .unwrap_or(0);
+            let snap = kernel_snap.sensor_snapshot();
+            (promoted, snap)
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => return,
+        };
+        if promoted_count > 0 {
+            tracing::info!(
+                count = promoted_count,
+                "autonomy pump promoted due scheduled jobs to immediate"
+            );
+        }
 
         // 3. Claim and dispatch runnable immediate jobs (respecting energy + concurrency locks)
         if sensor.energy.allows_normal_jobs() && !self.is_draining() {
@@ -418,17 +491,22 @@ impl AutonomyKernel {
             }
         }
 
-        // 4. Event-driven Brain Wakeups (cooldown-gated, 0-Token triggered)
+        // 4. Event-driven Brain Wakeups (policy-gated & cooldown-gated, 0-Token triggered)
+        if !self.autonomy_enabled() || self.is_draining() {
+            return;
+        }
         let cooldown = Duration::from_secs(wake_cooldown_secs());
 
-        // 4a. L2 Self-Healing: wake `brain-ops` if suspended jobs exist
-        if sensor.queues.suspended > 0 && !self.is_draining() {
+        // 4a. L2 Self-Healing: wake `brain-ops` if suspended jobs exist (NEVER in EnergyState::Red
+        // when all LLMs are degraded, and gated by per-job attempt caps + exponential backoff).
+        if sensor.queues.suspended > 0 && sensor.energy != EnergyState::Red {
+            let min_ops_cooldown = cooldown.max(Duration::from_secs(60));
             let can_wake = self
                 .inner
                 .last_ops_wake
                 .lock()
                 .ok()
-                .map(|g| g.map(|t| t.elapsed() >= cooldown).unwrap_or(true))
+                .map(|g| g.map(|t| t.elapsed() >= min_ops_cooldown).unwrap_or(true))
                 .unwrap_or(false);
             if can_wake
                 && !self.inner.ops_wake_in_flight.load(Ordering::SeqCst)
@@ -447,94 +525,213 @@ impl AutonomyKernel {
             }
         }
 
-        // 4a-bis. 0-Token Chat Fitness Settlement for active `guide_clause` genes (auto-rollback on regression)
-        if let Ok(rolled_back) = self
+        // Slow-cadence DB evaluations (gene fitness settlement, chat signal scan, companion rhythm)
+        // run at most once per `SLOW_TICK_INTERVAL` (15s) inside `spawn_blocking` instead of
+        // contending on `SharedSqlite` every 2s.
+        let run_slow_tick = self
             .inner
-            .fitness
-            .settle_guide_gene_fitness(&self.inner.runtime, &self.inner.experiences)
-        {
-            if !rolled_back.is_empty() {
-                tracing::warn!(
-                    rolled_back = ?rolled_back,
-                    "autonomy v3 auto-rolled back regressed GUIDE.md gene(s)"
-                );
-            }
-        }
-
-        // 4b. Self-Evolution: when GREEN and unharvested golden_samples OR chat frictions/corrections
-        // exist, run Hub 2-Step Evolution (Proposer -> Guardian -> 0-Token Commit)
-        let has_job_golden = sensor.queues.golden_unharvested > 0;
-        let has_chat_signals = !has_job_golden && evolution::has_pending_chat_signals(&self.inner.db);
-        if sensor.energy == EnergyState::Green
-            && (has_job_golden || has_chat_signals)
-            && !self.is_draining()
-        {
-            let fail_streak = self.inner.evolve_consecutive_failures.load(Ordering::Relaxed);
-            let effective_cooldown = Duration::from_secs(
-                (cooldown.as_secs().saturating_mul(1u64 << fail_streak.min(4))).min(1800),
-            );
-            let can_evolve = self
-                .inner
-                .last_evolve_wake
-                .lock()
-                .ok()
-                .map(|g| g.map(|t| t.elapsed() >= effective_cooldown).unwrap_or(true))
-                .unwrap_or(false);
-            if can_evolve && !self.inner.evolution_in_flight.load(Ordering::SeqCst) {
-                if let Ok(mut g) = self.inner.last_evolve_wake.lock() {
+            .last_slow_tick
+            .lock()
+            .ok()
+            .map(|mut g| {
+                let due = g.map(|t| t.elapsed() >= SLOW_TICK_INTERVAL).unwrap_or(true);
+                if due {
                     *g = Some(Instant::now());
                 }
-                let trigger = if has_job_golden {
-                    "golden_sample_harvest"
-                } else {
-                    "chat_friction_harvest"
-                };
-                let k = self.clone();
-                tokio::spawn(async move {
-                    let res = k.run_evolution_cycle(trigger).await;
-                    if let Ok(mut g) = k.inner.last_evolve_wake.lock() {
+                due
+            })
+            .unwrap_or(false);
+
+        if run_slow_tick {
+            let k_slow = self.clone();
+            let check_chat_signals = self.allow_self_evolution()
+                && sensor.energy == EnergyState::Green
+                && sensor.queues.golden_unharvested == 0;
+            let check_companion = sensor.energy == EnergyState::Green
+                && !self.inner.companion_in_flight.load(Ordering::SeqCst)
+                && !self
+                    .inner
+                    .runtime
+                    .is_session_active(HUB_AGENT_ID, MAIN_SESSION_ID);
+            let check_feedback_scan = self
+                .inner
+                .last_feedback_scan
+                .lock()
+                .ok()
+                .map(|mut g| {
+                    let due = g
+                        .map(|t| t.elapsed() >= SYSTEMIC_FEEDBACK_SCAN_INTERVAL)
+                        .unwrap_or(true);
+                    if due {
                         *g = Some(Instant::now());
                     }
-                    match res {
-                        Ok(run) => {
-                            k.inner.evolve_consecutive_failures.store(0, Ordering::Relaxed);
-                            tracing::info!(
-                                run_id = %run.id,
-                                trigger,
-                                status = %run.status,
-                                gene_id = ?run.gene_id,
-                                "autonomy v3 hub evolution cycle completed"
-                            );
-                        }
-                        Err(err) => {
-                            let streak = k
-                                .inner
-                                .evolve_consecutive_failures
-                                .fetch_add(1, Ordering::Relaxed)
-                                + 1;
-                            tracing::warn!(
-                                error = %err,
-                                trigger,
-                                consecutive_failures = streak,
-                                "autonomy v3 hub evolution cycle failed (backing off)"
-                            );
+                    due
+                })
+                .unwrap_or(false)
+                && self
+                    .inner
+                    .feedback_escalator
+                    .read()
+                    .ok()
+                    .is_some_and(|g| g.is_some());
+            let now_utc = Utc::now();
+            if let Ok((rolled_back, has_chat_signals, companion_moment, systemic_candidates)) =
+                tokio::task::spawn_blocking(move || {
+                    let rolled_back = k_slow
+                        .inner
+                        .fitness
+                        .settle_guide_gene_fitness(&k_slow.inner.runtime, &k_slow.inner.experiences)
+                        .unwrap_or_default();
+                    let chat_sig = check_chat_signals
+                        && evolution::has_pending_chat_signals(&k_slow.inner.db);
+                    let moment = if check_companion {
+                        let tz = companion::resolve_owner_tz_offset_for_workspace(
+                            &k_slow.inner.workspace_root,
+                        );
+                        let activity = companion::collect_owner_activity_with_tz(
+                            &k_slow.inner.db,
+                            now_utc,
+                            tz,
+                        );
+                        companion::evaluate_companion_moment_with_tz(&activity, now_utc, tz)
+                    } else {
+                        None
+                    };
+                    let fb_candidates = if check_feedback_scan {
+                        crate::hub_control::feedback::detect_systemic_feedback_candidates(
+                            &k_slow.inner.db,
+                        )
+                    } else {
+                        Vec::new()
+                    };
+                    (rolled_back, chat_sig, moment, fb_candidates)
+                })
+                .await
+            {
+                if !systemic_candidates.is_empty() {
+                    if let Some(cb) = self
+                        .inner
+                        .feedback_escalator
+                        .read()
+                        .ok()
+                        .and_then(|g| g.clone())
+                    {
+                        for candidate in systemic_candidates {
+                            cb(candidate);
                         }
                     }
-                });
+                }
+                if !rolled_back.is_empty() {
+                    tracing::warn!(
+                        rolled_back = ?rolled_back,
+                        "autonomy v3 auto-rolled back regressed GUIDE.md gene(s)"
+                    );
+                }
+
+                // 4b. Self-Evolution: when enabled & GREEN and unharvested golden_samples OR chat
+                // frictions/corrections exist, run Hub 2-Step Evolution.
+                let has_job_golden = sensor.queues.golden_unharvested > 0;
+                if self.allow_self_evolution()
+                    && sensor.energy == EnergyState::Green
+                    && (has_job_golden || has_chat_signals)
+                {
+                    let fail_streak =
+                        self.inner.evolve_consecutive_failures.load(Ordering::Relaxed);
+                    let effective_cooldown = Duration::from_secs(
+                        (cooldown.as_secs().saturating_mul(1u64 << fail_streak.min(4))).min(1800),
+                    );
+                    let can_evolve = self
+                        .inner
+                        .last_evolve_wake
+                        .lock()
+                        .ok()
+                        .map(|g| g.map(|t| t.elapsed() >= effective_cooldown).unwrap_or(true))
+                        .unwrap_or(false);
+                    if can_evolve && !self.inner.evolution_in_flight.load(Ordering::SeqCst) {
+                        if let Ok(mut g) = self.inner.last_evolve_wake.lock() {
+                            *g = Some(Instant::now());
+                        }
+                        let trigger = if has_job_golden {
+                            "golden_sample_harvest"
+                        } else {
+                            "chat_friction_harvest"
+                        };
+                        let k = self.clone();
+                        tokio::spawn(async move {
+                            let res = k.run_evolution_cycle(trigger).await;
+                            if let Ok(mut g) = k.inner.last_evolve_wake.lock() {
+                                *g = Some(Instant::now());
+                            }
+                            match res {
+                                Ok(run) => {
+                                    k.inner
+                                        .evolve_consecutive_failures
+                                        .store(0, Ordering::Relaxed);
+                                    if run.status == "noop" {
+                                        tracing::debug!(
+                                            run_id = %run.id,
+                                            trigger,
+                                            status = %run.status,
+                                            "autonomy v3 hub evolution cycle settled with noop"
+                                        );
+                                    } else {
+                                        tracing::info!(
+                                            run_id = %run.id,
+                                            trigger,
+                                            status = %run.status,
+                                            gene_id = ?run.gene_id,
+                                            "autonomy v3 hub evolution cycle completed"
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    let streak = k
+                                        .inner
+                                        .evolve_consecutive_failures
+                                        .fetch_add(1, Ordering::Relaxed)
+                                        + 1;
+                                    tracing::warn!(
+                                        error = %err,
+                                        trigger,
+                                        consecutive_failures = streak,
+                                        "autonomy v3 hub evolution cycle failed (backing off)"
+                                    );
+                                }
+                            }
+                        });
+                    }
+                }
+
+                // 4d. Shaniu Companion Life-Rhythm Check (0-Token presence/tact evaluator)
+                if let Some(moment) = companion_moment {
+                    let k = self.clone();
+                    tokio::spawn(async move {
+                        match k.trigger_companion_outreach(moment, None).await {
+                            Ok(res) => {
+                                tracing::info!(
+                                    moment = %res.moment,
+                                    seq = res.assistant_seq,
+                                    "shaniu companion proactive outreach delivered to hub main"
+                                );
+                            }
+                            Err(err) => {
+                                tracing::warn!(error = %err, "shaniu companion outreach failed");
+                            }
+                        }
+                    });
+                }
             }
         }
 
         // 4c. Self-Development (owner-gated via `HubAutonomyPolicy::auto_promote_long_term`,
         // default OFF): when GREEN, idle immediate queue, and non-empty long_term queue,
         // wake `brain-ops` to pick & promote the next valuable long_term job.
-        // Default-off ensures no unattended auto-promotion of coding work without a human decision.
         if self.auto_promote_long_term()
             && sensor.energy == EnergyState::Green
             && sensor.queues.immediate_queued == 0
             && sensor.queues.running == 0
             && sensor.queues.verifying == 0
             && sensor.queues.long_term_queued > 0
-            && !self.is_draining()
         {
             let can_strat = self
                 .inner
@@ -557,35 +754,6 @@ impl AutonomyKernel {
                 let k = self.clone();
                 tokio::spawn(async move {
                     k.wake_mind_strategy_for_long_term().await;
-                });
-            }
-        }
-        // 4d. Shaniu Companion Life-Rhythm Check (0-Token presence/tact evaluator, zero mechanical cron!)
-        if sensor.energy == EnergyState::Green
-            && !self.is_draining()
-            && !self.inner.companion_in_flight.load(Ordering::SeqCst)
-            && !self
-                .inner
-                .runtime
-                .is_session_active(HUB_AGENT_ID, MAIN_SESSION_ID)
-        {
-            let now_utc = Utc::now();
-            let activity = companion::collect_owner_activity(&self.inner.db, now_utc);
-            if let Some(moment) = companion::evaluate_companion_moment(&activity, now_utc) {
-                let k = self.clone();
-                tokio::spawn(async move {
-                    match k.trigger_companion_outreach(moment, None).await {
-                        Ok(res) => {
-                            tracing::info!(
-                                moment = %res.moment,
-                                seq = res.assistant_seq,
-                                "shaniu companion proactive outreach delivered to hub main"
-                            );
-                        }
-                        Err(err) => {
-                            tracing::warn!(error = %err, "shaniu companion outreach failed");
-                        }
-                    }
                 });
             }
         }
@@ -931,13 +1099,129 @@ impl AutonomyKernel {
         }
         let _guard = FlagGuard(&self.inner.ops_wake_in_flight);
 
-        let suspended = match self.inner.jobs.list(JobFilter {
+        let all_suspended = match self.inner.jobs.list(JobFilter {
             status: Some(JobStatus::Suspended),
-            limit: 6,
+            limit: 12,
             ..Default::default()
         }) {
             Ok(rows) if !rows.is_empty() => rows,
-            _ => return,
+            _ => {
+                if let Ok(mut map) = self.inner.ops_heal_state.lock() {
+                    map.clear();
+                }
+                if let Ok(mut set) = self.inner.escalated_suspended_jobs.lock() {
+                    set.clear();
+                }
+                return;
+            }
+        };
+
+        let live_ids: HashSet<&str> = all_suspended.iter().map(|j| j.id.as_str()).collect();
+        if let Ok(mut map) = self.inner.ops_heal_state.lock() {
+            map.retain(|id, _| live_ids.contains(id.as_str()));
+        }
+        if let Ok(mut set) = self.inner.escalated_suspended_jobs.lock() {
+            set.retain(|id| live_ids.contains(id.as_str()));
+        }
+
+        // Partition suspended jobs into:
+        // - Already hinted or exhausted L2 attempts -> escalate once to human via L2 notice, stop spinning LLM.
+        // - Eligible for L2 diagnosis (respecting per-job exponential backoff).
+        let now = Instant::now();
+        let base_retry_secs = wake_cooldown_secs().max(60);
+        let mut eligible: Vec<JobRecord> = Vec::new();
+        for job in all_suspended {
+            let (attempts, last_at) = self
+                .inner
+                .ops_heal_state
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&job.id).copied())
+                .unwrap_or((0, now));
+            let already_hinted_and_failed = !job.ops_hint.trim().is_empty() && attempts >= 1;
+            if already_hinted_and_failed || attempts >= MAX_OPS_HEAL_ATTEMPTS_PER_JOB {
+                let first_escalation = self
+                    .inner
+                    .escalated_suspended_jobs
+                    .lock()
+                    .ok()
+                    .is_some_and(|mut set| set.insert(job.id.clone()));
+                if first_escalation {
+                    let _ = self.inner.bus.publish_notice(NewNotice {
+                        level: ServiceNoticeLevel::Warning,
+                        attention_level: AttentionLevel::L2,
+                        category: "autonomy_job_suspended".to_owned(),
+                        title: format!("任务挂起待人工关注：{}", job.title),
+                        detail: truncate_chars(&job.last_error, 400),
+                        agent_id: HUB_AGENT_ID.to_owned(),
+                        agent_name: "智能中枢".to_owned(),
+                        session_id: BRAIN_OPS_SESSION_ID.to_owned(),
+                        deduplicate: true,
+                    });
+                    if let Some(cb) = self
+                        .inner
+                        .feedback_escalator
+                        .read()
+                        .ok()
+                        .and_then(|g| g.clone())
+                    {
+                        cb(crate::hub_control::SubmitFeedbackInput {
+                            title: format!("后台任务自愈耗尽挂起：{}", job.title),
+                            detail: format!(
+                                "任务 `{}`（归属智能体 `{}`，已尝试 {} 次）经 L2 自愈仍持续失败并挂起。\n最后错误：{}",
+                                job.id,
+                                job.agent_id,
+                                job.attempt_count,
+                                truncate_chars(&job.last_error, 600)
+                            ),
+                            category: Some("infra".to_owned()),
+                            severity: Some("p1".to_owned()),
+                            fingerprint: Some(format!(
+                                "autonomy:suspended:{}:{}",
+                                job.agent_id,
+                                job.error_sig.trim()
+                            )),
+                            project: None,
+                            evidence: Some(json!({
+                                "job_id": job.id,
+                                "agent_id": job.agent_id,
+                                "error_sig": job.error_sig,
+                                "work_dir": job.work_dir,
+                            })),
+                            reporter_agent_id: "system".to_owned(),
+                            reporter_name: "系统稳态守卫".to_owned(),
+                            existing_group_seq: None,
+                        });
+                    }
+                }
+                continue;
+            }
+            if attempts > 0 {
+                let backoff = Duration::from_secs(
+                    (base_retry_secs.saturating_mul(1u64 << attempts.min(4))).min(1800),
+                );
+                if now.duration_since(last_at) < backoff {
+                    continue;
+                }
+            }
+            eligible.push(job);
+            if eligible.len() >= 6 {
+                break;
+            }
+        }
+        if eligible.is_empty() {
+            return;
+        }
+        let suspended = eligible;
+        let record_heal_attempt_dispatched = || {
+            let dispatched_at = Instant::now();
+            if let Ok(mut map) = self.inner.ops_heal_state.lock() {
+                for j in &suspended {
+                    let entry = map.entry(j.id.clone()).or_insert((0, dispatched_at));
+                    entry.0 = entry.0.saturating_add(1);
+                    entry.1 = dispatched_at;
+                }
+            }
         };
 
         let items: Vec<Value> = suspended
@@ -979,6 +1263,7 @@ impl AutonomyKernel {
         );
 
         if let Some(bus_res) = self.dispatch_via_bus(crate::hub_control::CreateDirectiveInput {
+            agent_id: Some(HUB_AGENT_ID.to_owned()),
             target_brain: BRAIN_OPS_SESSION_ID.to_owned(),
             title: format!("L2 自愈挂起任务（{} 项）", suspended.len()),
             goal: prompt.clone(),
@@ -987,11 +1272,14 @@ impl AutonomyKernel {
             source: Some("autonomy_ops_heal".to_owned()),
         }) {
             match bus_res {
-                Ok(Some(rec)) => tracing::info!(
-                    directive_id = %rec.id,
-                    suspended_count = suspended.len(),
-                    "dispatched L2 suspended-job self-heal directive to brain-ops"
-                ),
+                Ok(Some(rec)) => {
+                    record_heal_attempt_dispatched();
+                    tracing::info!(
+                        directive_id = %rec.id,
+                        suspended_count = suspended.len(),
+                        "dispatched L2 suspended-job self-heal directive to brain-ops"
+                    );
+                }
                 Ok(None) => tracing::debug!(
                     suspended_count = suspended.len(),
                     "skipped L2 self-heal dispatch because brain-ops is busy"
@@ -1004,6 +1292,7 @@ impl AutonomyKernel {
             return;
         }
 
+        record_heal_attempt_dispatched();
         match self
             .run_hub_mind_turn(
                 BRAIN_OPS_SESSION_ID,
@@ -1019,28 +1308,6 @@ impl AutonomyKernel {
                     reply_len = reply.len(),
                     "brain-ops L2 self-heal turn finished"
                 );
-                // If any job is still suspended after ops had already given a hint before, emit L2 notice
-                if let Ok(still) = self.inner.jobs.list(JobFilter {
-                    status: Some(JobStatus::Suspended),
-                    limit: 5,
-                    ..Default::default()
-                }) {
-                    for j in still {
-                        if !j.ops_hint.trim().is_empty() {
-                            let _ = self.inner.bus.publish_notice(NewNotice {
-                                level: ServiceNoticeLevel::Warning,
-                                attention_level: AttentionLevel::L2,
-                                category: "autonomy_job_suspended".to_owned(),
-                                title: format!("任务挂起待关注：{}", j.title),
-                                detail: truncate_chars(&j.last_error, 400),
-                                agent_id: HUB_AGENT_ID.to_owned(),
-                                agent_name: "智能中枢".to_owned(),
-                                session_id: BRAIN_OPS_SESSION_ID.to_owned(),
-                                deduplicate: true,
-                            });
-                        }
-                    }
-                }
             }
             Err(err) => {
                 tracing::warn!(error = %err, "brain-ops L2 self-heal turn failed");
@@ -1104,6 +1371,7 @@ impl AutonomyKernel {
         );
 
         if let Some(bus_res) = self.dispatch_via_bus(crate::hub_control::CreateDirectiveInput {
+            agent_id: Some(HUB_AGENT_ID.to_owned()),
             target_brain: BRAIN_OPS_SESSION_ID.to_owned(),
             title: format!("晋升长期目标任务（{} 项候选）", long_term.len()),
             goal: prompt.clone(),
@@ -1168,6 +1436,7 @@ impl AutonomyKernel {
             serde_json::to_string_pretty(payload).unwrap_or_else(|_| "{}".to_owned())
         );
         if let Some(bus_res) = self.dispatch_via_bus(crate::hub_control::CreateDirectiveInput {
+            agent_id: Some(HUB_AGENT_ID.to_owned()),
             target_brain: BRAIN_OPS_SESSION_ID.to_owned(),
             title: format!("外部插件事件拆单：{plugin_id}/{event_type}"),
             goal: prompt.clone(),
@@ -1475,6 +1744,137 @@ mod tests {
         assert_eq!(
             decide_runtime_failure(FailureClass::SameErrorLoop, 1, 2),
             RuntimeFailureDecision::Suspend
+        );
+    }
+
+    #[tokio::test]
+    async fn wake_mind_ops_does_not_burn_heal_attempts_when_brain_ops_is_busy() {
+        use std::sync::atomic::AtomicBool;
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let ws_root = dir.path().to_path_buf();
+        let data_dir = ws_root.join(".data");
+        let paths = astmora_core::domain::DataPaths::from_data_dir(data_dir.clone());
+        let shared_db = astmora_core::domain::open_shared_in_memory().unwrap();
+        let agents = astmora_core::domain::AgentStore::new(paths.clone());
+        agents.ensure_hub_bootstrapped().unwrap();
+        let runtime = astmora_core::runtime::Runtime::from_llm_hub(
+            &astmora_core::llm::LlmHub::new(
+                Arc::new(
+                    astmora_core::llm::ApiLlmClient::new(
+                        Some(astmora_core::llm::LlmStore::open_in_memory().unwrap()),
+                        "mock",
+                    )
+                    .unwrap(),
+                ),
+                astmora_core::llm::AcpRuntime::default(),
+            ),
+            agents,
+            astmora_core::domain::SessionStore::new(paths.clone()),
+            astmora_core::domain::ArchiveStore::from_shared(shared_db.clone()).unwrap(),
+            astmora_core::memory::MemoryStore::from_shared(paths.clone(), shared_db.clone())
+                .unwrap(),
+            astmora_core::domain::HubTaskStore::from_shared(paths.clone(), shared_db.clone())
+                .unwrap(),
+            astmora_core::domain::ScheduleStore::from_shared(shared_db.clone()).unwrap(),
+            astmora_core::domain::CollabStore::from_shared(shared_db.clone()).unwrap(),
+            astmora_core::capability::CapabilityRegistry::new(ws_root.join("caps")),
+            astmora_core::runtime::CompactPolicy::default(),
+            &ws_root,
+        );
+        let bus = crate::bus::AttentionBus::from_shared(shared_db.clone()).unwrap();
+        let lib = crate::library::LibraryEngine::open_with_llm(
+            data_dir,
+            ws_root.clone(),
+            runtime.memory().clone(),
+            runtime.memory_embedder(),
+            false,
+            None,
+        )
+        .unwrap();
+        let kernel = AutonomyKernel::open(
+            shared_db,
+            runtime,
+            lib.state().experiences.clone(),
+            bus,
+            ws_root,
+        )
+        .unwrap();
+
+        let enq = kernel
+            .jobs()
+            .enqueue(super::super::jobs::EnqueueJobInput {
+                agent_id: HUB_AGENT_ID.to_owned(),
+                lane: Some("immediate".to_owned()),
+                title: "Stuck compile job".to_owned(),
+                prompt: "fix build".to_owned(),
+                ..Default::default()
+            })
+            .unwrap();
+        let claimed = kernel
+            .jobs()
+            .claim_next_runnable(&HashSet::new(), &HashSet::new())
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.id, enq.job.id);
+        kernel
+            .jobs()
+            .mark_suspended(&claimed.id, "same_error_loop", "sig_1", "compile err", "err")
+            .unwrap();
+
+        let brain_busy = Arc::new(AtomicBool::new(true));
+        let busy_flag = brain_busy.clone();
+        kernel.attach_directive_dispatcher(Arc::new(move |input| {
+            if busy_flag.load(Ordering::SeqCst) {
+                Ok(None)
+            } else {
+                Ok(Some(crate::hub_control::HubDirectiveRecord {
+                    id: "dir_test_heal".to_owned(),
+                    agent_id: input.agent_id.unwrap_or_else(|| HUB_AGENT_ID.to_owned()),
+                    target_brain: input.target_brain,
+                    title: input.title,
+                    goal: input.goal,
+                    context: input.context.unwrap_or_else(|| json!({})),
+                    priority: input.priority.unwrap_or(75),
+                    source: input.source.unwrap_or_default(),
+                    status: crate::hub_control::DirectiveStatus::Queued,
+                    result_summary: String::new(),
+                    artifacts: Vec::new(),
+                    last_error: String::new(),
+                    created_at: Utc::now().to_rfc3339(),
+                    started_at: None,
+                    finished_at: None,
+                    updated_at: Utc::now().to_rfc3339(),
+                }))
+            }
+        }));
+
+        // Simulate 3 busy ticks (> MAX_OPS_HEAL_ATTEMPTS_PER_JOB): zero heal attempts may be burned.
+        for _ in 0..3 {
+            kernel.wake_mind_ops_for_suspended().await;
+        }
+        assert!(
+            kernel.inner.ops_heal_state.lock().unwrap().is_empty(),
+            "busy brain-ops ticks must not burn per-job heal attempts"
+        );
+        assert!(
+            kernel.inner.escalated_suspended_jobs.lock().unwrap().is_empty(),
+            "job must not be escalated to human without running a single L2 heal attempt"
+        );
+
+        // Once brain-ops becomes idle, the first real dispatch increments attempt count to 1.
+        brain_busy.store(false, Ordering::SeqCst);
+        kernel.wake_mind_ops_for_suspended().await;
+        assert_eq!(
+            kernel
+                .inner
+                .ops_heal_state
+                .lock()
+                .unwrap()
+                .get(&claimed.id)
+                .map(|(n, _)| *n),
+            Some(1)
         );
     }
 }

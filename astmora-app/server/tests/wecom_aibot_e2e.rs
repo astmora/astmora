@@ -33,7 +33,6 @@ use astmora_server::{
     llm::{LlmHub, LlmStore},
     memory::MemoryStore,
     mesh::MeshManager,
-    moralink::MoraLinkBridge,
     runtime::{CompactPolicy, Runtime, RuntimeMode},
     web_access::ServerWebAccess,
     wecom::WeComBridge,
@@ -185,7 +184,6 @@ async fn wecom_aibot_long_connection_e2e() {
     .with_runtime_mode(RuntimeMode::ConsumerApp);
 
     let browser_mgr = BrowserManager::new(data_dir);
-    let moralink = MoraLinkBridge::new_isolated(credentials.clone(), config.clone());
     let web_access = ServerWebAccess::new(config.clone(), &workspace_root);
     let daemon = DaemonManager::new(
         config.clone(),
@@ -209,7 +207,6 @@ async fn wecom_aibot_long_connection_e2e() {
             config,
         },
         browser_mgr,
-        moralink,
         web_access,
         daemon,
         mesh,

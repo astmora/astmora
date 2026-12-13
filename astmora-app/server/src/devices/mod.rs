@@ -1,5 +1,8 @@
+pub mod control_tool;
 pub mod executors;
 pub mod locks;
+pub mod super_control;
+pub mod takeover;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -710,6 +713,15 @@ impl DeviceHub {
                         }))
             })
             .collect()
+    }
+
+    pub fn has_online_desktop_client(&self) -> bool {
+        let live = self.live.lock().expect("device live mutex poisoned");
+        live.connections.values().any(|conns| {
+            conns
+                .iter()
+                .any(|c| c.client_type.eq_ignore_ascii_case("desktop"))
+        })
     }
 
     pub fn device_workspace(&self, device_id: &str) -> Option<String> {

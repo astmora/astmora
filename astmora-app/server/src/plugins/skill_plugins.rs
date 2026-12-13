@@ -10,21 +10,29 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    capability::{infer_capability_category, SkillDoc},
+    capability::{
+        connect_mcp_server, infer_capability_category, McpServerSpec, McpTransport, SkillDoc,
+    },
     config::{ConfigStore, UpsertConfigItem},
     domain::{
-        atomic_write_bytes, validate_id, CredentialKind, CredentialScope, CredentialStore,
-        UpsertCredentialRequest,
+        atomic_write_bytes, atomic_write_json, validate_id, CredentialKind, CredentialScope,
+        CredentialStore, UpsertCredentialRequest,
     },
     runtime::Runtime,
 };
 
-use super::protocol::{
-    normalize_nav_open_mode, sanitize_bridge_scopes, validate_html_entry_path,
-    validate_nav_http_url, PluginBadge, PluginBadgeTone, PluginCapability, PluginConfigField,
-    PluginExternalLink, PluginFieldOption, PluginFieldType, PluginManifest, PluginNavEntry,
-    PluginRecord, PluginStatusSnapshot, PluginTone, UpdatePluginConfigRequest,
-    UpsertSkillPluginRequest, PLUGIN_PROTOCOL_SCHEMA_VERSION,
+use super::{
+    protocol::{
+        normalize_nav_open_mode, sanitize_bridge_scopes, sanitize_contributes,
+        validate_html_entry_path, validate_nav_http_url, validate_nav_url_or_runtime_template,
+        DeclarativeMcpServerSpec, PluginBadge,
+        PluginBadgeTone, PluginCapability, PluginConfigField, PluginContributes,
+        PluginExternalLink, PluginFieldOption, PluginFieldType, PluginManifest, PluginNavEntry,
+        PluginPermissions, PluginRecord, PluginRuntimeSnapshot, PluginRuntimeSpec,
+        PluginStatusSnapshot, PluginTone, UpdatePluginConfigRequest, UpsertSkillPluginRequest,
+        PLUGIN_PROTOCOL_SCHEMA_VERSION,
+    },
+    supervisor::ManagedPluginLaunch,
 };
 
 pub const CONFIG_KEY_DISABLED_PLUGINS_JSON: &str = "ASTMORA_DISABLED_PLUGINS_JSON";
@@ -33,11 +41,8 @@ const RESERVED_SKILL_PLUGIN_IDS: &[&str] = &[
     "all",
     "system",
     "local",
-    "moralink-device",
-    "moralink-ops",
     "wecom-aibot",
     "session-compact",
-    "moralink",
 ];
 const MAX_SKILL_BODY_BYTES: usize = 256 * 1024;
 const MAX_HTML_BODY_BYTES: usize = 1024 * 1024;
@@ -95,9 +100,17 @@ struct SkillPluginYaml {
     #[serde(default)]
     required_tools: Vec<String>,
     #[serde(default)]
+    permissions: PluginPermissions,
+    #[serde(default)]
     config_schema: Vec<PluginConfigField>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     nav_entry: Option<PluginNavEntry>,
+    #[serde(default)]
+    mcp_servers: Vec<DeclarativeMcpServerSpec>,
+    #[serde(default)]
+    contributes: PluginContributes,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runtime: Option<PluginRuntimeSpec>,
 }
 
 fn default_plugin_yaml_schema() -> u32 {
@@ -122,6 +135,10 @@ struct DiscoveredSkillPlugin {
     has_skill_doc: bool,
     nav_entry: Option<PluginNavEntry>,
     has_bundled_ui: bool,
+    mcp_servers: Vec<DeclarativeMcpServerSpec>,
+    contributes: PluginContributes,
+    runtime_spec: Option<PluginRuntimeSpec>,
+    permissions: PluginPermissions,
     market_meta: Option<MarketInstalledMeta>,
     dir_path: Option<PathBuf>,
     plugin_root_dir: Option<PathBuf>,
@@ -201,9 +218,9 @@ fn sanitize_nav_entry(raw: PluginNavEntry) -> Result<PluginNavEntry, String> {
         };
         (clean_url, None, Some(clean_entry), scopes, "embed".to_owned())
     } else {
-        let url = validate_nav_http_url(&raw.url)?;
+        let url = validate_nav_url_or_runtime_template(&raw.url)?;
         let lan_url = match raw.lan_url.as_deref().map(str::trim) {
-            Some(s) if !s.is_empty() => Some(validate_nav_http_url(s)?),
+            Some(s) if !s.is_empty() => Some(validate_nav_url_or_runtime_template(s)?),
             _ => None,
         };
         let scopes = sanitize_bridge_scopes(&raw.bridge_scopes)?;
@@ -362,6 +379,8 @@ fn resolve_nav_entry(
     config_values: &BTreeMap<String, Value>,
     fallback_name: &str,
     fallback_icon: &str,
+    runtime_base_url: Option<&str>,
+    runtime_proxy_url: Option<&str>,
 ) -> Option<PluginNavEntry> {
     let cfg_str = |key: &str| -> Option<String> {
         config_values
@@ -442,7 +461,20 @@ fn resolve_nav_entry(
         })
         .or_else(|| if has_ui_cap { cfg_str("url") } else { None })?;
 
-    let url = validate_nav_http_url(&raw_url).ok()?;
+    let expand_runtime_nav = |raw: &str| -> Option<String> {
+        let mut s = raw.trim().to_owned();
+        if s.contains("${runtime.proxy_url}") {
+            let proxy = runtime_proxy_url?;
+            s = s.replace("${runtime.proxy_url}", proxy.trim_end_matches('/'));
+        }
+        if s.contains("${runtime.base_url}") {
+            let rt_base = runtime_base_url?;
+            s = s.replace("${runtime.base_url}", rt_base.trim_end_matches('/'));
+        }
+        validate_nav_http_url(&s).ok()
+    };
+
+    let url = expand_runtime_nav(&raw_url)?;
     let lan_url = cfg_str("nav_lan_url")
         .or_else(|| {
             base.and_then(|b| b.lan_url.as_deref())
@@ -450,7 +482,7 @@ fn resolve_nav_entry(
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
         })
-        .and_then(|u| validate_nav_http_url(&u).ok());
+        .and_then(|u| expand_runtime_nav(&u));
 
     let title = cfg_str("nav_title")
         .or_else(|| {
@@ -647,6 +679,12 @@ fn detect_bundled_ui_entry(
                 return Some(norm);
             }
         }
+    }
+    // If the plugin explicitly declared a `nav_entry.url` (e.g. `${runtime.proxy_url}/?embed=1`
+    // served by its own managed `http_service`) without `html_entry`, respect URL mode and do
+    // not hijack `ui/index.html` into a static srcdoc sandbox.
+    if declared_nav.is_some_and(|n| !n.url.trim().is_empty()) {
+        return None;
     }
     if is_regular_non_symlink_ui_file(plugin_dir, "ui/index.html") {
         return Some("ui/index.html".to_owned());
@@ -1270,18 +1308,44 @@ impl SkillPluginManager {
         if let Some(ref entry) = bundled_entry {
             nav_entry = Some(merge_bundled_nav_entry(nav_entry, entry, &name, &icon));
         }
-        let mut config_schema = plugin_yaml
-            .map(|y| y.config_schema)
-            .unwrap_or_default();
+        let (mut config_schema, mcp_servers, contributes, runtime_spec, permissions) =
+            match plugin_yaml {
+                Some(y) => (
+                    y.config_schema,
+                    y.mcp_servers,
+                    y.contributes,
+                    y.runtime,
+                    y.permissions,
+                ),
+                None => (
+                    Vec::new(),
+                    Vec::new(),
+                    PluginContributes::default(),
+                    None,
+                    PluginPermissions::default(),
+                ),
+            };
         if let Some(ref nav) = nav_entry {
             config_schema = merge_nav_config_schema(config_schema, nav);
         }
 
         let has_nav_schema = config_schema.iter().any(|f| f.key == "nav_url");
-        if (nav_entry.is_some() || has_nav_schema || has_bundled_ui)
+        let has_ui_contrib = !contributes.workbench_panels.is_empty()
+            || !contributes.status_bar.is_empty()
+            || !contributes.composer_actions.is_empty()
+            || runtime_spec
+                .as_ref()
+                .and_then(|r| r.ui_path.as_deref())
+                .is_some_and(|s| !s.trim().is_empty());
+        if (nav_entry.is_some() || has_nav_schema || has_bundled_ui || has_ui_contrib)
             && !capabilities.contains(&PluginCapability::Ui)
         {
             capabilities.push(PluginCapability::Ui);
+        }
+        if (!mcp_servers.is_empty() || runtime_spec.is_some())
+            && !capabilities.contains(&PluginCapability::Tools)
+        {
+            capabilities.push(PluginCapability::Tools);
         }
 
         DiscoveredSkillPlugin {
@@ -1301,6 +1365,10 @@ impl SkillPluginManager {
             has_skill_doc: true,
             nav_entry,
             has_bundled_ui,
+            mcp_servers,
+            contributes,
+            runtime_spec,
+            permissions,
             market_meta,
             dir_path: if removable { dir_path.clone() } else { None },
             plugin_root_dir: dir_path,
@@ -1322,6 +1390,9 @@ impl SkillPluginManager {
         let has_ui_decl = has_bundled_ui
             || plugin_yaml.nav_entry.is_some()
             || plugin_yaml.capabilities.contains(&PluginCapability::Ui)
+            || !plugin_yaml.contributes.is_empty()
+            || plugin_yaml.runtime.is_some()
+            || !plugin_yaml.mcp_servers.is_empty()
             || plugin_yaml
                 .config_schema
                 .iter()
@@ -1367,8 +1438,23 @@ impl SkillPluginManager {
             .unwrap_or_else(|| category_icon(&category).to_owned());
 
         let mut capabilities = plugin_yaml.capabilities;
-        if !capabilities.contains(&PluginCapability::Ui) {
+        let has_ui = has_bundled_ui
+            || plugin_yaml.nav_entry.is_some()
+            || !plugin_yaml.contributes.workbench_panels.is_empty()
+            || !plugin_yaml.contributes.status_bar.is_empty()
+            || !plugin_yaml.contributes.composer_actions.is_empty()
+            || plugin_yaml
+                .runtime
+                .as_ref()
+                .and_then(|r| r.ui_path.as_deref())
+                .is_some_and(|s| !s.trim().is_empty());
+        if has_ui && !capabilities.contains(&PluginCapability::Ui) {
             capabilities.push(PluginCapability::Ui);
+        }
+        if (!plugin_yaml.mcp_servers.is_empty() || plugin_yaml.runtime.is_some())
+            && !capabilities.contains(&PluginCapability::Tools)
+        {
+            capabilities.push(PluginCapability::Tools);
         }
 
         let mut nav_entry = plugin_yaml.nav_entry;
@@ -1397,6 +1483,10 @@ impl SkillPluginManager {
             has_skill_doc: false,
             nav_entry,
             has_bundled_ui,
+            mcp_servers: plugin_yaml.mcp_servers,
+            contributes: plugin_yaml.contributes,
+            runtime_spec: plugin_yaml.runtime,
+            permissions: plugin_yaml.permissions,
             market_meta,
             dir_path: if removable {
                 Some(dir.to_path_buf())
@@ -1481,6 +1571,7 @@ impl SkillPluginManager {
         disabled: &HashSet<String>,
         values_map: &BTreeMap<String, BTreeMap<String, Value>>,
         include_body: bool,
+        runtime_snap: Option<PluginRuntimeSnapshot>,
     ) -> PluginRecord {
         let enabled = !disabled.contains(&item.id);
         let has_secret_field = item.config_schema.iter().any(|f| f.secret);
@@ -1527,15 +1618,67 @@ impl SkillPluginManager {
             }
         });
 
+        let runtime_base_url = runtime_snap
+            .as_ref()
+            .and_then(|r| r.base_url.as_deref());
+        let runtime_proxy_url = runtime_base_url
+            .map(|_| format!("/api/plugins/{}/app", item.id));
         let has_ui_cap = item.capabilities.contains(&PluginCapability::Ui);
-        let nav_entry = resolve_nav_entry(
+        let mut nav_entry = resolve_nav_entry(
             item.nav_entry.as_ref(),
             has_ui_cap,
             &config_values,
             &item.name,
             &item.icon,
+            runtime_base_url,
+            runtime_proxy_url.as_deref(),
         );
-        let is_ui_only = !item.has_skill_doc && (has_ui_cap || nav_entry.is_some());
+        // If plugin declares a managed runtime with `ui_path` and no static nav_entry yet,
+        // automatically resolve its embedded URL from the managed service's live loopback port.
+        if nav_entry.is_none() {
+            if let (Some(base), Some(ui_path)) = (
+                runtime_base_url,
+                item.runtime_spec
+                    .as_ref()
+                    .and_then(|r| r.ui_path.as_deref())
+                    .map(str::trim)
+                    .filter(|s| s.starts_with('/')),
+            ) {
+                let target_url = format!("{}{ui_path}", base.trim_end_matches('/'));
+                if let Ok(valid_url) = validate_nav_http_url(&target_url) {
+                    nav_entry = Some(PluginNavEntry {
+                        url: valid_url,
+                        html_entry: None,
+                        bridge_scopes: Vec::new(),
+                        lan_url: None,
+                        title: Some(item.name.clone()),
+                        icon: Some(item.icon.clone()),
+                        open_mode: "embed".to_owned(),
+                        show_in_sidebar: true,
+                        app_chrome: true,
+                        accent_color: None,
+                    });
+                }
+            }
+        }
+        let contributes = sanitize_contributes(
+            item.contributes.clone(),
+            runtime_base_url,
+            None,
+            runtime_proxy_url.as_deref(),
+        );
+        let is_ui_only = !item.has_skill_doc
+            && item.runtime_spec.is_none()
+            && item.mcp_servers.is_empty()
+            && (has_ui_cap || nav_entry.is_some());
+
+        let runtime_err = runtime_snap
+            .as_ref()
+            .filter(|r| r.state == "error")
+            .and_then(|r| r.error.clone());
+        let runtime_running = runtime_snap
+            .as_ref()
+            .is_some_and(|r| r.state == "running" || r.state == "on_demand");
 
         let (tone, summary) = if !enabled {
             (
@@ -1546,8 +1689,24 @@ impl SkillPluginManager {
                     "已停用（不会注入智能体上下文）".to_owned()
                 },
             )
+        } else if let Some(ref err) = runtime_err {
+            (PluginTone::Warning, format!("托管运行异常：{err}"))
         } else if !configured {
             (PluginTone::Warning, "待补充必要参数".to_owned())
+        } else if let Some(ref rt) = runtime_snap {
+            if rt.state == "running" {
+                (
+                    PluginTone::Online,
+                    format!(
+                        "就绪 · 托管服务运行中{}",
+                        rt.port.map(|p| format!(" (:{p})")).unwrap_or_default()
+                    ),
+                )
+            } else if rt.state == "on_demand" {
+                (PluginTone::Online, "就绪 · 按需托管后端已就绪".to_owned())
+            } else {
+                (PluginTone::Detected, "已启用 · 托管服务待启动".to_owned())
+            }
         } else if let Some(ref nav) = nav_entry {
             if nav.show_in_sidebar {
                 (
@@ -1643,6 +1802,45 @@ impl SkillPluginManager {
             None
         };
 
+        let has_managed_runtime = item.runtime_spec.is_some();
+        let has_rpc = item.runtime_spec.as_ref().is_some_and(|r| {
+            r.rpc_path.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || r.rpc_script.as_deref().is_some_and(|s| !s.trim().is_empty())
+        });
+        let declared_mcp_count = item.mcp_servers.len()
+            + usize::from(
+                item.runtime_spec
+                    .as_ref()
+                    .and_then(|r| r.mcp_path.as_deref())
+                    .is_some_and(|s| !s.trim().is_empty()),
+            );
+        if has_managed_runtime {
+            badges.push(PluginBadge {
+                label: if runtime_running {
+                    "托管服务在线".to_owned()
+                } else {
+                    "托管后端".to_owned()
+                },
+                tone: if runtime_running {
+                    PluginBadgeTone::Success
+                } else {
+                    PluginBadgeTone::Muted
+                },
+            });
+        }
+        if declared_mcp_count > 0 {
+            badges.push(PluginBadge {
+                label: format!("MCP × {declared_mcp_count}"),
+                tone: PluginBadgeTone::Info,
+            });
+        }
+        if !contributes.is_empty() {
+            badges.push(PluginBadge {
+                label: "工作台扩展".to_owned(),
+                tone: PluginBadgeTone::Info,
+            });
+        }
+
         PluginRecord {
             manifest: PluginManifest {
                 schema_version: PLUGIN_PROTOCOL_SCHEMA_VERSION,
@@ -1662,16 +1860,22 @@ impl SkillPluginManager {
                 has_skill_doc: item.has_skill_doc,
                 has_remote_service: false,
                 has_bundled_ui: item.has_bundled_ui,
+                has_managed_runtime,
+                has_rpc,
+                declared_mcp_count,
+                contributes,
             },
             status: PluginStatusSnapshot {
                 enabled,
                 configured,
                 credential_saved,
-                connected: enabled && configured,
+                connected: enabled && configured && runtime_err.is_none(),
                 detected: true,
                 tone,
                 summary,
-                subtitle: Some(if item.has_bundled_ui {
+                subtitle: Some(if has_managed_runtime {
+                    "托管服务插件".to_owned()
+                } else if item.has_bundled_ui {
                     "HTML 交互插件".to_owned()
                 } else if is_ui_only {
                     "导航应用插件".to_owned()
@@ -1679,12 +1883,17 @@ impl SkillPluginManager {
                     "原子 Skill 插件".to_owned()
                 }),
                 badges,
-                attention_count: if enabled && !configured { 1 } else { 0 },
+                attention_count: if enabled && (!configured || runtime_err.is_some()) {
+                    1
+                } else {
+                    0
+                },
                 quick_enable_supported: true,
                 external_links,
                 nav_entry,
                 config_values,
-                error: None,
+                runtime: runtime_snap,
+                error: runtime_err,
             },
             skill_body: if include_body && item.has_skill_doc {
                 Some(item.body.clone())
@@ -1699,16 +1908,42 @@ impl SkillPluginManager {
         self.discover_all().into_iter().any(|item| item.id == id)
     }
 
+    pub fn permissions_for(&self, id: &str) -> Option<(PluginPermissions, bool)> {
+        let disabled = self.load_disabled_set();
+        let item = self.discover_all().into_iter().find(|p| p.id == id)?;
+        let enabled = !disabled.contains(&item.id);
+        Some((item.permissions, enabled))
+    }
+
     pub fn list_records(&self) -> Vec<PluginRecord> {
+        self.list_records_with_runtimes(&BTreeMap::new())
+    }
+
+    pub fn list_records_with_runtimes(
+        &self,
+        runtimes: &BTreeMap<String, PluginRuntimeSnapshot>,
+    ) -> Vec<PluginRecord> {
         let disabled = self.load_disabled_set();
         let values_map = self.load_values_map();
         self.discover_all()
             .into_iter()
-            .map(|item| self.build_record(&item, &disabled, &values_map, false))
+            .map(|item| {
+                let snap = runtimes.get(&item.id).cloned();
+                self.build_record(&item, &disabled, &values_map, false, snap)
+            })
             .collect()
     }
 
     pub fn get_record(&self, id: &str, include_body: bool) -> Result<PluginRecord, String> {
+        self.get_record_with_runtime(id, include_body, None)
+    }
+
+    pub fn get_record_with_runtime(
+        &self,
+        id: &str,
+        include_body: bool,
+        runtime_snap: Option<PluginRuntimeSnapshot>,
+    ) -> Result<PluginRecord, String> {
         validate_id(id).map_err(|e| format!("无效插件 ID: {e}"))?;
         let disabled = self.load_disabled_set();
         let values_map = self.load_values_map();
@@ -1717,7 +1952,251 @@ impl SkillPluginManager {
             .into_iter()
             .find(|p| p.id == id)
             .ok_or_else(|| format!("未找到插件 `{id}`"))?;
-        Ok(self.build_record(&item, &disabled, &values_map, include_body))
+        Ok(self.build_record(&item, &disabled, &values_map, include_body, runtime_snap))
+    }
+
+    pub fn managed_launch_for(&self, id: &str) -> Option<(ManagedPluginLaunch, bool)> {
+        let disabled = self.load_disabled_set();
+        let values_map = self.load_values_map();
+        let item = self.discover_all().into_iter().find(|p| p.id == id)?;
+        let spec = item.runtime_spec?;
+        let root = item.plugin_root_dir?;
+        let enabled = !disabled.contains(&item.id);
+        let config_values = values_map.get(&item.id).cloned().unwrap_or_default();
+        Some((
+            ManagedPluginLaunch {
+                plugin_id: item.id,
+                plugin_root: root,
+                spec,
+                config_values,
+            },
+            enabled,
+        ))
+    }
+
+    pub fn list_managed_launches(&self) -> Vec<(ManagedPluginLaunch, bool)> {
+        let disabled = self.load_disabled_set();
+        let values_map = self.load_values_map();
+        self.discover_all()
+            .into_iter()
+            .filter_map(|item| {
+                let spec = item.runtime_spec?;
+                let root = item.plugin_root_dir?;
+                let enabled = !disabled.contains(&item.id);
+                let config_values = values_map.get(&item.id).cloned().unwrap_or_default();
+                Some((
+                    ManagedPluginLaunch {
+                        plugin_id: item.id,
+                        plugin_root: root,
+                        spec,
+                        config_values,
+                    },
+                    enabled,
+                ))
+            })
+            .collect()
+    }
+
+    /// Synchronize declarative `mcp_servers` declared in `PLUGIN.yaml` (and live managed runtime
+    /// `mcp_path` endpoints) into `.data/hub/mcp_servers.json`, preserving manually configured
+    /// and external-plugin MCP bindings.
+    pub fn sync_declared_mcp_servers(&self, runtime_mcp_urls: &BTreeMap<String, String>) {
+        let disabled = self.load_disabled_set();
+        let items = self.discover_all();
+        let mut desired: BTreeMap<String, McpServerSpec> = BTreeMap::new();
+        let mut owned_plugins: HashSet<String> = HashSet::new();
+
+        for item in &items {
+            let enabled = !disabled.contains(&item.id);
+            let mut has_any = false;
+
+            // 1. Live managed `http_service` with `mcp_path`
+            if let Some(mcp_url) = runtime_mcp_urls.get(&item.id) {
+                has_any = true;
+                let mcp_id = format!("plugin-{}", item.id);
+                desired.insert(
+                    mcp_id.clone(),
+                    McpServerSpec {
+                        id: mcp_id,
+                        transport: McpTransport::Http,
+                        description: format!("[Plugin: {}] {}", item.name, item.description),
+                        command: None,
+                        args: Vec::new(),
+                        url: Some(mcp_url.clone()),
+                        env_keys: Vec::new(),
+                        plugin_id: Some(item.id.clone()),
+                        enabled,
+                        updated_at: Utc::now(),
+                    },
+                );
+            }
+
+            // 2. Declarative `mcp_servers` from PLUGIN.yaml
+            for decl in &item.mcp_servers {
+                let clean_name: String = decl
+                    .name
+                    .trim()
+                    .to_ascii_lowercase()
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                            c
+                        } else {
+                            '-'
+                        }
+                    })
+                    .collect();
+                if clean_name.is_empty() {
+                    continue;
+                }
+                let transport_raw = if decl.transport.trim().is_empty() {
+                    if decl.url.as_deref().is_some_and(|u| !u.trim().is_empty()) {
+                        "http"
+                    } else {
+                        "stdio"
+                    }
+                } else {
+                    decl.transport.as_str()
+                };
+                let Ok(transport) = McpTransport::parse(transport_raw) else {
+                    continue;
+                };
+                has_any = true;
+                let mcp_id = format!("plugin-{}--{}", item.id, clean_name);
+                desired.insert(
+                    mcp_id.clone(),
+                    McpServerSpec {
+                        id: mcp_id,
+                        transport,
+                        description: format!(
+                            "[Plugin: {} / {}] {}",
+                            item.name, decl.name, item.description
+                        ),
+                        command: decl.command.clone(),
+                        args: decl.args.clone(),
+                        url: decl.url.clone(),
+                        env_keys: decl.env_keys.clone(),
+                        plugin_id: Some(item.id.clone()),
+                        enabled,
+                        updated_at: Utc::now(),
+                    },
+                );
+            }
+
+            if has_any || item.runtime_spec.as_ref().and_then(|r| r.mcp_path.as_deref()).is_some() {
+                owned_plugins.insert(item.id.clone());
+            }
+        }
+
+        let hub_mcp_path = self
+            .runtime
+            .agents()
+            .paths()
+            .data_dir()
+            .join("hub")
+            .join("mcp_servers.json");
+        let existing: BTreeMap<String, McpServerSpec> = if hub_mcp_path.is_file() {
+            std::fs::read_to_string(&hub_mcp_path)
+                .ok()
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default()
+        } else {
+            BTreeMap::new()
+        };
+
+        // Write only added/changed specs via core `connect_mcp_server` so repeated `GET /api/plugins`
+        // polls do not rewrite `mcp_servers.json` and plugin `mcp.json` on every request.
+        let plugins_dir = self.runtime.capabilities().plugins_dir();
+        let mut wrote_any = false;
+        for spec in desired.values() {
+            let plugin_mcp_ready = spec.plugin_id.as_deref().is_none_or(|pid| {
+                let dir = plugins_dir.join(pid);
+                !dir.is_dir() || dir.join("mcp.json").is_file()
+            });
+            let unchanged = plugin_mcp_ready
+                && existing
+                    .get(&spec.id)
+                    .is_some_and(|cur| mcp_spec_semantically_eq(cur, spec));
+            if unchanged {
+                continue;
+            }
+            if connect_mcp_server(
+                self.runtime.agents().paths(),
+                self.runtime.capabilities(),
+                spec.clone(),
+            )
+            .is_ok()
+            {
+                wrote_any = true;
+            }
+        }
+
+        // Prune stale declarative bindings for plugins that removed/disabled them.
+        let needs_prune_check = wrote_any
+            || existing.iter().any(|(k, spec)| {
+                let is_decl_key = k.starts_with("plugin-") && k.contains("--");
+                if is_decl_key {
+                    return !desired.contains_key(k);
+                }
+                if let Some(ref pid) = spec.plugin_id {
+                    if owned_plugins.contains(pid) && k == &format!("plugin-{pid}") {
+                        return !desired.contains_key(k);
+                    }
+                }
+                false
+            });
+        if needs_prune_check && hub_mcp_path.is_file() {
+            if let Ok(raw) = std::fs::read_to_string(&hub_mcp_path) {
+                if let Ok(mut map) = serde_json::from_str::<BTreeMap<String, McpServerSpec>>(&raw) {
+                    let before = map.len();
+                    map.retain(|k, spec| {
+                        let is_decl_key = k.starts_with("plugin-") && k.contains("--");
+                        if is_decl_key {
+                            return desired.contains_key(k);
+                        }
+                        if let Some(ref pid) = spec.plugin_id {
+                            if owned_plugins.contains(pid) && k == &format!("plugin-{pid}") {
+                                return desired.contains_key(k);
+                            }
+                        }
+                        true
+                    });
+                    if map.len() != before {
+                        let _ = atomic_write_json(&hub_mcp_path, &map);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn remove_declared_mcp_servers(&self, plugin_id: &str) {
+        let hub_mcp_path = self
+            .runtime
+            .agents()
+            .paths()
+            .data_dir()
+            .join("hub")
+            .join("mcp_servers.json");
+        if !hub_mcp_path.is_file() {
+            return;
+        }
+        let Ok(raw) = std::fs::read_to_string(&hub_mcp_path) else {
+            return;
+        };
+        let Ok(mut map) = serde_json::from_str::<BTreeMap<String, McpServerSpec>>(&raw) else {
+            return;
+        };
+        let before = map.len();
+        let exact = format!("plugin-{plugin_id}");
+        let prefix = format!("plugin-{plugin_id}--");
+        map.retain(|k, spec| {
+            !(k == &exact
+                || k.starts_with(&prefix)
+                || spec.plugin_id.as_deref() == Some(plugin_id))
+        });
+        if map.len() != before {
+            let _ = atomic_write_json(&hub_mcp_path, &map);
+        }
     }
 
     pub fn update_config(
@@ -2072,6 +2551,14 @@ impl SkillPluginManager {
                 obj.insert("nav_entry".to_owned(), json!(nav));
             }
         }
+        if let Some(raw_contributes) = req.contributes {
+            let cleaned = sanitize_contributes(raw_contributes, None, None, None);
+            if !cleaned.is_empty() {
+                if let Some(obj) = yaml_doc.as_object_mut() {
+                    obj.insert("contributes".to_owned(), json!(cleaned));
+                }
+            }
+        }
         let yaml_str = serde_yaml_ng::to_string(&yaml_doc)
             .map_err(|e| format!("序列化 PLUGIN.yaml 失败: {e}"))?;
         atomic_write_bytes(&plugin_dir.join("PLUGIN.yaml"), yaml_str.as_bytes())
@@ -2135,6 +2622,7 @@ impl SkillPluginManager {
         }
 
         let _ = self.credentials.delete(&skill_credential_id(id));
+        self.remove_declared_mcp_servers(id);
 
         let mut disabled = self.load_disabled_set();
         if disabled.remove(id) {
@@ -2169,6 +2657,7 @@ impl SkillPluginManager {
             return;
         }
         let _ = self.credentials.delete(&skill_credential_id(id));
+        self.remove_declared_mcp_servers(id);
 
         let mut disabled = self.load_disabled_set();
         if disabled.remove(id) {
@@ -2236,25 +2725,77 @@ impl SkillPluginManager {
     }
 
     pub fn bundle_ui_html(&self, id: &str) -> Result<BundledPluginUi, String> {
+        self.bundle_ui_html_for_entry(id, None)
+    }
+
+    pub fn bundle_ui_html_for_entry(
+        &self,
+        id: &str,
+        entry_override: Option<&str>,
+    ) -> Result<BundledPluginUi, String> {
         validate_id(id).map_err(|e| format!("无效插件 ID: {e}"))?;
         let item = self
             .discover_all()
             .into_iter()
             .find(|p| p.id == id)
             .ok_or_else(|| format!("未找到插件 `{id}`"))?;
-        if !item.has_bundled_ui {
-            return Err(format!("插件 `{id}` 未提供本地 HTML 界面"));
-        }
         let disabled = self.load_disabled_set();
         let values_map = self.load_values_map();
-        let rec = self.build_record(&item, &disabled, &values_map, false);
-        let nav = rec
-            .status
-            .nav_entry
-            .ok_or_else(|| format!("插件 `{id}` 缺少有效的 HTML 导航入口"))?;
-        let entry = nav
-            .html_entry
-            .ok_or_else(|| format!("插件 `{id}` 缺少 `html_entry`"))?;
+        let rec = self.build_record(&item, &disabled, &values_map, false, None);
+
+        let (entry, bridge_scopes) = if let Some(raw_override) = entry_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let norm = validate_html_entry_path(raw_override)?;
+            let matched_panel = rec
+                .manifest
+                .contributes
+                .workbench_panels
+                .iter()
+                .find(|p| p.html_entry.as_deref() == Some(norm.as_str()));
+            let nav_matches = rec
+                .status
+                .nav_entry
+                .as_ref()
+                .and_then(|n| n.html_entry.as_deref())
+                == Some(norm.as_str());
+            let scopes = if let Some(panel) = matched_panel {
+                if panel.bridge_scopes.is_empty() {
+                    rec.status
+                        .nav_entry
+                        .as_ref()
+                        .map(|n| n.bridge_scopes.clone())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| vec!["storage".to_owned()])
+                } else {
+                    panel.bridge_scopes.clone()
+                }
+            } else if nav_matches {
+                rec.status
+                    .nav_entry
+                    .as_ref()
+                    .map(|n| n.bridge_scopes.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| vec!["storage".to_owned()])
+            } else {
+                return Err(format!("插件 `{id}` 未声明 HTML 入口 `{norm}`"));
+            };
+            (norm, scopes)
+        } else {
+            if !item.has_bundled_ui {
+                return Err(format!("插件 `{id}` 未提供本地 HTML 界面"));
+            }
+            let nav = rec
+                .status
+                .nav_entry
+                .ok_or_else(|| format!("插件 `{id}` 缺少有效的 HTML 导航入口"))?;
+            let entry = nav
+                .html_entry
+                .ok_or_else(|| format!("插件 `{id}` 缺少 `html_entry`"))?;
+            (entry, nav.bridge_scopes)
+        };
+
         let (entry_bytes, _) = self.read_ui_asset(id, &entry)?;
         let entry_html = String::from_utf8(entry_bytes)
             .map_err(|_| format!("插件 `{id}` 的 HTML 入口不是有效的 UTF-8 文本"))?;
@@ -2269,9 +2810,38 @@ impl SkillPluginManager {
             entry,
             html,
             sha256,
-            bridge_scopes: nav.bridge_scopes,
+            bridge_scopes,
         })
     }
+}
+
+fn mcp_spec_semantically_eq(cur: &McpServerSpec, desired: &McpServerSpec) -> bool {
+    let norm_vec = |items: &[String]| -> Vec<String> {
+        items
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    let norm_dedup = |items: &[String]| -> Vec<String> {
+        let mut out = Vec::new();
+        for s in items {
+            let t = s.trim();
+            if !t.is_empty() && !out.iter().any(|existing: &String| existing == t) {
+                out.push(t.to_owned());
+            }
+        }
+        out
+    };
+    cur.id == desired.id
+        && cur.transport == desired.transport
+        && cur.description.trim() == desired.description.trim()
+        && cur.command == desired.command
+        && norm_vec(&cur.args) == norm_vec(&desired.args)
+        && cur.url == desired.url
+        && norm_dedup(&cur.env_keys) == norm_dedup(&desired.env_keys)
+        && cur.plugin_id == desired.plugin_id
+        && cur.enabled == desired.enabled
 }
 
 #[cfg(test)]
@@ -2339,6 +2909,7 @@ mod tests {
             config_schema: Vec::new(),
             nav_entry: None,
             html_body: None,
+            contributes: None,
         }
     }
 
@@ -2388,11 +2959,10 @@ mod tests {
         let plugins = mgr.runtime.capabilities().plugins_dir();
         for id in [
             "session-compact",
-            "moralink",
+            "wecom-aibot",
             "all",
             "system",
-            "moralink-device",
-            "MoraLink-Ops",
+            "local",
         ] {
             let err = mgr.upsert_skill_plugin(skill_req(id)).unwrap_err();
             assert!(err.contains("保留"), "unexpected error for {id}: {err}");
@@ -2688,6 +3258,7 @@ mod tests {
                     accent_color: Some("#f59e0b".to_owned()),
                 }),
                 html_body: None,
+                contributes: None,
             })
             .expect("create pure UI nav plugin");
 
@@ -2776,6 +3347,7 @@ mod tests {
                     "<!doctype html><html><head><link rel=\"stylesheet\" href=\"./style.css\"></head><body><h1>OK</h1><script src=\"./app.js\"></script></body></html>"
                         .to_owned(),
                 ),
+                contributes: None,
             })
             .expect("create bundled HTML plugin");
 
@@ -2820,6 +3392,7 @@ mod tests {
                     accent_color: Some("#20744a".to_owned()),
                 }),
                 html_body: None,
+                contributes: None,
             })
             .expect("edit metadata without clobbering html");
         assert!(edited.html_body.as_deref().is_some_and(|s| s.contains("<h1>OK</h1>")));
@@ -2834,5 +3407,61 @@ mod tests {
             std::os::unix::fs::symlink(&outside, ui_dir.join("leak.txt")).unwrap();
             assert!(mgr.read_ui_asset("mini-kanban", "leak.txt").is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn sync_declared_mcp_servers_skips_redundant_rewrites_when_unchanged() {
+        let tmp = tempdir().unwrap();
+        let mgr = test_manager(&tmp);
+        let plugin_dir = mgr.runtime.capabilities().plugins_dir().join("demo-studio");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::write(
+            plugin_dir.join("PLUGIN.yaml"),
+            "id: demo-studio\nname: Demo Studio\ndescription: Local studio\nruntime:\n  kind: http_service\n  mcp_path: /mcp\n",
+        )
+        .unwrap();
+
+        let mut urls = BTreeMap::new();
+        urls.insert(
+            "demo-studio".to_owned(),
+            "http://127.0.0.1:38083/mcp".to_owned(),
+        );
+        mgr.sync_declared_mcp_servers(&urls);
+
+        let hub_mcp = mgr
+            .runtime
+            .agents()
+            .paths()
+            .data_dir()
+            .join("hub")
+            .join("mcp_servers.json");
+        let plugin_mcp = plugin_dir.join("mcp.json");
+        assert!(hub_mcp.is_file());
+        assert!(plugin_mcp.is_file());
+        let first_hub = std::fs::read_to_string(&hub_mcp).unwrap();
+        let first_plugin = std::fs::read_to_string(&plugin_mcp).unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        mgr.sync_declared_mcp_servers(&urls);
+
+        assert_eq!(
+            std::fs::read_to_string(&hub_mcp).unwrap(),
+            first_hub,
+            "unchanged sync must not rewrite hub mcp_servers.json"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&plugin_mcp).unwrap(),
+            first_plugin,
+            "unchanged sync must not rewrite plugin mcp.json"
+        );
+
+        // Port update must still trigger a fresh sync write.
+        urls.insert(
+            "demo-studio".to_owned(),
+            "http://127.0.0.1:39099/mcp".to_owned(),
+        );
+        mgr.sync_declared_mcp_servers(&urls);
+        let updated_hub = std::fs::read_to_string(&hub_mcp).unwrap();
+        assert!(updated_hub.contains("39099"));
     }
 }
