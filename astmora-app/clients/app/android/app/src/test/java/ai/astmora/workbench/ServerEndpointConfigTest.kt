@@ -212,7 +212,7 @@ class ServerEndpointConfigTest {
         )
         val bMesh = ServerEndpoint(
             id = "b-2",
-            label = "Windows (MoraLink)",
+            label = "Windows (Astmora Mesh)",
             baseUrl = "http://10.0.0.9:8000",
             kind = ServerNetworkKind.Lan,
             enabled = true,

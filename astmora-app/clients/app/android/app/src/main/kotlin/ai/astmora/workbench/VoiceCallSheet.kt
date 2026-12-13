@@ -41,7 +41,11 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -105,6 +109,8 @@ internal fun VoiceCallSheet(
     agentId: String,
     agentName: String,
     sessionId: String,
+    callId: String = "",
+    openingLine: String = "",
     onDismiss: () -> Unit,
     onTurnCompleted: () -> Unit,
 ) {
@@ -112,6 +118,7 @@ internal fun VoiceCallSheet(
     val context = LocalContext.current
     val haptics = rememberWorkbenchHaptics()
     val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
 
     val storedVoice = remember { readPreferredVoice(context) }
     val storedMode = remember { readPreferredMode(context) }
@@ -126,9 +133,13 @@ internal fun VoiceCallSheet(
     }
     var audioStatus by remember { mutableStateOf<AudioStatusSnapshot?>(null) }
     var voices by remember { mutableStateOf<List<AudioVoiceOption>>(emptyList()) }
+    var voiceprintStatus by remember { mutableStateOf<VoiceprintStatusSnapshot?>(null) }
+    var showVoiceprintPanel by remember { mutableStateOf(false) }
+    var vpBusyLabel by remember { mutableStateOf("") }
+    var vpFeedback by remember { mutableStateOf("") }
     var textDraft by remember { mutableStateOf("") }
 
-    val client = remember(agentId, sessionId) {
+    val client = remember(agentId, sessionId, callId) {
         HubVoiceCallClient(
             context = context,
             agentId = agentId.ifBlank { INTELLIGENCE_HUB_AGENT_ID },
@@ -136,6 +147,9 @@ internal fun VoiceCallSheet(
             initialVoice = storedVoice.ifBlank { "vivian" },
             language = "zh",
             initialMode = storedMode,
+            continuousVad = true,
+            callId = callId,
+            openingLine = openingLine,
             onSnapshot = { next -> snap = next },
             onTurnCompleted = onTurnCompleted,
         )
@@ -156,6 +170,8 @@ internal fun VoiceCallSheet(
                     client.setVoice(defaultVoice)
                 }
             }
+        runCatching { WorkbenchApi.fetchVoiceprintStatus() }
+            .onSuccess { voiceprintStatus = it }
     }
 
     LaunchedEffect(snap.transcript.size, snap.transcript.lastOrNull()?.text?.length, snap.partialUserText) {
@@ -264,11 +280,13 @@ internal fun VoiceCallSheet(
                     ) {
                         StatusDotLabel(
                             ok = asrReady,
-                            label = "ASR ${audioStatus?.asrModel?.ifBlank { "就绪" } ?: if (asrReady) "就绪" else "未连"}",
+                            label = "ASR ${audioStatus?.asrModel?.ifBlank { "就绪" } ?: if (asrReady) "就绪" else "未连"}" +
+                                if (audioStatus?.asrVad?.isNotBlank() == true) " · Silero" else "",
                         )
                         StatusDotLabel(
                             ok = ttsReady,
-                            label = "TTS ${audioStatus?.ttsModel?.ifBlank { "就绪" } ?: if (ttsReady) "就绪" else "未连"}",
+                            label = "TTS ${audioStatus?.ttsModel?.ifBlank { "就绪" } ?: if (ttsReady) "就绪" else "未连"}" +
+                                if (audioStatus?.ttsStreaming == true) " · 流式" else "",
                         )
                     }
                 }
@@ -301,15 +319,56 @@ internal fun VoiceCallSheet(
                 }
             }
 
-            // Selectable voice chips row
-            if (voices.isNotEmpty()) {
+            // Selectable voice chips + Voiceprint chip row
+            val vpEnrolled = voiceprintStatus?.enrolled == true
+            val vpActive = vpEnrolled && snap.voiceprintEnabled
+            if (voices.isNotEmpty() || voiceprintStatus?.available == true) {
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .fillMaxWidth()
                         .horizontalScroll(rememberScrollState())
                         .padding(horizontal = 18.dp, vertical = 2.dp),
                 ) {
+                    if (voiceprintStatus?.available == true || audioStatus?.voiceprintAvailable == true) {
+                        val vpLabel = when {
+                            vpActive -> "声纹保护中"
+                            vpEnrolled -> "声纹已暂停"
+                            else -> "录入声纹"
+                        }
+                        val vpBg = when {
+                            showVoiceprintPanel -> colors.brand
+                            vpActive -> Color(0xFF10B981).copy(alpha = 0.16f)
+                            else -> colors.muted
+                        }
+                        val vpFg = when {
+                            showVoiceprintPanel -> colors.onBrand
+                            vpActive -> Color(0xFF10B981)
+                            else -> colors.foreground
+                        }
+                        Text(
+                            text = vpLabel,
+                            color = vpFg,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(vpBg)
+                                .border(
+                                    1.dp,
+                                    if (vpActive && !showVoiceprintPanel) Color(0xFF10B981).copy(alpha = 0.45f) else Color.Transparent,
+                                    RoundedCornerShape(999.dp),
+                                )
+                                .bouncyClickable(pressedScale = 0.94f) {
+                                    haptics.tick()
+                                    showVoiceprintPanel = !showVoiceprintPanel
+                                    vpFeedback = ""
+                                }
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                        )
+                    }
                     voices.forEach { v ->
                         val selected = v.id.equals(snap.voice, ignoreCase = true)
                         Text(
@@ -330,6 +389,193 @@ internal fun VoiceCallSheet(
                         )
                     }
                 }
+            }
+
+            if (showVoiceprintPanel) {
+                val ownerProfile = voiceprintStatus?.profiles?.firstOrNull()
+                val sampleCount = ownerProfile?.samplesCount ?: 0
+                val totalSecs = ownerProfile?.totalSpeechSecs ?: 0.0
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 18.dp, vertical = 6.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(colors.card)
+                        .border(1.dp, colors.border, RoundedCornerShape(14.dp))
+                        .padding(12.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (sampleCount > 0) "主人声纹已录入（${sampleCount} 段 · %.1f 秒）".format(totalSecs) else "尚未录入主人声纹",
+                                color = colors.foreground,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = "开启后自动过滤旁人/电视声音，仅响应主人本人",
+                                color = colors.mutedForeground,
+                                fontSize = 11.sp,
+                            )
+                        }
+                        if (sampleCount > 0) {
+                            Text(
+                                text = if (snap.voiceprintEnabled) "已开启" else "已关闭",
+                                color = if (snap.voiceprintEnabled) colors.onBrand else colors.mutedForeground,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(if (snap.voiceprintEnabled) Color(0xFF10B981) else colors.muted)
+                                    .bouncyClickable(pressedScale = 0.94f) {
+                                        val next = !snap.voiceprintEnabled
+                                        haptics.tick()
+                                        client.setVoiceprintEnabled(next)
+                                        scope.launch {
+                                            WorkbenchApi.updateVoiceprintSettings(enabled = next)
+                                                .onSuccess { (en, thr) ->
+                                                    voiceprintStatus = (voiceprintStatus ?: VoiceprintStatusSnapshot())
+                                                        .copy(enabled = en, threshold = thr)
+                                                }
+                                        }
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "请点击录入并自然朗读：「你好智能中枢，我是你的主人，今天帮我处理一下待办事项」",
+                        color = colors.mutedForeground,
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp,
+                    )
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = if (vpBusyLabel.isNotBlank()) vpBusyLabel else if (sampleCount == 0) "录入声纹 (3.5秒)" else "补充样本 (${sampleCount}/3)",
+                            color = colors.onBrand,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (vpBusyLabel.isBlank() && snap.micActive) colors.brand else colors.brand.copy(alpha = 0.45f))
+                                .bouncyClickable(enabled = vpBusyLabel.isBlank() && snap.micActive, pressedScale = 0.95f) {
+                                    haptics.tick()
+                                    vpBusyLabel = "正在录音 3.5 秒…"
+                                    vpFeedback = ""
+                                    scope.launch {
+                                        val wav = withContext(Dispatchers.IO) {
+                                            client.captureVoiceprintWavBlocking(3500)
+                                        }
+                                        vpBusyLabel = "正在提取声纹…"
+                                        WorkbenchApi.enrollVoiceprintWav(wav, append = sampleCount > 0)
+                                            .onSuccess { st ->
+                                                voiceprintStatus = st
+                                                client.setVoiceprintEnabled(st.enabled)
+                                                val cnt = st.profiles.firstOrNull()?.samplesCount ?: 1
+                                                vpFeedback = "录入成功（共 $cnt 段），建议录 2~3 段不同语调更稳"
+                                            }
+                                            .onFailure { err ->
+                                                vpFeedback = err.message ?: "录入失败，请靠近麦克风清晰朗读"
+                                            }
+                                        vpBusyLabel = ""
+                                    }
+                                }
+                                .padding(vertical = 8.dp),
+                        )
+
+                        if (sampleCount > 0) {
+                            Text(
+                                text = "测试识别",
+                                color = colors.foreground,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(colors.muted)
+                                    .bouncyClickable(enabled = vpBusyLabel.isBlank() && snap.micActive, pressedScale = 0.95f) {
+                                        haptics.tick()
+                                        vpBusyLabel = "请说话 3 秒…"
+                                        vpFeedback = ""
+                                        scope.launch {
+                                            val wav = withContext(Dispatchers.IO) {
+                                                client.captureVoiceprintWavBlocking(3000)
+                                            }
+                                            vpBusyLabel = "正在比对…"
+                                            WorkbenchApi.verifyVoiceprintWav(
+                                                wav,
+                                                threshold = voiceprintStatus?.threshold ?: 0.58,
+                                            ).onSuccess { r ->
+                                                vpFeedback = if (r.matched) {
+                                                    "✓ 识别为主人本人（相似度 %.2f）".format(r.score)
+                                                } else {
+                                                    "✕ 非主人声纹（相似度 %.2f < %.2f）".format(r.score, r.threshold)
+                                                }
+                                            }.onFailure { err ->
+                                                vpFeedback = err.message ?: "校验失败"
+                                            }
+                                            vpBusyLabel = ""
+                                        }
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                            )
+                            Text(
+                                text = "清除",
+                                color = colors.destructive,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(colors.destructive.copy(alpha = 0.1f))
+                                    .bouncyClickable(enabled = vpBusyLabel.isBlank(), pressedScale = 0.95f) {
+                                        haptics.tick()
+                                        scope.launch {
+                                            WorkbenchApi.deleteVoiceprint("owner")
+                                                .onSuccess { st ->
+                                                    voiceprintStatus = st
+                                                    vpFeedback = "已清除主人声纹"
+                                                }
+                                        }
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                            )
+                        }
+                    }
+
+                    if (vpFeedback.isNotBlank()) {
+                        Text(
+                            text = vpFeedback,
+                            color = if (vpFeedback.startsWith("✕") || vpFeedback.contains("失败")) colors.destructive else Color(0xFF10B981),
+                            fontSize = 11.sp,
+                        )
+                    }
+                }
+            }
+
+            if (snap.voiceprintNotice.isNotBlank()) {
+                Text(
+                    text = snap.voiceprintNotice,
+                    color = Color(0xFFF59E0B),
+                    fontSize = 11.sp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 18.dp, vertical = 4.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color(0xFFF59E0B).copy(alpha = 0.12f))
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                )
             }
 
             if (snap.error.isNotBlank()) {

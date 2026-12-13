@@ -208,10 +208,101 @@ public final class ShellDisplayControl {
                 }
             } catch (Throwable t) {
                 lastErr = t;
-                Log.w(TAG, "createAppVirtualDisplay(flags=0x" + Integer.toHexString(flags) + ") 失败: " + t.getMessage());
+                Log.w(TAG, "createAppVirtualDisplay(flags=0x" + Integer.toHexString(flags) + ") 失败: " + describeThrowable(t));
+            }
+            try {
+                VirtualDisplay vd = createVirtualDisplayViaConfig(ctx, dm, name, width, height, dpi, surface, flags, -1);
+                if (vd != null && vd.getDisplay() != null && vd.getDisplay().getDisplayId() > Display.DEFAULT_DISPLAY) {
+                    int did = vd.getDisplay().getDisplayId();
+                    Log.i(TAG, "createAppVirtualDisplay[config](" + name + ") ok: displayId=" + did
+                            + " " + width + "x" + height + "@" + dpi + "dpi flags=0x" + Integer.toHexString(flags));
+                    return new AppDisplayHandle(vd, did);
+                }
+                if (vd != null) {
+                    vd.release();
+                }
+            } catch (Throwable t) {
+                lastErr = t;
+                Log.w(TAG, "createAppVirtualDisplay[config](flags=0x" + Integer.toHexString(flags) + ") 失败: " + describeThrowable(t));
             }
         }
-        throw new IllegalStateException("创建应用独立 VirtualDisplay 失败", lastErr);
+        throw new IllegalStateException(
+                "创建应用独立 VirtualDisplay 失败 (uid=" + android.os.Process.myUid()
+                        + ", sdk=" + Build.VERSION.SDK_INT
+                        + (lastErr != null ? ", cause=" + describeThrowable(lastErr) : "") + ")",
+                lastErr);
+    }
+
+    private static String describeThrowable(Throwable t) {
+        if (t == null) return "";
+        Throwable cur = t;
+        while (cur.getCause() != null && cur.getCause() != cur) {
+            cur = cur.getCause();
+        }
+        String msg = cur.getMessage();
+        return cur.getClass().getSimpleName() + (msg != null && !msg.isEmpty() ? ": " + msg : "");
+    }
+
+    private static VirtualDisplay createVirtualDisplayViaConfig(
+            Context ctx,
+            DisplayManager dm,
+            String name,
+            int width,
+            int height,
+            int dpi,
+            Surface surface,
+            int flags,
+            int displayIdToMirror) throws Exception {
+        Class<?> builderCls = Class.forName("android.hardware.display.VirtualDisplayConfig$Builder");
+        Object builder = builderCls
+                .getConstructor(String.class, int.class, int.class, int.class)
+                .newInstance(name, width, height, Math.max(1, dpi));
+        try {
+            builderCls.getMethod("setFlags", int.class).invoke(builder, flags);
+        } catch (Throwable ignored) {
+        }
+        if (surface != null) {
+            try {
+                builderCls.getMethod("setSurface", Surface.class).invoke(builder, surface);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (displayIdToMirror >= 0) {
+            try {
+                builderCls.getMethod("setDisplayIdToMirror", int.class).invoke(builder, displayIdToMirror);
+            } catch (Throwable ignored) {
+            }
+        }
+        Object config = builderCls.getMethod("build").invoke(builder);
+        Class<?> cfgCls = config.getClass();
+
+        if (dm != null) {
+            try {
+                Method m = DisplayManager.class.getMethod("createVirtualDisplay", cfgCls);
+                VirtualDisplay vd = (VirtualDisplay) m.invoke(dm, config);
+                if (vd != null) return vd;
+            } catch (NoSuchMethodException ignored) {
+            }
+        }
+        Object dmg = getDisplayManagerGlobal();
+        if (dmg != null) {
+            Class<?> cbCls = VirtualDisplay.Callback.class;
+            for (Method m : dmg.getClass().getMethods()) {
+                if (!"createVirtualDisplay".equals(m.getName())) continue;
+                Class<?>[] pts = m.getParameterTypes();
+                if (pts.length == 5 && pts[2].isAssignableFrom(cfgCls)) {
+                    Object res = m.invoke(dmg, ctx, null, config, null, null);
+                    if (res instanceof VirtualDisplay) return (VirtualDisplay) res;
+                } else if (pts.length == 4 && pts[1].isAssignableFrom(cfgCls)) {
+                    Object res = m.invoke(dmg, ctx, config, null, null);
+                    if (res instanceof VirtualDisplay) return (VirtualDisplay) res;
+                } else if (pts.length == 5 && pts[1].isAssignableFrom(cfgCls) && pts[2].isAssignableFrom(cbCls)) {
+                    Object res = m.invoke(dmg, ctx, config, null, null, null);
+                    if (res instanceof VirtualDisplay) return (VirtualDisplay) res;
+                }
+            }
+        }
+        return null;
     }
 
     private static int getDisplayFlag(String fieldName, int fallback) {
@@ -224,6 +315,8 @@ public final class ShellDisplayControl {
     }
 
     public static MirrorHandle createMirrorDisplay(String name, int width, int height, Surface surface) {
+        StringBuilder errs = new StringBuilder();
+        // Tier 1: Android 14-17 static mirror helper DisplayManager.createVirtualDisplay(5 args)
         try {
             Method createVd = android.hardware.display.DisplayManager.class.getMethod(
                     "createVirtualDisplay",
@@ -234,9 +327,54 @@ public final class ShellDisplayControl {
                 return new MirrorHandle(vd, null);
             }
         } catch (Throwable t) {
-            Log.w(TAG, "DisplayManager.createVirtualDisplay failed, trying SurfaceControl: " + t);
+            errs.append("staticVD=").append(describeThrowable(t)).append("; ");
+            Log.w(TAG, "DisplayManager.createVirtualDisplay(5) failed: " + describeThrowable(t));
         }
 
+        // Tier 2 & 3: Android 14-17 VirtualDisplayConfig.Builder + instance DisplayManager AUTO_MIRROR
+        try {
+            Context ctx = ShellWorkarounds.getFakeContext();
+            DisplayManager dm = (DisplayManager) ctx.getSystemService(Context.DISPLAY_SERVICE);
+            DisplaySpec spec = queryDisplaySpec();
+            int fAutoMirror = getDisplayFlag("VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR", 1 << 4);
+            int fPublic = getDisplayFlag("VIRTUAL_DISPLAY_FLAG_PUBLIC", 1 << 0);
+            int fOwnContent = 0;
+            int[] flagSets = new int[] {
+                fAutoMirror,
+                fAutoMirror | fPublic | fOwnContent,
+            };
+            for (int flags : flagSets) {
+                try {
+                    VirtualDisplay vd = createVirtualDisplayViaConfig(
+                            ctx, dm, name, width, height, spec.dpi, surface, flags, Display.DEFAULT_DISPLAY);
+                    if (vd != null) {
+                        Log.i(TAG, "createMirrorDisplay[config] ok: flags=0x" + Integer.toHexString(flags));
+                        return new MirrorHandle(vd, null);
+                    }
+                } catch (Throwable t) {
+                    errs.append("cfgVD(0x").append(Integer.toHexString(flags)).append(")=")
+                            .append(describeThrowable(t)).append("; ");
+                    Log.w(TAG, "createMirrorDisplay[config] failed: " + describeThrowable(t));
+                }
+                if (dm != null) {
+                    try {
+                        VirtualDisplay vd = dm.createVirtualDisplay(name, width, height, spec.dpi, surface, flags);
+                        if (vd != null) {
+                            Log.i(TAG, "createMirrorDisplay[dm] ok: flags=0x" + Integer.toHexString(flags));
+                            return new MirrorHandle(vd, null);
+                        }
+                    } catch (Throwable t) {
+                        errs.append("dmVD(0x").append(Integer.toHexString(flags)).append(")=")
+                                .append(describeThrowable(t)).append("; ");
+                        Log.w(TAG, "createMirrorDisplay[dm] failed: " + describeThrowable(t));
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            errs.append("dmInit=").append(describeThrowable(t)).append("; ");
+        }
+
+        // Tier 4: Legacy SurfaceControl.createDisplay (Android <= 13)
         try {
             DisplaySpec spec = queryDisplaySpec();
             Class<?> scCls = Class.forName("android.view.SurfaceControl");
@@ -259,7 +397,12 @@ public final class ShellDisplayControl {
             }
             return new MirrorHandle(null, token);
         } catch (Throwable t) {
-            throw new IllegalStateException("免弹窗镜像 VirtualDisplay 与 SurfaceControl 均失败", t);
+            errs.append("sc=").append(describeThrowable(t));
+            throw new IllegalStateException(
+                    "免弹窗镜像 VirtualDisplay 与 SurfaceControl 均失败 (uid="
+                            + android.os.Process.myUid() + ", sdk=" + Build.VERSION.SDK_INT
+                            + ", " + errs + ")",
+                    t);
         }
     }
 

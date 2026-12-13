@@ -182,7 +182,9 @@ internal object RemoteControlApi {
         if (candidates.isEmpty()) {
             return@withContext Result.failure(IllegalStateException("尚未配置 Astmora 主机地址"))
         }
-        val encId = URLEncoder.encode(deviceId, "UTF-8")
+        val isStandaloneSession = deviceId.startsWith("session:")
+        val targetId = if (isStandaloneSession) deviceId.removePrefix("session:") else deviceId
+        val encId = URLEncoder.encode(targetId, "UTF-8")
         val payload = OrgJsonObject()
             .put("action", action)
             .put("params", params)
@@ -190,7 +192,11 @@ internal object RemoteControlApi {
         var lastErr: Throwable? = null
         for (base in candidates) {
             try {
-                val url = "$base/api/control/devices/$encId/invoke"
+                val url = if (isStandaloneSession) {
+                    "$base/api/control/sessions/$encId/invoke"
+                } else {
+                    "$base/api/control/devices/$encId/invoke"
+                }
                 val builder = Request.Builder()
                     .url(url)
                     .header("Accept", "application/json")
@@ -423,7 +429,14 @@ internal class RemoteScreenStreamClient(
         if (token.isNotBlank()) {
             queryParts.add("token=${URLEncoder.encode(token, "UTF-8")}")
         }
-        val wsUrl = "$wsBase/api/control/devices/$encId/screen/stream?${queryParts.joinToString("&")}"
+        val isStandaloneSession = deviceId.startsWith("session:")
+        val streamTargetId = if (isStandaloneSession) deviceId.removePrefix("session:") else deviceId
+        val encStreamId = URLEncoder.encode(streamTargetId, "UTF-8")
+        val wsUrl = if (isStandaloneSession) {
+            "$wsBase/api/control/sessions/$encStreamId/screen/stream?${queryParts.joinToString("&")}"
+        } else {
+            "$wsBase/api/control/devices/$encId/screen/stream?${queryParts.joinToString("&")}"
+        }
         val reqBuilder = Request.Builder().url(wsUrl)
         if (token.isNotBlank()) {
             reqBuilder.header("Authorization", "Bearer $token")

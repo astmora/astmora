@@ -12,6 +12,11 @@ data class WorkbenchNotificationRoute(
     val decisionId: String = "",
     val groupId: String = "",
     val openVoiceCall: Boolean = false,
+    val openGroupVoiceCall: Boolean = false,
+    val groupName: String = "",
+    val callId: String = "",
+    val openingLine: String = "",
+    val callerName: String = "",
 )
 
 data class WorkbenchIncomingShare(
@@ -24,12 +29,17 @@ fun Intent.workbenchNotificationRoute(): WorkbenchNotificationRoute? {
     val decisionKind = getStringExtra("decision_kind")?.trim().orEmpty()
     val decisionId = getStringExtra("decision_id")?.trim().orEmpty()
     val groupId = getStringExtra("group_id")?.trim().orEmpty()
+    val groupName = getStringExtra("group_name")?.trim().orEmpty()
     val openVoiceCall = getBooleanExtra("open_voice_call", false)
+    val openGroupVoiceCall = getBooleanExtra("open_group_voice_call", false)
+    val callId = getStringExtra("call_id")?.trim().orEmpty()
+    val openingLine = getStringExtra("opening_line")?.trim().orEmpty()
+    val callerName = getStringExtra("agent_name")?.trim().orEmpty()
     val agent = getStringExtra("reply_agent")?.trim().orEmpty()
         .ifEmpty { if (openVoiceCall) INTELLIGENCE_HUB_AGENT_ID else "" }
     val rawSession = getStringExtra("reply_session")?.trim().orEmpty()
         .ifEmpty { if (openVoiceCall) "main" else "" }
-    if (!openVoiceCall && groupId.isEmpty() && decisionId.isEmpty() && (agent.isEmpty() || rawSession.isEmpty())) return null
+    if (!openVoiceCall && !openGroupVoiceCall && groupId.isEmpty() && decisionId.isEmpty() && (agent.isEmpty() || rawSession.isEmpty())) return null
     val session = if (rawSession.isEmpty() || rawSession == "user:$agent") "main" else rawSession
     return WorkbenchNotificationRoute(
         agentId = agent,
@@ -39,6 +49,11 @@ fun Intent.workbenchNotificationRoute(): WorkbenchNotificationRoute? {
         decisionId = decisionId,
         groupId = groupId,
         openVoiceCall = openVoiceCall,
+        openGroupVoiceCall = openGroupVoiceCall,
+        groupName = groupName,
+        callId = callId,
+        openingLine = openingLine,
+        callerName = callerName,
     )
 }
 

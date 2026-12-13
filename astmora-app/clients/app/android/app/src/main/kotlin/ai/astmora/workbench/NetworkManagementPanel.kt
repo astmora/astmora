@@ -87,6 +87,7 @@ data class ExitNetworkConfigData(
     val acceptRoutes: Boolean = true,
     val allowJumpLan: Boolean = true,
     val exitProxyEnabled: Boolean = false,
+    val tunExitEnabled: Boolean = false,
     val exitProxyBind: String = "127.0.0.1",
     val exitProxyPort: Int = 10890,
     val exitNodeId: String? = null,
@@ -148,6 +149,9 @@ data class MeshNetworkStatusData(
     val proxyActive: Boolean = false,
     val proxyAddr: String = "",
     val proxyTraffic: MeshTrafficData = MeshTrafficData(),
+    val tunExitActive: Boolean = false,
+    val tunExitError: String = "",
+    val tunExitTraffic: MeshTrafficData = MeshTrafficData(),
     val inboundTraffic: MeshTrafficData = MeshTrafficData(),
     val localPhysicalSubnets: List<String> = emptyList(),
     val availableExitNodes: List<ExitNodeCandidateData> = emptyList(),
@@ -307,6 +311,7 @@ internal object MeshNetworkClient {
             acceptRoutes = cfgObj.bool("accept_routes", true),
             allowJumpLan = cfgObj.bool("allow_jump_lan", true),
             exitProxyEnabled = cfgObj.bool("exit_proxy_enabled", false),
+            tunExitEnabled = cfgObj.bool("tun_exit_enabled", false),
             exitProxyBind = cfgObj.str("exit_proxy_bind").ifBlank { "127.0.0.1" },
             exitProxyPort = cfgObj.long("exit_proxy_port", 10890L).toInt(),
             exitNodeId = cfgObj.str("exit_node_id").ifBlank { null },
@@ -375,6 +380,9 @@ internal object MeshNetworkClient {
             proxyActive = obj.bool("proxy_active", false),
             proxyAddr = obj.str("proxy_addr"),
             proxyTraffic = parseTraffic(obj["proxy_traffic"] as? JsonObject),
+            tunExitActive = obj.bool("tun_exit_active", false),
+            tunExitError = obj.str("tun_exit_error"),
+            tunExitTraffic = parseTraffic(obj["tun_exit_traffic"] as? JsonObject),
             inboundTraffic = parseTraffic(obj["inbound_traffic"] as? JsonObject),
             localPhysicalSubnets = obj.strList("local_physical_subnets"),
             availableExitNodes = candidates,
@@ -449,17 +457,54 @@ internal object MeshNetworkClient {
             .filter { it.isNotEmpty() }
 }
 
+internal enum class NetworkTakeoverMode(val prefValue: String) {
+    ROOT_TRANSPARENT("root_transparent"),
+    SYSTEM_VPN("system_vpn"),
+    ;
+
+    companion object {
+        private const val PREFS_NAME = "astmora_network_management"
+        private const val KEY_MODE = "takeover_mode"
+
+        fun load(context: Context): NetworkTakeoverMode {
+            val raw = runCatching {
+                context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .getString(KEY_MODE, null)
+            }.getOrNull()
+            return fromPrefValue(raw)
+        }
+
+        fun save(context: Context, mode: NetworkTakeoverMode) {
+            runCatching {
+                context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(KEY_MODE, mode.prefValue)
+                    .apply()
+            }
+        }
+
+        internal fun fromPrefValue(raw: String?): NetworkTakeoverMode =
+            when (raw?.trim()?.lowercase(Locale.ROOT)) {
+                SYSTEM_VPN.prefValue -> SYSTEM_VPN
+                else -> ROOT_TRANSPARENT
+            }
+    }
+}
+
 internal data class NetworkManagementTarget(
     val baseUrl: String,
     val label: String,
     val isLocalKernel: Boolean,
     val isEmbeddedVpn: Boolean,
     val localKernelRunning: Boolean,
+    val rootKernelAvailable: Boolean = false,
+    val rootKernelBaseUrl: String = "",
     val localStatus: LocalRootServerStatus? = null,
 )
 
 internal suspend fun resolveNetworkManagementTarget(
     context: Context,
+    preferredMode: NetworkTakeoverMode? = null,
 ): NetworkManagementTarget {
     EmbeddedMeshEngine.init(context)
     val activeSpace = ServerEndpointStore.activeHostSpace(context)
@@ -470,13 +515,40 @@ internal suspend fun resolveNetworkManagementTarget(
     val chrootReachable = localStatus?.running == true ||
         LocalMeshClient.fetchStatus(localUrl).isSuccess
 
+    val desiredMode = preferredMode
+        ?: if (AstmoraVpnService.stateFlow.value.running) {
+            NetworkTakeoverMode.SYSTEM_VPN
+        } else {
+            NetworkTakeoverMode.load(context)
+        }
+
+    // If user explicitly chose System VPN mode (or System VPN is already active), use EmbeddedMeshEngine
+    // even when Root chroot kernel is also running so both takeover modes are available on Root phones.
+    if (desiredMode == NetworkTakeoverMode.SYSTEM_VPN) {
+        val embeddedUrl = EmbeddedMeshEngine.ensureStarted(context).getOrNull()
+        if (!embeddedUrl.isNullOrBlank()) {
+            return NetworkManagementTarget(
+                baseUrl = embeddedUrl,
+                label = if (chrootReachable) "手机本机（系统 VPN 模式）" else "手机本机（免 Root）",
+                isLocalKernel = true,
+                isEmbeddedVpn = true,
+                localKernelRunning = true,
+                rootKernelAvailable = chrootReachable,
+                rootKernelBaseUrl = if (chrootReachable) localUrl else "",
+                localStatus = localStatus,
+            )
+        }
+    }
+
     if (chrootReachable) {
         return NetworkManagementTarget(
             baseUrl = localUrl,
-            label = "手机本机",
+            label = "手机本机（Root 内核）",
             isLocalKernel = true,
             isEmbeddedVpn = false,
             localKernelRunning = true,
+            rootKernelAvailable = true,
+            rootKernelBaseUrl = localUrl,
             localStatus = localStatus,
         )
     }
@@ -489,6 +561,8 @@ internal suspend fun resolveNetworkManagementTarget(
             isLocalKernel = true,
             isEmbeddedVpn = true,
             localKernelRunning = true,
+            rootKernelAvailable = false,
+            rootKernelBaseUrl = "",
             localStatus = localStatus,
         )
     }
@@ -504,6 +578,8 @@ internal suspend fun resolveNetworkManagementTarget(
             isLocalKernel = isLocalUrl,
             isEmbeddedVpn = false,
             localKernelRunning = false,
+            rootKernelAvailable = false,
+            rootKernelBaseUrl = "",
             localStatus = localStatus,
         )
     }
@@ -513,6 +589,8 @@ internal suspend fun resolveNetworkManagementTarget(
         isLocalKernel = true,
         isEmbeddedVpn = false,
         localKernelRunning = false,
+        rootKernelAvailable = false,
+        rootKernelBaseUrl = "",
         localStatus = localStatus,
     )
 }
@@ -536,6 +614,9 @@ internal fun NetworkManagementPanel(
 
     var localKernelRunning by remember { mutableStateOf(false) }
     var localKernelInstalled by remember { mutableStateOf(false) }
+    var rootKernelAvailable by remember { mutableStateOf(false) }
+    var rootKernelBaseUrl by remember { mutableStateOf("") }
+    var preferredMode by remember { mutableStateOf(NetworkTakeoverMode.load(context)) }
     var targetIsLocalKernel by remember { mutableStateOf(true) }
     var targetIsEmbeddedVpn by remember { mutableStateOf(false) }
     var targetBaseUrl by remember { mutableStateOf("") }
@@ -594,14 +675,20 @@ internal fun NetworkManagementPanel(
         }
     }
 
-    suspend fun refreshAll(silent: Boolean = false) {
+    suspend fun refreshAll(
+        silent: Boolean = false,
+        modeOverride: NetworkTakeoverMode? = null,
+    ) {
         if (!silent) loading = true
-        val target = resolveNetworkManagementTarget(context)
+        val effectiveMode = modeOverride ?: preferredMode
+        val target = resolveNetworkManagementTarget(context, effectiveMode)
         targetBaseUrl = target.baseUrl
         targetHostLabel = target.label
         targetIsLocalKernel = target.isLocalKernel
         targetIsEmbeddedVpn = target.isEmbeddedVpn
         localKernelRunning = target.localKernelRunning
+        rootKernelAvailable = target.rootKernelAvailable
+        rootKernelBaseUrl = target.rootKernelBaseUrl
         localKernelInstalled = target.localStatus?.moduleInstalled == true &&
             target.localStatus.rootfsReady &&
             target.localStatus.binaryReady
@@ -626,6 +713,88 @@ internal fun NetworkManagementPanel(
         if (!silent) loading = false
     }
 
+    fun switchTakeoverMode(nextMode: NetworkTakeoverMode) {
+        if (busyAction.isNotEmpty()) return
+        scope.launch {
+            busyAction = "mode"
+            errorMsg = ""
+            noticeMsg = ""
+            if (nextMode == NetworkTakeoverMode.SYSTEM_VPN) {
+                // Capture Root kernel's exit preferences before switching so we can mirror them
+                // to the embedded VPN engine if it has no pinned exit node yet.
+                val rootUrl = rootKernelBaseUrl.ifBlank { localRootBaseUrl() }
+                val rootSnap = MeshNetworkClient.fetchNetworkStatus(rootUrl).getOrNull()
+                if (rootSnap?.config?.tunExitEnabled == true || rootSnap?.tunExitActive == true) {
+                    MeshNetworkClient.updateExitConfig(
+                        rootUrl,
+                        buildJsonObject { put("tun_exit_enabled", false) },
+                    )
+                }
+                val embeddedUrl = EmbeddedMeshEngine.ensureStarted(context).getOrElse { err ->
+                    errorMsg = err.message ?: "无法启动内置系统 VPN 引擎"
+                    busyAction = ""
+                    return@launch
+                }
+                // Auto-bootstrap EmbeddedMeshEngine from Root kernel's Hub & Mesh groups so
+                // switching to System VPN mode on a Root phone works with zero manual re-login.
+                val rootMesh = LocalMeshClient.fetchStatus(rootUrl).getOrNull()
+                val embMesh = LocalMeshClient.fetchStatus(embeddedUrl).getOrNull()
+                if (rootMesh != null && rootMesh.status == "ready" && embMesh?.status != "ready") {
+                    val vpnDeviceName = "${rootMesh.deviceName.ifBlank { "Android" }}-VPN"
+                    LocalMeshClient.connectAnonymous(
+                        baseUrl = embeddedUrl,
+                        deviceName = vpnDeviceName,
+                        hubUrl = rootMesh.hubUrl,
+                    )
+                }
+                val embGroups = LocalMeshClient.listMeshGroups(embeddedUrl).getOrNull().orEmpty()
+                if (embGroups.isEmpty()) {
+                    val rootGroups = LocalMeshClient.listMeshGroups(rootUrl).getOrNull().orEmpty()
+                    rootGroups.forEach { grp ->
+                        val code = grp.activeInvite?.inviteUri?.ifBlank { null }
+                            ?: grp.activeInvite?.code?.ifBlank { null }
+                        if (!code.isNullOrBlank()) {
+                            LocalMeshClient.joinMeshGroup(embeddedUrl, code)
+                        }
+                    }
+                }
+                if (rootSnap != null) {
+                    val embSnap = MeshNetworkClient.fetchNetworkStatus(embeddedUrl).getOrNull()
+                    if (embSnap != null && embSnap.config.exitNodeId.isNullOrBlank()) {
+                        val syncPatch = buildJsonObject {
+                            if (!rootSnap.config.exitNodeId.isNullOrBlank()) {
+                                put("exit_node_id", rootSnap.config.exitNodeId)
+                            }
+                            put("auto_select_exit", rootSnap.config.autoSelectExit)
+                            put("bypass_lan", rootSnap.config.bypassLan)
+                            put("bypass_china_ips", rootSnap.config.bypassChinaIps)
+                            put(
+                                "exclude_routes",
+                                buildJsonArray {
+                                    rootSnap.config.excludeRoutes.forEach { add(JsonPrimitive(it)) }
+                                },
+                            )
+                        }
+                        MeshNetworkClient.updateExitConfig(embeddedUrl, syncPatch)
+                    }
+                }
+                NetworkTakeoverMode.save(context, NetworkTakeoverMode.SYSTEM_VPN)
+                preferredMode = NetworkTakeoverMode.SYSTEM_VPN
+                noticeMsg = "已切换为系统 VPN 模式（AstmoraVpnService）"
+            } else {
+                // Stop system VPN first so it releases the Android VPN slot cleanly before Root mode.
+                if (AstmoraVpnService.stateFlow.value.running) {
+                    AstmoraVpnService.stopAndAwait(context)
+                }
+                NetworkTakeoverMode.save(context, NetworkTakeoverMode.ROOT_TRANSPARENT)
+                preferredMode = NetworkTakeoverMode.ROOT_TRANSPARENT
+                noticeMsg = "已切换为 Root 透明模式（免占系统 VPN 槽位）"
+            }
+            refreshAll(silent = false, modeOverride = nextMode)
+            busyAction = ""
+        }
+    }
+
     LaunchedEffect(serverConfigRevision) {
         refreshAll(silent = false)
     }
@@ -640,18 +809,25 @@ internal fun NetworkManagementPanel(
         scope.launch {
             busyAction = "tun"
             errorMsg = ""
+            // Ensure Root transparent exit Netlink rules are disabled before starting Android VpnService.
+            if (rootKernelAvailable && rootKernelBaseUrl.isNotBlank()) {
+                MeshNetworkClient.updateExitConfig(
+                    rootKernelBaseUrl,
+                    buildJsonObject { put("tun_exit_enabled", false) },
+                )
+            }
             AstmoraVpnService.startAndAwait(context, ip, mtu).fold(
                 onSuccess = { snap ->
                     meshStatus = meshStatus?.copy(tun = snap)
                     noticeMsg = if (snap.running) {
-                        "已开启免 Root 虚拟网卡 ${snap.interfaceName.ifBlank { "tun0" }}（${snap.meshIp.ifBlank { ip }}/16）"
+                        "已开启系统 VPN 虚拟网卡 ${snap.interfaceName.ifBlank { "tun0" }}（${snap.meshIp.ifBlank { ip }}/16）"
                     } else {
                         "已关闭虚拟网卡 (TUN)"
                     }
                     refreshAll(silent = true)
                 },
                 onFailure = { err ->
-                    errorMsg = err.message ?: "开启免 Root VPN 虚拟网卡失败"
+                    errorMsg = err.message ?: "开启系统 VPN 虚拟网卡失败"
                 },
             )
             busyAction = ""
@@ -804,8 +980,8 @@ internal fun NetworkManagementPanel(
             }
         }
 
-        // 1. Virtual NIC (TUN) Card
-        NetworkSectionTitle("虚拟网卡 (TUN)")
+        // 1. Virtual NIC (TUN) & Dual-Mode Takeover Card
+        NetworkSectionTitle("虚拟网卡与出口接管")
         CardShell {
             Column(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -813,6 +989,47 @@ internal fun NetworkManagementPanel(
                     .fillMaxWidth()
                     .padding(14.dp),
             ) {
+                if (rootKernelAvailable) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "接管模式（支持双模式随时切换）",
+                            color = colors.mutedForeground,
+                            fontSize = 11.5.sp,
+                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            NetworkChipButton(
+                                text = "Root 透明（免占 VPN）",
+                                primary = !targetIsEmbeddedVpn,
+                                enabled = busyAction.isEmpty(),
+                                onClick = {
+                                    if (targetIsEmbeddedVpn) {
+                                        switchTakeoverMode(NetworkTakeoverMode.ROOT_TRANSPARENT)
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                            NetworkChipButton(
+                                text = "系统 VPN（AstmoraVpn）",
+                                primary = targetIsEmbeddedVpn,
+                                enabled = busyAction.isEmpty(),
+                                onClick = {
+                                    if (!targetIsEmbeddedVpn) {
+                                        switchTakeoverMode(NetworkTakeoverMode.SYSTEM_VPN)
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                    NetworkThinDivider(colors)
+                }
+
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -827,7 +1044,7 @@ internal fun NetworkManagementPanel(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Text(
-                                text = "虚拟网卡 (TUN)",
+                                text = if (targetIsEmbeddedVpn) "系统 VPN 接管" else "虚拟网卡 (TUN)",
                                 color = colors.foreground,
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.Medium,
@@ -835,9 +1052,9 @@ internal fun NetworkManagementPanel(
                             NetworkStatusPill(
                                 text = if (tunRunning) {
                                     if (targetIsEmbeddedVpn) {
-                                        "免 Root VPN · ${tun?.interfaceName?.ifBlank { "tun0" }}"
+                                        "系统 VPN · ${tun?.interfaceName?.ifBlank { "tun0" }}"
                                     } else {
-                                        "运行中 · ${tun?.interfaceName?.ifBlank { "tun" }}"
+                                        "运行中 · ${tun?.interfaceName?.ifBlank { "astmora0" }}"
                                     }
                                 } else {
                                     "未开启"
@@ -849,9 +1066,9 @@ internal fun NetworkManagementPanel(
                             text = if (tunRunning && tun != null) {
                                 "已绑定 ${meshIp.ifBlank { tun.cidr }}/16 · 同组路由 ${tun.peerCount} 台 · ↑${formatNetworkBytes(tun.txBytes)} / ↓${formatNetworkBytes(tun.rxBytes)}"
                             } else if (targetIsEmbeddedVpn) {
-                                "免 Root（Android 系统 VPN）：同时接管 100.88.0.x 组网互通 + 智能分流出口（访问 Google 等外网自动走已选出口节点，国内与局域网直连）。"
+                                "Android 系统 VPN 模式：同时接管 100.88.0.x 组网互通 + 智能分流出口（外网自动走出口节点，国内与局域网直连）。"
                             } else {
-                                "Root 虚拟网卡（不占系统 VPN 槽位）：开启后可直接用 100.88.0.x 互访 SSH / Ping / HTTP。"
+                                "Root 虚拟网卡（不占系统 VPN 槽位）：开启后可直接用 100.88.0.x 互访，搭配下方「Root 透明出口」可全机分流走出口。"
                             },
                             color = colors.mutedForeground,
                             fontSize = 11.5.sp,
@@ -915,6 +1132,66 @@ internal fun NetworkManagementPanel(
                                 busyAction = ""
                             }
                         },
+                    )
+                }
+
+                if (!targetIsEmbeddedVpn && targetIsLocalKernel && localKernelRunning) {
+                    NetworkThinDivider(colors)
+                    val tunExitActive = networkStatus?.tunExitActive == true
+                    val tunExitTraffic = networkStatus?.tunExitTraffic
+                    NetworkToggleRow(
+                        title = "Root 透明出口接管（免占 VPN 槽位）",
+                        subtitle = if (tunExitActive) {
+                            "已接管手机 App 外网流量（智能分流 + 防污染 DNS）· 活跃 ${tunExitTraffic?.activeConnections ?: 0} · ↑${formatNetworkBytes(tunExitTraffic?.bytesTx ?: 0)} / ↓${formatNetworkBytes(tunExitTraffic?.bytesRx ?: 0)}"
+                        } else {
+                            "不占 Android VPN 槽位，通过 Root 策略路由自动接管浏览器/App 外网流量走出口节点（国内与局域网直连）"
+                        },
+                        checked = cfg?.tunExitEnabled == true,
+                        enabled = cfg != null && meshReady && meshIp.isNotBlank() && busyAction.isEmpty(),
+                        onCheckedChange = { enabled ->
+                            val base = targetBaseUrl.ifBlank { return@NetworkToggleRow }
+                            scope.launch {
+                                busyAction = "tun_exit"
+                                errorMsg = ""
+                                if (enabled && AstmoraVpnService.stateFlow.value.running) {
+                                    AstmoraVpnService.stopAndAwait(context)
+                                }
+                                MeshNetworkClient.updateExitConfig(
+                                    base,
+                                    buildJsonObject { put("tun_exit_enabled", enabled) },
+                                ).fold(
+                                    onSuccess = { next ->
+                                        applyNetworkSnapshot(next)
+                                        noticeMsg = if (enabled) {
+                                            "已开启 Root 透明出口接管（免占 VPN 槽位）"
+                                        } else {
+                                            "已关闭 Root 透明出口接管"
+                                        }
+                                        refreshAll(silent = true)
+                                    },
+                                    onFailure = { err ->
+                                        errorMsg = err.message ?: "切换 Root 透明出口失败"
+                                        refreshAll(silent = true)
+                                    },
+                                )
+                                busyAction = ""
+                            }
+                        },
+                    )
+                    val tunExitErr = networkStatus?.tunExitError.orEmpty()
+                    if (tunExitErr.isNotBlank() && !tunExitActive) {
+                        Text(
+                            text = "Root 透明出口提示：$tunExitErr",
+                            color = colors.statusWarning,
+                            fontSize = 11.5.sp,
+                        )
+                    }
+                } else if (targetIsEmbeddedVpn && !meshReady) {
+                    Text(
+                        text = "系统 VPN 模式使用独立内置组网引擎（避免与 Root 进程形成路由环路）。若尚未接入组网，请先在「设备与远程操控」加入同组后再开启开关。",
+                        color = colors.statusWarning,
+                        fontSize = 11.5.sp,
+                        lineHeight = 16.sp,
                     )
                 }
 
@@ -1989,12 +2266,13 @@ private fun NetworkChipButton(
     primary: Boolean = false,
     enabled: Boolean = true,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val colors = LocalWorkbenchColors.current
     val shape = RoundedCornerShape(7.dp)
     Box(
         contentAlignment = Alignment.Center,
-        modifier = Modifier
+        modifier = modifier
             .clip(shape)
             .background(
                 when {

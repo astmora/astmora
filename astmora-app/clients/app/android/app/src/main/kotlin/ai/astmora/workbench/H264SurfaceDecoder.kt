@@ -14,7 +14,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * 零拷贝硬件 H.264（Annex-B）解码器（对齐 MoraLink 低延迟硬件管线）：
+ * 零拷贝硬件 H.264（Annex-B）解码器（低延迟硬件管线）：
  * - 高优先级单线程 `HandlerThread` 独占访问 `MediaCodec`，零竞态、零 UI 掉帧；
  * - 浅队列（最多积压 2 帧）防抖动堆积：网络突发时直接丢弃过期 P 帧并即时请求 IDR，杜绝延迟累积；
  * - API 30+ 开启 `KEY_LOW_LATENCY`、`KEY_PRIORITY=0`、`KEY_OPERATING_RATE` 与 `Surface.setFrameRate`；

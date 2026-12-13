@@ -180,21 +180,26 @@ public final class ShellWorkarounds {
             super(base);
         }
 
+        private static String effectivePackageName() {
+            return Process.myUid() == 0 ? "root" : PACKAGE_NAME;
+        }
+
         @Override
         public String getPackageName() {
-            return PACKAGE_NAME;
+            return effectivePackageName();
         }
 
         @Override
         public String getOpPackageName() {
-            return PACKAGE_NAME;
+            return effectivePackageName();
         }
 
         @TargetApi(Build.VERSION_CODES.S)
         @Override
         public AttributionSource getAttributionSource() {
-            AttributionSource.Builder builder = new AttributionSource.Builder(Process.SHELL_UID);
-            builder.setPackageName(PACKAGE_NAME);
+            int uid = Process.myUid();
+            AttributionSource.Builder builder = new AttributionSource.Builder(uid);
+            builder.setPackageName(effectivePackageName());
             return builder.build();
         }
 

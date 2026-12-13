@@ -84,6 +84,7 @@ internal enum class SettingsSubPage {
     Network,
     Channels,
     ConfigCenter,
+    Vault,
     Plugins,
     Appearance,
     Copilot,
@@ -229,6 +230,15 @@ internal fun SettingsScreen(
                                 )
                                 CopilotDivider(colors)
                                 SettingsNavRow(
+                                    icon = R.drawable.ic_lucide_shield_check,
+                                    title = "外部系统凭证 (Vault)",
+                                    subtitle = "AES-256 托管 API Key、数据库与密码安全查看复制",
+                                    badge = "加密库",
+                                    active = false,
+                                    onClick = { openSubPage(SettingsSubPage.Vault) },
+                                )
+                                CopilotDivider(colors)
+                                SettingsNavRow(
                                     icon = R.drawable.ic_lucide_layout_grid,
                                     title = "插件与官方市场",
                                     subtitle = "已安装插件开关、官方市场安装与能力扩展",
@@ -240,7 +250,7 @@ internal fun SettingsScreen(
                                 SettingsNavRow(
                                     icon = R.drawable.ic_lucide_palette,
                                     title = "外观与主题",
-                                    subtitle = "浅色、深色与 6 套原生主题色板",
+                                    subtitle = "浅色、暖纸与 6 套深色原生主题",
                                     badge = themeLabel,
                                     active = false,
                                     onClick = { openSubPage(SettingsSubPage.Appearance) },
@@ -290,7 +300,7 @@ internal fun SettingsScreen(
 
             SettingsSubPage.Server -> SettingsSubScreen(
                 title = "设备与远程操控",
-                subtitle = "Mesh 账号分组、扫码加入、主机切换与远程操控",
+                subtitle = "Mesh 账号分组、独立远控邀请码、主机切换与远程操控",
                 onBack = { openSubPage(SettingsSubPage.Home) },
             ) {
                 var advancedExpanded by remember { mutableStateOf(false) }
@@ -299,6 +309,7 @@ internal fun SettingsScreen(
                     onEndpointsChanged = onServerConfigChanged,
                     showPeerList = false,
                 )
+                StandaloneRemoteControlCard(context = context)
                 CardShell {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -374,6 +385,14 @@ internal fun SettingsScreen(
                     context = context,
                     serverConfigRevision = serverConfigRevision,
                 )
+            }
+
+            SettingsSubPage.Vault -> SettingsSubScreen(
+                title = "外部系统凭证 (Vault)",
+                subtitle = "AES-256-GCM 静态加密托管与安全解密复制",
+                onBack = { openSubPage(SettingsSubPage.Home) },
+            ) {
+                CredentialsVaultPanel()
             }
 
             SettingsSubPage.Plugins -> CapabilityCenterScreen(
@@ -1470,7 +1489,8 @@ private fun ThemeModeCard(
     val colors = LocalWorkbenchColors.current
     val haptics = rememberWorkbenchHaptics()
     val primaryModes = WorkbenchThemeMode.entries.filter { it.group == "primary" }
-    val darkVariants = listOf(
+    val themeVariants = listOf(
+        WorkbenchThemeMode.Ivory to WorkbenchThemeMode.Ivory.label,
         WorkbenchThemeMode.Dark to "青松",
         WorkbenchThemeMode.Zinc to WorkbenchThemeMode.Zinc.label,
         WorkbenchThemeMode.Midnight to WorkbenchThemeMode.Midnight.label,
@@ -1566,13 +1586,13 @@ private fun ThemeModeCard(
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        text = "深色主题变体",
+                        text = "主题配色变体",
                         color = colors.foreground,
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Normal,
                     )
                     Text(
-                        text = "默认青松深色，或切换冷灰、午夜、暖陶、雾蓝与纯黑",
+                        text = "支持暖纸浅色、默认青松深色，以及冷灰、午夜、暖陶、雾蓝与纯黑",
                         color = colors.mutedForeground,
                         fontSize = 12.sp,
                     )
@@ -1581,7 +1601,7 @@ private fun ThemeModeCard(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    darkVariants.forEach { (option, label) ->
+                    themeVariants.forEach { (option, label) ->
                         val selected = option == mode
                         val palette = workbenchColorsFor(option, systemDark = true)
                         Row(

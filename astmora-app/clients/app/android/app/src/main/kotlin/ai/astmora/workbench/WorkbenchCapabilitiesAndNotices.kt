@@ -81,12 +81,8 @@ internal fun ServiceNoticesPinnedRow(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
-            .background(if (hasUnread) colors.brand.copy(alpha = 0.08f) else colors.card)
-            .border(
-                1.dp,
-                if (hasUnread) colors.brandBright.copy(alpha = 0.38f) else colors.border,
-                RoundedCornerShape(14.dp),
-            )
+            .background(colors.card)
+            .border(1.dp, colors.border, RoundedCornerShape(14.dp))
             .clickable(onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 11.dp),
     ) {
@@ -95,7 +91,7 @@ internal fun ServiceNoticesPinnedRow(
             modifier = Modifier
                 .size(38.dp)
                 .clip(RoundedCornerShape(11.dp))
-                .background(if (hasUnread) colors.brand.copy(alpha = 0.16f) else colors.muted),
+                .background(if (hasUnread) colors.brand.copy(alpha = 0.14f) else colors.muted),
         ) {
             Icon(
                 painter = painterResource(R.drawable.ic_lucide_bell),
@@ -118,14 +114,14 @@ internal fun ServiceNoticesPinnedRow(
                 )
                 if (hasUnread) {
                     Text(
-                        text = "${notices.unreadCount}",
-                        color = colors.onBrand,
+                        text = if (notices.unreadCount > 99) "99+" else "${notices.unreadCount}",
+                        color = colors.brandBright,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier
                             .clip(RoundedCornerShape(999.dp))
-                            .background(colors.brand)
-                            .padding(horizontal = 6.dp, vertical = 1.dp),
+                            .background(colors.brand.copy(alpha = 0.16f))
+                            .padding(horizontal = 6.5.dp, vertical = 1.dp),
                     )
                 }
             }

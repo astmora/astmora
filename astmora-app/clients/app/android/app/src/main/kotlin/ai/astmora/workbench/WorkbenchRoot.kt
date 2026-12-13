@@ -232,6 +232,14 @@ internal data class PendingComposerPrefill(
     val stamp: Long = System.currentTimeMillis(),
 )
 
+private data class RootVoiceCallTarget(
+    val agentId: String,
+    val sessionId: String,
+    val agentName: String,
+    val callId: String = "",
+    val openingLine: String = "",
+)
+
 @Composable
 @OptIn(ExperimentalLayoutApi::class)
 fun WorkbenchRoot(
@@ -385,8 +393,9 @@ fun WorkbenchRoot(
         }
     }
 
-    var rootVoiceCallTarget by remember { mutableStateOf<Triple<String, String, String>?>(null) }
-    var pendingRootVoiceTarget by remember { mutableStateOf<Triple<String, String, String>?>(null) }
+    var rootVoiceCallTarget by remember { mutableStateOf<RootVoiceCallTarget?>(null) }
+    var rootGroupVoiceTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var pendingRootVoiceTarget by remember { mutableStateOf<RootVoiceCallTarget?>(null) }
     val rootVoiceMicLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
@@ -397,11 +406,19 @@ fun WorkbenchRoot(
         }
     }
 
-    fun launchRootVoiceCall(agentId: String, sessionId: String, agentName: String) {
-        val target = Triple(
-            agentId.ifBlank { INTELLIGENCE_HUB_AGENT_ID },
-            sessionId.ifBlank { "main" },
-            agentName.ifBlank { "智能中枢" },
+    fun launchRootVoiceCall(
+        agentId: String,
+        sessionId: String,
+        agentName: String,
+        callId: String = "",
+        openingLine: String = "",
+    ) {
+        val target = RootVoiceCallTarget(
+            agentId = agentId.ifBlank { INTELLIGENCE_HUB_AGENT_ID },
+            sessionId = sessionId.ifBlank { "main" },
+            agentName = agentName.ifBlank { "智能中枢" },
+            callId = callId.trim(),
+            openingLine = openingLine.trim(),
         )
         val granted = ContextCompat.checkSelfPermission(
             context,
@@ -434,6 +451,23 @@ fun WorkbenchRoot(
             forcedDecisionKey = key
             rootScope.launch { reloadGlobalDecisions() }
         }
+        if (route.openGroupVoiceCall && route.groupId.isNotBlank()) {
+            viewModel.selectSection(WorkbenchSection.Messages)
+            viewModel.closeChat()
+            val gname = route.groupName.ifBlank { "群语音通话" }
+            rootGroupVoiceTarget = route.groupId to gname
+            rootScope.launch {
+                val found = GroupChatApi.listGroups().getOrNull()?.groups?.firstOrNull {
+                    it.id == route.groupId
+                }
+                activeGroup = found ?: GroupItemData(
+                    id = route.groupId,
+                    name = gname,
+                )
+            }
+            onNotificationRouteHandled()
+            return@LaunchedEffect
+        }
         if (route.groupId.isNotBlank()) {
             viewModel.selectSection(WorkbenchSection.Messages)
             viewModel.closeChat()
@@ -459,7 +493,9 @@ fun WorkbenchRoot(
             launchRootVoiceCall(
                 agentId = resolvedId,
                 sessionId = session,
-                agentName = target?.let { displayName(it) } ?: "智能中枢",
+                agentName = route.callerName.ifBlank { target?.let { displayName(it) } ?: "智能中枢" },
+                callId = route.callId,
+                openingLine = route.openingLine,
             )
             onNotificationRouteHandled()
             return@LaunchedEffect
@@ -841,13 +877,24 @@ fun WorkbenchRoot(
     val activeRootVoice = rootVoiceCallTarget
     if (activeRootVoice != null) {
         VoiceCallSheet(
-            agentId = activeRootVoice.first,
-            agentName = activeRootVoice.third,
-            sessionId = activeRootVoice.second,
+            agentId = activeRootVoice.agentId,
+            agentName = activeRootVoice.agentName,
+            sessionId = activeRootVoice.sessionId,
+            callId = activeRootVoice.callId,
+            openingLine = activeRootVoice.openingLine,
             onDismiss = { rootVoiceCallTarget = null },
             onTurnCompleted = {
                 rootScope.launch { viewModel.reloadAgents() }
             },
+        )
+    }
+
+    val activeGroupVoice = rootGroupVoiceTarget
+    if (activeGroupVoice != null) {
+        GroupVoiceCallSheet(
+            groupId = activeGroupVoice.first,
+            groupName = activeGroupVoice.second,
+            onDismiss = { rootGroupVoiceTarget = null },
         )
     }
 
@@ -1447,6 +1494,8 @@ private fun MessagesScreen(
         }
     }
 
+    var quickMenuOpen by remember { mutableStateOf(false) }
+
     Box(modifier = Modifier.fillMaxSize()) {
     Column(
         modifier = Modifier
@@ -1456,14 +1505,9 @@ private fun MessagesScreen(
         PhoneBar(
             title = "消息",
             subtitle = when {
-                activeSpace != null && (hostSpaces.size > 1 || activeSpace.daemonId.isNotEmpty()) ->
-                    when {
-                        runningCount > 0 -> "${activeSpace.name} · $runningCount 位工作中"
-                        agents.isNotEmpty() -> "${activeSpace.name} · ${agents.size} 位智能体"
-                        else -> activeSpace.name
-                    }
                 runningCount > 0 -> "$runningCount 位正在工作 · 共 ${agents.size} 位成员"
                 agents.isNotEmpty() -> "共 ${agents.size} 位智能体待命"
+                activeSpace != null -> activeSpace.name
                 else -> ""
             },
             actions = {
@@ -1472,23 +1516,42 @@ private fun MessagesScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     if (hostSpaces.isNotEmpty()) {
+                        val activeHostLabel = activeSpace?.name?.ifBlank { "主机" } ?: "主机"
                         Box {
-                            Box(
-                                contentAlignment = Alignment.Center,
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
                                 modifier = Modifier
-                                    .size(34.dp)
+                                    .height(32.dp)
                                     .clip(RoundedCornerShape(9.dp))
-                                    .background(colors.brand.copy(alpha = 0.14f))
-                                    .bouncyClickable(pressedScale = 0.90f) {
+                                    .background(colors.brand.copy(alpha = 0.12f))
+                                    .border(1.dp, colors.brand.copy(alpha = 0.24f), RoundedCornerShape(9.dp))
+                                    .bouncyClickable(pressedScale = 0.93f) {
                                         haptics.tick()
                                         spaceMenuOpen = true
-                                    },
+                                    }
+                                    .padding(horizontal = 9.dp),
                             ) {
                                 Icon(
                                     painter = painterResource(R.drawable.ic_lucide_server),
                                     contentDescription = "切换或扫码添加主机",
                                     tint = colors.brandBright,
-                                    modifier = Modifier.size(16.dp),
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Text(
+                                    text = activeHostLabel,
+                                    color = colors.foreground,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.widthIn(max = 88.dp),
+                                )
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_lucide_chevron_down),
+                                    contentDescription = null,
+                                    tint = colors.mutedForeground,
+                                    modifier = Modifier.size(12.dp),
                                 )
                             }
                             WorkbenchPopoverMenu(
@@ -1536,60 +1599,74 @@ private fun MessagesScreen(
                             }
                         }
                     }
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(RoundedCornerShape(9.dp))
-                            .background(colors.muted.copy(alpha = 0.72f))
-                            .bouncyClickable(pressedScale = 0.90f) {
+                    Box {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier
+                                .height(32.dp)
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(colors.muted.copy(alpha = 0.72f))
+                                .border(1.dp, colors.border.copy(alpha = 0.65f), RoundedCornerShape(9.dp))
+                                .bouncyClickable(pressedScale = 0.92f) {
+                                    haptics.tick()
+                                    quickMenuOpen = true
+                                }
+                                .padding(horizontal = 9.dp),
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_lucide_layout_grid),
+                                contentDescription = "快捷工具与看板",
+                                tint = if (refreshing) colors.brandBright else colors.foreground,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Text(
+                                text = "快捷",
+                                color = colors.foreground,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                        WorkbenchPopoverMenu(
+                            expanded = quickMenuOpen,
+                            onDismiss = { quickMenuOpen = false },
+                        ) {
+                            ThemedMenuItem(
+                                label = "全局命令面板",
+                                selected = false,
+                                brand = false,
+                            ) {
+                                quickMenuOpen = false
                                 haptics.tick()
                                 onOpenCommandPalette()
-                            },
-                    ) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_lucide_sparkles),
-                            contentDescription = "打开全局命令面板",
-                            tint = colors.foreground,
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(RoundedCornerShape(9.dp))
-                            .background(colors.muted.copy(alpha = 0.72f))
-                            .bouncyClickable(pressedScale = 0.90f) {
+                            }
+                            ThemedMenuItem(
+                                label = "全局多窗看板",
+                                selected = false,
+                                brand = false,
+                            ) {
+                                quickMenuOpen = false
                                 haptics.tick()
                                 globalBoardOpen = true
-                            },
-                    ) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_lucide_layout_grid),
-                            contentDescription = "打开全局看板",
-                            tint = colors.foreground,
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(RoundedCornerShape(9.dp))
-                            .background(colors.muted.copy(alpha = 0.72f))
-                            .bouncyClickable(enabled = !refreshing, pressedScale = 0.90f) {
+                            }
+                            ThemedMenuItem(
+                                label = "扫码加群 / 绑定主机",
+                                selected = false,
+                                brand = false,
+                            ) {
+                                quickMenuOpen = false
+                                haptics.tick()
+                                quickScanGroupQr()
+                            }
+                            ThemedMenuItem(
+                                label = if (refreshing) "正在刷新…" else "刷新消息列表",
+                                selected = false,
+                                brand = false,
+                            ) {
+                                quickMenuOpen = false
                                 triggerRefresh()
-                            },
-                    ) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_lucide_refresh_cw),
-                            contentDescription = "刷新消息列表",
-                            tint = if (refreshing) colors.brandBright else colors.foreground,
-                            modifier = Modifier
-                                .size(16.dp)
-                                .graphicsLayer { rotationZ = refreshAngle },
-                        )
+                            }
+                        }
                     }
                 }
             },
@@ -2580,7 +2657,6 @@ private fun ChatScreen(
         }
     }
     var workClients by remember(agent.id) { mutableStateOf<List<WorkClient>>(emptyList()) }
-    var moralinkStatus by remember(agent.id) { mutableStateOf(MoraLinkStatusInfo()) }
     var apiProviders by remember(agent.id) { mutableStateOf<List<ApiProviderGroup>>(emptyList()) }
     var localAcpAgents by remember(agent.id) { mutableStateOf<List<AcpAgentOption>>(emptyList()) }
     var remoteAcpAgents by remember(agent.id) { mutableStateOf<List<AcpAgentOption>>(emptyList()) }
@@ -2668,7 +2744,6 @@ private fun ChatScreen(
                     onSuccess = { workClients = it },
                     onFailure = { },
                 )
-                WorkbenchApi.moralinkStatus().onSuccess { moralinkStatus = it }
                 delay(8_000)
             }
         }
@@ -3853,8 +3928,8 @@ private fun ChatScreen(
         ) {
         LazyColumn(
             state = listState,
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(15.dp),
             modifier = Modifier
                 .fillMaxSize()
                 .background(colors.chat)
@@ -3912,10 +3987,17 @@ private fun ChatScreen(
                         )
                         val roleDesc = agentSubtitle(agent).ifBlank { "智能体已待命" }
                         Text(
-                            text = "$roleDesc · 挑选建议开场或直接输入指令",
+                            text = roleDesc,
                             color = colors.mutedForeground,
                             fontSize = 13.sp,
                             lineHeight = 19.sp,
+                            textAlign = TextAlign.Center,
+                        )
+                        Text(
+                            text = "挑选下方建议开场，或直接输入指令",
+                            color = colors.extraMuted,
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
                             textAlign = TextAlign.Center,
                         )
                         Spacer(modifier = Modifier.height(6.dp))
@@ -4182,7 +4264,6 @@ private fun ChatScreen(
             coordinator = agent.coordinatorEnabled,
             agentDeviceId = agent.deviceId,
             workClients = workClients,
-            moralinkStatus = moralinkStatus,
             acpDevice = currentAcpDevice,
             acpAgent = agent.windowAcpAgents[session].orEmpty(),
             acpMode = agent.windowAcpModes[session].orEmpty(),
@@ -5692,21 +5773,15 @@ private fun MessageBubble(
     }
     val mine = line.side == MessageSide.Mine
     if (mine) {
+        val injectedMeta = remember(line.text) { classifyAndroidSystemInjectedMessage(line.text) }
+        if (injectedMeta != null) {
+            InternalWakeDivider(
+                label = "${injectedMeta.badge} · ${injectedMeta.preview}",
+                text = line.text,
+            )
+            return
+        }
         var copied by remember(line.id, line.text) { mutableStateOf(false) }
-        var expanded by remember(line.id) { mutableStateOf(false) }
-        val collapsing = remember(line.text) {
-            shouldCollapseLongMessage(line.text)
-        }
-        val chevronRotation by animateFloatAsState(
-            targetValue = if (expanded) 180f else 0f,
-            animationSpec = tween(durationMillis = 180),
-            label = "user-bubble-chevron",
-        )
-        val shownText = if (collapsing && !expanded) {
-            collapsePreview(line.text)
-        } else {
-            line.text
-        }
         LaunchedEffect(copied) {
             if (copied) {
                 delay(1200)
@@ -5716,10 +5791,10 @@ private fun MessageBubble(
         BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
             val rowMaxWidth = minOf(maxWidth * 0.86f, 672.dp)
             val bubbleShape = RoundedCornerShape(
-                topStart = 20.dp,
-                topEnd = 20.dp,
-                bottomStart = 20.dp,
-                bottomEnd = 6.dp,
+                topStart = 18.dp,
+                topEnd = 18.dp,
+                bottomStart = 18.dp,
+                bottomEnd = 5.dp,
             )
             Column(
                 horizontalAlignment = Alignment.End,
@@ -5732,46 +5807,14 @@ private fun MessageBubble(
                         .widthIn(max = rowMaxWidth)
                         .clip(bubbleShape)
                         .background(colors.userBubble)
-                        .border(1.dp, colors.userBubbleBorder.copy(alpha = 0.7f), bubbleShape)
-                        .animateContentSize(
-                            animationSpec = spring(
-                                dampingRatio = Spring.DampingRatioNoBouncy,
-                                stiffness = Spring.StiffnessMediumLow,
-                            ),
-                        )
-                        .padding(horizontal = 15.dp, vertical = 10.dp),
+                        .border(1.dp, colors.userBubbleBorder.copy(alpha = 0.8f), bubbleShape)
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
                 ) {
                     SelectionContainer {
                         MarkdownText(
-                            text = shownText,
+                            text = line.text,
                             color = colors.foreground,
                         )
-                    }
-                    if (collapsing) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            modifier = Modifier
-                                .padding(top = 6.dp)
-                                .clickable {
-                                    haptics.tick()
-                                    expanded = !expanded
-                                },
-                        ) {
-                            Text(
-                                text = if (expanded) "收起" else "展开全文",
-                                color = colors.mutedForeground,
-                                fontSize = 12.sp,
-                            )
-                            Icon(
-                                painter = painterResource(R.drawable.ic_lucide_chevron_down),
-                                contentDescription = null,
-                                tint = colors.mutedForeground,
-                                modifier = Modifier
-                                    .size(13.dp)
-                                    .graphicsLayer { rotationZ = chevronRotation },
-                            )
-                        }
                     }
                 }
                 Row(
@@ -5859,45 +5902,13 @@ private fun MessageBubble(
                     onClick = onOpenProcess,
                 )
             }
-            // 工单 #84（要点 3）：智能体长回复默认折叠，超阈值时提供「展开全文 / 收起」，
-            // 避免单条长回复霸占多屏；流式输出中不折叠。
-            var assistantExpanded by remember(line.id) { mutableStateOf(false) }
-            val assistantCollapsing = remember(line.text) { shouldCollapseLongMessage(line.text) }
-            val assistantShown = if (assistantCollapsing && !assistantExpanded && !streaming) {
-                collapsePreview(line.text)
-            } else {
-                line.text
-            }
+            // 正常对话回复不默认折叠，确保移动端连贯阅读；仅系统/回调插入消息折叠。
             SelectionContainer {
                 MarkdownText(
-                    text = assistantShown,
+                    text = line.text,
                     color = colors.foreground,
                     roomy = true,
                 )
-            }
-            if (assistantCollapsing && !streaming) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    modifier = Modifier
-                        .padding(top = 4.dp)
-                        .clickable {
-                            haptics.tick()
-                            assistantExpanded = !assistantExpanded
-                        },
-                ) {
-                    Text(
-                        text = if (assistantExpanded) "收起" else "展开全文",
-                        color = colors.mutedForeground,
-                        fontSize = 12.sp,
-                    )
-                    Icon(
-                        painter = painterResource(R.drawable.ic_lucide_chevron_down),
-                        contentDescription = null,
-                        tint = colors.mutedForeground,
-                        modifier = Modifier.size(13.dp),
-                    )
-                }
             }
             if (streaming) {
                 val streamTransition = rememberInfiniteTransition(label = "stream-indicator")
@@ -6223,7 +6234,6 @@ private fun ChatComposer(
     coordinator: Boolean,
     agentDeviceId: String,
     workClients: List<WorkClient>,
-    moralinkStatus: MoraLinkStatusInfo,
     acpDevice: String,
     acpAgent: String,
     acpMode: String,
@@ -6649,20 +6659,176 @@ private fun ChatComposer(
                 },
             )
         }
+        // Dedicated uncluttered quick-config pill strip above the composer capsule so nothing gets clipped on narrow phones
+        val isAcpTop = acpAgent.isNotBlank() && !acpDisabled
+        val activeSpecTop = acpAgents.find { it.id == acpAgent }
+        val summaryLabelTop = if (isAcpTop) {
+            val providerName = activeSpecTop?.name ?: acpAgent
+            val activeModelText = when {
+                acpModel.isNotBlank() && acpModel != "default" ->
+                    activeSpecTop?.models?.find { it.id == acpModel }?.name ?: acpModel
+                !activeSpecTop?.currentModel.isNullOrBlank() -> {
+                    val currentId = activeSpecTop?.currentModel.orEmpty()
+                    activeSpecTop?.models?.find { it.id == currentId }?.name ?: currentId
+                }
+                acpProbing -> "$providerName · 加载中…"
+                else -> providerName
+            }
+            val hostTag = formatBrainHandsSplitTag(acpDevice, agentDeviceId, workClients)
+            if (hostTag.isNotEmpty()) "$activeModelText · $hostTag" else activeModelText
+        } else {
+            model.ifBlank { "默认模型" }
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(start = 2.dp, end = 2.dp, bottom = 7.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier
+                    .height(28.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(
+                        if (isAcpTop) colors.brand.copy(alpha = 0.14f) else colors.card,
+                    )
+                    .border(
+                        1.dp,
+                        if (isAcpTop) colors.brandBright.copy(alpha = 0.35f) else colors.border,
+                        RoundedCornerShape(999.dp),
+                    )
+                    .clickable(enabled = !busy) { engineDialogOpen = true }
+                    .padding(horizontal = 9.dp),
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_lucide_zap),
+                    contentDescription = "模型与引擎",
+                    tint = if (busy) {
+                        colors.mutedForeground.copy(alpha = 0.45f)
+                    } else if (isAcpTop) {
+                        colors.brandBright
+                    } else {
+                        colors.mutedForeground
+                    },
+                    modifier = Modifier.size(12.5.dp),
+                )
+                Text(
+                    text = summaryLabelTop,
+                    color = if (busy) {
+                        colors.mutedForeground.copy(alpha = 0.45f)
+                    } else if (isAcpTop) {
+                        colors.brandBright
+                    } else {
+                        colors.foreground
+                    },
+                    fontSize = 11.5.sp,
+                    fontWeight = if (isAcpTop) FontWeight.Medium else FontWeight.Normal,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.widthIn(max = 136.dp),
+                )
+                Icon(
+                    painter = painterResource(R.drawable.ic_lucide_chevron_down),
+                    contentDescription = null,
+                    tint = if (busy) {
+                        colors.mutedForeground.copy(alpha = 0.4f)
+                    } else if (isAcpTop) {
+                        colors.brandBright
+                    } else {
+                        colors.mutedForeground
+                    },
+                    modifier = Modifier.size(12.dp),
+                )
+            }
+            if (!isAcpTop) {
+                MenuSelect(
+                    icon = painterResource(R.drawable.ic_lucide_brain),
+                    label = "思考程度",
+                    value = effort,
+                    options = listOf(
+                        MenuOption("low", "低"),
+                        MenuOption("high", "高"),
+                        MenuOption("max", "最深"),
+                    ),
+                    enabled = !busy,
+                    pill = true,
+                    showCaret = true,
+                    onSelect = onEffort,
+                )
+                val securityShortLabel = when (securityMode) {
+                    "read_only" -> "只读"
+                    "danger_full_access" -> "全权"
+                    else -> "写入"
+                }
+                MenuSelect(
+                    icon = painterResource(R.drawable.ic_lucide_shield_check),
+                    label = "权限模式",
+                    value = securityMode,
+                    displayText = securityShortLabel,
+                    options = listOf(
+                        MenuOption("read_only", "只读"),
+                        MenuOption("workspace_write", "工作区写入"),
+                        MenuOption("danger_full_access", "完全权限"),
+                    ),
+                    enabled = !busy,
+                    pill = true,
+                    highlightBrand = securityMode == "danger_full_access",
+                    showCaret = true,
+                    onSelect = onSecurityMode,
+                )
+            } else {
+                val acpModeOptions = activeSpecTop?.modes?.takeIf { it.isNotEmpty() }
+                    ?.map { MenuOption(it.id, it.name) }
+                    ?: listOf(
+                        MenuOption("read-only", "只读"),
+                        MenuOption("auto", "默认"),
+                        MenuOption("full-access", "完全访问"),
+                    )
+                val effectiveAcpMode = acpMode.ifBlank {
+                    activeSpecTop?.currentMode?.takeIf { it.isNotBlank() }
+                        ?: acpModeOptions.firstOrNull { it.value == "default" }?.value
+                        ?: acpModeOptions.firstOrNull { it.value == "auto" }?.value
+                        ?: acpModeOptions.firstOrNull()?.value
+                        ?: "auto"
+                }
+                val acpModeShortLabel = when (effectiveAcpMode) {
+                    "read-only", "read_only" -> "只读"
+                    "auto", "default" -> "默认"
+                    "full-access", "bypassPermissions", "danger_full_access" -> "全权"
+                    else -> acpModeOptions.firstOrNull { it.value == effectiveAcpMode }?.label ?: effectiveAcpMode
+                }
+                MenuSelect(
+                    icon = painterResource(R.drawable.ic_lucide_shield_check),
+                    label = "权限模式",
+                    value = effectiveAcpMode,
+                    displayText = acpModeShortLabel,
+                    options = acpModeOptions,
+                    enabled = !busy,
+                    pill = true,
+                    highlightBrand = effectiveAcpMode == "full-access" || effectiveAcpMode == "bypassPermissions",
+                    showCaret = true,
+                    onSelect = onAcpMode,
+                )
+            }
+        }
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .shadow(4.dp, RoundedCornerShape(24.dp), ambientColor = Color.Black.copy(alpha = 0.14f), spotColor = Color.Black.copy(alpha = 0.14f))
-                .clip(RoundedCornerShape(24.dp))
+                .shadow(3.dp, RoundedCornerShape(22.dp), ambientColor = Color.Black.copy(alpha = 0.08f), spotColor = Color.Black.copy(alpha = 0.08f))
+                .clip(RoundedCornerShape(22.dp))
                 .background(colors.card)
-                .border(1.dp, composerBorder, RoundedCornerShape(24.dp))
+                .border(1.dp, composerBorder, RoundedCornerShape(22.dp))
                 .animateContentSize(
                     animationSpec = spring(
                         dampingRatio = Spring.DampingRatioNoBouncy,
                         stiffness = Spring.StiffnessMediumLow,
                     ),
                 )
-                .padding(start = 16.dp, top = 11.dp, end = 12.dp, bottom = 10.dp),
+                .padding(start = 15.dp, top = 10.dp, end = 12.dp, bottom = 10.dp),
         ) {
             AnimatedVisibility(
                 visible = voice.listening || voice.transcribing,
@@ -6831,161 +6997,7 @@ private fun ChatComposer(
                             .graphicsLayer { rotationZ = plusRotation },
                     )
                 }
-                Spacer(modifier = Modifier.width(6.dp))
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .horizontalScroll(rememberScrollState())
-                        .padding(end = 2.dp),
-                ) {
-                    val isAcp = acpAgent.isNotBlank() && !acpDisabled
-                    val activeSpec = acpAgents.find { it.id == acpAgent }
-                    val summaryLabel = if (isAcp) {
-                        val providerName = activeSpec?.name ?: acpAgent
-                        val activeModelText = when {
-                            acpModel.isNotBlank() && acpModel != "default" ->
-                                activeSpec?.models?.find { it.id == acpModel }?.name ?: acpModel
-                            !activeSpec?.currentModel.isNullOrBlank() -> {
-                                val currentId = activeSpec?.currentModel.orEmpty()
-                                activeSpec?.models?.find { it.id == currentId }?.name ?: currentId
-                            }
-                            acpProbing -> "$providerName · 加载中…"
-                            else -> providerName
-                        }
-                        val hostTag = formatBrainHandsSplitTag(acpDevice, agentDeviceId, workClients)
-                        if (hostTag.isNotEmpty()) {
-                            "$activeModelText · $hostTag"
-                        } else {
-                            activeModelText
-                        }
-                    } else {
-                        model.ifBlank { "默认模型" }
-                    }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier
-                            .height(30.dp)
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(
-                                if (isAcp) colors.brand.copy(alpha = 0.15f) else colors.muted.copy(alpha = 0.75f),
-                            )
-                            .clickable(enabled = !busy) { engineDialogOpen = true }
-                            .padding(horizontal = 8.dp),
-                    ) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_lucide_zap),
-                            contentDescription = "模型与引擎",
-                            tint = if (busy) {
-                                colors.mutedForeground.copy(alpha = 0.45f)
-                            } else if (isAcp) {
-                                colors.brandBright
-                            } else {
-                                colors.mutedForeground
-                            },
-                            modifier = Modifier.size(13.dp),
-                        )
-                        Text(
-                            text = summaryLabel,
-                            color = if (busy) {
-                                colors.mutedForeground.copy(alpha = 0.45f)
-                            } else if (isAcp) {
-                                colors.brandBright
-                            } else {
-                                colors.mutedForeground
-                            },
-                            fontSize = 11.5.sp,
-                            fontWeight = if (isAcp) FontWeight.Medium else FontWeight.Normal,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.widthIn(max = 98.dp),
-                        )
-                        Icon(
-                            painter = painterResource(R.drawable.ic_lucide_chevron_down),
-                            contentDescription = null,
-                            tint = if (busy) {
-                                colors.mutedForeground.copy(alpha = 0.4f)
-                            } else if (isAcp) {
-                                colors.brandBright
-                            } else {
-                                colors.mutedForeground
-                            },
-                            modifier = Modifier.size(12.dp),
-                        )
-                    }
-                    if (!isAcp) {
-                        MenuSelect(
-                            icon = painterResource(R.drawable.ic_lucide_brain),
-                            label = "思考程度",
-                            value = effort,
-                            options = listOf(
-                                MenuOption("low", "低"),
-                                MenuOption("high", "高"),
-                                MenuOption("max", "最深"),
-                            ),
-                            enabled = !busy,
-                            pill = true,
-                            showCaret = true,
-                            onSelect = onEffort,
-                        )
-                        val securityShortLabel = when (securityMode) {
-                            "read_only" -> "只读"
-                            "danger_full_access" -> "全权"
-                            else -> "写入"
-                        }
-                        MenuSelect(
-                            icon = painterResource(R.drawable.ic_lucide_shield_check),
-                            label = "权限模式",
-                            value = securityMode,
-                            displayText = securityShortLabel,
-                            options = listOf(
-                                MenuOption("read_only", "只读"),
-                                MenuOption("workspace_write", "工作区写入"),
-                                MenuOption("danger_full_access", "完全权限"),
-                            ),
-                            enabled = !busy,
-                            pill = true,
-                            highlightBrand = securityMode == "danger_full_access",
-                            showCaret = true,
-                            onSelect = onSecurityMode,
-                        )
-                    } else {
-                        val acpModeOptions = activeSpec?.modes?.takeIf { it.isNotEmpty() }
-                            ?.map { MenuOption(it.id, it.name) }
-                            ?: listOf(
-                                MenuOption("read-only", "只读"),
-                                MenuOption("auto", "默认"),
-                                MenuOption("full-access", "完全访问"),
-                            )
-                        val effectiveAcpMode = acpMode.ifBlank {
-                            activeSpec?.currentMode?.takeIf { it.isNotBlank() }
-                                ?: acpModeOptions.firstOrNull { it.value == "default" }?.value
-                                ?: acpModeOptions.firstOrNull { it.value == "auto" }?.value
-                                ?: acpModeOptions.firstOrNull()?.value
-                                ?: "auto"
-                        }
-                        val acpModeShortLabel = when (effectiveAcpMode) {
-                            "read-only", "read_only" -> "只读"
-                            "auto", "default" -> "默认"
-                            "full-access", "bypassPermissions", "danger_full_access" -> "全权"
-                            else -> acpModeOptions.firstOrNull { it.value == effectiveAcpMode }?.label ?: effectiveAcpMode
-                        }
-                        MenuSelect(
-                            icon = painterResource(R.drawable.ic_lucide_shield_check),
-                            label = "权限模式",
-                            value = effectiveAcpMode,
-                            displayText = acpModeShortLabel,
-                            options = acpModeOptions,
-                            enabled = !busy,
-                            pill = true,
-                            highlightBrand = effectiveAcpMode == "full-access" || effectiveAcpMode == "bypassPermissions",
-                            showCaret = true,
-                            onSelect = onAcpMode,
-                        )
-                    }
-                }
+                Spacer(modifier = Modifier.weight(1f))
                 if (engineDialogOpen) {
                     EngineModelDialog(
                         busy = busy,
@@ -6994,7 +7006,6 @@ private fun ChatComposer(
                         apiProviders = apiProviders,
                         agentDeviceId = agentDeviceId,
                         workClients = workClients,
-                        moralinkStatus = moralinkStatus,
                         acpDevice = acpDevice,
                         acpAgent = acpAgent,
                         acpModel = acpModel,
@@ -7380,7 +7391,6 @@ private fun EngineModelDialog(
     apiProviders: List<ApiProviderGroup>,
     agentDeviceId: String,
     workClients: List<WorkClient>,
-    moralinkStatus: MoraLinkStatusInfo,
     acpDevice: String,
     acpAgent: String,
     acpModel: String,
@@ -7400,7 +7410,7 @@ private fun EngineModelDialog(
     val peerAcpDevices = remember(workClients, acpDevice, agentDeviceId) {
         workClients
             .filter { item ->
-                if (item.isLocal || isMoraLinkWorkClient(item)) return@filter false
+                if (item.isLocal) return@filter false
                 if (isRemoteAcpDeviceId(acpDevice) && item.id == acpDevice) return@filter true
                 isRemoteAcpPeer(item)
             }
@@ -8990,21 +9000,21 @@ private fun WorkbenchTabBar(
     val haptics = rememberWorkbenchHaptics()
     Column(
         modifier = modifier
-            .background(colors.background.copy(alpha = 0.92f))
+            .background(colors.card.copy(alpha = 0.96f))
             .navigationBarsPadding(),
     ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(1.dp)
-                .background(colors.border),
+                .height(0.75.dp)
+                .background(colors.border.copy(alpha = 0.85f)),
         )
         Row(
             horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
                 .fillMaxWidth()
-                .height(56.dp),
+                .height(60.dp),
         ) {
             TabButton(
                 label = "消息",
@@ -9071,8 +9081,13 @@ private fun TabButton(
         animationSpec = tween(durationMillis = 180),
         label = "tab-pill",
     )
+    val pillBorder by animateColorAsState(
+        targetValue = if (selected) activeTint.copy(alpha = if (light) 0.22f else 0.28f) else Color.Transparent,
+        animationSpec = tween(durationMillis = 180),
+        label = "tab-pill-border",
+    )
     val iconScale by animateFloatAsState(
-        targetValue = if (selected) 1.06f else 1f,
+        targetValue = if (selected) 1.07f else 1f,
         animationSpec = spring(
             dampingRatio = Spring.DampingRatioMediumBouncy,
             stiffness = Spring.StiffnessMedium,
@@ -9083,23 +9098,24 @@ private fun TabButton(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
         modifier = modifier
-            .height(56.dp)
-            .bouncyClickable(pressedScale = 0.92f, onClick = onClick)
-            .padding(vertical = 3.dp),
+            .height(60.dp)
+            .bouncyClickable(pressedScale = 0.93f, onClick = onClick)
+            .padding(vertical = 4.dp),
     ) {
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
-                .width(52.dp)
-                .height(26.dp),
+                .width(56.dp)
+                .height(28.dp),
         ) {
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .width(48.dp)
-                    .height(26.dp)
+                    .width(52.dp)
+                    .height(28.dp)
                     .clip(RoundedCornerShape(999.dp))
-                    .background(pillBg),
+                    .background(pillBg)
+                    .border(1.dp, pillBorder, RoundedCornerShape(999.dp)),
             ) {
                 Icon(
                     painter = icon,
@@ -9118,10 +9134,11 @@ private fun TabButton(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .align(Alignment.TopEnd)
+                        .offset(x = 6.dp, y = (-3).dp)
                         .clip(CircleShape)
                         .background(colors.destructive)
-                        .border(1.dp, colors.background, CircleShape)
-                        .padding(horizontal = 4.dp, vertical = 0.5.dp),
+                        .border(1.5.dp, colors.card, CircleShape)
+                        .padding(horizontal = 4.5.dp, vertical = 1.dp),
                 ) {
                     Text(
                         text = if (badgeCount > 99) "99+" else "$badgeCount",
@@ -9148,7 +9165,7 @@ private fun TabButton(
             color = tabTint,
             fontSize = 11.sp,
             lineHeight = 14.sp,
-            fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
             modifier = Modifier.padding(top = 2.dp),
         )
     }
@@ -9164,29 +9181,31 @@ internal fun SearchField(
     bordered: Boolean = false,
 ) {
     val colors = LocalWorkbenchColors.current
+    val light = colors.background.luminance() > 0.5f
+    val focusAccent = if (light) colors.brand else colors.brandBright
     var focused by remember { mutableStateOf(false) }
-    val shape = RoundedCornerShape(11.dp)
+    val shape = RoundedCornerShape(14.dp)
     val borderColor by animateColorAsState(
-        targetValue = if (focused) colors.mutedForeground.copy(alpha = 0.5f) else colors.border,
+        targetValue = if (focused) focusAccent.copy(alpha = 0.60f) else colors.border,
         animationSpec = tween(durationMillis = 160),
         label = "search-border",
     )
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = modifier
-            .height(38.dp)
+            .height(40.dp)
             .clip(shape)
-            .background(if (bordered) colors.card else colors.muted.copy(alpha = 0.85f))
+            .background(if (bordered) colors.card else colors.muted.copy(alpha = 0.9f))
             .then(
                 if (bordered || focused) Modifier.border(1.dp, borderColor, shape) else Modifier,
             )
-            .padding(horizontal = 12.dp),
+            .padding(horizontal = 13.dp),
     ) {
         Icon(
             painter = painterResource(R.drawable.ic_lucide_search),
             contentDescription = null,
-            tint = if (focused) colors.foreground else colors.mutedForeground,
-            modifier = Modifier.size(15.dp),
+            tint = if (focused) focusAccent else colors.mutedForeground,
+            modifier = Modifier.size(16.dp),
         )
         Spacer(modifier = Modifier.width(8.dp))
         BasicTextField(
@@ -9648,6 +9667,58 @@ private val inboxItemStartRegex = Regex("^\\d+\\.\\s+来自\\s+")
 private val inboxHumanItemRegex = Regex("^\\d+\\.\\s+来自\\s+user\\s+")
 private val inboxChildWindowRegex = Regex("子窗口\\s+`[^`]+`（([^，）]+)")
 
+internal data class AndroidSystemInjectedMeta(
+    val badge: String,
+    val preview: String,
+)
+
+private val androidSystemInjectedRules: List<Pair<List<String>, String>> = listOf(
+    listOf("[主脑调度指令") to "主脑指令",
+    listOf("[事件 · 执行脑回报汇总]") to "执行脑汇报",
+    listOf("[Delegation Completed]") to "后台委派回调",
+    listOf("[Background Fork Completed]", "[后台子任务回调]") to "后台子任务回调",
+    listOf("[Escalation from ") to "专家上报协商",
+    listOf("[Collab message from ") to "协作消息",
+    listOf("[Scheduled Task]", "[Scheduled Reminder]", "[定时任务]", "[Schedule Triggered]") to "定时任务触发",
+    listOf("[Soul Takeover ") to "重启接管恢复",
+    listOf("[系统唤醒]") to "系统唤醒",
+    listOf("[内部通知]") to "内部通知",
+    listOf("[后台收件箱]", "[收件箱]") to "收件箱消息",
+    listOf(
+        "[System continuation]",
+        "[System wrap-up]",
+        "[System focus]",
+        "[Attention Gate]",
+        "[Triad wrap-up]",
+    ) to "系统调度提示",
+)
+
+internal fun classifyAndroidSystemInjectedMessage(text: String): AndroidSystemInjectedMeta? {
+    val trimmed = text.trimStart()
+    if (!trimmed.startsWith("[")) return null
+    for ((prefixes, badge) in androidSystemInjectedRules) {
+        val hit = prefixes.firstOrNull { trimmed.startsWith(it) } ?: continue
+        val rawRest = trimmed.substring(hit.length)
+        val closeBracket = rawRest.indexOf(']')
+        val body = if (!hit.endsWith("]") && closeBracket != -1) {
+            rawRest.substring(closeBracket + 1).trim()
+        } else {
+            rawRest.trim()
+        }
+        val preview = if (body.isBlank()) {
+            hit
+        } else {
+            val candidate = body.lines()
+                .map { it.replace(Regex("^#{1,6}\\s*"), "").replace(Regex("^[-*]\\s*"), "").trim() }
+                .firstOrNull { it.isNotEmpty() && !it.startsWith("]") && !it.startsWith("原任务：") && !it.startsWith("目标：") }
+                ?: body
+            if (candidate.length > 48) candidate.take(47) + "…" else candidate
+        }
+        return AndroidSystemInjectedMeta(badge = badge, preview = preview)
+    }
+    return null
+}
+
 internal fun parseInternalWake(entry: ChatMessage): InternalWakeResult {
     val stop = entry.stop.trim()
     if (stop.isEmpty()) return InternalWakeResult(humanText = entry.text)
@@ -9767,6 +9838,19 @@ internal fun threadLines(entries: List<ChatMessage>): List<ThreadLine> {
                 ),
             )
             return@forEach
+        }
+        if (entry.kind == "user") {
+            val injectedMeta = classifyAndroidSystemInjectedMessage(entry.text)
+            if (injectedMeta != null) {
+                note(
+                    id = entry.id,
+                    text = entry.text,
+                    at = entry.at,
+                    steps = emptyList(),
+                    wakeLabel = "${injectedMeta.badge} · ${injectedMeta.preview}",
+                )
+                return@forEach
+            }
         }
         val startedAt = if (entry.kind == "assistant") pendingStart else ""
         if (entry.kind == "assistant") pendingStart = ""

@@ -50,7 +50,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
- * Astmora 原生手机远控执行器（运行在 Astmora APK 进程内，零 MoraLink / 零 JNI 依赖）：
+ * Astmora 原生手机远控执行器（运行在 Astmora APK 进程内，零 JNI 依赖）：
  * - 极速截屏（主屏 API 30+ 无障碍 GPU takeScreenshot，虚拟屏 UID 2000 ImageReader ~15ms）；
  * - 离线中文 ML Kit OCR + 无障碍语义树节点空间对齐（ui.screen / ocr.text / ui.snapshot）；
  * - 原生触控/滑动/按键/文本输入与 1..10 步批量自动化（ui.action / ui.steps）；
@@ -568,6 +568,22 @@ public final class AndroidControlExecutor {
         }
         ControlAccessibilityEngine.ShellRpcInvoker shellInvoker = req -> callShellRpc(req, 6000);
         boolean shellAvailable = isShellAlive();
+        String opRaw = args != null
+                ? args.optString("operation", args.optString("action", "")).trim().toLowerCase()
+                : "";
+        boolean isRawShellPointerOp = "touch_down".equals(opRaw)
+                || "touch_move".equals(opRaw)
+                || "touch_up".equals(opRaw)
+                || "touch_cancel".equals(opRaw)
+                || "wheel".equals(opRaw)
+                || "pinch".equals(opRaw)
+                || opRaw.startsWith("mouse_");
+        if (isRawShellPointerOp && shellAvailable) {
+            JSONObject shellReq = new JSONObject();
+            shellReq.put("cmd", "shell.input");
+            shellReq.put("arguments", args);
+            return requireShellRpc(shellReq, 6000);
+        }
         if (ControlAccessibilityEngine.isConnected()) {
             return ControlAccessibilityEngine.performAgentActionSync(args, shellAvailable, shellInvoker);
         }

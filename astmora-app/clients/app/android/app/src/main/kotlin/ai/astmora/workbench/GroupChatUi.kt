@@ -375,6 +375,8 @@ internal data class GroupEventsPageData(
 @Immutable
 internal data class GroupMemberItem(
     val nodeId: String,
+    val accountId: String = "",
+    val accountHandle: String = "",
     val deviceName: String,
     val role: String,
     val online: Boolean,
@@ -1037,6 +1039,8 @@ internal object GroupChatApi {
                 if (nid.isBlank()) return@mapNotNull null
                 GroupMemberItem(
                     nodeId = nid,
+                    accountId = m.strVal("account_id"),
+                    accountHandle = m.strVal("account_handle"),
                     deviceName = m.strVal("device_name").ifBlank { nid.take(10) },
                     role = m.strVal("role").ifBlank { "member" },
                     online = m.boolVal("online"),
@@ -1253,33 +1257,36 @@ internal fun GroupChatRosterSection(
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
                     text = "扫码",
-                    color = colors.brandBright,
-                    fontSize = 12.sp,
+                    color = colors.foreground,
+                    fontSize = 11.5.sp,
                     fontWeight = FontWeight.Medium,
                     modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(colors.muted)
                         .clickable(onClick = onScanClick)
-                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                        .padding(horizontal = 9.dp, vertical = 4.dp),
                 )
                 Text(
                     text = "加入",
-                    color = colors.brandBright,
-                    fontSize = 12.sp,
+                    color = colors.foreground,
+                    fontSize = 11.5.sp,
                     fontWeight = FontWeight.Medium,
                     modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(colors.muted)
                         .clickable(onClick = onJoinClick)
-                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                        .padding(horizontal = 9.dp, vertical = 4.dp),
                 )
                 Text(
                     text = "+ 新建",
                     color = colors.brandBright,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
                     modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(colors.brand.copy(alpha = 0.14f))
                         .clickable(onClick = onCreateClick)
-                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                        .padding(horizontal = 9.dp, vertical = 4.dp),
                 )
             }
         }
@@ -1573,6 +1580,19 @@ internal fun GroupChatOverlayScreen(
     var unseenCount by remember(group.id) { mutableIntStateOf(0) }
     var prevLastSeq by remember(group.id) { mutableStateOf(0L) }
     var initialScrollDone by remember(group.id) { mutableStateOf(false) }
+    var activeVoiceRoom by remember(group.id) { mutableStateOf<GroupVoiceRoomState?>(null) }
+    var voicePickerOpen by remember(group.id) { mutableStateOf(false) }
+    var voiceSheetOpen by remember(group.id) { mutableStateOf(false) }
+
+    LaunchedEffect(group.id, reloadSeq, voiceSheetOpen) {
+        activeVoiceRoom = GroupVoiceApi.fetchRoom(group.id)
+    }
+    LaunchedEffect(group.id) {
+        while (true) {
+            delay(8_000)
+            activeVoiceRoom = GroupVoiceApi.fetchRoom(group.id)
+        }
+    }
 
     val composeFilePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -2216,6 +2236,36 @@ internal fun GroupChatOverlayScreen(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
                             .size(34.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(
+                                if (activeVoiceRoom != null) colors.brand.copy(alpha = 0.16f)
+                                else Color.Transparent,
+                            )
+                            .clickable {
+                                haptics.tick()
+                                if (activeVoiceRoom != null) {
+                                    voiceSheetOpen = true
+                                } else if (group.id.startsWith("local_")) {
+                                    scope.launch {
+                                        GroupVoiceApi.startCall(group.id, emptyList())
+                                        voiceSheetOpen = true
+                                    }
+                                } else {
+                                    voicePickerOpen = true
+                                }
+                            },
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_lucide_phone),
+                            contentDescription = "群语音通话",
+                            tint = if (activeVoiceRoom != null) colors.brandBright else colors.foreground,
+                            modifier = Modifier.size(17.dp),
+                        )
+                    }
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(34.dp)
                             .clip(RoundedCornerShape(9.dp))
                             .clickable {
                                 haptics.tick()
@@ -2233,6 +2283,53 @@ internal fun GroupChatOverlayScreen(
                 }
             },
         )
+
+        if (activeVoiceRoom != null) {
+            val room = activeVoiceRoom!!
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.brand.copy(alpha = 0.12f))
+                    .clickable {
+                        haptics.tick()
+                        voiceSheetOpen = true
+                    }
+                    .padding(horizontal = 14.dp, vertical = 9.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(colors.statusOnline),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "${room.joinedCount.coerceAtLeast(1)} 人正在语音通话${if (room.e2eeEnabled) "（P2P 加密）" else "（P2P）"}",
+                        color = colors.brandBright,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Text(
+                    text = if (room.selfJoined) "返回通话" else "点击加入",
+                    color = colors.onBrand,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(colors.brand)
+                        .padding(horizontal = 11.dp, vertical = 4.dp),
+                )
+            }
+        }
 
         if (error.isNotBlank()) {
             Text(
@@ -2372,7 +2469,11 @@ internal fun GroupChatOverlayScreen(
                                     .padding(vertical = 4.dp),
                             ) {
                                 Text(
-                                    text = ev.body.ifBlank { "${ev.senderName} · ${ev.kind}" },
+                                    text = if (ev.kind == "voice.call.record") {
+                                        "📞 ${ev.body.ifBlank { "语音通话" }}"
+                                    } else {
+                                        ev.body.ifBlank { "${ev.senderName} · ${ev.kind}" }
+                                    },
                                     color = colors.mutedForeground,
                                     fontSize = 11.5.sp,
                                     modifier = Modifier
@@ -2695,7 +2796,7 @@ internal fun GroupChatOverlayScreen(
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(22.dp))
                     .background(colors.card)
-                    .border(1.dp, colors.border, RoundedCornerShape(22.dp)),
+                    .border(1.dp, colors.borderAccent.copy(alpha = 0.85f), RoundedCornerShape(22.dp)),
             ) {
                 // Quote Banner inside Composer
                 replyTo?.let { rt ->
@@ -2979,6 +3080,44 @@ internal fun GroupChatOverlayScreen(
                 actionTarget = null
                 copyText(targetEv.body)
                 Toast.makeText(context, "已复制消息内容", Toast.LENGTH_SHORT).show()
+            },
+        )
+    }
+
+    if (voicePickerOpen) {
+        GroupVoiceMemberPickerDialog(
+            groupId = group.id,
+            groupName = group.name,
+            selfNodeId = page?.selfNodeId.orEmpty(),
+            title = "发起群语音通话",
+            confirmLabel = "开始通话",
+            allowEmptyConfirm = true,
+            onDismiss = { voicePickerOpen = false },
+            onConfirm = { accountIds, nodeIds ->
+                voicePickerOpen = false
+                scope.launch {
+                    GroupVoiceApi.startCall(group.id, accountIds, nodeIds).fold(
+                        onSuccess = {
+                            activeVoiceRoom = it
+                            voiceSheetOpen = true
+                        },
+                        onFailure = { err ->
+                            Toast.makeText(context, err.message ?: "发起群语音失败", Toast.LENGTH_SHORT).show()
+                        },
+                    )
+                }
+            },
+        )
+    }
+
+    if (voiceSheetOpen) {
+        GroupVoiceCallSheet(
+            groupId = group.id,
+            groupName = group.name,
+            selfNodeId = page?.selfNodeId.orEmpty(),
+            onDismiss = {
+                voiceSheetOpen = false
+                reloadSeq += 1
             },
         )
     }
@@ -3896,23 +4035,18 @@ private fun GroupMessageRowAndroid(
                     }
                 }
             } else {
-                // 工单 #84（要点 3）：群聊智能体长卡片默认折叠（与单聊同阈值），
-                // 提供「展开全文 / 收起」，避免单条长回复霸占多屏。
-                var cardExpanded by remember(ev.seq, ev.senderAgentId, ev.senderNodeId) { mutableStateOf(false) }
-                val cardCollapsing = remember(ev.body) { shouldCollapseLongMessage(ev.body) }
-                val cardShown = if (cardCollapsing && !cardExpanded) {
-                    collapsePreview(ev.body)
-                } else {
-                    ev.body
-                }
-                SelectionContainer {
-                    MarkdownText(
-                        text = cardShown,
-                        color = colors.foreground,
-                        roomy = true,
-                    )
-                }
-                if (cardCollapsing) {
+                // 正常群聊消息直接全文展示，仅系统/回调插入消息支持折叠查看
+                val injectedMeta = remember(ev.body) { classifyAndroidSystemInjectedMessage(ev.body) }
+                if (injectedMeta != null) {
+                    var cardExpanded by remember(ev.seq, ev.senderAgentId, ev.senderNodeId) { mutableStateOf(false) }
+                    val cardShown = if (!cardExpanded) "${injectedMeta.badge} · ${injectedMeta.preview}" else ev.body
+                    SelectionContainer {
+                        MarkdownText(
+                            text = cardShown,
+                            color = if (cardExpanded) colors.foreground else colors.mutedForeground,
+                            roomy = cardExpanded,
+                        )
+                    }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -3925,14 +4059,22 @@ private fun GroupMessageRowAndroid(
                     ) {
                         Text(
                             text = if (cardExpanded) "收起" else "展开全文",
-                            color = colors.mutedForeground,
+                            color = colors.brandBright,
                             fontSize = 12.sp,
                         )
                         Icon(
                             painter = painterResource(R.drawable.ic_lucide_chevron_down),
                             contentDescription = null,
-                            tint = colors.mutedForeground,
+                            tint = colors.brandBright,
                             modifier = Modifier.size(13.dp),
+                        )
+                    }
+                } else {
+                    SelectionContainer {
+                        MarkdownText(
+                            text = ev.body,
+                            color = colors.foreground,
+                            roomy = true,
                         )
                     }
                 }

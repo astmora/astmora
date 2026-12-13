@@ -28,6 +28,7 @@ import kotlinx.serialization.json.put
 import okhttp3.Call
 import okhttp3.EventListener
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -420,15 +421,6 @@ data class WorkClient(
 )
 
 @Immutable
-data class MoraLinkStatusInfo(
-    val enabled: Boolean = false,
-    val installed: Boolean = false,
-    val connected: Boolean = false,
-    val localDeviceId: String = "",
-    val localDeviceName: String = "",
-)
-
-@Immutable
 data class ChatMessage(
     val id: String,
     val mine: Boolean,
@@ -619,11 +611,46 @@ data class AudioStatusSnapshot(
     val asrConfigured: Boolean = false,
     val asrAvailable: Boolean = false,
     val asrModel: String = "",
+    val asrVad: String = "",
     val ttsConfigured: Boolean = false,
     val ttsAvailable: Boolean = false,
     val ttsModel: String = "",
+    val ttsStreaming: Boolean = false,
     val defaultVoice: String = "vivian",
     val voiceReady: Boolean = false,
+    val voiceprintAvailable: Boolean = false,
+    val voiceprintEnrolled: Boolean = false,
+    val voiceprintEnabled: Boolean = true,
+    val voiceprintThreshold: Double = 0.58,
+)
+
+@Immutable
+data class VoiceprintProfileItem(
+    val id: String,
+    val name: String,
+    val role: String = "owner",
+    val samplesCount: Int = 0,
+    val totalSpeechSecs: Double = 0.0,
+)
+
+@Immutable
+data class VoiceprintStatusSnapshot(
+    val available: Boolean = false,
+    val model: String = "",
+    val enrolled: Boolean = false,
+    val enabled: Boolean = true,
+    val threshold: Double = 0.58,
+    val profiles: List<VoiceprintProfileItem> = emptyList(),
+)
+
+@Immutable
+data class VoiceprintVerifyResult(
+    val enrolled: Boolean = false,
+    val matched: Boolean = false,
+    val score: Double = 0.0,
+    val threshold: Double = 0.58,
+    val speakerName: String = "",
+    val speechSecs: Double = 0.0,
 )
 
 class AsrUnavailableException(message: String) : IllegalStateException(message)
@@ -1621,21 +1648,6 @@ object WorkbenchApi {
             val id = obj.str("id").trim()
             if (id.isEmpty()) return@mapNotNull null
             AcpOptionItem(id = id, name = obj.str("name").trim().ifBlank { id })
-        }
-    }
-
-    suspend fun moralinkStatus(): Result<MoraLinkStatusInfo> = withContext(Dispatchers.IO) {
-        runCatching {
-            val (status, body) = request("/api/moralink/status", readTimeoutMs = 8_000L)
-            if (status !in 200..299) return@runCatching MoraLinkStatusInfo()
-            val obj = parseJsonObject(body) ?: return@runCatching MoraLinkStatusInfo()
-            MoraLinkStatusInfo(
-                enabled = obj.bool("enabled"),
-                installed = obj.bool("installed"),
-                connected = obj.bool("connected"),
-                localDeviceId = obj.str("local_device_id").trim(),
-                localDeviceName = obj.str("local_device_name").trim(),
-            )
         }
     }
 
@@ -2906,20 +2918,196 @@ object WorkbenchApi {
         val asrConfigured = asrObj?.bool("configured") ?: obj.bool("configured")
         val asrAvailable = asrObj?.bool("available") ?: obj.bool("available")
         val asrModel = asrObj?.str("model").orEmpty().ifBlank { obj.str("model") }
+        val asrVad = asrObj?.str("vad").orEmpty()
+        val vpObj = asrObj?.get("voiceprint") as? JsonObject
+        val vpAvailable = vpObj?.bool("available") ?: false
+        val vpEnrolled = vpObj?.bool("enrolled") ?: false
+        val vpEnabled = vpObj?.bool("enabled") ?: true
+        val vpThreshold = (vpObj?.get("threshold") as? JsonPrimitive)?.doubleOrNull ?: 0.58
         val ttsConfigured = ttsObj?.bool("configured") ?: false
         val ttsAvailable = ttsObj?.bool("available") ?: false
         val ttsModel = ttsObj?.str("model").orEmpty()
+        val ttsStreaming = ttsObj?.bool("streaming") ?: false
         val defaultVoice = ttsObj?.str("voice").orEmpty().ifBlank { "vivian" }
         AudioStatusSnapshot(
             asrConfigured = asrConfigured,
             asrAvailable = asrAvailable,
             asrModel = asrModel,
+            asrVad = asrVad,
             ttsConfigured = ttsConfigured,
             ttsAvailable = ttsAvailable,
             ttsModel = ttsModel,
+            ttsStreaming = ttsStreaming,
             defaultVoice = defaultVoice,
             voiceReady = obj.bool("voice_ready") || (asrAvailable && ttsAvailable),
+            voiceprintAvailable = vpAvailable,
+            voiceprintEnrolled = vpEnrolled,
+            voiceprintEnabled = vpEnabled,
+            voiceprintThreshold = vpThreshold,
         )
+    }
+
+    private fun parseVoiceprintStatus(obj: JsonObject?): VoiceprintStatusSnapshot {
+        if (obj == null) return VoiceprintStatusSnapshot()
+        val profiles = (obj["profiles"] as? JsonArray)?.mapNotNull { el ->
+            val p = el as? JsonObject ?: return@mapNotNull null
+            val id = p.str("id")
+            if (id.isBlank()) return@mapNotNull null
+            VoiceprintProfileItem(
+                id = id,
+                name = p.str("name").ifBlank { id },
+                role = p.str("role").ifBlank { "owner" },
+                samplesCount = p.int("samples_count"),
+                totalSpeechSecs = (p["total_speech_secs"] as? JsonPrimitive)?.doubleOrNull ?: 0.0,
+            )
+        }.orEmpty()
+        return VoiceprintStatusSnapshot(
+            available = obj.bool("available"),
+            model = obj.str("model"),
+            enrolled = obj.bool("enrolled") || profiles.isNotEmpty(),
+            enabled = (obj["enabled"] as? JsonPrimitive)?.booleanOrNull ?: true,
+            threshold = (obj["threshold"] as? JsonPrimitive)?.doubleOrNull ?: 0.58,
+            profiles = profiles,
+        )
+    }
+
+    suspend fun fetchVoiceprintStatus(): VoiceprintStatusSnapshot = withContext(Dispatchers.IO) {
+        val (status, body) = request("/api/audio/voiceprint")
+        if (status !in 200..299) return@withContext VoiceprintStatusSnapshot()
+        parseVoiceprintStatus(parseJsonObject(body))
+    }
+
+    suspend fun updateVoiceprintSettings(
+        enabled: Boolean? = null,
+        threshold: Double? = null,
+    ): Result<Pair<Boolean, Double>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = buildJsonObject {
+                if (enabled != null) put("enabled", enabled)
+                if (threshold != null) put("threshold", threshold)
+            }
+            val (status, body) = request("/api/audio/voiceprint/settings", "PUT", payload)
+            if (status !in 200..299) error(readError(body, "声纹配置保存失败"))
+            val obj = parseJsonObject(body)
+            val en = (obj?.get("enabled") as? JsonPrimitive)?.booleanOrNull ?: (enabled ?: true)
+            val thr = (obj?.get("threshold") as? JsonPrimitive)?.doubleOrNull ?: (threshold ?: 0.58)
+            en to thr
+        }
+    }
+
+    suspend fun enrollVoiceprintWav(
+        wavBytes: ByteArray,
+        profileId: String = "owner",
+        name: String = "主人",
+        append: Boolean = true,
+    ): Result<VoiceprintStatusSnapshot> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (wavBytes.isEmpty()) error("录音内容为空")
+            val wavType = "audio/wav".toMediaType()
+            executeWithFailover(
+                idempotent = false,
+                readTimeoutMs = 30_000L,
+                writeTimeoutMs = 20_000L,
+            ) { attemptClient, baseUrl ->
+                val form = MultipartBody.Builder()
+                    .setType(MultipartBody.FORM)
+                    .addFormDataPart("file", "owner_enroll.wav", wavBytes.toRequestBody(wavType))
+                    .addFormDataPart("profile_id", profileId)
+                    .addFormDataPart("name", name)
+                    .addFormDataPart("role", "owner")
+                    .addFormDataPart("append", if (append) "true" else "false")
+                    .build()
+                val req = Request.Builder()
+                    .url("$baseUrl/api/audio/voiceprint/enroll")
+                    .header("accept", "application/json")
+                    .post(form)
+                    .build()
+                attemptClient.newCall(req).execute().use { resp ->
+                    val body = resp.body.string()
+                    if (!resp.isSuccessful) {
+                        error(readError(body, "声纹录入失败").ifBlank { "声纹录入失败" })
+                    }
+                    val obj = parseJsonObject(body)
+                    val statusObj = (obj?.get("status") as? JsonObject) ?: obj
+                    val parsed = parseVoiceprintStatus(statusObj)
+                    val en = (obj?.get("enabled") as? JsonPrimitive)?.booleanOrNull ?: parsed.enabled
+                    val thr = (obj?.get("threshold") as? JsonPrimitive)?.doubleOrNull ?: parsed.threshold
+                    parsed.copy(enabled = en, threshold = thr)
+                }
+            }
+        }
+    }
+
+    suspend fun verifyVoiceprintWav(
+        wavBytes: ByteArray,
+        threshold: Double = 0.58,
+    ): Result<VoiceprintVerifyResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (wavBytes.isEmpty()) error("录音内容为空")
+            val wavType = "audio/wav".toMediaType()
+            executeWithFailover(
+                idempotent = true,
+                readTimeoutMs = 20_000L,
+                writeTimeoutMs = 15_000L,
+            ) { attemptClient, baseUrl ->
+                val form = MultipartBody.Builder()
+                    .setType(MultipartBody.FORM)
+                    .addFormDataPart("file", "owner_verify.wav", wavBytes.toRequestBody(wavType))
+                    .addFormDataPart("threshold", "%.2f".format(threshold))
+                    .build()
+                val req = Request.Builder()
+                    .url("$baseUrl/api/audio/voiceprint/verify")
+                    .header("accept", "application/json")
+                    .post(form)
+                    .build()
+                attemptClient.newCall(req).execute().use { resp ->
+                    val body = resp.body.string()
+                    if (!resp.isSuccessful) {
+                        error(readError(body, "声纹校验失败").ifBlank { "声纹校验失败" })
+                    }
+                    val obj = parseJsonObject(body) ?: error("返回数据异常")
+                    VoiceprintVerifyResult(
+                        enrolled = obj.bool("enrolled"),
+                        matched = obj.bool("matched"),
+                        score = (obj["score"] as? JsonPrimitive)?.doubleOrNull ?: 0.0,
+                        threshold = (obj["threshold"] as? JsonPrimitive)?.doubleOrNull ?: threshold,
+                        speakerName = obj.str("speaker_name").ifBlank { obj.str("candidate_name") },
+                        speechSecs = (obj["speech_secs"] as? JsonPrimitive)?.doubleOrNull ?: 0.0,
+                    )
+                }
+            }
+        }
+    }
+
+    suspend fun deleteVoiceprint(profileId: String = "owner"): Result<VoiceprintStatusSnapshot> = withContext(Dispatchers.IO) {
+        runCatching {
+            val (status, body) = request(
+                "/api/audio/voiceprint/${java.net.URLEncoder.encode(profileId.trim().ifBlank { "owner" }, "UTF-8")}",
+                "DELETE",
+            )
+            if (status !in 200..299) error(readError(body, "清除声纹失败"))
+            val obj = parseJsonObject(body)
+            parseVoiceprintStatus((obj?.get("status") as? JsonObject) ?: obj)
+        }
+    }
+
+    suspend fun respondVoiceCall(
+        callId: String,
+        action: String,
+        resolvedBy: String = "android",
+    ): Boolean = withContext(Dispatchers.IO) {
+        val cleanId = callId.trim()
+        if (cleanId.isEmpty()) return@withContext false
+        val payload = buildJsonObject {
+            put("action", action.trim())
+            if (resolvedBy.isNotBlank()) put("resolved_by", resolvedBy.trim())
+        }
+        val (status, _) = request(
+            path = "/api/voice/calls/${java.net.URLEncoder.encode(cleanId, "UTF-8")}/respond",
+            method = "POST",
+            body = payload,
+        )
+        status in 200..299
     }
 
     suspend fun fetchAudioVoices(): Pair<String, List<AudioVoiceOption>> = withContext(Dispatchers.IO) {
@@ -3608,11 +3796,8 @@ internal fun parseWorkClients(body: String): List<WorkClient> {
     }
 }
 
-internal fun isMoraLinkWorkClient(item: WorkClient): Boolean =
-    item.role == "moralink" || item.id.startsWith("ml:")
-
 internal fun isSelectableWorkClient(item: WorkClient): Boolean =
-    !item.isLocal && !isMoraLinkWorkClient(item) && (
+    !item.isLocal && (
         item.role == "hands" ||
             item.role == "acp" ||
             item.acpAgents.any { it.available }
@@ -3652,7 +3837,7 @@ internal fun formatBrainHandsSplitTag(acpDevice: String, agentDeviceId: String, 
 }
 
 internal fun isRemoteAcpPeer(item: WorkClient, localDeviceId: String = ""): Boolean {
-    if (item.isLocal || isMoraLinkWorkClient(item)) return false
+    if (item.isLocal) return false
     if (localDeviceId.isNotBlank() && item.id == localDeviceId) return false
     return item.online && item.acpAgents.any { it.available }
 }

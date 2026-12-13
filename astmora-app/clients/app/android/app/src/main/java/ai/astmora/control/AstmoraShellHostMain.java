@@ -41,8 +41,8 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
- * Astmora 原生特权 Shell 引擎（运行在 UID 2000 `app_process64`，零 JNI / 零 MoraLink 依赖）：
- * - 监听回环 TCP 127.0.0.1:46566 与抽象套接字 `astmora.shell.host`（与 MoraLink 46556 完全隔离）；
+ * Astmora 原生特权 Shell 引擎（运行在 UID 2000 `app_process64`，零 JNI 依赖）：
+ * - 监听回环 TCP 127.0.0.1:46566 与抽象套接字 `astmora.shell.host`；
  * - 提供免录屏授权弹窗的 TRUSTED 平行虚拟屏（`ImageReader` GPU 抓帧，~10ms 延迟）；
  * - 提供多屏原生 `InputManager` 触控/滑动/滚轮/按键注入、单应用精准静音与物理屏快速截屏。
  */
@@ -51,7 +51,11 @@ public final class AstmoraShellHostMain {
     private static final String TAG = "AstmoraControlShell";
     public static final String CONTROL_SOCKET = "astmora.shell.host";
     public static final int SHELL_LOOPBACK_PORT = 46566;
-    private static final int VIRTUAL_MAX_EDGE = 1600;
+    // Match native physical resolution up to 3200px (e.g. 1440x3200 @ 560dpi) so apps that cache
+    // default-display DisplayMetrics/density (TikTok, Douyin, WeChat) or OEM secondary-display
+    // scalers (HyperOS/ColorOS) NEVER render at 200% over-zoomed DPI. Hardware H.264 streaming
+    // and JPEG screenshots still downscale cleanly to the viewer's requested maxEdge.
+    private static final int VIRTUAL_MAX_EDGE = 3200;
     private static final long VIRTUAL_IDLE_TTL_MS = 30L * 60L * 1000L;
 
     private static volatile boolean stopping = false;
@@ -476,7 +480,8 @@ public final class AstmoraShellHostMain {
 
         int reqW = args.optInt("width", 0);
         int reqH = args.optInt("height", 0);
-        AppVirtualSession sess = AppVirtualSession.start(ctx, pkg, label, reqW, reqH);
+        int reqDpi = args.optInt("dpi", 0);
+        AppVirtualSession sess = AppVirtualSession.start(ctx, pkg, label, reqW, reqH, reqDpi);
         sess.muted = wantMuted;
         appSessions.put(pkg, sess);
 
@@ -617,10 +622,11 @@ public final class AstmoraShellHostMain {
         }
         int reqW = args.optInt("width", 0);
         int reqH = args.optInt("height", 0);
+        int reqDpi = args.optInt("dpi", 0);
         if (reqW <= 0 || reqH <= 0) {
             return errJson("缺少合法的 width / height 参数");
         }
-        int[] applied = target.resize(reqW, reqH);
+        int[] applied = target.resize(reqW, reqH, reqDpi);
         JSONObject out = new JSONObject();
         out.put("ok", true);
         out.put("pkg", target.pkg);
@@ -1242,12 +1248,15 @@ public final class AstmoraShellHostMain {
             this.currentDpi = dpi;
         }
 
-        static AppVirtualSession start(Context ctx, String pkg, String label, int reqW, int reqH) throws Exception {
+        static AppVirtualSession start(
+                Context ctx, String pkg, String label, int reqW, int reqH, int reqDpi) throws Exception {
             ShellDisplayControl.DisplaySpec base = ShellDisplayControl.queryDisplaySpec();
             int rawW = reqW > 0 ? reqW : base.width;
             int rawH = reqH > 0 ? reqH : base.height;
             int[] dims = computeAlignedDims(rawW, rawH, VIRTUAL_MAX_EDGE);
-            int dpi = computeScaledDpi(base.dpi, Math.min(dims[0], dims[1]), Math.min(base.width, base.height));
+            int dpi = reqDpi > 0
+                    ? Math.max(160, Math.min(640, reqDpi))
+                    : computeScaledDpi(base.dpi, Math.min(dims[0], dims[1]), Math.min(base.width, base.height));
 
             AppVirtualSession sess = new AppVirtualSession(pkg, label, dims[0], dims[1], dpi);
             sess.readerThread = new HandlerThread("astmora-vd-" + shortPkgName(pkg));
@@ -1397,16 +1406,18 @@ public final class AstmoraShellHostMain {
             }
         }
 
-        synchronized int[] resize(int reqW, int reqH) {
+        synchronized int[] resize(int reqW, int reqH, int reqDpi) {
             touchActivity();
             int[] dims = computeAlignedDims(reqW, reqH, VIRTUAL_MAX_EDGE);
             int targetW = dims[0];
             int targetH = dims[1];
-            if (targetW == currentWidth && targetH == currentHeight) {
+            ShellDisplayControl.DisplaySpec base = ShellDisplayControl.queryDisplaySpec();
+            int nextDpi = reqDpi > 0
+                    ? Math.max(160, Math.min(640, reqDpi))
+                    : computeScaledDpi(base.dpi, Math.min(targetW, targetH), Math.min(base.width, base.height));
+            if (targetW == currentWidth && targetH == currentHeight && nextDpi == currentDpi) {
                 return new int[] { currentWidth, currentHeight };
             }
-            ShellDisplayControl.DisplaySpec base = ShellDisplayControl.queryDisplaySpec();
-            int nextDpi = computeScaledDpi(base.dpi, Math.min(targetW, targetH), Math.min(base.width, base.height));
             ImageReader oldReader = this.imageReader;
             this.currentWidth = targetW;
             this.currentHeight = targetH;

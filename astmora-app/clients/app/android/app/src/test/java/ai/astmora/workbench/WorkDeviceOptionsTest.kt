@@ -9,9 +9,8 @@ class WorkDeviceOptionsTest {
     @Test
     fun localStaysTheDefaultAndOnlyOnlineNonLocalPeersAreListed() {
         val clients = listOf(
-            WorkClient(id = "ml:self", role = "moralink", name = "本机节点", online = true, isLocal = true),
+            WorkClient(id = "local-self", role = "hands", name = "本机节点", online = true, isLocal = true),
             WorkClient(id = "desk", role = "hands", name = "办公机", online = true),
-            WorkClient(id = "ml:pc-1", role = "moralink", name = "家里 PC", online = true),
             WorkClient(id = "acp-box", role = "acp", name = "ACP 节点", online = true),
             WorkClient(id = "gone", role = "hands", name = "旧机器", online = false),
             WorkClient(id = "phone", role = "bridge", name = "手机", online = true),
@@ -54,7 +53,7 @@ class WorkDeviceOptionsTest {
     }
 
     @Test
-    fun remoteAcpPeerFiltersLocalMoraLinkAndNoAcpNodes() {
+    fun remoteAcpPeerFiltersLocalAndNoAcpNodes() {
         val local = WorkClient(
             id = "dev-local",
             role = "hands",
@@ -70,13 +69,6 @@ class WorkDeviceOptionsTest {
             online = true,
             acpAgents = listOf(AcpAgentOption(id = "claude", name = "Claude", available = true)),
         )
-        val moralinkPeer = WorkClient(
-            id = "ml:peer-1",
-            role = "moralink",
-            name = "Mac Studio",
-            online = true,
-            acpAgents = listOf(AcpAgentOption(id = "claude", name = "Claude", available = true)),
-        )
         val peerNoAcp = WorkClient(
             id = "dev-peer-2",
             role = "hands",
@@ -86,7 +78,6 @@ class WorkDeviceOptionsTest {
         )
         assertFalse(isRemoteAcpPeer(local, "dev-local"))
         assertTrue(isRemoteAcpPeer(joinedPeerWithAcp, "dev-local"))
-        assertFalse(isRemoteAcpPeer(moralinkPeer, "dev-local"))
         assertFalse(isRemoteAcpPeer(peerNoAcp, "dev-local"))
     }
 

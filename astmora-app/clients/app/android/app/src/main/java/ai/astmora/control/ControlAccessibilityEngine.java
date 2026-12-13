@@ -283,6 +283,7 @@ public final class ControlAccessibilityEngine {
 
         // 全局系统按键 / 导航键
         if (isGlobalOrKeyOp(op)) {
+            AgentGestureOverlay.showKey(svc, displayId, "AI 按键：" + op);
             if (shellPrivileged && shellInvoker != null) {
                 JSONObject shellArgs = new JSONObject();
                 shellArgs.put("operation", op);
@@ -312,6 +313,9 @@ public final class ControlAccessibilityEngine {
             if (!confirmSensitive && containsSensitivePrompt(beforeRoot)) {
                 return sensitiveBlocked("检测到密码/生物识别界面，请用户接管确认");
             }
+            int[] phys = queryPhysicalSize(svc);
+            AgentGestureOverlay.showTap(
+                    svc, displayId, x, y, null, phys[0], phys[1], longPress ? "AI 长按" : "AI 点击", longPress);
             if (shellPrivileged && shellInvoker != null) {
                 JSONObject shellArgs = new JSONObject();
                 shellArgs.put("operation", longPress ? "long_press" : "tap");
@@ -452,6 +456,18 @@ public final class ControlAccessibilityEngine {
 
         Rect nodeBounds = new Rect();
         node.getBoundsInScreen(nodeBounds);
+        int[] physNode = queryPhysicalSize(svc);
+        boolean longPressPreview = "longtap".equals(op) || "long_press".equals(op) || args.optBoolean("longPress", false);
+        AgentGestureOverlay.showTap(
+                svc,
+                displayId,
+                nodeBounds.centerX(),
+                nodeBounds.centerY(),
+                nodeBounds,
+                physNode[0],
+                physNode[1],
+                label.isEmpty() ? (longPressPreview ? "AI 长按" : "AI 点击") : ("AI 点击「" + label + "」"),
+                longPressPreview);
         boolean ok;
         String method = "accessibility_node";
         if ("scrollforward".equals(op)) {

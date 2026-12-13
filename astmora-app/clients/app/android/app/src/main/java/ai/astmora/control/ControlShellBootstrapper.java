@@ -21,8 +21,7 @@ import rikka.shizuku.Shizuku;
 /**
  * 免电脑自动拉起 `AstmoraShellHostMain`（UID 2000 无感免录屏 + 平行虚拟屏引擎，端口 46566）：
  * 1. 优先通过 Shizuku（免 Root，无线调试授权）；
- * 2. 其次通过 Root `su` 降权至 UID 2000（完整 shell 附加组 `inet/input/sdcard_rw`），适配 Magisk/APatch/KernelSU；
- * 3. 与 MoraLink 的 46556 端口完全隔离，共存无冲突。
+ * 2. 其次通过 Root `su` 降权至 UID 2000（完整 shell 附加组 `inet/input/sdcard_rw`），适配 Magisk/APatch/KernelSU。
  */
 public final class ControlShellBootstrapper {
     private static final String TAG = "AstmoraShellBoot";
@@ -289,7 +288,10 @@ public final class ControlShellBootstrapper {
             sb.append("  ").append(qSu)
                     .append(" -g 2000 -G 1004 -G 1007 -G 1011 -G 1015 -G 1028 -G 3003 -G 3006 2000 -c ")
                     .append(qCore).append(" >/dev/null 2>&1 \\\n");
+            sb.append("  || (command -v setpriv >/dev/null 2>&1 && setpriv --reuid=2000 --regid=2000 --groups=1004,1007,1011,1015,1028,3003,3006 sh -c ")
+                    .append(qCore).append(" >/dev/null 2>&1) \\\n");
             sb.append("  || ").append(qSu).append(" 2000 -c ").append(qCore).append(" >/dev/null 2>&1 \\\n");
+            sb.append("  || ").append(qSu).append(" shell -c ").append(qCore).append(" >/dev/null 2>&1 \\\n");
             sb.append("  || sh -c ").append(qCore).append("\n");
             sb.append("else\n");
             sb.append("  sh -c ").append(qCore).append("\n");

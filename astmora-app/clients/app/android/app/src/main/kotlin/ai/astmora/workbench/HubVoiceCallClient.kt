@@ -20,6 +20,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
@@ -29,7 +30,9 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
+import java.io.ByteArrayOutputStream
 import java.net.URLEncoder
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -61,6 +64,8 @@ data class HubVoiceTranscriptItem(
     val text: String,
     val streaming: Boolean = false,
     val turnId: Long = 0L,
+    val speakerVerified: Boolean? = null,
+    val speakerScore: Double? = null,
 )
 
 data class HubVoiceCallSnapshot(
@@ -80,6 +85,10 @@ data class HubVoiceCallSnapshot(
     val error: String = "",
     val asrConfigured: Boolean = false,
     val ttsConfigured: Boolean = false,
+    val voiceprintEnabled: Boolean = true,
+    val voiceprintNotice: String = "",
+    val lastSpeakerVerified: Boolean? = null,
+    val lastSpeakerScore: Double? = null,
 )
 
 /**
@@ -183,9 +192,12 @@ class HubVoiceCallClient(
     context: Context,
     private val agentId: String,
     private val sessionId: String,
-    initialVoice: String = "vivian",
+    initialVoice: String = "zf_001",
     private val language: String = "zh",
     initialMode: HubVoiceCallMode = HubVoiceCallMode.HandsFree,
+    private val continuousVad: Boolean = true,
+    private val callId: String = "",
+    private val openingLine: String = "",
     private val onSnapshot: (HubVoiceCallSnapshot) -> Unit,
     private val onTurnCompleted: () -> Unit = {},
 ) {
@@ -208,6 +220,9 @@ class HubVoiceCallClient(
             voice: String,
             language: String,
             ttsFormat: String = "pcm",
+            continuous: Boolean = false,
+            callId: String = "",
+            openingLine: String = "",
         ): String {
             val normalized = normalizeServerBaseUrl(baseUrl) ?: baseUrl.trim().trimEnd('/')
             val wsOrigin = when {
@@ -235,6 +250,15 @@ class HubVoiceCallClient(
                 }
                 if (ttsFormat.isNotBlank()) {
                     add("tts_format=${URLEncoder.encode(ttsFormat.trim(), "UTF-8")}")
+                }
+                if (continuous) {
+                    add("continuous=true")
+                }
+                if (callId.isNotBlank()) {
+                    add("call_id=${URLEncoder.encode(callId.trim(), "UTF-8")}")
+                }
+                if (openingLine.isNotBlank()) {
+                    add("opening_line=${URLEncoder.encode(openingLine.trim(), "UTF-8")}")
                 }
             }
             return "$wsOrigin/api/voice/session?${params.joinToString("&")}"
@@ -327,6 +351,8 @@ class HubVoiceCallClient(
     private val playbackGen = AtomicInteger(0)
     private val playingAudio = AtomicBoolean(false)
     private val serverTtsDoneTurn = AtomicLong(-1L)
+    private val serverVadEnabled = AtomicBoolean(false)
+    private val lastReportedPlayback = AtomicBoolean(false)
 
     // Audio hardware handles
     private val audioManager by lazy {
@@ -356,6 +382,14 @@ class HubVoiceCallClient(
     private var manualRecording = false
     @Volatile
     private var smoothUserLevel = 0f
+
+    // Temporary clean PCM16 capture for voiceprint enrollment / verification without mic contention
+    private val clipLock = Any()
+    @Volatile
+    private var clipCapturing = false
+    private var clipBuffer: ByteArrayOutputStream? = null
+    private var clipTargetBytes: Int = 0
+    private var clipLatch: CountDownLatch? = null
 
     private val wsClient = WorkbenchApi.httpClient.newBuilder()
         .connectTimeout(6, TimeUnit.SECONDS)
@@ -438,6 +472,82 @@ class HubVoiceCallClient(
         val escaped = escapeJsonString(clean)
         sendJson("""{"type":"set_config","voice":"$escaped"}""")
         updateSnapshot { it.copy(voice = clean) }
+    }
+
+    fun setVoiceprintEnabled(enabled: Boolean) {
+        sendJson("""{"type":"set_config","voiceprint_enabled":$enabled}""")
+        updateSnapshot {
+            it.copy(
+                voiceprintEnabled = enabled,
+                voiceprintNotice = if (enabled) "" else it.voiceprintNotice,
+            )
+        }
+    }
+
+    /**
+     * Captures a clean 16 kHz mono PCM16 WAV clip directly from the active AudioRecord loop
+     * while pausing ASR forwarding so enrollment/verification never collides with the call mic.
+     */
+    fun captureVoiceprintWavBlocking(durationMs: Int = 3500): ByteArray {
+        val targetMs = durationMs.coerceIn(1500, 8000)
+        val targetBytes = CAPTURE_SAMPLE_RATE * 2 * targetMs / 1000
+        stopPlaybackNow()
+        sendJson("""{"type":"cancel_listening"}""")
+        val latch = CountDownLatch(1)
+        val out = ByteArrayOutputStream(targetBytes + 4096)
+        synchronized(clipLock) {
+            clipBuffer = out
+            clipTargetBytes = targetBytes
+            clipLatch = latch
+            clipCapturing = true
+        }
+        try {
+            latch.await((targetMs + 2500).toLong(), TimeUnit.MILLISECONDS)
+        } finally {
+            synchronized(clipLock) {
+                clipCapturing = false
+                clipLatch = null
+            }
+        }
+        val pcm = synchronized(clipLock) {
+            val bytes = clipBuffer?.toByteArray() ?: ByteArray(0)
+            clipBuffer = null
+            bytes
+        }
+        if (pcm.isEmpty()) return ByteArray(0)
+        return wrapPcm16AsWav(pcm, CAPTURE_SAMPLE_RATE)
+    }
+
+    private fun wrapPcm16AsWav(pcm: ByteArray, sampleRate: Int): ByteArray {
+        val totalDataLen = pcm.size + 36
+        val byteRate = sampleRate * 2
+        val header = ByteArray(44)
+        header[0] = 'R'.code.toByte(); header[1] = 'I'.code.toByte(); header[2] = 'F'.code.toByte(); header[3] = 'F'.code.toByte()
+        header[4] = (totalDataLen and 0xff).toByte()
+        header[5] = ((totalDataLen shr 8) and 0xff).toByte()
+        header[6] = ((totalDataLen shr 16) and 0xff).toByte()
+        header[7] = ((totalDataLen shr 24) and 0xff).toByte()
+        header[8] = 'W'.code.toByte(); header[9] = 'A'.code.toByte(); header[10] = 'V'.code.toByte(); header[11] = 'E'.code.toByte()
+        header[12] = 'f'.code.toByte(); header[13] = 'm'.code.toByte(); header[14] = 't'.code.toByte(); header[15] = ' '.code.toByte()
+        header[16] = 16; header[17] = 0; header[18] = 0; header[19] = 0
+        header[20] = 1; header[21] = 0 // PCM
+        header[22] = 1; header[23] = 0 // Mono
+        header[24] = (sampleRate and 0xff).toByte()
+        header[25] = ((sampleRate shr 8) and 0xff).toByte()
+        header[26] = ((sampleRate shr 16) and 0xff).toByte()
+        header[27] = ((sampleRate shr 24) and 0xff).toByte()
+        header[28] = (byteRate and 0xff).toByte()
+        header[29] = ((byteRate shr 8) and 0xff).toByte()
+        header[30] = ((byteRate shr 16) and 0xff).toByte()
+        header[31] = ((byteRate shr 24) and 0xff).toByte()
+        header[32] = 2; header[33] = 0 // block align
+        header[34] = 16; header[35] = 0 // bits per sample
+        header[36] = 'd'.code.toByte(); header[37] = 'a'.code.toByte(); header[38] = 't'.code.toByte(); header[39] = 'a'.code.toByte()
+        header[40] = (pcm.size and 0xff).toByte()
+        header[41] = ((pcm.size shr 8) and 0xff).toByte()
+        header[42] = ((pcm.size shr 16) and 0xff).toByte()
+        header[43] = ((pcm.size shr 24) and 0xff).toByte()
+        return header + pcm
     }
 
     fun startManualTalk() {
@@ -558,6 +668,9 @@ class HubVoiceCallClient(
             voice = currentVoice,
             language = language,
             ttsFormat = "pcm",
+            continuous = continuousVad,
+            callId = callId,
+            openingLine = openingLine,
         )
         val req = Request.Builder().url(wsUrl).build()
         val socket = wsClient.newWebSocket(
@@ -642,6 +755,9 @@ class HubVoiceCallClient(
                 val asrOk = (obj["asr_configured"] as? JsonPrimitive)?.booleanOrNull ?: false
                 val ttsOk = (obj["tts_configured"] as? JsonPrimitive)?.booleanOrNull ?: false
                 val srvVoice = obj["voice"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val vadMode = obj["vad_mode"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val vpEnabled = (obj["voiceprint_enabled"] as? JsonPrimitive)?.booleanOrNull ?: true
+                serverVadEnabled.set(vadMode == "silero_server")
                 updateSnapshot {
                     it.copy(
                         connected = true,
@@ -649,6 +765,28 @@ class HubVoiceCallClient(
                         asrConfigured = asrOk,
                         ttsConfigured = ttsOk,
                         voice = srvVoice.ifBlank { it.voice },
+                        voiceprintEnabled = vpEnabled,
+                    )
+                }
+            }
+            "config_updated" -> {
+                val vpEnabled = (obj["voiceprint_enabled"] as? JsonPrimitive)?.booleanOrNull
+                if (vpEnabled != null) {
+                    updateSnapshot { it.copy(voiceprintEnabled = vpEnabled) }
+                }
+            }
+            "speaker_rejected" -> {
+                val score = (obj["score"] as? JsonPrimitive)?.doubleOrNull ?: 0.0
+                val threshold = (obj["threshold"] as? JsonPrimitive)?.doubleOrNull ?: 0.58
+                serverListening = false
+                manualRecording = false
+                vad.reset()
+                updateSnapshot {
+                    it.copy(
+                        partialUserText = "",
+                        lastSpeakerVerified = false,
+                        lastSpeakerScore = score,
+                        voiceprintNotice = "已过滤非主人声音（相似度 %.2f < %.2f）".format(score, threshold),
                     )
                 }
             }
@@ -690,6 +828,8 @@ class HubVoiceCallClient(
             }
             "asr_final" -> {
                 val text = obj["text"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val vpVerified = (obj["speaker_verified"] as? JsonPrimitive)?.booleanOrNull
+                val vpScore = (obj["speaker_score"] as? JsonPrimitive)?.doubleOrNull
                 serverListening = false
                 manualRecording = false
                 vad.reset()
@@ -701,8 +841,16 @@ class HubVoiceCallClient(
                             role = "user",
                             text = text,
                             turnId = turnId,
+                            speakerVerified = vpVerified,
+                            speakerScore = vpScore,
                         )).takeLast(24)
-                        cur.copy(partialUserText = "", transcript = next)
+                        cur.copy(
+                            partialUserText = "",
+                            transcript = next,
+                            voiceprintNotice = "",
+                            lastSpeakerVerified = vpVerified ?: cur.lastSpeakerVerified,
+                            lastSpeakerScore = vpScore ?: cur.lastSpeakerScore,
+                        )
                     }
                 } else {
                     updateSnapshot { it.copy(partialUserText = "") }
@@ -895,6 +1043,28 @@ class HubVoiceCallClient(
                 smoothUserLevel = smoothUserLevel * 0.55f + visualLevel * 0.45f
                 val chunk = buf.copyOf(read)
 
+                if (clipCapturing) {
+                    var finished = false
+                    synchronized(clipLock) {
+                        val b = clipBuffer
+                        if (clipCapturing && b != null) {
+                            b.write(chunk)
+                            if (b.size() >= clipTargetBytes) {
+                                clipCapturing = false
+                                clipLatch?.countDown()
+                                finished = true
+                            }
+                        }
+                    }
+                    val nowClip = System.currentTimeMillis()
+                    if (nowClip - lastUiMeterAt >= 80L || finished) {
+                        lastUiMeterAt = nowClip
+                        val level = smoothUserLevel
+                        updateSnapshot { it.copy(userLevel = level) }
+                    }
+                    continue
+                }
+
                 if (!serverListening) {
                     synchronized(preRoll) {
                         preRoll.addLast(chunk)
@@ -905,9 +1075,12 @@ class HubVoiceCallClient(
                 }
 
                 if (snap.mode == HubVoiceCallMode.Manual) {
-                    if (manualRecording && serverListening) {
+                    if (manualRecording && (serverListening || serverVadEnabled.get())) {
                         sendBinary(chunk)
                     }
+                } else if (serverVadEnabled.get()) {
+                    // Server-side neural Silero VAD + Smart Turn full-duplex continuous stream
+                    sendBinary(chunk)
                 } else {
                     val assistantBusy = playingAudio.get() || snap.state == HubVoiceCallState.Speaking
                     val allowNew = snap.state == HubVoiceCallState.Idle || snap.state == HubVoiceCallState.Listening
@@ -1018,6 +1191,7 @@ class HubVoiceCallClient(
 
             val track = ensureAudioTrack(chunk.sampleRate) ?: continue
             playingAudio.set(true)
+            reportAssistantPlayback(true)
             updateSnapshot { it.copy(state = HubVoiceCallState.Speaking) }
             runCatching {
                 if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
@@ -1039,15 +1213,33 @@ class HubVoiceCallClient(
             }
 
             if (playbackQueue.isEmpty() || chunk.gen != playbackGen.get()) {
-                playingAudio.set(false)
-                updateSnapshot { cur ->
-                    val finishedAll = serverTtsDoneTurn.get() >= chunk.turnId && cur.state == HubVoiceCallState.Speaking
-                    cur.copy(
-                        assistantLevel = 0f,
-                        state = if (finishedAll) HubVoiceCallState.Idle else cur.state,
-                    )
+                if (chunk.gen == playbackGen.get() && playbackQueue.isEmpty()) {
+                    // Let the 200ms hardware AudioTrack buffer drain before releasing server echo guard
+                    try {
+                        Thread.sleep(220)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                }
+                if (playbackQueue.isEmpty() || chunk.gen != playbackGen.get()) {
+                    playingAudio.set(false)
+                    reportAssistantPlayback(false)
+                    updateSnapshot { cur ->
+                        val finishedAll = serverTtsDoneTurn.get() >= chunk.turnId && cur.state == HubVoiceCallState.Speaking
+                        cur.copy(
+                            assistantLevel = 0f,
+                            state = if (finishedAll) HubVoiceCallState.Idle else cur.state,
+                        )
+                    }
                 }
             }
+        }
+    }
+
+    private fun reportAssistantPlayback(speaking: Boolean) {
+        if (lastReportedPlayback.getAndSet(speaking) == speaking) return
+        if (serverVadEnabled.get()) {
+            sendJson("""{"type":"assistant_playback","speaking":$speaking}""")
         }
     }
 
@@ -1056,6 +1248,7 @@ class HubVoiceCallClient(
         pendingMeta = null
         playbackQueue.clear()
         playingAudio.set(false)
+        reportAssistantPlayback(false)
         synchronized(trackLock) {
             audioTrack?.let { track ->
                 runCatching {

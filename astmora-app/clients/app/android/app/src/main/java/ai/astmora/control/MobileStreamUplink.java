@@ -36,6 +36,7 @@ public final class MobileStreamUplink {
     private static final byte FRAME_TYPE_META = 0x01;
     private static final byte FRAME_TYPE_H264 = 0x02;
     private static final byte FRAME_TYPE_ERROR = 0x03;
+    private static final byte FRAME_TYPE_AUDIO = 0x04;
     private static final long MAX_WS_QUEUE_BYTES = 512L * 1024L;
 
     private static final OkHttpClient SHARED_CLIENT = new OkHttpClient.Builder()
@@ -290,6 +291,10 @@ public final class MobileStreamUplink {
                         if (!webSocket.send(ByteString.of(payload))) {
                             break;
                         }
+                    } else if (type == FRAME_TYPE_AUDIO) {
+                        if (webSocket.queueSize() <= MAX_WS_QUEUE_BYTES) {
+                            webSocket.send(ByteString.of(payload));
+                        }
                     } else if (type == FRAME_TYPE_META) {
                         String metaJson = new String(payload, StandardCharsets.UTF_8);
                         JSONObject msg = new JSONObject(metaJson);
@@ -333,6 +338,9 @@ public final class MobileStreamUplink {
                     if (payload != null) {
                         writeShellLine("INPUT " + payload.toString().replace('\n', ' ').replace('\r', ' '));
                     }
+                } else if ("audio".equals(type)) {
+                    boolean enabled = obj.optBoolean("enabled", false);
+                    writeShellLine(enabled ? "AUDIO ON" : "AUDIO OFF");
                 } else if ("stop".equals(type)) {
                     close();
                 }

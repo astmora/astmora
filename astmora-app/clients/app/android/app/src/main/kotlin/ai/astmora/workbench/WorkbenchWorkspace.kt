@@ -110,6 +110,8 @@ internal fun FilesScreen(
     var query by remember { mutableStateOf("") }
     var openedFile by remember { mutableStateOf<WorkspaceFileEntry?>(null) }
     var clientMenuOpen by remember { mutableStateOf(false) }
+    var filesTopMode by remember { mutableIntStateOf(0) } // 0 = 工作区文件, 1 = 资料库与记忆
+    var libraryReaderOpen by remember { mutableStateOf(false) }
     var spinCount by remember { mutableIntStateOf(0) }
     val refreshAngle by animateFloatAsState(
         targetValue = spinCount * 360f,
@@ -212,7 +214,7 @@ internal fun FilesScreen(
         loadDir(currentPath, query.trim(), currentClient)
     }
 
-    BackHandler(enabled = openedFile != null || currentPath.isNotBlank()) {
+    BackHandler(enabled = filesTopMode == 0 && (openedFile != null || currentPath.isNotBlank())) {
         haptics.tick()
         if (openedFile != null) {
             openedFile = null
@@ -234,14 +236,18 @@ internal fun FilesScreen(
             .background(colors.background),
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
+            if (!(filesTopMode == 1 && libraryReaderOpen)) {
             PhoneBar(
-                title = "文件",
-                subtitle = if (currentPath.isBlank()) {
+                title = if (filesTopMode == 0) "文件" else "资料库",
+                subtitle = if (filesTopMode == 1) {
+                    "知识文档 · 核心记忆 · 媒体库"
+                } else if (currentPath.isBlank()) {
                     "$activeClientLabel · 共 ${listing?.total ?: 0} 项"
                 } else {
                     "$activeClientLabel / $currentPath"
                 },
                 actions = {
+                    if (filesTopMode == 0) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -356,8 +362,54 @@ internal fun FilesScreen(
                             )
                         }
                     }
+                    }
                 },
             )
+            // Top mode switcher: 工作区文件 | 资料库与记忆
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 6.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(colors.muted.copy(alpha = 0.72f))
+                    .border(1.dp, colors.border.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
+                    .padding(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                listOf("工作区文件", "资料库与记忆").forEachIndexed { idx, label ->
+                    val selected = filesTopMode == idx
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(31.dp)
+                            .clip(RoundedCornerShape(7.5.dp))
+                            .background(if (selected) colors.card else Color.Transparent)
+                            .bouncyClickable(pressedScale = 0.96f) {
+                                if (filesTopMode != idx) {
+                                    haptics.tick()
+                                    filesTopMode = idx
+                                }
+                            },
+                    ) {
+                        Text(
+                            text = label,
+                            color = if (selected) colors.foreground else colors.mutedForeground,
+                            fontSize = 12.5.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        )
+                    }
+                }
+            }
+            }
+            if (filesTopMode == 1) {
+                LibraryMobilePane(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    onReaderOpenChange = { libraryReaderOpen = it },
+                )
+            } else {
             AnimatedVisibility(visible = uploadNotice.isNotBlank()) {
                 Text(
                     text = uploadNotice,
@@ -435,7 +487,7 @@ internal fun FilesScreen(
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(start = 12.dp, top = 4.dp, end = 12.dp, bottom = 24.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     if (currentPath.isNotBlank()) {
                         item(key = "parent-dir") {
@@ -503,12 +555,12 @@ internal fun FilesScreen(
                                                 openedFile = entry
                                             }
                                         }
-                                        .padding(horizontal = 12.dp, vertical = 11.dp),
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
                                 ) {
                                     Box(
                                         contentAlignment = Alignment.Center,
                                         modifier = Modifier
-                                            .size(34.dp)
+                                            .size(32.dp)
                                             .clip(RoundedCornerShape(9.dp))
                                             .background(if (isDir) colors.brand.copy(alpha = 0.14f) else colors.muted),
                                     ) {
@@ -568,6 +620,7 @@ internal fun FilesScreen(
                         }
                     }
                 }
+            }
             }
         }
 

@@ -41,10 +41,14 @@ final class ShellH264Streamer {
     private static final byte FRAME_TYPE_META = 0x01;
     private static final byte FRAME_TYPE_H264 = 0x02;
     private static final byte FRAME_TYPE_ERROR = 0x03;
+    private static final byte FRAME_TYPE_AUDIO = 0x04;
 
     private static final byte WS_BIN_H264_MAGIC = 0x02;
+    private static final byte WS_BIN_AUDIO_MAGIC = 0x03;
+    private static final byte AUDIO_CODEC_PCM16LE = 0x01;
     private static final byte VIDEO_FLAG_KEYFRAME = 0x01;
     private static final int H264_HEADER_BYTES = 14;
+    private static final int AUDIO_HEADER_BYTES = 16;
 
     private static final ConcurrentHashMap<Integer, AtomicBoolean> ACTIVE_SESSIONS = new ConcurrentHashMap<>();
 
@@ -99,6 +103,7 @@ final class ShellH264Streamer {
         int reqBitrate = 12_000_000;
         int reqMaxEdge = 1920;
         int reqDisplayId = 0;
+        boolean initAudioEnabled = false;
         try {
             if (paramsJson != null && !paramsJson.isEmpty()) {
                 JSONObject opts = new JSONObject(paramsJson);
@@ -106,6 +111,7 @@ final class ShellH264Streamer {
                 reqBitrate = clamp(opts.optInt("bitrateBps", opts.optInt("bitrate_bps", 12_000_000)), 1_000_000, 32_000_000);
                 reqMaxEdge = clamp(opts.optInt("maxEdge", opts.optInt("max_edge", 1920)), 720, 2400);
                 reqDisplayId = Math.max(0, opts.optInt("displayId", opts.optInt("display_id", 0)));
+                initAudioEnabled = opts.optBoolean("audio", false);
             }
         } catch (Throwable ignored) {
         }
@@ -120,6 +126,39 @@ final class ShellH264Streamer {
 
         final DataOutputStream out = new DataOutputStream(new BufferedOutputStream(rawOut, 65536));
         final Object outLock = new Object();
+        final AtomicBoolean audioEnabled = new AtomicBoolean(false);
+        final ShellVirtualAudioMuter.AudioFrameConsumer audioConsumer =
+                (pcm, len, sampleRate, channels, ptsUs) -> {
+                    if (stop.get() || !audioEnabled.get() || len <= 0) {
+                        return;
+                    }
+                    try {
+                        byte[] pkt = buildWsAudioPacket(sampleRate, channels, ptsUs, pcm, len);
+                        writeRecord(outLock, out, FRAME_TYPE_AUDIO, pkt);
+                    } catch (Throwable ignored) {
+                    }
+                };
+        final Runnable enableAudio = () -> {
+            if (audioEnabled.compareAndSet(false, true)) {
+                if (isVirtual) {
+                    ShellVirtualAudioMuter.addVirtualAudioConsumer(audioConsumer);
+                } else {
+                    ShellVirtualAudioMuter.startMainAudioCapture(ctx, audioConsumer);
+                }
+            }
+        };
+        final Runnable disableAudio = () -> {
+            if (audioEnabled.compareAndSet(true, false)) {
+                if (isVirtual) {
+                    ShellVirtualAudioMuter.removeVirtualAudioConsumer(audioConsumer);
+                } else {
+                    ShellVirtualAudioMuter.stopMainAudioCapture(audioConsumer);
+                }
+            }
+        };
+        if (initAudioEnabled) {
+            enableAudio.run();
+        }
 
         // Ensure logical compositor is awake for physical display mirroring.
         if (!isVirtual && !ShellDisplayControl.isInteractive()) {
@@ -152,6 +191,10 @@ final class ShellH264Streamer {
                         break;
                     } else if ("KEYFRAME".equalsIgnoreCase(trimmed)) {
                         keyframeRequested.set(true);
+                    } else if ("AUDIO ON".equalsIgnoreCase(trimmed)) {
+                        enableAudio.run();
+                    } else if ("AUDIO OFF".equalsIgnoreCase(trimmed)) {
+                        disableAudio.run();
                     } else if (trimmed.startsWith("BITRATE ")) {
                         try {
                             int bps = Integer.parseInt(trimmed.substring(8).trim());
@@ -404,6 +447,7 @@ final class ShellH264Streamer {
             }
         } finally {
             stop.set(true);
+            disableAudio.run();
             ACTIVE_SESSIONS.remove(targetDisplayId, stop);
             ShellDisplayControl.unregisterDisplayListener(displayListener);
             dispThread.quitSafely();
@@ -424,6 +468,25 @@ final class ShellH264Streamer {
             pkt[6 + i] = (byte) ((pts >>> ((7 - i) * 8)) & 0xFF);
         }
         System.arraycopy(annexB, 0, pkt, H264_HEADER_BYTES, annexB.length);
+        return pkt;
+    }
+
+    private static byte[] buildWsAudioPacket(
+            int sampleRate, int channels, long ptsUs, byte[] pcm, int len) {
+        byte[] pkt = new byte[AUDIO_HEADER_BYTES + len];
+        pkt[0] = WS_BIN_AUDIO_MAGIC;
+        pkt[1] = AUDIO_CODEC_PCM16LE;
+        pkt[2] = (byte) Math.max(1, Math.min(2, channels));
+        pkt[3] = 0;
+        pkt[4] = (byte) ((sampleRate >>> 24) & 0xFF);
+        pkt[5] = (byte) ((sampleRate >>> 16) & 0xFF);
+        pkt[6] = (byte) ((sampleRate >>> 8) & 0xFF);
+        pkt[7] = (byte) (sampleRate & 0xFF);
+        long pts = Math.max(0L, ptsUs);
+        for (int i = 0; i < 8; i++) {
+            pkt[8 + i] = (byte) ((pts >>> ((7 - i) * 8)) & 0xFF);
+        }
+        System.arraycopy(pcm, 0, pkt, AUDIO_HEADER_BYTES, len);
         return pkt;
     }
 

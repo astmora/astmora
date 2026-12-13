@@ -173,7 +173,7 @@ internal object LocalMeshClient {
     }
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
         .writeTimeout(10, TimeUnit.SECONDS)
         .build()
 
@@ -909,11 +909,27 @@ internal fun MeshSettingsCard(
                                     authHandle = ""
                                     authPassword = ""
                                     authOpen = false
+                                    // If running with a local root astmora-server, switch the active
+                                    // workbench endpoint to the local server so a newly registered or
+                                    // switched account doesn't stay pointed at a previous account's host.
+                                    val localProbe = runCatching { LocalRootServerController.probeStatus() }.getOrNull()
+                                    if (localProbe?.running == true) {
+                                        val localPort = localProbe.port.takeIf { p -> p in 1..65535 }
+                                            ?: LOCAL_ROOT_DEFAULT_PORT
+                                        ServerEndpointStore.upsertLocalRootEndpoint(
+                                            context = context,
+                                            port = localPort,
+                                            activate = true,
+                                        )
+                                    }
                                     refreshMesh()
                                     onEndpointsChanged()
                                     Toast.makeText(context, "账号绑定成功", Toast.LENGTH_SHORT).show()
                                 },
-                                onFailure = { err -> errorMsg = err.message ?: "账号登录/注册失败" },
+                                onFailure = { err ->
+                                    errorMsg = err.message ?: "账号登录/注册失败"
+                                    refreshMesh()
+                                },
                             )
                             busyAction = ""
                         }

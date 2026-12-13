@@ -953,7 +953,7 @@ object ServerEndpointStore {
                 }
                 val suffix = rawLabel.ifBlank {
                     when (rawKind) {
-                        "mesh" -> "MoraLink"
+                        "mesh" -> "Astmora Mesh"
                         else -> mappedKind.label
                     }
                 }

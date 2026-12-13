@@ -37,6 +37,22 @@ class HubVoiceCallClientTest {
             "wss://hub.astmora.ai/api/voice/session?agent_id=intelligence-hub&session_id=main&voice=serena&language=zh&tts_format=pcm",
             url2,
         )
+
+        val url3 = HubVoiceCallClient.buildVoiceSessionWsUrl(
+            baseUrl = "http://192.168.31.104:8000",
+            deviceToken = "",
+            agentId = "intelligence-hub",
+            sessionId = "main",
+            voice = "zf_001",
+            language = "zh",
+            ttsFormat = "pcm",
+            continuous = true,
+            callId = "vcall-abc123",
+            openingLine = "部署完成",
+        )
+        assertTrue(url3.contains("continuous=true"))
+        assertTrue(url3.contains("call_id=vcall-abc123"))
+        assertTrue(url3.contains("opening_line="))
     }
 
     @Test

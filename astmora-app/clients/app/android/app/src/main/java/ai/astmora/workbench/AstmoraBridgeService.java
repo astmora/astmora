@@ -1151,6 +1151,41 @@ public class AstmoraBridgeService extends Service {
         });
     }
 
+    private void handleVoiceCallEvent(JSONObject raw) {
+        String event = safeStr(raw, "event");
+        JSONObject call = raw.optJSONObject("call");
+        if (call == null) return;
+        String callId = safeStr(call, "call_id");
+        if (callId.isEmpty()) return;
+        String agentId = safeStr(call, "agent_id");
+        String agentName = safeStr(call, "agent_name");
+        String sessionId = safeStr(call, "session_id");
+        String reason = safeStr(call, "reason");
+        String openingLine = safeStr(call, "opening_line");
+        String urgency = safeStr(call, "urgency");
+        String kind = safeStr(call, "kind");
+        String groupId = safeStr(call, "group_id");
+        String groupName = safeStr(call, "group_name");
+        String roomId = safeStr(call, "room_id");
+        int participantCount = call.optInt("participant_count", 0);
+        IncomingCallController.handleWebSocketEvent(
+            this,
+            event,
+            callId,
+            agentId,
+            agentName,
+            sessionId,
+            reason,
+            openingLine,
+            urgency,
+            kind,
+            groupId,
+            groupName,
+            roomId,
+            participantCount
+        );
+    }
+
     private void handleSessionMessage(JSONObject raw) {
         String rawType = safeStr(raw, "type");
         if ("device_command".equals(rawType)) {
@@ -1171,6 +1206,10 @@ public class AstmoraBridgeService extends Service {
         }
         if ("group".equals(rawType)) {
             handleGroupEvent(raw);
+            return;
+        }
+        if ("voice_call".equals(rawType)) {
+            handleVoiceCallEvent(raw);
             return;
         }
         if (!"session".equals(rawType)) return;

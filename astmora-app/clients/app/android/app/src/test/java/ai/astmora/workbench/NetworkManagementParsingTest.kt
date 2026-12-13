@@ -23,6 +23,7 @@ class NetworkManagementParsingTest {
                 "accept_routes": true,
                 "allow_jump_lan": true,
                 "exit_proxy_enabled": true,
+                "tun_exit_enabled": true,
                 "exit_proxy_bind": "0.0.0.0",
                 "exit_proxy_port": 10890,
                 "exit_node_id": "exit-184",
@@ -40,6 +41,13 @@ class NetworkManagementParsingTest {
                 "total_connections": 42,
                 "bytes_tx": 1536,
                 "bytes_rx": 2097152
+              },
+              "tun_exit_active": true,
+              "tun_exit_traffic": {
+                "active_connections": 5,
+                "total_connections": 18,
+                "bytes_tx": 4096,
+                "bytes_rx": 65536
               },
               "local_physical_subnets": ["192.168.31.0/24"],
               "available_exit_nodes": [
@@ -90,6 +98,14 @@ class NetworkManagementParsingTest {
 
         assertTrue(status.meshReady)
         assertTrue(status.proxyActive)
+        assertTrue(status.config.tunExitEnabled)
+        assertTrue(status.tunExitActive)
+        assertEquals(5L, status.tunExitTraffic.activeConnections)
+        assertEquals("4.0 KB", formatNetworkBytes(status.tunExitTraffic.bytesTx))
+        assertEquals("64.0 KB", formatNetworkBytes(status.tunExitTraffic.bytesRx))
+        assertEquals(NetworkTakeoverMode.SYSTEM_VPN, NetworkTakeoverMode.fromPrefValue("system_vpn"))
+        assertEquals(NetworkTakeoverMode.ROOT_TRANSPARENT, NetworkTakeoverMode.fromPrefValue("root_transparent"))
+        assertEquals(NetworkTakeoverMode.ROOT_TRANSPARENT, NetworkTakeoverMode.fromPrefValue(null))
         assertEquals("server-184", status.effectiveExitNodeName)
         assertEquals("127.0.0.1:10890", displayNetworkProxyHost(status.proxyAddr))
         assertEquals("1.5 KB", formatNetworkBytes(status.proxyTraffic.bytesTx))

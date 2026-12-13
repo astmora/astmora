@@ -23,6 +23,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
  * 虚拟屏单应用精准静音器（运行在 UID 2000 ShellHostMain 进程内，依赖 MODIFY_AUDIO_ROUTING）：
@@ -36,11 +37,22 @@ import java.util.concurrent.ConcurrentHashMap;
 final class ShellVirtualAudioMuter {
     private static final String TAG = "AstmoraControlShell";
     private static final int SAMPLE_RATE = 48_000;
+    static final int STREAM_SAMPLE_RATE = 24_000;
+    static final int STREAM_CHANNELS = 2;
     private static final int FALLBACK_RULE_MATCH_UID = 0x4;
+    private static final int FALLBACK_RULE_MATCH_ATTRIBUTE_USAGE = 0x1;
+    private static final int FALLBACK_ROUTE_FLAG_RENDER = 0x1;
     private static final int FALLBACK_ROUTE_FLAG_LOOP_BACK = 0x2;
 
+    interface AudioFrameConsumer {
+        void onPcmChunk(byte[] pcm16le, int len, int sampleRate, int channels, long ptsUs);
+    }
+
     private static final Object LOCK = new Object();
+    private static final Object MAIN_CAPTURE_LOCK = new Object();
     private static final ConcurrentHashMap<String, Integer> MUTED_PKG_UIDS = new ConcurrentHashMap<>();
+    private static final CopyOnWriteArrayList<AudioFrameConsumer> VIRTUAL_CONSUMERS = new CopyOnWriteArrayList<>();
+    private static final CopyOnWriteArrayList<AudioFrameConsumer> MAIN_CONSUMERS = new CopyOnWriteArrayList<>();
 
     private static HandlerThread policyThread;
     private static AudioManager cachedAudioManager;
@@ -50,7 +62,49 @@ final class ShellVirtualAudioMuter {
     private static volatile boolean drainRunning = false;
     private static volatile String lastBackendStatus = "idle";
 
+    private static Object mainCapturePolicy;
+    private static AudioRecord mainCaptureSink;
+    private static Thread mainCaptureThread;
+    private static volatile boolean mainCaptureRunning = false;
+
     private ShellVirtualAudioMuter() {}
+
+    static void addVirtualAudioConsumer(AudioFrameConsumer consumer) {
+        if (consumer != null) {
+            VIRTUAL_CONSUMERS.addIfAbsent(consumer);
+        }
+    }
+
+    static void removeVirtualAudioConsumer(AudioFrameConsumer consumer) {
+        if (consumer != null) {
+            VIRTUAL_CONSUMERS.remove(consumer);
+        }
+    }
+
+    static boolean startMainAudioCapture(Context ctx, AudioFrameConsumer consumer) {
+        if (consumer == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            return false;
+        }
+        synchronized (MAIN_CAPTURE_LOCK) {
+            MAIN_CONSUMERS.addIfAbsent(consumer);
+            if (mainCaptureRunning && mainCaptureSink != null) {
+                return true;
+            }
+            return setupMainCapturePolicyLocked(ctx);
+        }
+    }
+
+    static void stopMainAudioCapture(AudioFrameConsumer consumer) {
+        if (consumer == null) {
+            return;
+        }
+        synchronized (MAIN_CAPTURE_LOCK) {
+            MAIN_CONSUMERS.remove(consumer);
+            if (MAIN_CONSUMERS.isEmpty()) {
+                teardownMainCaptureLocked();
+            }
+        }
+    }
 
     static boolean mutePackage(Context ctx, String pkg) {
         if (ctx == null || pkg == null || pkg.trim().isEmpty()) {
@@ -219,16 +273,212 @@ final class ShellVirtualAudioMuter {
     }
 
     private static void drainSilentSink(AudioRecord sink) {
-        byte[] discard = new byte[4096];
+        // 48kHz stereo 16-bit PCM: 3840 bytes = 20ms chunk -> downsampled 2:1 to 1920 bytes (24kHz stereo).
+        byte[] raw = new byte[3840];
+        byte[] down = new byte[1920];
         try {
             while (drainRunning && activeSink == sink) {
-                int n = sink.read(discard, 0, discard.length, AudioRecord.READ_BLOCKING);
+                int n = sink.read(raw, 0, raw.length, AudioRecord.READ_BLOCKING);
                 if (n < 0) {
                     break;
+                }
+                if (n >= 8 && !VIRTUAL_CONSUMERS.isEmpty()) {
+                    int outLen = downsample48To24Stereo(raw, n, down);
+                    if (outLen > 0) {
+                        long ptsUs = System.nanoTime() / 1000L;
+                        for (AudioFrameConsumer c : VIRTUAL_CONSUMERS) {
+                            try {
+                                c.onPcmChunk(down, outLen, STREAM_SAMPLE_RATE, STREAM_CHANNELS, ptsUs);
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }
                 }
             }
         } catch (Throwable ignored) {
         }
+    }
+
+    private static boolean setupMainCapturePolicyLocked(Context ctx) {
+        teardownMainCaptureLocked();
+        Context effectiveCtx = ctx != null ? ctx : ShellWorkarounds.getFakeContext();
+        AudioManager am = cachedAudioManager;
+        if (am == null && effectiveCtx != null) {
+            am = (AudioManager) effectiveCtx.getSystemService(Context.AUDIO_SERVICE);
+            cachedAudioManager = am;
+        }
+        if (am == null) {
+            return false;
+        }
+        try {
+            Class<?> ruleClass = Class.forName("android.media.audiopolicy.AudioMixingRule");
+            Class<?> ruleBuilderClass = Class.forName("android.media.audiopolicy.AudioMixingRule$Builder");
+            Class<?> mixClass = Class.forName("android.media.audiopolicy.AudioMix");
+            Class<?> mixBuilderClass = Class.forName("android.media.audiopolicy.AudioMix$Builder");
+            Class<?> policyClass = Class.forName("android.media.audiopolicy.AudioPolicy");
+            Class<?> policyBuilderClass = Class.forName("android.media.audiopolicy.AudioPolicy$Builder");
+
+            int ruleMatchUsage = readStaticInt(
+                    ruleClass, "RULE_MATCH_ATTRIBUTE_USAGE", FALLBACK_RULE_MATCH_ATTRIBUTE_USAGE);
+            int routeRender = readStaticInt(mixClass, "ROUTE_FLAG_RENDER", FALLBACK_ROUTE_FLAG_RENDER);
+            int routeLoopBack = readStaticInt(mixClass, "ROUTE_FLAG_LOOP_BACK", FALLBACK_ROUTE_FLAG_LOOP_BACK);
+
+            int[] routeAttempts = new int[] { routeLoopBack | routeRender, routeLoopBack };
+            Method regMethod = AudioManager.class.getMethod("registerAudioPolicy", policyClass);
+            for (int routeFlags : routeAttempts) {
+                Object ruleBuilder = ruleBuilderClass.getDeclaredConstructor().newInstance();
+                Method addRule = ruleBuilderClass.getMethod("addRule", AudioAttributes.class, int.class);
+                int[] usages = new int[] {
+                    AudioAttributes.USAGE_MEDIA,
+                    AudioAttributes.USAGE_GAME,
+                    AudioAttributes.USAGE_UNKNOWN,
+                };
+                for (int usage : usages) {
+                    AudioAttributes attrs = new AudioAttributes.Builder().setUsage(usage).build();
+                    addRule.invoke(ruleBuilder, attrs, ruleMatchUsage);
+                }
+                Object rule = ruleBuilderClass.getMethod("build").invoke(ruleBuilder);
+
+                AudioFormat format = new AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(SAMPLE_RATE)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                        .build();
+
+                Object mixBuilder = mixBuilderClass.getConstructor(ruleClass).newInstance(rule);
+                mixBuilderClass.getMethod("setFormat", AudioFormat.class).invoke(mixBuilder, format);
+                mixBuilderClass.getMethod("setRouteFlags", int.class).invoke(mixBuilder, routeFlags);
+                Object mix = mixBuilderClass.getMethod("build").invoke(mixBuilder);
+
+                Object policyBuilder = policyBuilderClass.getConstructor(Context.class).newInstance(effectiveCtx);
+                policyBuilderClass.getMethod("addMix", mixClass).invoke(policyBuilder, mix);
+                policyBuilderClass.getMethod("setLooper", Looper.class)
+                        .invoke(policyBuilder, ensurePolicyLooperLocked());
+                Object policy = policyBuilderClass.getMethod("build").invoke(policyBuilder);
+
+                Object regResObj = regMethod.invoke(am, policy);
+                int regRes = regResObj instanceof Integer ? (Integer) regResObj : -1;
+                if (regRes != 0) {
+                    continue;
+                }
+                Method createSink = policyClass.getMethod("createAudioRecordSink", mixClass);
+                Object sinkObj = createSink.invoke(policy, mix);
+                if (!(sinkObj instanceof AudioRecord)) {
+                    unregisterPolicyQuietly(am, policy);
+                    continue;
+                }
+                AudioRecord sink = (AudioRecord) sinkObj;
+                sink.startRecording();
+                mainCapturePolicy = policy;
+                mainCaptureSink = sink;
+                mainCaptureRunning = true;
+                final AudioRecord sinkRef = sink;
+                mainCaptureThread = new Thread(() -> pumpMainCaptureSink(sinkRef), "astmora-main-audio-cap");
+                mainCaptureThread.setDaemon(true);
+                mainCaptureThread.start();
+                Log.i(TAG, "主屏远控音频环回采集已启动 (routeFlags=" + routeFlags + ")");
+                return true;
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "主屏远控音频采集启动失败: " + t.getMessage());
+        }
+        return false;
+    }
+
+    private static void pumpMainCaptureSink(AudioRecord sink) {
+        byte[] raw = new byte[3840];
+        byte[] down = new byte[1920];
+        try {
+            while (mainCaptureRunning && mainCaptureSink == sink) {
+                int n = sink.read(raw, 0, raw.length, AudioRecord.READ_BLOCKING);
+                if (n < 0) {
+                    break;
+                }
+                if (n >= 8 && !MAIN_CONSUMERS.isEmpty()) {
+                    int outLen = downsample48To24Stereo(raw, n, down);
+                    if (outLen > 0) {
+                        long ptsUs = System.nanoTime() / 1000L;
+                        for (AudioFrameConsumer c : MAIN_CONSUMERS) {
+                            try {
+                                c.onPcmChunk(down, outLen, STREAM_SAMPLE_RATE, STREAM_CHANNELS, ptsUs);
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void teardownMainCaptureLocked() {
+        mainCaptureRunning = false;
+        AudioRecord sink = mainCaptureSink;
+        mainCaptureSink = null;
+        if (sink != null) {
+            try {
+                sink.stop();
+            } catch (Throwable ignored) {
+            }
+            try {
+                sink.release();
+            } catch (Throwable ignored) {
+            }
+        }
+        Thread t = mainCaptureThread;
+        mainCaptureThread = null;
+        if (t != null && t != Thread.currentThread()) {
+            try {
+                t.interrupt();
+                t.join(250L);
+            } catch (Throwable ignored) {
+            }
+        }
+        Object policy = mainCapturePolicy;
+        mainCapturePolicy = null;
+        if (policy != null && cachedAudioManager != null) {
+            unregisterPolicyQuietly(cachedAudioManager, policy);
+        }
+    }
+
+    private static void unregisterPolicyQuietly(AudioManager am, Object policy) {
+        try {
+            Class<?> policyClass = Class.forName("android.media.audiopolicy.AudioPolicy");
+            try {
+                Method unregAsync = AudioManager.class.getMethod("unregisterAudioPolicyAsync", policyClass);
+                unregAsync.invoke(am, policy);
+            } catch (NoSuchMethodException e) {
+                Method unreg = AudioManager.class.getMethod("unregisterAudioPolicy", policyClass);
+                unreg.invoke(am, policy);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 2:1 box-filter downsample from 48kHz stereo PCM16LE to 24kHz stereo PCM16LE. */
+    private static int downsample48To24Stereo(byte[] src, int srcLen, byte[] dst) {
+        int pairs = srcLen / 8; // 2 stereo frames = 8 bytes
+        int maxPairs = dst.length / 4;
+        if (pairs > maxPairs) {
+            pairs = maxPairs;
+        }
+        int si = 0;
+        int di = 0;
+        for (int i = 0; i < pairs; i++) {
+            int l0 = (src[si] & 0xFF) | (src[si + 1] << 8);
+            int r0 = (src[si + 2] & 0xFF) | (src[si + 3] << 8);
+            int l1 = (src[si + 4] & 0xFF) | (src[si + 5] << 8);
+            int r1 = (src[si + 6] & 0xFF) | (src[si + 7] << 8);
+            int l = (l0 + l1) >> 1;
+            int r = (r0 + r1) >> 1;
+            dst[di] = (byte) (l & 0xFF);
+            dst[di + 1] = (byte) ((l >>> 8) & 0xFF);
+            dst[di + 2] = (byte) (r & 0xFF);
+            dst[di + 3] = (byte) ((r >>> 8) & 0xFF);
+            si += 8;
+            di += 4;
+        }
+        return di;
     }
 
     private static void teardownPolicyLocked() {
