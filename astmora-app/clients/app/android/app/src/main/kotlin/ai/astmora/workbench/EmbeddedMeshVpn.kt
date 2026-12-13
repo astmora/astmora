@@ -208,7 +208,7 @@ class AstmoraVpnService : VpnService() {
         ): Result<MeshTunStatusData> {
             val cleanIp = meshIp.trim()
             if (cleanIp.isEmpty()) {
-                return Result.failure(IllegalStateException("尚未分配组网虚拟 IP（100.88.0.x），请先接入组网"))
+                return Result.failure(IllegalStateException("尚未分配组网虚拟 IP（10.123.45.x），请先接入组网"))
             }
             val deferred = CompletableDeferred<Result<MeshTunStatusData>>()
             pendingStart?.cancel()
@@ -323,7 +323,7 @@ class AstmoraVpnService : VpnService() {
 
         val builder = Builder()
             .setSession("Astmora Mesh ($meshIp)")
-            .addAddress(meshIp, 16)
+            .addAddress(meshIp, 24)
             .addRoute("0.0.0.0", 0)
             .addDnsServer("1.1.1.1")
             .addDnsServer("8.8.8.8")
@@ -382,7 +382,7 @@ class AstmoraVpnService : VpnService() {
         }
         val notif = builder
             .setContentTitle("Astmora 组网与出口 VPN 运行中")
-            .setContentText(if (meshIp.isNotBlank()) "本机虚拟 IP：$meshIp/16 · 智能分流出口已接管" else "100.88.0.0/16 组网与智能分流出口")
+            .setContentText(if (meshIp.isNotBlank()) "本机虚拟 IP：$meshIp/24 · 智能分流出口已接管" else "10.123.45.0/24 组网与智能分流出口")
             .setSmallIcon(R.mipmap.ic_launcher)
             .setOngoing(true)
             .setContentIntent(pi)

@@ -127,8 +127,8 @@ class NetworkManagementParsingTest {
               "enabled": true,
               "running": true,
               "interface_name": "astmora0",
-              "mesh_ip": "100.88.0.1",
-              "cidr": "100.88.0.0/16",
+              "mesh_ip": "10.123.45.1",
+              "cidr": "10.123.45.0/24",
               "mtu": 1280,
               "peer_count": 4,
               "tx_packets": 100,
@@ -141,7 +141,7 @@ class NetworkManagementParsingTest {
         assertTrue(tun.enabled)
         assertTrue(tun.running)
         assertEquals("astmora0", tun.interfaceName)
-        assertEquals("100.88.0.1", tun.meshIp)
+        assertEquals("10.123.45.1", tun.meshIp)
         assertEquals(4, tun.peerCount)
         assertEquals("4.0 KB", formatNetworkBytes(tun.txBytes))
         assertFalse(formatNetworkBytes(0).isEmpty())

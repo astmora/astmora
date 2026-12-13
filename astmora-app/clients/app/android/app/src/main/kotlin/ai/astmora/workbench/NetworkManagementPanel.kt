@@ -293,7 +293,7 @@ internal object MeshNetworkClient {
             running = obj.bool("running", false),
             interfaceName = obj.str("interface_name"),
             meshIp = obj.str("mesh_ip"),
-            cidr = obj.str("cidr").ifBlank { "100.88.0.0/16" },
+            cidr = obj.str("cidr").ifBlank { "10.123.45.0/24" },
             mtu = obj.long("mtu", 1280L).toInt(),
             peerCount = obj.long("peer_count", 0L).toInt(),
             txPackets = obj.long("tx_packets", 0L),
@@ -820,7 +820,7 @@ internal fun NetworkManagementPanel(
                 onSuccess = { snap ->
                     meshStatus = meshStatus?.copy(tun = snap)
                     noticeMsg = if (snap.running) {
-                        "已开启系统 VPN 虚拟网卡 ${snap.interfaceName.ifBlank { "tun0" }}（${snap.meshIp.ifBlank { ip }}/16）"
+                        "已开启系统 VPN 虚拟网卡 ${snap.interfaceName.ifBlank { "tun0" }}（${snap.meshIp.ifBlank { ip }}/24）"
                     } else {
                         "已关闭虚拟网卡 (TUN)"
                     }
@@ -1064,11 +1064,11 @@ internal fun NetworkManagementPanel(
                         }
                         Text(
                             text = if (tunRunning && tun != null) {
-                                "已绑定 ${meshIp.ifBlank { tun.cidr }}/16 · 同组路由 ${tun.peerCount} 台 · ↑${formatNetworkBytes(tun.txBytes)} / ↓${formatNetworkBytes(tun.rxBytes)}"
+                                "已绑定 ${meshIp.ifBlank { tun.cidr }}/24 · 同组路由 ${tun.peerCount} 台 · ↑${formatNetworkBytes(tun.txBytes)} / ↓${formatNetworkBytes(tun.rxBytes)}"
                             } else if (targetIsEmbeddedVpn) {
-                                "Android 系统 VPN 模式：同时接管 100.88.0.x 组网互通 + 智能分流出口（外网自动走出口节点，国内与局域网直连）。"
+                                "Android 系统 VPN 模式：同时接管 10.123.45.x 组网互通 + 智能分流出口（外网自动走出口节点，国内与局域网直连）。"
                             } else {
-                                "Root 虚拟网卡（不占系统 VPN 槽位）：开启后可直接用 100.88.0.x 互访，搭配下方「Root 透明出口」可全机分流走出口。"
+                                "Root 虚拟网卡（不占系统 VPN 槽位）：开启后可直接用 10.123.45.x 互访，搭配下方「Root 透明出口」可全机分流走出口。"
                             },
                             color = colors.mutedForeground,
                             fontSize = 11.5.sp,
@@ -1119,7 +1119,7 @@ internal fun NetworkManagementPanel(
                                     onSuccess = { snap ->
                                         meshStatus = meshStatus?.copy(tun = snap)
                                         noticeMsg = if (snap.running) {
-                                            "已开启虚拟网卡 ${snap.interfaceName}（${snap.meshIp.ifBlank { meshIp }}/16）"
+                                            "已开启虚拟网卡 ${snap.interfaceName}（${snap.meshIp.ifBlank { meshIp }}/24）"
                                         } else {
                                             "已关闭虚拟网卡 (TUN)"
                                         }

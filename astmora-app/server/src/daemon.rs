@@ -670,6 +670,7 @@ pub fn collect_endpoints(port: u16, public_urls: &[String]) -> Vec<DaemonEndpoin
         for (ip, iface_name) in net_entries {
             let ip_str = ip.to_string();
             let is_mesh = iface_name.to_ascii_lowercase().starts_with("astmora")
+                || ip_str.starts_with("10.123.45.")
                 || ip_str.starts_with("100.88.");
             let (kind, label) = if is_mesh {
                 ("mesh".to_owned(), "Astmora Mesh".to_owned())

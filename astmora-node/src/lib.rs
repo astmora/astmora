@@ -110,7 +110,7 @@ pub struct NodeRunConfig {
     pub quic_port: Option<u16>,
     /// Optional explicit Relay URL override (disables automatic multi-relay sync when set).
     pub relay_url: Option<Url>,
-    /// Optional L3 virtual TUN adapter (`100.88.0.0/16`, default `false` — requires root / CAP_NET_ADMIN / Administrator).
+    /// Optional L3 virtual TUN adapter (`10.123.45.0/24`, default `false` — requires root / CAP_NET_ADMIN / Administrator).
     pub enable_tun: bool,
     /// Optional TUN interface name when `enable_tun` is true (defaults to `"astmora0"`).
     pub tun_name: Option<String>,
@@ -583,7 +583,7 @@ pub async fn start_node(cfg: NodeRunConfig) -> Result<RunningNode, String> {
     let node_arc = Arc::new(mesh_node);
     let tun_handle = if cfg.enable_tun {
         let self_ip_str = mesh_ip.as_deref().ok_or_else(|| {
-            "Hub did not assign a virtual mesh IP (100.88.0.0/16); upgrade astmora-hub first"
+            "Hub did not assign a virtual mesh IP (10.123.45.0/24); upgrade astmora-hub first"
                 .to_owned()
         })?;
         let self_ip: Ipv4Addr = self_ip_str

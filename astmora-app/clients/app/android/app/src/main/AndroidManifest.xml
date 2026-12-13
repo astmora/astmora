@@ -140,7 +140,7 @@
             </intent-filter>
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Mesh virtual TUN interface (100.88.0.0/16) for encrypted peer-to-peer device networking" />
+                android:value="Mesh virtual TUN interface (10.123.45.0/24) for encrypted peer-to-peer device networking" />
         </service>
         <service
             android:name="ai.astmora.workbench.AstmoraNotificationListenerService"

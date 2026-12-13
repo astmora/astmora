@@ -193,6 +193,8 @@ impl FdTunDevice {
         const IFF_TUN: libc::c_short = 0x0001;
         const IFF_NO_PI: libc::c_short = 0x1000;
         const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
+        const TUNSETPERSIST: libc::c_ulong = 0x4004_54cb;
+        const TUNSETOWNER: libc::c_ulong = 0x4004_54cc;
 
         #[repr(C)]
         struct IfReq {
@@ -249,6 +251,14 @@ impl FdTunDevice {
             }
             return Err(TunError::Io(err));
         }
+        // Mark the TUN interface persistent and owned by our effective UID so restarting or
+        // upgrading `astmora-server` never destroys `astmora0`, never drops kernel routes, and
+        // allows seamless re-attach without disconnecting active SSH/TCP sessions!
+        unsafe {
+            let euid = libc::geteuid();
+            let _ = libc::ioctl(file.as_raw_fd(), TUNSETOWNER as _, euid as libc::c_ulong);
+            let _ = libc::ioctl(file.as_raw_fd(), TUNSETPERSIST as _, 1 as libc::c_int);
+        }
         let owned = unsafe { OwnedFd::from_raw_fd(file.into_raw_fd()) };
         Self::from_owned_fd(owned, mtu)
     }
@@ -262,11 +272,66 @@ impl FdTunDevice {
 #[cfg(target_os = "linux")]
 impl Drop for FdTunDevice {
     fn drop(&mut self) {
-        if let Some((net, prefix_len)) = self.policy_rule_subnet.take() {
-            let _ = netlink_ipv4_policy_rule(false, net, prefix_len, LINUX_TUN_POLICY_RULE_PRIO);
+        // Keep persistent TUN & policy rule intact across process restarts so active
+        // TCP/SSH connections survive seamlessly. Explicit user disable calls
+        // `destroy_persistent_tun(...)` to tear down both the interface and the rule.
+        let _ = self.policy_rule_subnet.take();
+    }
+}
+
+/// Explicitly tears down a persistent Linux TUN interface (`TUNSETPERSIST = 0`) and its
+/// policy routing rule. Called ONLY when the user explicitly disables TUN (NOT on restart).
+#[cfg(target_os = "linux")]
+pub fn destroy_persistent_tun(if_name: &str, self_ip: Option<Ipv4Addr>, prefix_len: u8) {
+    use std::os::fd::AsRawFd;
+    const IFF_TUN: libc::c_short = 0x0001;
+    const IFF_NO_PI: libc::c_short = 0x1000;
+    const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
+    const TUNSETPERSIST: libc::c_ulong = 0x4004_54cb;
+
+    #[repr(C)]
+    struct IfReq {
+        ifr_name: [u8; libc::IFNAMSIZ],
+        ifr_flags: libc::c_short,
+        _pad: [u8; 22],
+    }
+
+    let clean = if_name.trim();
+    if !clean.is_empty() && clean.len() < libc::IFNAMSIZ {
+        if let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/net/tun")
+        {
+            let mut req = IfReq {
+                ifr_name: [0u8; libc::IFNAMSIZ],
+                ifr_flags: IFF_TUN | IFF_NO_PI,
+                _pad: [0u8; 22],
+            };
+            let bytes = clean.as_bytes();
+            let n = bytes.len().min(libc::IFNAMSIZ - 1);
+            req.ifr_name[..n].copy_from_slice(&bytes[..n]);
+            unsafe {
+                if libc::ioctl(file.as_raw_fd(), TUNSETIFF as _, &mut req) == 0 {
+                    let _ = libc::ioctl(file.as_raw_fd(), TUNSETPERSIST as _, 0 as libc::c_int);
+                }
+            }
+        }
+    }
+    if let Some(ip) = self_ip {
+        if let Ok(overlay) = ipnet::Ipv4Net::new(ip, prefix_len) {
+            let _ = netlink_ipv4_policy_rule(
+                false,
+                overlay.trunc().network(),
+                prefix_len,
+                LINUX_TUN_POLICY_RULE_PRIO,
+            );
         }
     }
 }
+
+#[cfg(not(target_os = "linux"))]
+pub fn destroy_persistent_tun(_if_name: &str, _self_ip: Option<Ipv4Addr>, _prefix_len: u8) {}
 
 #[cfg(unix)]
 impl TunDevice for FdTunDevice {
@@ -319,9 +384,9 @@ impl TunDevice for FdTunDevice {
     }
 }
 
-/// Priority for the `to 100.88.0.0/16 lookup main` IPv4 policy routing rule.
+/// Priority for the `to 10.123.45.0/24 lookup main` IPv4 policy routing rule.
 /// Sits above Android `netd` per-interface fwmark rules (`9999..22000`) and below `local` (`0`)
-/// so Android apps (and policy-routed Linux hosts) always route `100.88.0.0/16` into `astmora0`.
+/// so Android apps (and policy-routed Linux hosts) always route `10.123.45.0/24` into `astmora0`.
 #[cfg(target_os = "linux")]
 const LINUX_TUN_POLICY_RULE_PRIO: u32 = 5000;
 
@@ -428,37 +493,66 @@ fn configure_linux_tun_ioctl(
         }
     };
 
-    // 1. Set MTU
-    let mut mtu_req = IfReqInt {
+    // 1. Set MTU (skip privileged ioctl if persistent interface already has the target MTU)
+    let mut cur_mtu_req = IfReqInt {
         ifr_name: make_name(),
-        ifr_val: mtu as libc::c_int,
+        ifr_val: 0,
         _pad: [0u8; 20],
     };
-    if unsafe { libc::ioctl(sock, libc::SIOCSIFMTU as _, &mut mtu_req) } < 0 {
-        return Err(map_ioctl_err("SIOCSIFMTU"));
+    let mtu_matches = unsafe { libc::ioctl(sock, libc::SIOCGIFMTU as _, &mut cur_mtu_req) } == 0
+        && cur_mtu_req.ifr_val == mtu as libc::c_int;
+    if !mtu_matches {
+        let mut mtu_req = IfReqInt {
+            ifr_name: make_name(),
+            ifr_val: mtu as libc::c_int,
+            _pad: [0u8; 20],
+        };
+        if unsafe { libc::ioctl(sock, libc::SIOCSIFMTU as _, &mut mtu_req) } < 0 {
+            return Err(map_ioctl_err("SIOCSIFMTU"));
+        }
     }
 
-    // 2. Set IPv4 address
-    let mut addr_req = IfReqAddr {
+    // 2. Set IPv4 address (skip privileged ioctl if persistent interface already holds `vip`)
+    let mut cur_addr_req = IfReqAddr {
         ifr_name: make_name(),
-        ifr_addr: make_sin(vip),
+        ifr_addr: make_sin(Ipv4Addr::UNSPECIFIED),
         _pad: [0u8; 8],
     };
-    if unsafe { libc::ioctl(sock, libc::SIOCSIFADDR as _, &mut addr_req) } < 0 {
-        return Err(map_ioctl_err("SIOCSIFADDR"));
+    let want_addr_raw = u32::from_ne_bytes(vip.octets());
+    let addr_matches = unsafe { libc::ioctl(sock, libc::SIOCGIFADDR as _, &mut cur_addr_req) } == 0
+        && cur_addr_req.ifr_addr.sin_addr.s_addr == want_addr_raw;
+    if !addr_matches {
+        let mut addr_req = IfReqAddr {
+            ifr_name: make_name(),
+            ifr_addr: make_sin(vip),
+            _pad: [0u8; 8],
+        };
+        if unsafe { libc::ioctl(sock, libc::SIOCSIFADDR as _, &mut addr_req) } < 0 {
+            return Err(map_ioctl_err("SIOCSIFADDR"));
+        }
     }
 
-    // 3. Set IPv4 netmask (automatically installs `<net>/<prefix_len> dev <if_name>` in main table)
-    let mut mask_req = IfReqAddr {
+    // 3. Set IPv4 netmask (skip privileged ioctl if persistent interface already has the netmask)
+    let want_mask = ipv4_prefix_mask(prefix_len);
+    let mut cur_mask_req = IfReqAddr {
         ifr_name: make_name(),
-        ifr_addr: make_sin(ipv4_prefix_mask(prefix_len)),
+        ifr_addr: make_sin(Ipv4Addr::UNSPECIFIED),
         _pad: [0u8; 8],
     };
-    if unsafe { libc::ioctl(sock, libc::SIOCSIFNETMASK as _, &mut mask_req) } < 0 {
-        return Err(map_ioctl_err("SIOCSIFNETMASK"));
+    let mask_matches = unsafe { libc::ioctl(sock, libc::SIOCGIFNETMASK as _, &mut cur_mask_req) } == 0
+        && cur_mask_req.ifr_addr.sin_addr.s_addr == u32::from_ne_bytes(want_mask.octets());
+    if !mask_matches {
+        let mut mask_req = IfReqAddr {
+            ifr_name: make_name(),
+            ifr_addr: make_sin(want_mask),
+            _pad: [0u8; 8],
+        };
+        if unsafe { libc::ioctl(sock, libc::SIOCSIFNETMASK as _, &mut mask_req) } < 0 {
+            return Err(map_ioctl_err("SIOCSIFNETMASK"));
+        }
     }
 
-    // 4. Bring interface UP + RUNNING
+    // 4. Bring interface UP + RUNNING (skip privileged ioctl if already UP)
     let mut flags_req = IfReqFlags {
         ifr_name: make_name(),
         ifr_flags: 0,
@@ -467,9 +561,12 @@ fn configure_linux_tun_ioctl(
     if unsafe { libc::ioctl(sock, libc::SIOCGIFFLAGS as _, &mut flags_req) } < 0 {
         return Err(map_ioctl_err("SIOCGIFFLAGS"));
     }
-    flags_req.ifr_flags |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
-    if unsafe { libc::ioctl(sock, libc::SIOCSIFFLAGS as _, &mut flags_req) } < 0 {
-        return Err(map_ioctl_err("SIOCSIFFLAGS"));
+    let want_flags = (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
+    if (flags_req.ifr_flags & libc::IFF_UP as libc::c_short) == 0 {
+        flags_req.ifr_flags |= want_flags;
+        if unsafe { libc::ioctl(sock, libc::SIOCSIFFLAGS as _, &mut flags_req) } < 0 {
+            return Err(map_ioctl_err("SIOCSIFFLAGS"));
+        }
     }
     Ok(())
 }
@@ -1069,7 +1166,7 @@ pub fn configure_linux_tun(
         }
     }
 
-    // Install high-priority policy rule (`pref 5000 to 100.88.0.0/16 lookup main`) so Android
+    // Install high-priority policy rule (`pref 5000 to 10.123.45.0/24 lookup main`) so Android
     // `netd` per-network fwmark tables (prio 9999+) and Linux VPN policy tables never hijack
     // virtual Mesh IP traffic away from `astmora0`. Best-effort if kernel lacks policy routing.
     if let Err(err) =
@@ -2256,18 +2353,18 @@ mod tests {
     fn netlink_ipv4_rule_message_matches_kernel_abi() {
         let msg = build_netlink_ipv4_rule_msg(
             true,
-            Ipv4Addr::new(100, 88, 0, 0),
-            16,
+            Ipv4Addr::new(10, 123, 45, 0),
+            24,
             LINUX_TUN_POLICY_RULE_PRIO,
         );
         assert_eq!(u32::from_ne_bytes([msg[0], msg[1], msg[2], msg[3]]), 44);
         assert_eq!(u16::from_ne_bytes([msg[4], msg[5]]), 32); // RTM_NEWRULE
         assert_eq!(msg[16], libc::AF_INET as u8);
-        assert_eq!(msg[17], 16); // dst_len
+        assert_eq!(msg[17], 24); // dst_len
         assert_eq!(msg[20], 254); // RT_TABLE_MAIN
         assert_eq!(msg[23], 1); // FR_ACT_TO_TBL
         assert_eq!(u16::from_ne_bytes([msg[30], msg[31]]), 1); // FRA_DST
-        assert_eq!(&msg[32..36], &[100, 88, 0, 0]);
+        assert_eq!(&msg[32..36], &[10, 123, 45, 0]);
         assert_eq!(u16::from_ne_bytes([msg[38], msg[39]]), 6); // FRA_PRIORITY
         assert_eq!(
             u32::from_ne_bytes([msg[40], msg[41], msg[42], msg[43]]),
@@ -2276,8 +2373,8 @@ mod tests {
 
         let del = build_netlink_ipv4_rule_msg(
             false,
-            Ipv4Addr::new(100, 88, 0, 0),
-            16,
+            Ipv4Addr::new(10, 123, 45, 0),
+            24,
             LINUX_TUN_POLICY_RULE_PRIO,
         );
         assert_eq!(u16::from_ne_bytes([del[4], del[5]]), 33); // RTM_DELRULE

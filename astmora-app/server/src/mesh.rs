@@ -341,6 +341,8 @@ pub struct MeshPersistedState {
     pub tun_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tun_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_mesh_ip: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1377,13 +1379,14 @@ impl MeshManager {
         let control_consent = Arc::new(ControlConsentManager::new(store.clone()));
         let standalone_control = Arc::new(StandaloneControlRegistry::new(self_node_id.clone()));
         let network = Arc::new(MeshNetworkManager::new(store.clone()));
+        let initial_mesh_ip = persisted.last_mesh_ip.clone();
         Self {
             inner: Arc::new(Mutex::new(MeshInner {
                 identity,
                 persisted,
                 status: "disabled".to_owned(),
                 relay_url: None,
-                mesh_ip: None,
+                mesh_ip: initial_mesh_ip,
                 tun_last_error: None,
                 tun_exit_last_error: None,
                 last_error: None,
@@ -1586,7 +1589,12 @@ impl MeshManager {
             let mut guard = self.inner.lock().await;
             if guard.mesh_ip.as_deref() != Some(self_ip.as_str()) {
                 self_ip_changed = guard.mesh_ip.is_some();
-                guard.mesh_ip = Some(self_ip);
+                guard.mesh_ip = Some(self_ip.clone());
+                guard.persisted.last_mesh_ip = Some(self_ip);
+                self.save_persisted(&guard.persisted);
+            } else if guard.persisted.last_mesh_ip.as_deref() != Some(self_ip.as_str()) {
+                guard.persisted.last_mesh_ip = Some(self_ip);
+                self.save_persisted(&guard.persisted);
             }
         }
         let peers: Vec<(EndpointId, Ipv4Addr)> = nodes
@@ -1636,7 +1644,7 @@ impl MeshManager {
             mesh_ip_opt = self.inner.lock().await.mesh_ip.clone();
         }
         let mesh_ip_str = mesh_ip_opt.ok_or_else(|| {
-            "Hub 尚未为本机分配虚拟组网 IP（100.88.0.0/16），请先升级 Hub 后重试".to_owned()
+            "Hub 尚未为本机分配虚拟组网 IP（10.123.45.0/24），请先升级 Hub 后重试".to_owned()
         })?;
         let self_ip: Ipv4Addr = mesh_ip_str
             .parse()
@@ -1780,7 +1788,7 @@ impl MeshManager {
         if !enabled {
             self.stop_tun_internal().await;
             self.network.set_tun_exit_enabled_persisted(false);
-            {
+            let (if_name, self_ip) = {
                 let mut guard = self.inner.lock().await;
                 guard.persisted.tun_enabled = false;
                 if let Some(name) = clean_name {
@@ -1789,7 +1797,20 @@ impl MeshManager {
                 guard.tun_last_error = None;
                 guard.tun_exit_last_error = None;
                 self.save_persisted(&guard.persisted);
-            }
+                (
+                    guard
+                        .persisted
+                        .tun_name
+                        .clone()
+                        .unwrap_or_else(|| ASTMORA_MESH_DEFAULT_TUN_NAME.to_owned()),
+                    guard
+                        .mesh_ip
+                        .as_deref()
+                        .and_then(|s| s.parse::<Ipv4Addr>().ok()),
+                )
+            };
+            // User explicitly disabled TUN: tear down persistent `astmora0` & policy rule.
+            astmora_mesh::destroy_persistent_tun(&if_name, self_ip, ASTMORA_MESH_TUN_PREFIX_LEN);
             return Ok(self.tun_status().await);
         }
 
@@ -2182,9 +2203,17 @@ impl MeshManager {
         {
             let this = self.clone();
             tokio::spawn(async move {
+                // If we already know our cached `mesh_ip`, immediately re-attach persistent `astmora0`
+                // BEFORE waiting on WAN Hub roundtrips so restart gap is near-zero!
+                let mut tun_started_early = false;
+                if should_auto_start_tun && this.inner.lock().await.mesh_ip.is_some() {
+                    if this.start_tun_internal().await.is_ok() {
+                        tun_started_early = true;
+                    }
+                }
                 let _ = this.list_nodes().await;
                 let _ = this.network_status().await;
-                if should_auto_start_tun {
+                if should_auto_start_tun && !tun_started_early {
                     if let Err(err) = this.start_tun_internal().await {
                         tracing::warn!(%err, "persisted Mesh TUN failed to auto-start on boot");
                         if this.network.tun_exit_enabled() {
@@ -2271,6 +2300,7 @@ impl MeshManager {
                 user_disabled: false,
                 tun_enabled: prev.tun_enabled,
                 tun_name: prev.tun_name.clone(),
+                last_mesh_ip: prev.last_mesh_ip.clone(),
             };
             self.save_persisted(&guard.persisted);
             prev
@@ -2357,6 +2387,7 @@ impl MeshManager {
             let mut guard = self.inner.lock().await;
             let prev_tun_enabled = guard.persisted.tun_enabled;
             let prev_tun_name = guard.persisted.tun_name.clone();
+            let prev_last_mesh_ip = guard.persisted.last_mesh_ip.clone();
             guard.status = "connecting".to_owned();
             guard.last_error = None;
             guard.persisted = MeshPersistedState {
@@ -2370,6 +2401,7 @@ impl MeshManager {
                 user_disabled: false,
                 tun_enabled: prev_tun_enabled,
                 tun_name: prev_tun_name,
+                last_mesh_ip: prev_last_mesh_ip,
             };
             self.save_persisted(&guard.persisted);
         }
@@ -5236,6 +5268,7 @@ mod tests {
                 user_disabled: false,
                 tun_enabled: false,
                 tun_name: None,
+                last_mesh_ip: None,
             };
             manager.save_persisted(&guard.persisted);
         }

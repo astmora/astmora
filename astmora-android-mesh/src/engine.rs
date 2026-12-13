@@ -969,7 +969,7 @@ impl AndroidMeshEngine {
                     libc::close(raw_fd);
                 }
             }
-            "本机尚未分配组网虚拟 IP（100.88.0.x），请先接入组网".to_owned()
+            "本机尚未分配组网虚拟 IP（10.123.45.x），请先接入组网".to_owned()
         })?;
 
         let if_name = if interface_name.trim().is_empty() {

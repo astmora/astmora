@@ -295,8 +295,8 @@ async fn mesh_group_grants_zero_auth_remote_control_and_workbench_switch_e2e() {
         .as_str()
         .expect("Host A status must expose Hub-assigned mesh_ip");
     assert!(
-        mesh_ip_a.starts_with("100.88."),
-        "expected 100.88.x.y mesh_ip, got {mesh_ip_a}"
+        mesh_ip_a.starts_with("10.123.45."),
+        "expected 10.123.45.x mesh_ip, got {mesh_ip_a}"
     );
     assert_eq!(status_json["tun"]["running"], false);
 
@@ -305,12 +305,12 @@ async fn mesh_group_grants_zero_auth_remote_control_and_workbench_switch_e2e() {
     let members = grps_json["groups"][0]["members"].as_array().unwrap();
     assert!(members
         .iter()
-        .all(|m| m["mesh_ip"].as_str().is_some_and(|ip| ip.starts_with("100.88."))));
+        .all(|m| m["mesh_ip"].as_str().is_some_and(|ip| ip.starts_with("10.123.45."))));
 
     let (st_tun_get, tun_json) = http_json(&app_a, Method::GET, "/api/mesh/tun", None).await;
     assert_eq!(st_tun_get, StatusCode::OK);
     assert_eq!(tun_json["running"], false);
-    assert_eq!(tun_json["cidr"], "100.88.0.0/16");
+    assert_eq!(tun_json["cidr"], "10.123.45.0/24");
 
     let (st_tun_off, tun_off_json) = http_json(
         &app_a,

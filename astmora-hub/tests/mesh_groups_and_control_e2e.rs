@@ -1013,8 +1013,8 @@ async fn virtual_mesh_ip_allocation_real_endpoints_and_group_peer_privacy_e2e() 
     let dev_a = client_a.register_device(&device_req("laptop-a")).await.unwrap();
     let mesh_ip_a = dev_a.mesh_ip.clone().expect("device A assigned mesh_ip");
     assert!(
-        mesh_ip_a.starts_with("100.88."),
-        "expected 100.88.x.y, got {mesh_ip_a}"
+        mesh_ip_a.starts_with("10.123.45."),
+        "expected 10.123.45.x, got {mesh_ip_a}"
     );
 
     // Re-registering A preserves the exact same persistent mesh_ip!
@@ -1077,7 +1077,7 @@ async fn virtual_mesh_ip_allocation_real_endpoints_and_group_peer_privacy_e2e() 
     assert_eq!(ma.direct_addrs, addrs_a);
     assert_eq!(ma.relay_url.as_deref(), Some("http://47.106.71.234:16881/"));
     let mesh_ip_b = mb.mesh_ip.clone().expect("device B assigned mesh_ip");
-    assert!(mesh_ip_b.starts_with("100.88."));
+    assert!(mesh_ip_b.starts_with("10.123.45."));
     assert_ne!(mesh_ip_a, mesh_ip_b, "devices must have unique mesh IPs");
     assert_eq!(mb.direct_addrs, addrs_b);
     assert_eq!(mb.relay_url.as_deref(), Some("http://47.106.71.234:16881/"));
@@ -1130,32 +1130,32 @@ async fn mesh_ip_reclaim_custom_swap_and_consecutive_compact_e2e() {
     c3.login("ip_opt_user", "pass123456").await.unwrap();
     let d3 = c3.register_device(&device_req("OfficePC")).await.unwrap();
 
-    assert_eq!(d1.mesh_ip.as_deref(), Some("100.88.0.1"));
-    assert_eq!(d2.mesh_ip.as_deref(), Some("100.88.0.2"));
-    assert_eq!(d3.mesh_ip.as_deref(), Some("100.88.0.3"));
+    assert_eq!(d1.mesh_ip.as_deref(), Some("10.123.45.1"));
+    assert_eq!(d2.mesh_ip.as_deref(), Some("10.123.45.2"));
+    assert_eq!(d3.mesh_ip.as_deref(), Some("10.123.45.3"));
 
-    // 1. Revoking device 2 immediately releases 100.88.0.2 back to the pool.
+    // 1. Revoking device 2 immediately releases 10.123.45.2 back to the pool.
     c1.revoke_device(&kp2.node_id_str()).await.unwrap();
     let (kp4, c4) = enroll_anon_device(&hub, "Phone", None).await;
     c4.login("ip_opt_user", "pass123456").await.unwrap();
     let d4 = c4.register_device(&device_req("Phone")).await.unwrap();
     assert_eq!(
         d4.mesh_ip.as_deref(),
-        Some("100.88.0.2"),
+        Some("10.123.45.2"),
         "revoked slot .2 should be reclaimed immediately"
     );
 
-    // 2. Custom IP with shorthand ("12" -> "100.88.0.12") and atomic swap.
+    // 2. Custom IP with shorthand ("12" -> "10.123.45.12") and atomic swap.
     let set_res = c1
         .set_device_mesh_ip(&kp3.node_id_str(), "12", false)
         .await
         .unwrap();
-    assert_eq!(set_res.device.mesh_ip.as_deref(), Some("100.88.0.12"));
+    assert_eq!(set_res.device.mesh_ip.as_deref(), Some("10.123.45.12"));
     assert!(set_res.swapped_device.is_none());
 
     // Without swap, colliding on .1 must fail with conflict.
     let err = c1
-        .set_device_mesh_ip(&kp4.node_id_str(), "100.88.0.1", false)
+        .set_device_mesh_ip(&kp4.node_id_str(), "10.123.45.1", false)
         .await
         .unwrap_err();
     assert!(format!("{err}").contains("占用") || format!("{err}").contains("409"));
@@ -1165,26 +1165,26 @@ async fn mesh_ip_reclaim_custom_swap_and_consecutive_compact_e2e() {
         .set_device_mesh_ip(&kp4.node_id_str(), "1", true)
         .await
         .unwrap();
-    assert_eq!(swap_res.device.mesh_ip.as_deref(), Some("100.88.0.1"));
+    assert_eq!(swap_res.device.mesh_ip.as_deref(), Some("10.123.45.1"));
     assert_eq!(
         swap_res
             .swapped_device
             .as_ref()
             .and_then(|d| d.mesh_ip.as_deref()),
-        Some("100.88.0.2")
+        Some("10.123.45.2")
     );
 
     // 3. Compact packs (.1, .2, .12) cleanly into consecutive (.1, .2, .3)!
     let compact = c1.compact_mesh_ips().await.unwrap();
     assert_eq!(compact.updated_count, 1);
     assert_eq!(compact.changes[0].node_id, kp3.node_id_str());
-    assert_eq!(compact.changes[0].old_ip.as_deref(), Some("100.88.0.12"));
-    assert_eq!(compact.changes[0].new_ip, "100.88.0.3");
+    assert_eq!(compact.changes[0].old_ip.as_deref(), Some("10.123.45.12"));
+    assert_eq!(compact.changes[0].new_ip, "10.123.45.3");
 
     let nodes = c1.list_nodes().await.unwrap().nodes;
     let mut ips: Vec<String> = nodes.into_iter().filter_map(|n| n.mesh_ip).collect();
     ips.sort();
-    assert_eq!(ips, vec!["100.88.0.1", "100.88.0.2", "100.88.0.3"]);
+    assert_eq!(ips, vec!["10.123.45.1", "10.123.45.2", "10.123.45.3"]);
 
     hub.shutdown().await;
 }

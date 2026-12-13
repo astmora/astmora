@@ -28,12 +28,17 @@ pub const DEFAULT_RELAY_PORT: u16 = 16881;
 pub const DEFAULT_RELAY_QUIC_PORT: u16 = 16882;
 pub const HEADER_FILE_META: &str = "x-astmora-file-meta";
 
-/// Virtual Mesh IPv4 CIDR managed by `astmora-hub` (RFC 6598 CGNAT sub-block,
-/// avoiding common private LANs and MoraLink's `10.123.45.0/24`).
-pub const ASTMORA_MESH_VIRTUAL_NET_CIDR: &str = "100.88.0.0/16";
-pub const ASTMORA_MESH_TUN_PREFIX_LEN: u8 = 16;
+/// Virtual Mesh IPv4 CIDR managed by `astmora-hub` (`10.123.45.0/24`, RFC 1918 private).
+pub const ASTMORA_MESH_VIRTUAL_NET_CIDR: &str = "10.123.45.0/24";
+pub const ASTMORA_MESH_TUN_PREFIX_LEN: u8 = 24;
 pub const ASTMORA_MESH_TUN_MTU: u16 = 1380;
 pub const ASTMORA_MESH_DEFAULT_TUN_NAME: &str = "astmora0";
+
+/// Returns `true` if `ip` belongs to the Astmora Mesh virtual subnet (`10.123.45.1..=254`).
+pub fn is_astmora_mesh_ip(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, c, d] = ip.octets();
+    a == 10 && b == 123 && c == 45 && (1..=254).contains(&d)
+}
 
 pub const SCOPE_WORKBENCH: &str = "workbench";
 pub const SCOPE_XFER: &str = "xfer";

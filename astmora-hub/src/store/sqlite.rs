@@ -164,22 +164,50 @@ fn run_migrations(conn: &Connection) -> Result<(), StoreError> {
         [],
     )
     .map_err(map_sqlite_err)?;
-    let missing_mesh_ip_nodes: Vec<String> = {
+    // Migrate legacy `100.88.x.y` or missing Mesh IPs cleanly into `10.123.45.1..=254`
+    // while preserving relative ordering.
+    let migrate_nodes: Vec<String> = {
         let mut m_stmt = conn
             .prepare(
-                "SELECT node_id FROM devices
-                 WHERE revoked_at IS NULL AND (mesh_ip IS NULL OR TRIM(mesh_ip) = '')
-                 ORDER BY created_at ASC, node_id ASC",
+                "SELECT node_id, mesh_ip, created_at FROM devices
+                 WHERE revoked_at IS NULL",
             )
             .map_err(map_sqlite_err)?;
-        let rows = m_stmt
-            .query_map([], |r| r.get::<_, String>(0))
+        let mut raw_rows: Vec<(String, Option<String>, String)> = m_stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .map_err(map_sqlite_err)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(map_sqlite_err)?;
-        rows
+        raw_rows.retain(|(_, ip, _)| {
+            ip.as_deref()
+                .and_then(parse_mesh_ipv4_host)
+                .is_none()
+        });
+        raw_rows.sort_by(|a, b| {
+            let legacy_key = |opt: &Option<String>| -> (u8, u8) {
+                opt.as_deref()
+                    .and_then(|s| s.trim().parse::<std::net::Ipv4Addr>().ok())
+                    .map(|ip| {
+                        let [_, _, c, d] = ip.octets();
+                        (c, d)
+                    })
+                    .unwrap_or((u8::MAX, u8::MAX))
+            };
+            legacy_key(&a.1)
+                .cmp(&legacy_key(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        raw_rows.into_iter().map(|(nid, _, _)| nid).collect()
     };
-    for node_id in missing_mesh_ip_nodes {
+    for node_id in &migrate_nodes {
+        conn.execute(
+            "UPDATE devices SET mesh_ip = NULL WHERE node_id = ?1",
+            params![node_id],
+        )
+        .map_err(map_sqlite_err)?;
+    }
+    for node_id in migrate_nodes {
         let ip = allocate_next_mesh_ip_sync(conn)?;
         conn.execute(
             "UPDATE devices SET mesh_ip = ?2 WHERE node_id = ?1",
@@ -443,20 +471,20 @@ pub(super) fn map_sqlite_err(err: rusqlite::Error) -> StoreError {
     StoreError::Storage(err.to_string())
 }
 
-pub(super) fn parse_mesh_ipv4_octets(raw: &str) -> Option<(u8, u8)> {
+pub(super) fn parse_mesh_ipv4_host(raw: &str) -> Option<u8> {
     let ip: std::net::Ipv4Addr = raw.trim().parse().ok()?;
     let [a, b, c, d] = ip.octets();
-    if a == 100 && b == 88 && (1..=254).contains(&d) {
-        Some((c, d))
+    if a == 10 && b == 123 && c == 45 && (1..=254).contains(&d) {
+        Some(d)
     } else {
         None
     }
 }
 
-/// Normalizes user-supplied Mesh IP input inside `100.88.0.0/16`:
-/// - `"4"` -> `"100.88.0.4"`
-/// - `"0.4"` -> `"100.88.0.4"`
-/// - `"100.88.0.4"` -> `"100.88.0.4"`
+/// Normalizes user-supplied Mesh IP input inside `10.123.45.0/24`:
+/// - `"4"` -> `"10.123.45.4"`
+/// - `"45.4"` -> `"10.123.45.4"`
+/// - `"10.123.45.4"` -> `"10.123.45.4"`
 pub(super) fn normalize_mesh_ipv4(raw: &str) -> Result<String, StoreError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -464,24 +492,24 @@ pub(super) fn normalize_mesh_ipv4(raw: &str) -> Result<String, StoreError> {
     }
     if let Ok(lo) = trimmed.parse::<u8>() {
         if (1..=254).contains(&lo) {
-            return Ok(format!("100.88.0.{lo}"));
+            return Ok(format!("10.123.45.{lo}"));
         }
         return Err(StoreError::InvalidInput("尾号须在 1~254 之间".into()));
     }
     if let Some((hi_s, lo_s)) = trimmed.split_once('.') {
         if !lo_s.contains('.') {
             if let (Ok(hi), Ok(lo)) = (hi_s.parse::<u8>(), lo_s.parse::<u8>()) {
-                if (1..=254).contains(&lo) {
-                    return Ok(format!("100.88.{hi}.{lo}"));
+                if hi == 45 && (1..=254).contains(&lo) {
+                    return Ok(format!("10.123.45.{lo}"));
                 }
             }
         }
     }
-    if let Some((hi, lo)) = parse_mesh_ipv4_octets(trimmed) {
-        return Ok(format!("100.88.{hi}.{lo}"));
+    if let Some(lo) = parse_mesh_ipv4_host(trimmed) {
+        return Ok(format!("10.123.45.{lo}"));
     }
     Err(StoreError::InvalidInput(format!(
-        "无效的 Mesh IP `{trimmed}`，请填写 100.88.x.y（如 100.88.0.4）或直接填尾号（如 4）"
+        "无效的 Mesh IP `{trimmed}`，请填写 10.123.45.x（如 10.123.45.4）或直接填尾号（如 4）"
     )))
 }
 
@@ -489,27 +517,25 @@ pub(super) fn allocate_next_mesh_ip_sync(conn: &Connection) -> Result<String, St
     let mut stmt = conn
         .prepare("SELECT mesh_ip FROM devices WHERE revoked_at IS NULL AND mesh_ip IS NOT NULL")
         .map_err(map_sqlite_err)?;
-    let mut used = std::collections::HashSet::<(u8, u8)>::new();
+    let mut used = std::collections::HashSet::<u8>::new();
     let rows = stmt
         .query_map([], |r| r.get::<_, String>(0))
         .map_err(map_sqlite_err)?;
     for row in rows {
         let ip_str = row.map_err(map_sqlite_err)?;
-        if let Some(pair) = parse_mesh_ipv4_octets(&ip_str) {
-            used.insert(pair);
+        if let Some(lo) = parse_mesh_ipv4_host(&ip_str) {
+            used.insert(lo);
         }
     }
     drop(stmt);
 
-    for hi in 0u8..=255u8 {
-        for lo in 1u8..=254u8 {
-            if !used.contains(&(hi, lo)) {
-                return Ok(format!("100.88.{hi}.{lo}"));
-            }
+    for lo in 1u8..=254u8 {
+        if !used.contains(&lo) {
+            return Ok(format!("10.123.45.{lo}"));
         }
     }
     Err(StoreError::Conflict(
-        "virtual mesh IPv4 pool (100.88.0.0/16) is exhausted".into(),
+        "virtual mesh IPv4 pool (10.123.45.0/24) is exhausted".into(),
     ))
 }
 
@@ -1466,7 +1492,7 @@ impl HubStore for SqliteHubStore {
             .map_err(map_sqlite_err)?;
 
             // Collect IPs reserved by OTHER accounts if scoped to one account.
-            let mut reserved = std::collections::HashSet::<(u8, u8)>::new();
+            let mut reserved = std::collections::HashSet::<u8>::new();
             if let Some(ref acct) = acct_filter {
                 let mut rstmt = tx
                     .prepare(
@@ -1478,8 +1504,8 @@ impl HubStore for SqliteHubStore {
                     .query_map(params![acct], |r| r.get::<_, String>(0))
                     .map_err(map_sqlite_err)?;
                 for row in rows {
-                    if let Some(pair) = parse_mesh_ipv4_octets(&row.map_err(map_sqlite_err)?) {
-                        reserved.insert(pair);
+                    if let Some(lo) = parse_mesh_ipv4_host(&row.map_err(map_sqlite_err)?) {
+                        reserved.insert(lo);
                     }
                 }
             }
@@ -1521,27 +1547,25 @@ impl HubStore for SqliteHubStore {
                 let ka = a
                     .2
                     .as_deref()
-                    .and_then(parse_mesh_ipv4_octets)
-                    .unwrap_or((u8::MAX, u8::MAX));
+                    .and_then(parse_mesh_ipv4_host)
+                    .unwrap_or(u8::MAX);
                 let kb = b
                     .2
                     .as_deref()
-                    .and_then(parse_mesh_ipv4_octets)
-                    .unwrap_or((u8::MAX, u8::MAX));
+                    .and_then(parse_mesh_ipv4_host)
+                    .unwrap_or(u8::MAX);
                 ka.cmp(&kb).then_with(|| a.3.cmp(&b.3)).then_with(|| a.0.cmp(&b.0))
             });
 
             // Compute next consecutive IPs skipping only `reserved`.
-            let mut next_pairs = (0u8..=255u8)
-                .flat_map(|hi| (1u8..=254u8).map(move |lo| (hi, lo)))
-                .filter(|pair| !reserved.contains(pair));
+            let mut next_hosts = (1u8..=254u8).filter(|lo| !reserved.contains(lo));
 
             let mut plan: Vec<(String, String, Option<String>, String)> = Vec::with_capacity(targets.len());
             for (nid, name, old_ip, _created) in targets {
-                let (hi, lo) = next_pairs.next().ok_or_else(|| {
-                    StoreError::Conflict("virtual mesh IPv4 pool (100.88.0.0/16) is exhausted".into())
+                let lo = next_hosts.next().ok_or_else(|| {
+                    StoreError::Conflict("virtual mesh IPv4 pool (10.123.45.0/24) is exhausted".into())
                 })?;
-                let new_ip = format!("100.88.{hi}.{lo}");
+                let new_ip = format!("10.123.45.{lo}");
                 plan.push((nid, name, old_ip, new_ip));
             }
 

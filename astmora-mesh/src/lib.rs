@@ -38,7 +38,7 @@ pub use bypass::{
 pub use identity::{compute_machine_id, DeviceKeypair, IdentityError};
 pub use iroh_base::{EndpointId, RelayUrl, SecretKey};
 pub use proto::{
-    seal_for_node, sign_control_ticket, unseal_for_node, verify_control_ticket,
+    is_astmora_mesh_ip, seal_for_node, sign_control_ticket, unseal_for_node, verify_control_ticket,
     AdminCreateMeshGroupRequest, ControlInviteKind, ControlInviteView, ControlInvitesResponse,
     ControlSessionView, ControlSessionsResponse, ControlTicketPayload, MeshGroupInviteView,
     MeshGroupListResponse, MeshGroupMemberView, MeshGroupRole, MeshGroupView, MeshPairUri,
@@ -86,8 +86,8 @@ pub use tun::FdTunDevice;
 pub use tun::LinuxExitRoutingGuard;
 #[cfg(feature = "endpoint")]
 pub use tun::{
-    memory_tun_pair, open_system_tun, MemoryTun, MeshTunHandle, MeshTunRouter, TunDevice, TunError,
-    TunStatusSnapshot, LINUX_EXIT_BYPASS_SOCKET_MARK,
+    destroy_persistent_tun, memory_tun_pair, open_system_tun, MemoryTun, MeshTunHandle,
+    MeshTunRouter, TunDevice, TunError, TunStatusSnapshot, LINUX_EXIT_BYPASS_SOCKET_MARK,
 };
 #[cfg(feature = "endpoint")]
 pub use tunnel::{

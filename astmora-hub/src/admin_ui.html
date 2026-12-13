@@ -299,7 +299,7 @@
         </div>
         <div style="display:flex;gap:8px;align-items:center">
           <input id="device-search" class="input search-input" placeholder="搜索设备名 / Mesh IP / 账号 / Node ID..." />
-          <button class="btn btn-sm" data-act="compact-ips" title="将所有有效设备重排为连续的 100.88.0.1, .2, .3...">一键连号整理 IP</button>
+          <button class="btn btn-sm" data-act="compact-ips" title="将所有有效设备重排为连续的 10.123.45.1, .2, .3...">一键连号整理 IP</button>
         </div>
       </div>
       <div class="panel"><div class="table-wrap"><table id="tbl-devices"></table></div></div>
@@ -857,7 +857,7 @@
         toast(`已将中继 ${btn.dataset.name} 移出中继池`);
       } else if (act === 'edit-ip') {
         const curIp = btn.dataset.ip || '';
-        const input = prompt(`为设备「${btn.dataset.name}」设置固定 Mesh IP（填完整如 100.88.0.4 或直接填尾号如 4；若目标 IP 被占用将自动互换）：`, curIp);
+        const input = prompt(`为设备「${btn.dataset.name}」设置固定 Mesh IP（填完整如 10.123.45.4 或直接填尾号如 4；若目标 IP 被占用将自动互换）：`, curIp);
         if (input === null || !input.trim()) return;
         const r = await api(`/api/v1/admin/devices/${encodeURIComponent(btn.dataset.id)}/ip`, {
           method: 'PATCH',
@@ -865,7 +865,7 @@
         });
         toast(r.swapped_node_id ? `已设为 ${r.mesh_ip}（已与原占用设备自动互换）` : `已将 ${btn.dataset.name} IP 设为 ${r.mesh_ip}`);
       } else if (act === 'compact-ips') {
-        if (!confirm('确认将所有有效设备的 Mesh IP 按当前顺序一键连号重整为 100.88.0.1, .2, .3 ...？（同时释放已吊销设备的空洞号码）')) return;
+        if (!confirm('确认将所有有效设备的 Mesh IP 按当前顺序一键连号重整为 10.123.45.1, .2, .3 ...？（同时释放已吊销设备的空洞号码）')) return;
         const r = await api('/api/v1/admin/devices/compact-ips', { method: 'POST', body: JSON.stringify({}) });
         toast(`IP 连号整理完成，共调整 ${r.updated_count || 0} 台设备`);
       } else if (act === 'revoke-device') {
@@ -876,7 +876,7 @@
         await api(`/api/v1/admin/devices/${encodeURIComponent(btn.dataset.id)}/restore`, { method: 'POST' });
         toast(`已恢复设备 ${btn.dataset.name}`);
       } else if (act === 'delete-device') {
-        if (!confirm(`确认彻底删除设备「${btn.dataset.name}」？将同时释放其 100.88.0.x 虚拟 IP 并清理分组关系，操作不可恢复。`)) return;
+        if (!confirm(`确认彻底删除设备「${btn.dataset.name}」？将同时释放其 10.123.45.x 虚拟 IP 并清理分组关系，操作不可恢复。`)) return;
         await api(`/api/v1/admin/devices/${encodeURIComponent(btn.dataset.id)}`, { method: 'DELETE' });
         toast(`已彻底删除设备 ${btn.dataset.name}`);
       } else if (act === 'disable-account') {

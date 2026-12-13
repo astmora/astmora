@@ -82,7 +82,7 @@ enum Commands {
         /// Fixed local UDP port for P2P QUIC direct transport (default 16880; 0 = ephemeral; auto-falls back if busy)
         #[arg(long, env = "ASTMORA_QUIC_PORT", default_value_t = 16880)]
         quic_port: u16,
-        /// Enable optional L3 virtual TUN adapter (`100.88.0.0/16`) for direct IP connectivity (requires root / CAP_NET_ADMIN / Administrator)
+        /// Enable optional L3 virtual TUN adapter (`10.123.45.0/24`) for direct IP connectivity (requires root / CAP_NET_ADMIN / Administrator)
         #[arg(long, env = "ASTMORA_ENABLE_TUN", default_value_t = false)]
         enable_tun: bool,
         /// Virtual TUN interface name when --enable-tun is set (default `astmora0`)
@@ -401,10 +401,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "astmora-node online"
             );
             if let Some(ref ip) = running.mesh_ip {
-                println!("  [Mesh IP] {ip} (100.88.0.0/16)");
+                println!("  [Mesh IP] {ip} (10.123.45.0/24)");
             }
             if let Some(ref tun) = running.tun {
-                println!("  [TUN]     {} ({}/16)", tun.interface_name(), tun.self_ip());
+                println!(
+                    "  [TUN]     {} ({}/{})",
+                    tun.interface_name(),
+                    tun.self_ip(),
+                    astmora_mesh::ASTMORA_MESH_TUN_PREFIX_LEN
+                );
             }
             if running.advertise_exit {
                 println!("  [Exit Node]     enabled (SSRF-guarded internet egress)");

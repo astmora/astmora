@@ -423,7 +423,7 @@ export function MeshGroupsPanel({
       const snap = await setMeshTunEnabled(nextEnabled)
       setNotice(
         snap.running
-          ? `已开启虚拟网卡 ${snap.interface_name}（${snap.mesh_ip || meshStatus?.mesh_ip || ''}/16），同组设备现可通过 100.88.0.x 直接互访。`
+          ? `已开启虚拟网卡 ${snap.interface_name}（${snap.mesh_ip || meshStatus?.mesh_ip || ''}/24），同组设备现可通过 10.123.45.x 直接互访。`
           : '已关闭虚拟网卡 (TUN)，恢复免权限用户态组网模式。',
       )
       await onAfterChange()
@@ -435,7 +435,7 @@ export function MeshGroupsPanel({
   }
 
   const handleCompactMeshIps = async () => {
-    if (!window.confirm('确认将本账号下所有在线/有效设备的组网 IP 按当前顺序一键连号整理为 100.88.0.1, .2, .3 ...？（将自动释放已吊销设备的断号）')) {
+    if (!window.confirm('确认将本账号下所有在线/有效设备的组网 IP 按当前顺序一键连号整理为 10.123.45.1, .2, .3 ...？（将自动释放已吊销设备的断号）')) {
       return
     }
     setCompactIpBusy(true)
@@ -458,7 +458,7 @@ export function MeshGroupsPanel({
 
   const handleEditMemberIp = async (member: MeshGroupMemberView) => {
     const input = window.prompt(
-      `为设备「${memberDisplayName(member)}」设置固定 Mesh IP（填完整如 100.88.0.4 或直接填尾号如 4；若已被本账号其他设备占用将自动互换）：`,
+      `为设备「${memberDisplayName(member)}」设置固定 Mesh IP（填完整如 10.123.45.4 或直接填尾号如 4；若已被本账号其他设备占用将自动互换）：`,
       member.mesh_ip || '',
     )
     if (input === null || !input.trim()) return
@@ -622,8 +622,8 @@ export function MeshGroupsPanel({
                 </div>
                 <p className="text-[11px] text-muted-foreground">
                   {meshStatus?.tun?.running
-                    ? `已绑定 ${meshStatus.tun.mesh_ip || meshStatus.mesh_ip || ''}/16 · 已同步 ${meshStatus.tun.peer_count} 台同组路由 · 发送 ${formatTunBytes(meshStatus.tun.tx_bytes)} / 接收 ${formatTunBytes(meshStatus.tun.rx_bytes)}`
-                    : '可选功能（需管理员 / root 权限）：开启后可直接使用 100.88.0.x 虚拟组网 IP 进行 SSH / Ping / HTTP 互访。'}
+                    ? `已绑定 ${meshStatus.tun.mesh_ip || meshStatus.mesh_ip || ''}/24 · 已同步 ${meshStatus.tun.peer_count} 台同组路由 · 发送 ${formatTunBytes(meshStatus.tun.tx_bytes)} / 接收 ${formatTunBytes(meshStatus.tun.rx_bytes)}`
+                    : '可选功能（需管理员 / root 权限）：开启后可直接使用 10.123.45.x 虚拟组网 IP 进行 SSH / Ping / HTTP 互访，重启不断线。'}
                 </p>
                 {meshStatus?.tun?.last_error && !meshStatus.tun.running && (
                   <p className="truncate text-[11px] text-amber-600 dark:text-amber-400" title={meshStatus.tun.last_error}>
@@ -639,7 +639,7 @@ export function MeshGroupsPanel({
                   type="button"
                   disabled={compactIpBusy}
                   onClick={() => void handleCompactMeshIps()}
-                  title="将本账号下所有有效设备的组网 IP 紧凑重排为连续号码（100.88.0.1, .2, .3...）"
+                  title="将本账号下所有有效设备的组网 IP 紧凑重排为连续号码（10.123.45.1, .2, .3...）"
                   className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-border bg-card px-2.5 text-[11px] font-medium text-foreground transition-colors hover:bg-muted disabled:opacity-50"
                 >
                   {compactIpBusy && <Loader2 size={11} className="animate-spin" />}
@@ -1142,7 +1142,7 @@ export function MeshGroupsPanel({
                                         onClick={() =>
                                           copyText(`vip:${member.node_id}`, member.mesh_ip)
                                         }
-                                        title="点击复制虚拟组网 IP（100.88.0.0/16）"
+                                        title="点击复制虚拟组网 IP（10.123.45.0/24）"
                                         className="inline-flex items-center gap-1 rounded bg-brand/12 px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-brand hover:bg-brand/20"
                                       >
                                         <span>{member.mesh_ip}</span>

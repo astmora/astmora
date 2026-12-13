@@ -234,7 +234,7 @@ pub fn infer_endpoint_kind(url: &str) -> (&'static str, &'static str) {
     if host == "127.0.0.1" || host == "localhost" || host == "::1" {
         return ("loopback", "本机");
     }
-    if host.starts_with("100.88.") {
+    if host.starts_with("10.123.45.") || host.starts_with("100.88.") {
         return ("mesh", "Astmora Mesh");
     }
     if host.starts_with("192.168.") || host.starts_with("10.") {

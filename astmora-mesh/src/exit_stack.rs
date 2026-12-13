@@ -5,7 +5,7 @@
 //! - Root Linux / Android chroot native TUN (`astmora0` via `start_exit_stack_with_tun` + Netlink policy routing)
 //!
 //! Packet dispatch on the adopted TUN device:
-//! - `100.88.0.0/16` -> forwarded transparently to `MeshTunRouter` (`ALPN_TUN`) via `memory_tun_pair`
+//! - `10.123.45.0/24` -> forwarded transparently to `MeshTunRouter` (`ALPN_TUN`) via `memory_tun_pair`
 //! - UDP port 53     -> Split DNS: `.astmora` local lookup, China domains direct (`223.5.5.5:53`),
 //!                      global/blocked domains DNS-over-TCP (`1.1.1.1:53` / `8.8.8.8:53`) via Exit Node
 //!                      with TTL cache and `IP -> domain` snooping table
@@ -27,9 +27,9 @@ use std::{
 
 use crate::{
     await_forward_response, bypass::domain_matches_suffix, is_force_exit_domain, memory_tun_pair,
-    open_forward_stream_pipelined, EndpointId, ExitProxyRouter, ForwardPurpose, MeshNode,
-    MeshTunHandle, MeshTunRouter, TrafficCounters, TunDevice, TunError, TunStatusSnapshot,
-    ASTMORA_MESH_TUN_MTU,
+    open_forward_stream_pipelined, proto::is_astmora_mesh_ip, EndpointId, ExitProxyRouter,
+    ForwardPurpose, MeshNode, MeshTunHandle, MeshTunRouter, TrafficCounters, TunDevice, TunError,
+    TunStatusSnapshot, ASTMORA_MESH_TUN_MTU,
 };
 #[cfg(unix)]
 use crate::FdTunDevice;
@@ -47,8 +47,6 @@ use tokio::{
 };
 use tracing::{debug, info, warn};
 
-const MESH_SUBNET_FIRST_OCTET: u8 = 100;
-const MESH_SUBNET_SECOND_OCTET: u8 = 88;
 const DNS_CACHE_MAX_ENTRIES: usize = 2048;
 const DNS_CACHE_TTL: Duration = Duration::from_secs(300);
 const DNS_SNOOP_MAX_ENTRIES: usize = 4096;
@@ -283,7 +281,7 @@ async fn bind_direct_udp(bypass_mark: Option<u32>) -> std::io::Result<UdpSocket>
 }
 
 /// Adopts an Android `VpnService` raw TUN fd and runs BOTH:
-/// 1) `MeshTunRouter` for `100.88.0.0/16` encrypted peer-to-peer L3 traffic
+/// 1) `MeshTunRouter` for `10.123.45.0/24` encrypted peer-to-peer L3 traffic
 /// 2) `smoltcp` L3 TCP smart-exit stack + anti-pollution Split DNS for general internet traffic
 #[cfg(unix)]
 pub unsafe fn start_exit_stack_with_raw_fd(
@@ -381,7 +379,7 @@ pub fn start_exit_stack_with_tun(
         }
     });
 
-    // Task 2: Pump outbound packets from `MeshTunRouter` (`100.88.0.0/16`) into `tun0`.
+    // Task 2: Pump outbound packets from `MeshTunRouter` (`10.123.45.0/24`) into `tun0`.
     let mesh_rx = Arc::clone(&demux_mesh_side);
     let tun_tx_mesh = tun_write_tx.clone();
     let mut stop_m = stop_rx.clone();
@@ -455,10 +453,8 @@ pub fn start_exit_stack_with_tun(
                     let src_ip = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
                     let dst_ip = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
 
-                    // 1. Astmora Mesh virtual subnet (`100.88.0.0/16`) -> MeshTunRouter
-                    if dst_ip.octets()[0] == MESH_SUBNET_FIRST_OCTET
-                        && dst_ip.octets()[1] == MESH_SUBNET_SECOND_OCTET
-                    {
+                    // 1. Astmora Mesh virtual subnet (`10.123.45.0/24`) -> MeshTunRouter
+                    if is_astmora_mesh_ip(dst_ip) {
                         let _ = mesh_tx.write_packet(pkt).await;
                         continue;
                     }
@@ -1960,13 +1956,13 @@ mod tests {
             .unwrap();
         sockets.add(sock);
 
-        // Build valid IPv4 + TCP SYN: 100.88.0.2:54321 -> 1.1.1.1:443
+        // Build valid IPv4 + TCP SYN: 10.123.45.2:54321 -> 1.1.1.1:443
         let mut pkt = vec![0u8; 40];
         pkt[0] = 0x45;
         pkt[2..4].copy_from_slice(&40u16.to_be_bytes());
         pkt[8] = 64;
         pkt[9] = 6; // TCP
-        pkt[12..16].copy_from_slice(&[100, 88, 0, 2]);
+        pkt[12..16].copy_from_slice(&[10, 123, 45, 2]);
         pkt[16..20].copy_from_slice(&[1, 1, 1, 1]);
         let ip_ck = internet_checksum(&pkt[0..20]);
         pkt[10..12].copy_from_slice(&ip_ck.to_be_bytes());
@@ -1977,7 +1973,7 @@ mod tests {
         pkt[33] = 0x02; // SYN
         pkt[34..36].copy_from_slice(&65535u16.to_be_bytes()); // window
         let mut pseudo = Vec::new();
-        pseudo.extend_from_slice(&[100, 88, 0, 2, 1, 1, 1, 1, 0, 6, 0, 20]);
+        pseudo.extend_from_slice(&[10, 123, 45, 2, 1, 1, 1, 1, 0, 6, 0, 20]);
         pseudo.extend_from_slice(&pkt[20..40]);
         let tcp_ck = internet_checksum(&pseudo);
         pkt[36..38].copy_from_slice(&tcp_ck.to_be_bytes());
@@ -1986,7 +1982,7 @@ mod tests {
         iface.poll(SmolInstant::from_millis(1), &mut device, &mut sockets);
         let reply = rx.try_recv().expect("smoltcp must emit SYN-ACK");
         assert_eq!(&reply[12..16], &[1, 1, 1, 1]);
-        assert_eq!(&reply[16..20], &[100, 88, 0, 2]);
+        assert_eq!(&reply[16..20], &[10, 123, 45, 2]);
         assert_eq!(reply[33] & 0x12, 0x12); // SYN+ACK
     }
 
